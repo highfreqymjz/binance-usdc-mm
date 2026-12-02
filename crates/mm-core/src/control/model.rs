@@ -476,63 +476,6 @@ pub struct ExecutionEvidence {
     pub through: Watermark,
 }
 
-pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandEffectCell {
-    /// Terminal Cancel, terminal rejection of a Post, amend cancelled,
-    /// result outstanding, and unresolved.
-    pub probabilities: [Interval; COMMAND_NON_FILL_OUTCOMES],
-    pub settled_fills: Vec<CommandFillOutcome>,
-}
-
-pub(super) enum CommandEffect<'a> {
-    Applied,
-    Rejected,
-    OldGenerationTerminated,
-    Outstanding,
-    Unresolved,
-    SettledFill(&'a CommandFillOutcome),
-}
-
-impl CommandEffectCell {
-    pub(super) fn outcomes(&self) -> impl Iterator<Item = (Interval, CommandEffect<'_>)> {
-        self.probabilities.into_iter().zip([
-            CommandEffect::Applied,
-            CommandEffect::Rejected,
-            CommandEffect::OldGenerationTerminated,
-            CommandEffect::Outstanding,
-            CommandEffect::Unresolved,
-        ]).chain(self.settled_fills.iter().map(|fill| {
-            (fill.probability, CommandEffect::SettledFill(fill))
-        })).filter(|(probability, _)| probability.upper > 0.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandFillShape {
-    /// Total settled fill across the command's referenced order identity.
-    pub lots: i64,
-    pub terminal: bool,
-    pub amended_generation: bool,
-    /// Sign of the exact official-Mark change from attempt to review.
-    pub mark_direction: i8,
-    /// Portion of the total executed on the old generation of a confirmed amend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_generation_lots: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandFillOutcome {
-    pub shape: CommandFillShape,
-    pub probability: Interval,
-    pub maker_fee_millibp: i64,
-    pub fee_rounding_scale: u8,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandOperation {
@@ -548,19 +491,19 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLaw {
-    /// Share of the aggregate quantity at an own order's price that served
-    /// the queue ahead of it and then the order: [0, 1] while unidentified.
-    pub service_fraction: Interval,
+    /// Preserved only to read and authenticate older model payloads.
+    #[serde(default, rename = "service_fraction", skip_serializing_if = "Option::is_none")]
+    pub historical_service_fraction: Option<Interval>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
     /// arrival) rather than remove it.
     pub touch_shift_up_fraction: [Interval; 2],
-    /// Enclosure of the share of own Maker attempts the venue rejected,
-    /// pooled over geometries: the structural command law's rejection mass.
+    /// Enclosure of the share of attempted Maker Post decisions the venue
+    /// rejected, pooled over geometries for the structural command law.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_rejection: Option<Interval>,
-    /// Measured decision-to-confirmation latency of accepted commands. A
+    /// Decision-to-confirmation subdistribution over attempted commands. A
     /// command takes effect at the venue before its receipt returns, so this
     /// bounds the probability that it is effective by a review row from
     /// below only; it gives no upper bound on the effect time.
@@ -579,14 +522,13 @@ pub struct ConfirmationLatencyPoint {
     pub confirmed: Interval,
 }
 
-/// Empirical distribution of the time from a decision cut to the received
-/// confirmation of an accepted command, for Post, Cancel and Amend. The
-/// population is every attempted decision command; rejected, abandoned or
-/// untimed commands count as never confirmed. Each point is the empirical
-/// CDF at an order statistic widened by a uniform (Dvoretzky-Kiefer-Wolfowitz)
-/// band at the Learner's coverage. A venue applies a command before its
-/// confirmation is received, so the lower end bounds the probability that the
-/// command is effective by that time; the upper end bounds only receipt.
+/// Subdistribution of time from a decision cut to an accepted receipt for
+/// attempted Post, Cancel and Amend decisions. Rejections and amend
+/// terminations contribute no accepted mass. Unresolved attempts and
+/// accepted receipts without acquisition time censor the empirical CDF.
+/// Each point encloses the possible empirical CDF with statistical widening.
+/// The venue applies a command before its confirmation is received, so
+/// the lower end also bounds effect probability. The upper end bounds receipt.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
@@ -653,15 +595,19 @@ impl ExecutionLaw {
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
-        self.service_fraction == other.service_fraction
-            && self.touch_shift_rates == other.touch_shift_rates
+        self.touch_shift_rates == other.touch_shift_rates
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
             && self.post_rejection == other.post_rejection
             && self.confirmation_latency == other.confirmation_latency
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.service_fraction.validate()?;
+        if let Some(fraction) = self.historical_service_fraction {
+            fraction.validate()?;
+            if fraction.lower < 0.0 || fraction.upper > 1.0 {
+                return Err("historical service fraction outside the unit interval".into());
+            }
+        }
         if let Some(rejection) = self.post_rejection {
             rejection.validate()?;
             if rejection.lower < 0.0 || rejection.upper > 1.0 {
@@ -670,11 +616,6 @@ impl ExecutionLaw {
         }
         if let Some(latency) = &self.confirmation_latency {
             latency.validate()?;
-        }
-        if self.service_fraction.lower < 0.0
-            || self.service_fraction.upper > 1.0
-        {
-            return Err("execution law outside its support".into());
         }
         for side in 0..2 {
             self.touch_shift_rates[side].validate()?;

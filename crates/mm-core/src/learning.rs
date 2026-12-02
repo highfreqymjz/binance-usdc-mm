@@ -1,11 +1,10 @@
 //! Execution statistics and pending markouts derived from committed Core events.
 use crate::{
-    engine::{Event, State},
+    engine::{Event, Intent, State},
     input::{Fact, PublicStream},
 };
 use imbl::ordmap::DiffItem;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// Horizons (s) of the official-mark maturity after a fill.
 pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
@@ -43,18 +42,209 @@ pub struct MarkoutSchedule {
     expiry_ns: u64,
 }
 
+/// Typed observations produced from an applied Core event and its adjacent
+/// states. Command intents are borrowed from the committed after-state.
+pub enum ExecutionIncrement<'a> {
+    Command {
+        id: u64,
+        intent: &'a Intent,
+        created: bool,
+        timing_revision: bool,
+        confirmation_receive_ns: Option<u64>,
+        effect_delay_ns: Option<[u64; 2]>,
+    },
+    Order { id: u64, terminal: bool, total: i64, filled: i64 },
+    Aggregate(&'a crate::facts::PublicTrade),
+    Fill { order_id: u64, quantity: i64 },
+    MakerFill(MakerFillIdentity),
+    Markout(MarkoutIncrement),
+}
+
+/// A booked ordinary Maker fill that can be joined to a public native endpoint.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct MakerFillIdentity {
+    pub order_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub ledger_trade_id: u64,
+    pub native_id: u64,
+    pub observed_at_sequence: u64,
+    pub execution_ms: Option<u64>,
+    pub side: i64,
+    pub price_atoms: i64,
+    pub quantity_atoms: i64,
+}
+
+/// Public mark of an aggregate with a positively identified Maker fill.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct AggregateServiceMark {
+    aggregate_id: u64,
+    observed_at_sequence: u64,
+    receive_ns: u64,
+    aggressor: i8,
+    price_atoms: i64,
+    total_atoms: i64,
+    ordinary_atoms: Option<i64>,
+}
+
+/// Bounded join over real provider identities. The committed streams can
+/// arrive in either order. Gaps, evictions and interior IDs are unlabeled.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct MakerAggregateService {
+    endpoints: imbl::OrdMap<u64, AggregateServiceMark>,
+    pending: imbl::OrdMap<u64, MakerFillIdentity>,
+    matched: imbl::OrdMap<u64, (MakerFillIdentity, AggregateServiceMark)>,
+    summary: MakerAggregateSummary,
+}
+
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+pub struct MakerAggregateSummary {
+    matched_fills: u64,
+    with_ordinary_quantity: u64,
+    inconsistent_endpoints: u64,
+    pending_fills_evicted: u64,
+}
+
+impl MakerAggregateService {
+    // Retention is an engineering limit, with omissions left unlabeled.
+    const CAPACITY: usize = 16_384;
+
+    pub fn aggregate(&mut self, trade: &crate::facts::PublicTrade, observed_at_sequence: u64) {
+        let Ok((first, last)) = trade.native_range() else { return };
+        let mark = AggregateServiceMark {
+            aggregate_id: trade.trade_id,
+            observed_at_sequence,
+            receive_ns: trade.receive_ns,
+            aggressor: trade.side,
+            price_atoms: trade.price,
+            total_atoms: trade.quantity,
+            ordinary_atoms: trade.normal_quantity,
+        };
+        for endpoint in [Some(first), (last != first).then_some(last)].into_iter().flatten() {
+            self.endpoints.insert(endpoint, mark);
+            if let Some(fill) = self.pending.remove(&endpoint) {
+                self.join(fill, mark);
+            }
+        }
+        while self.endpoints.len() > Self::CAPACITY {
+            if let Some((&oldest, _)) = self.endpoints.get_min() {
+                self.endpoints.remove(&oldest);
+            }
+        }
+    }
+
+    pub fn maker_fill(&mut self, fill: MakerFillIdentity) {
+        if let Some(&mark) = self.endpoints.get(&fill.native_id) {
+            self.join(fill, mark);
+        } else {
+            let fill = Self::retain_generation(self.pending.get(&fill.native_id).copied(), fill);
+            self.pending.insert(fill.native_id, fill);
+            if self.pending.len() > Self::CAPACITY
+                && let Some((&oldest, _)) = self.pending.get_min()
+            {
+                self.pending.remove(&oldest);
+                self.summary.pending_fills_evicted = self.summary.pending_fills_evicted.saturating_add(1);
+            }
+        }
+    }
+
+    fn join(&mut self, fill: MakerFillIdentity, mark: AggregateServiceMark) {
+        let upper = mark.ordinary_atoms.unwrap_or(mark.total_atoms);
+        if fill.side != -i64::from(mark.aggressor) || fill.price_atoms != mark.price_atoms
+            || !(1..=upper).contains(&fill.quantity_atoms)
+        {
+            self.summary.inconsistent_endpoints = self.summary.inconsistent_endpoints.saturating_add(1);
+            return;
+        }
+        let previous = self.matched.get(&fill.native_id).copied();
+        let fill = Self::retain_generation(previous.map(|(existing, _)| existing), fill);
+        if self.matched.insert(fill.native_id, (fill, mark)).is_some() {
+            return;
+        }
+        self.summary.matched_fills = self.summary.matched_fills.saturating_add(1);
+        if mark.ordinary_atoms.is_some() {
+            self.summary.with_ordinary_quantity = self.summary.with_ordinary_quantity.saturating_add(1);
+        }
+        if self.matched.len() > Self::CAPACITY
+            && let Some((&oldest, _)) = self.matched.get_min()
+        {
+            self.matched.remove(&oldest);
+        }
+    }
+
+    fn retain_generation(previous: Option<MakerFillIdentity>, mut fill: MakerFillIdentity) -> MakerFillIdentity {
+        if let Some(previous) = previous.filter(|previous| {
+            previous.order_id == fill.order_id && previous.ledger_trade_id == fill.ledger_trade_id
+        }) {
+            fill.generation = previous.generation.or(fill.generation);
+        }
+        fill
+    }
+
+    /// A native endpoint is usable only for the exact committed aggregate.
+    /// An absent endpoint says nothing about the order's executed quantity.
+    pub fn matched_endpoints<'a>(
+        &'a self, trade: &'a crate::facts::PublicTrade,
+    ) -> impl Iterator<Item = MakerFillIdentity> + 'a {
+        trade.native_range().ok().into_iter().flat_map(move |(first, last)| {
+            [Some(first), (first != last).then_some(last)].into_iter().flatten()
+                .filter_map(move |id| {
+                    let (fill, mark) = self.matched.get(&id)?;
+                    (mark.aggregate_id == trade.trade_id
+                        && mark.receive_ns == trade.receive_ns
+                        && mark.aggressor == trade.side
+                        && mark.price_atoms == trade.price
+                        && mark.total_atoms == trade.quantity
+                        && mark.ordinary_atoms == trade.normal_quantity).then_some(*fill)
+                })
+        })
+    }
+
+    pub fn summary(&self) -> MakerAggregateSummary {
+        self.summary
+    }
+
+}
+
+#[derive(Clone, Copy)]
+pub struct MarkoutIncrement {
+    pub trade_id: u64,
+    pub fill_upper_ns: u64,
+    pub horizon_ms: u64,
+    pub official: bool,
+    pub result: MarkoutResult,
+}
+
+#[derive(Clone, Copy)]
+pub enum MarkoutResult {
+    Observed {
+        fill_price: i64,
+        side: i64,
+        mark_price: Option<i64>,
+        mid_price: Option<f64>,
+        displayed_exit: Option<i64>,
+    },
+    Unavailable(&'static str),
+}
+
 /// Emit the increments consumed by the control Learner at this Core cut.
-pub fn execution_increments(
+pub fn observe_execution_increments<'a>(
     before: &State,
     event: &Event,
-    after: &State,
+    after: &'a State,
     pending: &mut Vec<PendingMarkout>,
     schedule: &mut Option<MarkoutSchedule>,
     maximum_horizon_error_ns: u64,
-) -> Vec<Value> {
-    let mut out = Vec::new();
-    let seq = after.sequence;
+    mut emit: impl FnMut(ExecutionIncrement<'a>),
+) {
     let clock = after.clock_ns;
+    if let Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) = event
+        && before.last_public_trade != after.last_public_trade
+        && let Ok(Some(trade)) = frame.joint_aggregate_trade()
+        && let Some(accepted) = after.last_public_trade.as_ref().filter(|accepted| *accepted == trade)
+    {
+        emit(ExecutionIncrement::Aggregate(accepted));
+    }
     let pending_before = pending.len();
     match event {
         Event::Restart | Event::ClockDiscontinuity { .. } | Event::ModelUnavailable { .. } => {
@@ -64,14 +254,14 @@ pub fn execution_increments(
                 _ => "market_coverage_unavailable",
             };
             for p in pending.drain(..) {
-                unavailable_markouts(seq, p.order_id, p.trade_id, p.filled_ns,
-                                     p.remaining, "official", reason, &mut out);
-                unavailable_markouts(seq, p.order_id, p.trade_id, p.filled_ns,
-                                     p.remaining_bbo, "bbo", reason, &mut out);
+                unavailable_markouts(p.trade_id, p.filled_ns,
+                                     p.remaining, "official", reason, &mut emit);
+                unavailable_markouts(p.trade_id, p.filled_ns,
+                                     p.remaining_bbo, "bbo", reason, &mut emit);
             }
         }
-        Event::Fill { order_id, trade, .. } => {
-            fill_records(before, after, *order_id, trade.id, None, false, pending, &mut out)
+        Event::Fill { order_id, generation, trade } => {
+            fill_records(before, after, *order_id, *generation, trade.id, None, false, pending, &mut emit)
         }
         Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
             if before.source_sequences.get(&frame.source)
@@ -80,16 +270,17 @@ pub fn execution_increments(
             let mut seen_trades = std::collections::BTreeSet::new();
             for fact in &frame.facts {
                 match fact {
-                    Fact::Fill { order_id, trade, .. } if seen_trades.insert(trade.id) => {
+                    Fact::Fill { order_id, generation, trade } if seen_trades.insert(trade.id) => {
                         fill_records(
                             before,
                             after,
                             *order_id,
+                            *generation,
                             trade.id,
                             Some(frame.receive_ns),
                             matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE"),
                             pending,
-                            &mut out,
+                            &mut emit,
                         );
                     }
                     _ => {}
@@ -116,8 +307,8 @@ pub fn execution_increments(
                 (bbo_interrupted, "bbo", &mut p.remaining_bbo),
             ] {
                 if interrupted {
-                    unavailable_markouts(seq, p.order_id, p.trade_id, p.filled_ns,
-                                         horizons.drain(..), reference, "reference_continuity_interrupted", &mut out);
+                    unavailable_markouts(p.trade_id, p.filled_ns,
+                                         horizons.drain(..), reference, "reference_continuity_interrupted", &mut emit);
                 }
             }
         }
@@ -151,7 +342,7 @@ pub fn execution_increments(
         && current.official_ns <= mark.receive_ns
         && applied_reference(PublicStream::Mark, mark.receive_ns)
     {
-        markout_records(after, mark.receive_ns, pending, &mut out, Some(mark.price_atoms), None,
+        markout_records(after, mark.receive_ns, pending, &mut emit, Some(mark.price_atoms), None,
                         maximum_horizon_error_ns);
         refreshed = true;
     }
@@ -159,26 +350,28 @@ pub fn execution_increments(
         && current.bbo_ns <= ticker.receive_ns
         && applied_reference(PublicStream::BookTicker, ticker.receive_ns)
     {
-        markout_records(after, ticker.receive_ns, pending, &mut out, None, Some(ticker),
+        markout_records(after, ticker.receive_ns, pending, &mut emit, None, Some(ticker),
                         maximum_horizon_error_ns);
         refreshed = true;
     }
     if clock > current.expiry_ns {
-        expire_markouts(seq, clock, pending, maximum_horizon_error_ns, &mut out);
+        expire_markouts(clock, pending, maximum_horizon_error_ns, &mut emit);
         refreshed = true;
     }
     if refreshed {
         *schedule = Some(markout_schedule(pending, maximum_horizon_error_ns));
     }
-    // Keep receipt-time revisions separate from command lifecycle transitions.
+    // Emit the first receipt even if missing fills defer lifecycle resolution.
+    // Keep receipt-only revisions separate from command status transitions.
     for change in before.commands.diff(&after.commands) {
-        let (id, intent, command, receipt_revision) = match change {
-            DiffItem::Add(id, intent) => (id, intent, Some(&intent.command), false),
+        let (id, intent, created, timing_revision) = match change {
+            DiffItem::Add(id, intent) => (id, intent, true, false),
             DiffItem::Update { old: (_, old), new: (id, intent) }
                 if old.status != intent.status
+                    || (old.receipt.is_none() && intent.receipt.is_some())
                     || (old.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_none()
                         && intent.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_some()) => {
-                    (id, intent, None, old.status == intent.status)
+                    (id, intent, false, old.status == intent.status)
                 }
             _ => continue,
         };
@@ -189,25 +382,9 @@ pub fn execution_increments(
             .and_then(|(receipt, (attempt, receive))| {
                 command_effect_delay_ns(after, receipt, attempt, receive)
             });
-        out.push(json!({
-            "kind": if receipt_revision { "command_effect_time" } else { "command" },
-            "seq": seq,
-            "clock_ns": clock,
-            "command_id": id,
-            "status": intent.status,
-            "command": command,
-            "resolved_command": matches!(
-                intent.status,
-                crate::engine::CommandStatus::Confirmed
-                    | crate::engine::CommandStatus::Rejected
-                    | crate::engine::CommandStatus::Abandoned
-            ).then_some(&intent.command),
-            "receipt": intent.receipt,
-            "certificate": intent.decision_certificate,
-            "attempted_ns": intent.attempted_ns,
-            "confirmation_receive_ns": confirmation_receive_ns,
-            "effect_delay_ns": effect_delay_ns,
-        }));
+        emit(ExecutionIncrement::Command {
+            id: *id, intent, created, timing_revision, confirmation_receive_ns, effect_delay_ns,
+        });
     }
     // Order records track changes to the order itself. A change confined to
     // managed metadata does not produce a lifecycle record.
@@ -218,18 +395,13 @@ pub fn execution_increments(
                 if old.order != order.order || old.generation != order.generation => (id, order),
             _ => continue,
         };
-        out.push(json!({
-            "kind": "order",
-            "seq": seq,
-            "clock_ns": clock,
-            "order_id": id,
-            "reduce_only": order.reduce_only,
-            "total": order.order.total,
-            "filled": order.order.filled,
-            "terminal": order.order.terminal,
-        }));
+        if !order.reduce_only {
+            emit(ExecutionIncrement::Order {
+                id: *id, total: order.order.total, filled: order.order.filled,
+                terminal: order.order.terminal,
+            });
+        }
     }
-    out
 }
 
 /// The receive clock of a result matched to this command in the event.
@@ -266,20 +438,52 @@ pub fn command_effect_delay_ns(
 /// Compare authoritative ledger identities, including late metadata completion.
 /// A standalone Core fill has no receive timestamp in its event. Its Core
 /// clock is retained for audit, but cannot establish a physical markout label.
-fn fill_records(
+fn fill_records<'a>(
     before: &State,
     after: &State,
     order_id: u64,
+    generation: Option<u64>,
     trade_id: u64,
     receive_ns: Option<u64>,
     notification: bool,
     pending: &mut Vec<PendingMarkout>,
-    out: &mut Vec<Value>,
+    emit: &mut dyn FnMut(ExecutionIncrement<'a>),
 ) {
     let Some(confirmed) = after.ledger.recorded_trade(trade_id) else {
         return;
     };
-    if !matches!(before.ledger.lookup_trade(trade_id), Ok(None)) {
+    let Ok(prior) = before.ledger.lookup_trade(trade_id) else {
+        return;
+    };
+    let has_maker_identity = |trade: &crate::ledger::Trade| {
+        trade.maker == Some(true) && trade.managed_order_id == Some(order_id)
+            && trade.native_trade_id.is_some()
+    };
+    let current_order = after.orders.get(&order_id);
+    let previous_order = before.orders.get(&order_id);
+    let ordinary_order = current_order.or(previous_order).is_some_and(|order| !order.reduce_only);
+    let newly_applied_to_order = current_order.is_some_and(|order| order.order.has_trade(trade_id))
+        && !previous_order.is_some_and(|order| order.order.has_trade(trade_id));
+    // Only the transition that books the fill to this order certifies its
+    // generation. The ledger can also retain fills pending that transition.
+    let generation = generation.filter(|_| newly_applied_to_order);
+    if ordinary_order && has_maker_identity(&confirmed)
+        && (generation.is_some() || !prior.as_deref().is_some_and(has_maker_identity))
+        && let Some(native_id) = confirmed.native_trade_id
+    {
+        emit(ExecutionIncrement::MakerFill(MakerFillIdentity {
+            order_id,
+            generation,
+            ledger_trade_id: trade_id,
+            native_id,
+            observed_at_sequence: after.sequence,
+            execution_ms: confirmed.execution_ms,
+            side: confirmed.side,
+            price_atoms: confirmed.price,
+            quantity_atoms: confirmed.quantity,
+        }));
+    }
+    if prior.is_some() {
         return;
     }
     // Use a clock proof already committed before the private notification.
@@ -292,38 +496,35 @@ fn fill_records(
         before.authority_sources.get(CLOCK_ENDPOINT)?
             .exchange_transaction_time_range(confirmed.execution_ms?, receive_ns?)
     })();
-    out.push(json!({
-        "kind": "fill",
-        "order_id": order_id,
-        "quantity": confirmed.quantity,
-        "reduce_only": after.orders.get(&order_id).or_else(|| before.orders.get(&order_id)).map(|order| order.reduce_only),
-    }));
+    if ordinary_order {
+        emit(ExecutionIncrement::Fill { order_id, quantity: confirmed.quantity });
+    }
     if after.model_unavailable.is_some() || after.market.as_ref().is_some_and(|market| market.degraded.is_some()) {
-        unavailable_fill_markouts(after.sequence, order_id, trade_id, receive_ns.unwrap_or(after.clock_ns),
-                                  "market_coverage_unavailable", out);
+        unavailable_fill_markouts(trade_id, receive_ns.unwrap_or(after.clock_ns),
+                                  "market_coverage_unavailable", emit);
         return;
     }
     let Some((filled_lower_ns, filled_ns)) = execution_interval else {
-        unavailable_fill_markouts(after.sequence, order_id, trade_id, receive_ns.unwrap_or(after.clock_ns),
-                                  "fill_time_unqualified", out);
+        unavailable_fill_markouts(trade_id, receive_ns.unwrap_or(after.clock_ns),
+                                  "fill_time_unqualified", emit);
         return;
     };
     if pending.len() >= MAX_PENDING_MARKOUTS {
-        unavailable_fill_markouts(after.sequence, order_id, trade_id, filled_ns,
-                                  "pending_markout_capacity_exceeded", out);
+        unavailable_fill_markouts(trade_id, filled_ns,
+                                  "pending_markout_capacity_exceeded", emit);
         return;
     }
-    let covered_horizons = |stream: PublicStream, reference: &str, horizons: &[u64], out: &mut Vec<Value>| {
+    let covered_horizons = |stream: PublicStream, reference: &str, horizons: &[u64], emit: &mut dyn FnMut(ExecutionIncrement<'a>)| {
         if after.public_sources.get(stream.source()).is_some_and(|cursor| cursor.identified_gap()) {
-            unavailable_markouts(after.sequence, order_id, trade_id, filled_ns,
-                                 horizons.iter().copied(), reference, "reference_continuity_interrupted", out);
+            unavailable_markouts(trade_id, filled_ns,
+                                 horizons.iter().copied(), reference, "reference_continuity_interrupted", emit);
             Vec::new()
         } else {
             horizons.to_vec()
         }
     };
-    let remaining = covered_horizons(PublicStream::Mark, "official", &MARKOUT_HORIZONS_S, out);
-    let remaining_bbo = covered_horizons(PublicStream::BookTicker, "bbo", &BBO_MARKOUT_HORIZONS_MS, out);
+    let remaining = covered_horizons(PublicStream::Mark, "official", &MARKOUT_HORIZONS_S, emit);
+    let remaining_bbo = covered_horizons(PublicStream::BookTicker, "bbo", &BBO_MARKOUT_HORIZONS_MS, emit);
     if !remaining.is_empty() || !remaining_bbo.is_empty() {
         pending.push(PendingMarkout {
             order_id,
@@ -338,26 +539,24 @@ fn fill_records(
     }
 }
 
-fn unavailable_fill_markouts(
-    seq: u64, order_id: u64, trade_id: u64, filled_ns: u64, reason: &str, out: &mut Vec<Value>,
+fn unavailable_fill_markouts<'a>(
+    trade_id: u64, filled_ns: u64, reason: &'static str, emit: &mut dyn FnMut(ExecutionIncrement<'a>),
 ) {
-    unavailable_markouts(seq, order_id, trade_id, filled_ns, MARKOUT_HORIZONS_S,
-                         "official", reason, out);
-    unavailable_markouts(seq, order_id, trade_id, filled_ns, BBO_MARKOUT_HORIZONS_MS,
-                         "bbo", reason, out);
+    unavailable_markouts(trade_id, filled_ns, MARKOUT_HORIZONS_S,
+                         "official", reason, emit);
+    unavailable_markouts(trade_id, filled_ns, BBO_MARKOUT_HORIZONS_MS,
+                         "bbo", reason, emit);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unavailable_markouts(
-    seq: u64, order_id: u64, trade_id: u64, filled_ns: u64,
-    horizons: impl IntoIterator<Item = u64>, reference: &str, reason: &str, out: &mut Vec<Value>,
+fn unavailable_markouts<'a>(
+    trade_id: u64, filled_ns: u64,
+    horizons: impl IntoIterator<Item = u64>, reference: &str, reason: &'static str, emit: &mut dyn FnMut(ExecutionIncrement<'a>),
 ) {
     for horizon in horizons {
-        out.push(json!({
-            "kind": "markout_unavailable", "seq": seq,
-            "order_id": order_id, "trade_id": trade_id,
-            "horizon_ms": markout_horizon_ms(reference, horizon), "filled_ns": filled_ns,
-            "reference": reference, "reason": reason,
+        emit(ExecutionIncrement::Markout(MarkoutIncrement {
+            trade_id, fill_upper_ns: filled_ns, horizon_ms: markout_horizon_ms(reference, horizon),
+            official: reference == "official", result: MarkoutResult::Unavailable(reason),
         }));
     }
 }
@@ -394,17 +593,17 @@ fn markout_schedule(pending: &[PendingMarkout], tolerance_ns: u64) -> MarkoutSch
     schedule
 }
 
-fn expire_markouts(seq: u64, clock: u64, pending: &mut Vec<PendingMarkout>, tolerance_ns: u64, out: &mut Vec<Value>) {
+fn expire_markouts<'a>(clock: u64, pending: &mut Vec<PendingMarkout>, tolerance_ns: u64, emit: &mut dyn FnMut(ExecutionIncrement<'a>)) {
     for p in pending.iter_mut() {
-        let PendingMarkout { order_id, trade_id, filled_ns, filled_lower_ns, .. } = *p;
+        let PendingMarkout { trade_id, filled_ns, filled_lower_ns, .. } = *p;
         for (reference, horizons) in [("official", &mut p.remaining), ("bbo", &mut p.remaining_bbo)] {
             horizons.retain(|&horizon| {
                 let horizon_ns = markout_horizon_ms(reference, horizon).saturating_mul(1_000_000);
                 if clock <= markout_end(filled_ns, filled_lower_ns, horizon_ns, tolerance_ns) {
                     return true;
                 }
-                unavailable_markouts(seq, order_id, trade_id, filled_ns,
-                                     [horizon], reference, "markout_cut_expired", out);
+                unavailable_markouts(trade_id, filled_ns,
+                                     [horizon], reference, "markout_cut_expired", emit);
                 false
             });
         }
@@ -412,11 +611,11 @@ fn expire_markouts(seq: u64, clock: u64, pending: &mut Vec<PendingMarkout>, tole
     pending.retain(|p| !p.remaining.is_empty() || !p.remaining_bbo.is_empty());
 }
 
-fn markout_records(
+fn markout_records<'a>(
     state: &State,
     observed_ns: u64,
     pending: &mut Vec<PendingMarkout>,
-    out: &mut Vec<Value>,
+    emit: &mut dyn FnMut(ExecutionIncrement<'a>),
     official_mark: Option<i64>,
     ticker: Option<&crate::facts::Ticker>,
     maximum_horizon_error_ns: u64,
@@ -424,14 +623,14 @@ fn markout_records(
     let reference = if ticker.is_some() { "bbo" } else { "official" };
     let own_display = ticker.and_then(|_| state.own_displayed_bounds().ok());
     for p in pending.iter_mut() {
-        let PendingMarkout { order_id, trade_id, side, price, filled_ns, filled_lower_ns, .. } = *p;
+        let PendingMarkout { trade_id, side, price, filled_ns, filled_lower_ns, .. } = *p;
         let horizons = if ticker.is_some() { &mut p.remaining_bbo } else { &mut p.remaining };
         horizons.retain(|&horizon| {
             let horizon_ms = markout_horizon_ms(reference, horizon);
             let horizon_ns = horizon_ms.saturating_mul(1_000_000);
             let Some(due) = filled_ns.checked_add(horizon_ns) else {
-                unavailable_markouts(state.sequence, order_id, trade_id, filled_ns,
-                                     [horizon], reference, "markout_clock_overflow", out);
+                unavailable_markouts(trade_id, filled_ns,
+                                     [horizon], reference, "markout_clock_overflow", emit);
                 return false;
             };
             let Some(observation_delay_ns) = observed_ns.checked_sub(due) else { return true };
@@ -439,13 +638,13 @@ fn markout_records(
                 .and_then(|lower| filled_ns.checked_sub(lower))
                 .and_then(|delay| delay.checked_add(observation_delay_ns));
             let Some(trade) = state.ledger.recorded_trade(trade_id) else {
-                unavailable_markouts(state.sequence, order_id, trade_id, filled_ns,
-                                     [horizon], reference, "trade_identity_unavailable", out);
+                unavailable_markouts(trade_id, filled_ns,
+                                     [horizon], reference, "trade_identity_unavailable", emit);
                 return false;
             };
             if !horizon_excess_upper_ns.is_some_and(|delay| delay <= maximum_horizon_error_ns.min(horizon_ns)) {
-                unavailable_markouts(state.sequence, order_id, trade_id, filled_ns,
-                                     [horizon], reference, "horizon_timing_unqualified", out);
+                unavailable_markouts(trade_id, filled_ns,
+                                     [horizon], reference, "horizon_timing_unqualified", emit);
                 return false;
             }
             let (mid, exit) = ticker.filter(|t| t.bid > 0 && t.ask >= t.bid)
@@ -458,17 +657,11 @@ fn markout_records(
                     });
                     (Some(0.5 * t.bid as f64 + 0.5 * t.ask as f64), exit)
                 });
-            out.push(json!({
-                "kind": "markout", "seq": state.sequence,
-                "order_id": order_id, "trade_id": trade_id,
-                "horizon_ms": horizon_ms, "due_ns": due, "reference": reference,
-                "observation_delay_ns": observation_delay_ns,
-                "sampling": "first_eligible_reference_after_fill_commit_and_physical_horizon",
-                "fill_time_lower_ns": filled_lower_ns, "fill_time_upper_ns": filled_ns,
-                "horizon_excess_upper_ns": horizon_excess_upper_ns,
-                "reference_receive_ns": observed_ns, "mark_price_atoms": official_mark,
-                "mid_price_atoms": mid, "exit_bbo_price_atoms": exit,
-                "fill_price": price, "side": side,
+            emit(ExecutionIncrement::Markout(MarkoutIncrement {
+                trade_id, fill_upper_ns: filled_ns, horizon_ms, official: ticker.is_none(),
+                result: MarkoutResult::Observed {
+                    fill_price: price, side, mark_price: official_mark, mid_price: mid, displayed_exit: exit,
+                },
             }));
             false
         });

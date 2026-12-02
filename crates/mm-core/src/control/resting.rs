@@ -43,8 +43,8 @@
 //! - without the inventory continuation (while it is itself being solved)
 //!   the orders are cancelled at the next cut without valuing in-flight fills.
 use super::interval::Interval;
-use super::inventory::{InventoryQuery, InventoryValues, SolverWork, reserve_solver_items};
-use super::kernel::{ARRIVAL_BOUNDARIES_NS, EventTag, InventoryReviewKernel, KernelInput, KernelOrder, StepRow};
+use super::inventory::{InventoryValues, SolverWork, reserve_solver_items};
+use super::kernel::{ARRIVAL_BOUNDARIES_NS, EventTag, InventoryReviewKernel, KernelInput, KernelOrder, ServiceTails, StepRow};
 use super::market::Touch;
 use super::model::CommandOperation;
 use super::reward::{CAPITAL_SECONDS, REQUESTS, ValueVector};
@@ -255,6 +255,7 @@ struct Node {
 /// Values resting states from one decision cut.
 pub(super) struct RestingValuation<'a, 'm> {
     cut: &'a KernelInput<'m>,
+    service_tails: std::sync::Arc<ServiceTails>,
     values: Option<&'a InventoryValues>,
     contract: &'a crate::contracts::Contract,
     levels: Option<&'a DisplayedLevels>,
@@ -267,10 +268,10 @@ pub(super) struct RestingValuation<'a, 'm> {
     /// Cancel confirmation-time points: the age grid and the post-deadline step.
     cancel_grid: Vec<f64>,
     cache: HashMap<(StateKey, Vec<u64>), ValueVector>,
-    /// Expansion in every propagation of this valuation ends here: half of
-    /// the time left at its first propagation. Each propagation expands only
-    /// while its own stopped values and backward pass would still finish by
-    /// then; after it the remaining propagations take stopped values only.
+    /// Inventory differences use the same continuation and common clock
+    /// across every action at this cut. These do not depend on tree expansion.
+    inventory_deltas: HashMap<(i64, i64, [u64; 2]), ValueVector>,
+    /// Expansion deadline within one action's allocation.
     expansion_until: Option<Option<std::time::Instant>>,
 }
 
@@ -279,7 +280,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
     /// continuation is itself being solved) every resting order is cancelled
     /// at the next cut.
     pub(super) fn new(
-        cut: &'a KernelInput<'m>, values: Option<&'a InventoryValues>, contract: &'a crate::contracts::Contract,
+        cut: &'a KernelInput<'m>, service_tails: std::sync::Arc<ServiceTails>,
+        values: Option<&'a InventoryValues>, contract: &'a crate::contracts::Contract,
         levels: Option<&'a DisplayedLevels>, operating_end_ns: u64, fee_rounding_scale: u8, tolerance: f64,
     ) -> Result<Self> {
         if fee_rounding_scale > 18 || !tolerance.is_finite() || tolerance <= 0.0 {
@@ -298,10 +300,40 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             cancel_grid.extend(law.operations[1].iter().map(|point| point.seconds).filter(|seconds| *seconds > 0.0));
         }
         Ok(Self {
-            cut, values, contract, levels, operating_seconds,
+            cut, service_tails, values, contract, levels, operating_seconds,
             fee_quantum: 10_f64.powi(-i32::from(fee_rounding_scale)).next_up(),
-            tolerance, grid, cancel_grid, cache: HashMap::new(), expansion_until: None,
+            tolerance, grid, cancel_grid, cache: HashMap::new(),
+            inventory_deltas: HashMap::new(), expansion_until: None,
         })
+    }
+
+    pub(super) fn begin_action(&mut self) {
+        // The tree bounds depend on the work available to this action.
+        self.cache.clear();
+        self.expansion_until = None;
+    }
+
+    fn inventory_delta(
+        &mut self, origin: i64, target: i64, remaining: Interval, work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
+        let values = self.values.ok_or("resting fill lacks the inventory continuation")?;
+        let key = (origin, target, [remaining.lower.to_bits(), remaining.upper.to_bits()]);
+        work.charge(1)?;
+        if let Some(value) = self.inventory_deltas.get(&key) {
+            return Ok(value.clone());
+        }
+        let value = values.same_cut_difference(origin, target, remaining, work)?;
+        if origin != target {
+            if self.inventory_deltas.len() == self.inventory_deltas.capacity() {
+                reserve_solver_items::<((i64, i64, [u64; 2]), ValueVector)>(
+                    work, self.inventory_deltas.len().max(4),
+                )?;
+                self.inventory_deltas.try_reserve(1)
+                    .map_err(|error| format!("inventory difference cache allocation failed: {error}"))?;
+            }
+            self.inventory_deltas.insert(key, value.clone());
+        }
+        Ok(value)
     }
 
     /// The successor of a cut-level review row, before applying its fills:
@@ -501,34 +533,50 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
     /// flight, with H at the filled inventory. No measured law bounds when a
     /// cancel takes effect, so a fill can come at any time before the
     /// operating end.
-    fn stopped_value(&self, state: &RestingState, work: &mut dyn SolverWork) -> Result<ValueVector> {
+    fn stopped_value(&mut self, state: &RestingState, work: &mut dyn SolverWork) -> Result<ValueVector> {
         let mut value = ValueVector::zero();
         let owed = state.orders.iter().filter(|order| state.cancel_age(&order.key).is_none()).count();
         value.resources[REQUESTS] = Interval::from_integer(owed as i128);
-        let Some(values) = self.values else { return Ok(value) };
-        let mut query = InventoryQuery::new(values);
+        if self.values.is_none() {
+            return Ok(value);
+        }
         let remaining = Interval::new(0.0, (self.operating_seconds - state.elapsed_seconds.lower).max(0.0))?;
-        let before = query.evaluate_with_work((state.inventory_lots, state.inventory_lots), remaining, work)?;
-        // A stopped fill can come at any time before the operating end.
-        let marked = Interval::new(0.0, self.operating_seconds.max(state.elapsed_seconds.upper))?;
-        let mut combinations: Vec<(i64, ValueVector)> = vec![(0, ValueVector::zero())];
+        let mut bid = None;
+        let mut ask = None;
         for order in &state.orders {
-            let mut next = Vec::new();
-            for (signed, reward) in &combinations {
-                for lots in 0..=order.remaining_lots {
-                    work.charge(1)?;
-                    next.push((signed + i64::from(order.side) * lots, reward.add(&self.fill_reward(order, lots, marked)?)?));
+            let side = if order.side > 0 { &mut bid } else { &mut ask };
+            if side.replace(order).is_some() {
+                return Err("stopped resting state contains multiple orders on one side".into());
+            }
+        }
+        let bid_lots = bid.map_or(0, |order| order.remaining_lots);
+        let ask_lots = ask.map_or(0, |order| order.remaining_lots);
+        // With no proven fill time or conditional price law, retain the
+        // valuation scenario for every possible fill through operating end.
+        let bid_reward = bid.map(|order| self.fill_reward(order, 1, self.cut.mark_support_ticks)).transpose()?;
+        let ask_reward = ask.map(|order| self.fill_reward(order, 1, self.cut.mark_support_ticks)).transpose()?;
+        let mut hull: Option<ValueVector> = None;
+        for signed in -ask_lots..=bid_lots {
+            work.charge(1)?;
+            let inventory = state.inventory_lots.checked_add(signed).ok_or("resting inventory overflow")?;
+            let delta = self.inventory_delta(state.inventory_lots, inventory, remaining, work)?;
+            // For fixed bid_fill - ask_fill, every component of each
+            // per-lot reward scales affinely with ask_fill.
+            let first_ask = (-signed).max(0);
+            let last_ask = ask_lots.min(bid_lots.saturating_sub(signed));
+            for ask_fill in [first_ask, last_ask] {
+                let mut total = delta.clone();
+                if let Some(reward) = &bid_reward {
+                    total = total.add(&reward.scale(Interval::from_integer(i128::from(signed + ask_fill)))?)?;
+                }
+                if let Some(reward) = &ask_reward {
+                    total = total.add(&reward.scale(Interval::from_integer(i128::from(ask_fill)))?)?;
+                }
+                hull = Some(match hull { Some(prior) => prior.hull(&total)?, None => total });
+                if first_ask == last_ask {
+                    break;
                 }
             }
-            combinations = next;
-        }
-        let mut hull: Option<ValueVector> = None;
-        for (signed, reward) in combinations {
-            let inventory = state.inventory_lots.checked_add(signed).ok_or("resting inventory overflow")?;
-            let after = if signed == 0 { before.clone() }
-                else { query.evaluate_with_work((inventory, inventory), remaining, work)? };
-            let total = reward.add(&after.sub(&before)?)?;
-            hull = Some(match hull { Some(prior) => prior.hull(&total)?, None => total });
         }
         value.add(&hull.ok_or("stopped resting state has no fill outcome")?)
     }
@@ -565,7 +613,10 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
 
     fn cache_key(state: &RestingState) -> (StateKey, Vec<u64>) {
         let mut bits: Vec<u64> = state.orders.iter()
-            .flat_map(|order| [order.ahead_lots.lower.to_bits(), order.ahead_lots.upper.to_bits()])
+            .flat_map(|order| [
+                order.key.id, order.key.generation,
+                order.ahead_lots.lower.to_bits(), order.ahead_lots.upper.to_bits(),
+            ])
             .collect();
         bits.extend(state.memory_h.iter().flatten().map(|value| value.to_bits()));
         bits.extend(state.memory_error_by_decay.iter().map(|value| value.to_bits()));
@@ -736,7 +787,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
     }
 
     /// The branches of one state, or the value where expansion stops.
-    fn expand(&self, state: &RestingState, reach: f64, work: &mut dyn SolverWork) -> Result<Expansion> {
+    fn expand(&mut self, state: &RestingState, reach: f64, work: &mut dyn SolverWork) -> Result<Expansion> {
         if state.orders.is_empty() {
             return Ok(Expansion::Terminal(ValueVector::zero()));
         }
@@ -788,13 +839,14 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             requests: 0.0,
             ..self.cut.clone()
         };
-        let mut kernel = InventoryReviewKernel::new(&input, work)?;
+        let mut kernel = InventoryReviewKernel::with_service_tails(
+            &input, std::sync::Arc::clone(&self.service_tails), work,
+        )?;
         record(|stats| stats.kernels = stats.kernels.saturating_add(1));
         let rows = kernel.structural_rows(&input, earliest, work)?;
         let lots = state.orders.iter().map(|order| order.remaining_lots.unsigned_abs()).sum::<u64>();
         let price = state.orders.iter().map(|order| order.price_ticks).max().unwrap_or(0);
         let margin = super::kernel::gross_capital_money(self.contract, self.cut.mark_support_ticks, price, lots)?;
-        let mut query = self.values.map(InventoryQuery::new);
         let mut branches = Vec::with_capacity(rows.len());
         reserve_solver_items::<Branch>(work, rows.len())?;
         for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
@@ -839,20 +891,25 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         }
                         None => 1.0,
                     };
-                    let tails = (1..=order.remaining_lots).map(|lots| kernel.structural_tail(channel, order.ahead_lots, lots))
-                        .collect::<Result<Vec<_>>>()?;
-                    let mut monotone: Vec<Interval> = Vec::with_capacity(tails.len());
-                    for tail in tails {
-                        let upper = monotone.last().map_or(tail.upper, |previous| tail.upper.min(previous.upper));
-                        let upper = Interval::point(upper).mul(Interval::point(live))?.probability()?.upper;
-                        let lower = if live < 1.0 { 0.0 } else { tail.lower.min(upper) };
-                        monotone.push(Interval::new(lower, upper)?);
-                    }
-                    reserve_solver_items::<(Interval, ValueVector, Option<RestingState>)>(work, monotone.len() + 1)?;
+                    let maximum = usize::try_from(row.executable_lots(order, &input.touch))
+                        .map_err(|_| "resting fill quantity overflow")?;
+                    let shared = kernel.structural_tails(channel, order, maximum, work)?;
+                    let tails = shared.read().map_err(|_| "FIFO tail cache is poisoned")?;
+                    let tail = |lots: usize| -> Interval {
+                        if lots == 0 {
+                            return Interval::point(1.0);
+                        }
+                        if lots > maximum {
+                            return Interval::point(0.0);
+                        }
+                        let tail = tails[lots - 1];
+                        Interval { lower: if live == 1.0 { tail.lower } else { 0.0 }, upper: tail.upper.min(live) }
+                    };
+                    reserve_solver_items::<(Interval, ValueVector, Option<RestingState>)>(work, maximum + 1)?;
                     for lots in 0..=order.remaining_lots {
                         work.charge(1)?;
-                        let at_least = if lots == 0 { Interval::point(1.0) } else { monotone[lots as usize - 1] };
-                        let more = monotone.get(lots as usize).copied().unwrap_or(Interval::point(0.0));
+                        let at_least = tail(lots as usize);
+                        let more = tail(lots as usize + 1);
                         let probability = Interval::new(
                             (at_least.lower - more.upper).max(0.0),
                             (at_least.upper - more.lower).min(1.0).max(0.0),
@@ -874,14 +931,14 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         let kept: Vec<OrderKey> = successor.orders.iter().map(|peer| peer.key.clone()).collect();
                         successor.cancels.retain(|cancel| kept.contains(&cancel.key));
                         self.reprice_queue(&mut successor);
-                        let mut reward = base.add(&self.fill_reward(order, lots, successor.elapsed_seconds)?)?;
+                        let mut reward = base.add(&self.fill_reward(order, lots, input.mark_support_ticks)?)?;
                         if lots > 0 {
-                            let query = query.as_mut().ok_or("resting fill lacks the inventory continuation")?;
                             let remaining = Interval::point(self.operating_seconds).sub(successor.elapsed_seconds)?;
                             let remaining = Interval::new(remaining.lower.max(0.0), remaining.upper.max(0.0))?;
-                            let after = query.evaluate_with_work((successor.inventory_lots, successor.inventory_lots), remaining, work)?;
-                            let before = query.evaluate_with_work((state.inventory_lots, state.inventory_lots), remaining, work)?;
-                            reward = reward.add(&after.sub(&before)?)?;
+                            let delta = self.inventory_delta(
+                                state.inventory_lots, successor.inventory_lots, remaining, work,
+                            )?;
+                            reward = reward.add(&delta)?;
                         }
                         outcomes.extend(self.settle_cancels(successor, probability, reward)?);
                     }
@@ -953,62 +1010,15 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Ok(outcomes)
     }
 
-    /// Expected Mark at a marking time `elapsed` after the cut: the cut Mark
-    /// plus the expected change. The Official Mark law bounds the change's
-    /// second moment over that time, so |E[M′ − M]| ≤ sqrt(E[dM²])
-    /// (Cauchy–Schwarz); with drift evidence it also lies in the drift
-    /// interval over that time (§3.4: α(u) with its uncertainty). As for the
-    /// inventory review rows these are the law's estimates, not pathwise
-    /// bounds. Without a usable law the whole Mark support applies.
-    fn expected_mark(&self, elapsed: Interval) -> Interval {
-        let support = self.cut.mark_support_ticks;
-        let estimate = (|| -> Result<Interval> {
-            let second = self.cut.mark_variation.for_review(elapsed)?;
-            if !(second.upper.is_finite() && second.upper >= 0.0) {
-                return Err("unbounded Official Mark second moment".into());
-            }
-            let mean = Interval::point(second.upper).sqrt()?.upper;
-            let mut change = Interval::new(-mean, mean)?;
-            if let Some(drift) = self.cut.mark_variation.drift_ticks_per_second {
-                let expected = drift.mul(elapsed)?;
-                if let Ok(narrowed) = change.clamp(expected.lower, expected.upper) {
-                    change = narrowed;
-                }
-            }
-            // The integer cut Mark is the Official Mark rounded down to a tick.
-            let mark = Interval::from_integer(i128::from(self.cut.touch.mark_ticks))
-                .hull(Interval::from_integer(i128::from(self.cut.touch.mark_ticks) + 1));
-            mark.add(change)?.clamp(support.lower, support.upper)
-        })();
-        estimate.unwrap_or(support)
-    }
-
-    /// Expected Mark at the marking of a fill of a resting order of `side`:
-    /// the cut Mark plus the Official Mark change measured after public
-    /// trades that fill that side (E[ΔM | fill], adverse selection
-    /// included). Without that evidence, the unconditional expected Mark.
-    fn fill_mark(&self, side: i8, elapsed: Interval) -> Interval {
-        let support = self.cut.mark_support_ticks;
-        let Some(markout) = self.cut.mark_variation.fill_markout(side, elapsed) else {
-            return self.expected_mark(elapsed);
-        };
-        let mark = Interval::from_integer(i128::from(self.cut.touch.mark_ticks))
-            .hull(Interval::from_integer(i128::from(self.cut.touch.mark_ticks) + 1));
-        mark.add(markout).and_then(|value| value.clamp(support.lower, support.upper))
-            .unwrap_or_else(|_| self.expected_mark(elapsed))
-    }
-
-    /// Fill of `lots` relative to marking them at the Mark expected
-    /// `elapsed` after the cut, inside the model's Mark support:
-    /// side × lots × (E[M′] − p) less Maker fees.
-    fn fill_reward(&self, order: &KernelOrder, lots: i64, elapsed: Interval) -> Result<ValueVector> {
+    /// Signed execution-to-Mark payoff, with fees and per-lot rounding.
+    fn fill_reward(&self, order: &KernelOrder, lots: i64, mark: Interval) -> Result<ValueVector> {
         let mut reward = ValueVector::zero();
         if lots == 0 {
             return Ok(reward);
         }
         let quantity = Interval::from_integer(i128::from(lots));
         let price = Interval::from_integer(i128::from(order.price_ticks));
-        let edge = self.fill_mark(order.side, elapsed).sub(price)?.scale(f64::from(order.side))?;
+        let edge = mark.sub(price)?.scale(f64::from(order.side))?;
         let notional = quantity.mul(price)?.scale(self.cut.money_per_lot_tick)?;
         let slack = quantity.scale(self.fee_quantum)?.upper;
         reward.maker_notional = notional;

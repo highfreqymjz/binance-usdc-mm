@@ -16,6 +16,8 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
@@ -948,7 +950,10 @@ impl Default for GroupCommit {
 }
 pub struct Journal {
     file: Option<Box<dyn DurableWrite>>,
+    flush_worker: Option<FlushWorker>,
     flush: Option<FlushInFlight>,
+    /// Returned by the worker after sync and reused when submitting the next batch.
+    spare_batch: Vec<u8>,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
     hash: [u8; 32],
@@ -990,10 +995,44 @@ pub struct Journal {
 }
 
 type JournalCut = (u64, [u8; 32], u64, u64);
-type FlushResult = (Box<dyn DurableWrite>, Result<()>);
+
+struct FlushBatch {
+    file: Box<dyn DurableWrite>,
+    bytes: Vec<u8>,
+}
+
+struct FlushWorker {
+    submit: SyncSender<FlushBatch>,
+    complete: Receiver<(FlushBatch, Result<()>)>,
+    thread: JoinHandle<()>,
+}
+
+impl FlushWorker {
+    fn start() -> Result<Self> {
+        let (submit, batches) = sync_channel::<FlushBatch>(1);
+        let (completed, complete) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("core-wal-writer".into())
+            .spawn(move || {
+                while let Ok(mut batch) = batches.recv() {
+                    let result = write_batch(batch.file.as_mut(), &batch.bytes);
+                    batch.bytes.clear();
+                    let failed = result.is_err();
+                    if completed.send((batch, result)).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(err)?;
+        Ok(Self { submit, complete, thread })
+    }
+}
+
+fn write_batch(file: &mut dyn DurableWrite, bytes: &[u8]) -> Result<()> {
+    file.write_all(bytes).and_then(|_| file.durable_sync()).map_err(err)
+}
 
 struct FlushInFlight {
-    task: std::thread::JoinHandle<FlushResult>,
     cut: JournalCut,
     records: usize,
 }
@@ -1048,7 +1087,9 @@ impl Journal {
         let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
         Self {
             file: Some(file),
+            flush_worker: None,
             flush: None,
+            spare_batch: Vec::new(),
             next,
             hash,
             max_record,
@@ -1450,14 +1491,10 @@ impl Journal {
         self.poisoned = true;
         let result = (|| -> Result<()> {
             let file = self.file.as_mut().ok_or("missing journal file")?;
-            file.write_all(&self.pending).map_err(err)?;
-            file.durable_sync().map_err(err)
+            write_batch(file.as_mut(), &self.pending)
         })();
         if let Err(error) = result {
-            (self.next, self.hash, self.bytes_written, self.active_bytes) = self.durable;
-            self.pending.clear();
-            self.pending_records = 0;
-            self.pending_since = None;
+            self.fail_flush();
             return Err(error);
         }
         self.pending.clear();
@@ -1472,8 +1509,9 @@ impl Journal {
     /// Stage an order attempt, then move its ordered byte prefix to the
     /// durability worker. The caller may stage later facts while it runs.
     pub(crate) fn append_async<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
-        // A per-turn flush of deferred records may still run: wait for it.
-        self.finish_flush(true)?;
+        // An earlier batch can still own the file. Stage behind it and let
+        // the durability poll submit this prefix once the file returns.
+        self.finish_flush(false)?;
         let sequence = self.stage(event, class)?;
         self.flush_pending_async()?;
         Ok(sequence)
@@ -1484,34 +1522,41 @@ impl Journal {
         if self.flush.is_some() || self.pending_records == 0 {
             return Ok(());
         }
-        let mut file = self.file.take().ok_or("missing journal file")?;
-        let bytes = std::mem::take(&mut self.pending);
-        let records = std::mem::take(&mut self.pending_records);
-        self.pending_since = None;
-        let task = std::thread::Builder::new()
-            .name("core-wal-flush".into())
-            .spawn(move || {
-                let result = file.write_all(&bytes).and_then(|_| file.durable_sync()).map_err(err);
-                (file, result)
-            });
-        match task {
-            Ok(task) => {
-                self.flush = Some(FlushInFlight {
-                    task,
-                    cut: (self.next, self.hash, self.bytes_written, self.active_bytes),
-                    records,
-                });
-                Ok(())
-            }
-            Err(reason) => {
-                self.fail_flush();
-                Err(err(reason))
+        if self.flush_worker.is_none() {
+            match FlushWorker::start() {
+                Ok(worker) => self.flush_worker = Some(worker),
+                Err(reason) => {
+                    self.fail_flush();
+                    return Err(reason);
+                }
             }
         }
+        let worker = self.flush_worker.as_ref().ok_or("missing journal flush worker")?;
+        let file = self.file.take().ok_or("missing journal file")?;
+        std::mem::swap(&mut self.pending, &mut self.spare_batch);
+        let bytes = std::mem::take(&mut self.spare_batch);
+        let records = std::mem::take(&mut self.pending_records);
+        self.pending_since = None;
+        if let Err(failed) = worker.submit.try_send(FlushBatch { file, bytes }) {
+            let batch = match failed {
+                TrySendError::Full(batch) | TrySendError::Disconnected(batch) => batch,
+            };
+            self.file = Some(batch.file);
+            self.fail_flush();
+            return Err("journal flush worker did not accept the ordered batch".into());
+        }
+        self.flush = Some(FlushInFlight {
+            cut: (self.next, self.hash, self.bytes_written, self.active_bytes),
+            records,
+        });
+        Ok(())
     }
 
     pub(crate) fn sequence_durable(&mut self, sequence: u64) -> Result<bool> {
         self.finish_flush(false)?;
+        if sequence >= self.durable.0 && sequence < self.next {
+            self.flush_pending_async()?;
+        }
         Ok(sequence < self.durable.0)
     }
 
@@ -1524,21 +1569,32 @@ impl Journal {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
-        if !self.flush.as_ref().is_some_and(|flush| wait || flush.task.is_finished()) {
+        if self.flush.is_none() {
             return Ok(());
         }
+        let worker = self.flush_worker.as_ref().ok_or("missing journal flush worker")?;
+        let completion = if wait {
+            worker.complete.recv().map_err(|_| ())
+        } else {
+            match worker.complete.try_recv() {
+                Ok(completed) => Ok(completed),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => Err(()),
+            }
+        };
         let flush = self.flush.take().ok_or("missing journal flush")?;
-        match flush.task.join() {
-            Ok((file, result)) => {
-                self.file = Some(file);
+        match completion {
+            Ok((batch, result)) => {
+                self.file = Some(batch.file);
+                self.spare_batch = batch.bytes;
                 if let Err(reason) = result {
                     self.fail_flush();
                     return Err(reason);
                 }
             }
-            Err(_) => {
+            Err(()) => {
                 self.fail_flush();
-                return Err("journal flush worker panicked".into());
+                return Err("journal flush worker ended without a durability result".into());
             }
         }
         self.durable = flush.cut;
@@ -1810,6 +1866,11 @@ impl Drop for Journal {
     fn drop(&mut self) {
         if !self.poisoned && self.pending_records() > 0 {
             let _ = self.commit();
+        }
+        if let Some(FlushWorker { submit, complete, thread }) = self.flush_worker.take() {
+            drop(submit);
+            drop(complete);
+            let _ = thread.join();
         }
     }
 }

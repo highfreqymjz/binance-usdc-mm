@@ -9,6 +9,7 @@ use super::*;
 use crate::daemon::ConfigFile;
 use mm_core::{
     control::{
+        fill::FillMoments,
         interval::Interval,
         model::{
             ExecutionEvidence, ExecutionLaw,
@@ -17,13 +18,17 @@ use mm_core::{
             Model, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
+        select::CommandForecastContext,
         snapshot::{ControlSnapshot, SNAPSHOT_SCHEMA_VERSION},
     },
-    joint::controller::fingerprint,
+    engine::{CommandStatus, ReceiptOutcome},
+    input::PublicStream,
+    joint::{control::Action, controller::fingerprint},
+    learning::{ExecutionIncrement, MakerAggregateService, MakerAggregateSummary, MarkoutIncrement, MarkoutResult},
     risk::OperatingAuthorization,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -207,30 +212,488 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     samples.push_back(sample);
 }
 
-/// Enclose each operation's confirmation-time distribution by its empirical
-/// CDF at order statistics of the confirmed samples and a uniform DKW band
-/// P(sup |F_n - F| > e) <= 2 exp(-2 n e^2). The band uses the same anytime
-/// coverage threshold as the touch laws, which bounds ln(2 / miss) for every
-/// sample count at once. Points finer than the band carry no information, so
-/// about 1/e order statistics are kept, evenly spaced in confirmed rank.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum DecisionCommandOutcome {
+    Unresolved { receipt_seconds: Option<f64> },
+    Accepted { confirmation_seconds: Option<f64> },
+    Rejected,
+    Terminated,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AttemptedCommandForecast {
+    source_sequence: u64,
+    source_ns: u64,
+    attempted_ns: u64,
+    attempt_through: Watermark,
+    certificate: mm_core::engine::DecisionCertificate,
+    context: CommandForecastContext,
+    predicted: FillMoments,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_review: Option<CommandPublicReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    booked_atoms_at_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_clock: Option<mm_core::input::AuthorityObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    realized: Option<CommandReviewLabel>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CommandReviewLabel {
+    through: Watermark,
+    fill_lots: i64,
+    mark_change_atoms: Option<i128>,
+    ledger_trade_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second_ledger_trade_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filled_generation: Option<u64>,
+    fee_atoms: i128,
+    fee_residual: i128,
+}
+
+impl CommandReviewLabel {
+    fn validate_booked_fills(&self, forecast: &AttemptedCommandForecast, state: &State) -> Result<()> {
+        let first = self.ledger_trade_id;
+        let second = self.second_ledger_trade_id;
+        if (second.is_some() && (first.is_none() || first == second))
+            || (self.fill_lots > 0) != first.is_some()
+            || self.fill_lots < 0
+        {
+            return Err("command review label has invalid ledger trade identities".into());
+        }
+        let mut booked = (0_i64, 0_i128, 0_i128);
+        if first.is_some() {
+            let order = forecast.context.requested.as_ref().into_iter().chain(forecast.context.previous.as_ref())
+                .find(|order| self.filled_generation.is_none_or(|generation| order.key.generation == generation))
+                .ok_or("command review label has no matching order generation")?;
+            let arrival = if self.filled_generation.is_some() {
+                let Some(CommandPublicReview::Arrival {
+                    event: mm_core::control::kernel::EventTag::AggregateTrade { aggressor },
+                    aggregate: Some(aggregate), transaction_ms: Some(transaction_ms), mark: Some(mark), ..
+                }) = forecast.public_review.as_ref() else {
+                    return Err("command review fill has no aggregate or Official Mark endpoint".into());
+                };
+                let source = forecast.context.source_mark_atoms.ok_or("command review fill has no source Mark")?;
+                if *aggressor != aggregate.side || self.mark_change_atoms != Some(i128::from(mark.price_atoms) - i128::from(source)) {
+                    return Err("command review fill conflicts with its public endpoint".into());
+                }
+                Some((aggregate, *transaction_ms))
+            } else {
+                None
+            };
+            let mut previous_native_id = None;
+            for id in [first, second].into_iter().flatten() {
+                let trade = state.ledger.lookup_trade(id)?.ok_or("command review trade is absent from the ledger")?;
+                let native_id = trade.native_trade_id.ok_or("command review trade has no native ID")?;
+                if trade.managed_order_id != Some(order.key.id) || trade.side != i64::from(order.side)
+                    || trade.maker != Some(true)
+                    || (self.filled_generation.is_some()
+                        && order.price_ticks.checked_mul(forecast.context.tick_atoms) != Some(trade.price))
+                {
+                    return Err("command review trade conflicts with the ledger".into());
+                }
+                if let Some((aggregate, transaction_ms)) = arrival
+                    && (aggregate.trade_ids.is_none_or(|(first, last)| native_id != first && native_id != last)
+                        || trade.price != aggregate.price || trade.side != -i64::from(aggregate.side)
+                        || trade.execution_ms.is_none_or(|execution_ms| execution_ms > transaction_ms)
+                        || previous_native_id == Some(native_id))
+                {
+                    return Err("command review trade conflicts with the recorded aggregate".into());
+                }
+                previous_native_id = Some(native_id);
+                booked.0 = booked.0.checked_add(trade.quantity).ok_or("command review fill overflow")?;
+                booked.1 = booked.1.checked_add(trade.fee.ok_or("command review trade has no fee")?)
+                    .ok_or("command review fee overflow")?;
+                booked.2 = booked.2.checked_add(trade.fee_residual).ok_or("command review fee residual overflow")?;
+            }
+            if arrival.is_some_and(|(aggregate, _)| booked.0 > aggregate.normal_quantity.unwrap_or(aggregate.quantity)) {
+                return Err("command review fill exceeds the public aggregate".into());
+            }
+        }
+        if self.fill_lots.checked_mul(forecast.context.lot_atoms) != Some(booked.0)
+            || self.fee_atoms != booked.1 || self.fee_residual != booked.2
+        {
+            return Err("command review quantity or fee conflicts with the ledger".into());
+        }
+        Ok(())
+    }
+}
+
+/// Committed evidence for the public stopping rule. Arrival receipts have
+/// their own clock and a different WAL cut from the command attempt.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CommandPublicReview {
+    Pending,
+    Censored,
+    Horizon { confirmed_through: Watermark },
+    Arrival {
+        through: Watermark,
+        receive_ns: u64,
+        mark: Option<mm_core::facts::OfficialMark>,
+        event: mm_core::control::kernel::EventTag,
+        aggregate: Option<mm_core::facts::PublicTrade>,
+        transaction_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_through: Option<Watermark>,
+    },
+}
+
+const REVIEW_PUBLIC_STREAMS: [PublicStream; 4] = [
+    PublicStream::AggregateTrade, PublicStream::BookTicker, PublicStream::Mark, PublicStream::DepthDelta,
+];
+
+fn command_review_crossed(state: &State, endpoint_ns: u64) -> bool {
+    REVIEW_PUBLIC_STREAMS.iter().all(|stream| state.public_sources.get(stream.source())
+        .is_some_and(|cursor| !cursor.identified_gap()
+            && cursor.last.as_ref().is_some_and(|last| !last.historical
+                && last.sampled_receive_ns == Some(cursor.last_receive_ns)
+                && cursor.last_receive_ns > endpoint_ns)))
+}
+
+fn command_review_interrupted(before: &State, event: &Event, after: &State) -> bool {
+    matches!(event, Event::Restart | Event::ClockDiscontinuity { .. } | Event::ModelUnavailable { .. })
+        || (before.book.invalid.is_none() && after.book.invalid.is_some())
+        || REVIEW_PUBLIC_STREAMS.iter().any(|stream| {
+            let prior = before.public_sources.get(stream.source());
+            let current = after.public_sources.get(stream.source());
+            prior.map(|cursor| cursor.epoch) != current.map(|cursor| cursor.epoch)
+                || (!prior.is_some_and(|cursor| cursor.identified_gap())
+                    && current.is_some_and(|cursor| cursor.identified_gap()))
+        })
+}
+
+fn command_review_arrival(
+    before: &State, event: &Event, after: &State, sequence: u64, hash: &[u8; 32],
+    maximum_age_ns: u64,
+) -> Option<CommandPublicReview> {
+    use mm_core::{control::kernel::EventTag, input::Fact};
+    let aggregate = after.last_public_trade.as_ref().filter(|trade| before.last_public_trade.as_ref() != Some(*trade));
+    let shift = before.last_ticker.as_ref().zip(after.last_ticker.as_ref())
+        .filter(|(old, new)| old.bid != new.bid || old.ask != new.ask);
+    let (tag, stream) = match (aggregate, shift) {
+        (Some(trade), None) => (EventTag::AggregateTrade { aggressor: trade.side }, PublicStream::AggregateTrade),
+        (None, Some((old, new))) if old.bid != new.bid && old.ask == new.ask =>
+            (EventTag::TouchShift { side: 1, up: new.bid > old.bid }, PublicStream::BookTicker),
+        (None, Some((old, new))) if old.ask != new.ask && old.bid == new.bid =>
+            (EventTag::TouchShift { side: -1, up: new.ask < old.ask }, PublicStream::BookTicker),
+        (None, None) => return None,
+        _ => return Some(CommandPublicReview::Censored),
+    };
+    let (Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) = event else {
+        return Some(CommandPublicReview::Censored);
+    };
+    let observation = frame.facts.iter().find_map(|fact| match fact {
+        Fact::PublicObservation(observation) if observation.stream == stream => Some(observation),
+        _ => None,
+    });
+    let Some(observation) = observation.filter(|observation| {
+        !observation.historical && observation.sampled_receive_ns == Some(frame.receive_ns)
+            && REVIEW_PUBLIC_STREAMS.iter().all(|stream| after.public_sources.get(stream.source())
+                .is_some_and(|cursor| !cursor.identified_gap() && cursor.last_receive_ns <= frame.receive_ns))
+    }) else {
+        return Some(CommandPublicReview::Censored);
+    };
+    // The left-limit Mark must already be visible and strictly earlier in
+    // physical time. Leave it missing on ties or stale evidence.
+    let mark = before.official_mark.as_ref()
+        .filter(|mark| mark.receive_ns < frame.receive_ns
+            && frame.receive_ns - mark.receive_ns <= maximum_age_ns)
+        .cloned();
+    Some(CommandPublicReview::Arrival {
+        through: Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) },
+        receive_ns: frame.receive_ns, mark, event: tag,
+        aggregate: aggregate.cloned(), transaction_ms: observation.transaction_ms,
+        confirmed_through: None,
+    })
+}
+
+impl AttemptedCommandForecast {
+    fn order_id(&self) -> Option<u64> {
+        self.context.previous.as_ref().or(self.context.requested.as_ref()).map(|quote| quote.key.id)
+    }
+
+    fn confirmed_review(&self) -> Option<&Watermark> {
+        match self.public_review.as_ref()? {
+            CommandPublicReview::Horizon { confirmed_through }
+            | CommandPublicReview::Arrival { confirmed_through: Some(confirmed_through), .. } =>
+                Some(confirmed_through),
+            _ => None,
+        }
+    }
+
+    fn capture(
+        before: &State, intent: &mm_core::engine::Intent, sequence: u64, hash: &[u8; 32],
+    ) -> Option<Self> {
+        let record = before.last_decision.as_deref()?;
+        let certificate = intent.decision_certificate.as_ref()?;
+        let attempted_ns = intent.attempted_ns?;
+        let [command] = record.plan.commands.as_slice() else { return None };
+        let selected = record.decision.chosen()?;
+        let context = selected.command_forecast_context.as_ref()?;
+        let predicted = selected.command_fill_forecast?;
+        if record.certificate.as_ref() != Some(certificate) || command != &intent.command
+            || context.deadline_ns != record.decision.review_ns
+            || attempted_ns < record.decision.now_ns || attempted_ns >= context.deadline_ns
+        {
+            return None;
+        }
+        Some(Self {
+            source_sequence: record.sequence,
+            source_ns: record.decision.now_ns,
+            attempted_ns,
+            attempt_through: Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) },
+            certificate: certificate.clone(),
+            context: context.clone(),
+            predicted,
+            public_review: None,
+            booked_atoms_at_attempt: if let Some(previous) = &context.previous {
+                let order = before.orders.get(&previous.key.id)?;
+                // A prepared Amend may already carry the new local generation.
+                // Its booked cumulative amount is still the old order's amount.
+                previous.total_lots.checked_sub(previous.remaining_lots)
+                    .and_then(|filled| filled.checked_mul(context.lot_atoms))
+                    .filter(|&filled| filled == order.order.filled)
+            } else {
+                Some(0)
+            },
+            attempt_clock: before.authority_sources.get("/fapi/v1/time")
+                .filter(|_| !before.authority_faults.contains_key("/fapi/v1/time")).cloned(),
+            realized: None,
+        })
+    }
+
+    fn realized_at(
+        &self, command_id: u64, state: &State, service: &MakerAggregateService, through: &Watermark,
+    ) -> Option<CommandReviewLabel> {
+        use mm_core::control::kernel::EventTag;
+        let confirmed = self.confirmed_review()?;
+        let arrival = match self.public_review.as_ref()? {
+            CommandPublicReview::Arrival { mark, event, aggregate, transaction_ms, receive_ns, .. } =>
+                Some((mark.as_ref(), *event, aggregate.as_ref(), *transaction_ms, *receive_ns)),
+            _ => None,
+        };
+        if through.sequence < confirmed.sequence {
+            return None;
+        }
+        let intent = state.commands.get(&command_id)?;
+        let receipt = intent.receipt.as_ref()?;
+        let previous = self.context.previous.as_ref();
+        let requested = self.context.requested.as_ref();
+        let (terminal_quote, effective_ms, is_post) = match (&intent.command.action, receipt.outcome) {
+            (Action::Post { key, .. }, _) => {
+                let quote = requested.filter(|quote| &quote.key == key)?;
+                (quote, receipt.effective_ms, true)
+            }
+            (Action::Cancel { key }, _) => {
+                let quote = previous.filter(|quote| &quote.key == key)?;
+                (quote, None, false)
+            }
+            (Action::Amend { key, new_generation, .. }, ReceiptOutcome::Accepted) => {
+                previous.filter(|quote| &quote.key == key)?;
+                let quote = requested.filter(|quote| quote.key.id == key.id
+                    && quote.key.generation == *new_generation)?;
+                (quote, Some(receipt.effective_ms?), false)
+            }
+            (Action::Amend { key, .. }, _) => {
+                let quote = previous.filter(|quote| &quote.key == key)?;
+                (quote, None, false)
+            }
+            _ => return None,
+        };
+        let order_key = &terminal_quote.key;
+        // Explicit rejection of a new Post means there was no venue order.
+        let rejected_post = matches!(&intent.command.action, Action::Post { .. })
+            && intent.status == CommandStatus::Rejected && receipt.outcome == ReceiptOutcome::Rejected
+            && receipt.filled == 0;
+        let mark_change_atoms = arrival.and_then(|(mark, ..)| {
+            Some(i128::from(mark?.price_atoms) - i128::from(self.context.source_mark_atoms?))
+        });
+        let mut label = CommandReviewLabel {
+            through: through.clone(), fill_lots: 0, mark_change_atoms,
+            ledger_trade_id: None, second_ledger_trade_id: None, filled_generation: None,
+            fee_atoms: 0, fee_residual: 0,
+        };
+        if rejected_post {
+            return Some(label);
+        }
+        let order = state.orders.get(&order_key.id)?;
+        if !order.order.terminal || order.order.pending != mm_core::orders::Pending::None
+            || order.reduce_only || order.generation != order_key.generation
+        {
+            return None;
+        }
+        let terminal = state.terminal_report(order_key.id).ok()??;
+        if &terminal.order != order_key || terminal.total != order.order.total
+            || terminal.filled != order.order.filled
+        {
+            return None;
+        }
+        let booked_at_attempt = self.booked_atoms_at_attempt?;
+        // Zero across the entire remaining order lifetime proves zero at
+        // either public endpoint, independently of the terminal receipt time.
+        if terminal.filled == booked_at_attempt {
+            return Some(label);
+        }
+        let incremental_atoms = terminal.filled.checked_sub(booked_at_attempt)?;
+        if incremental_atoms <= 0 || self.context.lot_atoms <= 0 || mark_change_atoms.is_none()
+            || (is_post && receipt.outcome != ReceiptOutcome::Accepted)
+        {
+            return None;
+        }
+        let (_, EventTag::AggregateTrade { .. }, Some(aggregate), Some(transaction_ms), receive_ns) = arrival? else {
+            return None;
+        };
+        let mut quantity_atoms = 0_i64;
+        let mut generation = None;
+        for fill in service.matched_endpoints(aggregate).filter(|fill| fill.order_id == order_key.id) {
+            let trade = state.ledger.recorded_trade(fill.ledger_trade_id)?;
+            let execution_ms = trade.execution_ms?;
+            let fill_generation = fill.generation?;
+            if trade.native_trade_id != Some(fill.native_id) || execution_ms > transaction_ms
+                || generation.is_some_and(|first| first != fill_generation)
+            {
+                return None;
+            }
+            let after_effect = match (is_post, effective_ms) {
+                (true, Some(entry)) if execution_ms >= entry => true,
+                (true, _) => return None,
+                (false, Some(amended_at)) if execution_ms != amended_at => execution_ms > amended_at,
+                (false, Some(_)) => return None,
+                (false, None) => false,
+            };
+            let quote = if after_effect { requested? } else { previous? };
+            if fill_generation != quote.key.generation
+                || trade.price != quote.price_ticks.checked_mul(self.context.tick_atoms)?
+            {
+                return None;
+            }
+            if !is_post {
+                // A resting order can have a delayed fill from before the
+                // source cut. The aggregate's receive time alone cannot date it.
+                let (lower, _) = self.attempt_clock.as_ref()?
+                    .exchange_transaction_time_range(execution_ms, receive_ns)?;
+                if lower <= self.source_ns {
+                    return None;
+                }
+            }
+            generation = Some(fill_generation);
+            quantity_atoms = quantity_atoms.checked_add(fill.quantity_atoms)?;
+            label.fee_atoms = label.fee_atoms.checked_add(trade.fee?)?;
+            label.fee_residual = label.fee_residual.checked_add(trade.fee_residual)?;
+            if label.ledger_trade_id.is_none() {
+                label.ledger_trade_id = Some(trade.id);
+            } else {
+                label.second_ledger_trade_id = Some(trade.id);
+            }
+        }
+        // The terminal report must account for the full increase. Interior
+        // native IDs and fills of multiple generations remain unlabelled.
+        if quantity_atoms != incremental_atoms
+            || quantity_atoms > aggregate.normal_quantity.unwrap_or(aggregate.quantity)
+            || quantity_atoms % self.context.lot_atoms != 0
+        {
+            return None;
+        }
+        label.filled_generation = generation;
+        label.fill_lots = quantity_atoms / self.context.lot_atoms;
+        Some(label)
+    }
+}
+
+/// A bounded window indexed at durable attempt time. Receipt arrival order
+/// never determines which attempts belong to the window.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct DecisionCommandAttempts {
+    order: VecDeque<u64>,
+    outcomes: BTreeMap<u64, DecisionCommandOutcome>,
+    evicted: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attempted_forecasts: BTreeMap<u64, Arc<AttemptedCommandForecast>>,
+}
+
+impl DecisionCommandAttempts {
+    fn begin(&mut self, id: u64) -> Option<(u64, Option<u64>)> {
+        if self.outcomes.contains_key(&id) {
+            return None;
+        }
+        let mut evicted = None;
+        if self.order.len() >= MAX_FILL_OUTCOMES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.outcomes.remove(&oldest);
+            let order_id = self.attempted_forecasts.remove(&oldest).and_then(|forecast| forecast.order_id());
+            self.evicted = self.evicted.saturating_add(1);
+            evicted = Some((oldest, order_id));
+        }
+        self.order.push_back(id);
+        self.outcomes.insert(id, DecisionCommandOutcome::Unresolved { receipt_seconds: None });
+        evicted
+    }
+
+    fn band(&self) -> Result<f64> {
+        let total = self.outcomes.len() as u64;
+        if total == 0 {
+            return Ok(1.0);
+        }
+        let start = i128::from(self.evicted);
+        // Spend the command-family error over three CDFs, two terminal
+        // shares, two tails, and every window start and length. Each
+        // index uses the telescoping weight 1 / ((i + 1)(i + 2)).
+        let threshold = touch_log_threshold(total)?
+            .add(Interval::point(10.0 / 8.0).ln()?)?
+            .add(Interval::from_integer(start + 1).ln()?)?
+            .add(Interval::from_integer(start + 2).ln()?)?;
+        Ok(threshold.div_positive(Interval::from_integer(i128::from(total)).scale(2.0)?)?
+            .sqrt()?.upper)
+    }
+
+    fn share(&self, complete: usize, censored: usize, band: f64) -> Result<Interval> {
+        if self.outcomes.is_empty() {
+            return Interval::new(0.0, 1.0);
+        }
+        let counts = Interval::new(
+            Interval::from_integer(complete as i128).lower,
+            Interval::from_integer((complete + censored) as i128).upper,
+        )?;
+        counts.div_positive(Interval::from_integer(self.outcomes.len() as i128))?
+            .add(Interval::new(-band, band)?)?.probability()
+    }
+
+    fn terminal_share(&self, outcome: fn(&DecisionCommandOutcome) -> bool) -> Result<Interval> {
+        let complete = self.outcomes.values().filter(|status| outcome(status)).count();
+        let censored = self.outcomes.values()
+            .filter(|status| matches!(status, DecisionCommandOutcome::Unresolved { .. })).count();
+        self.share(complete, censored, self.band()?)
+    }
+}
+
+/// Bound the complete-data empirical CDF before applying a uniform band.
+/// Unresolved and untimed observations can contribute to the upper end only.
 fn confirmation_latency_law(
-    samples: &[VecDeque<(Option<f64>, bool)>; 3],
+    samples: &[DecisionCommandAttempts; 3],
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
     let mut law = ConfirmationLatencyLaw::default();
-    let amends = &samples[2];
-    let terminated = amends.iter().filter(|(_, terminated)| *terminated).count();
-    law.amend_termination = Some(binomial_fraction(terminated as u64, amends.len() as u64)?);
+    law.amend_termination = Some(samples[2].terminal_share(
+        |status| matches!(status, DecisionCommandOutcome::Terminated),
+    )?);
     for (operation, observations) in samples.iter().enumerate() {
-        let total = observations.len();
-        let mut confirmed: Vec<f64> = observations.iter().filter_map(|(seconds, _)| *seconds)
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0).collect();
-        if total == 0 || confirmed.is_empty() {
+        use DecisionCommandOutcome::{Accepted, Unresolved};
+        let mut confirmed: Vec<f64> = observations.outcomes.values().filter_map(|status| match status {
+            Accepted { confirmation_seconds } => *confirmation_seconds,
+            _ => None,
+        }).collect();
+        if confirmed.is_empty() {
             continue;
         }
+        let censored = observations.outcomes.values().filter(|status| {
+            matches!(status, Unresolved { .. } | Accepted { confirmation_seconds: None })
+        }).count();
         confirmed.sort_by(f64::total_cmp);
-        let n = Interval::from_integer(total as i128);
-        let band = touch_log_threshold(total as u64)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
+        let band = observations.band()?;
         let levels = (1.0 / band).ceil().min(confirmed.len() as f64).max(1.0) as usize;
         let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(levels);
         for level in 1..=levels {
@@ -240,10 +703,9 @@ fn confirmation_latency_law(
                 continue;
             }
             let at_or_below = confirmed.partition_point(|sample| *sample <= seconds);
-            let cdf = Interval::from_integer(at_or_below as i128).div_positive(n)?;
             points.push(ConfirmationLatencyPoint {
                 seconds,
-                confirmed: cdf.add(Interval::new(-band, band)?)?.probability()?,
+                confirmed: observations.share(at_or_below, censored, band)?,
             });
         }
         law.operations[operation] = points;
@@ -271,23 +733,23 @@ struct CommandEffectObservations {
 }
 
 impl CommandEffectObservations {
-    fn consume(&mut self, status: &str, record: &serde_json::Value) {
-        if status == "Rejected" {
+    fn consume(
+        &mut self, id: u64, status: CommandStatus, outcome: Option<ReceiptOutcome>,
+        bound: Option<[u64; 2]>,
+    ) {
+        if status == CommandStatus::Rejected {
             self.rejected = self.rejected.saturating_add(1);
             return;
         }
-        let samples = match record["receipt"]["outcome"].as_str() {
-            Some("accepted") => &mut self.accepted_by_command,
-            Some("amend_cancelled") => &mut self.terminated_by_command,
+        let samples = match outcome {
+            Some(ReceiptOutcome::Accepted) => &mut self.accepted_by_command,
+            Some(ReceiptOutcome::AmendCancelled) => &mut self.terminated_by_command,
             _ => return,
         };
-        let Some(command_id) = record["command_id"].as_u64() else { return };
-        let bound = record["effect_delay_ns"][0].as_u64()
-            .zip(record["effect_delay_ns"][1].as_u64())
-            .filter(|&(lower, upper)| lower <= upper);
-        let sample = samples.entry(command_id).or_default();
-        if let Some((lower, upper)) = bound {
-            *sample = Some([lower, upper]);
+        let bound = bound.filter(|&[lower, upper]| lower <= upper);
+        let sample = samples.entry(id).or_default();
+        if let Some(bound) = bound {
+            *sample = Some(bound);
         }
         while samples.len() > MAX_FILL_OUTCOMES {
             samples.pop_first();
@@ -306,12 +768,22 @@ struct ExecutionStatistics {
     timed_post_confirmations: VecDeque<f64>,
     timed_cancel_confirmations: VecDeque<f64>,
     timed_amend_confirmations: VecDeque<f64>,
-    /// Post, Cancel, Amend decision commands in attempt order: the seconds
-    /// from the decision cut to the received confirmation of an accepted
-    /// command, None for one rejected, abandoned, terminated or untimed;
-    /// and whether the venue terminated the order instead (amend_cancelled).
+    /// Historical completion-ordered samples retained for checkpoint recovery.
+    #[serde(default, rename = "decision_confirmations")]
+    _legacy_decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
+    /// Post, Cancel, Amend, indexed at the durable send attempt.
     #[serde(default)]
-    decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
+    decision_command_attempts: [DecisionCommandAttempts; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_public_review_change: Option<u64>,
+    #[serde(skip)]
+    pending_public_reviews: BTreeSet<(usize, u64)>,
+    #[serde(skip)]
+    // The order index is rebuilt from retained confirmed forecasts, so
+    // unrelated execution increments never visit unresolved labels.
+    pending_command_labels: BTreeMap<u64, BTreeSet<(usize, u64)>>,
+    #[serde(default)]
+    maker_aggregate_service: MakerAggregateService,
     confirmations_without_acquisition_time: u64,
     /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
     command_races: [CommandEffectObservations; 3],
@@ -365,19 +837,21 @@ struct WindowMarkoutSummary {
 }
 
 impl MarkoutWindow {
-    fn observe(&mut self, record: &serde_json::Value) {
-        let Some(trade_id) = record["trade_id"].as_u64() else { return };
-        let Some(fill_upper_ns) = record["fill_time_upper_ns"].as_u64().or(record["filled_ns"].as_u64()) else { return };
-        let Some(horizon_ms) = record["horizon_ms"].as_u64() else { return };
-        let official = record["reference"] == "official";
+    fn observe(&mut self, markout: MarkoutIncrement) {
+        let MarkoutIncrement { trade_id, fill_upper_ns, horizon_ms, official, result } = markout;
+        let (price, displayed_exit, reason) = match result {
+            MarkoutResult::Observed { mark_price, mid_price, displayed_exit, .. } => (
+                if official { mark_price.map(|price| price as f64) } else { mid_price },
+                displayed_exit.map(|price| price as f64),
+                None,
+            ),
+            MarkoutResult::Unavailable(reason) => (None, None, Some(reason.to_owned())),
+        };
         if self.rows.len() >= MAX_FILL_OUTCOMES && let Some(row) = self.rows.pop_front() {
             self.evicted_fill_through_ns = Some(self.evicted_fill_through_ns.unwrap_or(0).max(row.fill_upper_ns));
         }
         self.rows.push_back(WindowMarkout {
-            trade_id, fill_upper_ns, horizon_ms, official,
-            price: record[if official { "mark_price_atoms" } else { "mid_price_atoms" }].as_f64(),
-            displayed_exit: record["exit_bbo_price_atoms"].as_f64(),
-            reason: record["reason"].as_str().map(str::to_owned),
+            trade_id, fill_upper_ns, horizon_ms, official, price, displayed_exit, reason,
         });
     }
 
@@ -446,11 +920,10 @@ struct MarkoutBps {
 }
 
 impl MarkoutBps {
-    fn observe(&mut self, price: Option<f64>, record: &serde_json::Value) -> Option<f64> {
-        let observation = price.zip(record["fill_price"].as_i64())
-            .zip(record["side"].as_i64())
-            .filter(|&((_, fill), side)| fill > 0 && matches!(side, -1 | 1));
-        let Some(((price, fill), side)) = observation else {
+    fn observe(&mut self, price: Option<f64>, execution: Option<(i64, i64)>) -> Option<f64> {
+        let observation = price.zip(execution)
+            .filter(|&(_, (fill, side))| fill > 0 && matches!(side, -1 | 1));
+        let Some((price, (fill, side))) = observation else {
             self.unavailable = self.unavailable.saturating_add(1);
             return None;
         };
@@ -474,6 +947,131 @@ fn markout_fee_bps(contract: &mm_core::contracts::Contract, trade: &mm_core::led
 }
 
 impl ExecutionStatistics {
+    fn observe_command_review(
+        &mut self, before: &State, event: &Event, after: &State, sequence: u64,
+        hash: &[u8; 32], maximum_age_ns: u64, changed_orders: &mut BTreeSet<u64>,
+    ) {
+        self.last_public_review_change.get_or_insert(before.sequence);
+        let interrupted = command_review_interrupted(before, event, after);
+        let observed = if interrupted {
+            Some(CommandPublicReview::Censored)
+        } else {
+            command_review_arrival(before, event, after, sequence, hash, maximum_age_ns)
+        };
+        if observed.is_some() {
+            self.last_public_review_change = Some(after.sequence);
+        }
+        let public_receipt = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+                if REVIEW_PUBLIC_STREAMS.iter().any(|stream| stream.source() == frame.source)
+                    && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
+                => Some(after.public_sources.get(&frame.source)
+                    .and_then(|cursor| cursor.last.as_ref())
+                    .and_then(|observation| observation.sampled_receive_ns)
+                    .unwrap_or(frame.receive_ns).min(frame.receive_ns)),
+            _ => None,
+        };
+        let attempts = &mut self.decision_command_attempts;
+        let pending_labels = &mut self.pending_command_labels;
+        let mut confirmation = None;
+        self.pending_public_reviews.retain(|&(operation, id)| {
+            let Some(forecast) = attempts[operation].attempted_forecasts.get_mut(&id) else {
+                return false;
+            };
+            let mut enqueue_label = |forecast: &AttemptedCommandForecast| {
+                if let Some(order_id) = forecast.order_id() {
+                    pending_labels.entry(order_id).or_default().insert((operation, id));
+                    changed_orders.insert(order_id);
+                }
+            };
+            match forecast.public_review.as_ref() {
+                Some(CommandPublicReview::Pending) => {
+                    let deadline_ns = forecast.context.deadline_ns;
+                    if interrupted || after.clock_ns > deadline_ns.saturating_add(maximum_age_ns) {
+                        Arc::make_mut(forecast).public_review = Some(CommandPublicReview::Censored);
+                        return false;
+                    }
+                    match &observed {
+                        Some(arrival @ CommandPublicReview::Arrival { receive_ns, .. })
+                            if *receive_ns > forecast.attempted_ns && *receive_ns < deadline_ns =>
+                        {
+                            Arc::make_mut(forecast).public_review = Some(arrival.clone());
+                            return true;
+                        }
+                        Some(CommandPublicReview::Arrival { receive_ns, .. }) if *receive_ns > deadline_ns => {}
+                        Some(_) => {
+                            Arc::make_mut(forecast).public_review = Some(CommandPublicReview::Censored);
+                            return false;
+                        }
+                        None => {}
+                    }
+                    if public_receipt.is_none() || !command_review_crossed(after, deadline_ns) {
+                        return true;
+                    }
+                    Arc::make_mut(forecast).public_review = Some(CommandPublicReview::Horizon {
+                        confirmed_through: confirmation.get_or_insert_with(|| Watermark {
+                            sequence, chain_sha256: mm_core::journal::hex(hash),
+                        }).clone(),
+                    });
+                    enqueue_label(forecast);
+                    false
+                }
+                Some(CommandPublicReview::Arrival { receive_ns, confirmed_through: None, .. }) => {
+                    if interrupted
+                        || after.clock_ns > receive_ns.saturating_add(maximum_age_ns)
+                        || public_receipt.is_some_and(|received| received <= *receive_ns)
+                    {
+                        Arc::make_mut(forecast).public_review = Some(CommandPublicReview::Censored);
+                        return false;
+                    }
+                    if public_receipt.is_none() || !command_review_crossed(after, *receive_ns) {
+                        return true;
+                    }
+                    if let Some(CommandPublicReview::Arrival { confirmed_through, .. }) =
+                        Arc::make_mut(forecast).public_review.as_mut()
+                    {
+                        *confirmed_through = Some(confirmation.get_or_insert_with(|| Watermark {
+                            sequence, chain_sha256: mm_core::journal::hex(hash),
+                        }).clone());
+                        enqueue_label(forecast);
+                    }
+                    false
+                }
+                _ => false,
+            }
+        });
+    }
+
+    fn mature_command_labels(
+        &mut self, after: &State, sequence: u64, hash: &[u8; 32], changed_orders: BTreeSet<u64>,
+    ) {
+        let attempts = &mut self.decision_command_attempts;
+        let service = &self.maker_aggregate_service;
+        let mut through = None;
+        for order_id in changed_orders {
+            let std::collections::btree_map::Entry::Occupied(mut entry) = self.pending_command_labels.entry(order_id) else {
+                continue;
+            };
+            let pending = entry.get_mut();
+            pending.retain(|&(operation, id)| {
+                let Some(forecast) = attempts[operation].attempted_forecasts.get_mut(&id) else {
+                    return false;
+                };
+                let cut = through.get_or_insert_with(|| Watermark {
+                    sequence, chain_sha256: mm_core::journal::hex(hash),
+                });
+                if let Some(label) = forecast.realized_at(id, after, service, cut) {
+                    Arc::make_mut(forecast).realized = Some(label);
+                    return false;
+                }
+                true
+            });
+            if pending.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
     fn markout_series(&mut self, series: MarkoutSeries) -> Option<&mut MarkoutBps> {
         match series {
             MarkoutSeries::Official(i) => Some(self.markouts.get_mut(i)?.official_bps.get_or_insert_with(Default::default)),
@@ -483,12 +1081,16 @@ impl ExecutionStatistics {
     }
 
     fn observe_markout(
-        &mut self, series: MarkoutSeries, price: Option<f64>, record: &serde_json::Value, state: &State,
+        &mut self, series: MarkoutSeries, price: Option<f64>, markout: MarkoutIncrement, state: &State,
     ) {
-        let Some(gross_bps) = self.markout_series(series).and_then(|stats| stats.observe(price, record)) else {
+        let execution = match markout.result {
+            MarkoutResult::Observed { fill_price, side, .. } => Some((fill_price, side)),
+            MarkoutResult::Unavailable(_) => None,
+        };
+        let Some(gross_bps) = self.markout_series(series).and_then(|stats| stats.observe(price, execution)) else {
             return;
         };
-        let Some(trade) = record["trade_id"].as_u64().and_then(|id| state.ledger.recorded_trade(id)) else {
+        let Some(trade) = state.ledger.recorded_trade(markout.trade_id) else {
             return;
         };
         if let Some(fee_bps) = markout_fee_bps(&state.config.contract, &trade) {
@@ -526,116 +1128,132 @@ impl ExecutionStatistics {
         }
     }
 
-    fn consume(&mut self, record: &serde_json::Value, state: &State) {
-        let kind = record["kind"].as_str().unwrap_or("");
-        let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
-        match kind {
-            "command" | "command_effect_time" => {
-                let status = record["status"].as_str().unwrap_or("");
-                let timing_revision = kind == "command_effect_time";
-                if (status == "Confirmed" || (!timing_revision && status == "Rejected"))
-                    && record["attempted_ns"].as_u64().is_some()
+    fn consume(
+        &mut self, increment: ExecutionIncrement<'_>, before: &State, state: &State,
+        sequence: u64, hash: &[u8; 32],
+    ) {
+        let clock_ns = state.clock_ns;
+        match increment {
+            ExecutionIncrement::Command {
+                id, intent, created, timing_revision, confirmation_receive_ns, effect_delay_ns,
+            } => {
+                use CommandStatus::{Abandoned, Attempted, Confirmed, Rejected, Unknown};
+                let status = intent.status;
+                let operation = match &intent.command.action {
+                    Action::Post { .. } => Some(0),
+                    Action::Cancel { .. } => Some(1),
+                    Action::Amend { .. } => Some(2),
+                    Action::Reduce { .. } => None,
+                };
+                let outcome = intent.receipt.as_ref().map(|receipt| receipt.outcome);
+                let attempted = intent.attempted_ns;
+                if (status == Confirmed || (!timing_revision && status == Rejected))
+                    && attempted.is_some() && let Some(operation) = operation
                 {
-                    let action = &record["resolved_command"]["action"];
-                    if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
-                        .position(|name| action.get(*name).is_some())
+                    self.command_races[operation].consume(id, status, outcome, effect_delay_ns);
+                }
+                if let Some(operation) = operation
+                    && let Some(certificate) = &intent.decision_certificate
+                {
+                    let attempts = &mut self.decision_command_attempts[operation];
+                    if status == Attempted {
+                        if let Some((evicted, order_id)) = attempts.begin(id) {
+                            self.pending_public_reviews.remove(&(operation, evicted));
+                            if let Some(order_id) = order_id
+                                && let std::collections::btree_map::Entry::Occupied(mut entry) =
+                                    self.pending_command_labels.entry(order_id)
+                            {
+                                entry.get_mut().remove(&(operation, evicted));
+                                if entry.get().is_empty() {
+                                    entry.remove();
+                                }
+                            }
+                        }
+                        if let Some(mut forecast) = AttemptedCommandForecast::capture(before, intent, sequence, hash) {
+                            if self.last_public_review_change.is_some_and(|cut| cut <= forecast.source_sequence) {
+                                forecast.public_review = Some(CommandPublicReview::Pending);
+                                self.pending_public_reviews.insert((operation, id));
+                            } else {
+                                forecast.public_review = Some(CommandPublicReview::Censored);
+                            }
+                            attempts.attempted_forecasts.insert(id, Arc::new(forecast));
+                        }
+                    }
+                    if let Some(sample) = attempts.outcomes.get_mut(&id)
+                        && let DecisionCommandOutcome::Unresolved { receipt_seconds } = sample
                     {
-                        self.command_races[operation].consume(status, record);
+                        // Retain the acquisition time of a deferred receipt,
+                        // but use its result only after Core resolves it.
+                        if outcome == Some(ReceiptOutcome::Accepted) && receipt_seconds.is_none() {
+                            *receipt_seconds = confirmation_receive_ns
+                                .filter(|&received| attempted.is_some_and(|sent| sent <= received))
+                                .and_then(|received| received.checked_sub(certificate.checked_ns))
+                                .map(|elapsed| elapsed as f64 / 1e9);
+                        }
+                        let resolved = match (status, outcome) {
+                            (Confirmed, Some(ReceiptOutcome::Accepted)) => {
+                                DecisionCommandOutcome::Accepted { confirmation_seconds: *receipt_seconds }
+                            }
+                            (Confirmed, Some(ReceiptOutcome::AmendCancelled)) => DecisionCommandOutcome::Terminated,
+                            (Rejected, Some(ReceiptOutcome::Rejected)) => DecisionCommandOutcome::Rejected,
+                            _ => *sample,
+                        };
+                        *sample = resolved;
                     }
                 }
                 if timing_revision {
                     return;
                 }
-                if matches!(status, "Confirmed" | "Rejected" | "Abandoned")
-                    && record["attempted_ns"].as_u64().is_some()
-                    && let Some(decided) = record["certificate"]["checked_ns"].as_u64()
-                {
-                    let action = &record["resolved_command"]["action"];
-                    if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
-                        .position(|name| action.get(*name).is_some())
-                    {
-                        let terminated = status == "Confirmed"
-                            && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                        let accepted = status == "Confirmed" && !terminated;
-                        let seconds = accepted.then(|| record["confirmation_receive_ns"].as_u64()
-                            .and_then(|received| received.checked_sub(decided))
-                            .map(|elapsed| elapsed as f64 / 1e9)).flatten();
-                        let samples = &mut self.decision_confirmations[operation];
-                        while samples.len() >= MAX_FILL_OUTCOMES {
-                            samples.pop_front();
+                let terminated = outcome == Some(ReceiptOutcome::AmendCancelled);
+                if status == Confirmed && let Some(attempted) = attempted {
+                    let samples = match operation {
+                        Some(0) => Some(&mut self.timed_post_confirmations),
+                        Some(1) => Some(&mut self.timed_cancel_confirmations),
+                        Some(2) if terminated => {
+                            self.amendments_terminated = self.amendments_terminated.saturating_add(1);
+                            None
                         }
-                        samples.push_back((seconds, terminated));
-                    }
-                }
-                let id = record["command_id"].as_u64().unwrap_or(0);
-                if status == "Confirmed" && let Some(attempted) = record["attempted_ns"].as_u64() {
-                    let action = &record["resolved_command"]["action"];
-                    let amended_to_terminal = action.get("Amend").is_some()
-                        && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                    if amended_to_terminal {
-                        self.amendments_terminated = self.amendments_terminated.saturating_add(1);
-                    }
-                    let samples = if action.get("Post").is_some() {
-                        Some(&mut self.timed_post_confirmations)
-                    } else if action.get("Cancel").is_some() {
-                        Some(&mut self.timed_cancel_confirmations)
-                    } else if action.get("Amend").is_some() && !amended_to_terminal {
-                        Some(&mut self.timed_amend_confirmations)
-                    } else {
-                        None
+                        Some(2) => Some(&mut self.timed_amend_confirmations),
+                        _ => None,
                     };
                     if let Some(samples) = samples {
-                        match record["confirmation_receive_ns"].as_u64()
-                            .and_then(|received| received.checked_sub(attempted))
-                        {
+                        match confirmation_receive_ns.and_then(|received| received.checked_sub(attempted)) {
                             Some(elapsed) => retain_execution_sample(samples, elapsed as f64 / 1e9),
                             None => self.confirmations_without_acquisition_time =
                                 self.confirmations_without_acquisition_time.saturating_add(1),
                         }
                     }
                 }
-                if status == "Unknown" {
+                if status == Unknown {
                     self.unresolved_attempts = self.unresolved_attempts.saturating_add(1);
                 }
-                if let Some(command) = record.get("command").filter(|c| !c.is_null()) {
-                    if let Some(post) = command.get("action").and_then(|a| a.get("Post")) {
-                        let order_id = post["key"]["id"].as_u64().unwrap_or(0);
-                        self.attempts.insert(id, (order_id, 0));
-                    }
+                if created && let Action::Post { key, .. } = &intent.command.action {
+                    self.attempts.insert(id, (key.id, 0));
                 }
                 match status {
-                    "Attempted" => {
+                    Attempted => {
                         if let Some(entry) = self.attempts.get_mut(&id) {
-                            entry.1 = record["attempted_ns"].as_u64().unwrap_or(clock_ns);
+                            entry.1 = attempted.unwrap_or(clock_ns);
                             self.attempts_total += 1;
                         }
                     }
-                    "Confirmed" => {
+                    Confirmed => {
                         if let Some((order_id, attempted_ns)) = self.attempts.remove(&id)
-                            && attempted_ns > 0
-                            && clock_ns >= attempted_ns
+                            && attempted_ns > 0 && clock_ns >= attempted_ns
+                            && let Some(track) = self.tracks.get_mut(&order_id)
                         {
-                            if let Some(track) = self.tracks.get_mut(&order_id) {
-                                track.resting_ns.get_or_insert(clock_ns);
-                            }
+                            track.resting_ns.get_or_insert(clock_ns);
                         }
                     }
-                    "Rejected" | "Abandoned" => {
-                        if self.attempts.remove(&id).is_some() && status == "Rejected" {
+                    Rejected | Abandoned => {
+                        if self.attempts.remove(&id).is_some() && status == Rejected {
                             self.rejections += 1;
                         }
                     }
                     _ => {}
                 }
             }
-            "order" => {
-                let id = record["order_id"].as_u64().unwrap_or(0);
-                let terminal = record["terminal"].as_bool().unwrap_or(false);
-                let total = record["total"].as_i64().unwrap_or(0);
-                let filled = record["filled"].as_i64().unwrap_or(0);
-                if record["reduce_only"].as_bool() != Some(false) {
-                    return;
-                }
+            ExecutionIncrement::Order { id, terminal, total, filled } => {
                 if !terminal {
                     self.tracks.entry(id).or_insert(OrderTrack {
                         resting_ns: None,
@@ -653,58 +1271,55 @@ impl ExecutionStatistics {
                     }
                 }
             }
-            "fill" if record["reduce_only"].as_bool() == Some(false) => {
-                let id = record["order_id"].as_u64().unwrap_or(0);
-                let quantity = record["quantity"].as_i64().unwrap_or(0);
+            ExecutionIncrement::Fill { order_id, quantity } => {
                 self.fills = self.fills.saturating_add(1);
-                if let Some(track) = self.tracks.get(&id)
-                    && quantity < track.total_atoms
-                {
+                if self.tracks.get(&order_id).is_some_and(|track| quantity < track.total_atoms) {
                     self.partial_fills = self.partial_fills.saturating_add(1);
                 }
             }
-            "markout" | "markout_unavailable" => {
-                self.markout_window.observe(record);
-                let horizon_ms = record["horizon_ms"].as_u64();
-                if record["reference"].as_str() == Some("bbo") {
+            ExecutionIncrement::Aggregate(trade) => self.maker_aggregate_service.aggregate(trade, state.sequence),
+            ExecutionIncrement::MakerFill(fill) => self.maker_aggregate_service.maker_fill(fill),
+            ExecutionIncrement::Markout(markout) => {
+                self.markout_window.observe(markout);
+                let (mark, mid, exit) = match markout.result {
+                    MarkoutResult::Observed { mark_price, mid_price, displayed_exit, .. } => {
+                        (mark_price, mid_price, displayed_exit.map(|price| price as f64))
+                    }
+                    MarkoutResult::Unavailable(_) => (None, None, None),
+                };
+                if !markout.official {
                     let Some(index) = mm_core::learning::BBO_MARKOUT_HORIZONS_MS.iter()
-                        .position(|&horizon| horizon_ms == Some(horizon))
+                        .position(|&horizon| markout.horizon_ms == horizon)
                     else { return };
-                    self.observe_markout(MarkoutSeries::Mid(index), record["mid_price_atoms"].as_f64(), record, state);
-                    self.observe_markout(
-                        MarkoutSeries::DisplayedExit(index), record["exit_bbo_price_atoms"].as_f64(), record, state,
-                    );
+                    self.observe_markout(MarkoutSeries::Mid(index), mid, markout, state);
+                    self.observe_markout(MarkoutSeries::DisplayedExit(index), exit, markout, state);
                     return;
                 }
                 let Some(index) = mm_core::learning::MARKOUT_HORIZONS_S.iter()
-                    .position(|&horizon| horizon_ms == Some(horizon * 1_000))
+                    .position(|&horizon| markout.horizon_ms == horizon * 1_000)
                 else { return };
-                self.observe_markout(MarkoutSeries::Official(index), record["mark_price_atoms"].as_f64(), record, state);
+                self.observe_markout(MarkoutSeries::Official(index), mark.map(|price| price as f64), markout, state);
                 let statistics = &mut self.markouts[index];
-                if let (Some(mark), Some(fill), Some(side)) = (
-                    record["mark_price_atoms"].as_i64(),
-                    record["fill_price"].as_i64(),
-                    record["side"].as_i64(),
-                ) {
+                if let Some(mark) = mark
+                    && let MarkoutResult::Observed { fill_price, side, .. } = markout.result
+                {
                     statistics.mature = statistics.mature.saturating_add(1);
-                    let delta = (i128::from(mark) - i128::from(fill)) * i128::from(side.signum());
+                    let delta = (i128::from(mark) - i128::from(fill_price)) * i128::from(side.signum());
                     statistics.signed_price_delta_atoms =
                         statistics.signed_price_delta_atoms.saturating_add(delta);
                 } else {
                     statistics.unavailable = statistics.unavailable.saturating_add(1);
                 }
             }
-            _ => {}
         }
     }
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
-        let service_fraction = Interval { lower: 0.0, upper: 1.0 };
         let exposure = market.touch_exposure_seconds;
         if !exposure.is_finite() || exposure <= 0.0 {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            service_fraction,
+            historical_service_fraction: None,
             touch_shift_rates: [
                 touch_rate(market.touch_shifts[0], exposure)?,
                 touch_rate(market.touch_shifts[1], exposure)?,
@@ -713,8 +1328,10 @@ impl ExecutionStatistics {
                 binomial_fraction(market.touch_shift_up[0], market.touch_shifts[0])?,
                 binomial_fraction(market.touch_shift_up[1], market.touch_shifts[1])?,
             ],
-            post_rejection: Some(binomial_fraction(self.rejections, self.attempts_total)?),
-            confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
+            post_rejection: Some(self.decision_command_attempts[0].terminal_share(
+                |status| matches!(status, DecisionCommandOutcome::Rejected),
+            )?),
+            confirmation_latency: Some(confirmation_latency_law(&self.decision_command_attempts)?),
             evidence: ExecutionEvidence {
                 attempts: self.attempts_total,
                 fills: self.fills,
@@ -2106,29 +2723,10 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
+    state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
-    let drift = official_mark.drift_per_second(confidence);
-    let fill_markout = official_mark.trade_markouts().conditional(confidence);
-    {
-        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
-            LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("official mark: variance {rate:?} ticks²/s drift {drift:?} ticks/s at confidence {confidence}");
-            eprintln!("official mark after trades (ticks, [sell, buy aggressor][1/10/60/300 s]): {:?}",
-                fill_markout.map(|sides| sides.map(|side| side.map(|value| (value.midpoint(), value.width())))));
-        }
-    }
-    let law = match drift {
-        Some(drift) => fingerprint(&("local-mark-drift-v1", &law, drift, confidence))?,
-        None => law,
-    };
-    let law = match fill_markout {
-        Some(markout) => fingerprint(&("local-mark-fill-markout-v1", &law, markout))?,
-        None => law,
-    };
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -2143,8 +2741,8 @@ fn local_mark_risk(
             clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
-            drift_ticks_per_second: drift,
-            fill_markout_ticks: fill_markout,
+            drift_ticks_per_second: None,
+            fill_markout_ticks: None,
         },
     })
 }
@@ -2340,6 +2938,84 @@ impl LearnerState {
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
+        let checkpoint_hash = mm_core::journal::hex(&hash);
+        if self.execution.last_public_review_change.is_some_and(|cut| cut > state.sequence) {
+            return Err("public review boundary lies outside the restored learning cut".into());
+        }
+        self.execution.pending_command_labels.clear();
+        self.execution.pending_public_reviews.clear();
+        for (operation, attempts) in self.execution.decision_command_attempts.iter().enumerate() {
+            for (id, forecast) in &attempts.attempted_forecasts {
+                forecast.attempt_through.validate()?;
+                if !attempts.outcomes.contains_key(id)
+                    || forecast.attempt_through.sequence > sequence
+                    || (forecast.attempt_through.sequence == sequence
+                        && forecast.attempt_through.chain_sha256 != checkpoint_hash)
+                    || forecast.source_sequence > state.sequence
+                {
+                    return Err("command forecast attempt lies outside the restored learning cut".into());
+                }
+                match forecast.public_review.as_ref() {
+                    Some(CommandPublicReview::Pending) => {
+                        self.execution.pending_public_reviews.insert((operation, *id));
+                    }
+                    Some(CommandPublicReview::Arrival { through, receive_ns, mark, confirmed_through, .. }) => {
+                        through.validate()?;
+                        if through.sequence <= forecast.attempt_through.sequence
+                            || through.sequence > sequence
+                            || (through.sequence == sequence && through.chain_sha256 != checkpoint_hash)
+                            || *receive_ns <= forecast.attempted_ns
+                            || *receive_ns >= forecast.context.deadline_ns
+                            || mark.as_ref().is_some_and(|mark| mark.receive_ns >= *receive_ns || mark.price_atoms <= 0)
+                        {
+                            return Err("command forecast review lies outside its attempted review cut".into());
+                        }
+                        if let Some(confirmation) = confirmed_through {
+                            confirmation.validate()?;
+                            if confirmation.sequence <= through.sequence || confirmation.sequence > sequence
+                                || (confirmation.sequence == sequence
+                                    && confirmation.chain_sha256 != checkpoint_hash)
+                            {
+                                return Err("command forecast confirmation lies outside the restored learning cut".into());
+                            }
+                        } else {
+                            self.execution.pending_public_reviews.insert((operation, *id));
+                        }
+                    }
+                    Some(CommandPublicReview::Horizon { confirmed_through }) => {
+                        confirmed_through.validate()?;
+                        if confirmed_through.sequence <= forecast.attempt_through.sequence
+                            || confirmed_through.sequence > sequence
+                            || (confirmed_through.sequence == sequence && confirmed_through.chain_sha256 != checkpoint_hash)
+                            || forecast.context.deadline_ns > state.clock_ns
+                        {
+                            return Err("command forecast horizon lies outside the restored learning cut".into());
+                        }
+                    }
+                    Some(CommandPublicReview::Censored) | None => {}
+                }
+                match (&forecast.realized, forecast.confirmed_review()) {
+                    (Some(label), Some(confirmed)) => {
+                        label.through.validate()?;
+                        if label.through.sequence < confirmed.sequence
+                            || (label.through.sequence == confirmed.sequence
+                                && label.through.chain_sha256 != confirmed.chain_sha256)
+                            || label.through.sequence > sequence
+                            || (label.through.sequence == sequence && label.through.chain_sha256 != checkpoint_hash)
+                        {
+                            return Err("command review label lies outside the restored learning cut".into());
+                        }
+                        label.validate_booked_fills(forecast, state)?;
+                    }
+                    (Some(_), None) => return Err("command review label has no confirmed endpoint".into()),
+                    (None, Some(_)) => {
+                        let order_id = forecast.order_id().ok_or("pending command review label has no order")?;
+                        self.execution.pending_command_labels.entry(order_id).or_default().insert((operation, *id));
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
         if let Some(request) = &self.continuation_refresh {
             request.through.validate()?;
             if request.through.sequence > sequence
@@ -2417,11 +3093,46 @@ impl LearnerState {
         self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
         let execution = &mut self.execution;
         execution.markout_window.started_ns.get_or_insert(before.clock_ns);
-        let records = mm_core::learning::execution_increments(
-            before, event, after, &mut self.pending_markouts, &mut self.markout_schedule, maximum_horizon_error_ns,
+        let mut changed_orders = BTreeSet::new();
+        execution.observe_command_review(
+            before, event, after, sequence, &hash, maximum_horizon_error_ns, &mut changed_orders,
         );
-        for record in &records {
-            execution.consume(record, after);
+        mm_core::learning::observe_execution_increments(
+            before, event, after, &mut self.pending_markouts, &mut self.markout_schedule,
+            maximum_horizon_error_ns, |increment| {
+                let order_id = match &increment {
+                    ExecutionIncrement::Command { intent, .. } => match &intent.command.action {
+                        Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => Some(key.id),
+                        Action::Reduce { .. } => None,
+                    },
+                    ExecutionIncrement::Order { id, .. } => Some(*id),
+                    ExecutionIncrement::MakerFill(fill) => Some(fill.order_id),
+                    _ => None,
+                };
+                if let Some(order_id) = order_id.filter(|id| execution.pending_command_labels.contains_key(id)) {
+                    changed_orders.insert(order_id);
+                }
+                execution.consume(increment, before, after, sequence, &hash);
+            },
+        );
+        if !execution.pending_command_labels.is_empty() {
+            // A terminal report can arrive after Core has already closed the
+            // order locally. A later trade revision can supply the missing fee.
+            if let Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) = event
+                && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
+            {
+                for fact in &frame.facts {
+                    if let mm_core::input::Fact::OrderTerminal { order, .. } = fact
+                        && execution.pending_command_labels.contains_key(&order.id)
+                    {
+                        changed_orders.insert(order.id);
+                    }
+                }
+            }
+            changed_orders.extend(before.ledger.trade_changes(&after.ledger)
+                .filter_map(|(_, trade)| trade.managed_order_id)
+                .filter(|id| execution.pending_command_labels.contains_key(id)));
+            execution.mature_command_labels(after, sequence, &hash, changed_orders);
         }
         execution.settle_markout_fees(before, after);
         if let Some(request) = self.continuation_refresh.as_mut() {
@@ -2707,6 +3418,10 @@ struct Status<'a> {
     contract: &'a str,
     wal_sequence: Option<u64>,
     execution_fills: u64,
+    maker_aggregate_service: MakerAggregateSummary,
+    attempted_command_forecasts: [usize; 3],
+    command_forecasts_with_public_horizon: [usize; 3],
+    command_forecasts_with_confirmed_public_arrival: [usize; 3],
     core_history_counts: Option<CoreHistoryCounts>,
     pending_markouts: usize,
     markout_trades_awaiting_fee: usize,
@@ -3031,7 +3746,7 @@ impl ControlSolver {
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
@@ -3365,6 +4080,21 @@ impl ControlSolver {
                 contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 execution_fills: current.execution.fills,
+                maker_aggregate_service: current.execution.maker_aggregate_service.summary(),
+                attempted_command_forecasts: std::array::from_fn(|operation| {
+                    current.execution.decision_command_attempts[operation].attempted_forecasts.len()
+                }),
+                command_forecasts_with_public_horizon: std::array::from_fn(|operation| {
+                    current.execution.decision_command_attempts[operation].attempted_forecasts.values()
+                        .filter(|forecast| matches!(forecast.public_review, Some(CommandPublicReview::Horizon { .. })))
+                        .count()
+                }),
+                command_forecasts_with_confirmed_public_arrival: std::array::from_fn(|operation| {
+                    current.execution.decision_command_attempts[operation].attempted_forecasts.values()
+                        .filter(|forecast| matches!(forecast.public_review.as_ref(),
+                            Some(CommandPublicReview::Arrival { confirmed_through: Some(_), .. })))
+                        .count()
+                }),
                 core_history_counts: current.position.as_ref().map(|(_, _, state)| CoreHistoryCounts {
                     orders: state.orders.len(),
                     active_orders: state.active_orders().len(),

@@ -1344,14 +1344,7 @@ pub(crate) fn run_stoppable(
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
-            let result = options.venue.execution_adapter().run_stream(options, &mut |mut r| {
-                // The service reads public and private frames from
-                // `raw` and journals them without the parsed copy:
-                // drop it here, off the service thread, so a queued
-                // record holds only its raw frame.
-                if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
-                    r.payload = serde_json::Value::Null;
-                }
+            let result = options.venue.execution_adapter().run_stream(options, &mut |r| {
                 let connection = r.connection;
                 let disconnect = r.kind.ends_with("disconnect");
                 match tx.try_send(Ok(r)) {
@@ -1884,9 +1877,11 @@ pub(crate) fn run_stoppable(
                             "public" => {
                                 if let Some(raw) = raw {
                                     session
-                                        .public_sampled_provenance_at(
+                                        .public_packet_at(
                                             &mut engine,
-                                            raw,
+                                            crate::market::PublicPacket::from_parsed(
+                                                raw, &record.payload,
+                                            ),
                                             record.receive_ns,
                                             now,
                                             Some(record.connection),
@@ -1900,7 +1895,7 @@ pub(crate) fn run_stoppable(
                             }
                             "canonical" => {
                                 let frame: mm_core::input::Frame =
-                                    serde_json::from_value(record.payload.clone())
+                                    serde_json::from_value(record.payload)
                                         .map_err(|_| "invalid canonical stream frame")?;
                                 if frame.receive_ns != record.receive_ns {
                                     return Err("canonical stream receive clock mismatch".into());
@@ -1910,9 +1905,10 @@ pub(crate) fn run_stoppable(
                             "private" => {
                                 if let Some(raw) = raw {
                                     session
-                                        .private_provenance_at(
+                                        .private_packet_at(
                                             &mut engine,
                                             raw,
+                                            Some(record.payload),
                                             record.receive_ns,
                                             now,
                                             record.wall_time_ns,

@@ -540,9 +540,6 @@ impl PublicState {
             self.interrupt_scores()?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
         }
-        if coverage_open {
-            self.official_mark.observe_trades(batch, policy.maximum_market_age_ns);
-        }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
                 official_mark::coordinates(state, receive_ns)

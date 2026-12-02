@@ -2,7 +2,7 @@
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
 use super::inventory::{
-    FrozenInventoryPolicy, InventoryBoundary, InventoryReviewPath, InventoryValues,
+    FrozenInventoryPolicy, InventoryBoundary, InventoryValues,
 };
 use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
 use super::model::{Model, Watermark, is_sha256};
@@ -97,7 +97,6 @@ pub struct OrderContinuationEvidence {
     /// Structural valuation of every order and command inside a price domain.
     pub structural_orders: StructuralOrderDomain,
     pub inventory_reference: ValueVector,
-    pub uncovered_command: ContinuationLotBounds,
 }
 
 /// Signed rate bound for one settlement on the committed decision clock.
@@ -266,8 +265,9 @@ pub struct LocalContinuation {
     /// residual evidence was certified, including all times of use.
     #[serde(deserialize_with = "Option::deserialize")]
     pub resting_inventory_reference: Option<ValueVector>,
-    /// Total policy value from the action cut, excluding the initial request,
-    /// when its first cut cannot be allocated to a clean result or public event.
+    /// Historical command path evidence retained in the persisted identity of
+    /// snapshots that carried it. Current reviews retain in-flight obligations
+    /// in their actual command outcomes.
     #[serde(deserialize_with = "Option::deserialize")]
     pub uncovered_command: Option<ContinuationLotBounds>,
 }
@@ -292,7 +292,6 @@ impl LocalContinuation {
             && self.structural_orders == fresh.structural_orders
             && mark(self) == mark(fresh)
             && self.resting_inventory_reference == fresh.resting_inventory_reference
-            && self.uncovered_command == fresh.uncovered_command
             && boundary.same_cash_boundary(next_boundary)
             && boundary.poisson_tail_tolerance == next_boundary.poisson_tail_tolerance
             && boundary.maximum_solver_work == next_boundary.maximum_solver_work
@@ -418,9 +417,6 @@ impl LocalContinuation {
         }
         if let Some(domain) = &self.structural_orders {
             domain.validate()?;
-            if self.uncovered_command.is_none() {
-                return Err("structural order domain lacks its structural command path bounds".into());
-            }
         }
         if self.inventory_boundary.funding.iter().any(|cash| cash.earliest_remaining_seconds > self.maximum_remaining_seconds
             || cash.settlement_ns > self.operating_end_ns
@@ -469,45 +465,6 @@ impl LocalContinuation {
         let reference = self.resting_inventory_reference.as_ref()
             .ok_or("Unknown: order continuation evidence lacks an inventory reference domain")?;
         values.require_reference_envelope(reference)
-    }
-
-    /// Time support and whole-path cash from the action cut through disposal.
-    /// An unresolved command result inside the structural domain, whose
-    /// prices and capacity the kernel checked against it.
-    pub(super) fn unresolved_command_path(
-        &self, concurrent_lots: u64, initial_requests: f64,
-    ) -> Result<InventoryReviewPath> {
-        if self.structural_orders.is_none() {
-            return Err("Unknown: missing structural clearance for command review outcome".into());
-        }
-        let bounds = self.uncovered_command.as_ref()
-            .ok_or("Unknown: unresolved command lacks conditional path evidence")?;
-        Self::command_path(bounds, concurrent_lots, initial_requests)
-    }
-
-    pub(super) fn terminal_truncated_command_path(
-        &self, bounds: &ContinuationLotBounds, concurrent_lots: u64, initial_requests: f64,
-    ) -> Result<InventoryReviewPath> {
-        bounds.validate(self.maximum_remaining_seconds)?;
-        Self::command_path(bounds, concurrent_lots, initial_requests)
-    }
-
-    fn command_path(
-        bounds: &ContinuationLotBounds, concurrent_lots: u64, initial_requests: f64,
-    ) -> Result<InventoryReviewPath> {
-        if concurrent_lots > u64::from(bounds.maximum_concurrent_lots.unwrap_or(0)) {
-            return Err("Unknown: command path evidence does not cover concurrent orders".into());
-        }
-        let mut fixed = bounds.disposal.clone();
-        let requests = super::reward::REQUESTS;
-        fixed.resources[requests] = fixed.resources[requests].add(Interval::point(initial_requests))?;
-        Ok(InventoryReviewPath {
-            conditional_evidence_sha256: None,
-            remaining_seconds: bounds.remaining_seconds,
-            per_second: bounds.per_second.clone(),
-            before_end_jumps: bounds.before_end_jumps.clone(),
-            fixed,
-        })
     }
 
     pub(super) fn structural_covers_prices(&self, mut prices: impl Iterator<Item = i64>) -> bool {

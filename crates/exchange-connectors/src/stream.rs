@@ -6,7 +6,6 @@ use crate::{
     network,
     rest::{Client, Query},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     collections::{BTreeSet},
@@ -48,7 +47,7 @@ impl Restart {
             .and_then(|c| u32::try_from(c).ok())
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Record {
     pub venue: Venue,
     pub environment: Environment,
@@ -56,14 +55,12 @@ pub struct Record {
     pub connection: u32,
     pub receive_ns: u64,
     /// Monotonic time sampled before the worker enforces record order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_receive_ns: Option<u64>,
-    #[serde(default)]
     pub wall_time_ns: Option<u64>,
     pub kind: String,
     pub payload: serde_json::Value,
-    #[serde(default)]
-    pub raw: Option<String>,
+    /// The received UTF-8 buffer, shared with tungstenite without copying.
+    pub raw: Option<tungstenite::Utf8Bytes>,
 }
 pub struct Options {
     pub reference_market: Option<String>,
@@ -366,7 +363,7 @@ pub fn run_with_clock(
     let mut emit = |connection: u32,
                     kind: &str,
                     payload: serde_json::Value,
-                    raw: Option<String>,
+                    raw: Option<tungstenite::Utf8Bytes>,
                     receive_ns: u64|
      -> Result<()> {
         callback(Record {
@@ -508,7 +505,7 @@ pub fn run_with_clock(
                     attempt,
                     "public",
                     serde_json::from_slice(&snapshot.body).map_err(|_| "invalid snapshot")?,
-                    Some(String::from_utf8(snapshot.body).map_err(|_| "invalid snapshot UTF-8")?),
+                    Some(tungstenite::Utf8Bytes::try_from(snapshot.body).map_err(|_| "invalid snapshot UTF-8")?),
                     clock(false)?,
                 )?;
             }
@@ -630,7 +627,7 @@ pub fn run_with_clock(
                                     attempt,
                                     if private { "private" } else { "public" },
                                     v,
-                                    Some(raw.to_string()),
+                                    Some(raw),
                                     receive_ns,
                                 )?;
                             }

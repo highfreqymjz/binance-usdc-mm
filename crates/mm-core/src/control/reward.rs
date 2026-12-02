@@ -50,6 +50,34 @@ impl ValueVector {
         Self::validated_conditional_mixture(branches, scratch)
     }
 
+    pub(super) fn conditional_command_mixture(
+        branches: &[(usize, Interval, Self)],
+        scratch: &mut MixtureScratch,
+        work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<Self> {
+        let mixed = Self::conditional_mixture_with(
+            branches.iter().map(|(_, probability, value)| (*probability, value)), scratch,
+        )?;
+        let maximum = branches.iter().map(|(lots, _, _)| *lots).max().unwrap_or(0);
+        if maximum == 0 {
+            return Ok(mixed);
+        }
+        let mut constrain = |initial, component: fn(&Self) -> Interval| {
+            scratch.constrain_command_fills(initial, maximum, branches.iter().map(
+                |(lots, mass, value)| (*lots, *mass, component(value)),
+            ), work)
+        };
+        Ok(Self {
+            maker_notional: constrain(mixed.maker_notional, |v| v.maker_notional)?,
+            profit: constrain(mixed.profit, |v| v.profit)?,
+            running_risk: constrain(mixed.running_risk, |v| v.running_risk)?,
+            resources: [
+                constrain(mixed.resources[REQUESTS], |v| v.resources[REQUESTS])?,
+                constrain(mixed.resources[CAPITAL_SECONDS], |v| v.resources[CAPITAL_SECONDS])?,
+            ],
+        })
+    }
+
     /// The same mixture for callers that already validated the probability
     /// mass of this exact branch law and every branch value.
     pub(super) fn validated_conditional_mixture<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
@@ -178,9 +206,58 @@ where
 pub(super) struct MixtureScratch {
     endpoints: Vec<(Interval, f64)>,
     suffix_mass: Vec<f64>,
+    fill_levels: Vec<(f64, Option<Interval>)>,
 }
 
 impl MixtureScratch {
+    /// Intersect an ordinary outcome mixture with the cumulative structural
+    /// fill caps. A positive outcome's upper mass is the tail cap of its
+    /// generation at that quantity. Generations are mutually exclusive in
+    /// a public row, so the sum at k bounds P(F >= k). The running extrema
+    /// of value over fills 0..k give monotone envelopes whose expectations
+    /// telescope against these caps.
+    pub(super) fn constrain_command_fills(
+        &mut self,
+        mixed: Interval,
+        maximum: usize,
+        branches: impl Iterator<Item = (usize, Interval, Interval)>,
+        work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<Interval> {
+        if maximum == 0 {
+            return Ok(mixed);
+        }
+        let levels = maximum.checked_add(1).ok_or("command fill levels overflow")?;
+        work.charge(levels.saturating_mul(8))?;
+        self.fill_levels.clear();
+        if levels > self.fill_levels.capacity() {
+            super::inventory::reserve_solver_items::<(f64, Option<Interval>)>(work, levels)?;
+            self.fill_levels.try_reserve_exact(levels)
+                .map_err(|error| format!("command fill levels allocation failed: {error}"))?;
+        }
+        self.fill_levels.resize(levels, (0.0, None));
+        for (lots, mass, value) in branches.filter(|(_, mass, _)| mass.upper > 0.0) {
+            let (upper, bound) = self.fill_levels.get_mut(lots)
+                .ok_or("command branch exceeds its structural fill domain")?;
+            *upper = Interval::point(*upper).add(Interval::point(mass.upper))?.upper.min(1.0);
+            *bound = Some(bound.map_or(value, |prior| prior.hull(value)));
+        }
+        let Some(mut envelope) = self.fill_levels[0].1 else { return Ok(mixed) };
+        let mut mean = envelope;
+        let mut previous_cap = 1.0_f64;
+        for &(upper, bound) in &self.fill_levels[1..] {
+            let cap = upper.min(previous_cap);
+            if let Some(bound) = bound {
+                let next = envelope.hull(bound);
+                let down = Interval::point(next.lower).sub(Interval::point(envelope.lower))?;
+                let up = Interval::point(next.upper).sub(Interval::point(envelope.upper))?;
+                mean = mean.add(Interval::new(down.lower, up.upper)?.scale(cap)?)?;
+                envelope = next;
+            }
+            previous_cap = cap;
+        }
+        mixed.clamp(mean.lower, mean.upper)
+    }
+
     /// Subtract conditional values before optimizing their common public law.
     pub(super) fn difference<I>(&mut self, branches: I) -> Result<Interval>
     where

@@ -291,7 +291,7 @@ struct InventoryScoredOutcome {
     signed_fill_lots: (i64, i64),
     score: Interval,
     fill_score: Option<usize>,
-    path_score: Option<Interval>,
+    command_fill_lots: usize,
 }
 
 /// One public trade executes at one price on one resting side.
@@ -303,13 +303,15 @@ pub(crate) struct InventoryFillExecutionBand {
 }
 
 /// Keep rewards retain their common realized fill coordinate.
-/// Residual orders and whole-row risk remain in the fixed enclosure.
+/// Standing-order value follows the same fill as cash and inventory.
 pub(crate) struct InventoryFillReward {
     pub inventory_lots: i64,
     pub mark_change_money: Interval,
     pub execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
     pub fee_slack_per_lot: Interval,
     pub fixed: ValueVector,
+    pub minimum_fill: i64,
+    pub residuals: Vec<ValueVector>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -319,10 +321,16 @@ struct InventoryFillScore {
     execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
     fee_slack_per_lot: Interval,
     fixed: Interval,
+    minimum_fill: i64,
+    residuals: Arc<Vec<Interval>>,
 }
 
 impl InventoryFillReward {
-    fn scored(&self, constraints: &OperatingConstraints) -> Result<InventoryFillScore> {
+    fn scored(&self, constraints: &OperatingConstraints, work: &mut dyn SolverWork) -> Result<InventoryFillScore> {
+        work.charge(self.residuals.len())?;
+        reserve_solver_items::<Interval>(work, self.residuals.len())?;
+        let residuals = self.residuals.iter().map(|residual| constraints.score(residual))
+            .collect::<Result<Vec<_>>>()?;
         for coefficient in [self.mark_change_money, self.fee_slack_per_lot] {
             coefficient.validate()?;
         }
@@ -348,6 +356,8 @@ impl InventoryFillReward {
             execution_bands: Arc::clone(&self.execution_bands),
             fee_slack_per_lot: self.fee_slack_per_lot,
             fixed: constraints.score(&self.fixed)?,
+            minimum_fill: self.minimum_fill,
+            residuals: Arc::new(residuals),
         })
     }
 }
@@ -370,10 +380,14 @@ impl InventoryFillScore {
                 .ok_or("fill-conditioned quantity exceeds every execution price block")?;
             quantity.mul(band.net_per_lot)?
         };
+        let index = usize::try_from(i128::from(fill) - i128::from(self.minimum_fill))
+            .map_err(|_| "fill is below the standing-order residual support")?;
+        let residual = self.residuals.get(index).ok_or("fill is above the standing-order residual support")?;
         Interval::from_integer(after).mul(self.mark_change_money)?
             .add(execution)?
             .add(Interval::new(-slack, slack)?)?
-            .add(self.fixed)
+            .add(self.fixed)?
+            .add(*residual)
     }
 }
 
@@ -384,7 +398,6 @@ pub(crate) struct InventoryReviewScores {
     row_scores: Vec<Interval>,
     row_ends: Vec<usize>,
     outcomes: Vec<InventoryScoredOutcome>,
-    has_path_score: bool,
     fill_scores: Vec<InventoryFillScore>,
     fill_tails: Vec<Option<InventoryFillTails>>,
 }
@@ -499,15 +512,10 @@ pub(super) struct InventoryComparisonScratch {
     fill_continuation: InventoryFillContinuationCache,
 }
 
-thread_local! {
-    /// Diagnostic: the stages of the last live comparison (paired flow,
-    /// coarse advantage, joint refinements).
-    pub(super) static COMPARISON_STAGES: std::cell::RefCell<Vec<(&'static str, Interval)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn record_stage(name: &'static str, value: Interval) {
-    COMPARISON_STAGES.with(|stages| stages.borrow_mut().push((name, value)));
+pub(super) struct ReviewComparison {
+    pub score: Interval,
+    pub paired_advantage: Interval,
+    pub inventory_jump: Option<Interval>,
 }
 
 /// Telescoping continuation sums on the two signed quantity axes. Every
@@ -684,7 +692,6 @@ impl InventoryReviewScores {
         for outcome in &self.outcomes {
             outcome.probability.validate()?;
             outcome.score.validate()?;
-            if let Some(path) = outcome.path_score { path.validate()?; }
             if outcome.probability.lower < 0.0 || outcome.probability.upper > 1.0
                 || outcome.signed_fill_lots.0 > outcome.signed_fill_lots.1
                 || outcome.fill_score.is_some_and(|index| index >= self.fill_scores.len())
@@ -703,7 +710,6 @@ impl InventoryReviewScores {
     fn scores_with_continuation(
         &self,
         origin: i64,
-        origin_score: Interval,
         scratch: &mut MixtureScratch,
         scores: &mut Vec<Interval>,
         branches: &mut Vec<(Interval, Interval)>,
@@ -735,23 +741,19 @@ impl InventoryReviewScores {
                 continue;
             }
             branches.clear();
-            for outcome in &self.outcomes[start..end] {
-                if outcome.probability.upper == 0.0 {
-                    continue;
-                }
-                let value = if let Some(path_score) = outcome.path_score {
-                    // The unresolved whole path already includes the order
-                    // obligations, its later inventory and terminal settlement.
-                    path_score.sub(origin_score)?
-                } else {
-                    let fill_score = outcome.fill_score.map(|index| &self.fill_scores[index]);
-                    let delta = continuation.evaluate(origin, outcome.signed_fill_lots, fill_score,
-                        work, continuation_difference)?;
-                    if fill_score.is_some() { delta } else { outcome.score.add(delta)? }
-                };
+            let outcomes = &self.outcomes[start..end];
+            let supported = || outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0);
+            for outcome in supported() {
+                let fill_score = outcome.fill_score.map(|index| &self.fill_scores[index]);
+                let delta = continuation.evaluate(origin, outcome.signed_fill_lots, fill_score,
+                    work, continuation_difference)?;
+                let value = if fill_score.is_some() { delta } else { outcome.score.add(delta)? };
                 branches.push((outcome.probability, value));
             }
             let mut value = scratch.interval(branches.iter().copied())?;
+            let maximum = supported().map(|outcome| outcome.command_fill_lots).max().unwrap_or(0);
+            value = scratch.constrain_command_fills(value, maximum, supported().zip(branches.iter())
+                .map(|(outcome, &(mass, value))| (outcome.command_fill_lots, mass, value)), work)?;
             if let Some(expected) = expected {
                 value = value.clamp(expected.lower, expected.upper)?;
             }
@@ -774,17 +776,19 @@ pub(crate) enum InventoryRate {
 }
 
 impl InventoryState {
-    /// Diagnostic: the scored reward flow and the jump rates of this state.
-    pub(crate) fn summary(&self, constraints: &OperatingConstraints) -> String {
-        let flow = self.rate.score(constraints).map_or_else(|error| error.to_string(), |score| format!("{score:?}"));
-        let components = self.rate.components().map(|vector| format!(
-            "profit {:?} risk {:?} notional {:?} resources {:?}",
-            vector.profit, vector.running_risk, vector.maker_notional, vector.resources,
-        ));
-        let jumps = self.jumps.iter().take(6)
-            .map(|jump| (jump.target_lots, jump.rate_per_second.lower, jump.rate_per_second.upper))
-            .collect::<Vec<_>>();
-        format!("lots {} flow {flow} {components:?} jumps {} {jumps:?}", self.lots, self.jumps.len())
+    pub(super) fn command_outcomes<'a>(
+        &'a self, law: &Arc<InventoryReviewLaw>, row: usize,
+    ) -> Result<impl ExactSizeIterator<Item = (usize, Interval)> + 'a> {
+        let InventoryRate::Scalar { review, .. } = &self.rate else {
+            return Err("command forecast requires a scored review".into());
+        };
+        if !Arc::ptr_eq(&review.law, law) {
+            return Err("command forecast must use the same public review".into());
+        }
+        let end = *review.row_ends.get(row).ok_or("command forecast row missing")?;
+        let start = if row == 0 { 0 } else { review.row_ends[row - 1] };
+        Ok(review.outcomes[start..end].iter()
+            .map(|outcome| (outcome.command_fill_lots, outcome.probability)))
     }
 }
 
@@ -917,9 +921,13 @@ pub(crate) struct InventoryReviewOutcome {
     pub reward: ValueVector,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_residual: Option<ValueVector>,
-    pub path_score: Option<Interval>,
-    /// Whole-path wealth already includes every successor contribution.
-    pub path_value: Option<Arc<InventoryReviewPath>>,
+    /// Target order's fill on a command outcome, before concurrent orders.
+    /// The field belongs to the live review law, outside the historical digest.
+    #[serde(skip)]
+    pub command_fill_lots: usize,
+    // The original-review digest includes these two historical null keys.
+    pub path_score: (),
+    pub path_value: (),
 }
 
 impl InventoryReviewOutcome {
@@ -928,35 +936,6 @@ impl InventoryReviewOutcome {
             Some(residual) => self.reward.add(residual),
             None => Ok(self.reward.clone()),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct InventoryReviewPath {
-    pub conditional_evidence_sha256: Option<String>,
-    pub remaining_seconds: Interval,
-    pub per_second: ValueVector,
-    pub before_end_jumps: ValueVector,
-    /// Disposal and the initial request are included once.
-    pub fixed: ValueVector,
-}
-
-impl InventoryReviewPath {
-    pub(crate) fn evaluate(&self, remaining: Interval) -> Result<ValueVector> {
-        remaining.validate()?;
-        if remaining.lower < self.remaining_seconds.lower || remaining.upper > self.remaining_seconds.upper {
-            return Err("Unknown: unresolved command path does not cover the review region".into());
-        }
-        let value = self.per_second.scale(remaining)?.add(&self.fixed)?;
-        if remaining.upper == 0.0 {
-            return Ok(value);
-        }
-        let jumps = if remaining.lower == 0.0 {
-            self.before_end_jumps.hull(&ValueVector::zero())?
-        } else {
-            self.before_end_jumps.clone()
-        };
-        value.add(&jumps)
     }
 }
 
@@ -989,7 +968,8 @@ impl InventoryState {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), reward,
             signed_fill_prefix_lots: Some((0, 0)),
             order_residual: None,
-            path_score: None, path_value: None,
+            command_fill_lots: 0,
+            path_score: (), path_value: (),
         }).collect();
         self.original_review = Some(Arc::new(InventoryOriginalReview {
             law: Arc::clone(law), reward_source_remaining: None, row_ends, outcomes,
@@ -1010,11 +990,12 @@ impl InventoryState {
         work.charge(row_scores.len())?;
         let row_ends = (1..=row_scores.len()).collect();
         let outcomes = row_scores.iter().map(|&score| InventoryScoredOutcome {
-            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None, path_score: None,
+            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None,
+            command_fill_lots: 0,
         }).collect();
         let review = InventoryReviewScores {
             weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-            law: Arc::clone(law), row_scores, row_ends, outcomes, has_path_score: false, fill_scores: Vec::new(),
+            law: Arc::clone(law), row_scores, row_ends, outcomes, fill_scores: Vec::new(),
             fill_tails: vec![None; law.probabilities.len()],
         };
         review.validate()?;
@@ -1098,7 +1079,6 @@ impl InventoryState {
             let mut row_ends = Vec::with_capacity(rows.len());
             let mut outcomes = Vec::with_capacity(outcome_count);
             let mut fill_scores = Vec::with_capacity(fill_score_count);
-            let mut has_path_score = false;
             let mut branches = Vec::new();
             for row in rows {
                 branches.clear();
@@ -1107,18 +1087,38 @@ impl InventoryState {
                         return Err("fill-conditioned reward changes inventory origin".into());
                     }
                     let index = fill_scores.len();
-                    fill_scores.push(reward.scored(constraints)?);
+                    fill_scores.push(reward.scored(constraints, work)?);
                     Some(index)
                 } else { None };
                 for outcome in &row.outcomes {
                     let score = constraints.score(&outcome.value_at_review()?)?;
-                    has_path_score |= outcome.probability.upper > 0.0 && outcome.path_score.is_some();
                     branches.push((outcome.probability, score));
                     outcomes.push(InventoryScoredOutcome {
-                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
+                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score,
+                        command_fill_lots: outcome.command_fill_lots,
                     });
                 }
-                scores.push(scratch.interval(branches.iter().copied())?);
+                let mut mixed = scratch.interval(branches.iter().copied())?;
+                if let Some(index) = fill_score {
+                    let score = &fill_scores[index];
+                    let [outcome] = row.outcomes.as_slice() else {
+                        return Err("fill-conditioned review has more than one support branch".into());
+                    };
+                    let (minimum, maximum) = outcome.signed_fill_lots;
+                    let count = usize::try_from(i128::from(maximum) - i128::from(minimum) + 1)
+                        .map_err(|_| "fill-conditioned review support overflow")?;
+                    if count == 0 || minimum != score.minimum_fill || count != score.residuals.len() {
+                        return Err("fill-conditioned review differs from its standing-order support".into());
+                    }
+                    work.charge(count.saturating_mul(score.evaluation_work()))?;
+                    let first = score.evaluate(minimum)?;
+                    let coupled = (minimum..=maximum).skip(1)
+                        .try_fold(first, |hull, fill| Ok::<_, String>(hull.hull(score.evaluate(fill)?)))?;
+                    mixed = mixed.clamp(coupled.lower, coupled.upper)?;
+                }
+                let maximum = row.outcomes.iter().map(|outcome| outcome.command_fill_lots).max().unwrap_or(0);
+                scores.push(scratch.constrain_command_fills(mixed, maximum, row.outcomes.iter().zip(&branches)
+                    .map(|(outcome, &(mass, value))| (outcome.command_fill_lots, mass, value)), work)?);
                 row_ends.push(outcomes.len());
             }
             let separate = scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?;
@@ -1133,23 +1133,22 @@ impl InventoryState {
                 value,
                 review: InventoryReviewScores {
                     weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes, has_path_score, fill_scores,
+                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes, fill_scores,
                     fill_tails: rows.iter().map(|row| row.fill_tails.clone()).collect(),
                 },
             }
         } else {
             let mut rewards = Vec::with_capacity(rows.len());
-            reserve_solver_items::<(Interval, ValueVector)>(work, maximum_outcomes)?;
+            reserve_solver_items::<(usize, Interval, ValueVector)>(work, maximum_outcomes)?;
             let mut conditional = Vec::new();
             conditional.try_reserve_exact(maximum_outcomes)
                 .map_err(|_| "conditional review reward allocation failed")?;
             for row in rows {
                 conditional.clear();
                 for outcome in &row.outcomes {
-                    conditional.push((outcome.probability, outcome.value_at_review()?));
+                    conditional.push((outcome.command_fill_lots, outcome.probability, outcome.value_at_review()?));
                 }
-                let values = conditional.iter().map(|(probability, value)| (*probability, value));
-                rewards.push((row.probability, ValueVector::conditional_mixture_with(values, &mut scratch)?));
+                rewards.push((row.probability, ValueVector::conditional_command_mixture(&conditional, &mut scratch, work)?));
             }
             let separate = ValueVector::conditional_mixture_with(
                 rewards.iter().map(|(probability, reward)| (*probability, reward)), &mut scratch,
@@ -1422,9 +1421,6 @@ impl InventoryState {
                 units = units.saturating_add(sorting_work(count)?);
                 for outcome in outcomes {
                     if outcome.probability.upper == 0.0 { continue }
-                    if outcome.path_score.is_some() {
-                        units = units.saturating_add(3);
-                    }
                     let width = i128::from(outcome.signed_fill_lots.1) - i128::from(outcome.signed_fill_lots.0) + 1;
                     let width = usize::try_from(width).map_err(|_| "inventory outcome support exceeds work budget")?;
                     // Include scalar reward evaluation at each leaf when the
@@ -1494,12 +1490,8 @@ impl InventoryState {
         }
         work.charge(scan_work)?;
         let atom = |outcome: &InventoryScoredOutcome| {
-            if outcome.path_score.is_some() {
-                Some((true, 0))
-            } else {
-                let (low, high) = outcome.signed_fill_lots;
-                (low == high).then_some((false, low))
-            }
+            let (low, high) = outcome.signed_fill_lots;
+            (low == high).then_some(low)
         };
         let certain_atom = |outcomes: &[InventoryScoredOutcome]| {
             let mut positive = outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0);
@@ -1536,7 +1528,7 @@ impl InventoryState {
     }
 
     fn joint_advantage_rate(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
         prefix_only: bool, work: &mut dyn SolverWork,
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
@@ -1552,10 +1544,10 @@ impl InventoryState {
         // Reward descriptors can change between candidates. Clear their
         // tiles while retaining FIFO sums on this scratch's fixed H basis.
         scratch.continuation.reset(first_fill, work)?;
-        left.scores_with_continuation(self.lots, origin_score, &mut scratch.mixture, &mut scratch.left_scores,
+        left.scores_with_continuation(self.lots, &mut scratch.mixture, &mut scratch.left_scores,
             &mut scratch.branches, &mut scratch.continuation, &mut scratch.fill_continuation,
             prefix_only, work, &mut continuation_difference)?;
-        right.scores_with_continuation(self.lots, origin_score, &mut scratch.mixture, &mut scratch.right_scores,
+        right.scores_with_continuation(self.lots, &mut scratch.mixture, &mut scratch.right_scores,
             &mut scratch.branches, &mut scratch.continuation, &mut scratch.fill_continuation,
             prefix_only, work, &mut continuation_difference)?;
         let separate = scratch.mixture.difference(left.law.probabilities.iter().copied()
@@ -1566,19 +1558,26 @@ impl InventoryState {
     }
 
     pub(super) fn compare_review(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
         work: &mut dyn SolverWork,
-        continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
-    ) -> Result<(Interval, Option<Interval>)> {
+        mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
+    ) -> Result<ReviewComparison> {
+        if self.lots != incumbent.lots {
+            return Err("inventory comparison requires a common origin".into());
+        }
         scratch.quantity_prefix.last_jump_advantage = None;
-        let score = self.compare_review_until(
-            incumbent, constraints, scratch, origin_score, work, None, continuation_difference,
+        let paired_advantage = self.prepare_paired_advantage(
+            incumbent, constraints, scratch, work, &mut continuation_difference,
         )?;
-        Ok((score, scratch.quantity_prefix.last_jump_advantage))
+        let inventory_jump = scratch.quantity_prefix.last_jump_advantage;
+        let score = self.refine_joint_comparison(
+            incumbent, constraints, scratch, paired_advantage, work, continuation_difference,
+        )?;
+        Ok(ReviewComparison { score, paired_advantage, inventory_jump })
     }
 
     pub(super) fn compare_review_until(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
         work: &mut dyn SolverWork, sufficient: Option<&dyn Fn(Interval) -> bool>,
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
@@ -1598,18 +1597,27 @@ impl InventoryState {
                 return Ok(bound);
             }
         }
-        self.prepare_comparison(incumbent, work)?;
-        let coarse = self.advantage_rate_paired(incumbent, constraints, scratch,
-            |target| continuation_difference(target, work))?;
-        record_stage("coarse", coarse);
+        let coarse = self.prepare_paired_advantage(
+            incumbent, constraints, scratch, work, &mut continuation_difference,
+        )?;
         if sufficient.is_some_and(|enough| enough(coarse)) {
             return Ok(coarse);
         }
-        self.refine_joint_comparison(incumbent, constraints, scratch, origin_score, coarse, work, continuation_difference)
+        self.refine_joint_comparison(incumbent, constraints, scratch, coarse, work, continuation_difference)
+    }
+
+    fn prepare_paired_advantage(
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
+        work: &mut dyn SolverWork,
+        mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
+    ) -> Result<Interval> {
+        self.prepare_comparison(incumbent, work)?;
+        self.advantage_rate_paired(incumbent, constraints, scratch,
+            |target| continuation_difference(target, work))
     }
 
     fn refine_joint_comparison(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
         mut coarse: Interval, work: &mut dyn SolverWork,
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
@@ -1620,24 +1628,21 @@ impl InventoryState {
             left.fill_tails.iter().chain(&right.fill_tails).any(Option::is_some)
         });
         if shared_fill && self.prepare_joint_comparison(incumbent, constraints, scratch, true, work)? {
-            let prefix = self.joint_advantage_rate(incumbent, constraints, scratch, origin_score,
+            let prefix = self.joint_advantage_rate(incumbent, constraints, scratch,
                 true, work, &mut continuation_difference)?;
-            record_stage("shared-fill joint", prefix);
             coarse = coarse.clamp(prefix.lower, prefix.upper)?;
             if !coarse.contains(0.0) { return Ok(coarse) }
         }
         if !self.prepare_joint_comparison(incumbent, constraints, scratch, false, work)? {
             return Ok(coarse);
         }
-        let joint = self.joint_advantage_rate(incumbent, constraints, scratch, origin_score,
+        let joint = self.joint_advantage_rate(incumbent, constraints, scratch,
             false, work, &mut continuation_difference)?;
-        record_stage("joint", joint);
         coarse.clamp(joint.lower, joint.upper)
     }
 
     fn has_continuation_uncertainty(&self, other: &Self) -> bool {
-        [self, other].iter().any(|state| !state.jumps.is_empty()
-            || state.rate.review().is_some_and(|review| review.has_path_score))
+        [self, other].iter().any(|state| !state.jumps.is_empty())
     }
 
     pub(super) fn advantage_rate_paired(
@@ -1689,7 +1694,6 @@ impl InventoryState {
         mut continuation_difference: impl FnMut(i64) -> Result<Interval>,
     ) -> Result<Interval> {
         let flow = advantage;
-        record_stage("flow", flow);
         let capacity = self.jumps.len().saturating_add(incumbent.jumps.len());
         prefix.paired_rates.clear();
         prefix.paired_rates.try_reserve_exact(capacity)
@@ -1701,8 +1705,6 @@ impl InventoryState {
             Ok(())
         })?;
         let jump_advantage = prefix.evaluate(self.lots)?;
-        record_stage("paired jumps", advantage.sub(flow).unwrap_or(advantage));
-        record_stage("telescoped jumps", jump_advantage);
         prefix.last_jump_advantage = Some(jump_advantage);
         let telescoped = flow.add(jump_advantage)?;
         advantage.clamp(telescoped.lower, telescoped.upper)
@@ -3065,12 +3067,10 @@ impl InventoryPolicy {
             possibly_positive[index] = false;
             let original = replaced.get(index).and_then(Option::as_ref);
             let waiting = original.unwrap_or(&self.states[index]);
-            work.charge(slices)?;
-            let origin_score = values.score_at_slices(index, points.clone(), bands.clone(), constraints)?;
             reserve_solver_items::<[(i64, Interval); 4]>(work, self.states.len())?;
             let mut paired_deltas = HashMap::<i64, Interval>::new();
             let mut compare = |left: &InventoryState, right: &InventoryState, sufficient: Option<&dyn Fn(Interval) -> bool>, work: &mut dyn SolverWork| {
-                left.compare_review_until(right, constraints, &mut comparison_scratch, origin_score, work, sufficient, |target, work| {
+                left.compare_review_until(right, constraints, &mut comparison_scratch, work, sufficient, |target, work| {
                     if let Some(&delta) = paired_deltas.get(&target) {
                         return Ok(delta);
                     }
@@ -3301,7 +3301,7 @@ impl InventoryPolicy {
             })?;
             let capacity = maximum_outcomes.max(law.probabilities.len());
             reserve_solver_buffers(work, &[
-                (capacity, std::mem::size_of::<(Interval, ValueVector)>()),
+                (capacity, std::mem::size_of::<(usize, Interval, ValueVector)>()),
                 (law.probabilities.len(), std::mem::size_of::<(Interval, ValueVector)>()),
                 (capacity.saturating_mul(2),
                     std::mem::size_of::<(Interval, f64)>() + std::mem::size_of::<f64>()
@@ -3356,40 +3356,32 @@ impl InventoryPolicy {
                 conditional_values.clear();
                 for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
                     work.charge(1)?;
-                    let value = if let Some(path) = &outcome.path_value {
-                        // This branch already contains its complete remaining
-                        // path value, including unresolved execution obligations.
-                        path.evaluate(remaining)?
+                    let inventory = (
+                        state.lots.checked_add(outcome.signed_fill_lots.0)
+                            .ok_or("original review inventory overflow")?,
+                        state.lots.checked_add(outcome.signed_fill_lots.1)
+                            .ok_or("original review inventory overflow")?,
+                    );
+                    let successor = if funding.is_empty() {
+                        query.evaluate_with_work(inventory, next, work)?
                     } else {
-                        let inventory = (
-                            state.lots.checked_add(outcome.signed_fill_lots.0)
-                                .ok_or("original review inventory overflow")?,
-                            state.lots.checked_add(outcome.signed_fill_lots.1)
-                                .ok_or("original review inventory overflow")?,
+                        let (low, high) = outcome.signed_fill_prefix_lots
+                            .ok_or("Unknown: original review needs inventory-at-Funding evidence")?;
+                        if low > outcome.signed_fill_lots.0.min(0) || high < outcome.signed_fill_lots.1.max(0) {
+                            return Err("invalid original review fill prefix support".into());
+                        }
+                        let prefix_inventory = (
+                            state.lots.checked_add(low).ok_or("Funding prefix inventory overflow")?,
+                            state.lots.checked_add(high).ok_or("Funding prefix inventory overflow")?,
                         );
-                        let successor = if funding.is_empty() {
-                            query.evaluate_with_work(inventory, next, work)?
-                        } else {
-                            let (low, high) = outcome.signed_fill_prefix_lots
-                                .ok_or("Unknown: original review needs inventory-at-Funding evidence")?;
-                            if low > outcome.signed_fill_lots.0.min(0) || high < outcome.signed_fill_lots.1.max(0) {
-                                return Err("invalid original review fill prefix support".into());
-                            }
-                            let prefix_inventory = (
-                                state.lots.checked_add(low).ok_or("Funding prefix inventory overflow")?,
-                                state.lots.checked_add(high).ok_or("Funding prefix inventory overflow")?,
-                            );
-                            query.successor_through_funding(
-                                inventory, prefix_inventory, next, funding, remaining, work,
-                            )?
-                        };
-                        outcome.value_at_review()?.add(&successor)?
+                        query.successor_through_funding(
+                            inventory, prefix_inventory, next, funding, remaining, work,
+                        )?
                     };
-                    conditional_values.push((outcome.probability, value));
+                    let value = outcome.value_at_review()?.add(&successor)?;
+                    conditional_values.push((outcome.command_fill_lots, outcome.probability, value));
                 }
-                let value = ValueVector::conditional_mixture_with(
-                    conditional_values.iter().map(|(probability, value)| (*probability, value)), &mut scratch,
-                )?;
+                let value = ValueVector::conditional_command_mixture(&conditional_values, &mut scratch, work)?;
                 public_values.push((probability, value));
             }
             let value = ValueVector::conditional_mixture_with(
@@ -3804,12 +3796,22 @@ impl InventoryValues {
     /// Inventory-only jump of one reference value at one clock. A transition
     /// that keeps the same inventory reuses the very same enclosed operand.
     pub fn same_time_difference(&self, origin: i64, target: i64, remaining_seconds: f64) -> Result<ValueVector> {
+        let mut work = usize::MAX;
+        self.same_cut_difference(origin, target, Interval::point(remaining_seconds), &mut work)
+    }
+
+    /// Compare the same inventory continuation at each common possible clock
+    /// before taking its hull. Funding nodes and open bands stay separate.
+    pub(super) fn same_cut_difference(
+        &self, origin: i64, target: i64, remaining: Interval, work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
         let (origin, _) = self.covered_indices((origin, origin))?;
         let (target, _) = self.covered_indices((target, target))?;
-        let (points, bands) = self.time_slices(Interval::point(remaining_seconds))?;
+        let (points, bands) = self.time_slices(remaining)?;
         if origin == target {
             return Ok(ValueVector::zero());
         }
+        work.charge(points.len().saturating_add(bands.len()))?;
         let mut delta = None;
         for slice in self.points[points].iter().chain(&self.bands[bands]) {
             include_hull(&mut delta, &slice[target].sub(&slice[origin])?)?;
@@ -3873,7 +3875,8 @@ mod tests {
                     probability: Interval::new(lower, upper)?,
                     reward: ValueVector::zero(),
                     order_residual: None,
-                    path_score: None, path_value: None,
+                    command_fill_lots: 0,
+                    path_score: (), path_value: (),
                 })
             }).collect::<Result<Vec<_>>>()?;
         for change in -1..=3 {

@@ -8,18 +8,27 @@
 
 [最终设计](FINAL_SYSTEM_DESIGN.md)定义生产合同，[实现状态](IMPLEMENTATION_STATUS.md)记录源码进展和证据。本页记录已有 ControlSnapshot 迁移的源码落点、已删除的入口及仍需交接的持久状态。当前需按最终设计 §5.1、§8.3、§9 切换并验收共享条件成交模型、有效库存生成元、改进策略发布及 Trader 目标消费。下文的已接通记录以原迁移基线为准。
 
+### 当前深度入口接管（#409）
+
+Trader 的 Core 持有唯一订单簿及已提交的公开来源水位。连接器不再维护订单簿、快照桥接标记或来源序号副本。重连后，新快照的来源水位进入 `SnapshotAwaitingBridge`，首条合格增量消费这个状态，后继增量必须匹配已提交父序号。Core 应用失败时记为深度失效并走原有重新订阅流程。原始消息摘要算法与持久字段沿用现有格式。当前只完成源码和调用链核对。
+
+以下涉及独立 Learner、发布文件、旧检查点和旧运行模式的条目为历次迁移记录。当前运行入口与未完成事项以[实现状态](IMPLEMENTATION_STATUS.md)顶部为准。
+
 ### 基础设施退出条件
 
 | 当前路径 | 退出条件 |
 |---|---|
 | 原始采集与提交屏障 | 源码已移除原始采集双写及提交屏障。停机结果和 watchdog 接管使用 Core WAL。运行报告使用有界 Runlog，可选校验 Core。目标机恢复待验收。 |
-| Learning Store | 源码已删除独立派生日志及其压缩入口。两个 Learner 跟随同一 Core 持久水位。控制 Learner 原子保存执行统计、待成熟 Markout 和消费书签。存量切换与跨重启连续性待目标机验证。 |
+| Trader 内部学习 | 学习直接消费 Core 已应用事件。学习检查点绑定 Core WAL 水位，保存执行统计和待成熟 Markout。跨重启连续性待目标机验证。 |
+| Core WAL 批写入 | 异步批次由一个常驻线程按顺序写入并同步，批缓冲在完成后复用。增险发送以自身 Attempt 的持久水位为准。同版恢复和尾延迟待目标机验证。 |
 | 请求预算 | 窗口用量与 reservation 使用持久有序映射，普通事务按受影响路径复制并保持原子提交；完整账务图只在恢复边界验证。服务请求和已终结命令的请求身份在所有可能窗口过期后回收，未决命令保留独立义务。命令及订单历史仍供迟到回报归因与私有执行学习使用，安全压缩边界尚未取得证明。目标机吞吐与长期容量仍待验收。 |
 | 经营期 Core 历史 | 经营报告读取支持关账的 Core 检查点，检查点保留账务、资本占用、执行指标和开闭核账切面。全量归档搬移已删除，由已验证的消费者水位决定分段直接回收。 |
 | 故障诊断 | 停机、核账异常及保护计划使用有界 Runlog 记录原因、事实水位、模型身份、敞口和未决义务。诊断故障发出告警。权威持久化失败继续冻结新增风险并执行保护。 |
-| CLI 与部署 | 当前运行入口包括 Real、Learner、Watchdog、Status、Control、Report 和 Verify。Shadow 配置生成器、观察脚本及 systemd 单元已删除。核账查询使用 `query`，人工解除使用 `clear-halt compliance/request-cooldown/operator`，保留每类解除的独立核验条件。三个原独立解除命令及其提示引用已删除。 |
+| CLI 与部署 | 长期服务为 Real 与 Watchdog。Status、Control、Report 和 Verify 用于状态查看、授权操作和证据核对。核账查询使用 `query`，人工解除使用 `clear-halt compliance/request-cooldown/operator`，各类解除分别核验。 |
 
-目标机验收使用同一生产 Core，检查公共行情、账户、订单与账务恢复、两个 Learner 的连续水位、留存回收、CPU、内存和决策延迟。各阶段按实际证据登记。
+目标机验收使用同一生产 Core，检查公共行情、账户、订单与账务恢复、Trader 学习水位、留存回收、CPU、内存和决策延迟。各阶段按实际证据登记。
+
+以下生产迁移表记录当时版本的交付状态。
 
 | 顺序 | 生产迁移 |
 |---|---|
@@ -55,13 +64,15 @@
 
 Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型、市场状态、执行信念、控制快照与最近决策；`control/` 为控制路径（`interval`、`model`、`reward`、`market`、`execution`、`fill`、`kernel`、`snapshot`、`select`）；`joint/` 保留公共 Hawkes（`hawkes`、`fitting`、`online`、`numeric`、`statistics`）、命令类型 `control` 与身份工具 `controller`；`risk.rs` 的 `RiskMandate` 携带 `operating` 授权（识别授权与实验预算已删除，#485 包 E）；`status.rs` 发布模型/快照身份、资格、乘子与最近决策摘要。
 
-连接器（`exchange-connectors`）：`session.rs` 把事实送入 Core 并在触发点调用 `Engine::decide`；`daemon.rs` 主循环、生命周期 tick、决策日志与状态发布；`model_lifecycle.rs` 读取 Learner 发布并安装；`model_lifecycle/learner.rs` 控制 Learner；`model_lifecycle/public_learner.rs` 公共 Learner；`learning_window.rs` 公共收据准入；`operating_report.rs` 只读经营期报告；`driver.rs`、`auto_recovery.rs`、`watchdog.rs` 执行、核账与保护。
+连接器（`exchange-connectors`）：`session.rs` 把事实送入 Core，调度决策工作线程并提交通过复验的决策。`daemon.rs` 运行 Trader 主循环、决策日志及状态发布。`model_lifecycle/host.rs` 管理当前学习检查点及后台求解，`model_lifecycle.rs` 接收线程内的发布结果并经 Core 安装。`model_lifecycle/learner.rs` 和 `model_lifecycle/public_learner.rs` 维护 Trader 内的统计，`learning_window.rs` 核对公共收据。`operating_report.rs` 生成只读经营期报告，`driver.rs`、`auto_recovery.rs` 和 `watchdog.rs` 负责执行、核账及保护。
 
 部署（`deploy/`）：`mm-mkconfig.py` 只接受 `--live-policy` 并核验当前账户事实；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle` 与经营授权；独立 Learner 进程、`mm-learner@` 单元、留存协议与跨进程发布已删除（#485 包 D）；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Shadow 配置生成、部署观察脚本与 Shadow systemd 单元已删除。当前配置必填 execution，私有账户流随实盘启动。Real 和 watchdog 共用当前授权格式校验，watchdog 允许授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
 
 ## 持久格式切换
 
-线上切换目标为只读取当前格式。旧文件用于封存、交易所事实核对及必要的统计交接。缺少锚点、精确账务字段或消费水位时，先从可核验的原始证据完成交接，再启用相应消费者。
+当前 Trader 学习检查点由 `model_lifecycle/host.rs` 管理，按 Core WAL 序号与链哈希保存进程内统计。Core 恢复账务和未决义务，Trader 恢复学习统计并消费必要的权威后缀。当前检查点与回收的同版实机验证见[实现状态](IMPLEMENTATION_STATUS.md)。
+
+以下为旧版本持久格式的历史交接记录。线上切换目标为只读取当前格式。旧文件用于封存、交易所事实核对及必要的统计交接。缺少锚点、精确账务字段或消费水位时，先从可核验的原始证据完成交接，再启用相应消费者。
 
 当前格式拒绝缺失必需的事实身份、限流状态、学习充分统计和消费书签。条件成交标签保存精确预测索引并核对条件身份，缺失索引即拒绝读取。学习统计对象拒绝未知字段。Session 由 Core 恢复状态构建。
 

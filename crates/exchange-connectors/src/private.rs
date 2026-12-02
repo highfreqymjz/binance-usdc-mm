@@ -101,8 +101,12 @@ pub(crate) fn is_foreign_trade_event(raw: &Value, target_symbol: &str) -> bool {
     symbol.is_some_and(|symbol| symbol != target_symbol)
 }
 pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
+    let root = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
+    decode_payload(binding, raw, root)
+}
+
+pub(crate) fn decode_payload(binding: &Binding, raw: &[u8], root: Value) -> Result<PrivateEvidence> {
     binding.validate()?;
-    let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
     let mut fills = Vec::new();
     let mut orders = Vec::new();
     let h = hash(raw);

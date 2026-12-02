@@ -238,13 +238,9 @@ impl Session {
         binding.check_state(engine.state())?;
         crate::model_lifecycle::resource_pressure::start_observer();
         let identity = binding.contract.identity.clone();
-        let mut market = MarketAdapter::new(
-            binding.venue,
-            identity.clone(),
-            *binding.contract.units(),
-            engine.state().config.maximum_book_levels,
+        let market = MarketAdapter::new(
+            binding.venue, identity, *binding.contract.units(), engine.state(),
         )?;
-        market.seed_sources(engine.state())?;
         Ok(Self {
             binding,
             last_private_transport_ns: 0,
@@ -768,9 +764,9 @@ impl Session {
         connection: Option<u32>,
         wall_time_ns: Option<u64>,
     ) -> Result<Option<u64>> {
-        self.public_sampled_provenance_at(
+        self.public_packet_at(
             engine,
-            raw,
+            crate::market::PublicPacket::new(raw),
             receive_ns,
             apply_ns,
             connection,
@@ -778,10 +774,10 @@ impl Session {
             None,
         )
     }
-    pub(crate) fn public_sampled_provenance_at(
+    pub(crate) fn public_packet_at(
         &mut self,
         engine: &mut Engine,
-        raw: &[u8],
+        packet: crate::market::PublicPacket<'_>,
         receive_ns: u64,
         apply_ns: u64,
         connection: Option<u32>,
@@ -812,7 +808,6 @@ impl Session {
         }
         // Connection transitions are transport evidence even when the first
         // packet on the new connection repeats an exchange event.
-        let packet = crate::market::PublicPacket::new(raw);
         let observation = self.market.observation(&packet).map(|mut observation| {
             observation.connection = connection;
             observation.sampled_receive_ns = sampled_receive_ns;
@@ -904,18 +899,16 @@ impl Session {
             }
             return result.map(Some);
         }
-        let mut next = self.market.clone();
-        next.sync_sequences(engine.state());
         let mut facts_committed = false;
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
         let committed = (|| {
-            let Some(mut frame) = next.decode_canonical_packet(
+            let Some(mut frame) = self.market.decode_packet(
                 &packet,
                 observation,
                 receive_ns,
-                &engine.state().book,
+                engine.state(),
             )?
             else {
                 self.refresh_health(engine, apply_ns)?;
@@ -925,7 +918,6 @@ impl Session {
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when the statistical observation is unsupported. A
             // frame without Delivered remains a canonical-only frame.
-            // Commit adapter cursors only after the core accepts the frame.
             let (source, sequence, hash) = (
                 frame.source.clone(),
                 frame.sequence,
@@ -940,16 +932,9 @@ impl Session {
             result.map(Some)
         })();
         match committed {
-            // A frame without facts leaves the book unchanged but may still
-            // advance adapter cursors (the Binance snapshot bridge).
-            Ok(sequence) => {
-                self.market = next;
-                Ok(sequence)
-            }
+            Ok(sequence) => Ok(sequence),
             Err(reason) => {
-                if facts_committed {
-                    self.market = next;
-                } else {
+                if !facts_committed {
                     self.last_public_transport_ns = previous;
                 }
                 // A rejected source event cannot leave a previously usable
@@ -982,6 +967,19 @@ impl Session {
         wall_time_ns: Option<u64>,
         connection: Option<u32>,
     ) -> Result<u64> {
+        self.private_packet_at(engine, raw, None, receive_ns, apply_ns, wall_time_ns, connection)
+    }
+
+    pub(crate) fn private_packet_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        payload: Option<serde_json::Value>,
+        receive_ns: u64,
+        apply_ns: u64,
+        wall_time_ns: Option<u64>,
+        connection: Option<u32>,
+    ) -> Result<u64> {
         self.binding.check_state(engine.state())?;
         if let Some(connection) = connection {
             if self
@@ -1002,7 +1000,7 @@ impl Session {
             }
             self.last_private_connection = Some(connection);
         }
-        let result = self.private_inner(engine, raw, receive_ns, apply_ns, wall_time_ns);
+        let result = self.private_inner(engine, raw, payload, receive_ns, apply_ns, wall_time_ns);
         if result.is_err() {
             engine.apply(Event::Trip {
                 reason: "private_evidence_invalid".into(),
@@ -1223,12 +1221,16 @@ impl Session {
         &mut self,
         engine: &mut Engine,
         raw: &[u8],
+        payload: Option<serde_json::Value>,
         receive_ns: u64,
         apply_ns: u64,
         wall_time_ns: Option<u64>,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
-        let evidence = private::decode(&self.binding, raw)?;
+        let evidence = match payload {
+            Some(payload) => private::decode_payload(&self.binding, raw, payload)?,
+            None => private::decode(&self.binding, raw)?,
+        };
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
         let source = v["e"].as_str().ok_or("missing private event")?;
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));

@@ -1,28 +1,22 @@
 //! Structural order and command evidence: the covered price domain inside
-//! which the Trader kernel values every resting order and command outcome,
-//! and the worst-case whole-path bound for an unresolved command result.
+//! which the Trader kernel values resting orders and command outcomes,
+//! and the common envelope for the inventory continuation.
 use super::*;
 use mm_core::control::{
     reward::ValueVector,
-    snapshot::{ContinuationLotBounds, HorizonFundingEvidence, OrderContinuationEvidence},
+    snapshot::{HorizonFundingEvidence, OrderContinuationEvidence},
     terminal::TerminalExitRow,
 };
 
 /// Whole-path bounds from the action cut through disposal: worst-case
 /// inventory, execution, fee, rounding, Funding, margin and Mark-variation
 /// envelopes over the given prices and capacity.
-struct WholePath {
-    end: u64,
-    reference: ValueVector,
-    bounds: ContinuationLotBounds,
-}
-
 #[allow(clippy::too_many_arguments)]
-fn whole_path_bounds(
+fn inventory_reference_envelope(
     state: &State, model: &Model, funding: &HorizonFundingEvidence, rows: &[TerminalExitRow],
     now: u64, gross: u32, capacity: i64, maximum_duration: u64, maximum_requests: f64, variation: f64,
-    mut prices: impl Iterator<Item = i64>, concurrent_lots: Option<u32>,
-) -> Result<WholePath> {
+    mut prices: impl Iterator<Item = i64>,
+) -> Result<ValueVector> {
     let contract = &state.config.contract;
     let units = contract.units();
     let end = funding.operating_end_ns;
@@ -121,15 +115,7 @@ fn whole_path_bounds(
     for resource in &mut path.resources {
         *resource = resource.max(floor);
     }
-    let reference = path.hull(&ValueVector::zero())?;
-    let bounds = ContinuationLotBounds {
-        maximum_concurrent_lots: concurrent_lots,
-        remaining_seconds: time,
-        per_second: ValueVector::zero(),
-        before_end_jumps: ValueVector::zero(),
-        disposal: path,
-    };
-    Ok(WholePath { end, reference, bounds })
+    path.hull(&ValueVector::zero())
 }
 
 /// Structural order and command valuation without execution history.
@@ -142,8 +128,8 @@ fn whole_path_bounds(
 /// order capacity is the whole gross domain. The Trader kernel values
 /// resting orders and settled command outcomes by event-by-event
 /// propagation through the review. The worst-case whole-path bound over
-/// those prices and that capacity is kept for the inventory reference
-/// domain and for an unresolved command result only. Clearance time is
+/// those prices and that capacity is kept for the inventory reference.
+/// Clearance time is
 /// the authorized disposal window before the next excluded Funding,
 /// requests the authorized request rate over it, and Mark variation the
 /// Official Mark QR rate integrated over the path.
@@ -168,7 +154,7 @@ pub(super) fn structural_evidence(
         .ok_or("structural clearance has no disposal window before the next excluded Funding")?;
     let path_seconds = (last.saturating_sub(now)) as f64 / 1e9;
     let maximum_requests = mandate.request_rate_limit * path_seconds;
-    // whole_path_bounds takes the path's accumulated Mark variation
+    // The reference envelope takes the path's accumulated Mark variation
     // (ticks²), not a rate: integrate the
     // local rate over the whole path to disposal. The local rate is an
     // estimate, not a pathwise bound.
@@ -190,10 +176,9 @@ pub(super) fn structural_evidence(
     if minimum_price_ticks > maximum_price_ticks {
         return Err("structural clearance has an empty covered price domain".into());
     }
-    let WholePath { end, reference, bounds } = whole_path_bounds(
+    let reference = inventory_reference_envelope(
         state, model, funding, rows, now, gross, capacity, maximum_duration, maximum_requests,
         variation, [minimum_price_ticks, maximum_price_ticks].into_iter(),
-        Some(gross),
     )?;
     let structural_orders = mm_core::control::snapshot::StructuralOrderDomain {
         minimum_price_ticks, maximum_price_ticks,
@@ -215,7 +200,7 @@ pub(super) fn structural_evidence(
         authorization_sha256: fingerprint(&state.config.mandate)?,
         valuation_cut_sha256: state.working_transition_cut()?,
         joint_path_law_sha256: fingerprint(&(
-            "structural-order-domain-v1", through, &structural_orders, funding, rows, &bounds,
+            "structural-order-domain-v2", through, &structural_orders, funding, rows, &reference,
         ))?,
         operating_end_ns: end,
         valid_until_ns: end,
@@ -223,7 +208,6 @@ pub(super) fn structural_evidence(
         maximum_order_portfolio_lots: gross,
         structural_orders,
         inventory_reference: reference,
-        uncovered_command: bounds,
     })
 }
 

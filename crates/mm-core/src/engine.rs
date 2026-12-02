@@ -1552,6 +1552,20 @@ impl State {
         }
         Ok(())
     }
+    fn invalidate_book(&mut self, reason: &str) -> Result<()> {
+        if reason.is_empty() {
+            return Err("empty book invalidation".into());
+        }
+        self.book.invalid = Some(reason.to_owned());
+        self.interrupt_observation(reason)?;
+        self.health = None;
+        self.safety.health = None;
+        if let Some(health) = &mut self.system_health {
+            health.book = crate::health::FeedHealth::invalid(reason.to_owned());
+        }
+        Ok(())
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
         config.mandate.validate()?;
@@ -2443,7 +2457,7 @@ impl State {
                 official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
                 resting_inventory_reference: Some(orders.inventory_reference),
-                uncovered_command: Some(orders.uncovered_command),
+                uncovered_command: None,
             };
             continuation.validate_inputs()?;
             self.check_official_mark_risk_units(&continuation)?;
@@ -2508,48 +2522,7 @@ impl State {
             .min(i64::from(continuation.maximum_gross_lots));
         inputs.bid_lots = self.config.mandate.allows_side(1).then_some(max);
         inputs.ask_lots = self.config.mandate.allows_side(-1).then_some(max);
-        let (mut candidates, mut complete) = crate::control::select::quote_candidates_with_work(&inputs, model, work)?;
-        candidates.retain(|candidate| {
-            candidate.requests <= inputs.request_headroom
-                && matches!(candidate.plan.commands.as_slice(), [command]
-                    if matches!(command.action, Action::Post { .. }))
-        });
-        // The reference strategy only supplies a valid continuation bound:
-        // any reference policy gives rigorous values, a better one gives
-        // tighter values. Live decisions still search every legal size. At
-        // each price the reference considers the smallest generated size,
-        // the dyadic sizes and the largest one, so the scan grows with the
-        // logarithm of the size range instead of the range itself. A side
-        // whose sizes were thinned no longer claims a complete surface.
-        let geometry = |candidate: &crate::control::select::Candidate| match candidate.kind {
-            crate::control::select::CandidateKind::Post { side, price_ticks, lots } => Some((side, price_ticks, lots)),
-            _ => None,
-        };
-        let mut kept = Vec::with_capacity(candidates.len());
-        let mut thinned = [false; 2];
-        for (index, candidate) in candidates.iter().enumerate() {
-            let Some((side, price, lots)) = geometry(candidate) else { continue };
-            let same_price = |other: Option<&crate::control::select::Candidate>| {
-                other.and_then(geometry).is_some_and(|(s, p, _)| s == side && p == price)
-            };
-            let first = !same_price(index.checked_sub(1).and_then(|i| candidates.get(i)));
-            let last = !same_price(candidates.get(index + 1));
-            let keep = first || last || (lots > 0 && (lots as u64).is_power_of_two());
-            if keep {
-                kept.push(index);
-            } else {
-                thinned[usize::from(side > 0)] = true;
-            }
-        }
-        if kept.len() < candidates.len() {
-            let mut index = 0;
-            let keep = kept.into_iter().collect::<std::collections::BTreeSet<_>>();
-            candidates.retain(|_| { let k = keep.contains(&index); index += 1; k });
-            for (covered, thinned) in complete.iter_mut().zip(thinned) {
-                *covered &= !thinned;
-            }
-        }
-        Ok((candidates, complete))
+        crate::control::select::reference_post_candidates(&inputs, model, work)
     }
 
     /// Build and value a frozen reference strategy on the Learner's account cut.
@@ -2712,8 +2685,8 @@ impl State {
                 let candidate = post.as_ref();
                 let (waiting, mut posts) = inventory_reference_rows(
                     &inputs, model, continuation, &lattice, lots, candidate.as_slice(), review_end_ns,
-                    review_deadline, source_remaining, None, Interval::point(capital),
-                    &terminal.disposal, None, post.is_none(), &mut review, installed_values, &mut work, None,
+                    review_deadline, source_remaining, Interval::point(capital),
+                    &terminal.disposal, None, post.is_none(), &mut review, installed_values, &mut work,
                 )?;
                 rows.push(waiting.or_else(|| posts.pop()).ok_or("frozen reference action lacks current evidence")?);
             }
@@ -2781,10 +2754,10 @@ impl State {
             let waiting_capital = contract.required_margin(contract.notional(mark, waiting_quantity)?)?
                 as f64 / money_scale;
             let (waiting, _) = crate::control::select::inventory_reference_rows(
-                &inputs, model, continuation, &lattice, lots, &[], review_end_ns, review_deadline, source_remaining, None,
+                &inputs, model, continuation, &lattice, lots, &[], review_end_ns, review_deadline, source_remaining,
                 crate::control::interval::Interval::point(waiting_capital),
                 &settlement.terminal[index].disposal, Some(constraints), true, &mut reference_review, installed_values,
-                &mut work, None,
+                &mut work,
             )?;
             states.push(waiting.ok_or("reference inventory lacks a waiting baseline")?);
             capital_by_inventory.push(waiting_capital);
@@ -2829,8 +2802,8 @@ impl State {
                         .map_err(|_| "selected reference is outside the enumerated quote domain")?;
                     return crate::control::select::inventory_reference_rows(
                         &inputs, model, continuation, &lattice, lots, &[reference_posts[position]], review_end_ns,
-                        review_deadline, source_remaining, None, crate::control::interval::Interval::point(waiting_capital),
-                        &waiting.disposal, None, false, &mut reference_review, installed_values, work, None,
+                        review_deadline, source_remaining, crate::control::interval::Interval::point(waiting_capital),
+                        &waiting.disposal, None, false, &mut reference_review, installed_values, work,
                     ).map(|(_, rows)| (rows, None));
                 }
                 legal_quotes.clear();
@@ -2874,9 +2847,9 @@ impl State {
                     }
                 }
                 let (_, choices) = crate::control::select::inventory_reference_rows(
-                    &inputs, model, continuation, &lattice, lots, &legal_quotes, review_end_ns, review_deadline, source_remaining, None,
+                    &inputs, model, continuation, &lattice, lots, &legal_quotes, review_end_ns, review_deadline, source_remaining,
                     crate::control::interval::Interval::point(waiting_capital),
-                    &waiting.disposal, Some(constraints), false, &mut reference_review, installed_values, work, None,
+                    &waiting.disposal, Some(constraints), false, &mut reference_review, installed_values, work,
                 )?;
                 let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
                     && (!sell_allowed || sell_room < minimum_possible_quote);
@@ -3711,6 +3684,8 @@ impl State {
         let next_order_id = self.next_order_id()?;
         Ok(ControlInputs {
             now_ns,
+            official_mark_atoms: self.official_mark.as_ref()
+                .ok_or("official mark evidence missing")?.price_atoms,
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
@@ -6900,35 +6875,19 @@ impl State {
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
-                self.book.snapshot(snapshot)?;
+                if let Err(reason) = self.book.snapshot(snapshot) {
+                    self.invalidate_book(&reason)?;
+                }
                 self.health = None;
                 self.safety.health = None;
             }
             Event::BookDelta(delta) => {
                 self.clock(delta.receive_ns)?;
-                if self.book.delta(delta).is_err() {
-                    self.interrupt_observation("canonical depth discontinuity")?;
-                    self.health = None;
-                    self.safety.health = None;
-                    if let Some(h) = &mut self.system_health {
-                        h.book = crate::health::FeedHealth::invalid(
-                            "canonical depth discontinuity".to_string(),
-                        );
-                    }
+                if let Err(reason) = self.book.delta(delta) {
+                    self.invalidate_book(&reason)?;
                 }
             }
-            Event::BookInvalid { reason } => {
-                if reason.is_empty() {
-                    return Err("empty book invalidation".into());
-                }
-                self.book.invalid = Some(reason.clone());
-                self.interrupt_observation(reason)?;
-                self.health = None;
-                self.safety.health = None;
-                if let Some(h) = &mut self.system_health {
-                    h.book = crate::health::FeedHealth::invalid(reason);
-                }
-            }
+            Event::BookInvalid { reason } => self.invalidate_book(reason)?,
             Event::InstallModel { model, now_ns, memory_cut, cuts_verified } => {
                 self.clock(*now_ns)?;
                 model.validate()?;
