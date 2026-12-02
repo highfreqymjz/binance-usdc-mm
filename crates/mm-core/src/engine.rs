@@ -2587,7 +2587,7 @@ impl State {
             && (exit.scope.model_sha256 != model.sha256()?
                 || exit.scope.authorization_sha256 != self.authorization_identity()?
                 || Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns
-                || exit.opening_mark_money_per_lot != self.official_mark_support_money_per_lot(model)?
+                || self.check_mark_valuation_domain(exit.opening_mark_money_per_lot).is_err()
                 || !through.covers(&exit.scope.through))
         {
             return Err("Unknown: terminal exit evidence does not cover the current model, authorization, opening Mark domain or WAL cut".into());
@@ -3387,9 +3387,7 @@ impl State {
             if Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
                 return Err("Unknown: terminal exit evidence uses a different authorized disposal cutoff".into());
             }
-            if exit.opening_mark_money_per_lot != self.official_mark_support_money_per_lot(model)? {
-                return Err("Unknown: terminal exit evidence uses a different opening Official Mark domain".into());
-            }
+            self.check_mark_valuation_domain(exit.opening_mark_money_per_lot)?;
         }
         if snapshot.active_model_sha256() != model.sha256()?
             || snapshot.market_scope_sha256 != ControlSnapshot::market_scope(model)?
@@ -4163,6 +4161,12 @@ impl State {
         self.official_mark_support_money_per_lot(model)?.mul(rate)?.scale(-1.0)
     }
 
+    /// The Official Mark domain, in money per lot, that valuations price:
+    /// the current Official Mark within the authorized operating stress move
+    /// (the price shock the risk checks already assume), inside the model's
+    /// market support. Without an authorized stress scenario it is the whole
+    /// support. A valuation applies while the current Official Mark lies in
+    /// the domain it priced (`check_mark_valuation_domain`).
     pub fn official_mark_support_money_per_lot(
         &self, model: &Model,
     ) -> Result<crate::control::interval::Interval> {
@@ -4172,14 +4176,44 @@ impl State {
         let units = contract.units();
         let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
             .ok_or("Official Mark money scale overflow")?;
-        let minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
+        let mut minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
         // Market support uses floored ticks. Valuation uses all Official
         // Mark price atoms in those ticks, including the last partial tick.
-        let maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick) - 1;
+        let mut maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick) - 1;
+        let stress = self.config.mandate.operating.as_ref().and_then(|scope| scope.operating_stress);
+        if let Some(stress) = stress {
+            let mark = i128::from(self.official_mark.as_ref()
+                .ok_or("Unknown: valuation needs a current Official Mark")?.price_atoms);
+            let mark_ticks = mark.div_euclid(i128::from(units.tick));
+            let low_ticks = mark_ticks - crate::contracts::ratio_ceil(mark_ticks, i128::from(stress.price_move_bps), 10_000)?;
+            let high_ticks = mark_ticks + 1 + crate::contracts::ratio_ceil(mark_ticks + 1, i128::from(stress.price_move_bps), 10_000)?;
+            minimum_mark = minimum_mark.max(low_ticks * i128::from(units.tick));
+            maximum_mark = maximum_mark.min(high_ticks * i128::from(units.tick) - 1);
+            if minimum_mark > maximum_mark {
+                return Err("Unknown: current Official Mark lies outside the model market support".into());
+            }
+        }
         let mark = Interval::from_integer(minimum_mark).hull(Interval::from_integer(maximum_mark));
         let money = Interval::from_integer(contract.notional(1, units.lot)?)
             .div_positive(Interval::from_integer(money_scale))?;
         mark.mul(money)
+    }
+
+    /// The current Official Mark lies in a priced valuation domain.
+    pub fn check_mark_valuation_domain(&self, priced: crate::control::interval::Interval) -> Result<()> {
+        use crate::control::interval::Interval;
+        let contract = &self.config.contract;
+        let units = contract.units();
+        let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
+            .ok_or("Official Mark money scale overflow")?;
+        let mark = i128::from(self.official_mark.as_ref()
+            .ok_or("Unknown: valuation needs a current Official Mark")?.price_atoms);
+        let current = Interval::from_integer(mark).mul(Interval::from_integer(contract.notional(1, units.lot)?)
+            .div_positive(Interval::from_integer(money_scale))?)?;
+        if current.lower < priced.lower || current.upper > priced.upper {
+            return Err("Unknown: the current Official Mark left the priced valuation domain".into());
+        }
+        Ok(())
     }
 
     fn check_inventory_funding_at(
