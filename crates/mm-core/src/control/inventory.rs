@@ -3022,8 +3022,12 @@ impl InventoryPolicy {
         let slices = points.len().saturating_add(bands.len());
         // Policy improvement changes H at every coordinate. Rebind both the
         // selected quote and the waiting decisions to this final H before
-        // publishing any positivity or ranking claim.
+        // publishing any positivity or ranking claim. The rescan is anytime:
+        // it uses half of the wall time left; a state it does not reach keeps
+        // the conservative claims (possibly positive, no ranking margin).
+        let rescan_deadline = work.time_left().map(|left| std::time::Instant::now() + left / 2);
         for index in 0..self.states.len() {
+            let rescan = !rescan_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
             let mut comparison_scratch = InventoryComparisonScratch::default();
             possibly_positive[index] = false;
             let original = replaced.get(index).and_then(Option::as_ref);
@@ -3062,6 +3066,11 @@ impl InventoryPolicy {
             };
             let mut margin = improvement;
             let mut offset = Some(0);
+            if !rescan {
+                possibly_positive[index] = true;
+                margin = None;
+                offset = None;
+            }
             while let Some(start) = offset {
                 let (choices, next) = scan(waiting, None, start, work)?;
                 if next.is_some_and(|next| next <= start) {
