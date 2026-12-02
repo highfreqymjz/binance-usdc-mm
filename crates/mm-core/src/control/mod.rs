@@ -17,5 +17,6 @@ pub mod model;
 pub mod resting;
 pub mod reward;
 pub mod select;
+pub mod smdp;
 pub mod snapshot;
 pub mod terminal;
