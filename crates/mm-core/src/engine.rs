@@ -5076,9 +5076,13 @@ impl State {
             .ok_or("risk intent lacks its originating decision certificate")?;
         let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
         self.check_model_contract(model)?;
+        // A decision evaluated off the event thread is checked at its
+        // evaluation time, no later than the intent and within the model's
+        // market freshness of it (`apply_decision`).
         if !certificate.risk_increasing
             || certificate.model_sha256 != model.sha256()?
-            || certificate.checked_ns != intent.created_ns
+            || certificate.checked_ns > intent.created_ns
+            || intent.created_ns - certificate.checked_ns > model.support.maximum_market_age_ns
             || certificate.expires_ns < intent.expires_ns
         {
             return Err(
@@ -5323,7 +5327,7 @@ impl State {
         // its review deadline to this intent in the same durable transition.
         if intent.command.id != id
             || !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
-            || certificate.checked_ns != intent.created_ns
+            || certificate.checked_ns > intent.created_ns
             || !certificate.risk_increasing
         {
             return Err("invalid originating Maker intent".into());
