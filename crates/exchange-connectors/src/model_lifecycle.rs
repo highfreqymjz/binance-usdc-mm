@@ -661,7 +661,7 @@ impl Lifecycle {
             let install_started = std::time::Instant::now();
             let installed = engine.install_control(snapshot.clone(), now_ns);
             eprintln!("control install: {} ms ({})", install_started.elapsed().as_millis(),
-                if installed.is_ok() { "ok" } else { "refused" });
+                installed.as_ref().map_or_else(|reason| format!("refused: {reason}"), |_| "ok".into()));
             match installed {
                 Ok(_) => {
                     self.status.control_installs += 1;
