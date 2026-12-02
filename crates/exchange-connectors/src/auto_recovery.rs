@@ -288,9 +288,9 @@ pub struct Recovery {
     policy: Policy,
     stage: Stage,
     started_ns: u64,
-    /// When the cycle was first stepped in each stage (diagnostics of a
-    /// cycle that runs past its bound).
-    stage_trace: Vec<(Stage, u64)>,
+    /// Each step of the cycle: its stage on entry, start time and duration
+    /// (diagnostics of a cycle that runs past its bound).
+    stage_trace: Vec<(Stage, u64, u64)>,
     end_ms: u64,
     account_config: Option<Response>,
     account_before: Option<Response>,
@@ -452,8 +452,13 @@ impl Recovery {
         session: &mut Session,
         io: &mut impl Io,
     ) -> Result<Progress> {
+        let entered = (self.stage, io.now_ns().unwrap_or(0));
         let result = self.step_reads(engine, session, io);
         let launched = io.launch(engine);
+        if self.stage_trace.len() < 64 {
+            let now = io.now_ns().unwrap_or(entered.1);
+            self.stage_trace.push((entered.0, entered.1, now.saturating_sub(entered.1)));
+        }
         if let Err(reason) = &result
             && reason != crate::service::READ_PENDING
             && !crate::driver::budget_refused(reason)
@@ -487,11 +492,6 @@ impl Recovery {
         io: &mut impl Io,
     ) -> Result<Progress> {
         let now = io.now_ns()?;
-        if self.stage_trace.last().is_none_or(|(stage, _)| {
-            std::mem::discriminant(stage) != std::mem::discriminant(&self.stage)
-        }) {
-            self.stage_trace.push((self.stage, now));
-        }
         if now < self.started_ns
             || now - self.started_ns
                 > self
@@ -501,7 +501,8 @@ impl Recovery {
                     .ok_or("recovery deadline overflow")?
         {
             let trace: Vec<String> = self.stage_trace.iter()
-                .map(|(stage, at)| format!("{stage:?}@{}ms", at.saturating_sub(self.started_ns) / 1_000_000))
+                .map(|(stage, at, spent)| format!("{stage:?}@{}+{}ms",
+                    at.saturating_sub(self.started_ns) / 1_000_000, spent / 1_000_000))
                 .collect();
             eprintln!("recovery cycle past its bound at {} ms: {}",
                 now.saturating_sub(self.started_ns) / 1_000_000, trace.join(" "));
