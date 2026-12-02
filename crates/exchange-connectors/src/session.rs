@@ -1789,6 +1789,13 @@ impl DecisionWorker {
             .spawn(move || {
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 while let Ok((state, now_ns)) = inbox.recv() {
+                    // A deferred record applies only within the model's market
+                    // freshness of its cut; the search takes at most half of
+                    // it, leaving the rest for the snapshot's queueing and the
+                    // event thread's application.
+                    let budget = state.model.as_ref()
+                        .map_or(u64::MAX, |model| model.support.maximum_market_age_ns / 2);
+                    mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         with_solver_memory(|| state.decide(now_ns, check_solver_memory))
