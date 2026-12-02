@@ -3814,17 +3814,10 @@ impl State {
                 ))
                 .transpose()?;
             let control = self.economic_control(now_ns)?;
-            let reference = self.reference_use(
-                control,
-                now_ns,
-                working_cut.as_deref(),
-                &execution_signature,
-                pending_command_headroom,
-            )?;
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
             let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, reference, working_cut.as_deref(), review_ns, started, check_solver_resources,
+                &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
                     let [command] = plan.commands.as_slice() else {
                         return Err("live plan needs exactly one command".into());

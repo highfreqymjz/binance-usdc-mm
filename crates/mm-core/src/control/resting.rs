@@ -51,11 +51,10 @@ use super::reward::{CAPITAL_SECONDS, REQUESTS, ValueVector};
 use crate::Result;
 use crate::joint::control::OrderKey;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Work of the resting propagation since the last `take_propagation_stats`
-/// on this thread: one decision evaluation's cost for offline replay.
+/// Work of a resting propagation in one decision evaluation. Retired with
+/// the interval candidate search (#485); kept so recorded decisions load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestingPropagationStats {
@@ -73,75 +72,11 @@ pub struct RestingPropagationStats {
 }
 
 thread_local! {
-    static STATS: RefCell<RestingPropagationStats> = RefCell::new(RestingPropagationStats::default());
     /// Measured wall cost on this thread of one stopped value and of one
     /// node in the backward pass, in nanoseconds (zero: not yet measured).
     static UNIT_COSTS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
     /// Measured mean wall cost (ns) and new states of one expansion.
     static EXPANSION_COST: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
-}
-
-/// Return and reset this thread's propagation counters.
-pub fn take_propagation_stats() -> RestingPropagationStats {
-    STATS.with(|stats| std::mem::take(&mut *stats.borrow_mut()))
-}
-
-fn record(update: impl FnOnce(&mut RestingPropagationStats)) {
-    STATS.with(|stats| update(&mut stats.borrow_mut()));
-}
-
-/// The external displayed book at the decision cut, own quantity removed,
-/// in ticks and lots: bids by descending price, asks by ascending price.
-#[derive(Debug, Clone, Default)]
-pub struct DisplayedLevels {
-    bids: Vec<(i64, i64)>,
-    asks: Vec<(i64, i64)>,
-    bid_floor_ticks: i64,
-    ask_ceiling_ticks: i64,
-}
-
-impl DisplayedLevels {
-    pub fn from_book(
-        book: &crate::facts::Book, tick_atoms: i64, lot_atoms: i64, own: &[KernelOrder],
-    ) -> Option<Self> {
-        let coverage = book.coverage.as_ref().filter(|_| book.invalid.is_none())?;
-        if tick_atoms <= 0 || lot_atoms <= 0 {
-            return None;
-        }
-        let levels = |side: i8, entries: Vec<(i64, i64)>| -> Vec<(i64, i64)> {
-            entries.into_iter().filter(|(price, _)| price % tick_atoms == 0).filter_map(|(price, quantity)| {
-                let ticks = price / tick_atoms;
-                let own_lots: i64 = own.iter().filter(|order| order.side == side && order.price_ticks == ticks)
-                    .map(|order| order.remaining_lots).sum();
-                let lots = quantity / lot_atoms - own_lots;
-                (lots > 0).then_some((ticks, lots))
-            }).collect()
-        };
-        Some(Self {
-            bids: levels(1, book.bids.iter().rev().map(|(price, quantity)| (*price, *quantity)).collect()),
-            asks: levels(-1, book.asks.iter().map(|(price, quantity)| (*price, *quantity)).collect()),
-            bid_floor_ticks: coverage.bid_floor.div_euclid(tick_atoms)
-                + i64::from(coverage.bid_floor.rem_euclid(tick_atoms) != 0),
-            ask_ceiling_ticks: coverage.ask_ceiling.div_euclid(tick_atoms),
-        })
-    }
-
-    /// The next displayed level strictly behind a touch price, or the
-    /// covered book edge when none is displayed.
-    fn behind(&self, side: i8, touch: i64) -> (i64, i64) {
-        if side > 0 {
-            self.bids.iter().copied().find(|(price, _)| *price < touch)
-                .unwrap_or((self.bid_floor_ticks.min(touch - 1), 0))
-        } else {
-            self.asks.iter().copied().find(|(price, _)| *price > touch)
-                .unwrap_or((self.ask_ceiling_ticks.max(touch + 1), 0))
-        }
-    }
-
-    fn size_at(&self, side: i8, price: i64) -> Option<i64> {
-        let levels = if side > 0 { &self.bids } else { &self.asks };
-        levels.iter().find(|(level, _)| *level == price).map(|(_, lots)| *lots)
-    }
 }
 
 /// A cancel in flight for a resting order. `age` is its age at the state;
@@ -257,7 +192,6 @@ pub(super) struct RestingValuation<'a, 'm> {
     cut: &'a KernelInput<'m>,
     values: Option<&'a InventoryValues>,
     contract: &'a crate::contracts::Contract,
-    levels: Option<&'a DisplayedLevels>,
     /// Seconds from the cut to the operating end.
     operating_seconds: f64,
     fee_quantum: f64,
@@ -280,7 +214,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
     /// at the next cut.
     pub(super) fn new(
         cut: &'a KernelInput<'m>, values: Option<&'a InventoryValues>, contract: &'a crate::contracts::Contract,
-        levels: Option<&'a DisplayedLevels>, operating_end_ns: u64, fee_rounding_scale: u8, tolerance: f64,
+        operating_end_ns: u64, fee_rounding_scale: u8, tolerance: f64,
     ) -> Result<Self> {
         if fee_rounding_scale > 18 || !tolerance.is_finite() || tolerance <= 0.0 {
             return Err("invalid resting valuation settings".into());
@@ -298,7 +232,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             cancel_grid.extend(law.operations[1].iter().map(|point| point.seconds).filter(|seconds| *seconds > 0.0));
         }
         Ok(Self {
-            cut, values, contract, levels, operating_seconds,
+            cut, values, contract, operating_seconds,
             fee_quantum: 10_f64.powi(-i32::from(fee_rounding_scale)).next_up(),
             tolerance, grid, cancel_grid, cache: HashMap::new(), expansion_until: None,
         })
@@ -367,22 +301,13 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         touch.bid_ticks = row.bid_after_ticks;
         touch.ask_ticks = row.ask_after_ticks;
         for (index, side) in [(0usize, 1i8), (1, -1)] {
-            let (moved, improved, at) = if side > 0 {
-                (touch.bid_ticks != state.touch.bid_ticks, touch.bid_ticks > state.touch.bid_ticks, touch.bid_ticks)
+            let improved = if side > 0 {
+                touch.bid_ticks > state.touch.bid_ticks
             } else {
-                (touch.ask_ticks != state.touch.ask_ticks, touch.ask_ticks < state.touch.ask_ticks, touch.ask_ticks)
+                touch.ask_ticks < state.touch.ask_ticks
             };
-            if !moved {
-                continue;
-            }
-            match self.levels {
-                Some(levels) => {
-                    let (next, _) = levels.behind(side, at);
-                    touch.next_gap_ticks[index] = (at - next).abs().max(1);
-                    touch.depth_lots[index] = levels.size_at(side, at).unwrap_or(0);
-                }
-                None if improved => touch.next_gap_ticks[index] = 1,
-                None => {}
+            if improved {
+                touch.next_gap_ticks[index] = 1;
             }
         }
         let mut cancels = state.cancels.clone();
@@ -464,18 +389,12 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
     }
 
     /// An order strictly better than the external touch on its side has no
-    /// external queue ahead; one at the touch has at most the size the cut's
-    /// book displays there. Otherwise the queue ahead can only shrink.
+    /// external queue ahead. Otherwise the queue ahead can only shrink.
     fn reprice_queue(&self, state: &mut RestingState) {
         for order in &mut state.orders {
             let touch = if order.side > 0 { state.touch.bid_ticks } else { state.touch.ask_ticks };
             let inside = if order.side > 0 { order.price_ticks > touch } else { order.price_ticks < touch };
-            let mut upper = if inside { 0.0 } else { order.ahead_lots.upper };
-            if order.price_ticks == touch
-                && let Some(size) = self.levels.and_then(|levels| levels.size_at(order.side, touch))
-            {
-                upper = upper.min(Interval::from_integer(i128::from(size)).upper);
-            }
+            let upper = if inside { 0.0 } else { order.ahead_lots.upper };
             order.ahead_lots = Interval { lower: 0.0, upper };
         }
     }
@@ -547,14 +466,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             }
         }
         if !pending.is_empty() {
-            let started = std::time::Instant::now();
             let states: Vec<_> = pending.iter().map(|(index, _)| roots[*index].clone()).collect();
             let solved = self.solve(&states, work);
-            let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            record(|stats| {
-                stats.solves = stats.solves.saturating_add(1);
-                stats.elapsed_ns = stats.elapsed_ns.saturating_add(elapsed);
-            });
             for ((index, key), value) in pending.into_iter().zip(solved?) {
                 self.cache.insert(key, value.clone());
                 answers[index] = Some(value);
@@ -594,7 +507,6 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         let mut current: Vec<usize> = layer.values().copied().collect();
         current.sort_unstable();
-        record(|stats| stats.roots = stats.roots.saturating_add(roots.len() as u64));
         // Anytime expansion: every unexpanded state takes its stopped value,
         // a rigorous enclosure, so less time only widens the result.
         let solve_started = std::time::Instant::now();
@@ -612,7 +524,6 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             let mut next: HashMap<StateKey, usize> = HashMap::new();
             for (position, &index) in current.iter().enumerate() {
                 work.charge(1)?;
-                record(|stats| stats.states = stats.states.saturating_add(1));
                 if expanding {
                     let now = std::time::Instant::now();
                     // After one more expansion: its own cost and its new states.
@@ -621,13 +532,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         (expand_ns + stop_ns * owed + back_ns * (nodes.len() as f64 + expand_children)).min(1e18) as u64,
                     );
                     expanding = !deadline.is_some_and(|deadline| finish >= deadline);
-                    if !expanding {
-                        let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        record(|stats| stats.expansion_ns = stats.expansion_ns.saturating_add(spent));
-                    }
                 }
                 if !expanding {
-                    record(|stats| stats.stopped = stats.stopped.saturating_add(1));
                     let value = if nodes[index].state.orders.is_empty() {
                         ValueVector::zero()
                     } else {
@@ -789,7 +695,6 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             ..self.cut.clone()
         };
         let mut kernel = InventoryReviewKernel::new(&input, work)?;
-        record(|stats| stats.kernels = stats.kernels.saturating_add(1));
         let rows = kernel.structural_rows(&input, earliest, work)?;
         let lots = state.orders.iter().map(|order| order.remaining_lots.unsigned_abs()).sum::<u64>();
         let price = state.orders.iter().map(|order| order.price_ticks).max().unwrap_or(0);

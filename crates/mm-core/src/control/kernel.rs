@@ -12,7 +12,7 @@
 //! observed memory, the displayed external depth and the released laws.
 use super::fill::FillMoments;
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items, InventoryFillExecutionBand, InventoryFillReward, InventoryFillTails, InventoryReviewLaw, InventoryReviewOutcome, InventoryReviewPath, InventoryReviewRow, InventoryReviewTiming, InventoryState};
+use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items, InventoryReviewLaw, InventoryReviewOutcome, InventoryReviewPath, InventoryReviewRow, InventoryReviewTiming, InventoryState};
 use super::market::Touch;
 use super::model::{CommandOperation, ExecutionLaw, MarketLaw};
 use crate::joint::control::OrderKey;
@@ -108,7 +108,6 @@ pub(super) struct StepRow {
     /// structural same-price FIFO law.
     execution: Option<usize>,
     shared_fill_moments: Option<(usize, FillMoments)>,
-    shared_fill_prefix: Option<SharedFillPrefixKey>,
     pub aggregate_channel: Option<usize>,
     /// Mark change over the step, ticks.
     pub mark_change_ticks: Interval,
@@ -321,7 +320,6 @@ pub(crate) struct InventoryReview {
     touch: Touch,
     mark_support_ticks: Interval,
     touch_shift_up_fraction: [Interval; 2],
-    reviews_per_second: Interval,
     mark_ticks_per_second: Interval,
     money_per_lot_tick: f64,
     mark_variation: super::mark_risk::MarkVariation,
@@ -443,7 +441,6 @@ impl InventoryReview {
             touch: input.touch.clone(),
             mark_support_ticks: input.mark_support_ticks,
             touch_shift_up_fraction: input.execution.touch_shift_up_fraction,
-            reviews_per_second,
             mark_ticks_per_second,
             money_per_lot_tick: input.money_per_lot_tick,
             mark_variation: input.mark_variation,
@@ -492,217 +489,6 @@ impl InventoryReview {
         Ok(waiting)
     }
 
-    pub(super) fn resting_forecast_rows(
-        &mut self, input: &KernelInput<'_>, work: &mut dyn SolverWork,
-    ) -> Result<Vec<StepRow>> {
-        self.kernel.fill_forecast_rows(input, work)
-    }
-
-    /// Keep all confirmed orders through the same public review used
-    /// to value a command on one of them.
-    pub(super) fn keeping_state(
-        &mut self, input: &KernelInput<'_>, continuation: &super::snapshot::LocalContinuation,
-        fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
-        disposal: ValueVector, constraints: &super::reward::OperatingConstraints,
-        values: Option<&super::inventory::InventoryValues>, contract: &crate::contracts::Contract,
-        levels: Option<&super::resting::DisplayedLevels>, work: &mut dyn SolverWork,
-    ) -> Result<InventoryState> {
-        self.require_source(input, continuation.operating_end_ns, Interval::point(input.horizon_seconds))?;
-        if fee_rounding_scale > 18 || input.requests != 0.0 {
-            return Err("invalid Keep review economics".into());
-        }
-        let gross = input.orders.iter().try_fold(input.inventory_lots.unsigned_abs(), |gross, order| {
-            gross.checked_add(order.remaining_lots.unsigned_abs()).ok_or("Keep review gross exposure overflow")
-        })?;
-        if input.orders.iter().any(|order| !continuation.covers_order_price(order))
-            || gross > u64::from(continuation.maximum_gross_lots)
-            || gross - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots)
-            || input.orders.iter().filter(|order| order.remaining_lots > 0).count() >= usize::BITS as usize {
-            return Err("Unknown: Keep review outside the certified gross domain".into());
-        }
-        let seconds_to_end = continuation.operating_end_ns.checked_sub(input.now_ns)
-            .ok_or("Unknown: Keep review is past the operating endpoint")? as f64 / 1e9;
-        let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
-        let rows = self.resting_forecast_rows(input, work)?;
-        let row_work = rows.len().saturating_mul(input.orders.len().max(1));
-        work.charge(row_work)?;
-        // Share probability dependencies only after matching the entire ordered
-        // public partition. Own fills and rewards belong to the conditional law.
-        let public_row = |row: &StepRow| (
-            row.event, row.probability, row.elapsed_seconds, row.time_support_seconds,
-            row.mark_change_ticks, row.trade_lot_support, row.bid_after_ticks, row.ask_after_ticks,
-        );
-        work.charge(self.rows.len().saturating_add(rows.len()))?;
-        let same_public_law = self.rows.iter().filter(|row| row.probability.upper > 0.0).map(public_row)
-            .eq(rows.iter().filter(|row| row.probability.upper > 0.0).map(public_row));
-        let law = if same_public_law {
-            std::sync::Arc::clone(&self.law)
-        } else {
-            InventoryReviewLaw::new(
-                rows.iter().filter(|row| row.probability.upper > 0.0)
-                    .map(|row| (row.probability, row.review_timing())),
-                self.reviews_per_second, input.now_ns, continuation.operating_end_ns, self.review_end_ns(),
-                Interval::point(input.horizon_seconds), work,
-            )?
-        };
-        // Structural evidence: the orders that still rest after each row are
-        // propagated event by event through the review (resting.rs).
-        let residuals = {
-            if continuation.structural_orders.is_none() {
-                return Err("Unknown: Keep review lacks a structural order domain".into());
-            }
-            let mut valuation = super::resting::RestingValuation::new(
-                input, values, contract, levels, continuation.operating_end_ns, fee_rounding_scale,
-                continuation.inventory_boundary.time_value_tolerance.profit.upper,
-            )?;
-            let mut roots = Vec::new();
-            let mut spans = Vec::new();
-            for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
-                let start = roots.len();
-                resting_row_successors(&valuation, input, row, &mut roots)?;
-                spans.push(start..roots.len());
-            }
-            let residuals = valuation.residuals(&roots, work)?;
-            spans.into_iter().map(|span| hull_values(&residuals[span]))
-                .collect::<Result<Vec<_>>>()?
-        };
-        reserve_solver_items::<InventoryReviewRow>(work, rows.len())?;
-        reserve_solver_items::<InventoryReviewOutcome>(work, rows.len())?;
-        work.charge(rows.len())?;
-        let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).enumerate().map(|(row_index, row)| {
-            // A public aggregate describes one price on one resting side.
-            // Its price is hidden, so take the union of the price blocks.
-            let mut price_blocks = row.fills.chunk_by(|a, b| {
-                input.orders[a.order].price_ticks == input.orders[b.order].price_ticks
-            });
-            reserve_solver_items::<InventoryFillExecutionBand>(work, row.fills.len())?;
-            reserve_solver_items::<Vec<InventoryFillExecutionBand>>(work, 1)?;
-            reserve_solver_items::<usize>(work, 2)?;
-            work.charge(row.fills.len())?;
-            let mut execution_bands = Vec::with_capacity(row.fills.len());
-            let mut maximum_filled = 0;
-            for block in &mut price_blocks {
-                let (_, upper) = fill_total_bounds(&input.orders, block)?;
-                maximum_filled = maximum_filled.max(upper);
-                if upper > 0 {
-                    let order = &input.orders[block[0].order];
-                    let edge = Interval::from_integer(i128::from(input.touch.mark_ticks)
-                        - i128::from(order.price_ticks)).scale(f64::from(order.side))?;
-                    let fee = Interval::from_integer(i128::from(order.price_ticks)).scale(input.maker_fee_rate)?;
-                    execution_bands.push(InventoryFillExecutionBand {
-                        maximum_lots: upper,
-                        net_per_lot: edge.sub(fee)?.scale(input.money_per_lot_tick)?,
-                    });
-                }
-            }
-            // A quantity excludes every price block unable to supply it.
-            // Suffix envelopes let each leaf find the remaining price union
-            // by binary search without enumerating allocations across orders.
-            let levels = usize::BITS - execution_bands.len().leading_zeros();
-            work.charge(execution_bands.len().saturating_mul(levels as usize + 1))?;
-            execution_bands.sort_unstable_by_key(|band| band.maximum_lots);
-            for index in (0..execution_bands.len().saturating_sub(1)).rev() {
-                execution_bands[index].net_per_lot = execution_bands[index].net_per_lot
-                    .hull(execution_bands[index + 1].net_per_lot);
-            }
-            let signed_fill_lots = match row.fills.first() {
-                Some(fill) if input.orders[fill.order].side < 0 => (-maximum_filled, 0),
-                _ => (0, maximum_filled),
-            };
-            // One public aggregate serves one price on one resting side.
-            // The same-side envelope includes zero before it is processed.
-            let fill_prefix = (signed_fill_lots.0.min(0), signed_fill_lots.1.max(0));
-            if seconds_to_end > continuation.maximum_remaining_seconds
-                || row.time_support_seconds.lower < 0.0
-                || row.time_support_seconds.upper > seconds_to_end
-            {
-                return Err("Unknown: Keep successor time outside continuation evidence".into());
-            }
-            law.successor_remaining(row.review_timing())?;
-            let residual = residuals.get(row_index).cloned().ok_or("Keep row lacks its resting residual")?;
-            let mut reward = row.reward;
-            reward.resources[CAPITAL_SECONDS] = Interval::new(0.0, input.capital_money)?
-                .mul(row.time_support_seconds)?.max(Interval::point(0.0));
-            let prefix = Interval::from_integer(i128::from(fill_prefix.0))
-                .hull(Interval::from_integer(i128::from(fill_prefix.1)));
-            let exposure = Interval::from_integer(i128::from(input.inventory_lots)).add(prefix)?
-                .scale(input.money_per_lot_tick)?;
-            let minimum = if exposure.contains(0.0) { 0.0 } else { exposure.lower.abs().min(exposure.upper.abs()) };
-            let absolute_exposure = Interval::new(minimum, exposure.lower.abs().max(exposure.upper.abs()))?;
-            reward.running_risk = absolute_exposure.mul(absolute_exposure)?
-                .mul(input.mark_variation.for_review(row.time_support_seconds)?)?
-                .max(Interval::point(0.0));
-            let fee_slack = Interval::from_integer(i128::from(maximum_filled)).scale(fee_quantum)?.upper;
-            reward.profit = reward.profit.add(Interval::new(-fee_slack, fee_slack)?)?;
-            let mut fill_tails = None;
-            if let [order] = input.orders.as_slice()
-                && let Some((0, moments)) = row.shared_fill_moments
-            {
-                let key = row.shared_fill_prefix.ok_or("shared fill moments lack a FIFO prefix")?;
-                let maximum = usize::try_from(maximum_filled).map_err(|_| "Keep fill quantity overflow")?;
-                work.charge(1)?;
-                let prefix = self.kernel.fill_prefixes.get(&key)
-                    .filter(|prefix| prefix.points.len() >= maximum).ok_or("Keep lacks its shared fill prefix")?;
-                if maximum > 0 {
-                    fill_tails = Some(InventoryFillTails {
-                        side: order.side,
-                        maximum_lots: maximum,
-                        tails: std::sync::Arc::clone(&prefix.tails),
-                    });
-                }
-                let price = Interval::from_integer(i128::from(order.price_ticks));
-                let notional = moments.lots.mul(price)?.scale(input.money_per_lot_tick)?;
-                let edge = Interval::from_integer(i128::from(input.touch.mark_ticks)
-                    - i128::from(order.price_ticks)).scale(f64::from(order.side))?;
-                let mark = Interval::from_integer(i128::from(input.inventory_lots)).mul(row.mark_change_ticks)?;
-                let joint = moments.lot_mark_ticks.ok_or("shared fill prefix lacks joint Mark moment")?
-                    .scale(f64::from(order.side))?;
-                let slack = moments.lots.scale(fee_quantum)?.upper;
-                let profit = mark.add(moments.lots.mul(edge)?)?.add(joint)?
-                    .scale(input.money_per_lot_tick)?.sub(notional.scale(input.maker_fee_rate)?)?
-                    .add(Interval::new(-slack, slack)?)?;
-                reward = reward.intersect(&ValueVector {
-                    maker_notional: notional, profit,
-                    running_risk: reward.running_risk,
-                    resources: reward.resources,
-                })?;
-            }
-            let fill_reward = {
-                // Conditional on the realized signed fill, wealth and H use
-                // exactly the same successor. Mark is multiplied by the net
-                // final inventory before any quantity envelope is formed.
-                let mut fixed = residual.clone();
-                // The Mark variation bound applies to the whole public row.
-                // Integrate risk over that row before refining its fill value.
-                fixed.running_risk = fixed.running_risk.add(reward.running_risk)?;
-                fixed.resources[CAPITAL_SECONDS] = fixed.resources[CAPITAL_SECONDS]
-                    .add(reward.resources[CAPITAL_SECONDS])?;
-                Some(InventoryFillReward {
-                    inventory_lots: input.inventory_lots,
-                    mark_change_money: row.mark_change_ticks.scale(input.money_per_lot_tick)?,
-                    execution_bands: std::sync::Arc::new(execution_bands),
-                    fee_slack_per_lot: Interval::new(0.0, fee_quantum)?,
-                    fixed,
-                })
-            };
-            Ok(InventoryReviewRow {
-                probability: row.probability,
-                outcomes: vec![InventoryReviewOutcome {
-                    probability: Interval::point(1.0),
-                    signed_fill_lots,
-                    signed_fill_prefix_lots: Some(fill_prefix),
-                    reward, order_residual: Some(residual),
-                    path_score: None, path_value: None,
-                }],
-                fill_reward,
-                fill_tails,
-            })
-        }).collect::<Result<Vec<_>>>()?;
-        InventoryState::from_review_scored(
-            input.inventory_lots, lattice, &rows, &law, law.source_remaining(), disposal, Some(constraints), work,
-        )
-    }
-
     pub(crate) fn require_source(
         &self, input: &KernelInput<'_>, operating_end_ns: u64, deadline_seconds: Interval,
     ) -> Result<()> {
@@ -727,45 +513,6 @@ impl InventoryReview {
         self.law.review_end_ns()
     }
 
-    /// Both action kernels have total review mass one at the same frequency.
-    /// A branch ending without an inventory successor contributes zero.
-    pub(super) fn replacement_advantage_error_per_second(
-        &self, successor_score_change: Interval,
-    ) -> Result<f64> {
-        let oscillation = Interval::point(successor_score_change.upper)
-            .sub(Interval::point(successor_score_change.lower))?;
-        Ok(oscillation.mul(self.reviews_per_second)?.upper)
-    }
-}
-
-/// The cut-level successors of one review row for the resting propagation:
-/// the order its event reaches fills each integer quantity of the row's
-/// support, every other order keeps its generation and remaining quantity.
-fn resting_row_successors(
-    valuation: &super::resting::RestingValuation<'_, '_>, input: &KernelInput<'_>, row: &StepRow,
-    roots: &mut Vec<super::resting::RestingState>,
-) -> Result<()> {
-    match row.fills.as_slice() {
-        [] => roots.push(valuation.successor(row, input.inventory_lots, input.orders.clone(), &[])?),
-        [fill] => {
-            let order = input.orders.get(fill.order).ok_or("resting fill outside the portfolio")?;
-            let low = (fill.lots.lower.ceil().max(0.0) as i64).min(order.remaining_lots);
-            let high = (fill.lots.upper.floor().max(0.0) as i64).min(order.remaining_lots);
-            for lots in low..=high {
-                let mut orders = input.orders.clone();
-                orders[fill.order].remaining_lots -= lots;
-                if lots > 0 {
-                    orders[fill.order].ahead_lots = Interval::point(0.0);
-                }
-                orders.retain(|order| order.remaining_lots > 0);
-                let inventory = input.inventory_lots.checked_add(i64::from(order.side) * lots)
-                    .ok_or("resting successor inventory overflow")?;
-                roots.push(valuation.successor(row, inventory, orders, &[])?);
-            }
-        }
-        _ => return Err("Unknown: resting propagation supports one order on each side".into()),
-    }
-    Ok(())
 }
 
 fn hull_values(values: &[ValueVector]) -> Result<ValueVector> {
@@ -1009,7 +756,6 @@ pub(super) fn command_inventory_state(
     work: &mut dyn SolverWork,
     contract: &crate::contracts::Contract,
     values: Option<&super::inventory::InventoryValues>,
-    levels: Option<&super::resting::DisplayedLevels>,
     forecast: Option<&mut CommandForecast>,
 ) -> Result<InventoryState> {
     use super::model::CommandEffect;
@@ -1189,7 +935,7 @@ pub(super) fn command_inventory_state(
     // Structural evidence values what still rests after each command row by
     // event-by-event propagation through the review (resting.rs).
     let mut valuation = super::resting::RestingValuation::new(
-        input, values, contract, levels, continuation.operating_end_ns, fee_rounding_scale,
+        input, values, contract, continuation.operating_end_ns, fee_rounding_scale,
         continuation.inventory_boundary.time_value_tolerance.profit.upper,
     )?;
     let rows = &review.rows;
@@ -1465,7 +1211,6 @@ pub(super) struct InventoryReviewKernel {
     cache: std::collections::HashMap<(u64, u64), Integrals>,
     boundaries: std::collections::HashMap<u64, HazardBoundary>,
     quantity_laws: Vec<AggregateQuantityLaw>,
-    fill_prefixes: std::collections::BTreeMap<SharedFillPrefixKey, SharedFillPrefix>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1475,20 +1220,6 @@ struct ServiceTailKey {
     service_bits: [u64; 2],
 }
 
-/// Eligibility is checked separately for each requested quantity. This key
-/// retains the common conditional FIFO law and every operand of its sums.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SharedFillPrefixKey {
-    service: ServiceTailKey,
-    mark_bits: [u64; 2],
-    time_bits: [u64; 2],
-}
-
-#[derive(Default)]
-struct SharedFillPrefix {
-    points: Vec<FillMoments>,
-    tails: std::sync::Arc<std::sync::RwLock<Vec<Interval>>>,
-}
 impl ServiceTailKey {
     fn new(channel: usize, ahead: Interval, service: Interval) -> Self {
         Self {
@@ -1576,7 +1307,6 @@ impl InventoryReviewKernel {
             boundaries: std::collections::HashMap::new(),
             quantity_laws: p.channels.iter().map(|channel| AggregateQuantityLaw::new(&channel.marks))
                 .collect::<Result<Vec<_>>>()?,
-            fill_prefixes: std::collections::BTreeMap::new(),
         })
     }
     /// Whether `input` shares this kernel's market state and laws.
@@ -1633,77 +1363,6 @@ impl InventoryReviewKernel {
         let integrals = self.hazards.first_arrival(a, b, &self.boundaries[&key.0], &self.boundaries[&key.1])?;
         self.cache.insert(key, integrals);
         Ok(())
-    }
-
-    pub(super) fn fill_forecast_rows(
-        &mut self, input: &KernelInput<'_>, work: &mut dyn SolverWork,
-    ) -> Result<Vec<StepRow>> {
-        let mut rows = self.review_rows(input, input.horizon_seconds, work)?;
-        for row in &mut rows {
-            let Some(order) = row.execution else { continue };
-            let channel = row.aggregate_channel.ok_or("structural fill has no aggregate channel")?;
-            // The structural law: the visible FIFO queue receives every
-            // same-price aggressor lot, and the queue ahead keeps its
-            // unidentified enclosure [0, A].
-            let service = ServiceTailKey::new(channel, input.orders[order].ahead_lots, Interval::point(1.0));
-            let key = SharedFillPrefixKey {
-                service,
-                mark_bits: [row.mark_change_ticks.lower.to_bits(), row.mark_change_ticks.upper.to_bits()],
-                time_bits: [row.time_support_seconds.lower.to_bits(), row.time_support_seconds.upper.to_bits()],
-            };
-            let maximum = usize::try_from(input.orders[order].remaining_lots)
-                .map_err(|_| "shared fill prefix quantity overflow")?;
-            let retained = self.fill_prefixes.get(&key).map_or(0, |prefix| prefix.points.len());
-            let additional = maximum.saturating_sub(retained);
-            // Two endpoints for the structural tail and one physical cap.
-            let per_lot = self.quantity_laws[channel].tail_work()?
-                .saturating_mul(3)
-                .saturating_add(16);
-            work.charge(additional.saturating_mul(per_lot).saturating_add(1))?;
-            reserve_solver_items::<FillMoments>(work, additional)?;
-            reserve_solver_items::<Interval>(work, additional)?;
-            if !self.fill_prefixes.contains_key(&key) {
-                reserve_solver_items::<(SharedFillPrefixKey, SharedFillPrefix)>(work, 2)?;
-                reserve_solver_items::<std::sync::RwLock<Vec<Interval>>>(work, 1)?;
-                reserve_solver_items::<usize>(work, 2)?;
-            }
-            let prefix = self.fill_prefixes.entry(key).or_default();
-            prefix.points.try_reserve_exact(additional)
-                .map_err(|error| format!("shared fill prefix allocation failed: {error}"))?;
-            let mut tails = prefix.tails.write().map_err(|_| "FIFO tail cache is poisoned")?;
-            if tails.len() != prefix.points.len() {
-                return Err("shared FIFO moment and tail prefixes disagree".into());
-            }
-            tails.try_reserve_exact(additional)
-                .map_err(|error| format!("shared FIFO tail allocation failed: {error}"))?;
-            let quantities = &self.quantity_laws[channel];
-            while prefix.points.len() < maximum {
-                let lots = i64::try_from(prefix.points.len() + 1).map_err(|_| "shared fill prefix quantity overflow")?;
-                let tail = structural_service_tail(quantities, service, lots)?;
-                let cap = quantities.tail(lots)?.upper;
-                let cap = tails.last().map_or(cap, |previous| cap.min(previous.upper));
-                let tail = tail.clamp(0.0, cap)
-                    .map_err(|_| "Unknown: shared service contradicts physical quantity support")?
-                    .probability()?;
-                let prior = prefix.points.last().copied().unwrap_or_else(FillMoments::zero);
-                let weight = Interval::from_integer(2 * i128::from(lots) - 1);
-                // This is a support enclosure of the joint moment. Each
-                // C_k retains the conditional Mark support on its fill event.
-                let joint = tail.mul(row.mark_change_ticks)?;
-                let moments = FillMoments {
-                    probability: tails.first().copied().unwrap_or(tail),
-                    lots: prior.lots.add(tail)?,
-                    lots_squared: prior.lots_squared.add(weight.mul(tail)?)?,
-                    lot_mark_ticks: Some(prior.lot_mark_ticks.ok_or("shared fill prefix lacks joint moment")?.add(joint)?),
-                };
-                prefix.points.push(moments);
-                tails.push(tail);
-            }
-            let moments = maximum.checked_sub(1).map_or(FillMoments::zero(), |index| prefix.points[index]);
-            row.shared_fill_moments = Some((order, moments));
-            row.shared_fill_prefix = Some(key);
-        }
-        Ok(rows)
     }
 
     fn review_rows(
@@ -1863,7 +1522,6 @@ impl InventoryReviewKernel {
                     fills: fills.to_vec(),
                     execution,
                     shared_fill_moments: None,
-                    shared_fill_prefix: None,
                     aggregate_channel: Some(channel),
                     mark_change_ticks: mark_change,
                     trade_lot_support: Some((1, None)),
@@ -1928,7 +1586,6 @@ impl InventoryReviewKernel {
                         fills: Vec::new(),
                         execution: None,
                         shared_fill_moments: None,
-                        shared_fill_prefix: None,
                         aggregate_channel: None,
                         mark_change_ticks: mark_change,
                         trade_lot_support: None,
@@ -1966,7 +1623,6 @@ impl InventoryReviewKernel {
             fills: Vec::new(),
             execution: None,
             shared_fill_moments: None,
-            shared_fill_prefix: None,
             aggregate_channel: None,
             mark_change_ticks: mark_change,
             trade_lot_support: None,
@@ -2195,11 +1851,6 @@ impl AggregateQuantityLaw {
         let geometric_survival = Interval::point(1.0)
             .sub(Interval::point(marks.tail_success))?.probability()?;
         Ok(Self { marks: marks.clone(), total_weight, geometric_survival })
-    }
-
-    fn tail_work(&self) -> Result<usize> {
-        self.marks.bins.len().checked_add(2 * i64::BITS as usize)
-            .ok_or_else(|| "aggregate quantity tail work overflow".into())
     }
 
     /// Enclose P(Q >= threshold) without rounding scalar libm results into
