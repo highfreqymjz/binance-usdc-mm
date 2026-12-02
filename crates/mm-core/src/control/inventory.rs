@@ -4227,3 +4227,292 @@ fn with_model_error(value: &ValueVector, error: &ValueVector) -> Result<ValueVec
     }
     Ok(value)
 }
+
+/// Point estimate of an enclosure: the center of a numerical or sampling
+/// interval. Its width is reported separately, not used as a value.
+fn point_of(value: Interval) -> f64 {
+    value.midpoint()
+}
+
+impl InventoryState {
+    /// The point review law of this action (#407 D): the expected review
+    /// reward, the expected review duration and the successor law, from the
+    /// same public rows, fill tails and fill rewards the interval valuation
+    /// used. `index` maps a lot coordinate to its lattice state.
+    pub(crate) fn point_review_law(
+        &self, constraints: &OperatingConstraints, index: &dyn Fn(i64) -> Option<usize>,
+    ) -> Result<super::smdp::ReviewLaw> {
+        let origin = index(self.lots).ok_or("SMDP state outside the lattice")?;
+        let mut successors: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut add = |lots: i64, probability: f64| -> Result<()> {
+            let target = index(lots).ok_or("Unknown: SMDP successor outside the inventory lattice")?;
+            *successors.entry(target).or_insert(0.0) += probability;
+            Ok(())
+        };
+        let Some(review) = self.rate.review() else {
+            // A flow-only state (no retained review law): one unit of time
+            // under the uniformized jump rates.
+            let flow = point_of(self.rate.score(constraints)?);
+            let rates: Vec<(i64, f64)> = self.jumps.iter()
+                .map(|jump| (jump.target_lots, point_of(jump.rate_per_second).max(0.0))).collect();
+            let total: f64 = rates.iter().map(|(_, rate)| rate).sum();
+            let seconds = if total > 0.0 { 1.0 / total } else { 1.0 };
+            for (lots, rate) in rates {
+                if rate > 0.0 { add(lots, rate * seconds)?; }
+            }
+            if total == 0.0 { add(self.lots, 1.0)?; }
+            return Ok(super::smdp::ReviewLaw { reward: flow * seconds, seconds, successors: successors.into_iter().collect() });
+        };
+        let law = &review.law;
+        let row_mass: Vec<f64> = law.probabilities.iter().map(|&p| point_of(p).max(0.0)).collect();
+        let total_mass: f64 = row_mass.iter().sum();
+        if !(total_mass > 0.0) {
+            return Err("Unknown: SMDP review law has no probability mass".into());
+        }
+        let (mut seconds, mut reward) = (0.0, 0.0);
+        let mut start = 0;
+        for (row, &end) in review.row_ends.iter().enumerate() {
+            let outcomes = &review.outcomes[start..end];
+            start = end;
+            let row_probability = row_mass[row] / total_mass;
+            if row_probability == 0.0 { continue; }
+            seconds += row_probability * point_of(law.timing[row].expected_seconds);
+            if let Some(tails) = review.fill_tails.get(row).and_then(Option::as_ref) {
+                let [outcome] = outcomes else {
+                    return Err("FIFO continuation row lacks its single outcome".into());
+                };
+                let side = i64::from(tails.side);
+                let maximum = i64::try_from(tails.maximum_lots).map_err(|_| "FIFO quantity overflow")?;
+                let mut masses = Vec::with_capacity(tails.maximum_lots + 1);
+                for quantity in 0..=maximum {
+                    masses.push(point_of(tails.jump_probability(side * quantity)?).max(0.0));
+                }
+                let mass: f64 = masses.iter().sum();
+                if !(mass > 0.0) { return Err("Unknown: SMDP fill law has no probability mass".into()); }
+                let score = outcome.fill_score.map(|at| &review.fill_scores[at]);
+                for (quantity, probability) in (0..=maximum).zip(masses) {
+                    if probability == 0.0 { continue; }
+                    let probability = row_probability * probability / mass;
+                    let fill = side * quantity;
+                    let value = match score {
+                        Some(score) => point_of(score.evaluate(fill)?),
+                        None => point_of(outcome.score),
+                    };
+                    reward += probability * value;
+                    add(self.lots + fill, probability)?;
+                }
+                continue;
+            }
+            let mass: f64 = outcomes.iter().map(|outcome| point_of(outcome.probability).max(0.0)).sum();
+            if !(mass > 0.0) { return Err("Unknown: SMDP review row has no outcome mass".into()); }
+            for outcome in outcomes {
+                let probability = row_probability * point_of(outcome.probability).max(0.0) / mass;
+                if probability == 0.0 { continue; }
+                let (low, high) = outcome.signed_fill_lots;
+                // A fill range without its conditional law: its center lot.
+                let fill = low + (high - low) / 2;
+                let value = match outcome.fill_score.map(|at| &review.fill_scores[at]) {
+                    Some(score) => point_of(score.evaluate(fill)?),
+                    None => point_of(outcome.score),
+                };
+                reward += probability * value;
+                add(self.lots + fill, probability)?;
+            }
+        }
+        if !(seconds > 0.0) {
+            return Err("Unknown: SMDP review has no positive expected duration".into());
+        }
+        let _ = origin;
+        Ok(super::smdp::ReviewLaw { reward, seconds, successors: successors.into_iter().collect() })
+    }
+}
+
+impl InventoryPolicy {
+    /// Publish H(q, t) = g t + b(q) (+ settled Funding) for t > 0, with the
+    /// authorized terminal disposal at t = 0: the average-reward value seen
+    /// from a review with t seconds of local horizon left.
+    fn smdp_values(&self, horizon: f64, solution: &super::smdp::Solution, work: &mut dyn SolverWork) -> Result<InventoryValues> {
+        if !horizon.is_finite() || horizon <= 0.0 || solution.bias.len() != self.states.len() {
+            return Err("invalid SMDP publication horizon".into());
+        }
+        let mut nodes: Vec<f64> = self.funding.iter().map(|cash| cash.remaining_seconds)
+            .filter(|&time| 0.0 < time && time < horizon).collect();
+        nodes.push(horizon);
+        nodes.sort_unstable_by(f64::total_cmp);
+        nodes.dedup();
+        reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(2 * nodes.len() + 2))?;
+        let disposal: Vec<ValueVector> = self.states.iter().map(|state| state.disposal.clone()).collect();
+        let at = |time: f64| -> Result<Vec<ValueVector>> {
+            self.states.iter().enumerate().map(|(index, _)| {
+                let mut value = solution.gain * time + solution.bias[index];
+                for cash in &self.funding {
+                    if cash.remaining_seconds <= time {
+                        value += point_of(cash.cash_by_state[index]);
+                    }
+                }
+                let mut vector = ValueVector::zero();
+                vector.profit = Interval::point(value);
+                Ok(vector)
+            }).collect()
+        };
+        let mut points = vec![disposal];
+        let mut bands = Vec::with_capacity(nodes.len());
+        let mut previous_time = 0.0;
+        for &time in &nodes {
+            charge(work, self.states.len())?;
+            let right = at(time)?;
+            // Between nodes the value is affine in t; the band at the
+            // terminal end also spans the disposal at t = 0.
+            let left = if previous_time == 0.0 { points[0].clone() } else { at(previous_time)? };
+            let inner = if previous_time == 0.0 { at(0.0)? } else { left.clone() };
+            let band = right.iter().zip(&left).zip(&inner)
+                .map(|((right, left), inner)| right.hull(left)?.hull(inner))
+                .collect::<Result<Vec<_>>>()?;
+            bands.push(band);
+            points.push(right);
+            previous_time = time;
+        }
+        nodes.insert(0, 0.0);
+        Ok(InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(), nodes, points, bands })
+    }
+
+    /// Reference policy improvement on the point review laws (#407 D):
+    /// Howard iteration of the average-reward SMDP anchored at zero
+    /// inventory. Every state may also exit to zero inventory at its
+    /// authorized terminal disposal, which keeps the policy unichain; the
+    /// published values follow the improved policy.
+    pub(crate) fn improve_reference_smdp<T>(
+        mut self,
+        horizon: f64,
+        remaining: Interval,
+        constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
+        model_error_for_policy: impl FnOnce(&Self, &InventoryValues, &[Option<InventoryState>], &mut dyn SolverWork) -> Result<(ValueVector, T)>,
+        mut scan: impl FnMut(
+            &InventoryState, Option<&InventoryState>, usize, &mut dyn SolverWork,
+        ) -> Result<(Vec<InventoryState>, Option<usize>)>,
+    ) -> Result<(Self, InventoryValues, Vec<bool>, T)> {
+        use super::smdp::{ReviewLaw, improve};
+        remaining.validate()?;
+        if remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon {
+            return Err("invalid inventory improvement domain".into());
+        }
+        work.constrain(self.maximum_solver_work);
+        let started = std::time::Instant::now();
+        let count = self.states.len();
+        let first = self.states.first().ok_or("empty inventory lattice")?.lots;
+        let index = move |lots: i64| -> Option<usize> {
+            usize::try_from(i128::from(lots) - i128::from(first)).ok().filter(|&at| at < count)
+        };
+        let anchor = index(0).ok_or("Unknown: SMDP anchor (zero inventory) is outside the lattice")?;
+        // Actions per state: 0 the incumbent, 1 exit (off the anchor), then
+        // the scanned quotes.
+        let mut laws: Vec<Vec<ReviewLaw>> = Vec::with_capacity(count);
+        let mut quotes: Vec<Vec<InventoryState>> = (0..count).map(|_| Vec::new()).collect();
+        for (at, state) in self.states.iter().enumerate() {
+            let incumbent = state.point_review_law(constraints, &index)?;
+            let mut actions = vec![incumbent.clone()];
+            if at != anchor {
+                actions.push(ReviewLaw {
+                    reward: point_of(constraints.score(&state.disposal)?),
+                    seconds: incumbent.seconds,
+                    successors: vec![(anchor, 1.0)],
+                });
+            }
+            laws.push(actions);
+        }
+        // Scan quotes from the anchor outward within a quarter of the time
+        // left; states not reached keep waiting or exit.
+        let deadline = work.time_left().map(|left| std::time::Instant::now() + left / 4);
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
+        let (mut scanned, mut refused) = (0usize, 0usize);
+        let mut first_refusal: Option<String> = None;
+        for &at in &order {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                break;
+            }
+            scanned += 1;
+            let mut offset = Some(0);
+            while let Some(start) = offset {
+                let (choices, next) = scan(&self.states[at], None, start, work)?;
+                if next.is_some_and(|next| next <= start) {
+                    return Err("inventory surface scan did not advance".into());
+                }
+                offset = next;
+                for choice in choices {
+                    if choice.lots != self.states[at].lots || choice.disposal != self.states[at].disposal {
+                        return Err("reference action changes inventory or terminal disposal contract".into());
+                    }
+                    match choice.point_review_law(constraints, &index) {
+                        Ok(law) => {
+                            laws[at].push(law);
+                            quotes[at].push(choice);
+                        }
+                        Err(reason) => {
+                            refused += 1;
+                            first_refusal.get_or_insert(reason);
+                        }
+                    }
+                }
+            }
+        }
+        let scan_ms = started.elapsed().as_millis();
+        let initial = (0..count).map(|at| usize::from(at != anchor)).collect();
+        let (policy, solution) = improve(&laws, initial, anchor, count)?;
+        let quote_offset = |at: usize| if at == anchor { 1 } else { 2 };
+        let chosen_quotes = (0..count).filter(|&at| policy[at] >= quote_offset(at)).count();
+        let exits = (0..count).filter(|&at| at != anchor && policy[at] == 1).count();
+        eprintln!("inventory SMDP: scanned {scanned}/{count} states in {scan_ms} ms, refused {refused} {:?}, gain {:.6}/s residual {:.3e}, quotes {chosen_quotes} exits {exits}, bias at 0 ±1 {:?}, {} ms",
+            first_refusal, solution.gain, solution.residual,
+            [anchor.checked_sub(1), Some(anchor), Some(anchor + 1).filter(|&at| at < count)].map(|at| at.map(|at| solution.bias[at])),
+            started.elapsed().as_millis());
+        let mut possibly_positive = vec![false; count];
+        let mut replaced: Vec<Option<InventoryState>> = Vec::new();
+        replaced.resize_with(count, || None);
+        for at in 0..count {
+            let offset = quote_offset(at);
+            if policy[at] < offset {
+                continue;
+            }
+            let action = quotes[at].swap_remove(policy[at] - offset);
+            let law = &laws[at][policy[at]];
+            let advantage = (law.score(&solution) - laws[at][0].score(&solution)) / law.seconds;
+            let mut complete = if matches!(action.rate, InventoryRate::Scalar { .. }) {
+                let (mut rows, next) = scan(&self.states[at], Some(&action), 0, work)?;
+                if rows.len() != 1 || next.is_some() {
+                    return Err("selected reference could not materialize on its source cut".into());
+                }
+                let mut complete = rows.pop().ok_or("selected reference reward is missing")?;
+                if complete.lots != action.lots || complete.jumps != action.jumps || complete.disposal != action.disposal {
+                    return Err("materialized reference changes the selected transition".into());
+                }
+                complete.reference_action = action.reference_action;
+                complete
+            } else {
+                constraints.score(action.rate.vector()?)?;
+                action
+            };
+            if let Some(quote) = &mut complete.reference_action {
+                quote.inventory_lots = complete.lots;
+                quote.improvement_per_second = Interval::point(advantage);
+                quote.ranking_margin_per_second = None;
+            }
+            possibly_positive[at] = advantage > 0.0;
+            let waiting = std::mem::replace(&mut self.states[at], complete);
+            replaced[at] = Some(waiting);
+        }
+        let mut values = self.smdp_values(horizon, &solution, work)?;
+        let (model_error, provisional) = model_error_for_policy(&self, &values, &replaced, work)?;
+        let model_error = model_error.hull(&ValueVector::zero())?;
+        if model_error != ValueVector::zero() {
+            for row in values.points.iter_mut().chain(&mut values.bands) {
+                work.charge(row.len())?;
+                for value in row {
+                    *value = with_model_error(value, &model_error)?;
+                }
+            }
+        }
+        Ok((self, values, possibly_positive, provisional))
+    }
+}
