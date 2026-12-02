@@ -900,9 +900,9 @@ impl CommandForecast {
 /// - Cancel: terminal by then with at least that probability, when the order
 ///   can no longer fill; otherwise it still rests and can fill.
 /// - Amend: the old generation can fill only while the amendment is in
-///   flight; the new generation fills at its new price from the back of that
-///   level (keeping the old queue only for an unchanged price), and the venue
-///   may terminate the order instead of amending it.
+///   flight; the new generation fills at its price from the back of that
+///   level (the venue requeues every modified order), and the venue may
+///   terminate the order instead of amending it.
 #[allow(clippy::too_many_arguments)]
 fn structural_command_cell(
     quantity_laws: &[AggregateQuantityLaw], row: &StepRow,
@@ -931,7 +931,10 @@ fn structural_command_cell(
             let tail = structural_service_tail(quantities, service, lots)?
                 .clamp(0.0, quantities.tail(lots)?.upper)
                 .map_err(|_| "Unknown: structural service contradicts physical quantity support")?;
-            let upper = Interval::point(tail.upper).mul(Interval::point(live_upper))?.probability()?.upper;
+            // The fill and the order still resting are events of the same
+            // row with no established independence: their joint probability
+            // is at most the smaller of the two (Fréchet), not the product.
+            let upper = tail.upper.min(live_upper).clamp(0.0, 1.0);
             if lots == 1 { any_fill = any_fill.add(Interval::point(upper))?; }
             if upper <= 0.0 { break; }
             for mark_direction in [-1, 0, 1] {
@@ -956,13 +959,10 @@ fn structural_command_cell(
         CommandOperation::Amend => {
             let new = requested.ok_or("structural Amend lacks its requested generation")?;
             fills(order, order.ahead_lots, still_live, false)?;
-            // A changed price loses priority. An unchanged price may keep it.
-            let ahead = if new.price_ticks == order.price_ticks {
-                new.ahead_lots.hull(order.ahead_lots)
-            } else {
-                new.ahead_lots
-            };
-            fills(new, ahead, 1.0, true)?;
+            // A successful Binance USDⓈ-M Modify Order requeues the order,
+            // at a changed or an unchanged price: the new generation joins
+            // the back of its level.
+            fills(new, new.ahead_lots, 1.0, true)?;
         }
     }
     let zero = Interval::point(0.0);
