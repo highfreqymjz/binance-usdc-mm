@@ -12,11 +12,6 @@ pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
 pub type ResourceVector = [Interval; RESOURCE_COUNT];
 
-/// Use a positive midpoint as estimated advantage while retaining both bounds.
-pub(crate) fn positive_advantage_admitted(advantage: Interval) -> bool {
-    advantage.validate().is_ok() && advantage.midpoint() > 0.0
-}
-
 /// A vector of enclosures: Maker notional (money), economic profit
 /// (money), running risk (money², integrated inventory-weighted Mark variance rate) and the resources
 /// of [`RESOURCE_DIMENSIONS`] in their own units.
@@ -129,11 +124,6 @@ impl ValueVector {
             Interval::new(low, high)
         })
     }
-    pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
-        // `clamp` validates only its receiver.
-        other.validate()?;
-        self.combine(other, |left, right| left.clamp(right.lower, right.upper))
-    }
     /// `Interval::mul` validates each component and the factor.
     pub fn scale(&self, factor: Interval) -> Result<Self> {
         Ok(Self {
@@ -162,7 +152,6 @@ impl ValueVector {
     }
 }
 
-
 pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
     conditional_interval_mixture_iter(branches.iter().copied())
 }
@@ -181,36 +170,6 @@ pub(super) struct MixtureScratch {
 }
 
 impl MixtureScratch {
-    /// Subtract conditional values before optimizing their common public law.
-    pub(super) fn difference<I>(&mut self, branches: I) -> Result<Interval>
-    where
-        I: Iterator<Item = (Interval, Interval, Interval)> + Clone,
-    {
-        validate_mixture_mass_iter(branches.clone().map(|(p, left, _)| (p, left)))?;
-        let count = branches.clone().count();
-        let mut support: Option<Interval> = None;
-        self.endpoints.clear();
-        self.endpoints.reserve_exact(count);
-        self.suffix_mass.reserve_exact(count.saturating_sub(self.suffix_mass.len()));
-        for (probability, left, right) in branches.clone() {
-            let difference = left.sub(right)?;
-            if probability.upper > 0.0 {
-                support = Some(support.map_or(difference, |prior| prior.hull(difference)));
-                self.endpoints.push((probability, difference.lower));
-            }
-        }
-        let support = support.ok_or("conditional mixture has no supported outcome")?;
-        self.suffix_mass.resize(self.endpoints.len(), 0.0);
-        let lower = minimum_mixture(&mut self.endpoints, &mut self.suffix_mass)?;
-        self.endpoints.clear();
-        for (probability, left, right) in branches {
-            if probability.upper > 0.0 {
-                self.endpoints.push((probability, -left.sub(right)?.upper));
-            }
-        }
-        let upper = -minimum_mixture(&mut self.endpoints, &mut self.suffix_mass)?;
-        Interval::new(lower.max(support.lower), upper.min(support.upper))
-    }
 
     /// Range of the renewal-reward ratio E[a]/E[b] over one review law: the
     /// row masses vary within their intervals (summing to one), each row's

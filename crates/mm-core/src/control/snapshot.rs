@@ -439,12 +439,6 @@ impl LocalContinuation {
         Ok(())
     }
 
-    pub(crate) fn covers_order_price(&self, order: &super::kernel::KernelOrder) -> bool {
-        self.structural_orders.as_ref().is_some_and(|domain| domain.covers_price(order.price_ticks)
-            && order.total_lots > 0 && order.remaining_lots > 0
-            && order.total_lots <= i64::from(self.maximum_order_portfolio_lots))
-    }
-
     pub fn applies(&self, market_parameters_sha256: &str, operating_end_ns: u64, now_ns: u64) -> bool {
         self.market_parameters_sha256 == market_parameters_sha256
             && self.operating_end_ns <= operating_end_ns
@@ -586,18 +580,6 @@ impl ControlSnapshot {
             ContinuationApproximation::LocalReview { review_end_ns, .. } => limit.min(*review_end_ns),
             _ => limit,
         }
-    }
-
-    pub(crate) fn frozen_score_change_at(
-        &self, now_ns: u64, valuation_cut_sha256: Option<&str>,
-    ) -> Option<Interval> {
-        let transport = self.transport.as_ref()?;
-        if now_ns != transport.continuation.valid_from_ns
-            || valuation_cut_sha256 != Some(transport.valuation_cut_sha256.as_str())
-        {
-            return None;
-        }
-        transport.frozen_score_change
     }
 
     pub fn active_continuation(&self) -> &LocalContinuation {
