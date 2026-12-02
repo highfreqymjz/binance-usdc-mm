@@ -120,50 +120,75 @@ pub struct Lifecycle {
 /// turn (about 125 renames a second on Tokyo) contended with the Core WAL
 /// fsyncs. A change of phase, epoch or identity is written at once, any
 /// other change at most once per `STATUS_INTERVAL`.
+///
+/// The event thread only compares the status with the last one handed over
+/// (structural equality, no encoding) and, when one is due, moves a copy
+/// into a one-slot mailbox. The JSON encoding, the temporary file and the
+/// rename run on the `lifecycle-status` thread: they used to encode the
+/// whole status on every turn of the single writer.
 struct StatusWriter {
-    path: PathBuf,
-    last: Option<String>,
-    last_key: Option<String>,
-    written: Option<std::time::Instant>,
+    slot: Arc<Mutex<Option<Status>>>,
+    wake: std::sync::mpsc::SyncSender<()>,
+    last: Option<Status>,
+    handed: Option<std::time::Instant>,
 }
 const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Whether two statuses differ in what is written at once.
+fn same_identity(a: &Status, b: &Status) -> bool {
+    a.phase == b.phase
+        && a.epoch == b.epoch
+        && a.model_sha256 == b.model_sha256
+        && a.control_sha256 == b.control_sha256
+        && a.published_model_sha256 == b.published_model_sha256
+        && a.published_control_sha256 == b.published_control_sha256
+        && a.refusal == b.refusal
+}
 impl StatusWriter {
     fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir).map_err(|e| format!("{}: {e}", state_dir.display()))?;
-        Ok(Self {
-            path: state_dir.join("model_lifecycle.json"),
-            last: None,
-            last_key: None,
-            written: None,
-        })
+        let path = state_dir.join("model_lifecycle.json");
+        let slot: Arc<Mutex<Option<Status>>> = Arc::default();
+        let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
+        let pending = Arc::clone(&slot);
+        // Ends when the lifecycle (and with it `wake`) is dropped.
+        std::thread::Builder::new()
+            .name("lifecycle-status".into())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                lower_priority();
+                while woken.recv().is_ok() {
+                    let latest = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                    let Some(status) = latest else { continue };
+                    let Ok(text) = serde_json::to_string(&status) else { continue };
+                    // Operator status only: a failed write leaves the older file.
+                    let tmp = path.with_extension("json.partial");
+                    if std::fs::write(&tmp, &text).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
+            })
+            .map_err(|e| format!("lifecycle status thread: {e}"))?;
+        Ok(Self { slot, wake, last: None, handed: None })
     }
     fn publish(&mut self, status: &Status) {
-        let Ok(text) = serde_json::to_string(status) else {
-            return;
+        let due = match &self.last {
+            None => true,
+            Some(last) if !same_identity(last, status) => true,
+            Some(last) => {
+                self.handed.is_none_or(|at| at.elapsed() >= STATUS_INTERVAL) && last != status
+            }
         };
-        if self.last.as_deref() == Some(text.as_str()) {
+        if !due {
             return;
         }
-        let key = serde_json::to_string(&(
-            &status.phase,
-            status.epoch,
-            &status.model_sha256,
-            &status.control_sha256,
-            &status.published_model_sha256,
-            &status.published_control_sha256,
-            &status.refusal,
-        ))
-        .ok();
-        let due = self.written.is_none_or(|at| at.elapsed() >= STATUS_INTERVAL);
-        if key == self.last_key && !due {
-            return;
+        let previous = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(status.clone());
+        // One wake-up per pending status: a slot already full has one queued.
+        if previous.is_none() {
+            let _ = self.wake.try_send(());
         }
-        let tmp = self.path.with_extension("json.partial");
-        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &self.path).is_ok() {
-            self.last = Some(text);
-            self.last_key = key;
-            self.written = Some(std::time::Instant::now());
-        }
+        self.last = Some(status.clone());
+        self.handed = Some(std::time::Instant::now());
     }
 }
 

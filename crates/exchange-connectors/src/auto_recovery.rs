@@ -524,6 +524,32 @@ impl Recovery {
                 if now >= public_until || now >= private_until {
                     return Ok(Progress::Pending);
                 }
+                // Wait (within the cycle bound) for the private stream to
+                // show it was alive after the account reads, before any of
+                // the commit's work. Checked after that work, every step of
+                // the wait decoded both account snapshots, rebuilt the
+                // order, fill and cash facts and re-applied the history on
+                // the event thread; on a starved host the private heartbeat
+                // waits in the ingress queue behind that same thread, so the
+                // repeated commit work delayed the heartbeat it waited for
+                // until the cycle ran past `maximum_cycle_ms`. The light
+                // refresh already waits first. Nothing the commit reads
+                // changes while it waits: the reads are complete.
+                let watermarks = overlap_watermarks(
+                    self.watermarks_before
+                        .as_ref()
+                        .ok_or("pre-read watermarks absent")?,
+                    self.transport_after_reads
+                        .ok_or("post-read transport cursor absent")?,
+                )?;
+                if engine
+                    .state()
+                    .source_sequences
+                    .get("private/transport")
+                    .is_none_or(|(n, _)| *n < watermarks["private/transport"])
+                {
+                    return Ok(Progress::Pending);
+                }
 
                 let before = binance_account::decode(
                     binding,
@@ -687,23 +713,6 @@ impl Recovery {
                     })?;
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
-                }
-                let watermarks = overlap_watermarks(
-                    self.watermarks_before
-                        .as_ref()
-                        .ok_or("pre-read watermarks absent")?,
-                    self.transport_after_reads
-                        .ok_or("post-read transport cursor absent")?,
-                )?;
-                // Wait (within the cycle bound) for the private stream to
-                // show it was alive after the account reads.
-                if engine
-                    .state()
-                    .source_sequences
-                    .get("private/transport")
-                    .is_none_or(|(n, _)| *n < watermarks["private/transport"])
-                {
-                    return Ok(Progress::Pending);
                 }
                 let mut hashes = self.hashes.clone();
                 hashes.extend(before.evidence_hashes);

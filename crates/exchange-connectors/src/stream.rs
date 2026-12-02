@@ -81,8 +81,9 @@ pub struct Options {
     pub base_ns: u64,
     pub restart: Restart,
     /// Connections the service resubscribes after an ingress overload. Those
-    /// resubscriptions are bounded by the service's own overload window
-    /// (`daemon::OverloadConfig`) and never consume `reconnects`.
+    /// resubscriptions never consume `reconnects`: each fetches its snapshot
+    /// through the broker's request budget, and the book stays invalid until
+    /// it is applied (`daemon::PUBLIC_OVERLOAD_HALT`).
     pub overload: Restart,
     pub stop: Arc<AtomicBool>,
     /// Liveness bounds used by `run`.
@@ -738,7 +739,7 @@ pub fn run_with_clock(
                 // A planned rotation of a ready connection is no failure: no
                 // budget, no back-off. One that never became ready counts.
                 let planned = rotated && ready_at.is_some();
-                // Bounded by the service's overload window instead.
+                // Bounded by the request budget of the snapshot instead.
                 let overloaded = options.overload.requested(attempt);
                 if stable {
                     unstable = 0;

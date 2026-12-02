@@ -16,7 +16,7 @@
 //!   the retained WAL.
 use super::{
     learner::{Awaits, ControlSolver, LearnerState, Publication},
-    public_learner::{self, FitJob, MarketCandidate, PublicState, Recovery, Scored},
+    public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
 use crate::daemon::ConfigFile;
@@ -269,6 +269,9 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
 enum Job {
     /// A warmup fit of learning generation `.0`.
     Fit(u64, FitJob),
+    /// The fitted trainer of generation `.0` replays the operations deferred
+    /// during its fit, off the event thread.
+    CatchUp(u64, CatchUp),
     Solve(Box<SolveJob>),
     /// The status slot holds a newer operator status to write.
     Status,
@@ -333,6 +336,7 @@ struct SolveJob {
 
 enum Outcome {
     Fit(u64, Result<Scored>),
+    CaughtUp(u64, Result<(Scored, mm_core::joint::hawkes::Parameters)>),
     Solved {
         publication: Result<Option<Arc<Publication>>>,
         refusal: Option<String>,
@@ -357,6 +361,11 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                 let _slot = super::wait_for_background_work();
                 Outcome::Fit(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit.run()))
                     .unwrap_or_else(|_| Err("public market fit panicked".into())))
+            }
+            Job::CatchUp(generation, job) => {
+                let _slot = super::wait_for_background_work();
+                Outcome::CaughtUp(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
+                    .unwrap_or_else(|_| Err("public warmup catch-up panicked".into())))
             }
             Job::Solve(job) => {
                 let started = Instant::now();
@@ -558,8 +567,27 @@ impl Host {
                     if generation != self.generation {
                         continue;
                     }
+                    // A fitted law is caught up on the learning thread first:
+                    // replaying every record observed during the fit here
+                    // held the event thread for the length of the fit's backlog.
                     let mut learning = self.lock();
-                    if let Err(reason) = learning.public.adopt(outcome) {
+                    match learning.public.catch_up(outcome) {
+                        Ok(Some(job)) => {
+                            self.jobs.send(Job::CatchUp(self.generation, job)).map_err(|_| "learning thread stopped")?;
+                        }
+                        Ok(None) => decided = true,
+                        Err(reason) => {
+                            learning.failure.get_or_insert(format!("public warmup adoption: {reason}"));
+                            decided = true;
+                        }
+                    }
+                }
+                Ok(Outcome::CaughtUp(generation, caught_up)) => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    let mut learning = self.lock();
+                    if let Err(reason) = learning.public.adopt(caught_up) {
                         learning.failure.get_or_insert(format!("public warmup adoption: {reason}"));
                     }
                     decided = true;
