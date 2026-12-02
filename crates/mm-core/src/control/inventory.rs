@@ -4494,6 +4494,22 @@ impl InventoryPolicy {
             }
         }
         let scan_ms = started.elapsed().as_millis();
+        {
+            // The anchor's incumbent and its best few quotes, at b = 0.
+            let mut best: Vec<(f64, usize)> = laws[anchor].iter().enumerate()
+                .map(|(at, law)| (law.reward / law.seconds, at)).collect();
+            best.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let describe = |at: usize| {
+                let law = &laws[anchor][at];
+                let quote = at.checked_sub(1).and_then(|q| quotes[anchor].get(q))
+                    .and_then(|state| state.reference_action.as_ref())
+                    .map(|quote| (quote.side, quote.price_ticks, quote.lots));
+                let moved: f64 = law.successors.iter().filter(|(target, _)| *target != anchor).map(|(_, p)| p).sum();
+                format!("{quote:?} R {:.6} tau {:.3}s fill-p {:.4}", law.reward, law.seconds, moved)
+            };
+            eprintln!("inventory SMDP anchor: wait {} | best {}", describe(0),
+                best.iter().take(3).map(|&(_, at)| describe(at)).collect::<Vec<_>>().join(" | "));
+        }
         eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, time left {time_left_ms:?} ms, first state {first_state_ms:?} ms with {first_state_choices} choices");
         let initial = (0..count).map(|at| usize::from(at != anchor)).collect();
         let (policy, solution) = improve(&laws, initial, anchor, count)?;
