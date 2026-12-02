@@ -2656,7 +2656,9 @@ impl State {
                             || !self.check_inventory_reference_quote(
                                 now_ns, &lattice, lots, continuation.maximum_gross_lots,
                                 &account.obligations, account.reachable, *base_margin, *base_worst_price,
-                                health, &post.plan.commands[0].action,
+                                health,
+                                self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
+                                &post.plan.commands[0].action,
                             )?
                         {
                             return Err("frozen reference post is no longer funded or authorized".into());
@@ -2797,6 +2799,7 @@ impl State {
                 }
                 let end = offset.saturating_add(64).min(reference_posts.len());
                 let mut pending = &reference_posts[offset..end];
+                let funding_base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
                 while let Some((&candidate, rest)) = pending.split_first() {
                     pending = rest;
                     work.charge(1)?;
@@ -2818,7 +2821,7 @@ impl State {
                     if self.check_inventory_reference_quote(
                         now_ns, &lattice, lots, continuation.maximum_gross_lots,
                         &account.obligations, account.reachable, *base_margin, *base_worst_price,
-                        health,
+                        health, funding_base.as_ref(),
                         &candidate.plan.commands[0].action,
                     )? {
                         legal_quotes.push(candidate);
@@ -2890,6 +2893,7 @@ impl State {
         base_margin: AccountMargin,
         base_worst_price: i64,
         health: &AccountHealth,
+        base: Option<&FundedExposureBase>,
         action: &Action,
     ) -> Result<bool> {
         if !lattice.contains(&inventory_lots) {
@@ -2939,13 +2943,34 @@ impl State {
         }
         let mut margin = base_margin;
         margin.reserve_fee(contract.execution_fee_reserve(price, additional, false, now_ns)?)?;
+        // The position's funding base with every existing obligation is
+        // shared by all quotes at this inventory; a failed base fails them all.
+        let Some(base) = base else { return Ok(false) };
         let candidate = OwnDisplay { side, prices: vec![price], size: i128::from(additional) };
-        Ok(self.check_funded_exposure(
-            now_ns, health, position, (low, high),
+        let mut base = base.clone();
+        if base.add_obligation(self, now_ns, key.id, &candidate).is_err() {
+            return Ok(false);
+        }
+        Ok(base.check(
+            self, now_ns, health, (low, high),
             crate::risk::GrossQuantityLimit::funding_quantity(position, low, high)?, margin,
             price.max(base_worst_price),
-            obligations.iter().map(|(&id, order)| (id, order)).chain(std::iter::once((key.id, &candidate))),
         ).is_ok())
+    }
+
+    /// The funding base of reference quotes at one inventory coordinate:
+    /// the position at that coordinate with every existing obligation.
+    fn reference_funding_base(
+        &self, now_ns: u64, health: &AccountHealth, inventory_lots: i64, obligations: &BTreeMap<u64, OwnDisplay>,
+    ) -> Result<Option<FundedExposureBase>> {
+        let position = inventory_lots.checked_mul(self.config.contract.units().lot).ok_or("reference inventory overflow")?;
+        let Ok(mut base) = self.funded_exposure_base(now_ns, health, position) else { return Ok(None) };
+        for (&id, order) in obligations {
+            if base.add_obligation(self, now_ns, id, order).is_err() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(base))
     }
 
     fn funded_margin_and_price_from(
@@ -3014,14 +3039,26 @@ impl State {
         now: u64,
         health: &AccountHealth,
         position: i64,
-        (low, high): (i64, i64),
+        bounds: (i64, i64),
         gross: i64,
-        mut funding: AccountMargin,
+        funding: AccountMargin,
         price: i64,
         obligations: impl Iterator<Item = (u64, &'a OwnDisplay)>,
     ) -> Result<()> {
-        let mandate = &self.config.mandate;
+        let mut base = self.funded_exposure_base(now, health, position)?;
+        for (id, display) in obligations {
+            base.add_obligation(self, now, id, display)?;
+        }
+        base.check(self, now, health, bounds, gross, funding, price)
+    }
+
+    /// The candidate-independent part of the funded-exposure gate at one
+    /// position: its margin, the trading wealth and loss, the stress band
+    /// and the held position's stress loss. Obligations are added one by
+    /// one; the result equals evaluating them all in one pass.
+    fn funded_exposure_base(&self, _now: u64, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
         let contract = &self.config.contract;
+        let mandate = &self.config.mandate;
         let mark = health.mark_price;
         let position_notional = self.config.contract.notional(
             mark, position.checked_abs().ok_or("position overflow")?,
@@ -3036,19 +3073,16 @@ impl State {
             self.ledger
                 .trading_wealth(mark, contract.money_decimals)?,
         )?;
-        let loss = self
-            .config
-            .mandate
+        let loss = mandate
             .loss_reference_equity_product_atoms
             .checked_sub(wealth)
             .ok_or("wealth overflow")?
             .max(0);
-        if wealth < self.config.mandate.protected_product_atoms
-            || loss > self.config.mandate.maximum_loss_product_atoms
+        if wealth < mandate.protected_product_atoms
+            || loss > mandate.maximum_loss_product_atoms
         {
             return Err("wealth loss mandate exceeded".into());
         }
-        let current_loss = loss;
         let stress = mandate.operating.as_ref().and_then(|a| a.operating_stress);
         if !self.position_confirmed || self.has_unsettled_terminal_reports()
             || self.safety.health.is_none()
@@ -3064,73 +3098,11 @@ impl State {
         let upper_mark = mark.checked_add(move_atoms).ok_or("stress price overflow")?;
         let held = position.checked_abs().ok_or("position overflow")?;
         let held_loss = contract.notional(move_atoms, held)?;
-        let mut endpoint_loss = if position >= 0 { [held_loss, 0] } else { [0, held_loss] };
-        let mut endpoint_price_loss = endpoint_loss;
-        let margin_price = upper_mark.max(price);
-        for (id, display) in obligations {
-            if self.orders.get(&id).is_some_and(|order| order.reduce_only) {
-                return Err("new exposure awaits settlement of reduce-only obligations".into());
-            }
-            let quantity = i64::try_from(display.size).map_err(|_| "stress quantity overflow")?;
-            for ((total, price_total), stressed_mark) in endpoint_loss.iter_mut()
-                .zip(endpoint_price_loss.iter_mut()).zip([lower_mark, upper_mark])
-            {
-                let mut order_loss = 0;
-                let mut order_price_loss = 0;
-                for &order_price in &display.prices {
-                    let adverse = if display.side > 0 {
-                        order_price.saturating_sub(stressed_mark)
-                    } else {
-                        stressed_mark.saturating_sub(order_price)
-                    };
-                    let price_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
-                    let fee = contract.execution_fee_reserve(order_price, quantity, false, now)?;
-                    order_price_loss = order_price_loss.max(price_loss);
-                    order_loss = order_loss.max(price_loss.checked_add(fee).ok_or("stress loss overflow")?);
-                }
-                *total = total.checked_add(order_loss).ok_or("stress loss overflow")?;
-                *price_total = price_total.checked_add(order_price_loss).ok_or("stress loss overflow")?;
-            }
-        }
-        let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
-            .max(high.checked_abs().ok_or("stress inventory overflow")?);
-        let exit = contract.exit_reserve(contract.notional(upper_mark, maximum_inventory)?)?;
-        let disposal_fee = contract.execution_fee_reserve(upper_mark, maximum_inventory, true, now)?;
-        let disposal = exit.checked_add(disposal_fee).ok_or("stress disposal overflow")?;
-        let loss = endpoint_loss[0].max(endpoint_loss[1]).checked_add(disposal)
-            .ok_or("stress loss overflow")?;
-        let stressed_wealth = wealth.checked_sub(loss).ok_or("stress wealth overflow")?;
-        let held_notional = contract.notional(upper_mark, held)?;
-        let (equity, required, covered_exit) = if let Some(own) = health.position_equity {
-            // Isolated: filling the obligations moves their initial margin
-            // from free margin (checked below by `check_obligations`) into
-            // the position's own wallet, which must then cover maintenance
-            // and the exit of the whole reachable inventory. Flat, the
-            // position's own equity is zero until that first margin arrives.
-            let added = maximum_inventory.saturating_sub(held);
-            let posted = contract.margin_requirement(contract.notional(price.min(mark), added)?)?;
-            let reachable_notional = contract.notional(upper_mark, maximum_inventory)?;
-            (
-                own.checked_add(posted).ok_or("isolated equity overflow")?,
-                contract.maintenance_and_exit(reachable_notional)?,
-                contract.exit_reserve(reachable_notional)?,
-            )
-        } else {
-            let (equity, required) = self.position_margin(health, held_notional)?;
-            (equity, required, contract.exit_reserve(held_notional)?)
-        };
-        // Account margin already reserves exit slippage and the Maker fees.
-        let additional_funding = endpoint_price_loss[0].max(endpoint_price_loss[1])
-            .checked_add(disposal_fee).ok_or("stress funding overflow")?;
-        funding.reserve_fee(additional_funding)?;
-        if stress.is_some_and(|scenario| loss > scenario.maximum_incremental_loss_product_atoms)
-            || stressed_wealth < mandate.protected_product_atoms
-            || equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required)
-        {
-            return Err("contingent loss exceeds authorized resources".into());
-        }
-        funding.check_obligations(contract, margin_price, gross, upper_mark, maximum_inventory)?;
-        self.safety.check_budget_with_loss(mandate, current_loss, loss)
+        let endpoint_loss = if position >= 0 { [held_loss, 0] } else { [0, held_loss] };
+        Ok(FundedExposureBase {
+            wealth, current_loss: loss, stress, lower_mark, upper_mark, held,
+            endpoint_loss, endpoint_price_loss: endpoint_loss,
+        })
     }
 
     /// The equity that margins the open position and what it must cover:
@@ -10581,3 +10553,101 @@ impl Engine {
         Ok((engine, torn))
     }
 }
+
+/// See `State::funded_exposure_base`.
+#[derive(Clone)]
+struct FundedExposureBase {
+    wealth: i128,
+    current_loss: i128,
+    stress: Option<crate::risk::OperatingStress>,
+    lower_mark: i64,
+    upper_mark: i64,
+    held: i64,
+    endpoint_loss: [i128; 2],
+    endpoint_price_loss: [i128; 2],
+}
+
+impl FundedExposureBase {
+    fn add_obligation(&mut self, state: &State, now: u64, id: u64, display: &OwnDisplay) -> Result<()> {
+        let contract = &state.config.contract;
+        let (lower_mark, upper_mark) = (self.lower_mark, self.upper_mark);
+        if state.orders.get(&id).is_some_and(|order| order.reduce_only) {
+            return Err("new exposure awaits settlement of reduce-only obligations".into());
+        }
+        let quantity = i64::try_from(display.size).map_err(|_| "stress quantity overflow")?;
+        for ((total, price_total), stressed_mark) in self.endpoint_loss.iter_mut()
+            .zip(self.endpoint_price_loss.iter_mut()).zip([lower_mark, upper_mark])
+        {
+            let mut order_loss = 0;
+            let mut order_price_loss = 0;
+            for &order_price in &display.prices {
+                let adverse = if display.side > 0 {
+                    order_price.saturating_sub(stressed_mark)
+                } else {
+                    stressed_mark.saturating_sub(order_price)
+                };
+                let price_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
+                let fee = contract.execution_fee_reserve(order_price, quantity, false, now)?;
+                order_price_loss = order_price_loss.max(price_loss);
+                order_loss = order_loss.max(price_loss.checked_add(fee).ok_or("stress loss overflow")?);
+            }
+            *total = total.checked_add(order_loss).ok_or("stress loss overflow")?;
+            *price_total = price_total.checked_add(order_price_loss).ok_or("stress loss overflow")?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        &self, state: &State, now: u64, health: &AccountHealth, (low, high): (i64, i64), gross: i64,
+        mut funding: AccountMargin, price: i64,
+    ) -> Result<()> {
+        let contract = &state.config.contract;
+        let mandate = &state.config.mandate;
+        let mark = health.mark_price;
+        let (wealth, current_loss, stress, upper_mark, held) =
+            (self.wealth, self.current_loss, self.stress, self.upper_mark, self.held);
+        let (endpoint_loss, endpoint_price_loss) = (self.endpoint_loss, self.endpoint_price_loss);
+        let margin_price = upper_mark.max(price);
+        let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
+            .max(high.checked_abs().ok_or("stress inventory overflow")?);
+        let exit = contract.exit_reserve(contract.notional(upper_mark, maximum_inventory)?)?;
+        let disposal_fee = contract.execution_fee_reserve(upper_mark, maximum_inventory, true, now)?;
+        let disposal = exit.checked_add(disposal_fee).ok_or("stress disposal overflow")?;
+        let loss = endpoint_loss[0].max(endpoint_loss[1]).checked_add(disposal)
+            .ok_or("stress loss overflow")?;
+        let stressed_wealth = wealth.checked_sub(loss).ok_or("stress wealth overflow")?;
+        let held_notional = contract.notional(upper_mark, held)?;
+        let (equity, required, covered_exit) = if let Some(own) = health.position_equity {
+            // Isolated: filling the obligations moves their initial margin
+            // from free margin (checked below by `check_obligations`) into
+            // the position's own wallet, which must then cover maintenance
+            // and the exit of the whole reachable inventory. Flat, the
+            // position's own equity is zero until that first margin arrives.
+            let added = maximum_inventory.saturating_sub(held);
+            let posted = contract.margin_requirement(contract.notional(price.min(mark), added)?)?;
+            let reachable_notional = contract.notional(upper_mark, maximum_inventory)?;
+            (
+                own.checked_add(posted).ok_or("isolated equity overflow")?,
+                contract.maintenance_and_exit(reachable_notional)?,
+                contract.exit_reserve(reachable_notional)?,
+            )
+        } else {
+            let (equity, required) = state.position_margin(health, held_notional)?;
+            (equity, required, contract.exit_reserve(held_notional)?)
+        };
+        // Account margin already reserves exit slippage and the Maker fees.
+        let additional_funding = endpoint_price_loss[0].max(endpoint_price_loss[1])
+            .checked_add(disposal_fee).ok_or("stress funding overflow")?;
+        funding.reserve_fee(additional_funding)?;
+        if stress.is_some_and(|scenario| loss > scenario.maximum_incremental_loss_product_atoms)
+            || stressed_wealth < mandate.protected_product_atoms
+            || equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required)
+        {
+            return Err("contingent loss exceeds authorized resources".into());
+        }
+        funding.check_obligations(contract, margin_price, gross, upper_mark, maximum_inventory)?;
+        state.safety.check_budget_with_loss(mandate, current_loss, loss)
+    }
+}
+
