@@ -26,13 +26,10 @@
 //!   can move d within one step);
 //! - every value read carries the error published with it;
 //! - the truncation law's own error (`TruncationError`) at every node read;
-//! - past the cycles' last node (read, or computed before the budget
-//!   stopped the queue stage), the running mass left times the largest
-//!   value range and one flight's per-order bound.
 //! A publication requires a solved calendar through the requested time.
 //! A resource stop leaves the requested values unknown.
 
-use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
+use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items, solver_resource_exhausted};
 use super::kernel::{CycleTruncation, ReferenceCycle};
 use crate::Result;
 
@@ -315,19 +312,17 @@ pub(crate) fn calendar_values(
         }
         start = end;
     }
-    // The longest elapsed time a cycle is read at with a kept value: past
-    // the node where every cycle's running mass is gone, nothing ends.
-    let running_after = |h: usize| inputs.actions.iter().map(|action| match action {
-        CalendarAction::Quote(cycle) => cycle.truncated.get(h).map_or(0.0, |node| node.running.iter().sum::<f64>()),
-        CalendarAction::Wait => 0.0,
-    }).fold(0.0_f64, f64::max);
-    // The first node past which every cycle's running mass is within binary64
-    // precision, or the last node the queue stage computed: the ends after
-    // it are counted at the largest value range and one flight's bound
-    // (`left_over`, #660 review N3).
-    let last_read = (0..nodes.len()).find(|&h| running_after(h) <= f64::EPSILON).unwrap_or(nodes.len().saturating_sub(1));
-    let lag = nodes.get(last_read).copied().unwrap_or(0.0);
-    let left_over = if nodes.is_empty() { 0.0 } else { running_after(last_read) };
+    // A terminal cancellation at the last available node cannot stand in
+    // for the ordinary reward and continuation of a cycle still running.
+    let lag = nodes.last().copied().unwrap_or(0.0);
+    if now > lag && inputs.actions.iter().any(|action| match action {
+        CalendarAction::Quote(cycle) => cycle.truncated.last().is_some_and(|cut| {
+            cut.running.iter().any(|&mass| mass > 0.0) || cut.error.mass > 0.0
+        }),
+        CalendarAction::Wait => false,
+    }) {
+        return Err("Unknown: calendar cycle tail is unresolved past the last truncation".into());
+    }
     // The kept history: the calendar times within the longest lag.
     // Where memory refuses that many, fewer are kept: a read before the kept
     // history is within the range of every value computed so far.
@@ -345,8 +340,16 @@ pub(crate) fn calendar_values(
     // The published part: from the last time at or below `low`.
     let from = times.partition_point(|&time| time <= low).saturating_sub(1);
     let at_now = times.iter().position(|&time| time == now).ok_or("calendar lacks the current time")?;
+    let published = at_now - from + 1;
+    reserve_solver_buffers(work, &[
+        (published, std::mem::size_of::<[f64; 3]>()),
+        (published, std::mem::size_of::<[Vec<f64>; 2]>()),
+        (published.saturating_mul(count), std::mem::size_of::<[f64; 2]>()),
+    ])?;
     let mut output = CalendarOutput {
-        nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
+        nodes: Vec::with_capacity(published), scores: Vec::with_capacity(published),
+        errors: Vec::with_capacity(published - 1), settlements: Vec::with_capacity(published),
+        value_errors: Vec::with_capacity(published),
         at_now: Vec::new(), slope: Vec::new(), times: 0,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
@@ -387,7 +390,7 @@ pub(crate) fn calendar_values(
                     }
                     CalendarAction::Quote(cycle) => quote_value(
                         inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
-                        last_read, left_over, holding_bound, ceiling - floor, &index_of,
+                        holding_bound, ceiling - floor, &index_of,
                         &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_range, ceiling - floor),
                     )?,
                 };
@@ -461,7 +464,7 @@ pub(crate) fn calendar_values(
 #[allow(clippy::too_many_arguments)]
 fn quote_value(
     inputs: &CalendarInputs<'_>, cycle: &ReferenceCycle, at: usize, time: f64, previous_time: f64,
-    values: &[f64], errors: &[f64], history: &History, nodes: &[f64], node: usize, last_read: usize, left_over: f64,
+    values: &[f64], errors: &[f64], history: &History, nodes: &[f64], node: usize,
     holding_bound: f64, value_range: f64, index_of: &dyn Fn(i64) -> Option<usize>,
     amplitude: &dyn Fn(usize, f64) -> f64,
 ) -> Result<(f64, f64)> {
@@ -503,7 +506,7 @@ fn quote_value(
     // (the start: 0 and 1).
     let minimum = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].holding.iter().sum::<f64>());
     let running = |h: Option<usize>| h.map_or(1.0, |h| cycle.truncated[h].running.iter().sum::<f64>());
-    for h in 0..node.min(last_read + 1) {
+    for h in 0..node {
         let lower = if h == 0 { None } else { Some(&cycle.truncated[h - 1]) };
         let cut = &cycle.truncated[h];
         let (cell_start, cell_end) = (if h == 0 { 0.0 } else { nodes[h - 1] }, nodes[h]);
@@ -536,12 +539,6 @@ fn quote_value(
             error += mass * (read_error.max(early_error).max(late_error) + movement
                 + (inputs.gain[to] - gain_mean).abs() * (cell_end - cell_start));
         }
-    }
-    // Ends past the last node read (or the last the queue stage computed):
-    // their mass at the largest value range, and the flights of the orders
-    // still running there (#660 review N3).
-    if nodes.get(last_read).is_some_and(|&last| time > last) {
-        error += left_over * (value_range + per_order(&cycle.truncated[last_read], inputs.request_weight, inputs.capital_weight, holding_bound));
     }
     // Still running at `time` (the elapsed time since the Post): closed at
     // the authorization end through the terminal flight, then G.
@@ -632,6 +629,13 @@ mod tests {
         let result = calendar_values(&inputs, 1.0, 0.5, 0.0, None, &mut work);
         assert!(matches!(result, Err(reason) if solver_resource_exhausted(&reason)));
         assert!(work < 8);
+        let mut truncated = cycle.clone();
+        truncated.truncated.truncate(1);
+        let inputs = CalendarInputs { actions: vec![CalendarAction::Quote(&truncated)], ..inputs };
+        let mut work = 1000;
+        let result = calendar_values(&inputs, 1.25, 1.25, 0.0, None, &mut work);
+        assert!(matches!(result, Err(reason) if reason.contains("cycle tail is unresolved")));
+
     }
 
     #[test]
