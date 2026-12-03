@@ -91,9 +91,6 @@ pub struct OrderBelief {
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
     pub resting: bool,
-    /// First local confirmation of this resting generation.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub confirmed_resting_since_ns: Option<u64>,
     /// A cancel or amendment of this order is unresolved.
     pub command_pending: bool,
     pub reduce_only: bool,
@@ -105,7 +102,6 @@ pub struct OrderBelief {
 pub struct ExecutionBelief {
     #[serde(with = "order_beliefs")]
     pub orders: Arc<BTreeMap<OrderKey, OrderBelief>>,
-    pub updated_ns: u64,
     /// Exchange transaction time (ms) of the latest committed depth update;
     /// None when it carried none.
 #[serde(deserialize_with = "Option::deserialize")]
@@ -172,7 +168,6 @@ impl ExecutionBelief {
         book: &Book,
         tick: i64,
         lot: i64,
-        now_ns: u64,
         removal_ahead_odds: f64,
     ) -> Result<()> {
         if tick <= 0 || lot <= 0 {
@@ -223,11 +218,6 @@ impl ExecutionBelief {
             let ahead = level.and(same_level_ahead_lots).map(|same| {
                 Interval::point(0.0).hull(Interval::from_integer(i128::from(same)))
             });
-            let confirmed_resting_since_ns = if fact.resting {
-                Some(prior.and_then(|prior| prior.confirmed_resting_since_ns).unwrap_or(now_ns))
-            } else {
-                None
-            };
             let others = level.map(|level| (level - own_resting_lots(fact.side, fact.price_atoms)).max(0));
             let mut queue_ahead = prior.and_then(|prior| prior.queue_ahead.clone());
             let mut queue_entering = false;
@@ -381,7 +371,6 @@ impl ExecutionBelief {
                     queue_entering,
                     filled_lots,
                     resting: fact.resting,
-                    confirmed_resting_since_ns,
                     command_pending: fact.command_pending,
                     reduce_only: fact.reduce_only,
                 },
@@ -392,7 +381,6 @@ impl ExecutionBelief {
                 .retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
         }
         self.depth_rebased = false;
-        self.updated_ns = now_ns;
         Ok(())
     }
 

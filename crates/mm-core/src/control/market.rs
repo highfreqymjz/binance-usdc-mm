@@ -133,13 +133,6 @@ impl MarketState {
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.degraded = Some(reason.into());
     }
-    /// Current intensities of every channel (1/s) at the memory's clock.
-    pub fn rates(&self, law: &MarketLaw) -> Result<Vec<f64>> {
-        if self.degraded.is_some() || self.features.iter().any(|f| !f.is_finite()) {
-            return Err("market covariates unavailable".into());
-        }
-        self.memory.rates(&law.parameters, &self.features)
-    }
 }
 
 /// Signed depth imbalance over `levels` price levels per side of the
