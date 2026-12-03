@@ -1317,7 +1317,7 @@ impl InventoryPolicy {
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution,
-        constraints: &OperatingConstraints, resolution: f64, far: Option<FarParts>, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+        constraints: &OperatingConstraints, resolution: f64, parts: Option<FarParts>, far: bool, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
     ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, (Option<String>, f64, Option<super::transient::TransientBound>))> {
         use super::calendar::{CalendarAction, CalendarInputs, calendar_values};
         let count = self.states.len();
@@ -1328,6 +1328,7 @@ impl InventoryPolicy {
             return Err("invalid finite-horizon publication".into());
         }
         let low = (earliest_clock - window).max(0.0);
+        let (far, clamp) = if far { (parts, None) } else { (None, parts) };
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
             // window starts past the transient of the boundary below it.
@@ -1377,7 +1378,34 @@ impl InventoryPolicy {
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
             gain: &solution.gain, bias: &solution.bias, step_seconds,
         };
-        let output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        // Each error within its trivial bound (`transient`): the transient
+        // after the boundary below the read window never exceeds the span S
+        // at it, so the true V is within S of the long-run line
+        // A = g t + b + d∞ where d∞ is known, and a computed value's error
+        // within its distance from A plus S.
+        if let Some(parts) = &clamp {
+            let span = parts.bound.span;
+            let mut segment = 0.0_f64;
+            for (node, (&time, scores)) in output.nodes.iter().zip(&output.scores).enumerate() {
+                let mut largest = 0.0_f64;
+                for at in 0..count {
+                    if let Some(constant) = parts.constants[at] {
+                        let line = solution.gain[at] * time + solution.bias[at] + constant;
+                        let trivial = (scores[at] - line).abs() + span;
+                        let error = &mut output.value_errors[node][at];
+                        *error = error.min(trivial);
+                        largest = largest.max(trivial);
+                    } else {
+                        largest = f64::INFINITY;
+                    }
+                }
+                if node > 0 {
+                    output.errors[node - 1] = output.errors[node - 1].min(segment.max(largest));
+                }
+                segment = largest;
+            }
+        }
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
         eprintln!("inventory calendar values: {} times ({} extended on the affine line), step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
             output.times, output.extended, output.nodes.len(), output.nodes[0]);
@@ -2074,15 +2102,12 @@ impl InventoryPolicy {
             }
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its (ranking) error.
-            let far = match (&near, value_windows.calendar_failed.get()) {
-                (None, _) | (Some(_), true) => parts,
-                (Some(_), false) => None,
-            };
-            if far.is_none() && near.is_none() {
+            let far_publication = parts.is_some() && (near.is_none() || value_windows.calendar_failed.get());
+            if parts.is_none() && near.is_none() {
                 near = Some("no far-from-boundary publication".into());
             }
             let (values, at_now, slope, (stopped, completed, measured)) = policy.finite_horizon_values(
-                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, far, deadline, work,
+                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts, far_publication, deadline, work,
             )?;
             Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured, near))
         };
