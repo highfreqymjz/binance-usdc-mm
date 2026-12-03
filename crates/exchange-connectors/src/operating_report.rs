@@ -1,8 +1,11 @@
 //! Read-only reconciliation of an operating period between two committed
-//! flat reconciliation cuts of the Core WAL (final design §7.1, §14.1): the
+//! reconciliation cuts of the Core WAL (final design §17 信息与账务): the
 //! exact ledger trading cash change recomputed from booked fills, fees,
-//! Funding and other trading cash, venue-flagged Maker notional, the
-//! realized rates per elapsed second, and what cannot be attributed.
+//! Funding and other trading cash; each cut's position valued at its
+//! Official Mark, so the trading wealth change is that cash change plus the
+//! change of position value; each cut's ledger against the venue account
+//! read at that cut; venue-flagged Maker notional, the realized rates per
+//! elapsed second, and what cannot be attributed.
 use crate::Result;
 use mm_core::joint::controller::Identity;
 use serde::Serialize;
@@ -45,6 +48,22 @@ pub struct Report {
     /// its recomputation from the booked components.
     pub exact_trading_cash_change_18: i128,
     pub recomputed_trading_cash_change_18: i128,
+    /// Position at each cut (quantity atoms), its Official Mark (None when
+    /// flat) and value, and the trading wealth change between the cuts:
+    /// the cash change plus the change of position value. The rates below
+    /// are of this wealth change.
+    pub opening_position_atoms: i64,
+    pub closing_position_atoms: i64,
+    pub opening_mark: Option<mm_core::engine::OperatingMark>,
+    pub closing_mark: Option<mm_core::engine::OperatingMark>,
+    pub opening_marked_position_18: i128,
+    pub closing_marked_position_18: i128,
+    pub trading_wealth_change_18: i128,
+    /// Each cut's ledger against the venue account read at it, item by
+    /// item (cash; position value and equity once the account health of
+    /// that read is committed), with the residuals as they are.
+    pub opening_venue: mm_core::engine::VenueReconciliation,
+    pub closing_venue: mm_core::engine::VenueReconciliation,
     /// Peak-to-trough change over qualified Core cuts using the official Mark.
     pub observed_marked_drawdown_18: Option<i128>,
     pub observed_marked_drawdown_skipped_cuts: Option<u64>,
@@ -100,7 +119,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     if opening_sequence >= closing_sequence || opening.completed_ns >= closing.completed_ns {
         return Err("operating boundaries are out of order".into());
     }
-    let (exact, recomputed) = projection.reconcile(opening)?;
+    let period = projection.reconcile(opening)?;
+    let (exact, recomputed) = (period.exact_cash_change_18, period.recomputed_cash_change_18);
     if exact != recomputed {
         return Err("exact trading cash change differs from the retained bookings".into());
     }
@@ -196,7 +216,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let elapsed = (closed_ns - opened_ns) as f64 / 1e9;
     let atoms_scale = 10_f64.powi(i32::from(decimals));
     let maker_money = maker_notional as f64 / atoms_scale;
-    let profit_money = exact as f64 / money_scale;
+    let profit_money = period.trading_wealth_change_18 as f64 / money_scale;
     let capital_mean_money = if elapsed > 0.0 {
         projection.capital_atom_ns as f64 / (atoms_scale * 1e9 * elapsed)
     } else {
@@ -230,6 +250,15 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             .then(|| profit_money / capital_mean_money / elapsed),
         exact_trading_cash_change_18: exact,
         recomputed_trading_cash_change_18: recomputed,
+        opening_position_atoms: opening.position,
+        closing_position_atoms: closing.position,
+        opening_mark: opening.mark.clone(),
+        closing_mark: closing.mark.clone(),
+        opening_marked_position_18: opening.marked_position_18,
+        closing_marked_position_18: closing.marked_position_18,
+        trading_wealth_change_18: period.trading_wealth_change_18,
+        opening_venue: opening.venue.clone(),
+        closing_venue: closing.venue.clone(),
         observed_marked_drawdown_18: projection.observed_drawdown.as_ref()
             .map(|drawdown| drawdown.maximum_drawdown_18),
         observed_marked_drawdown_skipped_cuts: projection.observed_drawdown.as_ref()
@@ -267,7 +296,7 @@ mod tests {
     use mm_core::{
         checkpoint,
         engine::{
-            CheckpointPolicy, Config, DecodedWalEvents, Engine, Event, OperatingOpening,
+            CheckpointPolicy, Config, DecodedWalEvents, Engine, Event, OperatingOpening, VenueReconciliation,
             OperatingWalAnchor, State,
         },
         journal::TailPolicy,
@@ -341,6 +370,12 @@ mod tests {
             reconciliation_sha256: "22".repeat(32),
             completed_ns,
             trading_cash_18,
+            position: 0,
+            mark: None,
+            marked_position_18: 0,
+            venue: VenueReconciliation {
+                ledger_cash_18: trading_cash_18, venue_cash_18: trading_cash_18, cash_tolerance_18: 0, equity: None,
+            },
             wal_anchor: Some(OperatingWalAnchor {
                 sequence,
                 chain_sha256: mm_core::journal::hex(&[hash; 32]),

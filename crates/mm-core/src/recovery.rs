@@ -63,15 +63,20 @@ pub fn equivalent_cash_agrees(state: &State, money_decimals: u8, cash: i128, tol
         .checked_sub(state.ledger.cash_product_atoms)
         .and_then(|d| d.checked_mul(factor))
         .and_then(|d| d.checked_add(state.ledger.fee_residual()));
-    // The venue settles each own trade's realized PnL in whole money atoms
-    // (Binance booked 0.00069999 for an exact 0.0007 on Tokyo, 07:03 UTC),
-    // so the wallet may stray from the exact ledger by one atom per trade.
-    let rounding = i128::try_from(state.ledger.trade_count()).unwrap_or(i128::MAX);
-    let allowed = tolerance.checked_add(rounding).and_then(|t| t.checked_mul(factor));
-    match (diff, allowed) {
+    match (diff, equivalent_cash_allowance_18(state, factor, tolerance)) {
         (Some(d), Some(a)) if a >= 0 => d.checked_abs().is_some_and(|d| d <= a),
         _ => false,
     }
+}
+/// How far the account's `equivalent_cash` may stray from the ledger's
+/// exact cash, in `10^-18` units (`factor` per money atom): the account's
+/// `equivalent_cash_tolerance` atoms plus one atom per own trade. The venue
+/// settles each own trade's realized PnL in whole money atoms (Binance
+/// booked 0.00069999 for an exact 0.0007 on Tokyo, 07:03 UTC). None on
+/// overflow.
+pub fn equivalent_cash_allowance_18(state: &State, factor: i128, tolerance: i128) -> Option<i128> {
+    let rounding = i128::try_from(state.ledger.trade_count()).ok()?;
+    tolerance.checked_add(rounding)?.checked_mul(factor)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
