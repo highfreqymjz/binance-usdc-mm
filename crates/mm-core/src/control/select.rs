@@ -1799,11 +1799,17 @@ fn score_live_candidates(
     let resting: Vec<&OrderBelief> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
     // The queue positions this cut needs the continuation to cover (ask,
     // bid): every resting order behind its belief, and a new order of the
-    // largest quantity behind the deepest covered level of its side.
-    let deepest_level = |levels: &crate::facts::Levels| levels.iter()
-        .map(|(_, quantity)| *quantity / inputs.lot_atoms).max().unwrap_or(0);
-    let mut need = [deepest_level(&inputs.book.asks), deepest_level(&inputs.book.bids)]
-        .map(|lots| lots.saturating_add(model.support.maximum_order_lots));
+    // largest quantity behind the others' lots at each price it can be
+    // placed at (the covered levels in its passive range; an empty level
+    // has none ahead).
+    let mut need = [-1_i8, 1].map(|side| {
+        let prices = passive_price_ticks(inputs, side);
+        let levels = if side > 0 { &inputs.book.bids } else { &inputs.book.asks };
+        levels.iter().filter_map(|(&price_atoms, _)| {
+            let price = price_atoms / inputs.tick_atoms;
+            (price_atoms % inputs.tick_atoms == 0 && prices.contains(&price)).then(|| others_depth_lots(inputs, side, price))?
+        }).max().unwrap_or(0).saturating_add(model.support.maximum_order_lots)
+    });
     for order in &resting {
         if let Some(belief) = &order.queue_ahead {
             let side = usize::from(order.side > 0);
@@ -1824,13 +1830,22 @@ fn score_live_candidates(
     // A resting order without a queue law at this cut cannot be kept on a
     // valuation; it is cancelled, and nothing else is decided until the
     // cancel is confirmed (one command per decision).
+    // An order still entering its queue (its effect time, or the depth
+    // update after it, has not arrived) gets its law from the next committed
+    // messages: the decision waits for it (Unknown, no command).
+    if resting.iter().any(|order| order.queue_ahead.is_none() && order.queue_entering) {
+        return Err("Unknown: a resting order is still entering its queue".into());
+    }
     let lawless = resting.iter().find_map(|order| match &order.queue_ahead {
-        None => Some((*order, "resting order has no queue belief")),
+        None => Some((*order, "resting order lost its queue law")),
         Some(belief) if !published.sides[usize::from(order.side > 0)].covers(belief.deepest().saturating_add(order.remaining_lots)) =>
             Some((*order, "resting order's queue lies beyond the queue continuation")),
         Some(_) => None,
     });
     if let Some((order, reason)) = lawless {
+        if !inputs.cancel_allowed || inputs.request_headroom == 0 {
+            return Err(format!("Unknown: {reason}, and no cancel can be sent at this cut").into());
+        }
         let key = OrderKey { id: order.order_id, generation: order.generation };
         let candidate = Candidate {
             label: format!("protect-cancel-{}", order.order_id), kind: CandidateKind::Cancel { order_id: order.order_id },

@@ -772,7 +772,9 @@ const MAX_FILL_OUTCOMES: usize = 20_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExecutionInputs {
     outcomes: CommandOutcomes,
-    queue_service: (u64, u64, u64, u128),
+    /// The matured labels of the queue removal odds: reached and unreached
+    /// generations, and the bits of Σ K̂ and Σ X (`QueueRemovalCalibration`).
+    queue_removal: (u64, u64, u64, u64),
     confirmations: [u64; 3],
 }
 
@@ -1461,8 +1463,8 @@ impl ExecutionStatistics {
         }
     }
     /// Identity of every own-order statistic `law` computes the command law
-    /// (rejection, amend termination, confirmation times) and the queue
-    /// service share from. While it is unchanged those parts of the law are
+    /// (rejection, amend termination, confirmation times) and the private
+    /// odds of the queue removal law from. While it is unchanged those parts of the law are
     /// unchanged. The touch laws read `MarketStatistics`, which moves with
     /// every ticker and is re-estimated at the public cadence. Counts `law`
     /// only reports as evidence (fills, cancels, exposure, tracked orders)
@@ -1470,9 +1472,9 @@ impl ExecutionStatistics {
     fn law_inputs(&self) -> ExecutionInputs {
         ExecutionInputs {
             outcomes: self.outcomes,
-            queue_service: (
-                self.queue_service.generations, self.queue_service.traded_lots,
-                self.queue_service.depleted_lots, self.queue_service.depleted_lots_squared,
+            queue_removal: (
+                self.queue_removal.reached_generations, self.queue_removal.unreached_generations,
+                self.queue_removal.ahead_removed_lots.to_bits(), self.queue_removal.uniform_ahead_removed_lots.to_bits(),
             ),
             confirmations: self.decision_confirmation_samples,
         }

@@ -82,6 +82,11 @@ pub struct OrderBelief {
     /// one requests: (generation, price ticks, record).
     #[serde(deserialize_with = "Option::deserialize")]
     pub amend_entry: Option<(u64, i64, QueueEntry)>,
+    /// The generation rests without a queue law yet, but its entry is being
+    /// recorded: its effect time or the depth update that closes its entry
+    /// window has not arrived. Its law follows from committed messages; a
+    /// resting generation with no law and no entry has lost it for good.
+    pub queue_entering: bool,
     pub filled_lots: i64,
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
@@ -225,6 +230,7 @@ impl ExecutionBelief {
             };
             let others = level.map(|level| (level - own_resting_lots(fact.side, fact.price_atoms)).max(0));
             let mut queue_ahead = prior.and_then(|prior| prior.queue_ahead.clone());
+            let mut queue_entering = false;
             let mut queue_track = prior.and_then(|prior| prior.queue_track.clone());
             // The entry record: this generation's own, or the one kept for
             // it under the generation whose amendment requested it.
@@ -331,6 +337,10 @@ impl ExecutionBelief {
                         queue_track = None;
                     }
                 }
+            } else if queue_entry.is_some() && fact.effective_ms.is_none() {
+                // Resting before its private order event gave its effect time.
+                queue_ahead = None;
+                queue_entering = true;
             } else if let (Some(entry), Some(effective_ms)) = (queue_entry.as_ref(), fact.effective_ms) {
                 // Resting, its effect time known: place it once a depth
                 // update at or after that time has closed its entry window.
@@ -340,7 +350,10 @@ impl ExecutionBelief {
                         queue_track = Some(*track);
                         queue_entry = None;
                     }
-                    QueueRest::Waiting => queue_ahead = None,
+                    QueueRest::Waiting => {
+                        queue_ahead = None;
+                        queue_entering = true;
+                    }
                     // No level was recorded before it took effect: there is
                     // no entry depth and so no queue law (Unknown).
                     QueueRest::Unknown => {
@@ -365,6 +378,7 @@ impl ExecutionBelief {
                     queue_track,
                     queue_entry,
                     amend_entry,
+                    queue_entering,
                     filled_lots,
                     resting: fact.resting,
                     confirmed_resting_since_ns,

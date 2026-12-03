@@ -699,8 +699,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             horizon_seconds: latest,
             capital_money: 0.0,
             requests: 0.0,
-            // The resting enclosure reads no point price of these rows.
-            price_response: None,
+            // The rows carry the touch outcome of their trades, which needs
+            // the published joint service law (`StepRow::touch_changed`).
             ..self.cut.clone()
         };
         let mut kernel = InventoryReviewKernel::new(&input, work)?;
@@ -735,9 +735,27 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     .map(|fill| (fill.order, channel)),
                 _ => None,
             };
+            // A trade that changed the touch: every order still resting after
+            // it is cancelled, one request each (final design §5/§6, as the
+            // queue continuation ends it).
+            let touch_cancels = |state: &mut RestingState| -> Result<Interval> {
+                if !row.touch_changed {
+                    return Ok(Interval::point(0.0));
+                }
+                let age = self.round_age(Interval::point(0.0))?;
+                let owed = state.orders.iter().filter(|order| state.cancel_age(&order.key).is_none())
+                    .map(|order| InFlightCancel { key: order.key.clone(), age, live_at: age }).collect::<Vec<_>>();
+                let requests = Interval::from_integer(owed.len() as i128);
+                state.cancels.extend(owed);
+                state.cancels.sort_by(|a, b| a.key.cmp(&b.key));
+                Ok(requests)
+            };
             let mut outcomes = Vec::new();
             match hit {
                 None => {
+                    let requests = touch_cancels(&mut moved)?;
+                    let mut base = base;
+                    base.resources[REQUESTS] = base.resources[REQUESTS].add(requests)?;
                     self.reprice_queue(&mut moved);
                     outcomes.extend(self.settle_cancels(moved, Interval::point(1.0), base)?);
                 }
@@ -790,8 +808,10 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         successor.orders.retain(|peer| peer.remaining_lots > 0);
                         let kept: Vec<OrderKey> = successor.orders.iter().map(|peer| peer.key.clone()).collect();
                         successor.cancels.retain(|cancel| kept.contains(&cancel.key));
+                        let requests = touch_cancels(&mut successor)?;
                         self.reprice_queue(&mut successor);
                         let mut reward = base.add(&self.fill_reward(order, lots, successor.elapsed_seconds)?)?;
+                        reward.resources[REQUESTS] = reward.resources[REQUESTS].add(requests)?;
                         if lots > 0 {
                             let query = query.as_mut().ok_or("resting fill lacks the inventory continuation")?;
                             let remaining = Interval::point(self.operating_seconds).sub(successor.elapsed_seconds)?;
