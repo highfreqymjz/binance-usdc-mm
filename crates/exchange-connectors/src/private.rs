@@ -132,9 +132,9 @@ fn string<'i>(field: &'i Option<wire::Text<'_>>) -> Option<&'i str> {
     field.as_ref().map(|text| text.0.as_ref())
 }
 /// An identifier: a non-empty string, or a number.
-fn identifier(field: &Option<wire::Id>) -> Result<String> {
-    match field {
-        Some(wire::Id(text)) if !text.is_empty() => Ok(text.clone()),
+fn identifier(field: &wire::Id) -> Result<String> {
+    match &field.0 {
+        Some(text) if !text.is_empty() => Ok(text.clone()),
         _ => Err("missing private identifier".into()),
     }
 }
@@ -144,8 +144,12 @@ fn symbol(field: &Option<wire::Text<'_>>) -> Result<String> {
         _ => Err("missing private identifier".into()),
     }
 }
-fn decimal(field: &Option<wire::Text<'_>>, scale: u8) -> Result<i64> {
-    mm_core::atoms(string(field).ok_or("missing exact decimal")?, scale)
+/// The venue's text of a decimal field.
+fn amount<'i>(field: &'i Option<wire::Decimal<'_>>) -> Option<&'i str> {
+    field.as_ref().map(|decimal| decimal.0.as_ref())
+}
+fn decimal(field: &Option<wire::Decimal<'_>>, scale: u8) -> Result<i64> {
+    mm_core::atoms(amount(field).ok_or("missing exact decimal")?, scale)
 }
 fn side(field: &Option<wire::Text<'_>>, reason: &str) -> Result<i64> {
     match string(field) {
@@ -159,14 +163,15 @@ fn account_update(account: Option<&wire::Account<'_>>) -> AccountUpdate {
         return AccountUpdate::default();
     };
     let owned = |field: &Option<wire::Text<'_>>| string(field).map(str::to_owned);
+    let decimal = |field: &Option<wire::Decimal<'_>>| amount(field).map(str::to_owned);
     AccountUpdate {
         reason: owned(&account.reason),
         balances: account.balances.as_ref().map(|rows| {
             rows.iter()
                 .map(|balance| Balance {
                     asset: owned(&balance.asset),
-                    wallet: owned(&balance.wallet),
-                    change: owned(&balance.change),
+                    wallet: decimal(&balance.wallet),
+                    change: decimal(&balance.change),
                 })
                 .collect()
         }),
@@ -176,8 +181,8 @@ fn account_update(account: Option<&wire::Account<'_>>) -> AccountUpdate {
                     symbol: owned(&position.symbol),
                     position_side: owned(&position.position_side),
                     margin_type: owned(&position.margin_type),
-                    amount: owned(&position.amount),
-                    entry_price: owned(&position.entry_price),
+                    amount: decimal(&position.amount),
+                    entry_price: decimal(&position.entry_price),
                 })
                 .collect()
         }),
@@ -264,7 +269,7 @@ pub fn decode(
             if string(&o.execution) == Some("TRADE") {
                 let currency = string(&o.fee_asset).map(str::to_owned);
                 let (fee_atoms, fee_residual) = crate::fees::reported(
-                    string(&o.fee).filter(|amount| !amount.is_empty()),
+                    amount(&o.fee).filter(|amount| !amount.is_empty()),
                     currency.as_deref(),
                     &binding.contract.identity.settlement_currency,
                     binding.contract.money_decimals,
@@ -280,7 +285,7 @@ pub fn decode(
                     fee: fee_atoms,
                     fee_residual,
                     fee_currency: currency,
-                    maker: o.maker,
+                    maker: o.maker.0,
                     event_ms: o.transaction_ms.0.ok_or("missing fill clock")?,
                     evidence_hash: h.clone(),
                 });
@@ -313,7 +318,7 @@ pub fn decode(
                 fee: None,
                 fee_residual: 0,
                 fee_currency: None,
-                maker: v.maker,
+                maker: v.maker.0,
                 event_ms: v.transaction_ms.0.ok_or("missing fill clock")?,
                 evidence_hash: h.clone(),
             });
