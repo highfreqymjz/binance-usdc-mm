@@ -16,7 +16,12 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight]
+//!
+//! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
+//! one tick behind its touch; `inflight`: the same with a Cancel of the ask
+//! sent 29 ms before the cut and unanswered. Peak RSS is reported after the
+//! continuation, the reference solve and the first decision.
 //!
 //! Run it only under a wall-clock alarm and an RSS watchdog: the reference
 //! solve runs production code whose failure modes include unbounded loops.
@@ -138,6 +143,8 @@ fn verified(state: &mm_core::engine::State) -> Result<mm_core::engine::State> {
     let mut value = serde_json::to_value(state).map_err(|error| error.to_string())?;
     let object = value.as_object_mut().ok_or("state is not an object")?;
     object.insert("model_cuts_verified".into(), json!(true));
+    // Identities already allocated: the resting orders' and their commands'.
+    object.insert("identity_watermarks".into(), json!({ "command": 10, "order": 10 }));
     if object.get("control").is_some_and(|control| !control.is_null()) {
         object.insert("control_cuts_verified".into(), json!(true));
     }
@@ -242,7 +249,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     let continuation = state.local_continuation_from_facts(
         model, now_ns, &through, inputs, started, resource_pressure::check_solver_memory,
     )?;
-    eprintln!("continuation: {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+    eprintln!("continuation: {:.1} ms, peak RSS {:.1} MiB", started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
     let constraints = mm_core::control::reward::OperatingConstraints {
         running_risk: authorization.initial_risk_multiplier,
         resources: vec![0.0; mm_core::control::reward::RESOURCE_DIMENSIONS.len()],
@@ -256,7 +263,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
         valid_until_ns, solve_started, resource_pressure::check_solver_memory, &mut residual, None,
     )?;
-    eprintln!("reference solve: {:.1} ms", solve_started.elapsed().as_secs_f64() * 1e3);
+    eprintln!("reference solve: {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
     let mm_core::engine::InventoryReferenceResult::Solved(certified, values, coverage) = result else {
         return Err("reference solve returned a frozen perturbation".into());
     };
@@ -342,6 +349,19 @@ fn stationary_memory_bound(
     })
 }
 
+/// Peak resident set of the process so far, MiB (`getrusage`): stages run
+/// one after another, so its rise at a stage boundary bounds that stage.
+fn peak_rss_mib() -> f64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage writes only into the zeroed struct passed to it.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return f64::NAN;
+    }
+    // macOS reports bytes, Linux kilobytes.
+    let bytes = if cfg!(target_os = "macos") { usage.ru_maxrss as f64 } else { usage.ru_maxrss as f64 * 1024.0 };
+    bytes / (1 << 20) as f64
+}
+
 fn de<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T> {
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
@@ -414,6 +434,13 @@ fn run() -> Result<()> {
     let now_ns: u64 = 1_796_043_090_000_000_000;
     // Inventory at the cut, lots (second argument; flat by default).
     let inventory: i64 = std::env::args().nth(2).map_or(Ok(0), |n| n.parse()).map_err(|_| "inventory must be lots")?;
+    // `resting` (third argument): a confirmed bid of 60 lots at the touch and
+    // an ask of 60 lots one tick behind its touch, as the Trader keeps them.
+    // `inflight`: the same, with a Cancel of the ask sent 29 ms before the
+    // cut and not yet answered.
+    let scenario = std::env::args().nth(3).unwrap_or_default();
+    let resting = matches!(scenario.as_str(), "resting" | "inflight");
+    let inflight = scenario == "inflight";
     let expires_ns = now_ns + 7 * 86_400 * 1_000_000_000;
     let config = config(expires_ns)?;
     let mut state = mm_core::engine::State::new(config)?;
@@ -425,6 +452,7 @@ fn run() -> Result<()> {
     let train_seconds = 3600.0;
     let origin_ns = now_ns - (train_seconds * 1e9) as u64 - 60_000_000_000;
     let (events, covariates) = synthetic_tape(train_seconds, &mut rng)?;
+    eprintln!("start: peak RSS {:.1} MiB", peak_rss_mib());
     let fit_started = std::time::Instant::now();
     let fit = mm_core::joint::fitting::fit_hawkes(&mm_core::joint::fitting::HawkesRequest {
         kinds: vec![mm_core::joint::hawkes::EventKind::ConsumeAsk, mm_core::joint::hawkes::EventKind::ConsumeBid],
@@ -570,6 +598,43 @@ fn run() -> Result<()> {
         mark: mark_ticks * units.tick, rules_version: state.config.contract.identity.rules_version,
         isolated_equity: 50 * money, maintenance_and_exit: 0, free_margin: 50 * money,
     });
+    if resting {
+        let orders = [(1_u64, 1_i8, mark_ticks), (2, -1, mark_ticks + 2)];
+        let mut beliefs = std::collections::BTreeMap::new();
+        for (id, side, price_ticks) in orders {
+            let managed: mm_core::engine::ManagedOrder = de(json!({
+                "order": { "side": side, "total": 60, "filled": 0, "terminal": false,
+                    "pending": if inflight && side < 0 { "Cancel" } else { "None" }, "trades": {} },
+                "generation": 1, "price": price_ticks * units.tick, "reduce_only": false,
+            }))?;
+            state.orders.insert(id, managed);
+            let level = state.book.bids.get(&(price_ticks * units.tick)).or(state.book.asks.get(&(price_ticks * units.tick)))
+                .copied().ok_or("resting order outside the book")?;
+            let level_lots = level / units.lot - 60;
+            beliefs.insert(mm_core::joint::control::OrderKey { id, generation: 1 }, mm_core::control::execution::OrderBelief {
+                order_id: id, generation: 1, side, price_ticks, remaining_lots: 60,
+                queue_ahead_lots: Some(mm_core::control::interval::Interval { lower: 0.4 * level_lots as f64, upper: level_lots as f64 }),
+                same_level_ahead_lots: Some(level_lots), filled_lots: 0, resting: true,
+                confirmed_resting_since_ns: Some(now_ns - 20_000_000_000), command_pending: inflight && side < 0, reduce_only: false,
+            });
+        }
+        state.execution.orders = std::sync::Arc::new(beliefs);
+        if inflight {
+            state.commands.insert(3, mm_core::engine::Intent {
+                decision_certificate: None,
+                command: mm_core::joint::control::Command {
+                    id: 3, after_ack: Vec::new(),
+                    action: mm_core::joint::control::Action::Cancel { key: mm_core::joint::control::OrderKey { id: 2, generation: 1 } },
+                },
+                status: mm_core::engine::CommandStatus::Attempted,
+                created_ns: now_ns - 31_000_000, attempted_ns: Some(now_ns - 30_000_000), sent_ns: Some(now_ns - 29_000_000),
+                expires_ns: now_ns + 5_000_000_000, rule_version: state.config.contract.identity.rules_version,
+                account_version: 1, resolved_evidence: None, receipt: None, request_serial: None,
+                previous_price: None, economic_cancel_filled: None, prepared_working_cut: None,
+            });
+        }
+        state.execution.updated_ns = now_ns;
+    }
     eprintln!("initial halts cleared by the reconciled account: {:?}", state.halted);
     state.halted.clear();
     // Funding three hours ahead, and the official clock proof that maps it.
@@ -622,7 +687,7 @@ fn run() -> Result<()> {
     for (_, reason) in &first.decision.omissions {
         *reasons.entry(reason.clone()).or_default() += 1;
     }
-    eprintln!("choice {:?}; omissions by reason: {reasons:?}", first.decision.choice);
+    eprintln!("choice {:?}; omissions by reason: {reasons:?}; peak RSS {:.1} MiB", first.decision.choice, peak_rss_mib());
     let mut samples = Vec::with_capacity(decisions);
     for _ in 0..decisions {
         let started = std::time::Instant::now();
