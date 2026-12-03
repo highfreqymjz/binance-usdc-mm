@@ -110,6 +110,11 @@ pub struct Driver {
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
+    /// The end of the writer lease as last acquired or renewed (fencing
+    /// clock), and the lease left at each renewal since the service loop
+    /// last took them (`take_lease_margins`).
+    lease_until_ns: u64,
+    lease_margins: Vec<u64>,
     /// Local times of the order write that just finished, until the service
     /// loop takes them for its latency windows.
     send_trace: Option<crate::execution::SendTrace>,
@@ -170,6 +175,10 @@ pub(crate) struct Link {
 impl Driver {
     pub(crate) fn trading_send_counts(&self) -> crate::rest::TradingSendCounts {
         self.client.trading_send_counts()
+    }
+    /// The lease left at each renewal since the last call (ns).
+    pub(crate) fn take_lease_margins(&mut self) -> std::vec::Drain<'_, u64> {
+        self.lease_margins.drain(..)
     }
     pub(crate) fn take_send_trace(&mut self) -> Option<crate::execution::SendTrace> {
         self.send_trace.take()
@@ -240,8 +249,8 @@ impl Driver {
         } else {
             Authority::create(&config.authority, config.clock_epoch.clone(), maximum_bytes)?
         };
-        let term = if let Some(term) = claimed {
-            let _guard = authority.guard(
+        let (term, lease_until_ns) = if let Some(term) = claimed {
+            let guard = authority.guard(
                 &config.owner,
                 term,
                 &clock.fencing_sample()?,
@@ -250,18 +259,17 @@ impl Driver {
                     .checked_mul(1_000_000)
                     .ok_or("guard overflow")?,
             )?;
-            term
+            (term, guard.lease.valid_until_ns)
         } else {
-            authority
-                .acquire(
-                    &config.owner,
-                    &clock.fencing_sample()?,
-                    config
-                        .lease_ms
-                        .checked_mul(1_000_000)
-                        .ok_or("lease overflow")?,
-                )?
-                .term
+            let lease = authority.acquire(
+                &config.owner,
+                &clock.fencing_sample()?,
+                config
+                    .lease_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("lease overflow")?,
+            )?;
+            (lease.term, lease.valid_until_ns)
         };
         config.recovery.validate()?;
         Ok(Self {
@@ -294,6 +302,8 @@ impl Driver {
             client,
             clock,
             last_renew: Instant::now(),
+            lease_until_ns,
+            lease_margins: Vec::new(),
             maximum_bytes,
             runlog: crate::runlog::RunLog::disabled(),
             recovery_round: None,
@@ -1211,15 +1221,20 @@ impl Driver {
             && !self.protection.write_pending()
             && self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3)
         {
-            self.authority.renew(
+            let sample = self.clock.fencing_sample()?;
+            let lease = self.authority.renew(
                 &self.config.owner,
                 self.term,
-                &self.clock.fencing_sample()?,
+                &sample,
                 self.config
                     .lease_ms
                     .checked_mul(1000000)
                     .ok_or("lease overflow")?,
             )?;
+            // What was left of the lease when it was renewed, at the clock's
+            // upper bound (the bound the renewal itself checks against).
+            self.lease_margins.push(self.lease_until_ns.saturating_sub(sample.upper_ns));
+            self.lease_until_ns = lease.valid_until_ns;
             self.last_renew = Instant::now();
         }
         let timestamp = u64::try_from(

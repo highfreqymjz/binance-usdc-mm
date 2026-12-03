@@ -296,6 +296,12 @@ pub enum Reason {
     LatencyDriverGap,
     /// The ingress queue first left undrained by a turn → first drained again.
     LatencyBacklogRecovery,
+    /// A change of the orders, commands or market and account facts a
+    /// decision binds → the applied record that valued the changed state.
+    LatencyChangeToRevaluation,
+    /// The writer lease left when it was renewed (lease end − clock upper
+    /// bound): how close the writer came to losing its authority.
+    LeaseMarginAtRenewal,
     /// Opening of inventory lots → their closing, first in first out; one
     /// sample per closed run of lots, not per lot.
     HoldingTime,
@@ -551,6 +557,8 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::LatencyRefillToResting, "latency_refill_to_resting"),
     (Reason::LatencyDriverGap, "latency_driver_gap"),
     (Reason::LatencyBacklogRecovery, "latency_backlog_recovery"),
+    (Reason::LatencyChangeToRevaluation, "latency_change_to_revaluation"),
+    (Reason::LeaseMarginAtRenewal, "lease_margin_at_renewal"),
     (Reason::HoldingTime, "holding_time"),
     (Reason::OperatingWindow, "operating_window"),
 ];
@@ -1434,6 +1442,8 @@ pub enum Stage {
     DriverGap,
     BacklogRecovery,
     Holding,
+    ChangeToRevaluation,
+    LeaseMargin,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1468,6 +1478,8 @@ impl Stage {
             Self::DriverGap => 25,
             Self::BacklogRecovery => 26,
             Self::Holding => 27,
+            Self::ChangeToRevaluation => 28,
+            Self::LeaseMargin => 29,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1506,7 +1518,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 28] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 30] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1535,6 +1547,8 @@ const STAGES: [(Stage, Reason, Option<Segment>); 28] = [
     (Stage::DriverGap, Reason::LatencyDriverGap, segment!("driver_gap")),
     (Stage::BacklogRecovery, Reason::LatencyBacklogRecovery, segment!("backlog_recovery")),
     (Stage::Holding, Reason::HoldingTime, segment!("holding")),
+    (Stage::ChangeToRevaluation, Reason::LatencyChangeToRevaluation, segment!("change_to_revaluation")),
+    (Stage::LeaseMargin, Reason::LeaseMarginAtRenewal, segment!("lease_margin")),
 ];
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
@@ -1606,7 +1620,7 @@ impl ResourceSample {
 pub struct Latency {
     window: Duration,
     started: Instant,
-    stages: [Histogram; 28],
+    stages: [Histogram; 30],
     batches: Batches,
     /// The Core batch fsync total and the total at the last window's end.
     fsyncs: u64,
