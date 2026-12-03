@@ -337,6 +337,21 @@ pub struct Decision {
     /// Coverage of the live price × quantity scan (#407 K7).
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_scan: Option<LiveScanCoverage>,
+    /// The winner's advantage over the baseline and the bound on its
+    /// computation error (`AdvantageBound`); None without a command.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub advantage: Option<AdvantageBound>,
+}
+
+/// A live winner's action difference (R3 §11): its point advantage Â over
+/// the baseline and ε, the bound on every computation error of that
+/// difference (R3 §7: integration, tail truncation, interpolation, the
+/// solve and the model's representation). It was chosen because Â − ε > 0.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvantageBound {
+    pub advantage: f64,
+    pub error: f64,
 }
 impl Decision {
     pub fn candidate_count(&self) -> usize {
@@ -522,6 +537,34 @@ impl PostRow {
 
 /// Executable Post prices with depth coverage, in tick order per side.
 /// Coverage is indexed by side > 0 and is returned only after a complete scan.
+/// The largest Post a side can carry at this cut: its capacity, the
+/// support's largest order and the venue's quantity cap. None without post
+/// only, without a request left, or without capacity on the side.
+pub(crate) fn post_side_max_lots(inputs: &ControlInputs<'_>, model: &Model, side: i8) -> Option<i64> {
+    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
+        return None;
+    }
+    let capacity = if side > 0 { inputs.bid_lots } else { inputs.ask_lots }?;
+    Some(capacity.min(model.support.maximum_order_lots).min(inputs.contract.limits.max_quantity / inputs.lot_atoms))
+}
+
+/// The terms of a Post at one price at this cut, pure in the inputs:
+/// (the venue minimum at the price, the side's largest Post
+/// `post_side_max_lots`, whether the price is generated: passive, inside
+/// the covered book, with displayed depth there, and the minimum within the
+/// largest). None without a Post on the side. The one test of every Post
+/// generator (`post_rows`, `post_generated`).
+pub(crate) fn post_price_terms(inputs: &ControlInputs<'_>, model: &Model, side: i8, price: i64) -> Result<Option<(i64, i64, bool)>> {
+    let Some(max_lots) = post_side_max_lots(inputs, model, side) else { return Ok(None) };
+    let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
+    let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
+    let passive = passive_price_ticks(inputs, side);
+    let generated = minimum <= max_lots && passive.contains(&price)
+        && covered_price_ticks(inputs, side, &passive).is_some_and(|covered| covered.contains(&price))
+        && super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_some();
+    Ok(Some((minimum, max_lots, generated)))
+}
+
 fn post_rows(
     inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2],
     work: &mut dyn SolverWork,
@@ -532,13 +575,11 @@ fn post_rows(
     if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
         return Ok((rows, complete_by_side));
     }
-    for (side, capacity) in [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)] {
+    for side in [1i8, -1i8] {
         let index = usize::from(side > 0);
         if occupied[index] { continue; }
-        let Some(max_lots) = capacity else { continue; };
+        let Some(max_lots) = post_side_max_lots(inputs, model, side) else { continue; };
         let complete = &mut complete_by_side[index];
-        let max_lots = max_lots.min(model.support.maximum_order_lots)
-            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
         let passive = passive_price_ticks(inputs, side);
         if passive.is_empty() {
             continue;
@@ -568,10 +609,12 @@ fn post_rows(
         for price in covered {
             work.charge(1)?;
             let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
-            let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
+            let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else { continue };
             if max_lots < minimum { continue; }
             let mut row = PostRow { side, price, price_atoms, minimum, max_lots, certified: false };
-            if super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_none() {
+            if !generated {
+                // In the covered range, minimum within the largest: only
+                // the displayed depth is missing.
                 *complete &= !row.legal(inputs, max_lots)?;
                 continue;
             }
@@ -594,24 +637,13 @@ fn post_rows(
 /// price range, displayed depth coverage at the price, the venue minimum
 /// and the side's largest order, the contract's price and quantity limits).
 pub(crate) fn post_generated(inputs: &ControlInputs<'_>, model: &Model, side: i8, price: i64, lots: i64) -> Result<bool> {
-    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
+    let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else { return Ok(false) };
+    if !generated || lots < minimum || lots > max_lots {
         return Ok(false);
     }
-    let Some(max_lots) = (if side > 0 { inputs.bid_lots } else { inputs.ask_lots }) else { return Ok(false) };
-    let max_lots = max_lots.min(model.support.maximum_order_lots)
-        .min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
-    let passive = passive_price_ticks(inputs, side);
-    if !passive.contains(&price) || !covered_price_ticks(inputs, side, &passive).is_some_and(|covered| covered.contains(&price)) {
-        return Ok(false);
-    }
+    let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
     let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
-    if super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_none() {
-        return Ok(false);
-    }
-    let row = PostRow {
-        side, price, price_atoms, minimum: inputs.contract.minimum_post_lots(price_atoms)?, max_lots, certified: false,
-    };
-    Ok(row.minimum <= lots && lots <= row.max_lots && row.legal(inputs, lots)?)
+    Ok(inputs.contract.limits.check(price_atoms, atoms, false).is_ok())
 }
 
 /// The size of the quote surface, counted without visiting it, for the
@@ -621,13 +653,9 @@ pub(crate) fn post_generated(inputs: &ControlInputs<'_>, model: &Model, side: i8
 /// of them, per price the smallest and largest size and the powers of two
 /// between, at most ⌊log₂ max⌋ + 3).
 pub(crate) fn quote_surface_size(inputs: &ControlInputs<'_>, model: &Model) -> (f64, f64) {
-    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
-        return (0.0, 0.0);
-    }
-    [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)].into_iter().map(|(side, capacity)| {
-        let Some(max_lots) = capacity else { return (0.0, 0.0) };
-        let max_lots = max_lots.min(model.support.maximum_order_lots)
-            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms).max(0);
+    [1i8, -1i8].into_iter().map(|side| {
+        let Some(max_lots) = post_side_max_lots(inputs, model, side) else { return (0.0, 0.0) };
+        let max_lots = max_lots.max(0);
         let passive = passive_price_ticks(inputs, side);
         let prices = covered_price_ticks(inputs, side, &passive)
             .map_or(0, |covered| covered.end().saturating_sub(*covered.start()).saturating_add(1).max(0)) as f64;
@@ -678,7 +706,7 @@ fn reserve_candidate_batch(
 
 /// The others' displayed lots at a price: the covered level without the own
 /// confirmed quantity resting there. None where the depth is not covered.
-fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64) -> Option<i64> {
+pub(crate) fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64) -> Option<i64> {
     let price_atoms = price.checked_mul(inputs.tick_atoms)?;
     let level = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)?;
     let own: i64 = inputs.orders.iter().filter(|order| order.resting && order.side == side && order.price_ticks == price)
@@ -853,7 +881,7 @@ pub(crate) fn optimize_live_quotes(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
-        continuation_replacement_error_per_second: None, live_scan: None,
+        continuation_replacement_error_per_second: None, live_scan: None, advantage: None,
     };
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
@@ -1707,6 +1735,10 @@ pub struct LiveScanCoverage {
     pub prices_bounded: u32,
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
+    /// Candidate quantities left out because their reads cross closed
+    /// classes far from every boundary (`inventory::FarValues`), among the
+    /// `quantities_valued`: their share is this over that.
+    pub cross_class_skipped: u64,
     pub elapsed_ns: u64,
     /// The post prices of each side without an order (0 the ask, 1 the bid).
     /// Counts only: nothing reads them to value or choose.
@@ -1736,6 +1768,55 @@ enum LiveCommand {
     Cancel { order_id: u64 },
     Post { side: i8, price: i64, lots: i64 },
     Amend { order_id: u64, price: i64, total_lots: i64 },
+}
+
+/// A reference whose policy waits everywhere is evidence that no quote has
+/// a positive advantage only when quotes were valued and lost: at least one
+/// quote's cycle was valued (`ReferenceSolveReport::scanned_quotes` in the
+/// scan, `materialized` at its own state, the evaluation of a source policy
+/// included) and no stage was stopped by its time or resources
+/// (`budget_stops`). Waiting
+/// because every cycle was refused, none was generated, the queue law was
+/// missing or the solve was cut short is no evidence about quotes: the live
+/// decision is Unknown on it (the protective path only).
+fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Result<()> {
+    if let super::snapshot::ContinuationApproximation::LocalReview { solve, policy, .. } = &control.active_continuation().approximation
+        && policy.iter().all(Option::is_none)
+        && (solve.stopped_by_budget() || solve.scanned_quotes + solve.materialized == 0)
+    {
+        let counts = format!("{} scanned, {} valued at their state, {} refused{}", solve.scanned_quotes, solve.materialized,
+            solve.refused_quotes, solve.queue_law_unavailable.as_deref().map_or(String::new(), |reason| format!(", no queue law: {reason}")));
+        return Err(if solve.stopped_by_budget() {
+            // Valued quotes lost, but a quote the stopped stages did not
+            // value may win: the coverage is incomplete.
+            format!("Unknown: the reference waits everywhere, but its solve was stopped at [{}], so its coverage of quotes is incomplete ({counts}): a quote not valued may win",
+                solve.budget_stops.join(", "))
+        } else {
+            format!("Unknown: the reference waits everywhere without having valued a quote ({counts}): no evidence about quotes")
+        });
+    }
+    Ok(())
+}
+
+/// Whether the published values reach every read of V a live decision at
+/// `remaining` seconds left can make: its review, `review_seconds` (this
+/// decision's own, ending by the publication's review end),
+/// then the queue law's reads after it (`QueueServiceLaw::after_review_seconds`).
+/// The publication covers them through its validity
+/// (`InventoryPolicy::finite_horizon_values`); past it, at the end of that
+/// validity, the decision is Unknown before any candidate is generated.
+fn published_values_reach(
+    values: &super::inventory::InventoryValues, queue_law: Option<&kernel::QueueServiceLaw>, remaining: f64,
+    review_seconds: f64,
+) -> Result<()> {
+    let after = queue_law.and_then(kernel::QueueServiceLaw::after_review_seconds).unwrap_or(0.0);
+    let low = (remaining - review_seconds - after).max(0.0);
+    if !values.covers_times(low, remaining) {
+        return Err(format!(
+            "Unknown: the published values reach [{:.3}, …] s left, the live reads need [{low:.3}, {remaining:.3}]: the publication's validity is ending",
+            values.first_node()));
+    }
+    Ok(())
 }
 
 /// Value the live actions at the current cut and choose (#407 K7):
@@ -1779,6 +1860,8 @@ fn score_live_candidates(
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
+    published_values_reach(values, queue_law, remaining, horizon)?;
+    reference_not_cut_to_wait(control)?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         law: &model.market,
@@ -1975,6 +2058,12 @@ fn score_live_candidates(
         concurrent: orders.get(1).map(|(order, scan)| (*scan, order.remaining_lots)),
         requests: 0.0,
     };
+    // Far from every boundary a difference across closed classes is not
+    // known (`inventory::FarValues`): a baseline that reads one leaves the
+    // decision Unknown; a candidate that reads one is left out alone.
+    if scan.values.crosses_class(inputs.inventory_lots.saturating_sub(resting_lots)..=inputs.inventory_lots.saturating_add(resting_lots)) {
+        return Err("Unknown: the baseline reads a value difference across closed classes far from every boundary (no finite-horizon constant)".into());
+    }
     let (keep_values, keep_reads, keep_spread) = scan.values(&baseline, work)?;
     let keep_q = *keep_values.first().ok_or("live baseline lacks a value")?;
     let keep_read = *keep_reads.first().ok_or("live baseline lacks a value")?;
@@ -1992,29 +2081,32 @@ fn score_live_candidates(
     // expected count, the action's expected fills (now and later, and two
     // per joint fill of a two-sided pair), times D, the bound on the error
     // of one difference over the inventories either can reach
-    // (`PointValueStrip::step_error`). An advantage inside
-    //   D · (reads of the action + reads of the baseline)
-    // orders nothing: it is recorded and sends no command. To it adds,
-    // once, the error of the command laws' published steps: each command
-    // share a row reads is within the largest discretization d of the
-    // answer laws (`ConfirmationLatencyLaw::discretization`), so an action
-    // value moves by at most 2d times its branch spread (`LiveScan::values`).
+    // (`PointValueStrip::step_error`: every bounded computation error of
+    // one difference, the calendar's cells and truncation, the transient
+    // after a boundary, the band, the chord, the long-run solve's forward
+    // error and the rounding), plus once the command laws' discretization
+    // d: each command share a row reads is within it (`ConfirmationLatency
+    // Law::discretization`), so an action value moves by at most 2d times
+    // its branch spread (`LiveScan::values`). Together they are ε, the
+    // action difference's budget (R3 §7, §11): an advantage Â with
+    // Â − ε ≤ 0 cannot be signed. It orders nothing and is recorded as
+    // `numerical_unresolved`, not as no positive edge.
     let discretization = scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max));
-    let pair_error = |lots: i64, reads: f64, spread: f64| {
+    let pair_error = |lots: i64, reads: f64, spread: f64| -> f64 {
         let reach = lots.saturating_add(resting_lots);
         scan.values.step_error(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach))
             * (reads + keep_read)
             + 2.0 * discretization * (spread + keep_spread)
     };
     let mut unresolved = 0usize;
-    let mut positives: Vec<(Interval, LiveCommand)> = Vec::new();
+    let mut positives: Vec<(f64, LiveCommand, f64)> = Vec::new();
     let mut best_q = keep_q;
     let mut slowest = std::time::Duration::ZERO;
     // Value one action over its quantity range within the deadline. A
     // false return stops the scan: the deadline or the work budget ended it.
     let mut value_action = |action: ScanAction, command: &dyn Fn(i64) -> Option<LiveCommand>,
                             label: &str, decision: &mut Decision, coverage: &mut LiveScanCoverage,
-                            positives: &mut Vec<(Interval, LiveCommand)>, best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
+                            positives: &mut Vec<(f64, LiveCommand, f64)>, best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
         if work.time_left().is_some_and(|left| left <= slowest) {
             coverage.prices_uncovered += 1;
             return Ok(false);
@@ -2037,16 +2129,28 @@ fn score_live_candidates(
                 let others = action.alternate.map_or(0, |(_, lots)| lots) + action.concurrent.map_or(0, |(_, lots)| lots);
                 for (((q, reads), spread), target_lots) in values.into_iter().zip(reads).zip(spreads).zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
+                    let reach = (target_lots + others).saturating_add(resting_lots);
+                    if scan.values.crosses_class(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach)) {
+                        coverage.cross_class_skipped += 1;
+                        decision.omissions.push((format!("{label}-{target_lots}"),
+                            "across closed classes far from every boundary: no finite-horizon constant".into()));
+                        continue;
+                    }
+                    // The advantage at the least favourable end of the
+                    // unresolved refusals' support (its reservation cost,
+                    // the infimum over the support), then judged against
+                    // the action difference's error ε (R3 §11).
                     let reserve = scan.refusal_reserve(&action, target_lots, refusal_seconds)?;
-                    let error = pair_error(target_lots + others, reads, spread);
-                    let advantage = Interval::point(q).sub(Interval::point(keep_q))?
-                        .add(Interval::new(-error, error)?)?.add(Interval::new(-reserve, 0.0)?)?;
-                    if advantage.lower <= 0.0 && advantage.upper > 0.0 {
-                        unresolved += 1;
-                    } else if advantage.lower > 0.0 {
-                        reserve_solver_items::<(Interval, LiveCommand)>(work, 1)?;
-                        *best_q = best_q.max((keep_q + advantage.lower).next_down());
-                        positives.push((advantage, command));
+                    let advantage = q - keep_q - reserve;
+                    *best_q = best_q.max((keep_q + advantage).next_down());
+                    if advantage > 0.0 {
+                        let error = pair_error(target_lots + others, reads, spread);
+                        if advantage <= error {
+                            unresolved += 1;
+                        } else {
+                            reserve_solver_items::<(f64, LiveCommand, f64)>(work, 1)?;
+                            positives.push((advantage, command, error));
+                        }
                     }
                 }
                 Ok(true)
@@ -2216,10 +2320,10 @@ fn score_live_candidates(
     // stays (#407 K7): no command is sent for an advantage that is not
     // positive.
     work.charge(positives.len().saturating_mul(usize::BITS as usize))?;
-    positives.sort_by(|a, b| b.0.lower.total_cmp(&a.0.lower));
+    positives.sort_by(|a, b| b.0.total_cmp(&a.0));
     let command_id = inputs.next_command_id;
     let mut chosen = None;
-    for (advantage, command) in positives {
+    for (advantage, command, error) in positives {
         let candidate = match command {
             LiveCommand::Cancel { order_id } => {
                 let key = orders.iter().find(|(order, _)| order.order_id == order_id)
@@ -2261,15 +2365,22 @@ fn score_live_candidates(
         match legal {
             Ok(desired) => {
                 chosen = Some((advantage, command, candidate, desired));
+                decision.advantage = Some(AdvantageBound { advantage, error });
                 break;
             }
             Err(reason) => decision.omissions.push((label, reason)),
         }
     }
+    if coverage.cross_class_skipped > 0 {
+        let share = coverage.cross_class_skipped as f64 / coverage.quantities_valued.max(1) as f64;
+        decision.omissions.push(("cross-class".into(), format!(
+            "{} of {} candidate quantities ({:.1} %) read a value difference across closed classes far from every boundary and were left out",
+            coverage.cross_class_skipped, coverage.quantities_valued, share * 100.0)));
+    }
     if unresolved > 0 {
-        decision.omissions.push(("value-error".into(), format!(
-            "{unresolved} advantages overlap zero after published value error and unresolved reservation costs (D {:.3e} per adjacent value difference next to the inventory, {keep_read:.3e} differences read by the baseline)",
-            scan.values.step_error(inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1)))));
+        let error = scan.values.step_error(inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1));
+        decision.omissions.push(("numerical_unresolved".into(), format!(
+            "{unresolved} positive advantages (less unresolved reservation costs) within their computation error ε (D {error:.3e} per adjacent value difference next to the inventory, {keep_read:.3e} differences read by the baseline, the command laws' discretization {discretization:.3e}): Â − ε ≤ 0, order nothing")));
     }
     let omitted = decision.omissions.len();
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2307,15 +2418,15 @@ fn score_live_candidates(
                 }, remaining, work)
             }).transpose()?,
     };
-    eprintln!("live scoring: {} advantage [{:.6}, {:.6}] over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
-        candidate.label, advantage.lower, advantage.upper, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
+    eprintln!("live scoring: {} advantage {:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
+        candidate.label, advantage, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
         coverage.prices_uncovered, coverage.quantities_valued);
     decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
     decision.choice = Choice::Candidate(decision.evaluated.len());
     decision.evaluated.push(Evaluated {
         candidate,
         value: None,
-        score: advantage,
+        score: Interval::point(advantage),
         elapsed_seconds: Interval::point(expected_seconds),
         rows: scan.rows.len(),
         command_fill_forecast: forecast,

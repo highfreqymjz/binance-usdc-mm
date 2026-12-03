@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 169;
+pub const STATE_VERSION: u32 = 170;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2853,6 +2853,13 @@ impl State {
         if review_end_ns <= now_ns {
             return Err("Unknown: no reference review time remains before Funding or publication expiry".into());
         }
+        // The longest review a live decision under this publication makes:
+        // its reviews end by this one's end (`select::live_decision`'s
+        // `latest_review_ns`), so the reads of V below a clock reach back at
+        // most this far, then the queue law's reads after it. Not the
+        // authorization's review time, which the certification and the next
+        // Funding window cut.
+        let review_window_seconds = (review_end_ns - now_ns) as f64 / 1e9;
         self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -2883,10 +2890,18 @@ impl State {
         let in_flight_seconds = model.execution.confirmation_latency.as_ref()
             .map_or(0.0, |latency| latency.in_flight_seconds());
         // The calendar nodes at which each cycle is also cut
-        // (`kernel::CycleTruncation`): the nodes of the finite-horizon
-        // values that read the truncated law. None until that solver
-        // passes its nodes here; the cycles then carry no truncation.
-        let calendar_seconds: Vec<f64> = Vec::new();
+        // (`kernel::CycleTruncation`), read by the finite-horizon values
+        // (`InventoryPolicy::finite_horizon_values`, final design §10), are
+        // the queue service law's: from the one cell (0, horizon], each cell
+        // halved while it moves a lot's law by more than the ranking
+        // resolves, ending where every cycle has ended
+        // (`kernel::CalendarRequest`). Before that law exists the stages are
+        // estimated on the source law's nodes (the one cell without one).
+        let horizon = continuation.maximum_remaining_seconds;
+        let first_nodes: Vec<f64> = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(law.calendar.seconds().to_vec()),
+            _ => None,
+        }).filter(|nodes| !nodes.is_empty()).unwrap_or_else(|| vec![horizon]);
         let lot = self.config.contract.units().lot;
         let own_lots = model.support.maximum_order_lots
             .min(self.config.contract.limits.max_quantity / lot)
@@ -2917,10 +2932,11 @@ impl State {
         //   cycle law over its fills, for the improving round and the round
         //   that finds no state improving (a policy iteration has both);
         // - the materialization: one scan of one quote per state;
-        // - each calendar evaluation: per segment between settlements (the
-        //   recursion restarts at each), one uniformized step per state of
-        //   the lattice (the walk crosses it before the range of δ can
-        //   contract), each over a state's successors (its fills);
+        // - each calendar evaluation (`calendar::calendar_values`): per
+        //   segment between settlements, the calendar times until every
+        //   cycle read has ended (about one per calendar node, past which
+        //   the segment settles on its affine line), and the read window's,
+        //   each over every state's node cells and fills;
         // - the opportunity law: band solves of the fills' width.
         let rows = review.row_count() as f64;
         // The quote surface the candidates visit, and the reference posts
@@ -2936,17 +2952,31 @@ impl State {
         };
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
-        let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|removal| review.queue_continuation_work(
-                in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
-            )).unwrap_or(0.0);
-        // A reference cycle per post (`InventoryReview::reference_cycle_work`),
-        // at the largest order behind the displayed depth.
-        let cycle_work = review.reference_cycle_work(
-            &model.execution, in_flight_seconds, &calendar_seconds, own_lots, position_limits[0].max(position_limits[1]),
-        ).unwrap_or(0.0);
+        // The stages after the queue continuation are estimated on its first
+        // nodes here and again on the nodes its law chose (below); the
+        // refinement is not known before it runs.
+        // The queue stage: the tables to the displayed depth, then the
+        // calendar's to the positions the reference reads (here at most the
+        // displayed depth; again below on the posts kept).
+        let queue_stage_work = |months: usize, need: [i64; 2]| model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
+            .and_then(|removal| Some(review.queue_continuation_work(in_flight_seconds, 0, position_limits, removal, own_lots, level_lots)?
+                + review.queue_continuation_work(in_flight_seconds, months, need, removal, own_lots, level_lots)?))
+            .unwrap_or(0.0);
+        let queue_work = queue_stage_work(first_nodes.len(), position_limits);
         let segments = (settlement.funding.len() + 1) as f64;
-        let calendar = segments * states * states * (fills + 1.0);
+        // A reference cycle per post (`InventoryReview::reference_cycle_work`),
+        // at the largest order behind the displayed depth, and each calendar
+        // evaluation (`calendar::calendar_values`): per segment and calendar
+        // time (the step's and the nodes'), every state's cells below it and
+        // its fills.
+        let estimates = |nodes: &[f64], review: &crate::control::kernel::InventoryReview| -> (f64, f64) {
+            let cycle = review.reference_cycle_work(
+                &model.execution, in_flight_seconds, nodes, own_lots, position_limits[0].max(position_limits[1]),
+            ).unwrap_or(0.0);
+            let count = nodes.len().max(1) as f64;
+            (cycle, (segments + 1.0) * count * states * count * (fills + 1.0))
+        };
+        let (cycle_work, calendar) = estimates(&first_nodes, &review);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
         // its published policy and choices, on the same lattice. With it the
         // published policy is first evaluated under this cut's laws (each
@@ -2961,6 +2991,8 @@ impl State {
         });
         let improve = improve || warm.is_none();
         let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
+        // The scan and the improvement are estimated again from the posts
+        // actually kept.
         // The candidates come first: every later stage reads them. Then the
         // stages of the solve's mode.
         let mut stages = vec![("candidates", surface), ("queue continuation", queue_work), ("waiting laws", states * rows)];
@@ -2976,13 +3008,22 @@ impl State {
             stages.extend([
                 ("quote scan", posts * (rows + fills + cycle_work)),
                 ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
-                ("materialization", 2.0 * states * (rows + fills)),
+                ("materialization", 2.0 * states * (rows + fills + cycle_work)),
                 ("calendar values", calendar),
                 ("calendar values of the reverted policy", calendar),
                 ("opportunity law", opportunity_work),
             ]);
         }
-        let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
+        // The stages weighed by what they needed in the last solve as they
+        // ran (#660 C2): its own estimates over- or under-state a stage by
+        // factors the measure does not.
+        let last_measures: &[crate::control::inventory::StageMeasure] = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { solve, .. } => Some(&solve.stages[..]),
+            _ => None,
+        }).unwrap_or(&[]);
+        let mut plan = crate::control::inventory::SolvePlan::new(
+            work.time_left().map(|left| std::time::Instant::now() + left), stages, last_measures,
+        )?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
         // The candidates within their own stage. Past it, or past the
         // solver's resources, the solve keeps what it can still value: with
@@ -2990,7 +3031,7 @@ impl State {
         // judged legal at its own state below), so that policy is evaluated
         // under this cut's laws as before; without one, no post, and every
         // state waits.
-        let candidates_end = plan.begin("candidates")?;
+        let candidates_end = plan.begin("candidates", &work)?;
         // An empty surface has nothing to enumerate and no share of time:
         // it is enumerated on the solve's own budget. Otherwise the stage's
         // work is a share of the same budget, charged back to it.
@@ -3017,6 +3058,7 @@ impl State {
             }
             None => self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work),
         };
+        let candidates_by_budget = matches!(&enumerated, Err(reason) if crate::control::inventory::solver_resource_exhausted(reason));
         let (candidates, surface_complete_by_side) = match enumerated {
             Ok(enumerated) => enumerated,
             Err(reason) if crate::control::inventory::solver_resource_exhausted(&reason) => {
@@ -3050,6 +3092,13 @@ impl State {
         reference_posts.extend(candidates.iter().filter(|candidate| {
             matches!(candidate.kind, crate::control::select::CandidateKind::Post { .. })
         }));
+        // The scan and the improvement from the posts kept.
+        let kept = reference_posts.len() as f64;
+        // (A stage weighed by its last measure keeps that weight.)
+        if plan.plans("quote scan") {
+            plan.reestimate("quote scan", kept * (rows + fills + cycle_work))?;
+            plan.reestimate("policy improvement", 2.0 * states * kept * (kept.max(1.0).log2() + 1.0 + fills))?;
+        }
         // The surface emits buys before sells, then ascending prices and sizes.
         // Filtering keeps that order. Check it once before using binary searches.
         let post_key = |candidate: &crate::control::select::Candidate| match candidate.kind {
@@ -3076,8 +3125,94 @@ impl State {
         let mark = inputs.touch.margin_mark_atoms;
         let buy_obligations = i128::from(account.reachable.1 / inputs.lot_atoms) - i128::from(inputs.inventory_lots);
         let sell_obligations = i128::from(inputs.inventory_lots) - i128::from(account.reachable.0 / inputs.lot_atoms);
-        // One public review of this cut: every Wait law and every cycle.
-        let queue_end = plan.begin("queue continuation")?;
+        // What the reference's cycles read of the calendar
+        // (`kernel::CalendarRequest`):
+        // - per side, the deepest queue position a kept post reads: the
+        //   others' displayed lots at its price plus its lots (a post behind
+        //   its touch has no cycle);
+        // - the total variation a cell may move a lot's law by: the ranking
+        //   resolves one tick on one lot (the smallest reward between two
+        //   adjacent price candidates), and a moved lot reads values across
+        //   the range of the terminal disposal over the lattice, so a cell
+        //   moves a value by at most its variation times that range. A
+        //   variation is at most 1.
+        let mut need = [0_i64; 2];
+        // And per side, the positions each kept post's cycle reads: from the
+        // first lot behind the others' displayed lots to its last.
+        let mut reads: [Vec<(i64, i64)>; 2] = [Vec::new(), Vec::new()];
+        for candidate in &reference_posts {
+            let crate::control::select::CandidateKind::Post { side, price_ticks, lots } = candidate.kind else { continue };
+            if if side > 0 { price_ticks < inputs.touch.bid_ticks } else { price_ticks > inputs.touch.ask_ticks } {
+                continue;
+            }
+            if let Some(ahead) = crate::control::select::others_depth_lots(&inputs, side, price_ticks) {
+                let at = usize::from(side > 0);
+                let last = ahead.saturating_add(lots).min(position_limits[at]);
+                need[at] = need[at].max(last);
+                if ahead < last {
+                    reads[at].push((ahead.saturating_add(1), last));
+                }
+            }
+        }
+        let resolution = contract.notional(inputs.tick_atoms, inputs.lot_atoms)? as f64 / money_scale;
+        let terminal_scores: Vec<f64> = settlement.terminal.iter()
+            .filter(|state| lattice.contains(&state.lots))
+            .filter_map(|state| state.point.as_ref().and_then(|point| crate::control::inventory::point_score(constraints, point)))
+            .collect();
+        let terminal_range = terminal_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - terminal_scores.iter().copied().fold(f64::INFINITY, f64::min);
+        // The calendar's precision (`kernel::CalendarRequest::cell_target`),
+        // from what the error gate needs and what the last solve measured,
+        // with hysteresis so the node count does not swing between solves:
+        // - the gate orders an advantage of one tick on one lot when the
+        //   error of a difference, about twice each value's error and twice
+        //   the band (`PointValueStrip::step_error`), is below it: each value
+        //   within a quarter of it. A value's error scales with the cells'
+        //   variation (each cycle read moves by it times the values read), so
+        //   the variation the gate needs is the last solve's reached one
+        //   times that quarter over the value error it gave;
+        // - a solve that reached its request, with its queue stage complete,
+        //   tightens towards that need by at most one halving; one that did
+        //   not keeps its target (the target only contracts, so the node
+        //   count does not swing);
+        // - without a measurement under the same market law, the variation
+        //   that moves a value by one tick on one lot across the terminal
+        //   disposal's range.
+        let first_target = if terminal_range.is_finite() && terminal_range > resolution { resolution / terminal_range } else { 1.0 };
+        let measured = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { solve, queue_law: Some(law), .. }
+                if solve.windows_market_parameters_sha256.as_deref() == Some(law.market_parameters_sha256.as_str()) =>
+                match (solve.calendar_cell_target, solve.calendar_cells_reached, solve.calendar_value_error) {
+                    (Some(target), Some(reached), Some(error)) => {
+                        let complete = !solve.budget_stops.iter().any(|stop| stop == "calendar nodes" || stop == "queue continuation")
+                            && solve.stages.iter().find(|stage| stage.stage == "queue continuation").is_none_or(|stage| stage.completed >= 1.0);
+                        Some((target, reached, error, complete))
+                    }
+                    _ => None,
+                },
+            _ => None,
+        });
+        let cell_target = match measured {
+            Some((target, reached, error, complete)) if target > 0.0 && reached >= 0.0 => {
+                let needed = if error > 0.0 && reached > 0.0 { reached * (resolution / 4.0) / error } else { target };
+                // Updated only to contract: a solve that missed its target
+                // (its budget or its kernel) leaves it as it was.
+                let chosen = if reached <= target && complete { needed.max(target / 2.0).min(target) } else { target };
+                chosen.clamp(f64::MIN_POSITIVE, 1.0)
+            }
+            _ => first_target,
+        };
+        plan.reestimate("queue continuation", queue_stage_work(first_nodes.len(), need))?;
+        // One public review of this cut: every Wait law and every cycle, first
+        // without a calendar. The calendar is solved only when a published
+        // policy's values are near a boundary (`inventory::ValueWindows`):
+        // far from every boundary they are the long-run reference within the
+        // embedded chain's transient bound (`control::transient`).
+        let queue_end = plan.begin("queue continuation", &work)?;
+        let source_solve = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { solve, .. } => Some(std::sync::Arc::clone(solve)),
+            _ => None,
+        });
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
@@ -3085,6 +3220,13 @@ impl State {
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
+        // At a renewal the source's calendar seeds the nodes and its measured
+        // cost bounds the first solve (`kernel::CalendarRequest::previous`).
+        let source_law = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
+            _ => None,
+        });
+        eprintln!("inventory reference: calendar request, if one is needed: need {need:?}, read ranges ask {:?} bid {:?}", reads[0], reads[1]);
         let queue_by_budget = queue_law.as_ref().is_ok_and(|law| law.continuation_ended_by_budget());
         let (queue_law, queue_law_unavailable) = match queue_law {
             Ok(law) => (Some(law), None),
@@ -3093,7 +3235,7 @@ impl State {
                 (None, Some(reason))
             }
         };
-        plan.begin("waiting laws")?;
+        plan.begin("waiting laws", &work)?;
         let mut states = Vec::with_capacity(count);
         for lots in lattice.clone() {
             let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
@@ -3111,6 +3253,66 @@ impl State {
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
+        // The review is shared by the scan, the cycles' length tail the
+        // transient bound reads, and the calendar request near a boundary.
+        let review = std::cell::RefCell::new(review);
+        let calendar_law: std::cell::RefCell<Option<std::sync::Arc<crate::control::kernel::QueueServiceLaw>>> = std::cell::RefCell::new(None);
+        // The real order's tail (`cycle_running_bound`: the model cycle's,
+        // and the Post's answer against the first touch, `TruncationError`
+        // (5)) at the deepest position a reference quote can take.
+        let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
+            let removal = model.execution.queue_removal.as_ref()
+                .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
+            review.borrow_mut().cycle_running_bound(
+                &model.execution, in_flight_seconds, removal, own_lots, level_lots, position_limits, seconds, work,
+            )
+        };
+        // Near a boundary the calendar the values need is solved once on its
+        // first nodes (the doubling grid, or the source's), with no
+        // refinement: its cells and truncation are published in the values'
+        // errors, inside the action difference's budget (R3 §7, §11), so
+        // an advantage within them orders nothing. It is requested inside the
+        // evaluation, before the scan and the materialization, so a
+        // refinement there would take their time (the lead's condition: only
+        // after the scan, the materialization and the evaluation, with time
+        // and memory free).
+        let refine: Option<f64> = None;
+        let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
+            // Solved once (no refinement) the calendar runs on the solve's own
+            // budget: the values near a boundary need it. A refinement keeps
+            // to the stage's deadline (the kernel keeps its last finished
+            // calendar and stops refining when the next solve would not fit,
+            // `kernel::CalendarRequest`).
+            let deadline = if refine.is_some() { deadline } else { None };
+            let removal = model.execution.queue_removal.as_ref()
+                .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
+            let law = review.borrow_mut().queue_service_law(
+                in_flight_seconds, removal, own_lots, level_lots, position_limits,
+                Some(crate::control::kernel::CalendarRequest {
+                    horizon: remaining.upper, need, stop_target: first_target, refine,
+                    previous: source_law.as_deref().map(|law| &law.calendar),
+                    reads: [&reads[0], &reads[1]],
+                }),
+                &model.execution, deadline, work,
+            )?;
+            eprintln!("inventory reference: queue service law chose {} calendar nodes (stop target {first_target:.3e}, refinement {refine:?}, reached {:?}, jumps excluded)",
+                law.calendar.seconds().len(), law.calendar.reached());
+            if law.calendar.reached().is_none() {
+                // No calendar finished by the stage's deadline: the review's
+                // law goes back to the one without a calendar every cycle
+                // read so far.
+                review.borrow_mut().queue_service_law(
+                    in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, None, work,
+                )?;
+                return Err("Unknown: the calendar did not finish within its stage".into());
+            }
+            *calendar_law.borrow_mut() = Some(law);
+            Ok(())
+        };
+        let value_windows = crate::control::inventory::ValueWindows {
+            resolution, running: std::cell::RefCell::new(&mut running_bound), calendar: std::cell::RefCell::new(&mut request_calendar),
+            calendar_ready: std::cell::Cell::new(false), calendar_failed: std::cell::Cell::new(false),
+        };
         let mut legal_quotes = Vec::with_capacity(64);
         let mut funding_bases: std::collections::HashMap<i64, Option<FundedExposureBase>> = std::collections::HashMap::new();
         let mut scan = |lots: i64, selected: Option<&crate::control::inventory::ReferenceQuote>, offset: usize, work: &mut dyn SolverWork| {
@@ -3128,7 +3330,7 @@ impl State {
                     )? {
                         return Err("selected reference quote is not legal at its own inventory".into());
                     }
-                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], work)
+                    return reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &[reference_posts[position]], work)
                         .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
@@ -3159,7 +3361,7 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let choices = match reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, work) {
+                let choices = match reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &legal_quotes, work) {
                     Ok(choices) => choices,
                     // A batch of one legal quote reports that quote's refusal
                     // (`reference_quotes`): for the scan it is one refused
@@ -3211,7 +3413,7 @@ impl State {
                 )
             };
         let horizon = continuation.maximum_remaining_seconds;
-        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds()).unwrap_or(0.0);
+        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds(review_window_seconds)).unwrap_or(review_window_seconds);
         // The evaluation of the source policy, kept whatever improvement does.
         // When improvement is asked, an evaluation without a result does not
         // stop it: improvement then starts from the source policy itself (and
@@ -3220,7 +3422,7 @@ impl State {
         let evaluated = match &warm {
             Some((policy_geometry, choices)) => match policy.clone().improve_reference_smdp(
                 horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal,
-                Some(&WarmStart { policy: policy_geometry, choices }), false,
+                Some(&WarmStart { policy: policy_geometry, choices }), false, &value_windows,
             ) {
                 Ok(evaluated) => Ok(evaluated),
                 Err(reason) if improve => Err(reason),
@@ -3242,39 +3444,125 @@ impl State {
                 };
                 let improved = policy.improve_reference_smdp(
                     horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
+                    &value_windows,
                 );
                 drop(start);
                 let mut chosen = match (evaluated, improved) {
                     (None, improved) => improved?,
                     // Improvement that did not finish leaves the evaluation.
-                    (Some(evaluated), Err(reason)) => {
+                    (Some(mut evaluated), Err(reason)) => {
                         eprintln!("inventory reference: improvement after the evaluation ended without a policy: {reason}");
+                        // Its coverage is lost: stopped at the resources, it
+                        // is a stopped stage (`reference_not_cut_to_wait`).
+                        if crate::control::inventory::solver_resource_exhausted(&reason) {
+                            evaluated.3.budget_stops.push("policy improvement".into());
+                        }
                         evaluated
                     }
                     // The improved policy replaces the evaluated one only with
                     // a higher value at the current inventory than both
                     // values' errors there (USDC totals). Without a value
                     // there to compare, the improved policy stands.
-                    (Some(evaluated), Ok(improved)) => match (
-                        evaluated.1.at_clock(inputs.inventory_lots), improved.1.at_clock(inputs.inventory_lots),
-                    ) {
-                        (Ok((evaluated_value, evaluated_error)), Ok((improved_value, improved_error))) => {
-                            let lead = improved_value - evaluated_value;
-                            eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (errors {evaluated_error:.3e} + {improved_error:.3e})",
-                                inputs.inventory_lots);
-                            if lead > evaluated_error + improved_error { improved } else { evaluated }
+                    (Some(evaluated), Ok(improved)) => {
+                        // Far from every boundary (`inventory::FarValues`) a
+                        // value at the clock is g t + b + its class's
+                        // constant, not computed: the two policies are
+                        // compared by their gains over the time left, within
+                        // their biases' difference, both windows' bounds and
+                        // both gains' errors over that time.
+                        let compared = match (evaluated.1.far_at(inputs.inventory_lots), improved.1.far_at(inputs.inventory_lots)) {
+                            (Some(evaluated_far), Some(improved_far)) => match (evaluated_far, improved_far) {
+                                (Ok((evaluated_gain, evaluated_bias, evaluated_bound, evaluated_gain_error, evaluated_constant)),
+                                    Ok((improved_gain, improved_bias, improved_bound, improved_gain_error, improved_constant))) => {
+                                    let left = remaining.upper;
+                                    let gains = (evaluated_gain_error + improved_gain_error) * left + evaluated_bound + improved_bound;
+                                    Some(match (evaluated_constant, improved_constant) {
+                                        // Both values known at the clock.
+                                        (Some(evaluated_constant), Some(improved_constant)) => (
+                                            (improved_gain - evaluated_gain) * left + (improved_bias + improved_constant)
+                                                - (evaluated_bias + evaluated_constant),
+                                            gains),
+                                        _ => ((improved_gain - evaluated_gain) * left, (improved_bias - evaluated_bias).abs() + gains),
+                                    })
+                                }
+                                _ => None,
+                            },
+                            _ => match (evaluated.1.at_clock(inputs.inventory_lots), improved.1.at_clock(inputs.inventory_lots)) {
+                                (Ok((evaluated_value, evaluated_error)), Ok((improved_value, improved_error))) =>
+                                    Some((improved_value - evaluated_value, evaluated_error + improved_error)),
+                                _ => None,
+                            },
+                        };
+                        match compared {
+                            Some((lead, error)) => {
+                                eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (error {error:.3e})",
+                                    inputs.inventory_lots);
+                                if lead > error {
+                                    improved
+                                } else {
+                                    // The evaluated policy stands, with the
+                                    // improvement's scan as its evidence (#660 C7).
+                                    let mut evaluated = evaluated;
+                                    evaluated.3.keep_improvement_coverage(&improved.3);
+                                    evaluated
+                                }
+                            }
+                            None => improved,
                         }
-                        _ => improved,
-                    },
+                    }
                 };
                 chosen.3.evaluation_failed = evaluation_failed;
                 chosen
             }
         };
         solve.queue_law_unavailable = queue_law_unavailable;
+        // The calendar, when one was solved (near a boundary): its precision
+        // as requested and reached; far from every boundary, the source's.
+        let calendar = calendar_law.borrow().clone();
+        // A calendar that did not finish (the values near a boundary then
+        // rest on the long-run reference) is a stopped stage too.
+        // A calendar that did not finish at all (the values near a boundary
+        // then rest on the long-run reference) is a stopped stage; a
+        // refinement stopped short of its target is not.
+        let calendar_by_budget = calendar.as_ref().is_some_and(|law| law.calendar.reached().is_none())
+            || value_windows.calendar_failed.get();
+        match calendar.as_ref().map(|law| (cell_target, law.calendar.reached())) {
+            Some((target, reached)) => {
+                solve.calendar_cell_target = Some(target);
+                solve.calendar_cells_reached = reached;
+                solve.calendar_value_error = (inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1))
+                    .filter_map(|lots| values.at_clock(lots).ok().map(|(_, error)| error))
+                    .reduce(f64::max);
+            }
+            None => {
+                solve.calendar_cell_target = source_solve.as_ref().and_then(|source| source.calendar_cell_target);
+                solve.calendar_cells_reached = source_solve.as_ref().and_then(|source| source.calendar_cells_reached);
+                solve.calendar_value_error = source_solve.as_ref().and_then(|source| source.calendar_value_error);
+            }
+        }
+        solve.windows_market_parameters_sha256 = match &calendar {
+            Some(law) => Some(law.market_parameters_sha256.clone()),
+            None => source_solve.as_ref().and_then(|source| source.windows_market_parameters_sha256.clone()),
+        };
         if queue_by_budget {
             solve.budget_stops.insert(0, "queue continuation".into());
         }
+        if calendar_by_budget {
+            solve.budget_stops.insert(0, "calendar nodes".into());
+        }
+        if candidates_by_budget {
+            solve.budget_stops.insert(0, "candidates".into());
+        }
+        // The shares of the stopped stages this function sees, then every
+        // stage as it ran, published for the next solve's plan.
+        if solve.budget_stops.iter().any(|stop| stop == "quote scan") {
+            let total = reference_posts.len().max(1) as f64;
+            plan.complete("quote scan", (solve.scanned_quotes + solve.refused_quotes) as f64 / total);
+        }
+        if queue_by_budget || calendar_by_budget {
+            plan.complete("queue continuation", queue_law.as_ref().map_or(1.0, |law| law.solved_share()));
+        }
+        solve.stages = plan.measures(&work);
         eprintln!("inventory reference: improvement done at {} ms, {} of {} states quote, {solve:?}",
             started.elapsed().as_millis(), policy.reference_quotes().flatten().count(), count);
         if !provisional_renewal {
