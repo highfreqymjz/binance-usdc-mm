@@ -367,8 +367,7 @@ impl ChannelClock {
 struct OwnAnswer {
     at_ns: u64,
     resolved: f64,
-    #[serde(default)]
-    answered: Option<bool>,
+    answered: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     direct: Option<f64>,
 }
@@ -451,6 +450,11 @@ pub(super) struct CommandCalibration {
     /// one categorical law over amended, terminated the order (0) and
     /// rejected (1).
     post_rejection: Information,
+    /// Matured Posts the Core gave up without a definitive answer
+    /// (Abandoned) over all matured Posts: their outcome is not observed, so
+    /// the rejection share of a new Post is an interval while it is
+    /// positive (`ConfirmationLatencyLaw::post_rejection_interval`).
+    post_unresolved: Information,
     cancel_rejection: Information,
     amend_outcomes: OutcomeShares,
     /// The answered Posts and amendments the shares have consumed, each
@@ -541,6 +545,8 @@ fn bernoulli(share: &mut Information, now_ns: u64, outcome: bool) {
 /// discretizations and the grid step they were thinned to.
 struct AnswerClock {
     resolved: Vec<ConfirmationLatencyPoint>,
+    /// `ConfirmationLatencyLaw::answered_tail_seconds`.
+    tail_seconds: Option<f64>,
     direct: Vec<ConfirmationLatencyPoint>,
     discretization: [f64; 2],
     step: f64,
@@ -734,6 +740,9 @@ impl CommandCalibration {
             .filter(|_| answer)
             .unwrap_or(at_ns);
         let Some(follow_up) = follow_up_ns.checked_sub(attempted).map(seconds) else { return };
+        if operation == 0 {
+            bernoulli(&mut self.post_unresolved, at_ns, !answer);
+        }
         if operation == 1 && answer {
             bernoulli(&mut self.cancel_rejection, at_ns, record["status"].as_str() == Some("Rejected"));
         }
@@ -757,7 +766,7 @@ impl CommandCalibration {
         self.own[operation].push(OwnAnswer {
             at_ns,
             resolved: local_seconds + follow_up,
-            answered: Some(answer),
+            answered: answer,
             direct: direct.map(|delay| local_seconds + delay),
         });
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
@@ -841,7 +850,9 @@ impl CommandCalibration {
     /// (`resource_pressure::check_solver_memory`): a law the host cannot
     /// hold is not formed, and the model in force stays.
     fn clock(&self, operation: usize) -> Result<AnswerClock> {
-        let empty = || AnswerClock { resolved: Vec::new(), direct: Vec::new(), discretization: [0.0; 2], step: 1.0 };
+        let empty = || AnswerClock {
+            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [0.0; 2], step: 1.0,
+        };
         let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
             return Ok(empty());
         };
@@ -897,6 +908,15 @@ impl CommandCalibration {
             remaining *= survival(channel.len(), 1.0);
             round += 1.0;
         }
+        // Past the unrolled rounds the remainder is answered in round j ≥ K
+        // with P(j = K + m) = (1 − q)·q^m, q the channel's predictive mass
+        // past the timeout: E[j] = K + q/(1 − q), each within one timeout
+        // of its round's start, after the largest local delay.
+        let tail_seconds = (!channel.is_empty()).then(|| {
+            let q = survival(channel.len(), 1.0);
+            let largest_local = local.iter().map(|(delay, _)| *delay).fold(0.0, f64::max);
+            largest_local + (round + q / (1.0 - q) + 1.0) * timeout
+        });
         if channel.is_empty() {
             remaining = 1.0;
         }
@@ -908,16 +928,17 @@ impl CommandCalibration {
             if let Some(seconds) = answer.direct.filter(|seconds| seconds.is_finite()) {
                 direct.push((seconds, mass));
             }
-            // Older checkpoints establish this only for a recorded direct answer.
-            if answer.answered.unwrap_or(answer.direct.is_some()) && answer.resolved.is_finite() {
+            if answer.answered && answer.resolved.is_finite() {
                 resolved.push((answer.resolved, mass));
             }
         }
         let local_gap = if self.local.is_empty() { 0.0 } else { ClockSketch::band(self.local.total) / 2.0 };
         let (resolved, resolved_thinning) = thin(resolved, step);
         let (direct, direct_thinning) = thin(direct, step);
+        let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
         Ok(AnswerClock {
             resolved,
+            tail_seconds,
             direct,
             discretization: [
                 (resolved_thinning + base_weight * (local_gap + remaining)).clamp(0.0, 1.0),
@@ -972,8 +993,14 @@ impl CommandCalibration {
                 rejection_share: rejection,
                 termination_share: if operation == 2 { termination } else { None },
                 rejection_source: self.rejection_source(operation, rejection),
+                unresolved_share: if operation == 0 {
+                    self.post_unresolved.estimate((0.0, 0.0)).map(|share| share.clamp(0.0, 1.0))
+                } else {
+                    None
+                },
             };
             law.answered[operation] = clock.resolved;
+            law.answered_tail_seconds[operation] = clock.tail_seconds;
             law.direct_answered[operation] = clock.direct;
         }
         law.validate()?;
@@ -1008,6 +1035,7 @@ impl CommandCalibration {
                 forward: self.hazard_forward[operation],
             }),
             post_rejection: self.post_rejection.published((0.0, 0.0)),
+            post_unresolved: self.post_unresolved.published((0.0, 0.0)),
             cancel_rejection: self.cancel_rejection.published((0.0, 0.0)),
             amend_outcomes: self.amend_outcomes.status(),
         }
@@ -1031,6 +1059,7 @@ pub(super) struct CommandCalibrationStatus {
     /// operation's own matured commands (final design §6).
     delay_law: [CommandDelayLawStatus; 3],
     post_rejection: CalibrationInformation,
+    post_unresolved: CalibrationInformation,
     cancel_rejection: CalibrationInformation,
     /// Amended, terminated (`outcomes[0]`), rejected (`outcomes[1]`).
     amend_outcomes: OutcomeSharesStatus,
@@ -1223,9 +1252,9 @@ struct DecisionLabel {
     action: LabelAction,
     command_id: Option<u64>,
     order_id: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     amend_generation: Option<u64>,
     side: i8,
     price_ticks: i64,
@@ -1234,7 +1263,7 @@ struct DecisionLabel {
     endpoint_ns: u64,
     /// The reference captured as the committed clock first reaches that
     /// endpoint, while private fills can still be awaiting attribution.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     endpoint_reference_ticks: Option<f64>,
     corrected: Forecast,
     base: Forecast,
@@ -1260,9 +1289,9 @@ struct DecisionLabel {
 #[serde(deny_unknown_fields)]
 struct OtherSide {
     order_id: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     price_ticks: Option<i64>,
     probability: f64,
     joint_probability: f64,
@@ -1289,7 +1318,7 @@ struct LabelVersion {
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
     order_id: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
     native_trade_id: u64,
     trade_id: u64,
@@ -1386,9 +1415,7 @@ pub(super) struct LabelCounts {
     /// native trade id, or of no label's step at all.
     fills_before_cut: u64,
     fills_without_identity: u64,
-    #[serde(default)]
     fills_without_generation: u64,
-    #[serde(default)]
     unidentified_generation_labels: u64,
     fills_outside_labels: u64,
     /// Front-of-queue steps ended by a print of known ordinary quantity S

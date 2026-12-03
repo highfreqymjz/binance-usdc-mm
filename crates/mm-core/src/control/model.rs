@@ -750,6 +750,13 @@ pub struct CommandLawBasis {
     pub termination_share: Option<f64>,
     /// Where `rejection_share` comes from.
     pub rejection_source: ShareSource,
+    /// Post only: the discounted share of matured Posts the Core gave up
+    /// without a definitive answer (Abandoned). Their outcome is not
+    /// observed, so the rejection share over all matured Posts lies in
+    /// [ρ(1 − u), ρ(1 − u) + u] (`ConfirmationLatencyLaw::post_rejection_interval`).
+    /// None before the first matured Post; None for Cancel and Amend.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub unresolved_share: Option<f64>,
 }
 
 /// The source of a command's rejection share (final design §6, §12).
@@ -840,6 +847,15 @@ pub struct ConfirmationLatencyLaw {
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
     /// terminated amendments.
     pub discretization: [f64; 4],
+    /// Post, Cancel and Amend: an upper bound, seconds from the cut, on
+    /// E[settlement time | settled after the last published point of
+    /// `answered`]. The mass past that point is the query rounds not
+    /// unrolled (within `discretization`); each further round adds one
+    /// request timeout with the channel's probability of no answer, so the
+    /// bound is the local delay's largest atom plus the expected round of
+    /// the remainder plus one timeout. None without a base law, or when no
+    /// round trip of the channel came within the timeout (no bound).
+    pub answered_tail_seconds: [Option<f64>; 3],
 }
 
 impl ConfirmationLatencyLaw {
@@ -896,6 +912,24 @@ impl ConfirmationLatencyLaw {
             before = point.point;
         }
         total
+    }
+
+    /// The rejection share of a new Post from the matured own Posts: with ρ
+    /// the share of rejections among the answered ones and u the share
+    /// given up without an answer, [ρ(1 − u), ρ(1 − u) + u], the unresolved
+    /// ones on either side; a point when u = 0. None before the first
+    /// matured Post.
+    pub fn post_rejection_interval(&self) -> Option<Interval> {
+        let basis = &self.basis[0];
+        let rejection = basis.rejection_share.filter(|share| (0.0..=1.0).contains(share))?;
+        let unresolved = basis.unresolved_share.filter(|share| (0.0..=1.0).contains(share))?;
+        let lower = rejection * (1.0 - unresolved);
+        Some(Interval { lower, upper: (lower + unresolved).min(1.0) })
+    }
+
+    /// `rejected_point` over a random time, as `confirmed_point_over`.
+    pub fn rejected_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        self.rejected[Self::index(operation)].as_ref().map(|points| Self::point_cdf_over(points, reached))
     }
 
     /// What the point law of `operation` rests on.
@@ -989,7 +1023,7 @@ impl ConfirmationLatencyLaw {
     pub fn validate(&self) -> Result<()> {
         let share = |share: Option<f64>| share.is_none_or(|share| (0.0..=1.0).contains(&share));
         if self.basis.iter().any(|basis| !(basis.hazard_ratio.is_finite() && basis.hazard_ratio > 0.0)
-            || !share(basis.rejection_share) || !share(basis.termination_share)
+            || !share(basis.rejection_share) || !share(basis.termination_share) || !share(basis.unresolved_share)
             || basis.rejection_share.unwrap_or(0.0) + basis.termination_share.unwrap_or(0.0) > 1.0)
         {
             return Err("invalid command law basis".into());
@@ -1024,6 +1058,9 @@ impl ConfirmationLatencyLaw {
         }
         if self.discretization.iter().chain(&self.direct_discretization).any(|error| !(0.0..=1.0).contains(error)) {
             return Err("confirmation latency discretization outside the unit interval".into());
+        }
+        if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
+            return Err("command settlement tail is not a time".into());
         }
         Ok(())
     }
