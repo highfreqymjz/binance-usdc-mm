@@ -784,7 +784,7 @@ impl InventoryReview {
 /// expectation, the rows' own times scaled by 1/(1 + g). A removal carries
 /// no price change of its own: the change accrues on the review rows.
 ///
-/// Lot j of an order whose ⌈queue ahead⌉ is a fills at the first event that
+/// Lot j of an order whose queue ahead is a fills at the first event that
 /// brings the served volume to x = a + j, and lots fill in queue order, so
 /// the order's continuation decomposes over these positions x. Under the
 /// policy that keeps the order until it is filled or the touch changes,
@@ -1189,8 +1189,8 @@ pub(super) struct LivePointRow {
 /// that is worth more; an order whose Cancel is in flight and the old
 /// generation of an in-flight Amend
 /// through one more review of the serving rows at its command survival.
-/// Each serving row's fill of lot k is P(S ≥ ⌈a⌉ + k) of the row's
-/// aggregate quantity law over the point queue ahead a.
+/// Each serving row's fill of lot k is P(S ≥ A + k) of the row's service
+/// quantity law, in expectation over the queue ahead A.
 ///
 /// The continuation is a function of `events` and the quantity laws of the
 /// market law `market_parameters_sha256`, both published, so it is never
@@ -1296,7 +1296,7 @@ impl std::fmt::Debug for SolvedContinuation {
 }
 
 /// The queue continuation of a resting order on each side
-/// (`queue_continuation`): per queue position x = ⌈a⌉ + j of its lot j.
+/// (`queue_continuation`): per queue position x = a + j of its lot j.
 #[derive(Debug)]
 pub struct QueueContinuationLaw {
     /// Index 0: an ask (served by buy aggressors); 1: a bid.

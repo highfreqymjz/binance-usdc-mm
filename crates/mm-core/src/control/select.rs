@@ -1238,7 +1238,8 @@ impl LiveScan<'_> {
     /// channel, the row is the aggregate trade that reaches this order: the
     /// values are its own future after the row over every quantity S of the
     /// aggregate (the lots S fills now are valued by the row's branches),
-    /// the lots S leaves at position ⌈a⌉ + j − S. Otherwise the order keeps
+    /// the lots S leaves at position A_t + j − S, A_t its queue ahead at the
+    /// row's time. Otherwise the order keeps
     /// its queue through the row.
     fn remainder_values(
         &self, row: &kernel::LivePointRow, present: &Present, after: i64, served: Option<usize>,
@@ -1482,9 +1483,9 @@ impl LiveScan<'_> {
     /// V(q', t − τ_row). Lot k fills only when the aggregate's quantity S
     /// reaches it, and the row's price change depends on S, so the fills are
     /// worth Σ_k [T_k e + s u C_k] with e = s u (M̃ − p) − fee(p) the edge at
-    /// the cut's prediction price and C_k = E[ΔM̃ · 1{S ≥ ⌈a⌉ + k}]
+    /// the cut's prediction price and C_k = E[ΔM̃ · 1{S ≥ A_t + k}]
     /// (`reached_change`, #407 K4): the marginal lot k adds
-    /// T_k (e + ΔV_k) + s u C_k, whose price part s·E[ΔM̃ | S ≥ ⌈a⌉ + k] is the
+    /// T_k (e + ΔV_k) + s u C_k, whose price part s·E[ΔM̃ | S ≥ A_t + k] is the
     /// response to the trades large enough to reach it, not the row's mean.
     /// The reached order adds its own future after the row
     /// over every quantity of the aggregate (its unfilled lots advance by
