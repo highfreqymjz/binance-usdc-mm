@@ -718,38 +718,47 @@ impl ProjectedNaturalGradient {
         }
         // The natural-gradient direction can leave the subcritical domain.
         // Backtrack along that direction until the same stability certificate
-        // used for published laws accepts the update.
+        // used for published laws accepts the update. A fraction below the
+        // spacing of binary64 at 1 no longer names a step: the candidate is
+        // then the law in force with the new mark law, certified by that
+        // law's own rule, and only its refusal ends the search.
         let mut accepted = 1.0;
         if candidate.validate_incremental(parameters, 0.0, 10000, stability).is_err() {
             std::mem::swap(proposed, candidate);
             let mut fraction = 0.5;
             loop {
+                let stepped = fraction >= f64::EPSILON / 2.0;
                 copy_law(candidate, parameters);
                 for (channel, target) in candidate.channels.iter_mut().zip(&proposed.channels) {
                     copy_marks(&mut channel.marks, &target.marks);
+                    if !stepped {
+                        continue;
+                    }
                     for (weight, proposed_weight) in channel.weights.iter_mut().zip(&target.weights)
                     {
                         *weight = (1.0 - fraction) * *weight + fraction * *proposed_weight;
                     }
                 }
-                for (row, target_row) in candidate.excitation.iter_mut().zip(&proposed.excitation) {
-                    for (column, target_column) in row.iter_mut().zip(target_row) {
-                        for (coefficient, proposed_coefficient) in
-                            column.iter_mut().zip(target_column)
-                        {
-                            *coefficient =
-                                (1.0 - fraction) * *coefficient + fraction * *proposed_coefficient;
+                if stepped {
+                    for (row, target_row) in candidate.excitation.iter_mut().zip(&proposed.excitation) {
+                        for (column, target_column) in row.iter_mut().zip(target_row) {
+                            for (coefficient, proposed_coefficient) in
+                                column.iter_mut().zip(target_column)
+                            {
+                                *coefficient =
+                                    (1.0 - fraction) * *coefficient + fraction * *proposed_coefficient;
+                            }
                         }
                     }
                 }
                 if candidate.validate_incremental(parameters, 0.0, 10000, stability).is_ok() {
-                    accepted = fraction;
+                    accepted = if stepped { fraction } else { 0.0 };
                     break;
                 }
-                fraction *= 0.5;
-                if fraction == 0.0 {
+                if !stepped {
                     return Err("online estimator: cannot certify a stable update".into());
                 }
+                fraction *= 0.5;
             }
         }
         // v' = v + α dA; a clamped coordinate is (1 − α) θ + α·0.
