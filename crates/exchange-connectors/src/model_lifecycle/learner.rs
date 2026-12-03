@@ -2674,9 +2674,6 @@ struct FundingPoint {
     between: Option<f64>,
 }
 
-/// Pairs retained per lead band: the resource bound of the band's history.
-const FUNDING_PAIRS_PER_BAND: usize = 256;
-
 impl FundingForecastCalibration {
     /// Signed and absolute errors (settled − forecast) of one lead band's
     /// pairs over consecutive regular settlements ending at the latest one,
@@ -2839,6 +2836,7 @@ impl FundingForecastCalibration {
         else { return Ok(()) };
         let actual_rate = actual.rate_interval()?;
         let mut paired = false;
+        let mut bands_paired = BTreeSet::new();
         for (band, forecast) in pending.bands {
             if forecast.through.sequence >= sequence {
                 continue;
@@ -2847,14 +2845,36 @@ impl FundingForecastCalibration {
                 actual_less_forecast_rate: actual_rate.sub(forecast.forecast.rate_interval()?)?,
                 forecast, actual_through: watermark(), actual,
             };
-            let band = self.scored.entry(band).or_default();
-            if band.len() >= FUNDING_PAIRS_PER_BAND { band.pop_front(); }
-            band.push_back(pair.clone());
+            bands_paired.insert(band);
+            self.scored.entry(band).or_default().push_back(pair.clone());
             self.latest = Some(pair);
             paired = true;
         }
         if paired {
             self.matched = self.matched.saturating_add(1);
+        }
+        // Retain only the pairs a prediction can still use (`band_errors`):
+        // each band's consecutive regular settlements ending at this one,
+        // inside the committed Funding history. A band without a pair at
+        // this settlement can never start its run at the latest one again,
+        // and a pair older than a gap in its run or than the history cannot
+        // join it. The retained history is the venue history's own span.
+        let cadence = history.following_regular_settlement_ms(actual.settlement_ms)
+            .and_then(|following| following.checked_sub(actual.settlement_ms));
+        self.scored.retain(|band, _| bands_paired.contains(band));
+        for pairs in self.scored.values_mut() {
+            let mut expected = actual.settlement_ms;
+            let mut keep = 0;
+            for pair in pairs.iter().rev() {
+                if pair.actual.settlement_ms != expected || expected < history.since_ms { break; }
+                keep += 1;
+                match cadence.and_then(|cadence| expected.checked_sub(cadence)) {
+                    Some(previous) => expected = previous,
+                    None => break,
+                }
+            }
+            let drop = pairs.len() - keep;
+            pairs.drain(..drop);
         }
         Ok(())
     }
