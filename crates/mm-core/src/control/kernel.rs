@@ -794,8 +794,10 @@ impl InventoryReview {
             // horizon. Its cells too narrow to halve (a jump of the time law:
             // a step at a fixed time) stay whole.
             // The positions whose nodes are solved: each read range reaching
-            // down by the most lots removal takes ahead of its first within
-            // the horizon (the binomial window's largest count), merged.
+            // down by the most lots removal takes ahead of its first by the
+            // last node (the binomial window's largest count; the cycles have
+            // ended there but for the target), merged.
+            let ranges_by = |last_node: f64, work: &mut dyn SolverWork| -> Result<[Vec<(i64, i64)>; 2]> {
             let mut solved_ranges: [Vec<(i64, i64)>; 2] = [Vec::new(), Vec::new()];
             for (index, side) in [-1_i8, 1].into_iter().enumerate() {
                 let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(request.reads[index].len());
@@ -805,7 +807,7 @@ impl InventoryReview {
                     }
                     let ahead = (first - 1 - own_lots).max(0);
                     let rate = released.ahead_rate(side, ahead, level_lots[index]);
-                    let (window, _, steps) = binomial_window(ahead.unsigned_abs(), -(-rate * request.horizon).exp_m1());
+                    let (window, _, steps) = binomial_window(ahead.unsigned_abs(), -(-rate * last_node).exp_m1());
                     work.charge(steps)?;
                     let reach = window.iter().map(|&(removed, _)| removed).max().unwrap_or(0);
                     ranges.push(((first - i64::try_from(reach).unwrap_or(i64::MAX)).max(1), last));
@@ -820,11 +822,17 @@ impl InventoryReview {
                 }
                 solved_ranges[index] = merged;
             }
+            Ok(solved_ranges)
+            };
             let reads = [request.reads[0].to_vec(), request.reads[1].to_vec()];
             let mut irreducible: std::collections::HashSet<u64> = std::collections::HashSet::new();
             let mut nodes: Vec<f64> = Vec::new();
             if let Some(previous) = request.previous.and_then(|calendar| calendar.0.as_ref()) {
-                let changes = previous.cells.get().map_or(&[][..], Vec::as_slice);
+                // Cells are merged only from a calendar that met its own
+                // target (its changes then bound the merged cells'); one that
+                // did not is renewed as it stands.
+                let met = request.previous.and_then(QueueCalendar::reached).is_some_and(|reached| reached <= previous.cell_target);
+                let changes = if met { previous.cells.get().map_or(&[][..], Vec::as_slice) } else { &[][..] };
                 let mut held = 0.0_f64;
                 for (index, &v) in previous.seconds.iter().enumerate().filter(|&(_, &v)| v < request.horizon) {
                     let here = changes.get(index).copied().unwrap_or(f64::INFINITY);
@@ -854,6 +862,7 @@ impl InventoryReview {
             nodes.push(request.horizon);
             reserve_solver_items::<f64>(work, nodes.len().saturating_mul(4))?;
             let mut kept: Option<std::sync::Arc<CalendarLaw>> = None;
+            let (mut rounds, mut stopped) = (0_usize, "every cell within the target");
             // The last solve's measured cost against its estimate.
             let mut measured: Option<(f64, f64, std::time::Duration)> = request.previous
                 .and_then(|calendar| calendar.0.as_ref()).and_then(|previous| previous.cost.get().copied());
@@ -867,6 +876,7 @@ impl InventoryReview {
                     .map(|&side| keep_tail_bound(&steps, side, v - settling)).fold(0.0, f64::max) + unanswered).min(1.0)).collect();
                 let stop = running.iter().position(|&left| left <= request.cell_target);
                 nodes.truncate(stop.map_or(nodes.len(), |at| at + 1));
+                let solved_ranges = ranges_by(*nodes.last().ok_or("calendar lost its nodes")?, work)?;
                 // The solve's memory, admitted before it runs: its tables
                 // and histories to the positions asked for, beside the last
                 // finished calendar still held (`calendar_solve_bytes`).
@@ -886,6 +896,7 @@ impl InventoryReview {
                     // before it, merge the cells in pairs (the jumps kept)
                     // until the solve fits.
                     if kept.is_some() || nodes.len() <= 1 {
+                        stopped = "the next solve's work or time";
                         break;
                     }
                     let mut coarser = Vec::with_capacity(nodes.len() / 2 + 1);
@@ -895,6 +906,7 @@ impl InventoryReview {
                         }
                     }
                     if coarser.len() == nodes.len() {
+                        stopped = "the first solve's work or time, its cells merged as far as they go";
                         break;
                     }
                     nodes = coarser;
@@ -902,7 +914,10 @@ impl InventoryReview {
                 }
                 match reserve_solver_buffers(work, &[(bytes, 1)]) {
                     Ok(()) => {}
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
+                        stopped = "the next solve's memory";
+                        break;
+                    }
                     Err(reason) => return Err(reason),
                 }
                 let keep_tails: Vec<[f64; 2]> = nodes.iter()
@@ -916,12 +931,17 @@ impl InventoryReview {
                 });
                 law.calendar = QueueCalendar(Some(std::sync::Arc::clone(&attempt)));
                 let (before, started) = (work.remaining(), std::time::Instant::now());
+                rounds += 1;
                 let solved = match self.solve_queue_continuation(&law, request.need, deadline, true, work) {
                     Ok(solved) => solved,
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
+                        stopped = "the solver's resources inside a solve";
+                        break;
+                    }
                     Err(reason) => return Err(reason),
                 };
                 if solved.ended_by_budget || !(0..2).all(|side| solved.sides[side].covers(request.need[side])) {
+                    stopped = "a solve that ended short of its positions";
                     break;
                 }
                 measured = Some((before.saturating_sub(work.remaining()) as f64, estimate, started.elapsed()));
@@ -952,6 +972,7 @@ impl InventoryReview {
                     below = v;
                 }
                 if refined.len() == nodes.len() {
+                    stopped = "cells too narrow to halve (jumps)";
                     break;
                 }
                 reserve_solver_items::<f64>(work, refined.len())?;
@@ -962,6 +983,9 @@ impl InventoryReview {
             if let Some(kept) = kept {
                 law.calendar = QueueCalendar(Some(kept));
             }
+            eprintln!("queue calendar: {} nodes to {:.3} s, reached {:?} for the target {:.3e}, {rounds} solves, stopped by {stopped}",
+                law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0),
+                law.calendar.reached(), request.cell_target);
         }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
