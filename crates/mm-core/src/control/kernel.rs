@@ -697,7 +697,7 @@ impl InventoryReview {
 /// Every other row (the other side's trades, nothing by the review horizon)
 /// leaves the order where it is. The law publishes no cancellation of the
 /// queue ahead beyond what the point queue position already removes
-/// (`ExecutionLaw::service_share_point`), so none is added here.
+/// (`ExecutionLaw::service_fraction_point`), so none is added here.
 ///
 /// Lot j of an order whose ⌈queue ahead⌉ is a fills at the first event that
 /// brings the served volume to x = a + j, and lots fill in queue order, so
@@ -986,7 +986,8 @@ pub(super) struct LivePointRow {
 /// unfilled remainder of an order with it (`select.rs`, the queue value U):
 /// a resting remainder by the queue continuation (`queue_continuation`),
 /// kept until it fills or the touch changes, or cancelled at once when
-/// that is worth more; the old generation of an in-flight Amend
+/// that is worth more; an order whose Cancel is in flight and the old
+/// generation of an in-flight Amend
 /// through one more review of the serving rows at its command survival.
 /// Each serving row's fill of lot k is P(S ≥ ⌈a⌉ + k) of the row's
 /// aggregate quantity law over the point queue ahead a.
@@ -1405,7 +1406,7 @@ fn point_fill_law(
     };
     let mut tails = vec![0.0; quantity];
     if let Some(channel) = channel {
-        let share = execution.service_share_point();
+        let Some(share) = execution.service_fraction_point else { return Ok(None) };
         let quantities = quantity_laws.get(channel).ok_or("point fill channel outside the market law")?;
         let ahead = target.ahead_lots;
         let queue = (share * ahead.upper).max(ahead.lower);
@@ -1884,10 +1885,10 @@ pub(super) fn command_inventory_state(
             }
         }
         // The same fill law at its point (#407 K2), as for a point Post at
-        // its queue position (`ExecutionLaw::service_share_point`).
+        // its queue position; None without a point service share.
         let other_point: Option<Vec<f64>> = match reached_other {
             None => Some(vec![1.0]),
-            Some((quote, channel)) => Some(input.execution.service_share_point()).map(|share| {
+            Some((quote, channel)) => input.execution.service_fraction_point.map(|share| {
                 let quantities = &quantity_laws[channel];
                 let queue = (share * quote.ahead_lots.upper).max(quote.ahead_lots.lower);
                 let tail = |lots: i64| if lots == 0 { 1.0 } else if lots > quote.remaining_lots { 0.0 } else {
