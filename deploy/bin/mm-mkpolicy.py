@@ -3,16 +3,18 @@
 
 usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
                       --deployment NEW_DEPLOYMENT
+                      --operating-start-not-before-ns START
                       --expires-ns T --disposal-cutoff-ns T_G
                       --account-product-access-confirmed
                       --out POLICY.json
 
-A fresh instance starts with an empty Core WAL; the capital, loss, leverage,
-margin, exit and operating authorization stay exactly as reviewed. Only the
-deployment identity and the operating and disposal deadlines (final design
-§16.1, deploy/README.md "Execution 启动授权文件") are new, and both deadlines
-are absolute nanoseconds given by the approver: this tool derives no time,
-amount or rate. The result is the --live-policy input of mm-mkconfig.py,
+A fresh instance starts with an empty Core WAL; the capital, loss anchor,
+leverage, margin, exit and operating authorization stay exactly as reviewed.
+Only the deployment identity, the operating start and the operating and
+disposal deadlines (final design §16.1, deploy/README.md "Execution 启动授权文件")
+are new; all three times are absolute nanoseconds given by the approver: this
+tool derives no time, amount or rate. The consumed loss of the closed
+instance lives in its WAL and does not carry over (docs/OPERATIONS.md). The result is the --live-policy input of mm-mkconfig.py,
 which reads the account again and refuses settings that differ.
 
 The source config is read only. Credentials are never read: they live in
@@ -41,7 +43,7 @@ def unique_object(pairs):
     return value
 
 
-def policy_from(config, deployment, expires_ns, cutoff_ns):
+def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns):
     binding, core = config["binding"], config["core"]
     contract = core["contract"]
     if binding["contract"] != contract:
@@ -53,8 +55,9 @@ def policy_from(config, deployment, expires_ns, cutoff_ns):
     mandate = dict(core["mandate"])
     if not mandate.get("operating"):
         raise Refused("source mandate carries no operating authorization")
-    if not time.time_ns() < expires_ns <= cutoff_ns <= U64:
-        raise Refused("deadlines must satisfy now < T <= T_g")
+    if not time.time_ns() <= start_ns < expires_ns <= cutoff_ns <= U64:
+        raise Refused("times must satisfy now <= start < T <= T_g")
+    mandate["operating_start_not_before_ns"] = start_ns
     mandate["expires_ns"] = expires_ns
     mandate["disposal_cutoff_ns"] = cutoff_ns
     return {
@@ -77,6 +80,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--from-config", required=True)
     ap.add_argument("--deployment", required=True)
+    ap.add_argument("--operating-start-not-before-ns", required=True, type=int)
     ap.add_argument("--expires-ns", required=True, type=int)
     ap.add_argument("--disposal-cutoff-ns", required=True, type=int)
     ap.add_argument("--account-product-access-confirmed", action="store_true")
@@ -92,7 +96,8 @@ def main(argv=None):
         if len(raw) > 16 * 1024 * 1024:
             raise Refused("source config is too large")
         config = json.loads(raw, object_pairs_hook=unique_object)
-        policy = policy_from(config, a.deployment, a.expires_ns, a.disposal_cutoff_ns)
+        policy = policy_from(config, a.deployment, a.operating_start_not_before_ns,
+                             a.expires_ns, a.disposal_cutoff_ns)
         fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
         with os.fdopen(fd, "w") as output:
             json.dump(policy, output, indent=1)

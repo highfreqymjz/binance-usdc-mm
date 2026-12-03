@@ -155,7 +155,7 @@ R3 全部完成后只部署一次：旧实例关账留档，新实例在空目�
 ### 0. 放行前提（§15、§17 分阶段放行）
 
 - [ ] main 上 M0–M4 与 #411 的接管 PR 已合并，IMPLEMENTATION_STATUS 顶部无未结的「实际消费者未接管」项；#408 的同版取证项已列好分母和时间窗。通过：交接页与 #485 当前评论一致。
-- [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、T/T_g、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
+- [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、经营开始时刻与 T/T_g、旧实例已消耗亏损额度不随新 WAL 保留的处理方式（见第 4 步）、旧实例经营报告状态、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
 - [ ] 目标机 CPU 额度已恢复：`/proc/stat` 两次读数间 steal 接近 0，云控制台 CPU 积分余额足以覆盖预热。通过：记录读数与时间；额度不足就不启动（2026-12-03 的退出原因即额度耗尽）。
 
 ### 1. 构建与并排安装（§16.3 持久化/状态身份；deploy/README.md「当前版本的不可变发布」）
@@ -184,7 +184,10 @@ R3 全部完成后只部署一次：旧实例关账留档，新实例在空目�
   ```
 
   通过：持仓 0、普通与条件挂单均为空；否则先由旧 Watchdog 或有处置授权的流程清理，不进入下一步。
-- [ ] 核验旧账本：`wal-verify --wal /var/lib/mm/OLD/core.wal` 与 `--wal /var/lib/mm/OLD/emergency/core.wal`；`operating-report --config /var/lib/mm/OLD/config.json --checkpoint <最新 core.wal.ckpt*>`。通过：链哈希与检查点锚点无误；记录期末净财富、已结费用/Funding、未结义务计数（应为 0）、最后 WAL 序号。
+- [ ] 核验旧账本（必过）：`wal-verify --wal /var/lib/mm/OLD/core.wal` 与 `wal-verify --wal /var/lib/mm/OLD/emergency/core.wal`。通过：两份 WAL 无撕裂尾、全部检查点锚点核验成功；从输出记录最新 Core 检查点的序号与链哈希、最后 WAL 序号。
+- [ ] 经营报告（视关账状态）：`operating-report` 只读取含开账与关账切面的检查点（关账切面只在开始时刻不早于 T 的平仓核账中形成）。
+  - 旧实例已过 T 并完成平仓核账：运行 `operating-report --config /var/lib/mm/OLD/config.json --checkpoint <含关账切面的 core.wal.ckpt*>`，记录期末净财富、已入账费用与 Funding、外部资本流和未结义务。
+  - 旧实例在 T 前停止（`binance-SOLUSDC-live-db2d8a9f` 于 2026-12-03 02:30 UTC 因 CPU 额度耗尽退出，属于此类）：没有关账切面，不运行该命令。按 §16.4 交接第 2 步「缺少可验证迁移时保留原证据，向交易所按身份核账」：保留旧目录全部证据；以上一项的交易所零责任核对为准；从 `wal-verify` 输出记录最新 Core 检查点序号与链哈希，从 `watchdog-report.json` 与 Runlog 摘要段记录末次核账的净财富、已入账费用与 Funding、未结义务计数（应为 0）；经营报告记为 NotVerified，原因写「期内停止，未形成关账切面」。
 - [ ] `sudo systemctl disable --now mm-watchdog@OLD.service mm-real@OLD.service`，再 `sudo chmod -R a-w /var/lib/mm/OLD` 留档。通过：`systemctl list-units 'mm-*@*'` 无 active 单元（同一账户与 IP 只允许一个请求作用域，`--exclusive-request-scopes`）。
 
 ### 3. 切换发布与主机预检
@@ -202,16 +205,19 @@ R3 全部完成后只部署一次：旧实例关账留档，新实例在空目�
   sudo install -m 0600 -o mm -g mm /etc/mm/OLD.env /etc/mm/NEW.env
   ```
 
-- [ ] 生成策略：沿用旧配置已审的账户、资本、亏损锚与已用额度、杠杆/保证金、退出和经营授权，只换部署身份与 T、T_g（绝对纳秒，由维护者给出；7 天经营期按维护者确认的开始时刻算）：
+- [ ] 生成策略：沿用旧配置已审的账户、资本授权、亏损锚（`loss_reference_equity_product_atoms`）、保护权益与最大亏损、杠杆/保证金、退出和经营授权，以及账户起始时间 `inception_ms`；只换部署身份、经营开始时刻、T、T_g，三个时刻均为维护者给出的绝对纳秒（7 天经营期由维护者按开始时刻定 T）：
 
   ```sh
   sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \
-    --deployment NEW --expires-ns "$T_NS" --disposal-cutoff-ns "$TG_NS" \
+    --deployment NEW --operating-start-not-before-ns "$START_NS" \
+    --expires-ns "$T_NS" --disposal-cutoff-ns "$TG_NS" \
     --account-product-access-confirmed --out /etc/mm/NEW.policy.json
   sudo chgrp mm /etc/mm/NEW.policy.json
   ```
 
-  策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now < T ≤ T_g 的输入，不推导任何时间、金额或比率。
+  策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now ≤ 开始 < T ≤ T_g 的输入，不推导任何时间、金额或比率。
+
+  **已用亏损额度不随新 WAL 带过去。** 已消耗亏损 `safety.consumed_loss` 只存在于旧 WAL 与检查点中；新 Core 的亏损财富按「亏损锚 + 新账本交易财富（开账后再减开账现金）」计算，新账本从 0 起，所以新实例的已用额度从 0 开始，旧实例期间已消耗的亏损（含 2026-12-03 当晚 49.78→49.68 USDC 的部分）不计入。§16.1 要求「新授权生效前保留已消耗额度」，这一项须在部署前报告中列出，由维护者决定是否以及如何调整授权（例如亏损锚或最大亏损），本清单和工具不自行改动。
 
 - [ ] 生成配置（签名只读查询，凭据同样经 EnvironmentFile）：
 
