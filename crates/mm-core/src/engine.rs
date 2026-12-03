@@ -1323,10 +1323,114 @@ pub struct ServiceStop {
 pub struct OperatingOpening {
     pub reconciliation_sha256: String,
     pub completed_ns: u64,
+    /// The ledger's trading wealth at the cut (`State::marked_trading_wealth`):
+    /// capital-neutral exact cash, and the position valued at the Official
+    /// Mark. A flat cut has no Mark and no position value.
     pub trading_cash_18: i128,
+    pub position: i64,
+    pub mark: Option<OperatingMark>,
+    pub marked_position_18: i128,
+    /// The venue's account at the same reconciliation, item by item.
+    pub venue: VenueReconciliation,
     /// Assigned from the committed reconciliation frame, including on replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_anchor: Option<OperatingWalAnchor>,
+}
+
+impl OperatingOpening {
+    /// Capital-neutral trading wealth at the cut, 10^-18 settlement units.
+    pub fn trading_wealth_18(&self) -> Result<i128> {
+        self.trading_cash_18.checked_add(self.marked_position_18)
+            .ok_or_else(|| "operating cut wealth overflow".into())
+    }
+
+    /// The position value is that of `position` at `mark`, and a flat cut
+    /// carries no Mark.
+    pub fn validate(&self, contract: &crate::contracts::Contract) -> Result<()> {
+        let expected = match (&self.mark, self.position) {
+            (None, 0) => Some(0),
+            (Some(mark), position) if position != 0 && mark.price_atoms > 0 => {
+                let factor = 10i128.pow(u32::from(
+                    crate::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
+                        .ok_or("money unit finer than the residual unit")?,
+                ));
+                i128::from(position).checked_mul(i128::from(mark.price_atoms))
+                    .and_then(|value| value.checked_mul(contract.notional_multiplier().ok()?))
+                    .and_then(|value| value.checked_mul(factor))
+            }
+            _ => None,
+        };
+        if expected != Some(self.marked_position_18) || self.completed_ns < self.mark.as_ref().map_or(0, |mark| mark.receive_ns) {
+            return Err("operating cut position value differs from its position and Mark".into());
+        }
+        Ok(())
+    }
+}
+
+/// The Official Mark an operating cut values its position at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatingMark {
+    pub price_atoms: i64,
+    pub receive_ns: u64,
+}
+
+/// Ledger trading wealth at a Core cut (`State::marked_trading_wealth`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkedWealth {
+    pub position: i64,
+    pub mark: Option<OperatingMark>,
+    pub trading_cash_18: i128,
+    pub marked_position_18: i128,
+}
+
+impl MarkedWealth {
+    pub fn trading_wealth_18(&self) -> Option<i128> {
+        self.trading_cash_18.checked_add(self.marked_position_18)
+    }
+}
+
+/// An operating cut's ledger against the venue account read in the same
+/// reconciliation, 10^-18 settlement units, item by item. The ledger cash
+/// here includes capital flows, as the venue wallet does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueReconciliation {
+    /// Cash: the ledger's exact cash and the venue's wallet less the
+    /// position at its average entry price (`recovery::Snapshot::
+    /// equivalent_cash`). The reconciliation accepted the cut only with
+    /// their difference within `cash_tolerance_18` (rounded venue amounts,
+    /// one money atom per own trade).
+    pub ledger_cash_18: i128,
+    pub venue_cash_18: i128,
+    pub cash_tolerance_18: i128,
+    /// Equity: from the account health granted on the same account read.
+    /// None until that grant is committed.
+    pub equity: Option<VenueEquity>,
+}
+
+impl VenueReconciliation {
+    pub fn cash_residual_18(&self) -> Option<i128> {
+        self.venue_cash_18.checked_sub(self.ledger_cash_18)
+    }
+}
+
+/// The venue's margin balance (wallet plus unrealized PnL, rounded down to a
+/// money atom) at an operating cut, the Mark it values the position at, and
+/// what remains of it once each ledger item is taken off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueEquity {
+    pub observed_ns: u64,
+    pub margin_balance_18: i128,
+    pub venue_mark_price: i64,
+    /// The venue's position value (margin balance less its cash item) less
+    /// the ledger's position at the Official Mark: the two Marks' difference
+    /// on the position and the venue's rounding.
+    pub position_value_residual_18: i128,
+    /// The margin balance less the ledger's cash and position value: the
+    /// cash and position residuals together.
+    pub equity_residual_18: i128,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5556,10 +5660,43 @@ impl State {
     }
 
     pub fn session_settled(&self) -> bool {
-        self.ledger.position == 0
-            && self.active_order_ids().is_empty()
+        self.ledger.position == 0 && self.execution_settled()
+    }
+
+    /// No resting order, unsettled terminal report or pending command.
+    pub fn execution_settled(&self) -> bool {
+        self.active_order_ids().is_empty()
             && !self.has_unsettled_terminal_reports()
             && self.pending_command_index().ids.is_empty()
+    }
+
+    /// Capital-neutral trading wealth of the ledger at `at_ns`: the exact
+    /// trading cash, and the position valued at an Official Mark received no
+    /// later than `at_ns` and no older than the price-band gate allows. A
+    /// flat ledger needs no Mark. None without a confirmed position, with a
+    /// fee still unknown, or without a qualified Mark for an open position.
+    pub fn marked_trading_wealth(&self, at_ns: u64) -> Option<MarkedWealth> {
+        if !self.position_confirmed || self.ledger.missing_fees() != 0 {
+            return None;
+        }
+        let (trading_cash_18, factor) = self.ledger
+            .exact_trading_cash_ratio(self.config.contract.money_decimals).ok()?;
+        let position = self.ledger.position;
+        let mark = if position == 0 {
+            None
+        } else {
+            let mark = self.official_mark.as_ref()?;
+            let maximum_age_ns = self.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+            if at_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
+                return None;
+            }
+            Some(OperatingMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
+        };
+        let marked_position_18 = match &mark {
+            None => 0,
+            Some(mark) => self.ledger.marked_position(mark.price_atoms).ok()?.checked_mul(factor)?,
+        };
+        Some(MarkedWealth { position, mark, trading_cash_18, marked_position_18 })
     }
     fn capture_operating_boundary(
         &mut self,
@@ -5577,11 +5714,9 @@ impl State {
             || !snapshot.complete_fills
             || !snapshot.complete_cash
             || !report.issues.is_empty()
-            || snapshot.position != 0
+            || snapshot.position != self.ledger.position
             || snapshot.orders.iter().any(|order| !order.terminal)
-            || !self.position_confirmed
-            || self.ledger.missing_fees() != 0
-            || !self.session_settled()
+            || !self.execution_settled()
             || self.venue_sweep.open_algo_orders != Some(0)
             || self
                 .venue_sweep
@@ -5590,21 +5725,68 @@ impl State {
         {
             return;
         }
-        if let Ok((trading_cash_18, _)) = self
-            .ledger
-            .exact_trading_cash_ratio(snapshot.money_decimals)
-        {
-            let boundary = Some(OperatingOpening {
-                reconciliation_sha256: report.snapshot_hash.clone(),
-                completed_ns: snapshot.completed_ns,
-                trading_cash_18,
-                wal_anchor: None,
-            });
-            if opening {
-                self.operating_ledger.start_observed_drawdown(trading_cash_18);
-                self.operating_opening = boundary;
-            } else {
-                self.operating_ledger.closing = boundary;
+        // A cut with a position is valued at the Official Mark (§17
+        // 信息与账务); a flat cut is the case without a position value.
+        let Some(wealth) = self.marked_trading_wealth(snapshot.completed_ns) else { return };
+        let Some(opening_wealth) = wealth.trading_wealth_18() else { return };
+        let Ok((ledger_cash_18, factor)) = self.ledger.exact_cash_ratio(snapshot.money_decimals) else { return };
+        let rounding = i128::try_from(self.ledger.trade_count()).ok();
+        let (Some(venue_cash_18), Some(cash_tolerance_18)) = (
+            snapshot.equivalent_cash.checked_mul(factor),
+            rounding.and_then(|trades| snapshot.equivalent_cash_tolerance.checked_add(trades))
+                .and_then(|atoms| atoms.checked_mul(factor)),
+        ) else { return };
+        let boundary = Some(OperatingOpening {
+            reconciliation_sha256: report.snapshot_hash.clone(),
+            completed_ns: snapshot.completed_ns,
+            trading_cash_18: wealth.trading_cash_18,
+            position: wealth.position,
+            mark: wealth.mark,
+            marked_position_18: wealth.marked_position_18,
+            venue: VenueReconciliation { ledger_cash_18, venue_cash_18, cash_tolerance_18, equity: None },
+            wal_anchor: None,
+        });
+        if opening {
+            self.operating_ledger.start_observed_drawdown(opening_wealth);
+            self.operating_opening = boundary;
+        } else {
+            self.operating_ledger.closing = boundary;
+        }
+    }
+
+    /// The venue equity of an operating cut, from the account health
+    /// granted on the cut's own account read: the same completion time and
+    /// the reconciliation report it was cut at.
+    fn record_operating_venue_equity(&mut self, health: &AccountHealth) {
+        let Some(report) = self.recovery.as_ref() else { return };
+        let Ok(scale) = crate::RESIDUAL_DECIMALS.checked_sub(self.config.contract.money_decimals)
+            .ok_or(()) else { return };
+        let factor = 10i128.pow(u32::from(scale));
+        for boundary in [&mut self.operating_opening, &mut self.operating_ledger.closing].into_iter().flatten() {
+            if boundary.venue.equity.is_some() || boundary.completed_ns != health.observed_ns
+                || boundary.reconciliation_sha256 != report.snapshot_hash
+                || health.reconciled_position != boundary.position
+            {
+                continue;
+            }
+            let venue = &boundary.venue;
+            let margin_balance_18 = health.equity.checked_mul(factor);
+            let position_value_residual_18 = margin_balance_18
+                .and_then(|equity| equity.checked_sub(venue.venue_cash_18))
+                .and_then(|value| value.checked_sub(boundary.marked_position_18));
+            let equity_residual_18 = margin_balance_18
+                .and_then(|equity| equity.checked_sub(venue.ledger_cash_18))
+                .and_then(|value| value.checked_sub(boundary.marked_position_18));
+            if let (Some(margin_balance_18), Some(position_value_residual_18), Some(equity_residual_18)) =
+                (margin_balance_18, position_value_residual_18, equity_residual_18)
+            {
+                boundary.venue.equity = Some(VenueEquity {
+                    observed_ns: health.observed_ns,
+                    margin_balance_18,
+                    venue_mark_price: health.mark_price,
+                    position_value_residual_18,
+                    equity_residual_18,
+                });
             }
         }
     }
@@ -7449,6 +7631,7 @@ impl State {
                 if self.recovery.as_ref().is_none_or(|r| !r.issues.is_empty()) {
                     return Err("health cannot bypass complete account reconciliation".into());
                 }
+                self.record_operating_venue_equity(h);
                 self.activate_ready(h.observed_ns)?;
             }
             Event::HealthSystem { health, receive_ns } => {
