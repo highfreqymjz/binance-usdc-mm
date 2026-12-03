@@ -2945,10 +2945,10 @@ impl State {
         let surface_inputs = self.reference_surface_inputs(inputs.clone(), model, &lattice, continuation);
         let rejection = crate::control::fill::post_rejection_support(&model.execution, [], None).share;
         let bootstrap_wait = source.is_none() && rejection.lower != rejection.upper;
-        let (surface, posts) = if bootstrap_wait {
-            (0.0, 0.0)
+        let posts = if bootstrap_wait {
+            0.0
         } else {
-            crate::control::select::quote_surface_size(&surface_inputs, model)
+            crate::control::select::quote_surface_size(&surface_inputs, model).1
         };
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
@@ -2993,9 +2993,14 @@ impl State {
         let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
         // The scan and the improvement are estimated again from the posts
         // actually kept.
-        // The candidates come first: every later stage reads them. Then the
-        // stages of the solve's mode.
-        let mut stages = vec![("candidates", surface), ("queue continuation", queue_work), ("waiting laws", states * rows)];
+        // The candidates are not a share of the plan (#660 C2(1)): every later
+        // stage reads them and they are a small O(prices × sizes) pass, so
+        // they take what they need within the solve's own deadline first,
+        // and the stages of the solve's mode share the time left. Their
+        // estimate is in units of the surface, not of the later stages'
+        // work: as a share it gave them a fraction of a millisecond and a
+        // cold solve no candidate at all.
+        let mut stages = vec![("queue continuation", queue_work), ("waiting laws", states * rows)];
         if warm.is_some() {
             stages.extend([
                 ("evaluation", 2.0 * states * (rows + fills)),
@@ -3025,38 +3030,20 @@ impl State {
             work.time_left().map(|left| std::time::Instant::now() + left), stages, last_measures,
         )?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
-        // The candidates within their own stage. Past it, or past the
-        // solver's resources, the solve keeps what it can still value: with
-        // a source reference, the posts of its published policy (each still
-        // judged legal at its own state below), so that policy is evaluated
-        // under this cut's laws as before; without one, no post, and every
-        // state waits.
-        let candidates_end = plan.begin("candidates", &work)?;
-        // An empty surface has nothing to enumerate and no share of time:
-        // it is enumerated on the solve's own budget. Otherwise the stage's
-        // work is a share of the same budget, charged back to it.
+        // The candidates, on the solve's own budget. Past its deadline or its
+        // resources the solve keeps what it can still value: with a source
+        // reference, the posts of its published policy (each still judged
+        // legal at its own state below), so that policy is evaluated under
+        // this cut's laws as before; without one, no post, and every state
+        // waits (reported: `ReferenceSolveReport::budget_stops`).
         // The point regenerative solver cannot materialize a Post on an
         // interval. Preserve the budget for publishing the initial Wait
         // values and the queue continuation consumed by Live.
-        let enumerated = match candidates_end.filter(|_| surface > 0.0) {
-            _ if bootstrap_wait => {
-                eprintln!("inventory reference: bootstrapping Wait; point Post cycles are unvalued on rejection support {rejection:?}");
-                Ok((Vec::new(), [false; 2]))
-            }
-            Some(end) => {
-                let before = work.remaining();
-                let mut limited = ResourceLimitedWork::new(
-                    before, check_solver_resources, std::time::Instant::now(),
-                    end.saturating_duration_since(std::time::Instant::now()),
-                )?;
-                let enumerated = self.inventory_reference_candidates(surface_inputs.clone(), model, &mut limited);
-                match work.charge(before.saturating_sub(limited.remaining())) {
-                    Err(reason) if !crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
-                    _ => {}
-                }
-                enumerated
-            }
-            None => self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work),
+        let enumerated = if bootstrap_wait {
+            eprintln!("inventory reference: bootstrapping Wait; point Post cycles are unvalued on rejection support {rejection:?}");
+            Ok((Vec::new(), [false; 2]))
+        } else {
+            self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work)
         };
         let candidates_by_budget = matches!(&enumerated, Err(reason) if crate::control::inventory::solver_resource_exhausted(reason));
         let (candidates, surface_complete_by_side) = match enumerated {
