@@ -479,7 +479,8 @@ pub struct AsyncDispatch {
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     worker: std::thread::Thread,
     /// The writer's clock when it handed the write to its socket; zero
-    /// until then. Committed to the Core once (`record_sent`).
+    /// until then. Committed to the Core once (`record_sent`) and read by
+    /// the latency trace (`trace`).
     sent_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     sent_recorded: bool,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
@@ -492,8 +493,6 @@ pub struct AsyncDispatch {
     attempt_ns: u64,
     attempted: std::time::Instant,
     durable_wait_ns: Option<u64>,
-    /// Written once by the worker at the socket handoff; 0 before it.
-    send_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     response_ns: Option<u64>,
 }
 impl AsyncDispatch {
@@ -669,8 +668,6 @@ impl AsyncDispatch {
         let worker_handoff = handoff.clone();
         let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
         let worker_deadline = live_deadline.clone();
-        let send_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_send_ns = send_ns.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let worker_waker = waker.clone();
         let sent_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -736,15 +733,12 @@ impl AsyncDispatch {
                     match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
                         Ok(_) => {
                             drop(limit);
-                            // The time of the handoff first, then the wake:
-                            // the handoff is decided and the service thread
-                            // need not hold its next turn for it.
-                            worker_send_ns.store(final_now, Ordering::Release);
-                            if let Some(waker) = &waker { waker.unpark(); }
-
-                            // The moment the write leaves for its socket
-                            // is a fact of the command (`Event::Sent`): the
-                            // service thread commits it on its next turn.
+                            // The moment the write leaves for its socket is
+                            // a fact of the command (`Event::Sent`) and the
+                            // send time of its latency trace: stored first,
+                            // then the wake, so the service thread commits
+                            // it on its next turn without waiting for the
+                            // response.
                             worker_sent.store(final_now, Ordering::Release);
                             if let Some(waker) = &waker { waker.wake(); }
                             return client.request(
@@ -794,14 +788,13 @@ impl AsyncDispatch {
             attempt_ns: before,
             attempted,
             durable_wait_ns: None,
-            send_ns,
             response_ns: None,
         })
     }
 
     /// The local times of this write so far (`SendTrace`).
     pub(crate) fn trace(&self) -> SendTrace {
-        let send_ns = self.send_ns.load(std::sync::atomic::Ordering::Acquire);
+        let send_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
         SendTrace {
             command_id: self.id,
             attempt_ns: self.attempt_ns,
