@@ -4,7 +4,10 @@
 //! thread (the single core writer). The daemon starts the record, the
 //! session/driver/execution stamp, and the daemon records receive→mark into
 //! the latency windows (P50/P95/P99/P99.9 come from those histograms).
-//! Marks across processes or the venue are not differenced here.
+//! Marks across processes or the venue are not differenced here. The order
+//! write runs on its own thread after the turn that prepared it: its
+//! durable attempt, socket handoff and response are timed per command
+//! (`execution::SendTrace`), not by a mark of the turn.
 use std::{cell::RefCell, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,20 +18,12 @@ pub enum Mark {
     Book,
     /// The joint observation and time advance complete.
     Observe,
-    /// Hawkes and Bayesian state updated.
-    Belief,
     /// Candidates, error bounds and ranking computed.
     Decide,
     /// The economic proposal complete.
     Plan,
     /// Risk/fee/model/budget/authority admission complete.
     Admit,
-    /// The send's facts and intent at their durable watermark.
-    Durable,
-    /// The command handed to the network.
-    Send,
-    /// A receipt (or an outcome-unknown) received; not venue effect.
-    Ack,
     /// A private event applied.
     Private,
     /// Venue query, private facts and ledger reconciled.
@@ -42,29 +37,21 @@ impl Mark {
             Self::Decode => 0,
             Self::Book => 1,
             Self::Observe => 2,
-            Self::Belief => 3,
-            Self::Decide => 4,
-            Self::Plan => 5,
-            Self::Admit => 6,
-            Self::Durable => 7,
-            Self::Send => 8,
-            Self::Ack => 9,
-            Self::Private => 10,
-            Self::Reconciled => 11,
+            Self::Decide => 3,
+            Self::Plan => 4,
+            Self::Admit => 5,
+            Self::Private => 6,
+            Self::Reconciled => 7,
         }
     }
 }
-pub const MARKS: [Mark; 12] = [
+pub const MARKS: [Mark; 8] = [
     Mark::Decode,
     Mark::Book,
     Mark::Observe,
-    Mark::Belief,
     Mark::Decide,
     Mark::Plan,
     Mark::Admit,
-    Mark::Durable,
-    Mark::Send,
-    Mark::Ack,
     Mark::Private,
     Mark::Reconciled,
 ];
@@ -72,7 +59,7 @@ struct Marks {
     started: Instant,
     /// Receive → start of processing (the ingress lag).
     lag_ns: u64,
-    at: [Option<u64>; 12],
+    at: [Option<u64>; 8],
 }
 thread_local! {
     static CURRENT: RefCell<Option<Marks>> = const { RefCell::new(None) };
@@ -92,7 +79,7 @@ pub fn begin(lag_ns: u64) {
         *c.borrow_mut() = Some(Marks {
             started: Instant::now(),
             lag_ns,
-            at: [None; 12],
+            at: [None; 8],
         })
     });
 }

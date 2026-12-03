@@ -110,6 +110,9 @@ pub struct Driver {
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
+    /// Local times of the order write that just finished, until the service
+    /// loop takes them for its latency windows.
+    send_trace: Option<crate::execution::SendTrace>,
     dispatch_paused: bool,
     /// Ends the service thread's idle park when an order write is handed
     /// to its socket or its response has arrived.
@@ -163,6 +166,9 @@ pub(crate) struct Link {
 impl Driver {
     pub(crate) fn trading_send_counts(&self) -> crate::rest::TradingSendCounts {
         self.client.trading_send_counts()
+    }
+    pub(crate) fn take_send_trace(&mut self) -> Option<crate::execution::SendTrace> {
+        self.send_trace.take()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -270,6 +276,7 @@ impl Driver {
             reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
+            send_trace: None,
             dispatch_paused: false,
             waker: None,
             watchdog: None,
@@ -1261,6 +1268,7 @@ impl Driver {
         }
         if let Some(task) = &mut self.dispatch {
             if let Some(outcome) = task.poll(engine)? {
+                self.send_trace = Some(task.trace());
                 self.dispatch = None;
                 return Ok(crate::session::Step::Sent(outcome));
             }

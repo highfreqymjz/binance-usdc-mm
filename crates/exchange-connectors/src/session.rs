@@ -40,6 +40,8 @@ pub struct Session {
     pending_review_source: Option<String>,
     /// Decision notes drained by the daemon into the run log.
     decision_notes: RefCell<Vec<DecisionNote>>,
+    /// When the review now waiting for its search was first seen due.
+    decision_due_ns: std::cell::Cell<Option<u64>>,
     economic_blocker: RefCell<Option<String>>,
     decision_worker: DecisionWorkerSlot,
     /// Decisions evaluated, those that chose a candidate, those that ended
@@ -81,6 +83,17 @@ pub struct DecisionNote {
     pub elapsed_ns: u64,
     pub record: Option<std::sync::Arc<DecisionRecord>>,
     pub refusal: Option<String>,
+    /// The refusal is a finished search whose cut no longer binds: the
+    /// current cut is still to be valued.
+    pub superseded: bool,
+    /// The committed cut the evaluation read (its submission to the search).
+    pub cut_ns: u64,
+    /// When this review was first seen due on the event thread: the wait for
+    /// a busy search and for the result to be taken are inside `now_ns − due_ns`.
+    pub due_ns: u64,
+    /// A dependency blocker noted without a search (no model, no control
+    /// snapshot, authority facts): the state itself shows the cause.
+    pub blocked: bool,
 }
 
 pub(crate) struct LearningReceipt<'a> {
@@ -275,6 +288,7 @@ impl Session {
             defer_economic_review: false,
             pending_review_source: None,
             decision_notes: RefCell::new(Vec::new()),
+            decision_due_ns: std::cell::Cell::new(None),
             economic_blocker: RefCell::new(None),
             decision_worker: DecisionWorkerSlot::default(),
             decisions: std::cell::Cell::new(0),
@@ -308,6 +322,10 @@ impl Session {
     }
     pub(crate) fn take_decision_notes(&mut self) -> impl Iterator<Item = DecisionNote> + '_ {
         self.decision_notes.get_mut().drain(..)
+    }
+    /// Since when a due review has been waiting for its record, if one is.
+    pub(crate) fn decision_due_since(&self) -> Option<u64> {
+        self.decision_due_ns.get()
     }
     /// Decisions evaluated, chosen, Unknown and refused since the session started.
     pub fn decision_counts(&self) -> (u64, u64, u64, u64) {
@@ -419,6 +437,10 @@ impl Session {
             elapsed_ns: 0,
             record: None,
             refusal: Some(message),
+            superseded: false,
+            cut_ns: now_ns,
+            due_ns: now_ns,
+            blocked: true,
         });
     }
 
@@ -432,6 +454,9 @@ impl Session {
         now_ns: u64,
         evaluate_economics: bool,
     ) -> Result<()> {
+        // A turn that does not reach a due review (a blocker, no review due)
+        // ends the wait measured for the next decision.
+        let due_before = if evaluate_economics { self.decision_due_ns.take() } else { None };
         let Some(config) = &self.model else {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable");
@@ -498,6 +523,8 @@ impl Session {
             return Ok(());
         }
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
+        let due_ns = due_before.unwrap_or(now_ns);
+        self.decision_due_ns.set(Some(due_ns));
         let sequence = engine.state().sequence;
         // The economic search runs on a worker thread over an immutable state
         // snapshot; the event thread only submits a due review and applies a
@@ -537,12 +564,15 @@ impl Session {
             engine.commit_decision(&evaluated, now_ns)?;
             Ok(std::sync::Arc::clone(evaluated.value()))
         });
+        let mut superseded = false;
         let result = match result {
             // A deferred record that no longer binds (an order or command
             // changed, or it aged past freshness) is dropped, not a fault.
             Err(reason) if deferred && (reason.starts_with("decision does not bind")
-                || reason.starts_with("deferred decision")) =>
-                Err(format!("Unknown: deferred decision superseded: {reason}")),
+                || reason.starts_with("deferred decision")) => {
+                superseded = true;
+                Err(format!("Unknown: deferred decision superseded: {reason}"))
+            }
             other => other,
         };
         {
@@ -566,7 +596,14 @@ impl Session {
             elapsed_ns,
             record: None,
             refusal: None,
+            superseded,
+            cut_ns: evaluated_ns,
+            due_ns: due_ns.min(evaluated_ns),
+            blocked: false,
         };
+        // Only an applied record ends the wait: a superseded or refused
+        // search leaves the current cut still to be valued since `due_ns`.
+        self.decision_due_ns.set(result.is_err().then_some(due_ns));
         match result {
             Ok(record) => {
                 crate::stage_marks::stamp(crate::stage_marks::Mark::Decide);
@@ -620,6 +657,9 @@ impl Session {
             && !worker.busy
         {
             worker.submit(engine.shared_state(), now_ns)?;
+            if self.decision_due_ns.get().is_none() {
+                self.decision_due_ns.set(Some(now_ns));
+            }
         }
         Ok(())
     }

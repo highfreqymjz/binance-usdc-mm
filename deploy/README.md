@@ -128,7 +128,7 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 
 ### 故障记录
 
-在 Runlog 的 `runlog-*.ndjson` 中查看 `category=fault`。按 `wal_seq` 关联同一实例的权威事实、保护动作和恢复结果。记录包含触发原因、时间、模型与快照身份、仓位及未决义务计数和有限数量的内部身份。滚动日志按共用字节预算和时间窗口回收。
+在 Runlog 的 `runlog-*.ndjson` 中查看 `category=fault`。按 `wal_seq` 关联同一实例的权威事实、保护动作和恢复结果。记录包含触发原因、时间、模型与快照身份、仓位及未决义务计数和有限数量的内部身份。Runlog 分两类保留，共用 `maximum_total_bytes` 字节预算。调试类（连接、行情、门、命令、分阶段延迟、决策）写入 `runlog-<启动时间>-*.ndjson`，超过 `debug_window_ms` 即回收。摘要类（进程启动与退出、停机、故障、恢复、WAL 恢复及每窗口一条的 `operating_window` 经营记录）写入 `runlog-summary-*.ndjson`，不按时间回收：每个 UTC 日或写满预算余量的一半换一段，目录超出预算时先删最旧的摘要段。保留时长等于预算除以实际写入速率；需要更长时把配置里的 `runlog.maximum_total_bytes` 调大。
 
 `mm-report.py` 汇总保留窗口内的连接、盘口、积压和延迟。窗口内缺失的诊断应按证据未覆盖处理。验证 Core WAL 和检查点锚点时，使用实例参数和配置中的 Core WAL 路径运行：
 

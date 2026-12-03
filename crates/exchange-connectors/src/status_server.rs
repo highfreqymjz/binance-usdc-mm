@@ -58,6 +58,10 @@ pub(crate) struct RuntimeStatus {
     pub decision_refusals: u64,
     pub trading_sends: crate::rest::TradingSendCounts,
     pub economic_candidates: u64,
+    /// Quote coverage, gap attribution, latency segments, resources and
+    /// booked economics of the current window and of the run (#408).
+    /// Rebuilt at most once per `FILE_INTERVAL`.
+    pub operating: Arc<crate::operating_metrics::OperatingStatus>,
 }
 
 /// A read-only status server. `snapshot` is the shared publish unit owned by
@@ -257,13 +261,13 @@ pub(crate) fn publish(
     }
 }
 /// Shortest interval between two `status.json` writes.
-const FILE_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const FILE_INTERVAL: Duration = Duration::from_secs(1);
 /// Spawn the thread that writes `status.json` from the latest published
 /// snapshot, at most once per `FILE_INTERVAL` and only when a newer one was
 /// published. The pretty JSON encoding (about 200 KB) and the temporary
 /// file and rename ran on the event thread before; here a failure or a slow
 /// disk delays only this diagnostic file. The file holds the core status as
-/// before (`stale_ms` absent).
+/// before (`stale_ms` absent) and the published `runtime`.
 pub(crate) fn spawn_file_writer(
     snapshot: Shared,
     path: PathBuf,
@@ -279,16 +283,21 @@ pub(crate) fn spawn_file_writer(
                 && written != Some(latest.published_ns)
             {
                 written = Some(latest.published_ns);
-                let _ = write_status_file(&path, &latest.status);
+                let _ = write_status_file(&path, &latest.status, &latest.runtime);
             }
             thread::sleep(FILE_INTERVAL);
         }
     })
 }
 /// `status.json` through a temporary file and a rename, so a reader never
-/// sees half of it. Diagnostic only.
-fn write_status_file(path: &Path, status: &Status) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(status).map_err(|e| e.to_string())?;
+/// sees half of it. Diagnostic only. The core status fields as before, and
+/// the service's own counters and operating measurements under `runtime`.
+fn write_status_file(path: &Path, status: &Status, runtime: &RuntimeStatus) -> Result<()> {
+    let mut document = serde_json::to_value(status).map_err(|e| e.to_string())?;
+    if let Some(fields) = document.as_object_mut() {
+        fields.insert("runtime".into(), serde_json::to_value(runtime).map_err(|e| e.to_string())?);
+    }
+    let bytes = serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.new");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
