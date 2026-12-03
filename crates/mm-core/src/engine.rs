@@ -3158,10 +3158,18 @@ impl State {
             }
             _ => None,
         };
+        // At a renewal the source's calendar seeds the nodes and its measured
+        // cost bounds the first solve (`kernel::CalendarRequest::previous`).
+        let source_law = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
+            _ => None,
+        });
         let queue_law = match (&far_window, plain, model.execution.queue_removal.as_ref()) {
             (None, Ok(_), Some(removal)) => review.queue_service_law(
                 in_flight_seconds, removal, own_lots, level_lots, position_limits,
-                Some(crate::control::kernel::CalendarRequest { horizon: remaining.upper, need, cell_target }),
+                Some(crate::control::kernel::CalendarRequest {
+                    horizon: remaining.upper, need, cell_target, previous: source_law.as_deref().map(|law| &law.calendar),
+                }),
                 &model.execution, queue_end, &mut work,
             ),
             (_, plain, _) => plain,
