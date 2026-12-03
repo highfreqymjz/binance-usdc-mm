@@ -153,16 +153,26 @@ fn config(expires_ns: u64) -> Result<mm_core::engine::Config> {
 /// The harness assembles the state from facts directly instead of replaying
 /// a WAL, so it marks the installed model and control as WAL-verified the
 /// way a checkpoint restore records it (a serde round trip of the state).
-fn verified(state: &mm_core::engine::State) -> Result<mm_core::engine::State> {
-    let mut value = serde_json::to_value(state).map_err(|error| error.to_string())?;
+fn verified(state: &mm_core::engine::State, control: Option<mm_core::control::snapshot::ControlSnapshot>)
+    -> Result<mm_core::engine::State>
+{
+    // The round trip carries no control snapshot: its value tables can be
+    // hundreds of MiB as a JSON value tree, which would dominate the
+    // process's memory. The snapshot is installed after it.
+    let mut bare = state.clone();
+    bare.control = None;
+    let mut value = serde_json::to_value(&bare).map_err(|error| error.to_string())?;
+    drop(bare);
     let object = value.as_object_mut().ok_or("state is not an object")?;
     object.insert("model_cuts_verified".into(), json!(true));
     // Identities already allocated: the resting orders' and their commands'.
     object.insert("identity_watermarks".into(), json!({ "command": 10, "order": 10 }));
-    if object.get("control").is_some_and(|control| !control.is_null()) {
+    if control.is_some() {
         object.insert("control_cuts_verified".into(), json!(true));
     }
-    de(value)
+    let mut verified: mm_core::engine::State = de(value)?;
+    verified.control = control.map(std::sync::Arc::new);
+    Ok(verified)
 }
 
 /// The conditional price response the public learner publishes, as sample
@@ -796,11 +806,9 @@ fn run() -> Result<()> {
         rate_limits: Default::default(),
     });
     // The control snapshot, by the production Learner path at this cut.
-    let state = verified(&state)?;
-    let mut state = state;
+    let state = verified(&state, None)?;
     let snapshot = control_snapshot(&state, now_ns, &tail, thin)?;
-    state.control = Some(std::sync::Arc::new(snapshot));
-    let state = verified(&state)?;
+    let state = verified(&state, Some(snapshot))?;
     let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
     let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
