@@ -23,10 +23,24 @@ use std::{
 
 /// Decision notes of this turn into the run log: every record and every
 /// refusal, with the chosen candidate's score and the review it is held to.
-fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
+fn emit_decision_notes(
+    runlog: &crate::runlog::RunLog,
+    session: &mut Session,
+    state: &mm_core::engine::State,
+    operating: &mut crate::operating_metrics::OperatingMetrics,
+    latency: &mut crate::runlog::Latency,
+) {
     use crate::runlog::{Category, Event as Log, Reason};
     use serde_json::json;
+    // What a note says of an empty side holds for the orders it was applied
+    // to: read them first, then the notes, in order of application.
+    let review_due = session.decision_due_since().is_some();
+    let mut observed = false;
     for note in session.take_decision_notes() {
+        if !std::mem::replace(&mut observed, true) {
+            operating.observe(state, note.now_ns, review_due, None, latency);
+        }
+        operating.note_decision(&note, latency);
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.wal_sequence).state_sequence(note.sequence);
         match &note.record {
             Some(record) => {
@@ -37,6 +51,9 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
                     "now_ns": note.now_ns,
                     "trigger": note.trigger,
                     "elapsed_ns": note.elapsed_ns,
+                    "cut_ns": note.cut_ns,
+                    "due_ns": note.due_ns,
+                    "live_scan": record.decision.live_scan,
                     "model_sha256": record.decision.model_sha256,
                     "basis_sha256": record.decision.basis_sha256,
                     "choice": record.decision.choice,
@@ -1151,6 +1168,13 @@ pub(crate) fn run_stoppable(
             .as_ref()
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
+    let mut operating =
+        crate::operating_metrics::OperatingMetrics::new(engine.state(), base_ns, &runlog);
+    // The operating status is a diagnostic copy: rebuilt once a second, as
+    // often as `status.json` is written, not at every status publication.
+    let mut operating_status: Option<(Instant, Arc<crate::operating_metrics::OperatingStatus>)> = None;
+    // Start of the previous driver tick (`Stage::DriverGap`).
+    let mut last_driver_tick: Option<Instant> = None;
     watch.observe(&runlog, engine.state(), base_ns);
     // Read-only status for operators (final design §15.7): a Core snapshot
     // written atomically at most once a second, by its own thread from the
@@ -1629,6 +1653,14 @@ pub(crate) fn run_stoppable(
                         crate::rest::TradingSendCounts::default,
                         crate::driver::Driver::trading_send_counts,
                     ),
+                    operating: match &operating_status {
+                        Some((at, status)) if at.elapsed() < crate::status_server::FILE_INTERVAL => status.clone(),
+                        _ => {
+                            let status = Arc::new(operating.status(engine.state(), &latency, &runlog));
+                            operating_status = Some((Instant::now(), status.clone()));
+                            status
+                        }
+                    },
                 };
                 crate::status_server::publish(&status_shared, now, runtime, || {
                     mm_core::status::snapshot(&engine.state(), now)
@@ -1871,7 +1903,7 @@ pub(crate) fn run_stoppable(
                                 .map(|_| ()),
                         };
                         latency.record_since(Stage::SessionApply, applying);
-                        emit_decision_notes(&runlog, &mut session);
+                        emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                         if public_alive
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
@@ -2142,6 +2174,9 @@ pub(crate) fn run_stoppable(
             }
             let no_backlog =
                 drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut;
+            // The drain ended at its record or time bound, not at an empty
+            // queue (a checkpoint ending it early says nothing of the queue).
+            let ingress_backlog = drained >= MAXIMUM_BATCH_RECORDS || drain_cut;
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
                             let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
@@ -2197,7 +2232,7 @@ pub(crate) fn run_stoppable(
             }
             if let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
-                emit_decision_notes(&runlog, &mut session);
+                emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                 reviewed?;
             }
             // Without a lifecycle nothing else gives a public source whose
@@ -2234,6 +2269,14 @@ pub(crate) fn run_stoppable(
             // loop iteration under bounded ingress; they do not wait for a quiet
             // market or an empty ingress queue.
             let ticking = Instant::now();
+            if driver.is_some() {
+                if let Some(previous) = last_driver_tick.replace(ticking) {
+                    latency.record(
+                        Stage::DriverGap,
+                        u64::try_from(ticking.duration_since(previous).as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+            }
             let tick = driver
                 .as_mut()
                 .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog))
@@ -2263,6 +2306,9 @@ pub(crate) fn run_stoppable(
             // instead of after the idle park (K7 refill).
             if matches!(&tick, Some(Ok(crate::session::Step::Sent(_)))) {
                 service_waker.wake();
+            }
+            if let Some(trace) = driver.as_mut().and_then(crate::driver::Driver::take_send_trace) {
+                operating.note_send(&trace, engine.state(), &mut latency);
             }
             if let Some(Err(reason)) = tick {
                 runlog.emit(
@@ -2307,7 +2353,21 @@ pub(crate) fn run_stoppable(
             for ns in engine.take_journal_fsync_ns() {
                 latency.record(Stage::WalCommit, ns);
             }
-            latency.flush_if_due(&runlog);
+            // Quote coverage and gap attribution (#408): the time since the
+            // last turn goes to the state that held over it.
+            let observed_ns =
+                base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            operating.observe(
+                engine.state(),
+                observed_ns,
+                session.decision_due_since().is_some(),
+                Some((ingress_backlog, dropped)),
+                &mut latency,
+            );
+            if latency.due() {
+                let window = operating.close_window(engine.state(), &runlog);
+                latency.flush(&runlog, Some(window));
+            }
             if let Some(driver) = &mut driver {
                 driver.finish_mutation_turn();
                 // A fact that arrives is never held back for the handoff.
@@ -2418,7 +2478,15 @@ pub(crate) fn run_stoppable(
     })();
     eprintln!("shutdown: finishing diagnostics, elapsed_ms={}",
         shutdown_teardown_started.elapsed().as_millis());
-    latency.flush(&runlog);
+    operating.observe(
+        engine.state(),
+        base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
+        false,
+        None,
+        &mut latency,
+    );
+    let window = operating.close_window(engine.state(), &runlog);
+    latency.flush(&runlog, Some(window));
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
     crate::runlog::exit(
         &runlog,
