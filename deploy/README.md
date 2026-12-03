@@ -169,4 +169,4 @@ mm-mkconfig.py --venue binance --symbol "$SYMBOL" --out "$INSTANCE_DIR" \
   --live-policy "$POLICY" --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
 ```
 
-策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及普通经营授权由账户负责人填写。生成器核对账户实际杠杆、逐仓和单向模式，读取账户费率和分档保证金。Trader 恢复时再核对账户、仓位和真实订单。更换交易对使用独立实例目录，并先完成原实例义务交接。
+策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及普通经营授权由账户负责人填写。由已关账实例换新实例时，用 `mm-mkpolicy.py --from-config 旧实例/config.json` 原样沿用已审的账户、资本、亏损与经营授权，只换部署身份和批准的 T、T_g；完整步骤见[新实例一次性部署清单](../docs/OPERATIONS.md#新实例一次性部署清单新实例新-wal)。生成器核对账户实际杠杆、逐仓和单向模式，读取账户费率和分档保证金。Trader 恢复时再核对账户、仓位和真实订单。更换交易对使用独立实例目录，并先完成原实例义务交接。
