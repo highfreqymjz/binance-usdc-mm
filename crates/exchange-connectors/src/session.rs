@@ -1109,6 +1109,7 @@ impl Session {
                     batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
                         command_id: raw_id,
                         outcome: ReceiptOutcome::Accepted,
+                        rejection_rule: None,
                         total: observed.total,
                         filled: observed.filled,
                         terminal: observed.terminal,
@@ -1154,6 +1155,7 @@ impl Session {
                         batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
                             command_id,
                             outcome: ReceiptOutcome::Accepted,
+                            rejection_rule: None,
                             total: observed.total,
                             filled: observed.filled,
                             terminal: observed.terminal,
@@ -1230,6 +1232,7 @@ impl Session {
                             receipt = Some(Receipt {
                                 command_id,
                                 outcome: ReceiptOutcome::AmendCancelled,
+                                rejection_rule: None,
                                 total,
                                 filled,
                                 terminal: true,

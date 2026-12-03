@@ -886,9 +886,12 @@ impl OpportunityLaw {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SolveStop {
-    /// Policy iteration reached a policy no state improves on beyond the
-    /// evaluation's own residuals.
+    /// Policy iteration finished with all scanned actions valued and no
+    /// improvement beyond the evaluation's own residuals.
     NoStateImproves,
+    /// The evaluated policy stands, but ranking against the full action
+    /// surface is unresolved because some quotes could not be valued.
+    UnresolvedQuotes,
     /// The published policy was evaluated under this cut's laws and no
     /// improvement was run (the fixed-policy evaluation of K5).
     EvaluatedOnly,
@@ -1689,6 +1692,7 @@ impl InventoryPolicy {
         // the lattice.
         let cycle_law = |cycle: &ReferenceCycle, at: usize| -> Option<ReviewLaw> {
             let mut reward = cycle.profit - request_weight * cycle.requests - capital_weight * cycle.capital_seconds;
+            reward += holding[at] * cycle.rejection_seconds;
             let mut successors = Vec::with_capacity(cycle.reach.len() + 1);
             let (mut above, mut rested) = (1.0, 0.0);
             for filled in 0..=cycle.reach.len() {
@@ -1932,6 +1936,9 @@ impl InventoryPolicy {
                         break;
                     }
                 }
+            }
+            if matches!(stopped, SolveStop::NoStateImproves) && (refused > 0 || !scan_complete) {
+                stopped = SolveStop::UnresolvedQuotes;
             }
             if stopped.by_budget() {
                 budget_stops.push("policy improvement".into());

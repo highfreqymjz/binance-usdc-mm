@@ -594,7 +594,7 @@ fn quote_value(
     } else if let Some(first) = cycle.truncated.first() {
         // Before the first node: the whole first cell is unresolved.
         let start = CycleTruncation {
-            seconds: 0.0, running: { let mut running = vec![0.0; width]; if width > 0 { running[0] = 1.0; } running },
+            seconds: 0.0, running: { let mut running = vec![0.0; width]; if width > 0 { running[0] = 1.0; } running }, unanswered_rejection: 0.0,
             ended: vec![0.0; width], profit: 0.0, requests: 1.0, capital_seconds: 0.0, holding: vec![0.0; width],
             terminal: vec![0.0; width], terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
             terminal_holding: vec![0.0; width], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,

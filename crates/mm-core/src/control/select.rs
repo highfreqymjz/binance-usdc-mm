@@ -815,7 +815,6 @@ pub(crate) fn reference_quotes(
     review: &mut kernel::InventoryReview,
     lots: i64,
     candidates: &[&Candidate],
-    post_rejection_test: &super::fill::PostRejectionTest,
     work: &mut dyn SolverWork,
 ) -> Result<Vec<super::inventory::ReferenceQuote>> {
     reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
@@ -841,7 +840,7 @@ pub(crate) fn reference_quotes(
             continue;
         };
         match review.reference_cycle(
-            &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, &fee, post_rejection_test, work,
+            &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, &fee, work,
         ) {
             Ok(cycle) => quotes.push(super::inventory::ReferenceQuote {
                 inventory_lots: lots, side, price_ticks, lots: quote_lots,
@@ -1084,6 +1083,7 @@ struct LiveScan<'a> {
     /// comes from here.
     clock: super::fill::CommandClock<'a>,
     nodes: kernel::CommandNodes,
+    refusal_tail: std::cell::OnceCell<Result<f64>>,
     contract: &'a crate::contracts::Contract,
     touch: Touch,
     inventory: i64,
@@ -1236,6 +1236,28 @@ impl LiveScan<'_> {
     /// its command sent at the cut.
     fn standing(&self, life: Life, row: usize) -> Result<super::fill::Standing> {
         self.nodes.standing(life, row)
+    }
+
+    /// Upper cost of keeping a rejected Post reserved after the review.
+    /// A concurrent order can change inventory before that receipt, so use
+    /// the funded gross bound when the margin increment is path dependent.
+    fn refusal_reserve(&self, action: &ScanAction, lots: i64, seconds: f64) -> Result<f64> {
+        if seconds == 0.0 || self.capital_weight == 0.0 {
+            return Ok(0.0);
+        }
+        let price = action.prices().fold(self.touch.mark_floor_ticks, i64::max);
+        let fixed = self.inventory.unsigned_abs();
+        let concurrent = action.concurrent.map_or(0, |(_, lots)| lots.unsigned_abs());
+        let gross = fixed + concurrent + lots.unsigned_abs();
+        let mut margin = self.capital_money(price, gross)?;
+        if concurrent == 0 {
+            margin = (margin - self.capital_money(price, fixed)?).next_up();
+        }
+        let cost = ((margin.max(0.0) * seconds).next_up() * self.capital_weight).next_up();
+        if !cost.is_finite() {
+            return Err("Unknown: Post rejection reservation cost is not finite".into());
+        }
+        Ok(cost)
     }
 
     fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
@@ -1623,7 +1645,7 @@ impl LiveScan<'_> {
             Ok(2.0 * bids * asks)
         };
         let reached = row.aggressor.zip(row.measure).and_then(|(aggressor, channel)| present.iter().position(|order|
-            order.order.side == -aggressor && order.lots > 0
+            order.slot != PENDING && order.order.side == -aggressor && order.lots > 0
                 && Self::at_or_inside(order.order.side, order.order.price, self.touch.bid_ticks, self.touch.ask_ticks))
             .map(|index| (index, channel)));
         let Some((index, channel)) = reached else {
@@ -1691,12 +1713,21 @@ impl LiveScan<'_> {
             // one to come.
             let standing = match action.target {
                 Some((_, life)) => self.standing(life, index)?,
-                None => super::fill::Standing { live: 0.0, pending: 0.0, gone: 1.0 },
+                None => super::fill::Standing { live: 0.0, pending: 0.0, gone: 1.0, rejection_pending: 0.0 },
             };
             let alive = standing.live;
             let alternate_alive = if alternate.is_some() { self.standing(Life::AmendInFlight, index)?.live } else { 0.0 };
             let pending = if alternate.is_some() { 0.0 } else { standing.pending };
-            let gone = (1.0 - alive - alternate_alive - pending).max(0.0);
+            // Both refusal branches share the market and fill value here.
+            // `refusal_reserve` prices their different remaining collateral
+            // obligations in the action comparison.
+            let no_target = if action.target.is_none() {
+                // The amend bound values only the old generation that
+                // survives. Its complement has no target or old order.
+                1.0 - alternate_alive
+            } else {
+                standing.gone + standing.rejection_pending
+            };
             let (mut shared, mut shared_read) = (hold, 0.0);
             // The branch values present at the row (each unweighted).
             let mut branches: Vec<f64> = Vec::with_capacity(4);
@@ -1707,12 +1738,12 @@ impl LiveScan<'_> {
                 shared += alternate_alive * branch;
                 shared_read += alternate_alive * self.branch_lots(row, &present, &mut cache, work)?;
             }
-            if gone > 0.0 || action.target.is_some() {
+            if no_target > 0.0 || action.target.is_some() {
                 let present: Vec<Present> = concurrent.into_iter().collect();
                 let branch = self.branch_value(row, &present, &mut cache, work)?;
                 branches.push(branch);
-                shared += gone * branch;
-                shared_read += gone * self.branch_lots(row, &present, &mut cache, work)?;
+                shared += no_target * branch;
+                shared_read += no_target * self.branch_lots(row, &present, &mut cache, work)?;
             }
             for (((total, read), spread), &target_lots) in totals.iter_mut().zip(read.iter_mut()).zip(spread.iter_mut()).zip(&lots) {
                 let (mut value, mut lots_read) = (shared, shared_read);
@@ -2145,6 +2176,7 @@ fn score_live_candidates(
         clock,
         nodes,
         fill_residual: &model.execution.fill_price_residual,
+        refusal_tail: Default::default(),
         contract: inputs.contract,
         touch: inputs.touch.clone(),
         inventory: lots,
@@ -2290,10 +2322,18 @@ fn score_live_candidates(
             return Ok(false);
         }
         let begun = std::time::Instant::now();
-        let result = scan.values(&action, work);
+        let result = (|| -> Result<_> {
+            let refusal_seconds = if action.target.is_some_and(|(_, life)| life == Life::Posted) {
+                *scan.refusal_tail.get_or_init(|| kernel::InventoryReview::post_refusal_tail_seconds(&scan.clock, &scan.rows, work))
+                    .as_ref().map_err(Clone::clone)?
+            } else {
+                0.0
+            };
+            Ok((scan.values(&action, work)?, refusal_seconds))
+        })();
         slowest = slowest.max(begun.elapsed());
         match result {
-            Ok((values, reads, spreads)) => {
+            Ok(((values, reads, spreads), refusal_seconds)) => {
                 coverage.prices_valued += 1;
                 coverage.quantities_valued += values.len() as u64;
                 let others = action.alternate.map_or(0, |(_, lots)| lots) + action.concurrent.map_or(0, |(_, lots)| lots);
@@ -2306,14 +2346,20 @@ fn score_live_candidates(
                             "across closed classes far from every boundary: no finite-horizon constant".into()));
                         continue;
                     }
-                    *best_q = best_q.max(q);
-                    if q - keep_q > 0.0 {
+                    // The advantage at the least favourable end of the
+                    // unresolved refusals' support (its reservation cost,
+                    // the infimum over the support), then judged against
+                    // the numerical error only (R3 §8).
+                    let reserve = scan.refusal_reserve(&action, target_lots, refusal_seconds)?;
+                    let advantage = q - keep_q - reserve;
+                    *best_q = best_q.max((keep_q + advantage).next_down());
+                    if advantage > 0.0 {
                         let (numerical, ranking) = pair_error(target_lots + others, reads, spread);
-                        if q - keep_q <= numerical {
+                        if advantage <= numerical {
                             unresolved += 1;
                         } else {
                             reserve_solver_items::<(f64, LiveCommand, f64, f64)>(work, 1)?;
-                            positives.push((q - keep_q, command, numerical, ranking));
+                            positives.push((advantage, command, numerical, ranking));
                         }
                     }
                 }
@@ -2547,7 +2593,7 @@ fn score_live_candidates(
     if unresolved > 0 {
         let (numerical, ranking) = scan.values.step_error(inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1));
         decision.omissions.push(("value-error".into(), format!(
-            "{unresolved} positive advantages within the numerical error (D_num {numerical:.3e}, D_rank {ranking:.3e} per adjacent value difference next to the inventory, {keep_read:.3e} differences read by the baseline): numerically indistinguishable, order nothing")));
+            "{unresolved} positive advantages (less unresolved reservation costs) within the numerical error (D_num {numerical:.3e}, D_rank {ranking:.3e} per adjacent value difference next to the inventory, {keep_read:.3e} differences read by the baseline): numerically indistinguishable, order nothing")));
     }
     // How often the winner's ordering is not proven by the ranking error
     // (it is traded on its point estimate), for the solve's log; the
@@ -2610,8 +2656,8 @@ fn score_live_candidates(
         })),
         None => (None, None),
     };
-    eprintln!("live scoring: {} advantage {advantage:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
-        candidate.label, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
+    eprintln!("live scoring: {} advantage {:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
+        candidate.label, advantage, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
         coverage.prices_uncovered, coverage.quantities_valued);
     decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
     decision.choice = Choice::Candidate(decision.evaluated.len());

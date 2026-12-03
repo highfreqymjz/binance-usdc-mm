@@ -460,6 +460,12 @@ impl ReceiptOutcome {
 pub struct Receipt {
     pub command_id: u64,
     pub outcome: ReceiptOutcome,
+    /// The connector's classified venue rule for a non-executed command,
+    /// when the response identifies one. Kept separately from the evidence
+    /// digest so models can distinguish GTX-crossing refusals from account,
+    /// filter, and transport rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_rule: Option<String>,
     /// Authoritative cumulative order evidence in quantity atoms.
     pub total: i64,
     pub filled: i64,
@@ -1736,7 +1742,11 @@ impl State {
     /// Test `PostRejectionBound::BookEventBeforeAnswer` on a real Post
     /// rejection (`PostRejectionTest`): a public book event of the
     /// instrument committed after the decision cut.
-    fn test_post_rejection(&mut self, command_id: u64, intent: &Intent) {
+    fn test_post_rejection(&mut self, command_id: u64, intent: &Intent, rejection_rule: Option<&str>) {
+        if rejection_rule != Some("binance:-5022") {
+            self.post_rejection_test.untested = self.post_rejection_test.untested.saturating_add(1);
+            return;
+        }
         let test = &mut self.post_rejection_test;
         let Some(cut_ns) = intent.decision_certificate.as_ref().map(|certificate| certificate.checked_ns) else {
             test.untested += 1;
@@ -2933,7 +2943,13 @@ impl State {
         // kept of it (per price only some sizes), which the scan and the
         // improvement value (`select::quote_surface_size`).
         let surface_inputs = self.reference_surface_inputs(inputs.clone(), model, &lattice, continuation);
-        let (surface, posts) = crate::control::select::quote_surface_size(&surface_inputs, model);
+        let rejection = crate::control::fill::post_rejection_support(&model.execution, [], None).share;
+        let bootstrap_wait = source.is_none() && rejection.lower != rejection.upper;
+        let (surface, posts) = if bootstrap_wait {
+            (0.0, 0.0)
+        } else {
+            crate::control::select::quote_surface_size(&surface_inputs, model)
+        };
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
         // The stages after the queue continuation are estimated on its first
@@ -2975,13 +2991,11 @@ impl State {
         });
         let improve = improve || warm.is_none();
         let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
-        // The candidates are not a share of the plan: every later stage reads
-        // them and they are a small O(prices × sizes) pass, so they take what
-        // they need within the solve's own deadline first, and the stages of
-        // the solve's mode share the time left. The scan and the improvement
-        // are estimated again from the posts actually kept.
-        let _ = surface;
-        let mut stages = vec![("queue continuation", queue_work), ("waiting laws", states * rows)];
+        // The scan and the improvement are estimated again from the posts
+        // actually kept.
+        // The candidates come first: every later stage reads them. Then the
+        // stages of the solve's mode.
+        let mut stages = vec![("candidates", surface), ("queue continuation", queue_work), ("waiting laws", states * rows)];
         if warm.is_some() {
             stages.extend([
                 ("evaluation", 2.0 * states * (rows + fills)),
@@ -3011,13 +3025,39 @@ impl State {
             work.time_left().map(|left| std::time::Instant::now() + left), stages, last_measures,
         )?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
-        // The candidates, on the solve's own budget. Past its deadline or its
-        // resources the solve keeps what it can still value: with a source
-        // reference, the posts of its published policy (each still judged
-        // legal at its own state below), so that policy is evaluated under
-        // this cut's laws as before; without one, no post, and every state
-        // waits (reported: `ReferenceSolveReport::budget_stops`).
-        let enumerated = self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work);
+        // The candidates within their own stage. Past it, or past the
+        // solver's resources, the solve keeps what it can still value: with
+        // a source reference, the posts of its published policy (each still
+        // judged legal at its own state below), so that policy is evaluated
+        // under this cut's laws as before; without one, no post, and every
+        // state waits.
+        let candidates_end = plan.begin("candidates", &work)?;
+        // An empty surface has nothing to enumerate and no share of time:
+        // it is enumerated on the solve's own budget. Otherwise the stage's
+        // work is a share of the same budget, charged back to it.
+        // The point regenerative solver cannot materialize a Post on an
+        // interval. Preserve the budget for publishing the initial Wait
+        // values and the queue continuation consumed by Live.
+        let enumerated = match candidates_end.filter(|_| surface > 0.0) {
+            _ if bootstrap_wait => {
+                eprintln!("inventory reference: bootstrapping Wait; point Post cycles are unvalued on rejection support {rejection:?}");
+                Ok((Vec::new(), [false; 2]))
+            }
+            Some(end) => {
+                let before = work.remaining();
+                let mut limited = ResourceLimitedWork::new(
+                    before, check_solver_resources, std::time::Instant::now(),
+                    end.saturating_duration_since(std::time::Instant::now()),
+                )?;
+                let enumerated = self.inventory_reference_candidates(surface_inputs.clone(), model, &mut limited);
+                match work.charge(before.saturating_sub(limited.remaining())) {
+                    Err(reason) if !crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                    _ => {}
+                }
+                enumerated
+            }
+            None => self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work),
+        };
         let candidates_by_budget = matches!(&enumerated, Err(reason) if crate::control::inventory::solver_resource_exhausted(reason));
         let (candidates, surface_complete_by_side) = match enumerated {
             Ok(enumerated) => enumerated,
@@ -3220,16 +3260,15 @@ impl State {
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
             review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
-        // Near a boundary the calendar is solved once on its first nodes (the
-        // doubling grid, or the source's): its cells and truncation are
-        // ranking errors (R3 §8), published and holding no order back. It is
-        // refined towards the gate's precision (`cell_target`) only when the
-        // source's ordering is not proven (`ReferenceSolveReport::
-        // improvement_wanted`), within the stage that needs it (after the
-        // scan and the materialization) and the memory admission; a
-        // refinement its stage stops is no failure (the last finished
-        // calendar stands).
-        let refine = source_solve.as_ref().filter(|solve| solve.improvement_wanted()).map(|_| cell_target);
+        // Near a boundary the calendar the values need is solved once on its
+        // first nodes (the doubling grid, or the source's), with no
+        // refinement: its cells and truncation are ranking errors (R3 §8),
+        // published and holding no order back. It is requested inside the
+        // evaluation, before the scan and the materialization, so a
+        // refinement there would take their time (the lead's condition: only
+        // after the scan, the materialization and the evaluation, with time
+        // and memory free).
+        let refine: Option<f64> = None;
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
             // Solved once (no refinement) the calendar runs on the solve's own
             // budget: the values near a boundary need it. A refinement keeps
@@ -3283,7 +3322,7 @@ impl State {
                     )? {
                         return Err("selected reference quote is not legal at its own inventory".into());
                     }
-                    return reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &[reference_posts[position]], &self.post_rejection_test, work)
+                    return reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &[reference_posts[position]], work)
                         .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
@@ -3314,7 +3353,7 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let choices = match reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &legal_quotes, &self.post_rejection_test, work) {
+                let choices = match reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &legal_quotes, work) {
                     Ok(choices) => choices,
                     // A batch of one legal quote reports that quote's refusal
                     // (`reference_quotes`): for the scan it is one refused
@@ -7532,6 +7571,9 @@ impl State {
                     || value
                         .clock_offset_ms
                         .is_some_and(|(lower, upper)| lower > upper)
+                    || value.request_started_ns.is_some_and(|start| {
+                        value.endpoint != "/fapi/v1/time" || start > value.receive_ns
+                    })
                     || value.rate_limits.iter().any(|(key, limit)| {
                         !(key.starts_with("x-mbx-used-weight-")
                             || key.starts_with("x-mbx-order-count-"))
@@ -8397,6 +8439,11 @@ impl State {
                 {
                     return Err("receipt cumulative quantity outside order total".into());
                 }
+                if receipt.rejection_rule.as_ref().is_some_and(|rule| {
+                    rule.is_empty() || receipt.outcome != ReceiptOutcome::Rejected
+                }) {
+                    return Err("rejection rule must accompany a rejected command".into());
+                }
                 let intent = self
                     .commands
                     .get(&receipt.command_id)
@@ -8630,7 +8677,7 @@ impl State {
                 item.receipt = Some(receipt.clone());
                 self.remove_pending_command(receipt.command_id);
                 if receipt.outcome == ReceiptOutcome::Rejected && matches!(intent.command.action, Action::Post { .. }) {
-                    self.test_post_rejection(receipt.command_id, &intent);
+                    self.test_post_rejection(receipt.command_id, &intent, receipt.rejection_rule.as_deref());
                 }
                 self.requests.budget.resolve(
                     &format!("core/{}", receipt.command_id),
