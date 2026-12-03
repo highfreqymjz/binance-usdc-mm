@@ -155,11 +155,17 @@ pub struct Options {
     pub origin: Instant,
     pub base_ns: u64,
     pub restart: Restart,
-    /// Connections the service resubscribes after an ingress overload. Those
-    /// resubscriptions never consume `reconnects`: each fetches its snapshot
-    /// through the broker's request budget, and the book stays invalid until
-    /// it is applied (`daemon::PUBLIC_OVERLOAD_HALT`).
+    /// Connections whose next record could not be queued (set here). The
+    /// resubscription after an overload never consumes `reconnects`: it
+    /// fetches its snapshot through the broker's request budget, and the
+    /// book stays invalid until it is applied (`daemon::PUBLIC_OVERLOAD_HALT`).
     pub overload: Restart,
+    /// Overloaded connections whose gap the service has declared (set by the
+    /// service). The worker resubscribes after an overload only then: until
+    /// the service has applied that connection's queued records there is no
+    /// room for a new subscription's, and connecting sooner would only spend
+    /// CPU and request budget on a subscription that overloads again.
+    pub declared: Restart,
     pub stop: Arc<AtomicBool>,
     /// Liveness bounds used by `run`.
     pub tuning: Tuning,
@@ -791,6 +797,7 @@ pub fn run_with_clock(
                 let planned = rotated && ready_at.is_some();
                 // Bounded by the request budget of the snapshot instead.
                 let overloaded = options.overload.requested(attempt);
+                let ended_attempt = attempt;
                 if stable {
                     unstable = 0;
                 } else if !planned && !overloaded {
@@ -807,6 +814,17 @@ pub fn run_with_clock(
                     .checked_add(1)
                     .ok_or("stream connection number overflow")?;
                 if planned {
+                    continue;
+                }
+                if overloaded {
+                    // Resubscribe once the service has declared this
+                    // connection's gap: its queued records are applied.
+                    while !options.declared.requested(ended_attempt)
+                        && elapsed() < deadline
+                        && !options.stop.load(Ordering::Relaxed)
+                    {
+                        time.wait(Duration::from_millis(100));
+                    }
                     continue;
                 }
                 // 418 stops the worker and 429 waits out the venue's cool-down.
