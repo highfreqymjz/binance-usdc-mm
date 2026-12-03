@@ -792,6 +792,34 @@ impl InventoryReview {
             // without one, the one cell (0, horizon]. Its cells that halving
             // did not shrink (a jump of the time law: a step at a fixed time)
             // stay whole.
+            // The positions whose nodes are solved: each read range reaching
+            // down by the most lots removal takes ahead of its first within
+            // the horizon (the binomial window's largest count), merged.
+            let mut solved_ranges: [Vec<(i64, i64)>; 2] = [Vec::new(), Vec::new()];
+            for (index, side) in [-1_i8, 1].into_iter().enumerate() {
+                let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(request.reads[index].len());
+                for &(first, last) in request.reads[index] {
+                    if !(1 <= first && first <= last) {
+                        return Err("invalid calendar read range".into());
+                    }
+                    let ahead = (first - 1 - own_lots).max(0);
+                    let rate = released.ahead_rate(side, ahead, level_lots[index]);
+                    let (window, _, steps) = binomial_window(ahead.unsigned_abs(), -(-rate * request.horizon).exp_m1());
+                    work.charge(steps)?;
+                    let reach = window.iter().map(|&(removed, _)| removed).max().unwrap_or(0);
+                    ranges.push(((first - i64::try_from(reach).unwrap_or(i64::MAX)).max(1), last));
+                }
+                ranges.sort_unstable();
+                let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+                for (first, last) in ranges {
+                    match merged.last_mut() {
+                        Some(held) if first <= held.1 + 1 => held.1 = held.1.max(last),
+                        _ => merged.push((first, last)),
+                    }
+                }
+                solved_ranges[index] = merged;
+            }
+            let reads = [request.reads[0].to_vec(), request.reads[1].to_vec()];
             let mut irreducible: std::collections::HashSet<u64> = std::collections::HashSet::new();
             let mut nodes: Vec<f64> = Vec::new();
             if let Some(previous) = request.previous.and_then(|calendar| calendar.0.as_ref()) {
@@ -874,7 +902,7 @@ impl InventoryReview {
                 let (pieces, resolution) = self.calendar_pieces(&nodes, work)?;
                 let attempt = std::sync::Arc::new(CalendarLaw {
                     horizon: request.horizon, need: request.need, cell_target: request.cell_target,
-                    seconds: nodes.clone(), pieces, resolution, keep_tails, running, cells: std::sync::OnceLock::new(),
+                    reads: reads.clone(), solved_ranges: solved_ranges.clone(), seconds: nodes.clone(), pieces, resolution, keep_tails, running, cells: std::sync::OnceLock::new(),
                     irreducible: std::sync::OnceLock::new(), cost: std::sync::OnceLock::new(), solved: SolvedContinuation::default(),
                 });
                 law.calendar = QueueCalendar(Some(std::sync::Arc::clone(&attempt)));
@@ -889,7 +917,7 @@ impl InventoryReview {
                 }
                 measured = Some((before.saturating_sub(work.remaining()) as f64, estimate, started.elapsed()));
                 let _ = attempt.cost.set(measured.unwrap_or_default());
-                let cells = calendar_cell_changes(&solved, request.need, work)?;
+                let cells = calendar_cell_changes(&solved, request.need, request.reads, work)?;
                 // A halved cell whose halves both moved as much as it did is
                 // a jump: it stays whole from here on.
                 for (index, &v) in nodes.iter().enumerate() {
@@ -1016,13 +1044,13 @@ impl InventoryReview {
             .ok_or("Unknown: the queue continuation has no joint law of the service quantity and its marks")?;
         // The rows carry the live measures (channel and touch outcome).
         slot.attempt(removal.position_limits);
-        let (seconds, pieces, resolution, keep_tails) = if calendar {
-            (law.calendar.seconds(), law.calendar.pieces(), law.calendar.resolution(), law.calendar.keep_tails())
+        let (seconds, pieces, resolution, keep_tails, ranges) = if calendar {
+            (law.calendar.seconds(), law.calendar.pieces(), law.calendar.resolution(), law.calendar.keep_tails(), law.calendar.solved_ranges())
         } else {
-            (&[][..], &[][..], &[][..], &[][..])
+            (&[][..], &[][..], &[][..], &[][..], [&[][..], &[][..]])
         };
         let solved = queue_continuation(
-            &law.events, law.in_flight_seconds, seconds, pieces, resolution, keep_tails,
+            &law.events, law.in_flight_seconds, seconds, pieces, resolution, keep_tails, ranges,
             &prices.branch_service, &prices.branch_impact, &prices.branch_abs_impact,
             &removal, deadline, work,
         )?;
@@ -1274,6 +1302,13 @@ pub(super) struct CalendarLaw {
     cell_target: f64,
     /// The nodes chosen (`InventoryReview::queue_service_law`).
     seconds: Vec<f64>,
+    /// Per side, the positions the cycles read (`CalendarRequest::reads`),
+    /// and those whose nodes are solved: each read reaches down by at most
+    /// the lots removal takes ahead of it within the horizon
+    /// (`binomial_window`), below which a node is its bracket from the
+    /// uncut tables.
+    reads: [Vec<(i64, i64)>; 2],
+    solved_ranges: [Vec<(i64, i64)>; 2],
     pieces: Vec<Vec<CalendarPiece>>,
     /// Per node, the mass its pieces may misplace (`calendar_pieces`).
     resolution: Vec<f64>,
@@ -1315,21 +1350,38 @@ pub(crate) struct CalendarRequest<'a> {
     /// cells' changes and jumps start this choice, so successive choices
     /// move from one another instead of starting again.
     pub previous: Option<&'a QueueCalendar>,
+    /// Per ask (0) and bid (1), the queue positions each reference cycle
+    /// reads, (first, last): the lots ahead at its Post plus one, to that
+    /// plus its lots less one. Empty: every position to `need`.
+    pub reads: [&'a [(i64, i64)]; 2],
 }
 
 /// Per cell between adjacent calendar nodes of `solved` (from node 0, the
 /// start, where every lot rests), the largest total variation between a
 /// lot's law at its two nodes (filled, ended by an improving or a receding
 /// own-side change, resting: the middles, `calendar_lot`) over the
-/// positions 1..=`need` of each side.
-fn calendar_cell_changes(solved: &QueueContinuationLaw, need: [i64; 2], work: &mut dyn SolverWork) -> Result<Vec<f64>> {
+/// positions the cycles read (`CalendarRequest::reads`; without them,
+/// 1..=`need`) of each side.
+fn calendar_cell_changes(
+    solved: &QueueContinuationLaw, need: [i64; 2], reads: [&[(i64, i64)]; 2], work: &mut dyn SolverWork,
+) -> Result<Vec<f64>> {
     let months = solved.calendar.len() - 1;
-    let positions: usize = need.iter().map(|&deepest| deepest.max(0) as usize).sum();
-    work.charge(positions.saturating_mul(months + 1).saturating_mul(CALENDAR + 8))?;
+    // The positions read: the ranges, or every one to `need`.
+    let positions: Vec<Vec<i64>> = (0..2).map(|index| if reads[index].is_empty() {
+        (1..=need[index]).collect()
+    } else {
+        let mut held: Vec<i64> = reads[index].iter().flat_map(|&(first, last)| first..=last).collect();
+        held.sort_unstable();
+        held.dedup();
+        held
+    }).collect();
+    let count: usize = positions.iter().map(Vec::len).sum();
+    work.charge(count.saturating_mul(months + 1).saturating_mul(CALENDAR + 8))?;
+    reserve_solver_items::<i64>(work, count)?;
     reserve_solver_items::<f64>(work, months)?;
     let mut changes = vec![0.0_f64; months];
-    for (side, &deepest) in solved.sides.iter().zip(&need) {
-        for x in 1..=deepest {
+    for (side, read) in solved.sides.iter().zip(&positions) {
+        for &x in read {
             let mut below = [0.0_f64; 3];
             for (cell, change) in changes.iter_mut().enumerate() {
                 let (lot, _) = calendar_lot(&side.calendar_bracket(cell + 1, x)?);
@@ -1350,7 +1402,7 @@ impl QueueCalendar {
         match (self.0.as_ref(), request) {
             (None, None) => true,
             (Some(law), Some(request)) => law.horizon == request.horizon && law.need == request.need
-                && law.cell_target == request.cell_target,
+                && law.cell_target == request.cell_target && law.reads[0] == request.reads[0] && law.reads[1] == request.reads[1],
             _ => false,
         }
     }
@@ -1369,6 +1421,13 @@ impl QueueCalendar {
         self.0.as_ref().map_or(&[], |law| law.running.as_slice())
     }
 
+    pub(super) fn solved_ranges(&self) -> [&[(i64, i64)]; 2] {
+        match self.0.as_ref() {
+            Some(law) => [law.solved_ranges[0].as_slice(), law.solved_ranges[1].as_slice()],
+            None => [&[], &[]],
+        }
+    }
+
     pub(super) fn keep_tails(&self) -> &[[f64; 2]] {
         self.0.as_ref().map_or(&[], |law| law.keep_tails.as_slice())
     }
@@ -1378,6 +1437,24 @@ impl QueueCalendar {
     /// where no calendar solve finished.
     pub fn cells(&self) -> &[f64] {
         self.0.as_ref().and_then(|law| law.cells.get()).map_or(&[], Vec::as_slice)
+    }
+
+    /// The precision reached: the largest change of a cell that halving
+    /// can still shrink (the jumps of the time law left out). None where
+    /// no calendar solve finished.
+    pub fn reached(&self) -> Option<f64> {
+        let law = self.0.as_ref()?;
+        let cells = law.cells.get()?;
+        let jumps = law.irreducible.get();
+        Some(cells.iter().zip(&law.seconds)
+            .filter(|(_, v)| !jumps.is_some_and(|jumps| jumps.contains(&v.to_bits())))
+            .map(|(&change, _)| change).fold(0.0, f64::max))
+    }
+
+    /// The total variation a cell was asked to carry
+    /// (`CalendarRequest::cell_target`); None without a calendar.
+    pub fn cell_target(&self) -> Option<f64> {
+        self.0.as_ref().map(|law| law.cell_target)
     }
 
     /// The calendar nodes, seconds after a quote's Post; empty without.
@@ -1704,7 +1781,7 @@ fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 
 /// 1 − e^{−v} by v.
 fn queue_continuation(
     rows: &[QueueEventRow], in_flight_seconds: f64, calendar: &[f64], pieces: &[Vec<CalendarPiece>], resolution: &[f64],
-    keep_tails: &[[f64; 2]],
+    keep_tails: &[[f64; 2]], calendar_ranges: [&[(i64, i64)]; 2],
     pmfs: &[ServicePmf],
     impacts: &[ServicePmf], abs_impacts: &[ServicePmf], removal: &QueueContinuationRemoval,
     deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
@@ -2041,6 +2118,11 @@ fn queue_continuation(
         let side_index = usize::from(side > 0);
         let removal_rate = removal.per_lot_rates[side_index];
         let position_limit = removal.position_limits[side_index].max(1);
+        // The positions whose calendar nodes are solved (all without
+        // ranges); elsewhere each node is its bracket from the uncut tables
+        // alone (`calendar_solve`'s caps and the Keep tail's floor).
+        let ranges = calendar_ranges[side_index];
+        let solving = |x: i64| ranges.is_empty() || ranges.iter().any(|&(first, last)| first <= x && x <= last);
         // A calendar's tables run to their positions (the solve's memory
         // admitted for them, `calendar_solve_bytes`): allocated once.
         if months > 0 {
@@ -2140,9 +2222,11 @@ fn queue_continuation(
             // whole span.
             let lowest = |group: &CalendarGroup| mixes.get(group.time_index)
                 .and_then(|mix| mix.iter().map(|&(y, _)| y).min()).unwrap_or(x);
-            let node_low: Vec<i64> = calendar_nodes.iter().map(|node| node.groups.iter().map(lowest).min().unwrap_or(x)).collect();
-            let mut node_reach: Vec<Vec<[i64; 2]>> = Vec::with_capacity(months);
-            for (index, node) in calendar_nodes.iter().enumerate() {
+            let solve_here = solving(x);
+            let solved_nodes = if solve_here { calendar_nodes.as_slice() } else { &[] };
+            let node_low: Vec<i64> = solved_nodes.iter().map(|node| node.groups.iter().map(lowest).min().unwrap_or(x)).collect();
+            let mut node_reach: Vec<Vec<[i64; 2]>> = Vec::with_capacity(solved_nodes.len());
+            for (index, node) in solved_nodes.iter().enumerate() {
                 let mut reach = vec![[x + 1; 2]; index + 2];
                 for group in &node.groups {
                     let low = lowest(group);
@@ -2152,7 +2236,7 @@ fn queue_continuation(
                 }
                 node_reach.push(reach);
             }
-            let gathered: usize = calendar_nodes.iter().flat_map(|node| node.groups.iter())
+            let gathered: usize = solved_nodes.iter().flat_map(|node| node.groups.iter())
                 .map(|group| mixes.get(group.time_index).map_or(0, Vec::len)).sum::<usize>()
                 .saturating_mul(12 * serving.len() + 6);
             let evaluated: usize = node_low.iter().zip(&node_reach).map(|(&low, reach)| {
@@ -2410,6 +2494,24 @@ fn queue_continuation(
                 if calendar_closed[g] {
                     for table in index(0, 0)..index(0, 0) + CALENDAR {
                         values[table] = beyond[table];
+                    }
+                    continue;
+                }
+                if !solve_here {
+                    // Outside the ranges: 0 below (the Keep tail's floor for
+                    // the ends' probabilities), the caps above, every table
+                    // within them whatever the node reads.
+                    let kappa = keep_tails[g - 1][side_index];
+                    let improving = (1.0 - values[FILL] - values[RECEDE]).max(0.0);
+                    let high = [values[FILL], cal[g].min(values[REST_SECONDS]), improving, values[RECEDE],
+                        rise_cap, rise_cap, recede_cap, recede_cap];
+                    let mut low = [0.0_f64; CAL_KINDS];
+                    for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
+                        low[kind] = (high[kind] - kappa).max(0.0);
+                    }
+                    for kind in 0..CAL_KINDS {
+                        values[index(0, kind)] = low[kind];
+                        values[index(1, kind)] = high[kind];
                     }
                     continue;
                 }
@@ -3662,6 +3764,13 @@ impl QueueServiceLaw {
     pub fn read_window_seconds(&self) -> Option<f64> {
         let longest = self.events.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
         self.continuation.state().0.map(|solved| longest + solved.fill_seconds.max(self.in_flight_seconds))
+    }
+
+    /// Whether the calendar stopped short of its request: no calendar solve
+    /// finished, or the precision reached (`QueueCalendar::reached`, the
+    /// jumps left out) is above the cell target. False without a calendar.
+    pub fn calendar_ended_by_budget(&self) -> bool {
+        self.calendar.cell_target().is_some_and(|target| self.calendar.reached().is_none_or(|reached| reached > target))
     }
 
     /// Whether the continuation held with the law ended where its time or
