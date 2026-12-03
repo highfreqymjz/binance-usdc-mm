@@ -421,7 +421,6 @@ impl InventoryReview {
             excitation_ticks: row.excitation_ticks,
             carried_ticks: row.carried_ticks,
             trade: row.aggressor.zip(row.channel),
-            touch_changed: row.bid_after_ticks != self.touch.bid_ticks || row.ask_after_ticks != self.touch.ask_ticks,
             shift: if row.bid_after_ticks != self.touch.bid_ticks {
                 Some((1, row.bid_after_ticks > self.touch.bid_ticks))
             } else if row.ask_after_ticks != self.touch.ask_ticks {
@@ -612,7 +611,7 @@ fn queue_continuation(
     let mut sides = Vec::with_capacity(2);
     for side in [-1_i8, 1] {
         let serves = |row: &QueueEventRow| match row.trade {
-            Some((aggressor, channel)) if aggressor == -side && !row.touch_changed => Some(channel),
+            Some((aggressor, channel)) if aggressor == -side && row.shift.is_none() => Some(channel),
             _ => None,
         };
         // An own-side change: Some(true) receding, Some(false) improving.
@@ -1133,14 +1132,12 @@ pub struct QueueEventRow {
     pub excitation_ticks: f64,
     pub carried_ticks: f64,
     /// (aggressor, channel) of a same-price aggregate trade row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub trade: Option<(i8, usize)>,
-    /// The touch after the row differs from the reference touch.
-    pub touch_changed: bool,
     /// The side whose touch changed (1 the bid, −1 the ask) and whether it
     /// improved (the bid up, the ask down). None on a row without a touch
     /// change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub shift: Option<(i8, bool)>,
 }
 
@@ -1366,7 +1363,7 @@ impl QueueServiceLaw {
             || !(self.in_flight_seconds.is_finite() && self.in_flight_seconds >= 0.0)
             || !(event_mass <= 1.0 + self.events.len() as f64 * f64::EPSILON)
             || self.events.iter().any(|row| row.trade.is_some_and(|(aggressor, _)| !matches!(aggressor, -1 | 1))
-                || row.shift.is_some_and(|(side, _)| !matches!(side, -1 | 1)) || row.shift.is_some() != row.touch_changed
+                || row.shift.is_some_and(|(side, _)| !matches!(side, -1 | 1))
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
                 || !(row.support_upper_seconds.is_finite() && row.support_upper_seconds >= row.elapsed_seconds)
@@ -1460,7 +1457,12 @@ impl InventoryReview {
         if if side > 0 { price < self.touch.bid_ticks } else { price > self.touch.ask_ticks } {
             return Err("Unknown: the published continuation policy rests no order behind its own touch".into());
         }
-        let latency = execution.confirmation_latency.as_ref().ok_or("Unknown: no point command confirmation law")?;
+        // The policy's Cancel flight needs the Cancel answer law
+        // (`ExecutionLaw::confirmation_latency`, the Cancel points). Only
+        // the mass of the receding end and the flight's seconds depend on
+        // it; W, C, F, D do not.
+        let latency = execution.confirmation_latency.as_ref()
+            .ok_or("Unknown: no Cancel answer law (ExecutionLaw::confirmation_latency) for the continuation policy's Cancel flight")?;
         let rejection = point_post_rejection(execution)
             .ok_or("Unknown: no point Post rejection law before the first own attempt")?;
         let share = execution.service_fraction_point.ok_or("Unknown: no point queue service share")?;

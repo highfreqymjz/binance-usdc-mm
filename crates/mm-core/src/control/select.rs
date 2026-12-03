@@ -142,17 +142,6 @@ pub struct Evaluated {
     /// Fill forecast from the same command branches used to compute value.
     #[serde(deserialize_with = "Option::deserialize")]
     pub command_fill_forecast: Option<FillMoments>,
-    /// Paired inventory-generator contribution in score units per second.
-    /// Whole-path execution scores remain a separate contribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inventory_jump_advantage_per_second: Option<Interval>,
-    /// The paired advantage estimate per second that ranked and admitted
-    /// this candidate, inside `score`. Absent: the midpoint of `score`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_center_per_second: Option<f64>,
-    /// Value of the target active quote versus leaving it absent, including
-    /// queue-conditioned residuals and one request but before command races.
-    pub reference_fifo_value: Option<Interval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,9 +306,9 @@ pub struct Decision {
     /// Economic snapshot identity.
     pub basis_sha256: String,
     pub evaluated: Vec<Evaluated>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub evaluated_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub omission_count: Option<usize>,
     pub baseline: usize,
     pub choice: Choice,
@@ -340,7 +329,7 @@ pub struct Decision {
     #[serde(deserialize_with = "Option::deserialize")]
     pub continuation_replacement_error_per_second: Option<f64>,
     /// Coverage of the live price × quantity scan (#407 K7).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub live_scan: Option<LiveScanCoverage>,
 }
 impl Decision {
@@ -387,8 +376,8 @@ impl Decision {
     /// cut (#407 K7): `Q(a) − Q(Keep/Wait) > 0` with the published values.
     pub(crate) fn economic_admission_matches(&self, chosen: &Evaluated) -> bool {
         let score = chosen.score;
-        let center = chosen.decision_center_per_second.unwrap_or_else(|| score.midpoint());
-        score.validate().is_ok() && center > 0.0 && score.contains(center)
+        // The live advantage is a point: both ends of `score`.
+        score.validate().is_ok() && score.lower == score.upper && score.lower > 0.0
             && self.economic_qualification == EconomicQualification::PositiveEstimatedAdvantage
     }
 
@@ -772,9 +761,6 @@ pub(crate) fn optimize_live_quotes(
             },
             value: None, score: Interval::point(0.0), elapsed_seconds, rows: 0,
             command_fill_forecast: None,
-            inventory_jump_advantage_per_second: None,
-            decision_center_per_second: None,
-            reference_fifo_value: None,
         }],
         baseline: 0, choice: Choice::Baseline, desired_state: Some(working.clone()),
         review_ns, omissions: Vec::new(), horizon_seconds: horizon,
@@ -1582,9 +1568,12 @@ fn score_live_candidates(
     // order remainder has a value: never treat it as worthless.
     let law = queue_law.filter(|law| law.market_parameters_sha256 == review.market_parameters_sha256())
         .ok_or("Unknown: no published queue service law values order remainders")?;
-    // Carried in memory from the Learner; solved once here, on the decision
-    // worker, for a law read back from the WAL or a checkpoint.
-    let published = review.queue_continuation(law, work)?;
+    // Solved by the reference on the Learner thread and carried in memory.
+    // A law read back from the WAL or a checkpoint has none: it does not
+    // apply, and nothing is solved on the decision path (K0); the next
+    // reference publication carries a solved one.
+    let published = law.continuation.get()
+        .ok_or("Unknown: the restored queue service law has no solved continuation until the next reference publication")?;
     // A resting remainder follows the Keep policy after the live review.
     // Its fills take V(q', t − τ) at their conditional mean times, which lie
     // within the policy's duration (the bound at which the mass still
@@ -1677,7 +1666,10 @@ fn score_live_candidates(
     // and an action reads V once for its inventory and twice per lot it can
     // fill. An advantage inside ε_a + ε_b orders nothing: it is recorded
     // and sends no command.
-    let value_error = 2.0 * scan.values.error() * (1.0 + 2.0 * reach as f64);
+    // ε of an action whose orders can fill `lots` lots in all.
+    let read_error = scan.values.error();
+    let value_error = |lots: i64| read_error * (1.0 + 2.0 * lots as f64);
+    let keep_error = value_error(resting_lots);
     let mut unresolved = 0usize;
     let mut positives: Vec<(f64, LiveCommand)> = Vec::new();
     let mut best_q = keep_q;
@@ -1698,10 +1690,11 @@ fn score_live_candidates(
             Ok(values) => {
                 coverage.prices_valued += 1;
                 coverage.quantities_valued += values.len() as u64;
+                let others = action.alternate.map_or(0, |(_, lots)| lots) + action.concurrent.map_or(0, |(_, lots)| lots);
                 for (q, target_lots) in values.into_iter().zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
                     *best_q = best_q.max(q);
-                    if q - keep_q > 0.0 && q - keep_q <= value_error {
+                    if q - keep_q > 0.0 && q - keep_q <= value_error(target_lots + others) + keep_error {
                         unresolved += 1;
                     } else if q - keep_q > 0.0 {
                         reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
@@ -1916,7 +1909,7 @@ fn score_live_candidates(
     }
     if unresolved > 0 {
         decision.omissions.push(("value-error".into(), format!(
-            "{unresolved} positive advantages within the published value error {value_error:.3e} order nothing")));
+            "{unresolved} positive advantages within the published value error ({read_error:.3e} per read of V) order nothing")));
     }
     let omitted = decision.omissions.len();
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1966,9 +1959,6 @@ fn score_live_candidates(
         elapsed_seconds: Interval::point(expected_seconds),
         rows: scan.rows.len(),
         command_fill_forecast: forecast,
-        inventory_jump_advantage_per_second: None,
-        decision_center_per_second: None,
-        reference_fifo_value: None,
     });
     decision.desired_state = Some(desired);
     Ok(())

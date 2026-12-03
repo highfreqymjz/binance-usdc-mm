@@ -90,6 +90,11 @@ pub struct Solution {
     pub residual: f64,
     /// Largest |P g − g| over the states.
     pub gain_residual: f64,
+    /// Estimate of the largest error of `bias` from the solve itself: the
+    /// correction one step of iterative refinement makes, the solution of
+    /// (I − P) d = residual with d = 0 at each class anchor. A residual
+    /// alone does not bound the error of an ill-conditioned system.
+    pub forward_error: f64,
     /// The closed recurrent class of each state; None for a transient state.
     pub class: Vec<Option<usize>>,
     /// The anchor state of each closed class.
@@ -317,10 +322,21 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize) -> Result<Solution> {
     }).fold(0.0, f64::max);
     let gain_residual = laws.iter().enumerate()
         .map(|(state, law)| (law.expected_successor(&gain) - gain[state]).abs()).fold(0.0, f64::max);
-    if !(residual.is_finite() && gain_residual.is_finite() && gain.iter().chain(&bias).all(|value| value.is_finite())) {
+    // One refinement step on every non-anchor state: its size estimates the
+    // forward error of the bias (the anchors hold the correction at zero).
+    let inner: Vec<usize> = (0..n).filter(|state| !anchors.contains(state)).collect();
+    let mut correction = vec![inner.iter().map(|&state| {
+        let law = laws[state];
+        law.reward + law.expected_successor(&bias) - bias[state] - gain[state] * law.seconds
+    }).collect::<Vec<f64>>()];
+    solve_subset(laws, &inner, &mut correction)?;
+    let forward_error = correction[0].iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    if !(residual.is_finite() && gain_residual.is_finite() && forward_error.is_finite()
+        && gain.iter().chain(&bias).all(|value| value.is_finite()))
+    {
         return Err("Unknown: SMDP solution is not finite".into());
     }
-    Ok(Solution { gain, bias, residual, gain_residual, class, anchors })
+    Ok(Solution { gain, bias, residual, gain_residual, forward_error, class, anchors })
 }
 
 /// The harmonic extension of one constant per closed class: that constant

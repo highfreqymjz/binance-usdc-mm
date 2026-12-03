@@ -245,7 +245,7 @@ pub struct TerminalExitScope {
     /// Set when every non-flat row is the immediate structural exit at the
     /// operating end: Funding must then be free at that end only, not up to
     /// the mandate's disposal cutoff.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub immediate_disposal_end_ns: Option<u64>,
 }
 
