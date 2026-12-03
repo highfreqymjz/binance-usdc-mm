@@ -9297,10 +9297,15 @@ impl Follower {
         // ended (or, the first time, from the first retained frame) the
         // frames up to the follower's cut are passed by their links: the
         // records adopted since that read, each read once.
-        let mut reader = match self.position {
-            Some((position, cut)) => Journal::reader_after_position_with_policy(
-                path, max_record, TailPolicy::RepairTorn, position, cut,
-            )?,
+        // A bookmark whose record was reclaimed since (the learning
+        // checkpoint may pass it while records are adopted) is not an
+        // error: the follower's own cut is still retained, so the frames up
+        // to it are read from the first retained one, as on the first read.
+        let bookmarked = self.position.and_then(|(position, cut)| {
+            Journal::reader_after_position_with_policy(path, max_record, TailPolicy::RepairTorn, position, cut).ok()
+        });
+        let mut reader = match bookmarked {
+            Some(reader) => reader,
             None => Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?,
         };
         while reader.head().0 <= self.cut.0 {
