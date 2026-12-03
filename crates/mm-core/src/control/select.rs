@@ -652,14 +652,12 @@ pub struct Decision {
     #[serde(skip)]
     pub revaluation: Option<[f64; 2]>,
 }
-/// The ordering evidence of a live winner (R3 §8): its point advantage over
+/// The ordering evidence of a live winner (R3 §8): its advantage lower bound over
 /// the baseline, the numerical error of that difference (computing the
 /// declared model: it exceeds it, or the winner would not be one) and its
 /// ranking error (the model's compression and approximations: the value
-/// steps' ranking part, the command laws' discretization and the width of
-/// an unknown Post rejection share's support). A winner whose advantage is
-/// within the two together is traded on its point estimate with its
-/// ranking not proven.
+/// steps' ranking part and command laws' discretization). The ordering can
+/// also remain unproven when search coverage is incomplete.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RankingEvidence {
@@ -730,9 +728,7 @@ impl Decision {
 
     pub(crate) fn economic_admission_matches(&self, chosen: &Evaluated) -> bool {
         let score = chosen.score;
-        // The point advantage the ranking evidence carries is positive and
-        // inside the advantage's envelope over every end of the outcome
-        // support (R3 §8: the point estimate decides).
+        // Ranking evidence carries the lower bound from the valued support.
         score.validate().is_ok()
             && self.ranking.is_some_and(|ranking| ranking.advantage > 0.0 && score.contains(ranking.advantage))
             && self.economic_qualification == EconomicQualification::PositiveEstimatedAdvantage
@@ -901,6 +897,9 @@ struct PostSide {
     complete: bool,
     /// Covered prices whose venue minimum exceeds the side's capacity.
     without_quantity: u32,
+    /// Covered ticks left unvisited when the scan ran out of resources.
+    uncovered: u32,
+    budget_ended: bool,
 }
 
 /// Visit the executable Post prices of one side with depth coverage, one
@@ -912,11 +911,11 @@ struct PostSide {
 /// outward, otherwise in tick order. The visitor returns false to end the
 /// walk; the side is then not complete.
 fn visit_post_rows(
-    inputs: &ControlInputs<'_>, model: &Model, side: i8, nearest_first: bool,
+    inputs: &ControlInputs<'_>, model: &Model, side: i8, nearest_first: bool, retain_partial: bool,
     work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(PostRow, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<PostSide> {
-    let mut result = PostSide { complete: true, without_quantity: 0 };
+    let mut result = PostSide { complete: true, without_quantity: 0, uncovered: 0, budget_ended: false };
     let Some(max_lots) = post_side_max_lots(inputs, model, side) else { return Ok(result) };
     let passive = passive_price_ticks(inputs, side);
     if passive.is_empty() {
@@ -945,7 +944,15 @@ fn visit_post_rows(
     while low <= high {
         let price = if descending { high } else { low };
         if descending { high -= 1 } else { low += 1 }
-        work.charge(1)?;
+        if let Err(reason) = work.charge(1) {
+            if !retain_partial || !solver_resource_exhausted(&reason) {
+                return Err(reason);
+            }
+            result.complete = false;
+            result.budget_ended = true;
+            result.uncovered = u32::try_from((i128::from(high) - i128::from(low) + 2).max(0)).unwrap_or(u32::MAX);
+            break;
+        }
         let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else { break };
         if max_lots < minimum {
             result.without_quantity += 1;
@@ -966,6 +973,7 @@ fn visit_post_rows(
             && inputs.lot_atoms == inputs.contract.limits.units.lot;
         if !visit(row, work)? {
             result.complete = false;
+            result.uncovered = u32::try_from((i128::from(high) - i128::from(low) + 1).max(0)).unwrap_or(u32::MAX);
             break;
         }
     }
@@ -1018,7 +1026,7 @@ fn visit_posts(
     for side in [1_i8, -1] {
         let index = usize::from(side > 0);
         if occupied[index] { continue; }
-        complete[index] = visit_post_rows(inputs, model, side, false, work, &mut |row, work| {
+        complete[index] = visit_post_rows(inputs, model, side, false, false, work, &mut |row, work| {
             for lots in row.minimum..=row.max_lots {
                 row.visit_lots(inputs, lots, work, &mut visit)?;
             }
@@ -2855,6 +2863,10 @@ enum RowCommand {
     Amend { order_id: u64, price: i64, price_atoms: i64, filled: i64, unchanged: Option<i64> },
 }
 
+/// The positive certified advantage (IEEE bits) and the row and quantity
+/// in discovery order for ties. Entries use the forecasts stored in that row.
+type RankedCommand = (u64, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>);
+
 /// A Post of fixed price and quantity on the other side.
 #[derive(Debug, Clone, Copy)]
 struct Leg {
@@ -2898,6 +2910,7 @@ impl Baseline {
 /// each end; and the follower it was valued with.
 struct RowResult {
     command: RowCommand,
+    target: SideLaw,
     lowest: i64,
     low: Vec<f64>,
     least: Vec<f64>,
@@ -2905,7 +2918,6 @@ struct RowResult {
     increment: Vec<f64>,
     numerical: Vec<f64>,
     ranking: Vec<f64>,
-    increment_numerical: Vec<f64>,
     forecasts: Vec<RowForecast>,
     follower: Option<Leg>,
     /// Some value of the row was a range over joint command states.
@@ -2951,9 +2963,8 @@ struct Search<'s, 'a> {
     /// the answer laws.
     step_error: (f64, f64),
     discretization: f64,
-    /// The largest point advantage found so far beyond its numerical error.
-    best_low: f64,
     results: Vec<RowResult>,
+    ranked: std::collections::BinaryHeap<RankedCommand>,
     coverage: LiveScanCoverage,
     /// Positive advantages within the numerical error: they order nothing.
     unresolved: usize,
@@ -3013,23 +3024,39 @@ impl Search<'_, '_> {
             return Ok(());
         }
         let begun = std::time::Instant::now();
-        let result = self.scan.value_corners(&action, self.corners, work);
+        let count = usize::try_from(i128::from(*action.lots.end()) - i128::from(*action.lots.start()) + 1)
+            .map_err(|_| "live quantity range overflow")?;
+        let rank_width = self.ranked.len().saturating_add(count);
+        let rank_steps = usize::BITS - rank_width.leading_zeros();
+        // Admit the stored result and the comparisons for inserting and
+        // consuming it while the scan still has resources.
+        let result = (|| {
+            work.charge(count.saturating_mul((rank_steps as usize).saturating_mul(2).saturating_add(1)))?;
+            reserve_solver_buffers(work, &[
+                (count.saturating_mul(10), std::mem::size_of::<f64>()),
+                (count, std::mem::size_of::<RankedCommand>()),
+                (1, std::mem::size_of::<RowResult>()),
+            ])?;
+            self.ranked.try_reserve(count).map_err(|reason| {
+                format!("Unknown: inventory solver resource admission stopped: live ranking allocation failed: {reason}")
+            })?;
+            self.results.try_reserve(1).map_err(|reason| {
+                format!("Unknown: inventory solver resource admission stopped: live row allocation failed: {reason}")
+            })?;
+            self.scan.value_corners(&action, self.corners, work)
+        })();
         self.scan.end_price_row();
         self.slowest = self.slowest.max(begun.elapsed());
         match result {
             Ok(valued) => {
                 let count = valued.first().map_or(0, |valued| valued.values.len());
-                reserve_solver_items::<f64>(work, count.saturating_mul(10))?;
                 let infinite = |value: f64| vec![value; count];
                 let (mut low, mut least_all, mut high, mut increment) =
                     (infinite(f64::INFINITY), infinite(f64::INFINITY), infinite(f64::NEG_INFINITY), infinite(f64::INFINITY));
                 let (mut numerical, mut ranking, mut increment_numerical) = (infinite(0.0), infinite(0.0), infinite(0.0));
-                // The point estimate (R3 §8) is the lower end of an unknown
-                // Post rejection share (end [0, 0]); the other ends' shortfall
-                // from it at the same inventory is a ranking error. Every
-                // inventory of the support stays at its least: an unknown
-                // order obligation is not zero (R3 §6), a fact of the cut,
-                // not the model's compression.
+                // The point end is used only for price bounds and the
+                // follower warm start. Selection requires the lower bound
+                // over the declared support, including each inventory.
                 //
                 // The joint law of two uncertain sides' command outcomes, and
                 // the lag of a following Post's decision, have no published
@@ -3059,6 +3086,7 @@ impl Search<'_, '_> {
                         let (least, greatest, added) = advantage(corner, valued, offset)?;
                         let (reads, spread) = (valued.reads[offset], valued.spread[offset]);
                         least_all[offset] = least_all[offset].min(least);
+                        increment[offset] = increment[offset].min(added);
                         high[offset] = high[offset].max(greatest);
                         let (value_error, rank_error) = self.errors(reads, spread, &keep);
                         let width = (valued.upper[offset] - valued.values[offset]) + (keep.value[1] - keep.value[0]);
@@ -3066,11 +3094,9 @@ impl Search<'_, '_> {
                         increment_numerical[offset] = increment_numerical[offset].max(self.errors(reads, spread, &without).0);
                         if corner == point_corner {
                             low[offset] = low[offset].min(least);
-                            increment[offset] = increment[offset].min(added);
                             ranking[offset] = ranking[offset].max(rank_error + width);
                         } else {
-                            let (point, _, _) = advantage(point_corner, &all[point_corner], offset)?;
-                            ranking[offset] = ranking[offset].max(rank_error + width + (point - least).max(0.0));
+                            ranking[offset] = ranking[offset].max(rank_error + width);
                         }
                     }
                 }
@@ -3095,16 +3121,17 @@ impl Search<'_, '_> {
                         increment[offset] = f64::NEG_INFINITY;
                         continue;
                     }
-                    if low[offset] > numerical[offset] {
-                        self.best_low = self.best_low.max(low[offset]);
-                    } else if low[offset] > 0.0 {
+                    let advantage = least_all[offset];
+                    if advantage.is_finite() && advantage > numerical[offset]
+                        && increment[offset] > increment_numerical[offset]
+                    {
+                        self.ranked.push((advantage.to_bits(), std::cmp::Reverse(self.results.len()), std::cmp::Reverse(offset)));
+                    } else if high[offset] > 0.0 {
                         self.unresolved += 1;
                     }
                 }
-                reserve_solver_items::<RowResult>(work, 1)?;
                 self.results.push(RowResult {
-                    command, lowest: *action.lots.start(), low, least: least_all, high, increment, numerical, ranking,
-                    increment_numerical,
+                    command, target: action.target, lowest: *action.lots.start(), low, least: least_all, high, increment, numerical, ranking,
                     joint_open: valued.iter().any(|valued| valued.values != valued.upper),
                     forecasts: valued.into_iter().map(|valued| valued.forecast).collect(),
                     follower: follower.map(|(leg, _)| leg),
@@ -3675,11 +3702,14 @@ fn score_live_candidates(
         scan: &scan, corners, inventory_base: *inventories.start(), keep: keep.clone(),
         step_error: scan.values.step_error(window.clone()),
         discretization: scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max)),
-        best_low: 0.0, results: Vec::new(),
+        results: Vec::new(), ranked: Default::default(),
         coverage: LiveScanCoverage { quantities_valued: 1, orders_in_flight, ..LiveScanCoverage::default() },
         unresolved: 0, inventories: inventories.clone(), obligated,
         slowest: std::time::Duration::ZERO, open: true,
     };
+    // The final Diff needs storage for one command at a time. Admit it
+    // before the search can use up its computation budget.
+    reserve_live_candidate_storage(work, 1)?;
 
     // The quota cost of each kind of plan (`ControlInputs::quota`) at each
     // inventory of the support, the same for every price and quantity of
@@ -3752,10 +3782,10 @@ fn score_live_candidates(
         let room = room(side).min(own_lots);
         let variable_slot = slot();
         let post = usize::from(side > 0);
-        let visited = visit_post_rows(inputs, model, side, true, work, &mut |row, work| {
+        let visited = visit_post_rows(inputs, model, side, true, true, work, &mut |row, work| {
             let maximum = row.max_lots.min(room);
             if follower.is_none() {
-                search.coverage.posts[post].prices += 1;
+                search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(1);
                 if capacity(side).is_some_and(|capacity| capacity.min(inputs.contract.limits.max_quantity / inputs.lot_atoms) > maximum) {
                     search.coverage.prices_support_capped += 1;
                 }
@@ -3775,6 +3805,11 @@ fn score_live_candidates(
             } else if maximum < row.minimum || !reaches(side, row.price) {
                 // Such a first command adds nothing to the plan without it.
                 return Ok(true);
+            }
+            if !search.open {
+                search.coverage.prices_uncovered += u32::from(follower.is_none());
+                search.coverage.posts[post].uncovered += u32::from(follower.is_none());
+                return Ok(false);
             }
             let price = row.price;
             let queue = match entry_queue(side, price) {
@@ -3809,13 +3844,21 @@ fn score_live_candidates(
                     }
                 }
             }
-            Ok(true)
+            Ok(search.open)
         })?;
+        if visited.budget_ended {
+            search.open = false;
+            search.coverage.budget_ended = true;
+            decision.omissions.push((format!("post-{side}"), "the decision budget ended during price enumeration".into()));
+        }
         if follower.is_none() {
             // Covered prices whose venue minimum exceeds the side's capacity.
             search.coverage.prices_without_quantity += visited.without_quantity;
             search.coverage.posts[post].prices += visited.without_quantity;
             search.coverage.posts[post].no_legal_quantity += visited.without_quantity;
+            search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(visited.uncovered);
+            search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(visited.uncovered);
+            search.coverage.posts[post].uncovered = search.coverage.posts[post].uncovered.saturating_add(visited.uncovered);
         }
         Ok(best)
     };
@@ -3829,8 +3872,8 @@ fn score_live_candidates(
     // back of its level (the venue requeues every Modify). Out of reach it
     // fills nothing and its remainder is cancelled at the next decision
     // (−ν_r ≤ 0), so its value is at most that of the in-flight old
-    // generation alone, with the same request: when that bound does not
-    // exceed the best value already found, no such amendment can win.
+    // generation alone, with the same request. A nonpositive bound excludes
+    // it even if every higher-ranked candidate fails the final legality check.
     for (order, scan_order) in &free {
         let passive = passive_price_ticks(inputs, order.side);
         let (true, Some(_), Some(covered), true) = (inputs.amend_allowed, capacity(order.side), covered_price_ticks(inputs, order.side, &passive),
@@ -3858,12 +3901,20 @@ fn score_live_candidates(
             // From the opposite touch outward.
             let price = if order.side > 0 { high } else { low };
             if order.side > 0 { high -= 1 } else { low += 1 }
-            if !search.open {
-                search.coverage.prices_uncovered += 1;
-                continue;
+            if search.open {
+                if let Err(reason) = work.charge(1) {
+                    if !solver_resource_exhausted(&reason) { return Err(reason); }
+                    search.open = false;
+                    search.coverage.budget_ended = true;
+                    decision.omissions.push((format!("amend-{}", order.order_id), reason));
+                }
             }
-            work.charge(1)?;
-            if !reaches(order.side, price) && bound.is_some_and(|bound| bound <= search.best_low) {
+            if !search.open {
+                let unvisited = u32::try_from((i128::from(high) - i128::from(low) + 2).max(0)).unwrap_or(u32::MAX);
+                search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(unvisited);
+                break;
+            }
+            if !reaches(order.side, price) && bound.is_some_and(|bound| bound <= 0.0) {
                 search.coverage.prices_bounded += 1;
                 continue;
             }
@@ -3938,24 +3989,11 @@ fn score_live_candidates(
     // read where the scan left them; a command the Core refuses is set
     // aside and the next best is tried. Without one the baseline stays
     // (#407 K7): no command is sent for an advantage that is not positive.
-    let Search { results, mut coverage, unresolved, step_error, .. } = search;
+    let Search { results, mut ranked, mut coverage, unresolved, step_error, .. } = search;
     let command_id = inputs.next_command_id;
-    // The admissible plans, positive at every end of the outcome support,
-    // ranked once by the advantage that holds at every end (a stable sort:
-    // among equal advantages the first valued comes first).
-    let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
-    for (index, result) in results.iter().enumerate() {
-        for (offset, &advantage) in result.low.iter().enumerate() {
-            if advantage > result.numerical[offset] && result.increment[offset] > result.increment_numerical[offset] {
-                reserve_solver_items::<(f64, usize, usize)>(work, 1)?;
-                ranked.push((advantage, index, offset));
-            }
-        }
-    }
-    work.charge(ranked.len().saturating_mul(usize::BITS as usize))?;
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut chosen = None;
-    for &(advantage, index, offset) in &ranked {
+    while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
+        let advantage = f64::from_bits(advantage);
         let result = &results[index];
         let quantity = result.lowest + offset as i64;
         let candidate = match result.command {
@@ -3969,10 +4007,8 @@ fn score_live_candidates(
                     risk_increasing: false, requests: 1,
                 })
             }
-            RowCommand::Post { row } => post_legal(&row, quantity).then(|| -> Result<Candidate> {
-                reserve_live_candidate_storage(work, 1)?;
-                Ok(post_candidate(row.side, row.price, quantity, inputs.next_order_id, command_id))
-            }).transpose()?,
+            RowCommand::Post { row } => post_legal(&row, quantity)
+                .then(|| post_candidate(row.side, row.price, quantity, inputs.next_order_id, command_id)),
             RowCommand::Amend { order_id, price, price_atoms, filled, unchanged } => {
                 let (order, _) = free.iter().find(|(order, _)| order.order_id == order_id)
                     .ok_or("amended order left the cut")?;
@@ -3994,11 +4030,6 @@ fn score_live_candidates(
             // Not a legal quantity of its row under the venue's filters.
             continue;
         };
-        if work.time_left().is_some_and(|left| left.is_zero()) {
-            coverage.budget_ended = true;
-            decision.omissions.push((candidate.label, "the decision budget ended before the command was validated".into()));
-            break;
-        }
         let legal = working.propose(inputs, &candidate).and_then(|desired| {
             check_reachable(&desired)?;
             quote_legal(&candidate.plan, review_ns)?;
@@ -4020,7 +4051,10 @@ fn score_live_candidates(
                 let ranking_error = result.ranking[offset] + 2.0 * projection_error.unwrap_or(0.0);
                 decision.ranking = Some(RankingEvidence {
                     advantage, numerical_error: result.numerical[offset], ranking_error, projection_error,
-                    ranking_unproven: advantage <= result.numerical[offset] + ranking_error,
+                    ranking_unproven: coverage.budget_ended || coverage.prices_uncovered > 0 || coverage.prices_unknown > 0
+                        || coverage.prices_support_capped > 0 || coverage.cross_class_skipped > 0
+                        || coverage.pair_quantities_valued < coverage.pair_quantities_domain
+                        || advantage <= result.numerical[offset] + ranking_error,
                 });
                 break;
             }
@@ -4035,7 +4069,7 @@ fn score_live_candidates(
     }
     if unresolved > 0 {
         decision.omissions.push(("value-error".into(), format!(
-            "{unresolved} positive advantages within the numerical error (D_num {:.3e}, D_rank {:.3e} per adjacent value difference over the decision's value window): numerically indistinguishable, order nothing",
+            "{unresolved} candidates with possible positive advantage lack a positive lower bound after numerical error (D_num {:.3e}, D_rank {:.3e} per adjacent value difference over the decision's value window)",
             step_error.0, step_error.1)));
     }
     // How often the winner's ordering is not proven by the ranking error
@@ -4114,26 +4148,21 @@ fn score_live_candidates(
     // The winner's label (#409 M4): its target side as valued, with the
     // resting order on the other side of the step.
     let quantity = result.lowest + offset as i64;
-    let labelled = match result.command {
-        RowCommand::Cancel { order_id } => free.iter().find(|(order, _)| order.order_id == order_id).map(|(order, scan_order)| (
-            Some(order_id), SideLaw::One(generation(*scan_order, order.remaining_lots, Life::Cancelling)), order.remaining_lots,
-            other_order(order_id, order.side))),
-        RowCommand::Post { row } => Some((None, SideLaw::One(generation(
-            ScanOrder { side: row.side, price: row.price, queue: entry_queue(row.side, row.price)?, age: 0.0 }, quantity, Life::Posted)),
-            quantity, other_order(0, row.side))),
-        RowCommand::Amend { order_id, price, .. } => free.iter().find(|(order, _)| order.order_id == order_id).map(|(order, scan_order)| -> Result<_> {
-            Ok((Some(order_id), SideLaw::Amend {
-                new: generation(ScanOrder { side: order.side, price, queue: entry_queue(order.side, price)?, age: 0.0 }, quantity, Life::Amended),
-                old: generation(*scan_order, order.remaining_lots, Life::AmendInFlight),
-            }, quantity, other_order(order_id, order.side)))
-        }).transpose()?,
-    };
-    let forecast_label = match labelled {
-        Some((order_id, target, lots, other)) => scan.forecast_label(order_id, &target, lots, other, work).unwrap_or_else(|reason| {
-            decision.omissions.push(("forecast-label".into(), reason));
-            None
-        }),
-        None => None,
+    let forecast_label = if coverage.budget_ended {
+        decision.omissions.push(("forecast-label".into(), "the decision budget ended before optional calibration labelling".into()));
+        None
+    } else {
+        let order_id = match result.command {
+            RowCommand::Cancel { order_id } | RowCommand::Amend { order_id, .. } => Some(order_id),
+            RowCommand::Post { .. } => None,
+        };
+        result.target.variable().and_then(|generation| {
+            let other = other_order(order_id.unwrap_or(0), generation.order.side);
+            scan.forecast_label(order_id, &result.target, quantity, other, work).unwrap_or_else(|reason| {
+                decision.omissions.push(("forecast-label".into(), reason));
+                None
+            })
+        })
     };
     decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
     decision.choice = Choice::Candidate(decision.evaluated.len());
