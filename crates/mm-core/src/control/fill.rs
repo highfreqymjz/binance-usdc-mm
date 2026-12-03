@@ -234,11 +234,6 @@ impl<'a> CommandClock<'a> {
         self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
     }
 
-    /// The share of Posts the venue accepts: one less the rejection share.
-    pub(super) fn accepted(&self) -> Result<f64> {
-        Ok(1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?)
-    }
-
     /// The steps of the Cancel and Amend answer laws: an order whose
     /// command is in flight stays exposed to one of them (#407 K6).
     pub(super) fn in_flight_knots(&self) -> Result<Vec<f64>> {
@@ -359,10 +354,11 @@ impl<'a> CommandClock<'a> {
     /// yet in the book (`reference_cycle` starts its cycle at the Post):
     /// (E[min(s_P, v); accepted], the last retained answer time of an
     /// accepted Post, the accepted share with no answer by then), from the
-    /// Post answer law. Unknown without it.
-    pub(super) fn post_delay(&self, v: f64) -> Result<(f64, f64, f64)> {
+    /// Post answer law, with `accepted` the share the venue accepts (the
+    /// lower end of the rejection support, `post_rejection_support`).
+    /// Unknown without it.
+    pub(super) fn post_delay(&self, v: f64, accepted: f64) -> Result<(f64, f64, f64)> {
         let law = self.law()?;
-        let accepted = self.accepted()?;
         let points = &law.operations[0];
         let last = points.last().map_or(0.0, |point| point.seconds);
         let (mut integral, mut from, mut answered) = (0.0, 0.0, 0.0);
@@ -380,10 +376,9 @@ impl<'a> CommandClock<'a> {
 
     /// The accepted Posts' answer law: (time, mass) of each step of the
     /// share answered (over all attempts), and the accepted share never
-    /// answered.
-    pub(super) fn post_answers(&self) -> Result<(Vec<(f64, f64)>, f64)> {
+    /// answered, with `accepted` as in `post_delay`.
+    pub(super) fn post_answers(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
         let law = self.law()?;
-        let accepted = self.accepted()?;
         let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
         for point in &law.operations[0] {
             let now = point.point.min(accepted);

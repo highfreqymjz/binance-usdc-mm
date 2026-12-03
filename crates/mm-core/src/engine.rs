@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 168;
+pub const STATE_VERSION: u32 = 169;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -3105,7 +3105,7 @@ impl State {
                     )? {
                         return Err("selected reference quote is not legal at its own inventory".into());
                     }
-                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], work)
+                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], &self.post_rejection_test, work)
                         .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
@@ -3136,7 +3136,7 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let choices = match reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, work) {
+                let choices = match reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, &self.post_rejection_test, work) {
                     Ok(choices) => choices,
                     // A batch of one legal quote reports that quote's refusal
                     // (`reference_quotes`): for the scan it is one refused

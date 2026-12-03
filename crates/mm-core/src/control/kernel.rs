@@ -1113,7 +1113,7 @@ impl InventoryReview {
             return Ok(total);
         }
         let rows = self.rows.len();
-        let posts = clock.post_answers()?.0.len();
+        let posts = clock.post_answers(1.0)?.0.len();
         total += ((posts + months) * rows * (2 * KRONROD_NODES.len())) as f64;
         total += (months * (months + 1)) as f64 * ((count + 2) * (count + 2) * 4) as f64;
         let flight_work = ((knots.len() + windows + 2) * 3 * ((count + 2) * 8 + search)) as f64;
@@ -4012,7 +4012,8 @@ impl InventoryReview {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_cycle(
         &mut self, execution: &ExecutionLaw, contract: &crate::contracts::Contract, side: i8, price: i64, lots: i64,
-        ahead: i64, origin: i64, fee: &super::reward::MakerFee, work: &mut dyn SolverWork,
+        ahead: i64, origin: i64, fee: &super::reward::MakerFee, post_rejection_test: &super::fill::PostRejectionTest,
+        work: &mut dyn SolverWork,
     ) -> Result<ReferenceCycle> {
         let count = usize::try_from(lots).ok().filter(|&count| count > 0).ok_or("reference cycle has no quantity")?;
         if if side > 0 { price < self.touch.bid_ticks } else { price > self.touch.ask_ticks } {
@@ -4025,12 +4026,20 @@ impl InventoryReview {
         // One source for every command law (`fill::CommandClock`), the
         // same the live scan reads.
         let clock = super::fill::CommandClock::of(execution);
-        // The Post rejection share: a point, or before the Post's first own
-        // answer its support [0, ρ̄] (#409 C8), valued at its 0 end with ρ̄
-        // moved into the truncation error (`truncated_cycle` 5). The
-        // support and the accepted clock at that end come with the command
-        // law's cold start (#638, #639); without them it is Unknown.
-        let (accepted, rejection_bound) = (clock.accepted()?, 0.0);
+        // The Post rejection share (`fill::post_rejection_support`): a point,
+        // or before the Post's first own answer its support [0, ρ̄] from the
+        // review's rows, tested on every real rejection (#409 C8; [0, 1]
+        // once refuted). The cycle is valued at the support's lower end and
+        // its width moves into the truncation error (`truncated_cycle` 5).
+        let rows = self.live_point_rows(work)?;
+        work.charge(rows.len())?;
+        let support = super::fill::post_rejection_support(
+            execution, rows.iter().map(|row| (row.probability, row.support_lower_seconds)), post_rejection_test,
+        );
+        if !(0.0 <= support.share.lower && support.share.lower <= support.share.upper && support.share.upper <= 1.0) {
+            return Err("Unknown: the Post rejection support is not a share".into());
+        }
+        let (accepted, rejection_bound) = (1.0 - support.share.lower, support.share.upper - support.share.lower);
         // A new Post joins the back of its level: the lots ahead are the
         // others' displayed lots there, a point (final design §6); the
         // continuation's removal moves it up from there.
@@ -4115,7 +4124,7 @@ impl InventoryReview {
             let mut touch = |seconds: f64, work: &mut dyn SolverWork| -> Result<f64> {
                 Ok((self.first_touch(side, seconds, work)? + removal_per_second * seconds).min(1.0))
             };
-            let (answers, never) = clock.post_answers()?;
+            let (answers, never) = clock.post_answers(live)?;
             let mut steps = Vec::with_capacity(answers.len());
             for (seconds, mass) in answers {
                 steps.push((seconds, mass, touch(seconds, work)?));
@@ -4763,7 +4772,7 @@ fn truncated_cycle(
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
         error.money = 2.0 * state_money * error.mass + mark_money;
-        error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v)?.0;
+        error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v, live)?.0;
         // (7) And no sum exceeds what the quantities themselves allow: the
         // true holding to v at most v and the terminal flight's at most its
         // seconds (`terminal_order_seconds`); the true money of either part
