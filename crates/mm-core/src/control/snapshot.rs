@@ -12,7 +12,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 55;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 56;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -478,7 +478,20 @@ impl LocalContinuation {
     /// The conditional price response published with the Official Mark
     /// evidence (K1); None: the point rows have no price law.
     pub fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
+        self.official_mark_risk.as_ref().filter(|evidence| evidence.price_response_unavailable.is_none())
+            .and_then(|evidence| evidence.price_response.as_ref())
+    }
+
+    /// The published response whether or not it applies to valuation: what
+    /// the prospective score keeps scoring.
+    pub fn scored_price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
         self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
+    }
+
+    /// Why the continuation carries no price response, when it has none
+    /// (for the Unknown text of a decision and the status page).
+    pub fn price_response_unavailable(&self) -> Option<&str> {
+        self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response_unavailable.as_deref())
     }
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {

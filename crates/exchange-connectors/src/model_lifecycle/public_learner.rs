@@ -22,7 +22,7 @@ const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 20;
+const CANDIDATE_VERSION: u32 = 21;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -583,8 +583,13 @@ impl PublicState {
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
             self.official_mark.interrupt_trades();
         }
+        // The trade stream's own learned forgetting rate (1/s), when an
+        // online estimator of it is running.
+        let forgetting_rate = self.checkpoint_candidates().find_map(|(_, filter)| {
+            filter?.stats.estimator.as_ref()?.forgetting.as_ref().map(|forgetting| forgetting.rate)
+        });
         if coverage_open {
-            self.official_mark.observe_trades(batch);
+            self.official_mark.observe_trades(batch, forgetting_rate);
         }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
@@ -592,7 +597,7 @@ impl PublicState {
             } else {
                 Err("Official-Mark public conditioning coverage is closed".into())
             };
-            self.official_mark.consume(batch, mark_coordinates, policy)?;
+            self.official_mark.consume(batch, mark_coordinates, policy, forgetting_rate)?;
         } else if coverage_open {
             self.official_mark.expire_preceding_receipt(
                 batch.record_sequence, receive_ns, policy.maximum_market_age_ns,
