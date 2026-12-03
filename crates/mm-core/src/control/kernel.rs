@@ -612,12 +612,20 @@ impl InventoryReview {
     /// the reference so the live decision only reads it: the aggregate-trade
     /// rows that can serve a resting order, with their point probability,
     /// point time and point Official Mark change, the review's expected
-    /// point duration, and the queue continuation of a resting order on
-    /// each side solved on these rows (`queue_continuation`).
+    /// point duration, every row as the queue continuation reads it, and
+    /// that continuation solved here (on the Learner thread) and carried in
+    /// memory only.
     pub(crate) fn queue_service_law(&self, work: &mut dyn SolverWork) -> Result<QueueServiceLaw> {
         let rows = self.live_point_rows(work)?;
         let expected_seconds = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
-        let continuation = queue_continuation(&rows, &self.touch, &self.kernel.quantity_laws, work)?;
+        let events = rows.iter().map(|row| QueueEventRow {
+            probability: row.probability,
+            elapsed_seconds: row.elapsed_seconds,
+            support_upper_seconds: row.support_upper_seconds,
+            mark_change_ticks: row.mark_change_ticks,
+            trade: row.aggressor.zip(row.channel),
+            touch_changed: row.bid_after_ticks != self.touch.bid_ticks || row.ask_after_ticks != self.touch.ask_ticks,
+        }).collect();
         let law = QueueServiceLaw {
             market_parameters_sha256: self.market_parameters_sha256.clone(),
             expected_seconds,
@@ -628,10 +636,45 @@ impl InventoryReview {
                 channel: row.channel?,
                 mark_change_ticks: row.mark_change_ticks,
             })).collect(),
-            continuation: Some(continuation),
+            events,
+            continuation: SolvedContinuation::default(),
         };
         law.validate()?;
+        self.queue_continuation(&law, work)?;
         Ok(law)
+    }
+
+    /// The queue continuation of `law` (#407 K6): the one it carries, or
+    /// solved now from its rows and this review's quantity laws, which must
+    /// be the law's market law, and kept with it. The solve is deterministic
+    /// in those inputs. Callers: the Learner thread when it publishes the
+    /// law, and the live decision on the decision worker when a law read
+    /// back from the WAL or a checkpoint lacks it.
+    pub(crate) fn queue_continuation(
+        &self, law: &QueueServiceLaw, work: &mut dyn SolverWork,
+    ) -> Result<std::sync::Arc<QueueContinuationLaw>> {
+        if let Some(solved) = law.continuation.get() {
+            return Ok(solved);
+        }
+        if law.market_parameters_sha256 != self.market_parameters_sha256 {
+            return Err("Unknown: queue service law belongs to another market law".into());
+        }
+        if law.events.is_empty() {
+            return Err("Unknown: the published queue service law lacks the rows of its queue continuation".into());
+        }
+        let started = std::time::Instant::now();
+        let budget = work.remaining();
+        let solved = queue_continuation(&law.events, &self.kernel.quantity_laws, work)?;
+        let charged = budget.saturating_sub(work.remaining());
+        static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        if now_seconds.saturating_sub(LAST_LOG_SECONDS.load(std::sync::atomic::Ordering::Relaxed)) >= 60 {
+            LAST_LOG_SECONDS.store(now_seconds, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("queue continuation: positions ask {} bid {}, duration {:.3} s, P(touch change) {:.6} per event, solve {:.2} ms, work {charged}",
+                solved.sides[0].positions, solved.sides[1].positions, solved.duration_seconds,
+                solved.touch_change_probability, started.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(law.continuation.install(std::sync::Arc::new(solved)))
     }
 
     /// The point quantity law of each aggregate-trade channel of this
@@ -654,7 +697,7 @@ impl InventoryReview {
 /// Every other row (the other side's trades, nothing by the review horizon)
 /// leaves the order where it is. The law publishes no cancellation of the
 /// queue ahead beyond what the point queue position already removes
-/// (`ExecutionLaw::service_fraction_point`), so none is added here.
+/// (`ExecutionLaw::service_share_point`), so none is added here.
 ///
 /// Lot j of an order whose ⌈queue ahead⌉ is a fills at the first event that
 /// brings the served volume to x = a + j, and lots fill in queue order, so
@@ -679,11 +722,10 @@ impl InventoryReview {
 /// probability (1 − P(touch change))^N ≤ ε (binary64), and no event lasts
 /// longer than its row's time support.
 fn queue_continuation(
-    rows: &[LivePointRow], touch: &Touch, quantity_laws: &[AggregateQuantityLaw], work: &mut dyn SolverWork,
+    rows: &[QueueEventRow], quantity_laws: &[AggregateQuantityLaw], work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
     work.charge(rows.len().saturating_mul(3))?;
-    let moved = |row: &LivePointRow| row.bid_after_ticks != touch.bid_ticks || row.ask_after_ticks != touch.ask_ticks;
-    let terminal: f64 = rows.iter().filter(|row| moved(row)).map(|row| row.probability).sum();
+    let terminal: f64 = rows.iter().filter(|row| row.touch_changed).map(|row| row.probability).sum();
     if !(terminal.is_finite() && terminal > 0.0) {
         return Err("Unknown: the queue service law has no touch change that ends a resting order".into());
     }
@@ -698,9 +740,9 @@ fn queue_continuation(
         // (channel, mass, mass × mark change, mass × time) of the serving rows.
         let mut channels: Vec<(usize, f64, f64, f64)> = Vec::new();
         let (mut idle_mark, mut idle_seconds) = (0.0, 0.0);
-        for row in rows.iter().filter(|row| !moved(row)) {
-            match (row.aggressor, row.channel) {
-                (Some(aggressor), Some(channel)) if aggressor == -side => {
+        for row in rows.iter().filter(|row| !row.touch_changed) {
+            match row.trade {
+                Some((aggressor, channel)) if aggressor == -side => {
                     if channel >= quantity_laws.len() {
                         return Err("queue service channel outside the market law".into());
                     }
@@ -726,10 +768,6 @@ fn queue_continuation(
             let ratio = pmfs[channel].ratio();
             [Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, beyond_rest)]
         }).collect();
-        let mut table = QueueContinuation {
-            fill: Vec::new(), mark_change_ticks: Vec::new(), fill_seconds: Vec::new(), rest_seconds: Vec::new(),
-            rest_seconds_beyond: beyond_rest,
-        };
         let per_position = channels.iter().map(|&(channel, ..)| pmfs[channel].work()).sum::<usize>()
             .saturating_mul(4).saturating_add(4);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
@@ -737,7 +775,7 @@ fn queue_continuation(
         loop {
             x = x.checked_add(1).ok_or("queue continuation position overflow")?;
             work.charge(per_position)?;
-            reserve_solver_items::<f64>(work, 4usize.saturating_add(series.len().saturating_mul(12)))?;
+            reserve_solver_items::<f64>(work, series.len().saturating_mul(12))?;
             let (mut fill, mut mark, mut seconds, mut rest) = (0.0, 0.0, 0.0, resting_seconds);
             for (&(channel, mass, mass_mark, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
                 let pmf = &pmfs[channel];
@@ -760,10 +798,6 @@ fn queue_continuation(
                 f.push(seconds);
                 d.push(rest);
             }
-            table.fill.push(fill);
-            table.mark_change_ticks.push(mark);
-            table.fill_seconds.push(seconds);
-            table.rest_seconds.push(rest);
             mark_scale = mark_scale.max(mark.abs());
             time_scale = time_scale.max(seconds);
             if fill > 0.0 {
@@ -776,15 +810,23 @@ fn queue_continuation(
                 break;
             }
         }
-        sides.push(table);
+        let positions = usize::try_from(x).map_err(|_| "queue continuation position overflow")?;
+        // Held with the snapshot: release the growth slack.
+        for series in series.iter_mut().flatten() {
+            series.shrink();
+        }
+        sides.push(QueueContinuation {
+            channels: channels.iter().map(|entry| entry.0).zip(series).collect(),
+            positions,
+            rest_seconds_beyond: beyond_rest,
+        });
     }
     let [ask, bid]: [QueueContinuation; 2] = sides.try_into().map_err(|_| "queue continuation lost a side")?;
-    let law = QueueContinuationLaw {
-        sides: [ask, bid],
-        duration_seconds: (events * longest_event).max(longest_fill),
-    };
-    law.validate()?;
-    Ok(law)
+    let duration_seconds = (events * longest_event).max(longest_fill);
+    if !(duration_seconds.is_finite() && duration_seconds > 0.0 && beyond_rest.is_finite()) {
+        return Err("Unknown: queue continuation duration is not finite".into());
+    }
+    Ok(QueueContinuationLaw { sides: [ask, bid], duration_seconds, touch_change_probability: terminal })
 }
 
 /// The point probability mass of one aggregate trade's quantity S ≥ 1 in
@@ -864,6 +906,21 @@ impl Series {
         self.values.len() as i64
     }
 
+    pub(super) fn shrink(&mut self) {
+        self.values.shrink_to_fit();
+        self.prefix.shrink_to_fit();
+        self.geometric.shrink_to_fit();
+    }
+
+    /// f(x): the held entry, `beyond` past the last one.
+    pub(super) fn value(&self, x: i64) -> f64 {
+        match usize::try_from(x - 1).ok().and_then(|index| self.values.get(index)) {
+            Some(&value) => value,
+            None if x >= 1 => self.beyond,
+            None => 0.0,
+        }
+    }
+
     fn prefix_at(&self, y: i64) -> f64 {
         let held = self.len();
         if y <= 0 {
@@ -933,6 +990,13 @@ pub(super) struct LivePointRow {
 /// through one more review of the serving rows at its command survival.
 /// Each serving row's fill of lot k is P(S ≥ ⌈a⌉ + k) of the row's
 /// aggregate quantity law over the point queue ahead a.
+///
+/// The continuation is a function of `events` and the quantity laws of the
+/// market law `market_parameters_sha256`, both published, so it is never
+/// serialized: the reference solves it where it builds the law (the
+/// Learner thread) and carries it in memory with the snapshot; a law read
+/// back from the WAL or a checkpoint solves it again, deterministically,
+/// on the decision worker (`InventoryReview::queue_continuation`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueServiceLaw {
@@ -941,85 +1005,110 @@ pub struct QueueServiceLaw {
     /// Point expected duration of the whole review, seconds.
     pub expected_seconds: f64,
     pub rows: Vec<QueueServiceRow>,
-    /// The queue continuation solved on this review. Absent in snapshots
-    /// published before it existed: such a law values no resting remainder.
+    /// Every positive-mass row of the review, as the queue continuation
+    /// reads it. Empty in snapshots published before it existed: such a
+    /// law values no resting remainder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<QueueEventRow>,
+    #[serde(skip)]
+    pub continuation: SolvedContinuation,
+}
+
+/// One row of the review as the queue continuation reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueEventRow {
+    /// Point probability, normalized over the review's rows.
+    pub probability: f64,
+    pub elapsed_seconds: f64,
+    /// Upper end of the row's time support, seconds.
+    pub support_upper_seconds: f64,
+    pub mark_change_ticks: f64,
+    /// (aggressor, channel) of a same-price aggregate trade row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuation: Option<QueueContinuationLaw>,
+    pub trade: Option<(i8, usize)>,
+    /// The touch after the row differs from the reference touch.
+    pub touch_changed: bool,
+}
+
+/// The queue continuation solved on a `QueueServiceLaw`, held in memory
+/// only. It is derived from the law's serialized fields, so two laws equal
+/// in those fields are equal: it takes no part in equality, serialization
+/// or fingerprints.
+#[derive(Clone, Default)]
+pub struct SolvedContinuation(std::sync::OnceLock<std::sync::Arc<QueueContinuationLaw>>);
+
+impl SolvedContinuation {
+    pub(super) fn get(&self) -> Option<std::sync::Arc<QueueContinuationLaw>> {
+        self.0.get().cloned()
+    }
+
+    /// Keep the first solution: every solution of one law is the same.
+    pub(super) fn install(&self, law: std::sync::Arc<QueueContinuationLaw>) -> std::sync::Arc<QueueContinuationLaw> {
+        match self.0.set(std::sync::Arc::clone(&law)) {
+            Ok(()) => law,
+            Err(_) => self.0.get().cloned().unwrap_or(law),
+        }
+    }
+}
+
+impl PartialEq for SolvedContinuation {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for SolvedContinuation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.get() {
+            Some(law) => write!(formatter, "SolvedContinuation({}, {} positions)",
+                law.sides[0].positions, law.sides[1].positions),
+            None => formatter.write_str("SolvedContinuation(absent)"),
+        }
+    }
 }
 
 /// The queue continuation of a resting order on each side
 /// (`queue_continuation`): per queue position x = ⌈a⌉ + j of its lot j.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct QueueContinuationLaw {
     /// Index 0: an ask (served by buy aggressors); 1: a bid.
-    pub sides: [QueueContinuation; 2],
+    pub(super) sides: [QueueContinuation; 2],
     /// Bound on the policy's length from its start, seconds: it covers every
     /// conditional mean fill time and, but for binary64 precision, the
     /// time at which the order is cancelled.
     pub duration_seconds: f64,
+    /// Point probability that one service event changes the touch.
+    pub touch_change_probability: f64,
 }
 
-/// One side of a `QueueContinuationLaw`; entry i holds position x = i + 1.
-/// Past the last entry, `fill`, `mark_change_ticks` and `fill_seconds` are 0
-/// and `rest_seconds` is `rest_seconds_beyond`, to binary64 precision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueueContinuation {
-    /// W(x): probability that the lot fills.
-    pub fill: Vec<f64>,
-    /// C(x): E[Official Mark change from the start to its fill; filled], ticks.
-    pub mark_change_ticks: Vec<f64>,
-    /// F(x): E[seconds from the start to its fill; filled].
-    pub fill_seconds: Vec<f64>,
-    /// D(x): expected seconds the lot rests.
-    pub rest_seconds: Vec<f64>,
-    pub rest_seconds_beyond: f64,
+/// One side of a `QueueContinuationLaw`: (W, C, F, D) at positions
+/// x = 1..=`positions` as `Series` carrying the geometric ratio of each
+/// channel that serves the side, so a convolution with that channel's
+/// quantity law costs one term per bin. Past the last position W, C and F
+/// are 0 and D is `rest_seconds_beyond`, to binary64 precision.
+#[derive(Debug)]
+pub(super) struct QueueContinuation {
+    channels: Vec<(usize, [Series; 4])>,
+    pub(super) positions: usize,
+    rest_seconds_beyond: f64,
 }
 
 impl QueueContinuation {
-    /// (W, C, F, D) at position x ≥ 1.
+    /// (W, C, F, D) at position x ≥ 1: W the probability that the lot
+    /// fills, C E[Official Mark change from the start to its fill; filled]
+    /// in ticks, F E[seconds to its fill; filled], D its expected resting
+    /// seconds. Past the solved positions, the below-precision limit.
     pub(super) fn at(&self, x: i64) -> (f64, f64, f64, f64) {
-        match usize::try_from(x - 1).ok().filter(|&index| index < self.fill.len()) {
-            Some(index) => (self.fill[index], self.mark_change_ticks[index], self.fill_seconds[index], self.rest_seconds[index]),
+        match self.channels.first() {
+            Some((_, [w, c, f, d])) => (w.value(x), c.value(x), f.value(x), d.value(x)),
             None => (0.0, 0.0, 0.0, self.rest_seconds_beyond),
         }
     }
 
-    /// The table as `Series` carrying the geometric ratio of a quantity
-    /// law, in the order (W, C, F, D).
-    pub(super) fn series(&self, ratio: f64) -> [Series; 4] {
-        let build = |values: &[f64], beyond: f64| {
-            let mut series = Series::new(ratio, beyond);
-            for &value in values {
-                series.push(value);
-            }
-            series
-        };
-        [build(&self.fill, 0.0), build(&self.mark_change_ticks, 0.0), build(&self.fill_seconds, 0.0),
-            build(&self.rest_seconds, self.rest_seconds_beyond)]
-    }
-
-    fn validate(&self) -> Result<()> {
-        let count = self.fill.len();
-        if self.mark_change_ticks.len() != count || self.fill_seconds.len() != count || self.rest_seconds.len() != count
-            || self.fill.iter().any(|fill| !(fill.is_finite() && (0.0..=1.0).contains(fill)))
-            || self.mark_change_ticks.iter().any(|mark| !mark.is_finite())
-            || self.fill_seconds.iter().chain(&self.rest_seconds).chain([&self.rest_seconds_beyond])
-                .any(|seconds| !(seconds.is_finite() && *seconds >= 0.0))
-        {
-            return Err("invalid queue continuation".into());
-        }
-        Ok(())
-    }
-}
-
-impl QueueContinuationLaw {
-    pub fn validate(&self) -> Result<()> {
-        if !(self.duration_seconds.is_finite() && self.duration_seconds > 0.0) {
-            return Err("invalid queue continuation duration".into());
-        }
-        self.sides.iter().try_for_each(QueueContinuation::validate)
+    /// The table's series at the geometric ratio of `channel`.
+    pub(super) fn series(&self, channel: usize) -> Option<&[Series; 4]> {
+        self.channels.iter().find(|(serving, _)| *serving == channel).map(|(_, series)| series)
     }
 }
 
@@ -1038,6 +1127,7 @@ pub struct QueueServiceRow {
 impl QueueServiceLaw {
     pub fn validate(&self) -> Result<()> {
         let mass: f64 = self.rows.iter().map(|row| row.probability).sum();
+        let event_mass: f64 = self.events.iter().map(|row| row.probability).sum();
         if !super::model::is_sha256(&self.market_parameters_sha256)
             || !(self.expected_seconds.is_finite() && self.expected_seconds > 0.0)
             || !(mass <= 1.0 + self.rows.len() as f64 * f64::EPSILON)
@@ -1045,10 +1135,16 @@ impl QueueServiceLaw {
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
                 || !row.mark_change_ticks.is_finite())
+            || !(event_mass <= 1.0 + self.events.len() as f64 * f64::EPSILON)
+            || self.events.iter().any(|row| row.trade.is_some_and(|(aggressor, _)| !matches!(aggressor, -1 | 1))
+                || !(row.probability.is_finite() && row.probability >= 0.0)
+                || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
+                || !(row.support_upper_seconds.is_finite() && row.support_upper_seconds >= row.elapsed_seconds)
+                || !row.mark_change_ticks.is_finite())
         {
             return Err("invalid queue service law".into());
         }
-        self.continuation.as_ref().map_or(Ok(()), QueueContinuationLaw::validate)
+        Ok(())
     }
 }
 

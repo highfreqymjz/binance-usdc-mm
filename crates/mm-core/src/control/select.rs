@@ -1045,10 +1045,9 @@ struct LiveScan<'a> {
     /// window after the live review lies inside the operating horizon and
     /// before any Funding settlement; without it a resting remainder is
     /// cancelled at the next decision.
-    continuation: Option<&'a kernel::QueueContinuationLaw>,
+    continuation: Option<std::sync::Arc<kernel::QueueContinuationLaw>>,
     /// The point quantity law of each aggregate-trade channel.
     pmfs: Vec<kernel::ServicePmf>,
-    continuation_series: std::cell::RefCell<std::collections::HashMap<(usize, usize), std::rc::Rc<[kernel::Series; 4]>>>,
     service_tails: std::cell::RefCell<std::collections::HashMap<(usize, usize), kernel::Series>>,
     values: super::inventory::PointValueStrip,
     latency: Option<&'a super::model::ConfirmationLatencyLaw>,
@@ -1156,25 +1155,6 @@ impl LiveScan<'_> {
         Ok(ahead as i64)
     }
 
-    /// The published queue continuation of `side` as series carrying the
-    /// geometric ratio of `channel`'s quantity law, shared by the decision.
-    fn continuation_series(
-        &self, side: i8, channel: usize, work: &mut dyn SolverWork,
-    ) -> Result<std::rc::Rc<[kernel::Series; 4]>> {
-        let key = (usize::from(side > 0), channel);
-        if let Some(series) = self.continuation_series.borrow().get(&key) {
-            return Ok(std::rc::Rc::clone(series));
-        }
-        let continuation = self.continuation.ok_or("queue continuation is not in use")?;
-        let table = &continuation.sides[key.0];
-        let pmf = self.pmfs.get(channel).ok_or("queue service channel outside the market law")?;
-        work.charge(table.fill.len().saturating_mul(4))?;
-        reserve_solver_items::<f64>(work, table.fill.len().saturating_add(1).saturating_mul(12))?;
-        let series: std::rc::Rc<[kernel::Series; 4]> = std::rc::Rc::new(table.series(pmf.ratio()));
-        self.continuation_series.borrow_mut().insert(key, std::rc::Rc::clone(&series));
-        Ok(series)
-    }
-
     /// E[T_serving(x − S); S < x] = Σ_{k<x} P(S = k) P(S' ≥ x − k): a lot at
     /// position x that the live row's aggregate S on `live` does not fill,
     /// served by one aggregate on `serving` afterwards.
@@ -1247,13 +1227,14 @@ impl LiveScan<'_> {
         let mut values = Vec::with_capacity(width + 1);
         values.push(0.0);
         let reachable = Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks);
-        let Some(continuation) = self.continuation.filter(|_| reachable) else {
+        let Some(continuation) = self.continuation.as_deref().filter(|_| reachable) else {
             values.extend((1..=width).map(|j| -self.request_weight * (1.0 - now(j))));
             return Ok(values);
         };
         let table = &continuation.sides[usize::from(side > 0)];
         let series = match served {
-            Some(channel) => Some((channel, self.continuation_series(side, channel, work)?)),
+            Some(channel) => Some((channel, table.series(channel)
+                .ok_or("Unknown: the queue continuation lacks the serving channel of this row")?)),
             None => None,
         };
         let ahead = Self::ahead_lots(queue)?;
@@ -1270,7 +1251,7 @@ impl LiveScan<'_> {
                 Some((channel, series)) => {
                     let pmf = &self.pmfs[*channel];
                     work.charge(pmf.work().saturating_mul(4))?;
-                    let [w, c, f, d] = &**series;
+                    let [w, c, f, d] = *series;
                     (pmf.convolve(w, x, x - 1)?, pmf.convolve(c, x, x - 1)?,
                         pmf.convolve(f, x, x - 1)?, pmf.convolve(d, x, x - 1)?)
                 }
@@ -1638,8 +1619,9 @@ fn score_live_candidates(
     // order remainder has a value: never treat it as worthless.
     let law = queue_law.filter(|law| law.market_parameters_sha256 == review.market_parameters_sha256())
         .ok_or("Unknown: no published queue service law values order remainders")?;
-    let published = law.continuation.as_ref()
-        .ok_or("Unknown: the published queue service law lacks its queue continuation")?;
+    // Carried in memory from the Learner; solved once here, on the decision
+    // worker, for a law read back from the WAL or a checkpoint.
+    let published = review.queue_continuation(law, work)?;
     let mut serving: [Vec<kernel::QueueServiceRow>; 2] = [Vec::new(), Vec::new()];
     for row in &law.rows {
         serving[usize::from(-row.aggressor > 0)].push(*row);
@@ -1660,7 +1642,7 @@ fn score_live_candidates(
         decision.omissions.push(("queue-continuation".into(), "queue continuation overlaps a Funding settlement".into()));
         None
     } else {
-        Some(published)
+        Some(std::sync::Arc::clone(&published))
     };
     let share = model.execution.service_share_point();
     let resting: Vec<&OrderBelief> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
@@ -1669,7 +1651,7 @@ fn score_live_candidates(
     // remainder's later fills: every order and the largest new quantity.
     let reach = model.support.maximum_order_lots.saturating_mul(2).saturating_add(resting_lots);
     let window = lots.saturating_sub(reach).max(*lattice.start())..=lots.saturating_add(reach).min(*lattice.end());
-    let after_review = continuation.map_or(0.0, |continuation| continuation.duration_seconds).max(queue_seconds);
+    let after_review = continuation.as_ref().map_or(0.0, |continuation| continuation.duration_seconds).max(queue_seconds);
     let earliest = (remaining - longest - after_review).max(0.0);
     let strip = values.point_strip(window, earliest, remaining, constraints, work)?;
     let scan = LiveScan {
@@ -1679,7 +1661,6 @@ fn score_live_candidates(
         queue_seconds,
         continuation,
         pmfs: review.service_pmfs(),
-        continuation_series: Default::default(),
         service_tails: Default::default(),
         values: strip,
         latency: model.execution.confirmation_latency.as_ref(),
