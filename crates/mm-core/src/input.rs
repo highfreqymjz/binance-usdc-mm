@@ -705,6 +705,16 @@ impl Frame {
         {
             return Err("public facts lack native source identity".into());
         }
+        // One public depth update is one frame: the queue beliefs settle
+        // the book one depth update at a time (final design §6), and the
+        // state derived from it is formed once per committed frame.
+        if self.source.starts_with("public/")
+            && self.facts.iter()
+                .filter(|fact| matches!(fact, Fact::BookSnapshot(_) | Fact::BookDelta(_)))
+                .nth(1).is_some()
+        {
+            return Err("public frame carries more than one depth update".into());
+        }
         if self.facts.iter().any(|fact| match fact {
             Fact::OfficialMark(value) | Fact::ReferencePrice(value) => {
                 value.receive_ns != self.receive_ns
