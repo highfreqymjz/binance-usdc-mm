@@ -500,27 +500,7 @@ pub struct CommandEffectCell {
     pub settled_fills: Vec<CommandFillOutcome>,
 }
 
-pub(super) enum CommandEffect<'a> {
-    Applied,
-    Rejected,
-    OldGenerationTerminated,
-    Outstanding,
-    Unresolved,
-    SettledFill(&'a CommandFillOutcome),
-}
-
 impl CommandEffectCell {
-    pub(super) fn outcomes(&self) -> impl Iterator<Item = (Interval, CommandEffect<'_>)> {
-        self.probabilities.into_iter().zip([
-            CommandEffect::Applied,
-            CommandEffect::Rejected,
-            CommandEffect::OldGenerationTerminated,
-            CommandEffect::Outstanding,
-            CommandEffect::Unresolved,
-        ]).chain(self.settled_fills.iter().map(|fill| {
-            (fill.probability, CommandEffect::SettledFill(fill))
-        })).filter(|(probability, _)| probability.upper > 0.0)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -665,6 +645,23 @@ impl ConfirmationLatencyLaw {
             Some(index) => points[index].point,
             None => points.iter().all(|point| point.point.is_some()).then_some(0.0),
         }
+    }
+
+    /// The times at which the point answer laws of a Cancel and an Amend
+    /// step, increasing: an order whose command is in flight stays exposed
+    /// to one of them (#407 K6).
+    pub fn in_flight_knots(&self) -> Vec<f64> {
+        let mut knots: Vec<f64> = self.operations[1].iter().chain(&self.operations[2])
+            .chain(self.amend_terminated.iter().flatten()).map(|point| point.seconds).collect();
+        knots.sort_unstable_by(f64::total_cmp);
+        knots.dedup();
+        knots
+    }
+
+    /// The last step of `in_flight_knots`: past it no retained answer ends
+    /// a command's flight. Zero without retained Cancel or Amend evidence.
+    pub fn in_flight_seconds(&self) -> f64 {
+        self.in_flight_knots().last().copied().unwrap_or(0.0)
     }
 
     /// Point P(accepted and confirmed within `seconds` of the cut) (#407 K2).

@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 151;
+pub const STATE_VERSION: u32 = 153;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1115,15 +1115,6 @@ struct ExecutionInputs {
     book: crate::facts::Book,
     tick: i64,
     lot: i64,
-}
-
-pub enum InventoryReferenceResult {
-    Solved(
-        Option<crate::control::snapshot::LocalContinuation>,
-        crate::control::inventory::InventoryValues,
-        Vec<bool>,
-    ),
-    FrozenPerturbation(crate::control::interval::Interval),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2326,11 +2317,10 @@ impl State {
             let missing = [
                 (inputs.official_mark.is_err(), inputs.official_mark.as_ref().err().map_or("conditional Official Mark risk", String::as_str)),
                 (inputs.terminal.is_err(), inputs.terminal.as_ref().err().map_or("authorized conditional terminal exit law", String::as_str)),
-                (inputs.orders.is_err(), inputs.orders.as_ref().err().map_or("joint resting and command path law", String::as_str)),
             ];
             let missing = missing.iter().filter_map(|&(absent, name)| absent.then_some(name.to_owned())).collect::<Vec<_>>();
-            let (Ok(mark), Ok((exit, rows)), Ok(orders), Ok(funding_scope), solver) =
-                (inputs.official_mark, inputs.terminal, inputs.orders, inputs.funding, inputs.solver)
+            let (Ok(mark), Ok((exit, rows)), Ok(funding_scope), solver) =
+                (inputs.official_mark, inputs.terminal, inputs.funding, inputs.solver)
             else {
                 let components = missing.iter().map(String::as_str)
                     .chain(funding_refusal.as_deref()).collect::<Vec<_>>().join(", ");
@@ -2356,20 +2346,15 @@ impl State {
             let cut_sha = self.working_transition_cut()?;
             let authorization_sha = self.authorization_identity()?.to_owned();
             if !through.covers(&mark.through)
-                || !through.covers(&exit.through) || !through.covers(&orders.through)
+                || !through.covers(&exit.through)
             {
                 return Err("Unknown: continuation inputs exceed the committed evidence watermark".into());
             }
             if exit.model_sha256 != model_sha || exit.authorization_sha256 != authorization_sha
                 || Some(exit.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns || exit.operating_end_ns != end
-                || orders.model_sha256 != model_sha || orders.authorization_sha256 != authorization_sha
-                || orders.valuation_cut_sha256 != cut_sha || orders.operating_end_ns != end
-                || orders.maximum_gross_lots != maximum_gross_lots
-                || !crate::control::model::is_sha256(&orders.joint_path_law_sha256)
             {
-                return Err("Unknown: terminal or order law does not match the current valuation, authorization and gross domain".into());
+                return Err("Unknown: terminal exit law does not match the current model, authorization and operating end".into());
             }
-            orders.through.validate()?;
             // The propagated request total includes the authorized disposal policy.
             let request_horizon_ms = exit.disposal_cutoff_ns.checked_sub(now_ns)
                 .ok_or("Unknown: disposal request horizon has elapsed")?.div_ceil(1_000_000);
@@ -2388,7 +2373,7 @@ impl State {
             if funding_scope.first_excluded_earliest_ns <= end {
                 return Err("Unknown: Funding calendar does not exclude another settlement through the operating end".into());
             }
-            let valid_until_ns = valid_until_ns.min(orders.valid_until_ns).min(funding_scope.valid_until_ns)
+            let valid_until_ns = valid_until_ns.min(funding_scope.valid_until_ns)
                 .min(funding_scope.settlements.last().map_or(end, |next| next.earliest_ns));
             if valid_until_ns <= now_ns {
                 return Err("Unknown: continuation order or Funding evidence has expired".into());
@@ -2451,34 +2436,34 @@ impl State {
                         settlement_ns: settlement.latest_ns,
                         remaining_seconds: (end - settlement.latest_ns) as f64 / 1e9,
                         cash_by_state,
+                        point_cash_per_long_lot: self.official_mark_point_money_per_lot()?
+                            .and_then(|mark| crate::control::reward::funding_cash_point(settlement.rate, mark)),
                     });
                 }
                 funding
             };
             let (terminal_exit, terminal) = crate::control::terminal::TerminalExitEvidence::evaluate(
-                exit, rows, lattice.clone(), self.official_mark_support_money_per_lot(model)?, &mut work,
+                exit, rows, lattice.clone(), self.official_mark_support_money_per_lot(model)?,
+                self.official_mark_point_money_per_lot()?, &mut work,
             )?;
             let boundary = InventoryBoundary {
-                terminal, funding, model_error: ValueVector::zero(),
+                terminal, funding,
                 poisson_tail_tolerance: solver.poisson_tail_tolerance,
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
                 time_value_tolerance: solver.time_value_tolerance,
             };
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
-                "continuation-facts-v4", through, &cut_sha, &mark, &terminal_exit, &orders,
+                "continuation-facts-v5", through, &cut_sha, &mark, &terminal_exit,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
             let continuation = LocalContinuation {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-                maximum_remaining_seconds: remaining, maximum_gross_lots, maximum_order_portfolio_lots: orders.maximum_order_portfolio_lots,
-                structural_orders: Some(orders.structural_orders),
+                maximum_remaining_seconds: remaining, maximum_gross_lots, maximum_order_portfolio_lots: maximum_gross_lots,
                 approximation: ContinuationApproximation::ProvisionalRenewal,
                 official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
-                resting_inventory_reference: Some(orders.inventory_reference),
-                uncovered_command: Some(orders.uncovered_command),
             };
             continuation.validate_inputs()?;
             self.check_official_mark_risk_units(&continuation)?;
@@ -2492,6 +2477,7 @@ impl State {
             terminal: vec![InventoryTerminal {
                 lots: 0,
                 disposal: ValueVector::zero(),
+                point: Some(ValueVector::zero()),
                 wealth: Some(crate::control::inventory::TerminalWealthMoments {
                     mean: Interval::point(0.0),
                     second: Interval::point(0.0),
@@ -2505,7 +2491,7 @@ impl State {
                 maker_notional: tolerance, profit: tolerance, running_risk: tolerance,
                 resources: [tolerance; RESOURCE_COUNT],
             },
-            funding: Vec::new(), model_error: ValueVector::zero(),
+            funding: Vec::new(),
         };
         let continuation = LocalContinuation {
             evidence_sha256: crate::joint::controller::fingerprint(&(
@@ -2515,11 +2501,8 @@ impl State {
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
             maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0,
-            structural_orders: None,
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None, terminal_exit: None, funding_evidence: None, inventory_boundary: boundary,
-            resting_inventory_reference: None,
-            uncovered_command: None,
         };
         continuation.validate()?;
         self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
@@ -2587,7 +2570,12 @@ impl State {
         Ok((candidates, complete))
     }
 
-    /// Build and value a frozen reference strategy on the Learner's account cut.
+    /// Solve the reference on the Learner's account cut (#407 K5/K6): the
+    /// Wait law of every inventory and the cycle of every legal quote from
+    /// one public review, the reference policy and its values
+    /// (`InventoryPolicy::improve_reference_smdp`), and the queue service law
+    /// of the same review. A provisional continuation comes back as the
+    /// published local review; the exact settled flat one has none.
     pub fn solve_inventory_reference(
         &self,
         now_ns: u64,
@@ -2599,12 +2587,9 @@ impl State {
         certified_until_ns: u64,
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
-        renewal_residual: &mut Option<Result<crate::control::inventory::InventoryRenewalResidual>>,
-        frozen_source: Option<&ControlSnapshot>,
-    ) -> Result<InventoryReferenceResult> {
-        use crate::control::inventory::{FrozenInventoryAction, InventoryState, ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
-        use crate::control::interval::Interval;
-        use crate::control::select::{frozen_reference_post, inventory_reference_rows};
+    ) -> Result<(Option<crate::control::snapshot::LocalContinuation>, crate::control::inventory::InventoryValues)> {
+        use crate::control::inventory::{InventoryState, ResourceLimitedWork, SolverWork, reserve_solver_items};
+        use crate::control::select::{reference_quotes, reference_review};
         use crate::control::snapshot::ContinuationApproximation;
         use crate::joint::controller::fingerprint;
         check_solver_resources(0)?;
@@ -2665,16 +2650,6 @@ impl State {
         if certified_until_ns <= now_ns || certified_until_ns > continuation.valid_until_ns {
             return Err("invalid inventory reference certification window".into());
         }
-        // What still rests at a reference review deadline is valued under the
-        // installed control's inventory continuation H (the previous solve)
-        // on the same horizon, authorization and lattice. Only the first
-        // solve, without one, takes the cancel-at-next-cut lower bound.
-        let authorization_sha256 = self.authorization_identity()?;
-        let installed_values = self.control.as_deref().filter(|control| {
-            control.authorization_sha256 == authorization_sha256
-                && control.active_continuation().operating_end_ns == continuation.operating_end_ns
-                && control.inventory_values.require_lattice_coverage(&lattice).is_ok()
-        }).map(|control| control.inventory_values.as_ref());
         let remaining = crate::control::interval::Interval::new(
             (continuation.operating_end_ns - certified_until_ns) as f64 / 1e9,
             (continuation.operating_end_ns - now_ns) as f64 / 1e9,
@@ -2682,11 +2657,9 @@ impl State {
         let review_duration_ns = (review_seconds * 1e9).ceil() as u64;
         let latest_review_ns = certified_until_ns.min(inputs.funding_review_limit_ns.saturating_sub(1));
         let review_end_ns = now_ns.saturating_add(review_duration_ns).min(latest_review_ns);
-        let review_duration_ns = review_end_ns.checked_sub(now_ns).filter(|&duration| duration > 0)
-            .ok_or("Unknown: no reference review time remains before Funding or publication expiry")?;
-        let horizon = review_duration_ns as f64 / 1e9;
-        let review_deadline = crate::control::interval::Interval::point(horizon);
-        let source_remaining = crate::control::interval::Interval::point(remaining.upper);
+        if review_end_ns <= now_ns {
+            return Err("Unknown: no reference review time remains before Funding or publication expiry".into());
+        }
         self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -2698,92 +2671,12 @@ impl State {
             std::time::Duration::from_nanos((certified_until_ns - now_ns) / 2))?;
         let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
             .map_err(|_| "inventory lattice exceeds solver budget")?;
-        if let Some(source) = frozen_source {
-            let ContinuationApproximation::LocalReview { frozen_policy, .. } = &source.continuation.approximation else {
-                return Err("inventory perturbation lacks a frozen source policy".into());
-            };
-            if !provisional_renewal || !source.covers_source(now_ns) || source.review_expired(now_ns)
-                || source.market_scope_sha256 != ControlSnapshot::market_scope(model)?
-                || source.authorization_sha256 != self.authorization_identity()?
-                || !through.covers(source.active_evidence_through())
-                || &source.constraints != constraints
-                || source.continuation.operating_end_ns != continuation.operating_end_ns
-                || !source.continuation.inventory_boundary.same_schedule(settlement)
-            {
-                return Err("inventory perturbation differs from the frozen source domain".into());
-            }
-            work.charge(count)?;
-            reserve_solver_items::<InventoryState>(&mut work, count)?;
-            let (health, base_margin, base_worst_price) = account.funded_account.as_ref()
-                .ok_or("Unknown: frozen reference requires reconciled account margin")?;
-            let mark = inputs.touch.margin_mark_atoms;
-            let mut rows = Vec::with_capacity(count);
-            let mut review = None;
-            for ((lots, action), terminal) in frozen_policy.actions().zip(&settlement.terminal) {
-                if lots != terminal.lots {
-                    return Err("frozen reference leaves the terminal domain".into());
-                }
-                let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
-                    .map_err(|_| "reference waiting exposure overflow")?;
-                let capital = contract.required_margin(contract.notional(mark, quantity)?)? as f64 / money_scale;
-                let legs = match action {
-                    FrozenInventoryAction::Wait => Vec::new(),
-                    FrozenInventoryAction::Post { side, price_ticks, lots: quote_lots } => vec![(side, price_ticks, quote_lots)],
-                    FrozenInventoryAction::Pair { bid_price_ticks, bid_lots, ask_price_ticks, ask_lots } =>
-                        vec![(1, bid_price_ticks, bid_lots), (-1, ask_price_ticks, ask_lots)],
-                };
-                let mut posts = Vec::with_capacity(legs.len());
-                for (side, price_ticks, quote_lots) in legs {
-                    let post = frozen_reference_post(&inputs, model, side, price_ticks, quote_lots, &mut work)?;
-                    if !self.config.mandate.allows_side(side.into())
-                        || !self.check_inventory_reference_quote(
-                            now_ns, &lattice, lots, continuation.maximum_gross_lots,
-                            &account.obligations, account.reachable, *base_margin, *base_worst_price,
-                            health,
-                            self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
-                            &post.plan.commands[0].action,
-                        )?
-                    {
-                        return Err("frozen reference post is no longer funded or authorized".into());
-                    }
-                    posts.push(post);
-                }
-                let candidates: Vec<_> = posts.iter().collect();
-                // A pair is valued against Wait on the same review.
-                let build_waiting = candidates.len() != 1;
-                let (waiting, mut states) = inventory_reference_rows(
-                    &inputs, model, continuation, &lattice, lots, &candidates, review_end_ns,
-                    review_deadline, source_remaining, None, Interval::point(capital),
-                    &terminal.disposal, None, build_waiting, &mut review, installed_values, &mut work, None,
-                )?;
-                if states.len() != candidates.len() {
-                    return Err("frozen reference action lacks current evidence".into());
-                }
-                let row = match (waiting, states.len()) {
-                    (Some(waiting), 0) => waiting,
-                    (None, 1) => states.pop().ok_or("frozen reference action lacks current evidence")?,
-                    (Some(waiting), 2) => {
-                        let ask = states.pop().ok_or("frozen reference ask lacks current evidence")?;
-                        let bid = states.pop().ok_or("frozen reference bid lacks current evidence")?;
-                        InventoryState::paired(&bid, &ask, &waiting, &lattice, &mut work)?
-                    }
-                    _ => return Err("frozen reference action lacks current evidence".into()),
-                };
-                rows.push(row);
-            }
-            let change = frozen_policy.perturbation(
-                &rows, &source.inventory_values, &source.continuation.inventory_boundary, settlement,
-                constraints, &mut work,
-            )?;
-            return Ok(InventoryReferenceResult::FrozenPerturbation(change));
-        }
         work.charge(count)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.saturating_mul(4))?;
         let (candidates, surface_complete_by_side) =
             self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
-        eprintln!("inventory reference: {} candidates over {} states, {} ms since solve start",
-            candidates.len(), count, started.elapsed().as_millis());
-        let surface_complete = surface_complete_by_side.into_iter().all(|covered| covered);
+        eprintln!("inventory reference: {} candidates over {} states (quote surface complete by side {:?}), {} ms since solve start",
+            candidates.len(), count, surface_complete_by_side, started.elapsed().as_millis());
         let (health, base_margin, base_worst_price) = account.funded_account.as_ref()
             .ok_or("Unknown: reference quote requires reconciled account margin")?;
         // These gates depend on the frozen market, model and authorization cut.
@@ -2816,16 +2709,6 @@ impl State {
             }
             None => (u64::MAX, i64::MAX, 0),
         });
-        reserve_solver_buffers(&mut work, &[
-            (count, std::mem::size_of::<f64>()),
-            (count, std::mem::size_of::<(usize, usize, bool)>()),
-            (64, std::mem::size_of::<&crate::control::select::Candidate>()),
-        ])?;
-        let mut states = Vec::with_capacity(count);
-        let mut assessments = vec![(0, 0, false); count];
-        let mut capital_by_inventory = Vec::with_capacity(count);
-        let mut reference_review = None;
-        let mut legal_quotes = Vec::with_capacity(64);
         let mark = inputs.touch.margin_mark_atoms;
         let minimum_possible_quote = if contract.limits.max_price > 0 {
             contract.minimum_post_lots(contract.limits.max_price)?
@@ -2833,11 +2716,12 @@ impl State {
             let minimum_atoms = contract.limits.min_quantity.max(1);
             1 + (minimum_atoms - 1) / inputs.lot_atoms
         };
-        let minimum_possible_quote = i128::from(minimum_possible_quote);
+        let _ = minimum_possible_quote;
         let buy_obligations = i128::from(account.reachable.1 / inputs.lot_atoms) - i128::from(inputs.inventory_lots);
         let sell_obligations = i128::from(inputs.inventory_lots) - i128::from(account.reachable.0 / inputs.lot_atoms);
-        let buy_allowed = self.config.mandate.allows_side(1);
-        let sell_allowed = self.config.mandate.allows_side(-1);
+        // One public review of this cut: every Wait law and every cycle.
+        let mut review = reference_review(&inputs, model, continuation, review_end_ns, &mut work)?;
+        let mut states = Vec::with_capacity(count);
         for lots in lattice.clone() {
             work.reserve(0)?;
             let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
@@ -2846,58 +2730,35 @@ impl State {
                 .map_err(|_| "reference waiting exposure overflow")?;
             let waiting_capital = contract.required_margin(contract.notional(mark, waiting_quantity)?)?
                 as f64 / money_scale;
-            let (waiting, _) = crate::control::select::inventory_reference_rows(
-                &inputs, model, continuation, &lattice, lots, &[], review_end_ns, review_deadline, source_remaining, None,
-                crate::control::interval::Interval::point(waiting_capital),
-                &settlement.terminal[index].disposal, Some(constraints), true, &mut reference_review, installed_values,
-                &mut work, None,
-            )?;
-            states.push(waiting.ok_or("reference inventory lacks a waiting baseline")?);
-            capital_by_inventory.push(waiting_capital);
+            states.push(InventoryState {
+                lots,
+                wait: review.wait_law(lots, waiting_capital, constraints, &mut work)?,
+                disposal: settlement.terminal[index].disposal.clone(),
+                reference_action: None,
+            });
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
-        eprintln!("inventory reference: waiting baselines done at {} ms", started.elapsed().as_millis());
-        let (policy, values, possibly_positive, proof) = policy.improve_reference_smdp(
+        eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
+        let mut legal_quotes = Vec::with_capacity(64);
+        let (policy, values) = policy.improve_reference_smdp(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
-            |policy, provisional, waiting_rows, work| {
-                if !provisional_renewal {
-                    *renewal_residual = Some(policy.renewal_residual(
-                        provisional, now_ns, continuation.operating_end_ns, inputs.inventory_lots, waiting_rows, None, work,
-                    ));
-                    return Ok((crate::control::reward::ValueVector::zero(), None));
-                }
-                let policy_sha = policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, work)?;
-                provisional.admit_fingerprint(work)?;
-                let values_sha = fingerprint(provisional)?;
-                let diagnostic = policy.renewal_residual(
-                    provisional, now_ns, continuation.operating_end_ns, inputs.inventory_lots,
-                    waiting_rows, Some((policy_sha.clone(), values_sha.clone())), work,
-                )?;
-                // One stopped review, with the fitted semigroup as its common
-                // continuation. Do not extrapolate this residual to mandate expiry.
-                if diagnostic.review_end_ns != review_end_ns { return Err("local residual deadline mismatch".into()); }
-                let residual = diagnostic.residual.clone();
-                let error = residual.hull(&crate::control::reward::ValueVector::zero())?;
-                *renewal_residual = Some(Ok(diagnostic));
-                Ok((error, Some((policy_sha, values_sha, residual))))
-            },
-            |waiting, selected, offset, work| {
-                let lots = waiting.lots;
-                let index = usize::try_from(i128::from(lots) - i128::from(*lattice.start()))
-                    .map_err(|_| "reference inventory index overflow")?;
-                let waiting_capital = capital_by_inventory[index];
-                if let Some(selected) = selected {
-                    let quote = selected.reference_action.as_ref()
-                        .ok_or("selected reference lacks quote geometry")?;
+            |lots, selected, offset, work| {
+                if let Some(quote) = selected {
                     work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
                     let key = Some((std::cmp::Reverse(quote.side), quote.price_ticks, quote.lots));
                     let position = reference_posts.binary_search_by_key(&key, |candidate| post_key(candidate))
                         .map_err(|_| "selected reference is outside the enumerated quote domain")?;
-                    return crate::control::select::inventory_reference_rows(
-                        &inputs, model, continuation, &lattice, lots, &[reference_posts[position]], review_end_ns,
-                        review_deadline, source_remaining, None, crate::control::interval::Interval::point(waiting_capital),
-                        &waiting.disposal, None, false, &mut reference_review, installed_values, work, None,
-                    ).map(|(_, rows)| (rows, None));
+                    // The quote must be legal at its own inventory too.
+                    if !self.check_inventory_reference_quote(
+                        now_ns, &lattice, lots, continuation.maximum_gross_lots,
+                        &account.obligations, account.reachable, *base_margin, *base_worst_price,
+                        health, self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
+                        &reference_posts[position].plan.commands[0].action,
+                    )? {
+                        return Ok((Vec::new(), None));
+                    }
+                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], work)
+                        .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
                 // A new Post widens the reachable interval by exactly its size.
@@ -2906,9 +2767,6 @@ impl State {
                 // reachability and cannot discard a legal quote.
                 let buy_room = i128::from(*lattice.end()) - i128::from(lots) - buy_obligations;
                 let sell_room = i128::from(lots) - i128::from(*lattice.start()) - sell_obligations;
-                if offset == 0 {
-                    assessments[index] = (0, 0, false);
-                }
                 let end = offset.saturating_add(64).min(reference_posts.len());
                 let funding_base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
                 for &at in &reference_order[offset..end] {
@@ -2930,72 +2788,34 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let (_, choices) = crate::control::select::inventory_reference_rows(
-                    &inputs, model, continuation, &lattice, lots, &legal_quotes, review_end_ns, review_deadline, source_remaining, None,
-                    crate::control::interval::Interval::point(waiting_capital),
-                    &waiting.disposal, Some(constraints), false, &mut reference_review, installed_values, work, None,
-                )?;
-                let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
-                    && (!sell_allowed || sell_room < minimum_possible_quote);
-                assessments[index].0 += legal_quotes.len();
-                assessments[index].1 += choices.len();
-                assessments[index].2 = no_legal_quantity;
+                let choices = reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, work)?;
                 Ok((choices, (end < reference_posts.len()).then_some(end)))
             },
         )?;
-        work.charge(count)?;
-        reserve_solver_items::<bool>(&mut work, count)?;
-        eprintln!("inventory reference: improvement done at {} ms", started.elapsed().as_millis());
-        let wait_coverage = policy.reference_quote_presence()
-            .zip(assessments).zip(possibly_positive)
-            .map(|((has_quote, (legal, evaluated, no_legal_quantity)), possibly_positive)| {
-                !has_quote && ((legal == 0 && (no_legal_quantity || surface_complete))
-                    || (surface_complete && evaluated > 0 && evaluated == legal && !possibly_positive))
-            }).collect::<Vec<_>>();
-        let certified = proof.map(|(policy_sha256, provisional_values_sha256, residual)| -> Result<_> {
-            if policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, &mut work)? != policy_sha256 {
-                return Err("selected local policy changed during the final rescan".into());
-            }
-            values.admit_fingerprint(&mut work)?;
-            work.charge(wait_coverage.len())?;
-            let mut certified = continuation.clone();
-            certified.inventory_boundary.model_error = residual.hull(&crate::control::reward::ValueVector::zero())?;
-            work.charge(wait_coverage.len())?;
-            let stationary_wait = self.stationary_wait_covered(model, continuation, constraints, &wait_coverage)?;
-            // The live decision reads the queue value of unfilled remainders
-            // from this review's point service law and the queue continuation
-            // solved on it here (#407 K6/K7). Without one it values no resting
-            // remainder and reports that as Unknown.
-            let queue_law = match reference_review.as_ref().map(|review| review.queue_service_law(&mut work)) {
-                Some(Ok(law)) => Some(std::sync::Arc::new(law)),
-                Some(Err(reason)) if crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
-                Some(Err(reason)) => {
-                    eprintln!("inventory reference: no queue service law: {reason}");
-                    None
-                }
-                None => None,
-            };
-            let execution_signature = self.execution_signature()?;
-            let pending_command_headroom = self.pending_command_headroom()?;
-            certified.approximation = ContinuationApproximation::LocalReview {
-                review_end_ns,
-                stationary_wait_inputs: stationary_wait.then(|| self.stationary_wait_inputs(
-                    &execution_signature, pending_command_headroom,
-                )).transpose()?,
-                inputs_sha256: continuation.renewal_inputs_sha256()?,
-                cut_sha256: valuation_cut_sha256.clone(), valuation_inputs_sha256: Some(self.local_review_inputs(
-                    &execution_signature, pending_command_headroom,
-                )?),
-                policy_sha256, frozen_policy: policy.frozen_reference(Some([inputs.touch.bid_ticks, inputs.touch.ask_ticks]), &mut work)?, provisional_values_sha256,
-                values_sha256: fingerprint(&values)?, wait_coverage_sha256: fingerprint(&wait_coverage)?, residual,
-                queue_law,
-            };
-            Ok(certified)
-        }).transpose()?;
-        let continuation = certified.as_ref().unwrap_or(continuation);
-        continuation.validate()?;
-        continuation.validate_inventory_reference(&values)?;
-        Ok(InventoryReferenceResult::Solved(certified, values, wait_coverage))
+        eprintln!("inventory reference: improvement done at {} ms, {} of {} states quote",
+            started.elapsed().as_millis(), policy.reference_quotes().flatten().count(), count);
+        if !provisional_renewal {
+            return Ok((None, values));
+        }
+        // The live decision reads the queue value of every order remainder
+        // from this review's queue service law and the continuation solved
+        // on it (#407 K6/K7): the same law that valued the reference cycles.
+        let in_flight_seconds = model.execution.confirmation_latency.as_ref()
+            .map_or(0.0, |latency| latency.in_flight_seconds());
+        let queue_law = review.queue_service_law(in_flight_seconds, &mut work)?;
+        let execution_signature = self.execution_signature()?;
+        let pending_command_headroom = self.pending_command_headroom()?;
+        let mut certified = continuation.clone();
+        certified.approximation = ContinuationApproximation::LocalReview {
+            review_end_ns,
+            inputs_sha256: continuation.renewal_inputs_sha256()?,
+            cut_sha256: valuation_cut_sha256,
+            valuation_inputs_sha256: self.local_review_inputs(&execution_signature, pending_command_headroom)?,
+            values_sha256: fingerprint(&values)?,
+            queue_law,
+        };
+        certified.validate()?;
+        Ok((Some(certified), values))
     }
 
     /// Check one passive reference quote at a counterfactual lot coordinate
@@ -3457,11 +3277,6 @@ impl State {
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
         snapshot.validate()?;
         let continuation = snapshot.active_continuation();
-        if let crate::control::snapshot::ContinuationApproximation::LocalReview { stationary_wait_inputs: Some(_), .. }
-            = &snapshot.continuation.approximation
-            && !self.stationary_wait_covered(model, &snapshot.continuation, &snapshot.constraints, &snapshot.stationary_wait_coverage)? {
-            return Err("invalid stationary Wait continuation domain".into());
-        }
         self.check_official_mark_risk_units(continuation)?;
         if let Some(exit) = &continuation.terminal_exit {
             if Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
@@ -3734,12 +3549,11 @@ impl State {
         }
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let money_per_lot_tick = contract.notional(units.tick, units.lot)? as f64 / money_scale;
-        let fee = contract
+        contract
             .fee_schedule
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule")?;
-        let maker_fee_rate = fee.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
         let mark_price = touch.margin_mark_atoms;
@@ -3811,7 +3625,6 @@ impl State {
             amend_allowed: contract.capabilities.amend_loses_priority,
             cancel_allowed: contract.capabilities.cancel,
             money_per_lot_tick,
-            maker_fee_rate,
             capital_money,
             request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
             funding_review_limit_ns,
@@ -4209,6 +4022,16 @@ impl State {
     ) -> Result<crate::control::interval::Interval> {
         rate.validate()?;
         self.official_mark_support_money_per_lot(model)?.mul(rate)?.scale(-1.0)
+    }
+
+    /// The committed Official Mark as money per lot, at the precision of the
+    /// price atom: the point the terminal disposal's point law is valued
+    /// at. None without a committed Official Mark.
+    pub fn official_mark_point_money_per_lot(&self) -> Result<Option<f64>> {
+        let contract = &self.config.contract;
+        let Some(mark) = &self.official_mark else { return Ok(None) };
+        let scale = 10_f64.powi(i32::from(contract.money_decimals));
+        Ok(Some(contract.notional(mark.price_atoms, contract.units().lot)? as f64 / scale))
     }
 
     /// The Official Mark domain, in money per lot, that valuations price:
@@ -5296,52 +5119,6 @@ impl State {
     ) -> Result<String> {
         crate::joint::controller::fingerprint(&(
             self.normalized_valuation_facts()?, &self.market,
-            pending_command_headroom, execution_signature, &self.venue_sweep,
-            SerializeIterator(self.execution.orders.values()),
-        ))
-    }
-
-    /// At a constant Mark an idle inventory receives only its terminal disposal
-    /// and the margin cost until then. Check every successor against the
-    /// componentwise enclosure used when subtracting the inventory reference.
-    fn stationary_wait_covered(&self, model: &Model,
-        continuation: &crate::control::snapshot::LocalContinuation,
-        constraints: &crate::control::reward::OperatingConstraints,
-        wait_coverage: &[bool],
-    ) -> Result<bool> {
-        use crate::control::{interval::Interval, reward::CAPITAL_SECONDS};
-        let contract = &self.config.contract;
-        let boundary = &continuation.inventory_boundary;
-        let Some(reference) = &continuation.resting_inventory_reference else { return Ok(false); };
-        if model.support.minimum_mark_ticks != model.support.maximum_mark_ticks || contract.units().tick != 1
-            || !boundary.funding.is_empty() || constraints.resources[CAPITAL_SECONDS] != 0.0
-            || wait_coverage.is_empty() || !wait_coverage.iter().all(|covered| *covered) {
-            return Ok(false);
-        }
-        let time = Interval::new(0.0, continuation.maximum_remaining_seconds.next_up())?;
-        for state in &boundary.terminal {
-            let margin = crate::control::kernel::gross_capital_money(contract, model.support.mark_ticks_interval()?,
-                model.support.maximum_mark_ticks, state.lots.unsigned_abs())?;
-            let mut value = state.disposal.clone();
-            let capital_time = Interval::new(0.0, margin)?.mul(time)?;
-            value.resources[CAPITAL_SECONDS] = value.resources[CAPITAL_SECONDS].add(capital_time)?;
-            if reference.hull(&value)? != *reference { return Ok(false); }
-        }
-        Ok(true)
-    }
-
-    fn stationary_wait_inputs(
-        &self,
-        execution_signature: &str,
-        pending_command_headroom: usize,
-    ) -> Result<String> {
-        // Only sequence/receipt-clock changes of an otherwise identical depth
-        // book may be transported. Keep the source clocks of private and price facts.
-        crate::joint::controller::fingerprint(&(
-            (self.book.epoch, self.book.bids.digest(), self.book.asks.digest(), &self.book.coverage, &self.book.invalid),
-            (&self.market, &self.last_ticker, &self.last_public_trade, &self.last_reference_ticker),
-            (&self.official_mark, &self.reference_price, &self.funding_forecast, &self.health),
-            (self.position_confirmed, self.ledger.position, self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?),
             pending_command_headroom, execution_signature, &self.venue_sweep,
             SerializeIterator(self.execution.orders.values()),
         ))

@@ -1,7 +1,6 @@
 //! Official Mark variation used to value a stopped review.
 use super::interval::Interval;
 use super::model::{Watermark, is_sha256};
-use super::reward::conditional_interval_mixture;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -136,35 +135,4 @@ impl MarkVariation {
         }
     }
 
-    pub(crate) fn for_review(self, elapsed_seconds: Interval) -> Result<Interval> {
-        elapsed_seconds.validate()?;
-        if elapsed_seconds.lower < 0.0 {
-            return Err("negative Official Mark review duration".into());
-        }
-        let covered = match self.clock {
-            MarkClock::LocalRenewalEstimate { ticks_squared_per_second } => {
-                return Ok(ticks_squared_per_second.mul(elapsed_seconds)?.max(Interval::point(0.0)));
-            }
-            MarkClock::Continuous { ticks_squared_per_second } =>
-                ticks_squared_per_second.mul(elapsed_seconds)?,
-            MarkClock::Discrete { window_ns, maximum_updates_per_window, conditional_ticks_squared_per_update } => {
-                let width = Interval::from_integer(i128::from(window_ns));
-                let full_windows = elapsed_seconds.scale(1e9)?.div_positive(width)?.upper.floor();
-                // Include the right endpoint of the review even when its
-                // duration is an exact multiple of the half-open window.
-                let count = Interval::point(full_windows).add(Interval::point(1.0))?
-                    .mul(Interval::from_integer(i128::from(maximum_updates_per_window)))?;
-                Interval::new(0.0, count.mul(conditional_ticks_squared_per_update)?.upper)?
-            }
-        };
-        if self.uncovered_mass.upper == 0.0 {
-            return Ok(covered.max(Interval::point(0.0)));
-        }
-        let covered_mass = Interval::point(1.0).sub(self.uncovered_mass)?.probability()?;
-        let omitted = self.uncovered_review_ticks_squared.unwrap_or(Interval::point(0.0));
-        Ok(conditional_interval_mixture(&[
-            (covered_mass, covered),
-            (self.uncovered_mass, omitted),
-        ])?.max(Interval::point(0.0)))
-    }
 }
