@@ -3772,7 +3772,6 @@ impl State {
             bid_lots,
             ask_lots,
             amend_allowed: contract.capabilities.amend_loses_priority,
-            cancel_allowed: contract.capabilities.cancel,
             money_per_lot_tick,
             maker_fee_rate,
             capital_money,
@@ -4460,7 +4459,7 @@ impl State {
                                 || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
                                 || !record.decision.economic_admission_matches(chosen)
                             {
-                                return Err("economic command lacks a positive live advantage estimate".into());
+                                return Err("economic command lacks its live admission: a positive advantage or a side's quote".into());
                             }
                         }
                         Action::Reduce { .. } => return Err("unexpected reduce in economic quote plan".into()),
