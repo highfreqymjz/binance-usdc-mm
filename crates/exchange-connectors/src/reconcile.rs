@@ -179,6 +179,7 @@ fn matched_receipt(
     Ok(Receipt {
         command_id,
         outcome: ReceiptOutcome::Accepted,
+        rejection_rule: None,
         total: order.total,
         filled: order.filled,
         terminal: order.terminal,

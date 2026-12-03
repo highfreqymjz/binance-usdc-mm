@@ -327,7 +327,7 @@ pub(crate) fn settle(
     let receipt = match classify(binding, Operation::of(action), response) {
         Verdict::NotExecuted(rule) => {
             disputed = matches!(action, Action::Reduce { .. }) && disputes_position(&rule);
-            Ok(refusal(id, evidence_hash.into()))
+            Ok(refusal(id, evidence_hash.into(), Some(rule)))
         }
         // An immediate order is only complete with its executions and final
         // state; the acknowledgement alone would leave it looking live.
@@ -362,10 +362,11 @@ pub(crate) fn settle(
         })
         .err()
 }
-fn refusal(command_id: u64, evidence: String) -> Receipt {
+fn refusal(command_id: u64, evidence: String, rejection_rule: Option<String>) -> Receipt {
     Receipt {
         command_id,
         outcome: ReceiptOutcome::Rejected,
+        rejection_rule,
         total: 0,
         filled: 0,
         terminal: false,
@@ -652,7 +653,7 @@ impl AsyncDispatch {
             Ok(())
         })();
         if let Err(reason) = revalidated {
-            engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"))))?;
+            engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"), None)))?;
             return Err(WRITE_NOT_COVERED.into());
         }
         let client = client.clone();
@@ -767,6 +768,7 @@ impl AsyncDispatch {
             engine.apply(Event::Receipt(refusal(
                 id,
                 "not-sent: order worker could not start".into(),
+                None,
             )))?;
             return Err("order worker could not start; command durably recorded not-sent".into());
         };
@@ -978,6 +980,7 @@ impl AsyncDispatch {
                     .apply(Event::Receipt(refusal(
                         self.id,
                         format!("not-sent:{reason}"),
+                        None,
                     )))
                     .err()
                     .map(|e| format!("{reason}; {e}"))
