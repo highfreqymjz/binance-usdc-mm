@@ -623,7 +623,11 @@ impl Book {
             }
             _ => {
                 self.undo(undo);
-                return Err("delta leaves empty or crossed canonical book".into());
+                // Refused like any other delta: the book is not what the
+                // venue holds until a fresh snapshot.
+                let error = "delta leaves empty or crossed canonical book".to_string();
+                self.invalid = Some(error.clone());
+                return Err(error);
             }
         }
         Ok(())

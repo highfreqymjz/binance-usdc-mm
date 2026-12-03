@@ -1,7 +1,7 @@
 //! Reusable bounded public/private stream worker. Credentials never enter records.
 //! I/O is event-driven via mio::Poll; there is no fixed-interval polling sleep.
 use crate::{
-    Environment, Result, Venue,
+    Result,
     auth::Credentials,
     execution::Binding,
     hash, network,
@@ -93,40 +93,58 @@ impl PingNow {
         Ok(())
     }
 }
+/// One thing a stream worker observed on one connection, in the order it
+/// was read.
 pub struct Record {
-    pub venue: Venue,
-    pub environment: Environment,
-    pub symbol: String,
     pub connection: u32,
     pub receive_ns: u64,
     /// Monotonic time sampled before the worker enforces record order.
     pub sampled_receive_ns: Option<u64>,
     pub wall_time_ns: Option<u64>,
-    pub kind: String,
     pub body: Body,
 }
-/// What a record carries besides its kind. A venue frame is decoded here,
-/// on the worker, once: the service receives the typed frame and never the
-/// frame's bytes.
+/// What was observed. A venue frame is decoded here, on the worker, once:
+/// the service receives the typed frame and never the frame's bytes.
 pub enum Body {
-    /// Transport evidence only: a heartbeat or a ready private subscription.
-    Transport,
-    /// Why the connection ended (`disconnect`, `private_disconnect`).
-    Ended(String),
-    /// A public event or the depth snapshot (`public`).
+    /// A public event or the depth snapshot.
     Public(Box<PublicFrame>),
-    /// A user data event (`private`). `Err`: the frame is not valid
-    /// evidence; the service halts on it as on any refused private frame.
+    /// A user data event. `Err`: the frame is not valid evidence; the
+    /// service halts on it as on any refused private frame.
     Private(Box<Result<PrivateEvidence>>),
+    /// The private subscription is established.
+    PrivateReady,
+    /// A pong: the connection is alive.
+    Heartbeat { private: bool },
+    /// The connection ended, for `reason`.
+    Ended { private: bool, reason: String },
+}
+impl Body {
+    pub fn private(&self) -> bool {
+        match self {
+            Self::Public(_) => false,
+            Self::Private(_) | Self::PrivateReady => true,
+            Self::Heartbeat { private } | Self::Ended { private, .. } => *private,
+        }
+    }
+    /// The record's name in the run log.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Public(_) => "public",
+            Self::Private(_) => "private",
+            Self::PrivateReady => "private_ready",
+            Self::Heartbeat { private: false } => "public_heartbeat",
+            Self::Heartbeat { private: true } => "private_heartbeat",
+            Self::Ended { private: false, .. } => "disconnect",
+            Self::Ended { private: true, .. } => "private_disconnect",
+        }
+    }
 }
 pub struct Options {
-    /// The contract the session decodes for. Its instrument names the
-    /// streams and every record.
+    /// The venue, environment and contract of the session. Its instrument
+    /// names the streams and its grids convert every frame.
     pub binding: Arc<Binding>,
     pub broker: Arc<crate::broker::Broker>,
     pub gate: Arc<AtomicBool>,
-    pub venue: Venue,
-    pub environment: Environment,
     pub timeout_ms: u64,
     pub maximum_bytes: usize,
     pub duration: Option<Duration>,
@@ -251,13 +269,13 @@ fn now_ms() -> Result<u64> {
 pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
     let tuning = options.tuning;
     let client = Client::new(
-        options.venue,
-        options.environment,
+        options.binding.venue,
+        options.binding.environment,
         Duration::from_millis(options.timeout_ms),
         options.maximum_bytes,
     )?;
     let credentials = if options.private {
-        Some(Credentials::from_env(options.venue)?)
+        Some(Credentials::from_env(options.binding.venue)?)
     } else {
         None
     };
@@ -282,8 +300,8 @@ fn public_client(options: &Options) -> Result<Client> {
         return Err("a private session takes its credentials and client explicitly".into());
     }
     Client::new(
-        options.venue,
-        options.environment,
+        options.binding.venue,
+        options.binding.environment,
         Duration::from_millis(options.timeout_ms),
         options.maximum_bytes,
     )
@@ -377,14 +395,11 @@ pub fn run_with_clock(
         .connection_lifetime
         .unwrap_or(BINANCE_CONNECTION_LIFETIME);
     let private = options.private;
-    if client.venue != options.venue || client.environment != options.environment {
+    let venue = options.binding.venue;
+    if client.venue != venue || client.environment != options.binding.environment {
         return Err("stream client does not match the session venue".into());
     }
     options.binding.validate()?;
-    if options.binding.venue != options.venue || options.binding.environment != options.environment
-    {
-        return Err("stream binding does not match the session venue".into());
-    }
     let symbol = options.binding.contract.identity.instrument.as_str();
     let reference_market = options
         .binding
@@ -428,21 +443,12 @@ pub fn run_with_clock(
         last_ns.set(ns);
         Ok(ns)
     };
-    let mut emit = |connection: u32, kind: &str, body: Body, receive_ns: u64| -> Result<()> {
+    let mut emit = |connection: u32, body: Body, receive_ns: u64| -> Result<()> {
         callback(Record {
-            venue: cli.venue,
-            environment: cli.environment,
-            symbol: symbol.to_owned(),
             connection,
             receive_ns,
             sampled_receive_ns: sampled_receive_ns.get(),
             wall_time_ns: receive_wall_ns.get(),
-            kind: if kind == "disconnect" && private {
-                "private_disconnect"
-            } else {
-                kind
-            }
-            .into(),
             body,
         })
     };
@@ -496,13 +502,11 @@ pub fn run_with_clock(
                     });
                 }
                 let key = result?;
-                let route = cli
-                    .venue
-                    .private_websocket_route(Some(&key))?;
+                let route = venue.private_websocket_route(Some(&key))?;
                 listen_key = Some(key);
                 vec![route]
             } else {
-                cli.venue.public_websocket_routes(symbol, reference_market)?
+                venue.public_websocket_routes(symbol, reference_market)?
             };
             // One session is every route of this worker: any route failing
             // ends them all, and the next attempt starts from a fresh snapshot.
@@ -566,20 +570,12 @@ pub fn run_with_clock(
                 }
                 ready_at = Some(time.now());
                 // The snapshot is decoded here like any public frame.
-                let body = std::str::from_utf8(&snapshot.body).map_err(|_| "invalid snapshot")?;
-                let envelope =
-                    protocol::market::Envelope::parse(body).map_err(|_| "invalid snapshot")?;
-                let receive_ns = clock(false)?;
-                emit(
-                    attempt,
-                    "public",
-                    Body::Public(Box::new(scope.frame(&snapshot.body, &envelope, receive_ns))),
-                    receive_ns,
-                )?;
+                let frame = scope.snapshot(&snapshot.body)?;
+                emit(attempt, Body::Public(Box::new(frame)), clock(false)?)?;
             }
             if private {
                 ready_at = Some(time.now());
-                emit(attempt, "private_ready", Body::Transport, clock(false)?)?;
+                emit(attempt, Body::PrivateReady, clock(false)?)?;
             }
             let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
             let mut last_renew = time.now();
@@ -667,51 +663,29 @@ pub fn run_with_clock(
                             // The one decode of a frame: from its bytes to the
                             // typed frame the service commits.
                             tungstenite::Message::Text(raw) if private => {
-                                let evidence = match protocol::private::Frame::parse(raw.as_str()) {
-                                    Ok(frame) => {
-                                        if frame.subscription_ended() {
-                                            return Err("subscription expired or rejected".into());
+                                let evidence = match protocol::private::Event::parse(raw.as_str()) {
+                                    Ok(event) => {
+                                        if event.subscription_ended() {
+                                            return Err("subscription expired".into());
                                         }
                                         private::decode(
                                             &options.binding,
-                                            &frame,
+                                            &event,
                                             hash(raw.as_bytes()),
                                         )
                                     }
-                                    // JSON, but not a user data event.
-                                    Err(e) if e.is_data() => Err("invalid private JSON".into()),
+                                    // JSON, but not a user data event: the
+                                    // parser's text names what it refused.
+                                    Err(e) if e.is_data() => {
+                                        Err(format!("invalid private frame: {e}"))
+                                    }
                                     Err(_) => return Err("invalid websocket JSON".into()),
                                 };
-                                emit(
-                                    attempt,
-                                    "private",
-                                    Body::Private(Box::new(evidence)),
-                                    receive_ns,
-                                )?;
+                                emit(attempt, Body::Private(Box::new(evidence)), receive_ns)?;
                             }
                             tungstenite::Message::Text(raw) => {
-                                let envelope = protocol::market::Envelope::parse(raw.as_str())
-                                    .map_err(|_| "invalid websocket JSON")?;
-                                if envelope.subscription_ended() {
-                                    return Err("subscription expired or rejected".into());
-                                }
-                                if envelope.subscription_withdrawn() {
-                                    return Err("public subscription withdrawn".into());
-                                }
-                                if envelope.transport_only() {
-                                    emit(attempt, "public_heartbeat", Body::Transport, receive_ns)?;
-                                    continue;
-                                }
-                                emit(
-                                    attempt,
-                                    "public",
-                                    Body::Public(Box::new(scope.frame(
-                                        raw.as_bytes(),
-                                        &envelope,
-                                        receive_ns,
-                                    ))),
-                                    receive_ns,
-                                )?;
+                                let frame = scope.frame(raw.as_str(), receive_ns)?;
+                                emit(attempt, Body::Public(Box::new(frame)), receive_ns)?;
                             }
                             tungstenite::Message::Close(_) => {
                                 return Err("websocket closed".into());
@@ -732,16 +706,7 @@ pub fn run_with_clock(
                                 }
                             }
                             tungstenite::Message::Pong(_) => {
-                                emit(
-                                    attempt,
-                                    if private {
-                                        "private_heartbeat"
-                                    } else {
-                                        "public_heartbeat"
-                                    },
-                                    Body::Transport,
-                                    receive_ns,
-                                )?;
+                                emit(attempt, Body::Heartbeat { private }, receive_ns)?;
                             }
                             _ => {}
                         }
@@ -803,8 +768,10 @@ pub fn run_with_clock(
             Err(reason) => {
                 emit(
                     attempt,
-                    "disconnect",
-                    Body::Ended(reason.clone()),
+                    Body::Ended {
+                        private,
+                        reason: reason.clone(),
+                    },
                     clock(false)?,
                 )?;
                 // A compliance halt (WebSocket or REST) ends the worker at once.

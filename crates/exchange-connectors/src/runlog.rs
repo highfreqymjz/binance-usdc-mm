@@ -1764,13 +1764,9 @@ impl Connections {
         if !log.enabled() {
             return;
         }
-        let private = record.kind.starts_with("private");
+        let private = record.body.private();
         let slot = usize::from(private);
-        if matches!(record.kind.as_str(), "disconnect" | "private_disconnect") {
-            let reason = match &record.body {
-                crate::stream::Body::Ended(reason) => reason.as_str(),
-                _ => "",
-            };
+        if let crate::stream::Body::Ended { reason, .. } = &record.body {
             log.emit(
                 Event::new(Category::Connection, Reason::from_disconnect(reason))
                     .stream(private)
@@ -1783,7 +1779,7 @@ impl Connections {
                 Event::new(Category::Connection, Reason::ConnectionReady)
                     .stream(private)
                     .epoch(record.connection.into())
-                    .detail(&record.kind),
+                    .detail(record.body.kind()),
             );
             self.epochs[slot] = Some(record.connection);
         }

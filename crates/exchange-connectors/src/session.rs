@@ -6,7 +6,7 @@ use crate::{
     market::MarketAdapter,
     model_lifecycle::Policy as LifecyclePolicy,
     private,
-    protocol::market::{Content, PublicFrame, Reject},
+    protocol::market::{Content, Event as PublicEvent, PublicFrame, Reject},
 };
 use mm_core::{
     engine::{DecisionRecord, Engine, Event, Receipt, ReceiptOutcome, Work},
@@ -245,13 +245,7 @@ impl Session {
         binding.check_state(engine.state())?;
         crate::model_lifecycle::resource_pressure::start_observer();
         let identity = binding.contract.identity.clone();
-        let mut market = MarketAdapter::new(
-            binding.venue,
-            identity.clone(),
-            *binding.contract.units(),
-            engine.state().config.maximum_book_levels,
-        )?;
-        market.seed_sources(engine.state())?;
+        let market = MarketAdapter::new(binding.venue, identity.clone(), engine.state())?;
         Ok(Self {
             binding,
             last_private_transport_ns: 0,
@@ -781,12 +775,12 @@ impl Session {
         &mut self,
         engine: &mut Engine,
         frame: PublicFrame,
+        receive_ns: u64,
         apply_ns: u64,
         connection: Option<u32>,
         wall_time_ns: Option<u64>,
         sampled_receive_ns: Option<u64>,
     ) -> Result<Option<u64>> {
-        let receive_ns = frame.receive_ns;
         if sampled_receive_ns.is_some_and(|sampled| sampled > receive_ns) {
             return Err("sampled public receive time exceeds the ordered receipt time".into());
         }
@@ -811,20 +805,32 @@ impl Session {
         }
         // Connection transitions are transport evidence even when the first
         // packet on the new connection repeats an exchange event.
-        let observation = self.market.observation(&frame).map(|mut observation| {
-            observation.connection = connection;
-            observation.sampled_receive_ns = sampled_receive_ns;
-            observation.environment = connection.map(|_| self.binding.environment.as_str().into());
-            observation
-        });
-        if let Ok(observation) = &observation {
-            match engine
+        let PublicFrame {
+            evidence_sha256,
+            event,
+        } = frame;
+        let (observation, content) = match event {
+            Ok(PublicEvent { source, content }) => (
+                Some(self.market.observation(
+                    &source,
+                    &evidence_sha256,
+                    connection,
+                    sampled_receive_ns,
+                    connection.map(|_| self.binding.environment.as_str().into()),
+                )),
+                Ok(content),
+            ),
+            Err(reject) => (None, Err(reject)),
+        };
+        let mut late_trade = false;
+        if let Some(observation) = &observation {
+            let cursor = engine
                 .state()
                 .public_sources
-                .get(observation.stream.source())
-                .map_or(Ok(false), |cursor| -> Result<bool> {
-                    Ok(cursor.duplicate(observation)? && !cursor.reconstructs_depth(observation))
-                }) {
+                .get(observation.stream.source());
+            match cursor.map_or(Ok(false), |cursor| -> Result<bool> {
+                Ok(cursor.duplicate(observation)? && !cursor.reconstructs_depth(observation))
+            }) {
                 Ok(true) => return Ok(None),
                 Err(reason) => {
                     engine.apply(Event::ModelFault {
@@ -834,22 +840,18 @@ impl Session {
                 }
                 Ok(false) => {}
             }
+            late_trade = observation.stream == mm_core::input::PublicStream::AggregateTrade
+                && cursor
+                    .and_then(|cursor| cursor.native_sequence)
+                    .zip(observation.native_sequence)
+                    .is_some_and(|(high, id)| id < high);
         }
-        if let Ok(mut observation) = observation.clone()
-            && observation.stream == mm_core::input::PublicStream::AggregateTrade
-            && engine
-                .state()
-                .public_sources
-                .get(observation.stream.source())
-                .and_then(|cursor| cursor.native_sequence)
-                .zip(observation.native_sequence)
-                .is_some_and(|(high, id)| id < high)
-        {
+        if late_trade && let Some(mut observation) = observation {
             // Late missing public evidence is not replayed into today's BBO,
             // trade or past policy. Preserve the complete observed trade so a
             // verified conditional reconstruction has price/quantity/side,
             // not only an identity hash.
-            let historical_trade = match frame.content {
+            let historical_trade = match content {
                 Ok(Content::Trade(trade)) => mm_core::input::Fact::HistoricalPublicTrade(trade),
                 Ok(_) => return Err("aggregate trade source without its trade".into()),
                 Err(Reject::Book(reason) | Reject::Frame(reason)) => return Err(reason),
@@ -864,7 +866,6 @@ impl Session {
                     s.checked_add(1).ok_or("public source sequence overflow")
                 })?;
             let exchange_time_ns = crate::market::exchange_time_ns(&observation)?;
-            let evidence_hash = observation.raw_sha256.clone();
             let frame = Frame {
                 epoch: observation.epoch,
                 run_id: self.binding.deployment.clone(),
@@ -874,7 +875,7 @@ impl Session {
                 receive_ns,
                 wall_time_ns: wall_time_ns.unwrap_or(0),
                 exchange_time_ns,
-                evidence_hash,
+                evidence_hash: evidence_sha256,
                 facts: vec![
                     mm_core::input::Fact::PublicObservation(observation),
                     historical_trade,
@@ -906,26 +907,23 @@ impl Session {
             }
             return result.map(Some);
         }
-        let mut next = self.market.clone();
-        next.sync_sequences(engine.state());
-        let mut facts_committed = false;
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
-        let PublicFrame {
-            content,
-            raw_sha256,
-            ..
-        } = frame;
+        // The snapshot bridge state the frame leads to, adopted once the
+        // core has accepted the frame (or there is nothing to commit).
+        let mut awaiting_bridge = None;
+        let mut facts_committed = false;
         let committed = (|| {
-            let Some(mut frame) = next.canonical_frame(
+            let (frame, awaiting) = self.market.canonical_frame(
+                engine.state(),
                 content,
-                &raw_sha256,
+                evidence_sha256,
                 observation,
                 receive_ns,
-                &engine.state().book,
-            )?
-            else {
+            )?;
+            awaiting_bridge = Some(awaiting);
+            let Some(mut frame) = frame else {
                 self.refresh_health(engine, apply_ns)?;
                 return Ok(None);
             };
@@ -933,7 +931,6 @@ impl Session {
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when the statistical observation is unsupported. A
             // frame without Delivered remains a canonical-only frame.
-            // Commit adapter cursors only after the core accepts the frame.
             let (source, sequence, hash) = (
                 frame.source.clone(),
                 frame.sequence,
@@ -947,17 +944,15 @@ impl Session {
                 .is_some_and(|(seq, h)| *seq == sequence && *h == hash);
             result.map(Some)
         })();
+        if let Some(awaiting) = awaiting_bridge
+            && (committed.is_ok() || facts_committed)
+        {
+            self.market.set_awaiting_bridge(awaiting);
+        }
         match committed {
-            // A frame without facts leaves the book unchanged but may still
-            // advance adapter cursors (the Binance snapshot bridge).
-            Ok(sequence) => {
-                self.market = next;
-                Ok(sequence)
-            }
+            Ok(sequence) => Ok(sequence),
             Err(reason) => {
-                if facts_committed {
-                    self.market = next;
-                } else {
+                if !facts_committed {
                     self.last_public_transport_ns = previous;
                 }
                 // A rejected source event cannot leave a previously usable
@@ -1020,7 +1015,10 @@ impl Session {
         // Keep the terminal in the very same canonical/WAL transaction as
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
-        if evidence.event == "ORDER_TRADE_UPDATE" {
+        // Another contract's order update carries no order state of ours:
+        // it is account evidence only (`evidence.foreign` latches the
+        // account refresh).
+        if evidence.event == "ORDER_TRADE_UPDATE" && !evidence.foreign {
             if update.execution.as_deref() == Some("AMENDMENT") {
                 let raw_id = update.modify_id.ok_or("amendment lacks modifyId")?;
                 let observed = evidence.orders.first().ok_or("amendment lacks order state")?;

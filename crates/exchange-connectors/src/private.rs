@@ -4,10 +4,7 @@ use crate::{
     Result,
     execution::Binding,
     hash,
-    protocol::{
-        private as wire,
-        wire::{Item, decimal},
-    },
+    protocol::private as wire,
 };
 use mm_core::{
     engine::{CommandStatus, ReceiptOutcome, State},
@@ -17,6 +14,7 @@ use mm_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fill {
     pub external_id: String,
@@ -60,13 +58,13 @@ pub struct OrderUpdate {
     pub execution: Option<String>,
     /// Order status (`X`).
     pub status: Option<String>,
-    /// `M`, sent as a number or as its decimal text.
+    /// `M`.
     pub modify_id: Option<u64>,
     /// Order trade time (`o.T`).
     pub transaction_ms: Option<u64>,
 }
 /// One balance of an `ACCOUNT_UPDATE` (`a.B[]`). Amounts are the venue's
-/// decimal text, sent as a string or as a number.
+/// decimal text.
 #[derive(Debug, Clone, Default)]
 pub struct Balance {
     pub asset: Option<String>,
@@ -149,23 +147,27 @@ pub const BINANCE_RECORDED_EVENTS: &[&str] = &[
     "GRID_UPDATE",
     "ALGO_UPDATE",
 ];
-fn string<'i>(item: &'i Option<Item<'_>>) -> Option<&'i str> {
-    item.as_ref().and_then(Item::as_str)
+fn string<'i>(field: &'i Option<Cow<'_, str>>) -> Option<&'i str> {
+    field.as_deref()
 }
-fn integer(item: &Option<Item<'_>>) -> Option<u64> {
-    item.as_ref().and_then(Item::as_u64)
-}
-/// An identifier sent as a non-empty string or as a number.
-fn identifier(item: &Option<Item<'_>>) -> Result<String> {
-    match item {
-        Some(Item::Str(text)) if !text.is_empty() => Ok(text.to_string()),
-        Some(Item::U64(number)) => Ok(number.to_string()),
-        Some(Item::Number(number)) => Ok(number.clone()),
+/// An identifier: a non-empty string, or a number.
+fn identifier(field: &Option<wire::Id>) -> Result<String> {
+    match field {
+        Some(wire::Id(text)) if !text.is_empty() => Ok(text.clone()),
         _ => Err("missing private identifier".into()),
     }
 }
-fn side(item: &Option<Item<'_>>, reason: &str) -> Result<i64> {
-    match string(item) {
+fn symbol(field: &Option<Cow<'_, str>>) -> Result<String> {
+    match string(field) {
+        Some(text) if !text.is_empty() => Ok(text.to_owned()),
+        _ => Err("missing private identifier".into()),
+    }
+}
+fn decimal(field: &Option<Cow<'_, str>>, scale: u8) -> Result<i64> {
+    mm_core::atoms(string(field).ok_or("missing exact decimal")?, scale)
+}
+fn side(field: &Option<Cow<'_, str>>, reason: &str) -> Result<i64> {
+    match string(field) {
         Some("BUY") => Ok(1),
         Some("SELL") => Ok(-1),
         _ => Err(reason.into()),
@@ -175,76 +177,51 @@ fn account_update(account: Option<&wire::Account<'_>>) -> AccountUpdate {
     let Some(account) = account else {
         return AccountUpdate::default();
     };
-    let owned = |item: &Option<Item<'_>>| string(item).map(str::to_owned);
-    let amount = |item: &Option<Item<'_>>| {
-        item.as_ref()
-            .and_then(Item::text)
-            .map(std::borrow::Cow::into_owned)
-    };
+    let owned = |field: &Option<Cow<'_, str>>| string(field).map(str::to_owned);
     AccountUpdate {
         reason: owned(&account.reason),
-        balances: account
-            .balances
-            .as_ref()
-            .and_then(|rows| rows.0.as_ref())
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| match &row.0 {
-                        Some(balance) => Balance {
-                            asset: owned(&balance.asset),
-                            wallet: amount(&balance.wallet),
-                            change: amount(&balance.change),
-                        },
-                        None => Balance::default(),
-                    })
-                    .collect()
-            }),
-        positions: account
-            .positions
-            .as_ref()
-            .and_then(|rows| rows.0.as_ref())
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| match &row.0 {
-                        Some(position) => Position {
-                            symbol: owned(&position.symbol),
-                            position_side: owned(&position.position_side),
-                            margin_type: owned(&position.margin_type),
-                            amount: amount(&position.amount),
-                            entry_price: amount(&position.entry_price),
-                        },
-                        None => Position::default(),
-                    })
-                    .collect()
-            }),
+        balances: account.balances.as_ref().map(|rows| {
+            rows.iter()
+                .map(|balance| Balance {
+                    asset: owned(&balance.asset),
+                    wallet: owned(&balance.wallet),
+                    change: owned(&balance.change),
+                })
+                .collect()
+        }),
+        positions: account.positions.as_ref().map(|rows| {
+            rows.iter()
+                .map(|position| Position {
+                    symbol: owned(&position.symbol),
+                    position_side: owned(&position.position_side),
+                    margin_type: owned(&position.margin_type),
+                    amount: owned(&position.amount),
+                    entry_price: owned(&position.entry_price),
+                })
+                .collect()
+        }),
     }
 }
-/// The evidence of one parsed user data frame. `evidence_hash` is the hash
+/// The evidence of one parsed user data event. `evidence_hash` is the hash
 /// of the frame's bytes.
 pub fn decode(
     binding: &Binding,
-    frame: &wire::Frame<'_>,
+    v: &wire::Event<'_>,
     evidence_hash: String,
 ) -> Result<PrivateEvidence> {
     let mut fills = Vec::new();
     let mut orders = Vec::new();
     let h = evidence_hash;
     let u = binding.contract.units();
-    let absent = wire::Event::default();
-    let v = frame.event().unwrap_or(&absent);
     let event = string(&v.event);
     let no_order = wire::Order::default();
-    let o = v
-        .order
-        .as_ref()
-        .and_then(|order| order.0.as_ref())
-        .unwrap_or(&no_order);
+    let o = v.order.as_ref().unwrap_or(&no_order);
     let update = if event == Some("ORDER_TRADE_UPDATE") {
         OrderUpdate {
             execution: string(&o.execution).map(str::to_owned),
             status: string(&o.status).map(str::to_owned),
-            modify_id: integer(&o.modify_id).or_else(|| string(&o.modify_id)?.parse().ok()),
-            transaction_ms: integer(&o.transaction_ms),
+            modify_id: o.modify_id.as_ref().and_then(wire::Id::number),
+            transaction_ms: o.transaction_ms,
         }
     } else {
         OrderUpdate::default()
@@ -253,12 +230,11 @@ pub fn decode(
         fills,
         orders,
         event: event.to_owned(),
-        event_ms: integer(&v.event_ms),
-        transaction_ms: integer(&v.transaction_ms),
+        event_ms: v.event_ms.as_ref().and_then(wire::Id::number),
+        transaction_ms: v.transaction_ms.as_ref().and_then(wire::Id::number),
         foreign,
         update,
-        account: (event == "ACCOUNT_UPDATE")
-            .then(|| account_update(v.account.as_ref().and_then(|account| account.0.as_ref()))),
+        account: (event == "ACCOUNT_UPDATE").then(|| account_update(v.account.as_ref())),
         evidence_hash,
     };
     // An execution of another contract is separated from the target
@@ -274,7 +250,7 @@ pub fn decode(
         return Ok(evidence(fills, orders, true, event, h));
     }
     if event == Some("ORDER_TRADE_UPDATE") {
-        let symbol = identifier(&o.symbol)?;
+        let symbol = symbol(&o.symbol)?;
         if string(&o.position_side) != Some("BOTH") {
             return Err("private order outside one-way position mode".into());
         }
@@ -284,10 +260,10 @@ pub fn decode(
             client_id: client_id.clone(),
             exchange_order_id: exchange_order_id.clone(),
             symbol: symbol.clone(),
-            price: Some(decimal(o.price.as_ref(), u.price_decimals)?),
+            price: Some(decimal(&o.price, u.price_decimals)?),
             side: side(&o.side, "invalid order side")?,
-            total: decimal(o.quantity.as_ref(), u.quantity_decimals)?,
-            filled: decimal(o.filled.as_ref(), u.quantity_decimals)?,
+            total: decimal(&o.quantity, u.quantity_decimals)?,
+            filled: decimal(&o.filled, u.quantity_decimals)?,
             terminal: matches!(
                 string(&o.status),
                 Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED")
@@ -296,9 +272,8 @@ pub fn decode(
         });
         if string(&o.execution) == Some("TRADE") {
             let currency = string(&o.fee_asset).map(str::to_owned);
-            let amount = identifier(&o.fee).ok();
             let (fee_atoms, fee_residual) = crate::fees::reported(
-                amount.as_deref(),
+                string(&o.fee).filter(|amount| !amount.is_empty()),
                 currency.as_deref(),
                 &binding.contract.identity.settlement_currency,
                 binding.contract.money_decimals,
@@ -309,13 +284,13 @@ pub fn decode(
                 exchange_order_id,
                 symbol,
                 side: side(&o.side, "invalid fill side")?,
-                quantity: decimal(o.last_quantity.as_ref(), u.quantity_decimals)?,
-                price: decimal(o.last_price.as_ref(), u.price_decimals)?,
+                quantity: decimal(&o.last_quantity, u.quantity_decimals)?,
+                price: decimal(&o.last_price, u.price_decimals)?,
                 fee: fee_atoms,
                 fee_residual,
                 fee_currency: currency,
-                maker: o.maker.as_ref().and_then(Item::as_bool),
-                event_ms: integer(&o.transaction_ms).ok_or("missing fill clock")?,
+                maker: o.maker,
+                event_ms: o.transaction_ms.ok_or("missing fill clock")?,
                 evidence_hash: h.clone(),
             });
         }
@@ -328,20 +303,23 @@ pub fn decode(
         // (`Ledger::trade`: same id, side, quantity and price; fee filled in
         // once). It proves nothing about the order's state.
         // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Trade-Lite
-        let symbol = identifier(&v.symbol)?;
         fills.push(Fill {
+            symbol: symbol(&v.symbol)?,
             external_id: identifier(&v.trade_id)?,
             client_id: string(&v.client_id).map(str::to_owned),
             exchange_order_id: identifier(&v.order_id)?,
-            symbol,
             side: side(&v.side, "invalid fill side")?,
-            quantity: decimal(v.last_quantity.as_ref(), u.quantity_decimals)?,
-            price: decimal(v.last_price.as_ref(), u.price_decimals)?,
+            quantity: decimal(&v.last_quantity, u.quantity_decimals)?,
+            price: decimal(&v.last_price, u.price_decimals)?,
             fee: None,
             fee_residual: 0,
             fee_currency: None,
-            maker: v.maker.as_ref().and_then(Item::as_bool),
-            event_ms: integer(&v.transaction_ms).ok_or("missing fill clock")?,
+            maker: v.maker,
+            event_ms: v
+                .transaction_ms
+                .as_ref()
+                .and_then(wire::Id::number)
+                .ok_or("missing fill clock")?,
             evidence_hash: h.clone(),
         });
     } else if !event.is_some_and(|e| BINANCE_RECORDED_EVENTS.contains(&e)) {
