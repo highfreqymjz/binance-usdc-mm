@@ -155,7 +155,7 @@ R3 全部完成后只部署一次：旧实例关账留档，新实例在空目�
 ### 0. 放行前提（§15、§17 分阶段放行）
 
 - [ ] main 上 M0–M4 与 #411 的接管 PR 已合并，IMPLEMENTATION_STATUS 顶部无未结的「实际消费者未接管」项；#408 的同版取证项已列好分母和时间窗。通过：交接页与 #485 当前评论一致。
-- [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、经营开始时刻与 T/T_g、旧实例已消耗亏损额度不随新 WAL 保留的处理方式（见第 4 步）、旧实例经营报告状态、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
+- [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、经营开始时刻与 T/T_g、旧实例已消耗亏损额度不随新 WAL 保留的处理方式（见第 4 步）、旧实例经营报告状态、SOLUSDC 是否在 `fundingInfo` 列表中（见第 3 步）、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
 - [ ] 目标机 CPU 额度已恢复：`/proc/stat` 两次读数间 steal 接近 0，云控制台 CPU 积分余额足以覆盖预热。通过：记录读数与时间；额度不足就不启动（2026-12-03 的退出原因即额度耗尽）。
 
 ### 1. 构建与并排安装（§16.3 持久化/状态身份；deploy/README.md「当前版本的不可变发布」）
@@ -194,6 +194,16 @@ R3 全部完成后只部署一次：旧实例关账留档，新实例在空目�
 
 - [ ] `sudo bash /opt/mm/releases/SHA/bin/mm-release-install.sh --release /opt/mm/releases/SHA --switch`。通过：`current -> releases/SHA`，daemon-reload 完成，单元与发布中的模板一致。
 - [ ] `sudo /opt/mm/current/bin/mm-preflight.sh --required-free-gb N`。`N` 取旧实例实测：`du -s --block-size=1G /var/lib/mm/OLD` 中 WAL、检查点与学习状态的占用（§16.1 工程资源「实测」），不取经验值。通过：六项全部 PASS。
+- [ ] Funding 上下限（只读公共接口，在目标机执行，不带凭据、不经 EnvironmentFile；不从开发机访问交易所）：
+
+  ```sh
+  d=$(mktemp -d)
+  /opt/mm/current/bin/exchange-connectors --venue binance --environment live --symbol SOLUSDC \
+    query funding-info --state-dir "$d" > "$d/funding-info.json"
+  python3 -I -c 'import json,sys; e=json.load(open(sys.argv[1])); print(e["source"]["body_sha256"], [r for r in e["payload"] if r.get("symbol") == "SOLUSDC"])' "$d/funding-info.json"
+  ```
+
+  这是 `GET /fapi/v1/fundingInfo`（公共、无参数，只列出有调整的合约）。通过：记录响应摘要、接收时间，以及 SOLUSDC 行的 `adjustedFundingRateCap`、`adjustedFundingRateFloor`、`fundingIntervalHours`。SOLUSDC 不在列表中时不算失败：Funding 结算上下限不可得，参考期限截在下一次结算前（#646 的 Funding 支持依赖此项），在部署前报告中列为「维护者决定事项」。
 
 ### 4. 新实例身份、空目录与配置（§16.1、§16.2；deploy/README.md「Live 实例配置」）
 
