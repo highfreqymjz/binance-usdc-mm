@@ -1070,13 +1070,17 @@ struct LiveScan<'a> {
     tails: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[f64]>>>,
     marks: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[[f64; 2]]>>>,
     capital: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
+    /// κ by (inventory, remaining seconds): `curvature`.
+    curvatures: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
     /// By (life, seconds since the command): `flight`.
     flights: std::cell::RefCell<std::collections::HashMap<(u8, u64), std::rc::Rc<kernel::InFlight>>>,
 }
 
 /// Queue values of one row, cached by (slot, inventory its later fills
 /// start from, served by the row): index ℓ is the value of ℓ remaining lots.
-type RowCache = std::collections::HashMap<(usize, i64, bool), Vec<f64>>;
+/// Beside the values, index ℓ of the second vector is the probability that
+/// lot ℓ fills after the row (`remainder_values`).
+type RowCache = std::collections::HashMap<(usize, i64, bool), (Vec<f64>, Vec<f64>)>;
 
 impl LiveScan<'_> {
     fn point_queue(share: Option<f64>, ahead: Interval) -> Result<f64> {
@@ -1272,10 +1276,12 @@ impl LiveScan<'_> {
     fn remainder_values(
         &self, row: &kernel::LivePointRow, present: &Present, after: i64, served: Option<usize>,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         let width = usize::try_from(present.width).map_err(|_| "negative remainder quantity")?;
         work.charge(width.saturating_add(1))?;
-        reserve_solver_items::<f64>(work, width.saturating_add(1))?;
+        reserve_solver_items::<f64>(work, width.saturating_add(1).saturating_mul(2))?;
+        let mut reach = Vec::with_capacity(width + 1);
+        reach.push(0.0);
         let ScanOrder { side, price, queue } = present.order;
         let filled_now = match served {
             Some(channel) => Some(self.tails(channel, queue, present.width, work)?),
@@ -1328,6 +1334,7 @@ impl LiveScan<'_> {
                 // end's own time: its changes are in `recede_mark`.
                 let (flown, flown_mark) = self.flown(side, &cancel, j as i64, &kernel::LivePointRow { mark_change_ticks: 0.0, ..*row }, None, work)?;
                 let fill = lot.fill + lot.recede * flown;
+                reach.push(fill.clamp(0.0, 1.0));
                 if fill > 0.0 {
                     // The conditional mean fill time lies in the policy's
                     // duration; a lot whose mean fill time lies past the
@@ -1348,8 +1355,10 @@ impl LiveScan<'_> {
             // flight since the cut.
             let flight = if resting { self.flight(Life::Cancelling, 0.0)? } else { self.flight(present.life, row.elapsed_seconds)? };
             for j in 1..=width {
+                reach.push(0.0);
                 if reachable {
                     let (flown, flown_mark) = self.flown(side, &flight, position(j), row, served.filter(|_| own_after == own_cut), work)?;
+                    reach[j] = flown.clamp(0.0, 1.0);
                     if flown > 0.0 {
                         accumulated += flown * (edge + step(after + i64::from(side) * j as i64, later)?);
                     }
@@ -1364,23 +1373,78 @@ impl LiveScan<'_> {
         if values.iter().any(|value| !value.is_finite()) {
             return Err("Unknown: remainder queue value is not finite".into());
         }
-        Ok(values)
+        Ok((values, reach))
     }
 
     fn cached_remainder<'c>(
         &self, cache: &'c mut RowCache, row: &kernel::LivePointRow, present: &Present, after: i64,
         served: Option<usize>, work: &mut dyn SolverWork,
-    ) -> Result<&'c Vec<f64>> {
+    ) -> Result<&'c (Vec<f64>, Vec<f64>)> {
         let key = (present.slot, after, served.is_some());
         if !cache.contains_key(&key) {
             let values = self.remainder_values(row, present, after, served, work)?;
             cache.insert(key, values);
         }
         let values = cache.get(&key).ok_or("queue value cache lost an entry")?;
-        if !(0..values.len() as i64).contains(&present.lots) {
+        if !(0..values.0.len() as i64).contains(&present.lots) {
             return Err("queue value cache does not cover its remainder".into());
         }
         Ok(values)
+    }
+
+    /// κ(n) = 2V(n) − V(n−1) − V(n+1) at `remaining` seconds left.
+    fn curvature(&self, lots: i64, remaining: f64) -> Result<f64> {
+        let key = (lots, remaining.to_bits());
+        if let Some(&curvature) = self.curvatures.borrow().get(&key) {
+            return Ok(curvature);
+        }
+        let curvature = 2.0 * self.value(lots, remaining)? - self.value(lots - 1, remaining)? - self.value(lots + 1, remaining)?;
+        self.curvatures.borrow_mut().insert(key, curvature);
+        Ok(curvature)
+    }
+
+    /// The two-sided term of a bid and an ask that both stay exposed after
+    /// the row (#407 K3/K7, final design §11): each order's queue value sums
+    /// its own lots' V differences from the same inventory, so the lots that
+    /// both sides fill are owed
+    ///   Σ_{i≤ℓ_b, j≤ℓ_a} P(K_b ≥ i, K_a ≥ j) κ(n),  n = q' + i − j.
+    /// The joint tail is the product of the two lots' fill probabilities
+    /// after the row: under the published continuation an order's fills and
+    /// its end depend only on the events of its own side (the trades that
+    /// serve it and its own touch's changes), and the two sides' events are
+    /// disjoint classes of one sequence of independent events, whose
+    /// subsequences are independent. (A touch change of either side used
+    /// to end both orders; that shared end is gone with the policy.) The
+    /// fills inside a Cancel's flight are bounded by a time window, which
+    /// both sides share; they enter the product as if independent too.
+    fn two_sided(
+        &self, bid: &[f64], ask: &[f64], lots: [i64; 2], inventory: i64, remaining: f64, work: &mut dyn SolverWork,
+    ) -> Result<f64> {
+        work.charge((lots[0].unsigned_abs() as usize).saturating_mul(lots[1].unsigned_abs() as usize))?;
+        let mut total = 0.0;
+        for i in 1..=lots[0] {
+            if bid[i as usize] == 0.0 { continue; }
+            for j in 1..=lots[1] {
+                if ask[j as usize] == 0.0 { continue; }
+                total += bid[i as usize] * ask[j as usize] * self.curvature(inventory + i - j, remaining)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// `two_sided` of the orders present on opposite sides, the first of
+    /// each side, each read at its own cache entry.
+    fn two_sided_present(
+        &self, row: &kernel::LivePointRow, present: &[Present], served: Option<usize>, cache: &mut RowCache,
+        work: &mut dyn SolverWork,
+    ) -> Result<f64> {
+        let find = |side: i8| present.iter().enumerate().find(|(_, order)| order.order.side == side && order.lots > 0);
+        let (Some((bid_at, bid)), Some((ask_at, ask))) = (find(1), find(-1)) else { return Ok(0.0) };
+        let q = self.inventory;
+        let channel = |at: usize| row.channel.filter(|_| served == Some(at));
+        let bids = self.cached_remainder(cache, row, bid, q, channel(bid_at), work)?.1.clone();
+        let asks = &self.cached_remainder(cache, row, ask, q, channel(ask_at), work)?.1;
+        self.two_sided(&bids, asks, [bid.lots, ask.lots], q, self.remaining - row.elapsed_seconds, work)
     }
 
     /// Point value of one branch of a live row with these orders present:
@@ -1411,9 +1475,9 @@ impl LiveScan<'_> {
         let Some((index, channel)) = reached else {
             let mut value = self.value(q, successor)?;
             for order in present.iter().filter(|order| order.lots > 0) {
-                value += self.cached_remainder(cache, row, order, q, None, work)?[order.lots as usize];
+                value += self.cached_remainder(cache, row, order, q, None, work)?.0[order.lots as usize];
             }
-            return Ok(value);
+            return Ok(value + self.two_sided_present(row, present, None, cache, work)?);
         };
         let filled = present[index];
         let side = i64::from(filled.order.side);
@@ -1433,13 +1497,16 @@ impl LiveScan<'_> {
             let mut outcome = self.value(after, successor)? + k as f64 * edge;
             for (other, order) in present.iter().enumerate() {
                 if other != index && order.lots > 0 {
-                    outcome += self.cached_remainder(cache, row, order, after, None, work)?[order.lots as usize];
+                    outcome += self.cached_remainder(cache, row, order, after, None, work)?.0[order.lots as usize];
                 }
             }
             value += mass * outcome;
         }
-        value += self.cached_remainder(cache, row, &filled, q, Some(channel), work)?[filled.lots as usize];
-        Ok(value)
+        value += self.cached_remainder(cache, row, &filled, q, Some(channel), work)?.0[filled.lots as usize];
+        // The reached order's lots that fill after the row against the
+        // other side's: the lots it fills in the row already moved the other
+        // order's inventory above.
+        Ok(value + self.two_sided_present(row, present, Some(index), cache, work)?)
     }
 
     /// Q(a, L) = Σ_r π_r [λ_r V_r(target L) + λ'_r V_r(alternate) + (1 − λ_r − λ'_r) V_r(none)
@@ -1693,6 +1760,7 @@ fn score_live_candidates(
         marks: Default::default(),
         capital: Default::default(),
         flights: Default::default(),
+        curvatures: Default::default(),
     };
     let expected_seconds: f64 = scan.rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
     // The resting orders at their real queue positions (`queue_ahead_lots`,

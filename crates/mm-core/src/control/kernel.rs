@@ -856,7 +856,23 @@ pub(super) const WINDOWS: usize = 5;
 ///
 /// Positions are solved in increasing x until every table is below
 /// binary64 precision of its scale; past the last position W, C, F, K, K^C
-/// are 0, D is Σ π_r τ_r / ω and C_R its closed-form limit. The law's
+/// are 0, D is Σ π_r τ_r / ω and C_R its closed-form limit.
+///
+/// Termination. Each equation above is a contraction in exact arithmetic:
+/// with ρ = Σ_c π_c P_c(S < x) / (1 − p₀) < 1 − ω/(1 − p₀), W(x) is at most
+/// its inhomogeneous term plus ρ times the largest earlier value in reach,
+/// and the inhomogeneous terms (tails of the quantity laws) fall to zero,
+/// so W, C, F, K, K^C fall to zero geometrically in the number of trades a
+/// lot still needs. The computed values follow them with a relative error
+/// of a few ulps per position and an absolute error of the bin sums'
+/// resolution r = n·2⁻¹⁰⁵·|Σf| (`Series`), which the equation amplifies to
+/// at most r (1 − p₀)/ω. That stays some thirty binary orders below ε for
+/// any table that fits in memory, and is checked against ε at every
+/// position, so each computed table falls below ε once its exact value is
+/// below ε/2, with one or with several serving channels (each channel's
+/// copy of a table holds the same values and the same two-word prefix). An
+/// in-flight window's tables end where they fall below that precision
+/// (K is nonincreasing in x), each at its own length. The law's
 /// duration bounds the Keep policy: after N events the order still rests
 /// with probability (1 − ω)^N ≤ ε (binary64), and no event lasts longer
 /// than its row's time support.
@@ -994,6 +1010,9 @@ fn queue_continuation(
             .saturating_mul(8 + 2 * nodes * (nodes + 1)).saturating_add(tables);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut values = vec![0.0; tables];
+        // An in-flight window whose tables have fallen below precision: it
+        // is zero from there on and holds no further position.
+        let mut closed = vec![false; nodes + 1];
         // (T, D, G) of each serving channel at the current position.
         let mut tails = vec![[0.0_f64; 3]; channels.len()];
         let mut x: i64 = 0;
@@ -1028,6 +1047,10 @@ fn queue_continuation(
             values[REST_SECONDS] = rest / stay;
             values[RECEDE_MARK] = (idle_mark * share * (1.0 - fill) + recede_mark + receded) / stay;
             for g in 1..=nodes {
+                if closed[g] {
+                    (values[WINDOWS + 2 * (g - 1)], values[WINDOWS + 2 * (g - 1) + 1]) = (0.0, 0.0);
+                    continue;
+                }
                 let (mut within, mut within_mark) = (0.0, 0.0);
                 for (at, (&(channel, ..), tables)) in channels.iter().zip(&series).enumerate() {
                     let pmf = &pmfs[channel];
@@ -1061,8 +1084,10 @@ fn queue_continuation(
                 return Err("Unknown: queue continuation is not finite".into());
             }
             for tables in &mut series {
-                for (table, &value) in tables.iter_mut().zip(&values) {
-                    table.push(value);
+                for (index, (table, &value)) in tables.iter_mut().zip(&values).enumerate() {
+                    if index < WINDOWS || !closed[(index - WINDOWS) / 2 + 1] {
+                        table.push(value);
+                    }
                 }
             }
             mark_scale = (0..tables).filter(|table| ![FILL, FILL_SECONDS, REST_SECONDS].contains(table) && (*table < WINDOWS || (*table - WINDOWS) % 2 == 1))
@@ -1083,6 +1108,29 @@ fn queue_continuation(
             });
             if settled || channels.is_empty() {
                 break;
+            }
+            for g in 1..=nodes {
+                closed[g] = closed[g] || (values[WINDOWS + 2 * (g - 1)] <= f64::EPSILON
+                    && values[WINDOWS + 2 * (g - 1) + 1].abs() <= f64::EPSILON * mark_scale);
+            }
+            // The stopping rule is reachable only while a bin sum resolves
+            // finer than what it waits for (`Series::resolution`). Past that
+            // the table cannot be completed in binary64: reported, not run
+            // until the work budget ends.
+            // A rounding r of the bin sums holds a table at about
+            // r (1 − p₀)/ω, the equation's own amplification.
+            let unresolved = series.first().is_some_and(|tables| (0..tables.len()).any(|table| {
+                let waits_for = match table {
+                    REST_SECONDS | RECEDE_MARK => return false,
+                    FILL_SECONDS => f64::EPSILON * time_scale,
+                    FILL => f64::EPSILON,
+                    table if (table - WINDOWS) % 2 == 0 => f64::EPSILON,
+                    _ => f64::EPSILON * mark_scale,
+                };
+                waits_for > 0.0 && !(tables[table].resolution() * stay / terminal < waits_for)
+            }));
+            if unresolved {
+                return Err("Unknown: queue continuation sums no longer resolve its stopping precision".into());
             }
         }
         let positions = usize::try_from(x).map_err(|_| "queue continuation position overflow")?;
@@ -1184,25 +1232,55 @@ impl ServicePmf {
 /// constant (`beyond`) past it, with its prefix sums and its geometric
 /// running sums G(y) = Σ_{i≤y} r^{y−i} f(i), so a convolution with a
 /// `ServicePmf` of ratio r costs one term per bin.
+///
+/// A sum over a bin is a difference of two prefix sums, so it resolves no
+/// finer than the prefix sums do. A binary64 prefix resolves ulp(Σf): once
+/// f falls to that size every later entry rounds the prefix by a whole ulp,
+/// the bin sums stay whole ulps, and a table solved through them stops
+/// decaying at a value above f64::EPSILON (the recursion then never meets
+/// its stopping rule). The prefix is therefore held as an unevaluated sum
+/// of two binary64 numbers (`prefix` + `prefix_low`, |low| ≤ ulp(prefix)/2),
+/// each entry added without error (Knuth's two-sum, then renormalized). The
+/// only rounding left is in the low word: at most ulp(low) ≤ 2⁻¹⁰⁵·|Σf| per
+/// entry, so after n entries a bin sum is exact to n·2⁻¹⁰⁵·|Σf|, and a
+/// difference of the high words within a factor of two of each other is
+/// exact (Sterbenz).
 #[derive(Debug, Clone)]
 pub(super) struct Series {
     ratio: f64,
     beyond: f64,
     values: Vec<f64>,
     prefix: Vec<f64>,
+    prefix_low: Vec<f64>,
     geometric: Vec<f64>,
 }
 
 impl Series {
     pub(super) fn new(ratio: f64, beyond: f64) -> Self {
-        Self { ratio, beyond, values: Vec::new(), prefix: vec![0.0], geometric: vec![0.0] }
+        Self { ratio, beyond, values: Vec::new(), prefix: vec![0.0], prefix_low: vec![0.0], geometric: vec![0.0] }
     }
 
     pub(super) fn push(&mut self, value: f64) {
         let last = self.values.len();
-        self.prefix.push(self.prefix[last] + value);
+        // high + value = sum + error exactly.
+        let high = self.prefix[last];
+        let sum = high + value;
+        let shadow = sum - high;
+        let error = (high - (sum - shadow)) + (value - shadow);
+        let low = self.prefix_low[last] + error;
+        // Renormalize: |low| ≤ ulp(sum), so sum + low = high' + low' exactly.
+        let renormalized = sum + low;
+        self.prefix.push(renormalized);
+        self.prefix_low.push(low - (renormalized - sum));
         self.geometric.push(self.ratio * self.geometric[last] + value);
         self.values.push(value);
+    }
+
+    /// Bound on the rounding of a bin sum of this series (`range`): the
+    /// low-word roundings of its entries, n·2⁻¹⁰⁵·|Σf|.
+    pub(super) fn resolution(&self) -> f64 {
+        let held = self.values.len();
+        held as f64 * self.prefix[held].abs() * f64::EPSILON * f64::EPSILON / 2.0
     }
 
     pub(super) fn len(&self) -> i64 {
@@ -1212,6 +1290,7 @@ impl Series {
     pub(super) fn shrink(&mut self) {
         self.values.shrink_to_fit();
         self.prefix.shrink_to_fit();
+        self.prefix_low.shrink_to_fit();
         self.geometric.shrink_to_fit();
     }
 
@@ -1224,14 +1303,16 @@ impl Series {
         }
     }
 
-    fn prefix_at(&self, y: i64) -> f64 {
+    /// (high, low) of Σ_{i≤y} f(i); past the held entries the constant
+    /// `beyond` is added to the low word's side.
+    fn prefix_at(&self, y: i64) -> (f64, f64) {
         let held = self.len();
         if y <= 0 {
-            0.0
+            (0.0, 0.0)
         } else if y <= held {
-            self.prefix[y as usize]
+            (self.prefix[y as usize], self.prefix_low[y as usize])
         } else {
-            self.prefix[held as usize] + self.beyond * (y - held) as f64
+            (self.prefix[held as usize], self.prefix_low[held as usize] + self.beyond * (y - held) as f64)
         }
     }
 
@@ -1251,7 +1332,11 @@ impl Series {
     /// Σ_{i=a}^{b} f(i), a ≥ 1.
     fn range(&self, a: i64, b: i64) -> f64 {
         let a = a.max(1);
-        if b < a { 0.0 } else { self.prefix_at(b) - self.prefix_at(a - 1) }
+        if b < a {
+            return 0.0;
+        }
+        let (upper, lower) = (self.prefix_at(b), self.prefix_at(a - 1));
+        (upper.0 - lower.0) + (upper.1 - lower.1)
     }
 
     /// Σ_{i=a}^{b} r^{b−i} f(i), a ≥ 1.
