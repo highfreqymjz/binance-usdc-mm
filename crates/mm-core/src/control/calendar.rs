@@ -14,11 +14,14 @@
 //! - a cycle read at an elapsed time e between two truncation nodes is read
 //!   at the node below, and the change over the cell is bounded by the
 //!   increments of monotone quantities (`cell_bound`);
-//! - an end inside a node cell (c_{h−1}, c_h] is booked at its right end and
-//!   costs at most its mass times the range of the values it reads over the
-//!   cell's times;
+//! - the ends inside a node cell (c_{h−1}, c_h] are read at their
+//!   conditional mean time (from E[min(σ, v)] and the running mass at the
+//!   two nodes), so the affine part g·σ of every value is booked exactly;
+//!   they cost their mass times each value's movement off its affine line
+//!   over the cell and the spread of the gains read;
 //! - a value read between two calendar times is interpolated, within the
-//!   range of its two neighbours plus their errors;
+//!   range of its two neighbours, their errors and the step's amplitude
+//!   (`amplitude`: how far a fresh cycle can move V within one step);
 //! - every value read carries the error published with it;
 //! - the truncation law's own error (`TruncationError`) at every node read;
 //! - past the cycles' last node read, the running mass left times the
@@ -146,11 +149,11 @@ struct History {
 
 impl History {
     /// The value of state `at` at `time` and its error: interpolated between
-    /// the two calendar times around it, its error their larger error plus
-    /// the distance between their values (V between two calendar times is
-    /// within their range: the reward is a rate and every end is booked
-    /// in its cell, `cell_bound`). None before the kept history.
-    fn read(&self, at: usize, time: f64) -> Option<(f64, f64)> {
+    /// the two calendar times around it, its error their larger error, the
+    /// distance between their values, and `amplitude(at, step)`, the bound
+    /// on how far V moves beyond its two ends inside one step
+    /// (`Amplitude`). None before the kept history.
+    fn read(&self, at: usize, time: f64, amplitude: &dyn Fn(usize, f64) -> f64) -> Option<(f64, f64)> {
         let index = self.times.partition_point(|&kept| kept < time);
         if index < self.times.len() && self.times[index] == time {
             return Some((self.values[index][at], self.errors[index][at]));
@@ -159,9 +162,33 @@ impl History {
             return None;
         }
         let (low, high) = (index - 1, index);
-        let share = (time - self.times[low]) / (self.times[high] - self.times[low]);
+        let step = self.times[high] - self.times[low];
+        let share = (time - self.times[low]) / step;
         let (left, right) = (self.values[low][at], self.values[high][at]);
-        Some((left + share * (right - left), self.errors[low][at].max(self.errors[high][at]) + (right - left).abs()))
+        Some((left + share * (right - left),
+            self.errors[low][at].max(self.errors[high][at]) + (right - left).abs() + amplitude(at, step)))
+    }
+}
+
+/// How far a state's value V(t′) can move beyond the range of its values at
+/// the two calendar times t_i < t′ < t_{i+1} around it, the step Δt = t_{i+1} − t_i
+/// (#660 review B4): a state that waits is linear in time (zero); a quoting
+/// state's value starts a fresh cycle at t′, which within Δt of elapsed time
+/// earns at most its holding reward, pays at most its requests, and moves
+/// (ends or fills) with at most the mass `ended + filled_lots` of its
+/// truncation at the first node at or above Δt; a moved mass reads a value
+/// anywhere in the range computed so far.
+fn amplitude(
+    inputs: &CalendarInputs<'_>, nodes: &[f64], at: usize, step: f64, holding_bound: f64, value_range: f64,
+) -> f64 {
+    match &inputs.actions[at] {
+        CalendarAction::Wait => 0.0,
+        CalendarAction::Quote(cycle) => {
+            let index = nodes.partition_point(|&node| node < step);
+            let Some(node) = cycle.truncated.get(index).or(cycle.truncated.last()) else { return value_range };
+            let moved = node.ended.iter().sum::<f64>() + node.filled_lots;
+            holding_bound * step + inputs.request_weight.abs() * node.requests + value_range * moved
+        }
     }
 }
 
@@ -220,18 +247,30 @@ pub(crate) fn calendar_values(
         start = end;
     }
     work.charge(times.len())?;
+    reserve_solver_items::<f64>(work, times.len())?;
     // The longest elapsed time a cycle is read at with a kept value: past
     // the node where every cycle's running mass is gone, nothing ends.
     let running_after = |h: usize| inputs.actions.iter().map(|action| match action {
         CalendarAction::Quote(cycle) => cycle.truncated.get(h).map_or(0.0, |node| node.running.iter().sum::<f64>()),
         CalendarAction::Wait => 0.0,
     }).fold(0.0_f64, f64::max);
-    let last_read = (0..nodes.len()).find(|&h| running_after(h) == 0.0).unwrap_or(nodes.len().saturating_sub(1));
+    // The first node past which every cycle's running mass is within binary64
+    // precision: the ends after it are counted at the largest value range
+    // (`left_over`).
+    let last_read = (0..nodes.len()).find(|&h| running_after(h) <= f64::EPSILON).unwrap_or(nodes.len().saturating_sub(1));
     let lag = nodes.get(last_read).copied().unwrap_or(0.0);
     let left_over = if nodes.is_empty() { 0.0 } else { running_after(last_read) };
     // The kept history: the calendar times within the longest lag.
-    let kept = times.iter().filter(|&&time| time <= lag + inputs.step_seconds).count().max(2);
-    reserve_solver_items::<f64>(work, kept.saturating_mul(count).saturating_mul(2))?;
+    // Where memory refuses that many, fewer are kept: a read before the kept
+    // history is within the range of every value computed so far.
+    let mut kept = times.iter().filter(|&&time| time <= lag + inputs.step_seconds).count().max(2);
+    loop {
+        match reserve_solver_items::<f64>(work, kept.saturating_mul(count).saturating_mul(2)) {
+            Ok(()) => break,
+            Err(reason) if solver_resource_exhausted(&reason) && kept > 2 => kept = (kept / 2).max(2),
+            Err(reason) => return Err(reason),
+        }
+    }
     let mut history = History { times: Default::default(), values: Default::default(), errors: Default::default() };
     // The published part: from the last time at or below `low`.
     let from = times.partition_point(|&time| time <= low).saturating_sub(1);
@@ -276,7 +315,13 @@ pub(crate) fn calendar_values(
             } else if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 Some("time budget".to_owned())
             } else {
-                match work.charge(count.saturating_mul(nodes.len().max(1))) {
+                let width = inputs.actions.iter().map(|action| match action {
+                    CalendarAction::Quote(cycle) => cycle.truncated.first().map_or(0, |node| node.running.len()),
+                    CalendarAction::Wait => 0,
+                }).max().unwrap_or(0);
+                let search = (usize::BITS - kept.leading_zeros()) as usize + 1;
+                match work.charge(count.saturating_mul(nodes.len().max(1).saturating_mul(width.saturating_mul(2 * search).max(1))
+                    .saturating_add(inputs.funding.len()))) {
                     Ok(()) => None,
                     Err(reason) if solver_resource_exhausted(&reason) => Some(reason),
                     Err(reason) => return Err(reason),
@@ -318,16 +363,22 @@ pub(crate) fn calendar_values(
                     values[at] = inputs.gain[at] * time + inputs.bias[at] + deviation[at];
                     errors[at] = *bound;
                 }
-                if settled != 0.0 && !*until_boundary {
-                    // Past the deadline the settlement is paid on the
-                    // inventory then held, anywhere in the lattice.
+                if settled != 0.0 {
+                    // The settlement is paid on the inventory held at it.
+                    // A segment's own extension ends here: every state is a
+                    // no-order state at its own inventory, so it pays on
+                    // that inventory exactly, and the recursion resumes from
+                    // these values. Past the deadline the inventory then
+                    // held may be anywhere in the lattice.
                     for at in 0..count {
                         deviation[at] += settled * inputs.lots[at] as f64;
                         values[at] += settled * inputs.lots[at] as f64;
                     }
-                    *bound += settled.abs() * span;
-                    for error in &mut errors {
-                        *error = *bound;
+                    if !*until_boundary {
+                        *bound += settled.abs() * span;
+                        for error in &mut errors {
+                            *error = *bound;
+                        }
                     }
                 }
                 output.extended += 1;
@@ -343,6 +394,7 @@ pub(crate) fn calendar_values(
                         CalendarAction::Quote(cycle) => quote_value(
                             inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
                             last_read, left_over, holding_bound, ceiling - floor, &index_of,
+                            &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, ceiling - floor),
                         )?,
                     };
                     next[at] = value;
@@ -385,8 +437,12 @@ pub(crate) fn calendar_values(
             history.errors.pop_front();
         }
         if index >= from && index <= at_now {
-            if let Some(prior) = output.value_errors.last() {
-                let segment = (0..count).map(|at| errors[at].max(prior[at])).fold(0.0_f64, f64::max);
+            if let (Some(prior), Some(&previous)) = (output.value_errors.last(), output.nodes.last()) {
+                // Inside the segment V stays within the hull of its two node
+                // values, their errors, and the step's amplitude (`amplitude`).
+                let step = time - previous;
+                let segment = (0..count).map(|at| errors[at].max(prior[at])
+                    + amplitude(inputs, &nodes, at, step, holding_bound, ceiling - floor)).fold(0.0_f64, f64::max);
                 output.errors.push(segment);
             }
             output.nodes.push(time);
@@ -420,6 +476,7 @@ fn quote_value(
     inputs: &CalendarInputs<'_>, cycle: &ReferenceCycle, at: usize, time: f64, previous_time: f64,
     values: &[f64], errors: &[f64], history: &History, nodes: &[f64], node: usize, last_read: usize, left_over: f64,
     holding_bound: f64, value_range: f64, index_of: &dyn Fn(i64) -> Option<usize>,
+    amplitude: &dyn Fn(usize, f64) -> f64,
 ) -> Result<(f64, f64)> {
     let q = inputs.lots[at];
     let side = i64::from(cycle.side);
@@ -431,9 +488,13 @@ fn quote_value(
     // the current time's previous value inside the step being computed.
     let read = |to: usize, when: f64| -> (f64, f64) {
         if when >= previous_time {
-            return (values[to], errors[to]);
+            // Inside the step being computed: the previous time's value on
+            // its affine line, within the step's own movement.
+            let step = time - previous_time;
+            return (values[to] + inputs.gain[to] * (when - previous_time),
+                errors[to] + (inputs.gain[to] * step).abs() + amplitude(to, step));
         }
-        history.read(to, when).unwrap_or((values[to], errors[to] + value_range))
+        history.read(to, when, amplitude).unwrap_or((values[to], errors[to] + value_range))
     };
     let (mut value, mut error) = (0.0, 0.0);
     // The node at or below the elapsed time `time` (the cycle started at
@@ -452,22 +513,42 @@ fn quote_value(
         // Before the first node only the Post has happened.
         value -= inputs.request_weight;
     }
+    // E[min(σ, v)] = Σ_k holding_k(v) and the running mass at v, per node
+    // (the start: 0 and 1).
+    let minimum = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].holding.iter().sum::<f64>());
+    let running = |h: Option<usize>| h.map_or(1.0, |h| cycle.truncated[h].running.iter().sum::<f64>());
     for h in 0..node.min(last_read + 1) {
         let lower = if h == 0 { None } else { Some(&cycle.truncated[h - 1]) };
         let cut = &cycle.truncated[h];
         let (cell_start, cell_end) = (if h == 0 { 0.0 } else { nodes[h - 1] }, nodes[h]);
-        for k in 0..width {
-            let mass = cut.ended[k] - lower.map_or(0.0, |lower| lower.ended[k]);
+        let masses: Vec<f64> = (0..width).map(|k| (cut.ended[k] - lower.map_or(0.0, |lower| lower.ended[k])).max(0.0)).collect();
+        let total: f64 = masses.iter().sum();
+        if total <= 0.0 {
+            continue;
+        }
+        // The ends inside the cell at their conditional mean time
+        // E[σ | σ ∈ cell] = ΔE[σ; σ ≤ v] / mass, E[σ; σ ≤ v] = E[min(σ, v)] − v·R(v)
+        // (#660 review B1): read there, the affine part g·σ of every value
+        // is booked exactly; what is left is each value's movement off its
+        // affine line over the cell, and the spread of the gains read.
+        let ended_by = |h: Option<usize>, v: f64| minimum(h) - v * running(h);
+        let mean = ((ended_by(Some(h), cell_end) - ended_by(h.checked_sub(1), cell_start)) / total).clamp(cell_start, cell_end);
+        let gain_mean = masses.iter().enumerate().map(|(k, mass)| target(k).map(|to| mass * inputs.gain[to]))
+            .sum::<Result<f64>>()? / total;
+        for (k, &mass) in masses.iter().enumerate() {
             if mass <= 0.0 {
                 continue;
             }
             let to = target(k)?;
-            // Booked at the cell's right end: the value it reads lies
-            // between its reads at the cell's two ends.
-            let (booked, booked_error) = read(to, (time - cell_end).max(0.0));
-            let (other, other_error) = read(to, (time - cell_start).max(0.0));
-            value += mass * booked;
-            error += mass * (booked_error.max(other_error) + (booked - other).abs());
+            let (read_value, read_error) = read(to, (time - mean).max(0.0));
+            let (early, early_error) = read(to, (time - cell_start).max(0.0));
+            let (late, late_error) = read(to, (time - cell_end).max(0.0));
+            let off_line = |value: f64, when: f64| value - inputs.gain[to] * when;
+            let movement = (off_line(early, (time - cell_start).max(0.0)) - off_line(late, (time - cell_end).max(0.0))).abs()
+                .max((off_line(read_value, (time - mean).max(0.0)) - off_line(late, (time - cell_end).max(0.0))).abs());
+            value += mass * read_value;
+            error += mass * (read_error.max(early_error).max(late_error) + movement
+                + (inputs.gain[to] - gain_mean).abs() * (cell_end - cell_start));
         }
     }
     // Ends past the last node read: their mass at the largest value range.

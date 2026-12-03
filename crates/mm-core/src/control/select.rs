@@ -1700,22 +1700,6 @@ enum LiveCommand {
     Amend { order_id: u64, price: i64, total_lots: i64 },
 }
 
-/// Value the live actions at the current cut and choose (#407 K7):
-/// `Q(a) = Σ_r π_r [R_r(a) + V(q', t − τ_r) + U(z')]` from the cut's public
-/// rows under the point law, the point command and FIFO laws, the published
-/// values V and the published queue service law for the queue value U of
-/// every remainder: the value of the published continuation policy from the
-/// order's state at the step's end to the no-order state
-/// (`LiveScan::remainder_values`), the same policy and kernel the reference
-/// values b and V with. The winner is the argmax of `Q(a) − Q(Keep/Wait)`
-/// when that advantage exceeds the published value error, among commands that can be sent now (one
-/// command per decision; the other side follows at the next decision).
-/// Keep/Wait, Cancel and the empty sides' posts are valued first, then
-/// amendments. Each price row is built once and all its legal quantities
-/// follow from one scan; a price outside every row's reach is excluded by
-/// its proven upper bound, and prices past the deadline are recorded as
-/// uncovered.
-#[allow(clippy::too_many_arguments)]
 /// Whether the published values reach every read of V a live decision at
 /// `remaining` seconds left can make: its review, at most `review_seconds`,
 /// then the queue law's reads after it (`QueueServiceLaw::after_review_seconds`).
@@ -1736,6 +1720,22 @@ fn published_values_reach(
     Ok(())
 }
 
+/// Value the live actions at the current cut and choose (#407 K7):
+/// `Q(a) = Σ_r π_r [R_r(a) + V(q', t − τ_r) + U(z')]` from the cut's public
+/// rows under the point law, the point command and FIFO laws, the published
+/// values V and the published queue service law for the queue value U of
+/// every remainder: the value of the published continuation policy from the
+/// order's state at the step's end to the no-order state
+/// (`LiveScan::remainder_values`), the same policy and kernel the reference
+/// values b and V with. The winner is the argmax of `Q(a) − Q(Keep/Wait)`
+/// when that advantage exceeds the published value error, among commands that can be sent now (one
+/// command per decision; the other side follows at the next decision).
+/// Keep/Wait, Cancel and the empty sides' posts are valued first, then
+/// amendments. Each price row is built once and all its legal quantities
+/// follow from one scan; a price outside every row's reach is excluded by
+/// its proven upper bound, and prices past the deadline are recorded as
+/// uncovered.
+#[allow(clippy::too_many_arguments)]
 fn score_live_candidates(
     inputs: &ControlInputs<'_>,
     model: &Model,
