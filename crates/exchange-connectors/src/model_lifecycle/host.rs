@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHECKPOINT: &str = "trader-learning-v2.json.gz";
+const CHECKPOINT: &str = "trader-learning-v3.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What the event thread spends on learning.
@@ -98,7 +98,7 @@ fn identity(config: &ConfigFile) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v2",
+        "trader-learning-v3",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -216,12 +216,11 @@ pub struct Unobserved {
     /// The Core cut they continue at: records `after + 1 ..= through` are
     /// not in them.
     pub through: u64,
-    /// The ledger's chain confirmed the saved cut by its hash (its first
-    /// retained record follows that cut, or the writer retains the cut). False:
+    /// The ledger's chain confirmed the saved cut by its hash (the retained
+    /// WAL holds the record after that cut, or the writer retains the cut). False:
     /// the records that would link it are gone, and the checkpoint was
     /// accepted by its deployment identity and its agreement with the cuts
     /// and counts the Core state carries as verified.
-    #[serde(default)]
     pub saved_cut_authenticated: bool,
     pub reason: String,
 }
@@ -303,6 +302,10 @@ fn continue_saved(
 /// they were formed.
 fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed)> {
     let mut refusals = Vec::new();
+    // The record before the first retained one, and whether the retained WAL
+    // is the whole ledger from its first record.
+    let first_retained = mm_core::journal::Journal::reader(&config.core_wal, config.maximum_record_bytes)?.head();
+    let reclaimed = first_retained.0 > 1 || mm_core::journal::gap(&config.core_wal)?.is_some();
     let mut saved = match read_saved(config) {
         Ok(Some(saved)) if saved.sequence <= head.0 => Some(saved),
         Ok(Some(saved)) => {
@@ -320,18 +323,22 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
     };
     if let Some(cut) = saved.as_ref().map(|saved| (saved.sequence, saved.chain_hash.clone())) {
         let hash = mm_core::journal::parse_hex(&cut.1);
-        // The ledger's first retained record names the hash of the record
-        // before it. When that record is the saved cut (the promoted ledger
-        // of a takeover forked at this very cut) the chain itself confirms
-        // or disproves the learning checkpoint.
-        let first_retained = mm_core::journal::Journal::reader(&config.core_wal, config.maximum_record_bytes)?.head();
+        // The retained WAL confirms or disproves the learning checkpoint when
+        // it still holds the record after the saved cut: that record names
+        // the chain hash of the cut. (After a handback forked at this very
+        // cut it is the ledger's first record.) A cut before the first
+        // retained record cannot be followed.
         let mut authenticated = false;
         // The ledger holds another record chain at the saved cut: these are
         // not this ledger's statistics, at any later cut either.
         let mut disproved = hash.is_none();
-        if first_retained.0 == cut.0 + 1 {
-            authenticated = hash == Some(first_retained.1);
-            disproved |= !authenticated;
+        if first_retained.0 <= cut.0 + 1 {
+            let mut reader = mm_core::journal::Journal::reader(&config.core_wal, config.maximum_record_bytes)?;
+            while reader.head().0 <= cut.0 && matches!(reader.verify_successor(), Ok(true)) {}
+            if reader.head().0 == cut.0 + 1 {
+                authenticated = hash == Some(reader.head().1);
+                disproved |= !authenticated;
+            }
         }
         // The Core checkpoint at the saved cut first; then the later ones,
         // oldest first: the most of the retained ledger is observed.
@@ -415,9 +422,15 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
     match rebuilt {
         Ok(_) => {
             learning.recovery.wal_sequence = Some(head.0);
-            learning.control.begin_without_history(&lost);
             let note = format!("{lost}; statistics rebuilt from the retained WAL through {}", head.0);
-            Ok((learning, Formed::lost(note, lost)))
+            if reclaimed {
+                // Records before the first retained one were never observed.
+                learning.control.begin_without_history(&lost);
+                Ok((learning, Formed::lost(note, lost)))
+            } else {
+                // The whole ledger from its first record: nothing is missing.
+                Ok((learning, Formed { note, continued_from: None, unobserved: None, history_lost: None }))
+            }
         }
         Err(reason) => Err(format!("{lost}; WAL rebuild: {reason}")),
     }

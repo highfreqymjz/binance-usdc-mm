@@ -484,7 +484,6 @@ struct ExecutionStatistics {
     tracks: BTreeMap<u64, OrderTrack>,
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
-    amendments_terminated: u64,
     unresolved_attempts: u64,
     timed_post_confirmations: VecDeque<f64>,
     timed_cancel_confirmations: VecDeque<f64>,
@@ -503,8 +502,6 @@ struct ExecutionStatistics {
     fills: u64,
     partial_fills: u64,
     cancels: u64,
-    rejections: u64,
-    attempts_total: u64,
     exposure_seconds: f64,
     tracked_orders: u64,
     #[serde(default)]
@@ -524,14 +521,14 @@ struct ExecutionStatistics {
     /// observe). Their later resolution is the outcome of an interrupted
     /// exposure, not a sample of the command law (final design §12): it is
     /// counted in `interrupted_command_outcomes` and nowhere else.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     interrupted_commands: BTreeSet<u64>,
-    #[serde(default)]
     interrupted_command_outcomes: u64,
-    /// Sent decision amendments the venue answered (amended, terminated or
-    /// rejected): the trials of the amend-termination share.
-    #[serde(default)]
-    amend_outcomes: u64,
+    /// Answered Posts and amendments. Not saved: the Core state holds every
+    /// command, and each formation of these statistics takes the counts from
+    /// it once (`CommandOutcomes::recount`); between formations they move
+    /// with each command's own answer.
+    #[serde(skip)]
+    outcomes: CommandOutcomes,
 }
 
 /// The outcome counts of sent commands. The Core state keeps every command
@@ -836,25 +833,17 @@ impl ExecutionStatistics {
     /// longer holds ended in the unobserved span: its exposure is not counted.
     fn interrupt(&mut self, state: &State) {
         use mm_core::engine::CommandStatus;
-        self.interrupted_commands.retain(|id| state.commands.contains_key(id));
-        for (id, intent) in state.commands.iter() {
-            if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown) {
-                self.interrupted_commands.insert(*id);
-            }
-        }
+        // An answered command keeps its answer: only the still unanswered
+        // ones stay marked, and the pending index names the new ones.
+        let unanswered = |id: &u64| state.commands.get(id).is_some_and(|intent| {
+            matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+        });
+        self.interrupted_commands.retain(unanswered);
+        self.interrupted_commands.extend(state.outstanding_attempts().map(|(id, _)| id));
         self.attempts.retain(|id, _| state.commands.get(id).is_some_and(|intent| {
             matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
         }));
         self.tracks.retain(|id, _| state.orders.get(id).is_some_and(|order| !order.order.terminal));
-    }
-
-    fn outcomes(&self) -> CommandOutcomes {
-        CommandOutcomes {
-            posts: self.attempts_total,
-            post_rejections: self.rejections,
-            amends: self.amend_outcomes,
-            amend_terminations: self.amendments_terminated,
-        }
     }
 
     /// Take the difference between the outcome counts `held` at a cut and
@@ -863,11 +852,13 @@ impl ExecutionStatistics {
     /// the cut and by its own record after it.
     fn reconcile(&mut self, held: &CommandOutcomes, retained: &CommandOutcomes) {
         let moved = |now: u64, held: u64, retained: u64| retained.saturating_add(now.saturating_sub(held));
-        self.attempts_total = moved(self.attempts_total, held.posts, retained.posts);
-        self.rejections = moved(self.rejections, held.post_rejections, retained.post_rejections);
-        self.amend_outcomes = moved(self.amend_outcomes, held.amends, retained.amends);
-        self.amendments_terminated =
-            moved(self.amendments_terminated, held.amend_terminations, retained.amend_terminations);
+        let now = self.outcomes;
+        self.outcomes = CommandOutcomes {
+            posts: moved(now.posts, held.posts, retained.posts),
+            post_rejections: moved(now.post_rejections, held.post_rejections, retained.post_rejections),
+            amends: moved(now.amends, held.amends, retained.amends),
+            amend_terminations: moved(now.amend_terminations, held.amend_terminations, retained.amend_terminations),
+        };
     }
 
     fn consume(&mut self, record: &serde_json::Value, state: &State) {
@@ -885,13 +876,14 @@ impl ExecutionStatistics {
                 {
                     let action = &record["resolved_command"]["action"];
                     let rejected = status == "Rejected";
+                    let outcomes = &mut self.outcomes;
                     if action.get("Post").is_some() {
-                        self.attempts_total = self.attempts_total.saturating_add(1);
-                        self.rejections = self.rejections.saturating_add(u64::from(rejected));
+                        outcomes.posts = outcomes.posts.saturating_add(1);
+                        outcomes.post_rejections = outcomes.post_rejections.saturating_add(u64::from(rejected));
                     } else if action.get("Amend").is_some() {
-                        self.amend_outcomes = self.amend_outcomes.saturating_add(1);
+                        outcomes.amends = outcomes.amends.saturating_add(1);
                         if !rejected && record["receipt"]["outcome"].as_str() == Some("amend_cancelled") {
-                            self.amendments_terminated = self.amendments_terminated.saturating_add(1);
+                            outcomes.amend_terminations = outcomes.amend_terminations.saturating_add(1);
                         }
                     }
                 }
@@ -1059,31 +1051,24 @@ impl ExecutionStatistics {
         }
     }
     /// What `law`, an execution law already in force, rests on that these
-    /// statistics do not hold. Every count is cumulative over one ledger, so
-    /// statistics that continue that law's history hold at least as much of
-    /// each; fewer means part of that history is missing here (rebuilt from a
-    /// shorter retained WAL, or restarted empty). Posts are not compared:
-    /// `attempts_total` counts answered Posts, and a law published before
-    /// that counted every sent one. A law with confirmation times for an
-    /// operation rests on timed answers these statistics must also hold.
+    /// statistics do not hold, among the inputs of the law the Core state
+    /// cannot give back: the queue generations behind the service share
+    /// (cumulative over one ledger, so statistics that continue that law's
+    /// history hold at least as many) and timed confirmations for each
+    /// operation the law has times for. The outcome counts are not compared:
+    /// they come from the Core's retained commands.
     fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
-        let evidence = &law.evidence;
-        let (generations, depleted_lots) = evidence.queue_service
+        let (generations, depleted_lots) = law.evidence.queue_service
             .map_or((0, 0), |service| (service.generations, service.depleted_lots));
-        let timed = ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
-            law.confirmation_latency.as_ref().is_some_and(|latency| !latency.operations[*operation].is_empty())
-                && !self.decision_confirmations[*operation].iter().any(|(seconds, _)| seconds.is_some())
-        }).map(|(_, name)| format!("no timed {name} confirmation"));
         [
-            ("rejections", self.rejections, evidence.rejections),
-            ("fills", self.fills, evidence.fills),
-            ("cancels", self.cancels, evidence.cancels),
-            ("tracked orders", self.tracked_orders, evidence.tracked_orders),
             ("queue generations", self.queue_service.generations, generations),
             ("depleted queue lots", self.queue_service.depleted_lots, depleted_lots),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
-            .or(timed)
+            .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
+                law.confirmation_latency.as_ref().is_some_and(|latency| !latency.operations[*operation].is_empty())
+                    && !self.decision_confirmations[*operation].iter().any(|(seconds, _)| seconds.is_some())
+            }).map(|(_, name)| format!("no timed {name} confirmation")))
     }
 
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
@@ -1103,16 +1088,16 @@ impl ExecutionStatistics {
                 binomial_fraction(market.touch_shift_up[0], market.touch_shifts[0])?,
                 binomial_fraction(market.touch_shift_up[1], market.touch_shifts[1])?,
             ],
-            post_rejection: Some(binomial_fraction(self.rejections, self.attempts_total)?),
+            post_rejection: Some(binomial_fraction(self.outcomes.post_rejections, self.outcomes.posts)?),
             confirmation_latency: Some(confirmation_latency_law(
-                &self.decision_confirmations, self.amendments_terminated, self.amend_outcomes,
+                &self.decision_confirmations, self.outcomes.amend_terminations, self.outcomes.amends,
             )?),
             evidence: ExecutionEvidence {
-                attempts: self.attempts_total,
+                attempts: self.outcomes.posts,
                 fills: self.fills,
                 partial_fills: self.partial_fills,
                 cancels: self.cancels,
-                rejections: self.rejections,
+                rejections: self.outcomes.post_rejections,
                 exposure_seconds: self.exposure_seconds,
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
@@ -2762,7 +2747,6 @@ pub(super) struct LearnerState {
     /// reason, and saved with them: they hold less than the deployment's
     /// history by construction, so a model installed before they began may
     /// rest on more own-order evidence than they do.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     began_without_history: Option<String>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
@@ -2797,21 +2781,26 @@ impl LearnerState {
                 return Err("continuation refresh does not bind the checkpoint WAL cut and installed snapshot".into());
             }
         }
-        if let Some(record) = self.terminal_disposal.as_mut() {
-            if !record.matches_authorization(state) {
-                record.interrupted = true;
-                record.disposal_request_attempts = None;
-                record.cutoff.get_or_insert(TerminalCutoff::Censored);
-            }
-            if let Some(reductions) = record.reductions.as_mut() {
-                // A checkpoint that stopped at the cutoff cannot date any
-                // outcomes already committed before its saved WAL cut.
-                reductions.interrupted |= record.interrupted
-                    || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
-            }
-        }
+        self.rebind_terminal_disposal(state);
         self.previous = Some((sequence, hash));
         Ok(())
+    }
+
+    /// What the encoding of a restored terminal disposal observation cannot
+    /// carry, checked against the Core state it continues at.
+    fn rebind_terminal_disposal(&mut self, state: &State) {
+        let Some(record) = self.terminal_disposal.as_mut() else { return };
+        if !record.matches_authorization(state) {
+            record.interrupted = true;
+            record.disposal_request_attempts = None;
+            record.cutoff.get_or_insert(TerminalCutoff::Censored);
+        }
+        if let Some(reductions) = record.reductions.as_mut() {
+            // A checkpoint that stopped at the cutoff cannot date any
+            // outcomes already committed before its saved WAL cut.
+            reductions.interrupted |= record.interrupted
+                || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
+        }
     }
 
     /// Continue statistics saved at `saved` from the later Core cut `cut`,
@@ -2836,7 +2825,7 @@ impl LearnerState {
             .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
         // The snapshot a pending refresh named may have been replaced unseen.
         self.continuation_refresh = None;
-        self.resume_at(saved.0, saved.1, state)?;
+        self.rebind_terminal_disposal(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
         let records = mm_core::learning::execution_increments(
@@ -3287,7 +3276,7 @@ struct Status<'a> {
     published_snapshot: Option<&'a str>,
     /// The own-order evidence the model in force holds and the statistics do
     /// not: while set, that model keeps its execution law.
-    execution_law_withheld: Option<String>,
+    execution_law_withheld: Option<&'a str>,
     /// Why these statistics hold no history from before they were formed.
     statistics_began_without_history: Option<&'a str>,
     last_refusal: Option<&'a str>,
@@ -3368,7 +3357,7 @@ impl ControlSolver {
         if !current.commands_reconciled
             && let Some((sequence, _, state)) = current.position.as_ref()
         {
-            let held = current.execution.outcomes();
+            let held = current.execution.outcomes;
             let (retained, commands) = CommandOutcomes::recount(state);
             let timed = |operation: usize| current.execution.decision_confirmations[operation].iter()
                 .filter(|(seconds, _)| seconds.is_some()).count() as u64;
@@ -3545,6 +3534,12 @@ impl ControlSolver {
         }
         let previous_model = model.as_ref().map(|(model, _)| model);
         let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
+        // The installed execution law this pass keeps, and what the
+        // statistics lack of it.
+        let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
+            let installed = installed_law_in_force(state, market)?;
+            Some((installed.clone(), current.execution.missing_from(installed)?))
+        });
         if let Some(market) = market
             && let Some(expires_ns) = expires_ns
             && let Some((seq, hash, state)) = &current.position
@@ -3565,10 +3560,8 @@ impl ControlSolver {
             // (The outcome counts were reconciled above with every command
             // the Core state retains; this guards what that state cannot
             // give back: answer times, exposure and queue generations.)
-            let in_force = installed_law_in_force(state, market)
-                .filter(|installed| current.execution.missing_from(installed).is_some());
-            let execution = match in_force {
-                Some(installed) => Ok(installed.clone()),
+            let execution = match &withheld {
+                Some((installed, _)) => Ok(installed.clone()),
                 None => current.execution.law(&current.statistics, through.clone()),
             };
             match execution {
@@ -4042,7 +4035,7 @@ impl ControlSolver {
                         effects.rejected,
                     ]
                 }),
-                amendments_terminated: current.execution.amendments_terminated,
+                amendments_terminated: current.execution.outcomes.amend_terminations,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 interrupted_command_outcomes: current.execution.interrupted_command_outcomes,
                 command_reconciliation: command_reconciliation.as_ref(),
@@ -4083,9 +4076,7 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
-                execution_law_withheld: model.as_ref().zip(current.position.as_ref())
-                    .and_then(|((model, _), (_, _, state))| installed_law_in_force(state, &model.market))
-                    .and_then(|installed| current.execution.missing_from(installed)),
+                execution_law_withheld: withheld.as_ref().map(|(_, missing)| missing.as_str()),
                 statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
             },
