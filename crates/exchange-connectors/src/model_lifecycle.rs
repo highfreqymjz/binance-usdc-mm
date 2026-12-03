@@ -575,10 +575,20 @@ impl Lifecycle {
                     {
                         return Ok(());
                     }
+                    // A model without its control never replaces a bundle whose
+                    // control is still inside its validity: the switch would
+                    // discard that control. One that only left its priced
+                    // domain (Funding rate, funded inventory lattice) applies
+                    // again when the facts return; until its validity ends
+                    // the Learner renews it or releases the next bundle.
+                    let installed_within_validity = engine.state().control.as_deref().is_some_and(|control| {
+                        control.active_model_sha256() == current.as_str()
+                            && control.covers(now_ns) && !control.review_expired(now_ns)
+                    });
                     if published_snapshot.is_none()
                         && engine.state().model_cuts_verified()
                         && engine.state().control_cuts_verified()
-                        && installed_control.is_some()
+                        && installed_within_validity
                     {
                         self.status.refusal = Some(
                             "new model awaits a matching applicable control snapshot; retaining the current bundle".into(),

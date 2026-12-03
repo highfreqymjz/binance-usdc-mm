@@ -3065,6 +3065,8 @@ impl ControlSolver {
             })
         });
         let mut revised_market = None;
+        // The model whose control this pass solves.
+        let mut solved_model_sha256 = None;
         let cold_start_needs_memory = |market: &MarketLaw, sequence: u64, state: &State| {
             let memory_watermark = market.memory_initialization_bound.as_ref().map(|bound| {
                 market.memory_initialization.as_ref().map_or(&bound.through, |initialization| &initialization.through)
@@ -3220,7 +3222,7 @@ impl ControlSolver {
                 Err(reason) => current.last_refusal = Some(format!("execution law: {reason}")),
             }
         }
-        if let Some((m, sha)) = &model {
+        if let Some((candidate, candidate_sha)) = &model {
             let previous = last_publication.as_deref();
             let published_snapshot = previous.and_then(|publication| publication.snapshot.as_deref());
             // A model-only release can leave Trader on its verified bundle.
@@ -3236,6 +3238,32 @@ impl ControlSolver {
                 }
                 state.applicable_installed_control(state.clock_ns).ok()
             });
+            // The bundle in force: that snapshot and the model it was solved
+            // for, published or installed, on the candidate's market memory.
+            // A newer model replaces it only together with its own control.
+            // The pass renews the bundle in force once its renewal is due
+            // (half of its review, or a transported reference that awaits
+            // its solve); before that it solves the newest candidate, which
+            // is released only with a snapshot. So a model change never ends
+            // the control in force, and a run of changes never postpones its
+            // renewal: each pass rebuilds the candidate from the newest law.
+            let in_force = last_snapshot.zip(current.position.as_ref()).and_then(|(control, (_, _, state))| {
+                let model = match (previous, published_snapshot) {
+                    (Some(publication), Some(published)) if std::ptr::eq(published, control) => &publication.model,
+                    _ => state.model.as_deref()?,
+                };
+                let sha = control.active_model_sha256();
+                (sha != candidate_sha.as_str()
+                    && model.sha256().is_ok_and(|model_sha| model_sha == sha)
+                    && model.market.shares_memory_basis(&candidate.market))
+                    .then(|| (model, sha.to_owned(), control.transport.is_some() || control.renewal_due(state.clock_ns)))
+            });
+            let (m, sha, released_with_control) = match &in_force {
+                Some((model, sha, true)) => (*model, sha, false),
+                Some(_) => (candidate, candidate_sha, true),
+                None => (candidate, candidate_sha, false),
+            };
+            solved_model_sha256 = Some(sha.clone());
             let mut snapshot = last_snapshot.cloned();
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
@@ -3563,7 +3591,11 @@ impl ControlSolver {
                     }
                 }
             }
-            if previous.is_none_or(|publication| publication.model_sha256 != *sha)
+            if released_with_control && snapshot.is_none() {
+                current.last_refusal.get_or_insert_with(|| {
+                    "Unknown: the new model has no control snapshot yet; the bundle in force stays published".into()
+                });
+            } else if previous.is_none_or(|publication| publication.model_sha256 != *sha)
                 || snapshot.as_ref() != published_snapshot {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
@@ -3638,7 +3670,7 @@ impl ControlSolver {
                 last_inventory_solve_ns,
                 inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
                     current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence >= observation.wal_sequence)
-                        && model.as_ref().is_some_and(|(_, sha)| sha == &observation.model_sha256)
+                        && solved_model_sha256.as_ref() == Some(&observation.model_sha256)
                 }),
                 inventory_replacement: inventory_replacement.as_ref().filter(|observation| {
                     last_publication.as_ref().and_then(|publication| publication.snapshot_sha256.as_deref())
