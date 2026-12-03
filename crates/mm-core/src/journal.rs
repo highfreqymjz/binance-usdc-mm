@@ -1407,7 +1407,19 @@ impl Journal {
     pub fn append_deferred<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         let sequence = self.stage(event, class)?;
         if self.commit_due() {
-            self.commit()?;
+            // A bound reached by age or record count is served by the flush
+            // worker: synced here, every public record arriving while a
+            // flush ran joined that flush and then paid its own fsync on
+            // the event thread (the 5 ms age bound is reached on every
+            // record during a 70–150 ms Tokyo fsync). While a flush is in
+            // flight the records keep accumulating and leave with the next
+            // one; only the byte bound, which limits what a crash can lose
+            // and the memory held, still waits for storage.
+            if self.pending.len() >= self.group.maximum_bytes {
+                self.commit()?;
+            } else {
+                self.flush_pending_async()?;
+            }
         }
         Ok(sequence)
     }
