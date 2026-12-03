@@ -23,7 +23,7 @@ use mm_core::{
     risk::OperatingAuthorization,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -391,6 +391,8 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
 /// about 1/e order statistics are kept, evenly spaced in confirmed rank.
 fn confirmation_latency_law(
     samples: &[VecDeque<(Option<f64>, bool)>; 3],
+    amend_terminations: u64,
+    amend_outcomes: u64,
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
     // The empirical CDF over `total` attempts of the answered times, at
@@ -421,8 +423,9 @@ fn confirmation_latency_law(
     let timed = |seconds: &Option<f64>| seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
     let mut law = ConfirmationLatencyLaw::default();
     let amends = &samples[2];
-    let terminated = amends.iter().filter(|(_, terminated)| *terminated).count();
-    law.amend_termination = Some(binomial_fraction(terminated as u64, amends.len() as u64)?);
+    // The share of answered amendments the venue terminated, over every
+    // answered amendment (counted by identity, with or without its time).
+    law.amend_termination = Some(binomial_fraction(amend_terminations, amend_outcomes)?);
     if !amends.is_empty() {
         let mut answered: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
             .filter_map(|(seconds, _)| timed(seconds)).collect();
@@ -486,7 +489,6 @@ struct ExecutionStatistics {
     tracks: BTreeMap<u64, OrderTrack>,
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
-    amendments_terminated: u64,
     unresolved_attempts: u64,
     timed_post_confirmations: VecDeque<f64>,
     timed_cancel_confirmations: VecDeque<f64>,
@@ -505,8 +507,6 @@ struct ExecutionStatistics {
     fills: u64,
     partial_fills: u64,
     cancels: u64,
-    rejections: u64,
-    attempts_total: u64,
     exposure_seconds: f64,
     tracked_orders: u64,
     #[serde(default)]
@@ -521,6 +521,120 @@ struct ExecutionStatistics {
     /// Trade share of queue-ahead depletion of own resting generations.
     #[serde(default, skip_serializing_if = "QueueServiceStatistics::is_empty")]
     queue_service: QueueServiceStatistics,
+    /// Commands sent and unanswered when the process that timed them
+    /// stopped (a restart, or the end of a span these statistics did not
+    /// observe). Their later resolution is the outcome of an interrupted
+    /// exposure, not a sample of the command law (final design §12): it is
+    /// counted in `interrupted_command_outcomes` and nowhere else.
+    interrupted_commands: BTreeSet<u64>,
+    interrupted_command_outcomes: u64,
+    /// Answered Posts and amendments. Not saved: the Core state holds every
+    /// command, and each formation of these statistics takes the counts from
+    /// it once (`CommandOutcomes::recount`); between formations they move
+    /// with each command's own answer.
+    #[serde(skip)]
+    outcomes: CommandOutcomes,
+}
+
+/// The outcome counts of sent commands. The Core state keeps every command
+/// of its ledger with its status and receipt, so these are a function of
+/// that state: `recount` reads each retained command once, by its identity,
+/// and gives what statistics that observed every record would hold. An
+/// abandoned command (the venue's answer is unknown) and one still unanswered
+/// have no outcome: they are trials of nothing (final design §12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutcomes {
+    /// Sent Posts the venue accepted or rejected, and the rejected ones.
+    pub posts: u64,
+    pub post_rejections: u64,
+    /// Sent amendments the venue answered, and those it answered by
+    /// terminating the order.
+    pub amends: u64,
+    pub amend_terminations: u64,
+}
+
+impl CommandOutcomes {
+    fn recount(state: &State) -> (Self, RetainedCommands) {
+        use mm_core::engine::{CommandStatus, ReceiptOutcome};
+        use mm_core::joint::control::Action;
+        let mut outcomes = Self::default();
+        let mut retained = RetainedCommands::default();
+        for (_, intent) in state.commands.iter() {
+            let operation = match intent.command.action {
+                Action::Post { .. } => 0,
+                Action::Cancel { .. } => 1,
+                Action::Amend { .. } => 2,
+                Action::Reduce { .. } => continue,
+            };
+            retained.commands += 1;
+            if intent.attempted_ns.is_none() {
+                continue;
+            }
+            let answered = match intent.status {
+                CommandStatus::Confirmed => true,
+                CommandStatus::Rejected => false,
+                CommandStatus::Abandoned => {
+                    retained.abandoned[operation] += 1;
+                    continue;
+                }
+                CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted
+                | CommandStatus::Unknown => {
+                    retained.unanswered[operation] += 1;
+                    continue;
+                }
+            };
+            if answered {
+                retained.confirmed[operation] += 1;
+            } else {
+                retained.rejected[operation] += 1;
+            }
+            match operation {
+                0 => {
+                    outcomes.posts += 1;
+                    outcomes.post_rejections += u64::from(!answered);
+                }
+                2 => {
+                    outcomes.amends += 1;
+                    outcomes.amend_terminations += u64::from(answered && intent.receipt.as_ref()
+                        .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled));
+                }
+                _ => {}
+            }
+        }
+        (outcomes, retained)
+    }
+}
+
+/// What the Core state retains of sent Post, Cancel and Amend commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedCommands {
+    pub commands: u64,
+    pub confirmed: [u64; 3],
+    pub rejected: [u64; 3],
+    /// Sent, the venue's answer unknown.
+    pub abandoned: [u64; 3],
+    pub unanswered: [u64; 3],
+}
+
+/// One reconciliation of the statistics' command outcome counts with the
+/// commands the Core state retains.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandReconciliation {
+    /// The Core cut whose state was read.
+    pub through: u64,
+    /// What the statistics held at that cut, and what the retained commands
+    /// give: the counts took the difference.
+    pub held: CommandOutcomes,
+    pub retained: CommandOutcomes,
+    pub commands: RetainedCommands,
+    /// Decision commands with a retained answer time, per operation. The
+    /// Core state keeps no receive time of an answer: the confirmation-time
+    /// law has only what the statistics observed from WAL records, and a
+    /// confirmed command beyond these has no latency sample.
+    pub timed_confirmations: [u64; 3],
+    /// Own resting generations behind the queue-service share. The prints
+    /// and queue bounds they need are not retained in the Core state.
+    pub queue_generations: u64,
 }
 
 /// Diagnostic projection of existing schedule outcomes. The ledger supplies
@@ -716,6 +830,42 @@ impl ExecutionStatistics {
         }
     }
 
+    /// The process that sent the open commands stopped, or the records up
+    /// to `state` were not observed. A command sent and unanswered at
+    /// `state` was timed by the interrupted process: its answer, whenever it
+    /// comes, is no latency sample (the venue's accept or reject is still its
+    /// outcome). An order these statistics still follow but `state` no
+    /// longer holds ended in the unobserved span: its exposure is not counted.
+    fn interrupt(&mut self, state: &State) {
+        use mm_core::engine::CommandStatus;
+        // An answered command keeps its answer: only the still unanswered
+        // ones stay marked, and the pending index names the new ones.
+        let unanswered = |id: &u64| state.commands.get(id).is_some_and(|intent| {
+            matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+        });
+        self.interrupted_commands.retain(unanswered);
+        self.interrupted_commands.extend(state.outstanding_attempts().map(|(id, _)| id));
+        self.attempts.retain(|id, _| state.commands.get(id).is_some_and(|intent| {
+            matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
+        }));
+        self.tracks.retain(|id, _| state.orders.get(id).is_some_and(|order| !order.order.terminal));
+    }
+
+    /// Take the difference between the outcome counts `held` at a cut and
+    /// those the retained commands gave there. Outcomes counted since that
+    /// cut stay: every command is counted once, by the retained state up to
+    /// the cut and by its own record after it.
+    fn reconcile(&mut self, held: &CommandOutcomes, retained: &CommandOutcomes) {
+        let moved = |now: u64, held: u64, retained: u64| retained.saturating_add(now.saturating_sub(held));
+        let now = self.outcomes;
+        self.outcomes = CommandOutcomes {
+            posts: moved(now.posts, held.posts, retained.posts),
+            post_rejections: moved(now.post_rejections, held.post_rejections, retained.post_rejections),
+            amends: moved(now.amends, held.amends, retained.amends),
+            amend_terminations: moved(now.amend_terminations, held.amend_terminations, retained.amend_terminations),
+        };
+    }
+
     fn consume(&mut self, record: &serde_json::Value, state: &State) {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
@@ -723,6 +873,31 @@ impl ExecutionStatistics {
             "command" | "command_effect_time" => {
                 let status = record["status"].as_str().unwrap_or("");
                 let timing_revision = kind == "command_effect_time";
+                // The venue's answer to a sent command is its outcome whoever
+                // receives it, and each command changes to an answered status
+                // once: the same commands `CommandOutcomes::recount` reads.
+                if !timing_revision && matches!(status, "Confirmed" | "Rejected")
+                    && record["attempted_ns"].as_u64().is_some()
+                {
+                    let action = &record["resolved_command"]["action"];
+                    let rejected = status == "Rejected";
+                    let outcomes = &mut self.outcomes;
+                    if action.get("Post").is_some() {
+                        outcomes.posts = outcomes.posts.saturating_add(1);
+                        outcomes.post_rejections = outcomes.post_rejections.saturating_add(u64::from(rejected));
+                    } else if action.get("Amend").is_some() {
+                        outcomes.amends = outcomes.amends.saturating_add(1);
+                        if !rejected && record["receipt"]["outcome"].as_str() == Some("amend_cancelled") {
+                            outcomes.amend_terminations = outcomes.amend_terminations.saturating_add(1);
+                        }
+                    }
+                }
+                if record["command_id"].as_u64().is_some_and(|id| self.interrupted_commands.contains(&id)) {
+                    if !timing_revision && matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
+                        self.interrupted_command_outcomes = self.interrupted_command_outcomes.saturating_add(1);
+                    }
+                    return;
+                }
                 if (status == "Confirmed" || (!timing_revision && status == "Rejected"))
                     && record["attempted_ns"].as_u64().is_some()
                 {
@@ -761,9 +936,6 @@ impl ExecutionStatistics {
                     let action = &record["resolved_command"]["action"];
                     let amended_to_terminal = action.get("Amend").is_some()
                         && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                    if amended_to_terminal {
-                        self.amendments_terminated = self.amendments_terminated.saturating_add(1);
-                    }
                     let samples = if action.get("Post").is_some() {
                         Some(&mut self.timed_post_confirmations)
                     } else if action.get("Cancel").is_some() {
@@ -796,7 +968,6 @@ impl ExecutionStatistics {
                     "Attempted" => {
                         if let Some(entry) = self.attempts.get_mut(&id) {
                             entry.1 = record["attempted_ns"].as_u64().unwrap_or(clock_ns);
-                            self.attempts_total += 1;
                         }
                     }
                     "Confirmed" => {
@@ -810,9 +981,7 @@ impl ExecutionStatistics {
                         }
                     }
                     "Rejected" | "Abandoned" => {
-                        if self.attempts.remove(&id).is_some() && status == "Rejected" {
-                            self.rejections += 1;
-                        }
+                        self.attempts.remove(&id);
                     }
                     _ => {}
                 }
@@ -886,6 +1055,27 @@ impl ExecutionStatistics {
             _ => {}
         }
     }
+    /// What `law`, an execution law already in force, rests on that these
+    /// statistics do not hold, among the inputs of the law the Core state
+    /// cannot give back: the queue generations behind the service share
+    /// (cumulative over one ledger, so statistics that continue that law's
+    /// history hold at least as many) and timed confirmations for each
+    /// operation the law has times for. The outcome counts are not compared:
+    /// they come from the Core's retained commands.
+    fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
+        let (generations, depleted_lots) = law.evidence.queue_service
+            .map_or((0, 0), |service| (service.generations, service.depleted_lots));
+        [
+            ("queue generations", self.queue_service.generations, generations),
+            ("depleted queue lots", self.queue_service.depleted_lots, depleted_lots),
+        ].into_iter().find(|(_, held, installed)| held < installed)
+            .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
+            .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
+                law.confirmation_latency.as_ref().is_some_and(|latency| !latency.operations[*operation].is_empty())
+                    && !self.decision_confirmations[*operation].iter().any(|(seconds, _)| seconds.is_some())
+            }).map(|(_, name)| format!("no timed {name} confirmation")))
+    }
+
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
         let (service_fraction_point, service_fraction) = self.queue_service.law()?;
         let exposure = market.touch_exposure_seconds;
@@ -903,14 +1093,16 @@ impl ExecutionStatistics {
                 binomial_fraction(market.touch_shift_up[0], market.touch_shifts[0])?,
                 binomial_fraction(market.touch_shift_up[1], market.touch_shifts[1])?,
             ],
-            post_rejection: Some(binomial_fraction(self.rejections, self.attempts_total)?),
-            confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
+            post_rejection: Some(binomial_fraction(self.outcomes.post_rejections, self.outcomes.posts)?),
+            confirmation_latency: Some(confirmation_latency_law(
+                &self.decision_confirmations, self.outcomes.amend_terminations, self.outcomes.amends,
+            )?),
             evidence: ExecutionEvidence {
-                attempts: self.attempts_total,
+                attempts: self.outcomes.posts,
                 fills: self.fills,
                 partial_fills: self.partial_fills,
                 cancels: self.cancels,
-                rejections: self.rejections,
+                rejections: self.outcomes.post_rejections,
                 exposure_seconds: self.exposure_seconds,
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
@@ -2120,6 +2312,19 @@ struct OperatingWindows {
 
 const CONSTRAINTS: [&str; 3] = ["running_risk_rate", "request_rate", "capital_occupancy"];
 
+impl OperatingWindows {
+    /// Records were not observed: the open window lacks their requests,
+    /// Mark changes and held margin, so it is dropped unfinished and the
+    /// next record opens a new one. Completed windows and the multipliers
+    /// they moved stay.
+    fn interrupt(&mut self) {
+        self.window_start_ns = None;
+        self.start_wealth = None;
+        self.last_clock_ns = None;
+        self.last_mark = None;
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct CompletedWindow {
     start_ns: u64,
@@ -2536,6 +2741,18 @@ pub(super) struct LearnerState {
     /// A restart or clock discontinuity since the last solve request.
     #[serde(skip)]
     memory_continuity_interrupted: bool,
+    /// The command outcome counts were reconciled with the commands the Core
+    /// state retains since these statistics were formed. Not saved: every
+    /// formation (a start, a continued checkpoint, a rebuild, an empty
+    /// start) reconciles once, on the learning thread.
+    #[serde(skip)]
+    commands_reconciled: bool,
+    /// Set when these statistics were formed without continuing a learning
+    /// checkpoint (rebuilt from the retained WAL, or started empty), with the
+    /// reason, and saved with them: they hold less than the deployment's
+    /// history by construction, so a model installed before they began may
+    /// rest on more own-order evidence than they do.
+    began_without_history: Option<String>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -2569,21 +2786,109 @@ impl LearnerState {
                 return Err("continuation refresh does not bind the checkpoint WAL cut and installed snapshot".into());
             }
         }
-        if let Some(record) = self.terminal_disposal.as_mut() {
-            if !record.matches_authorization(state) {
-                record.interrupted = true;
-                record.disposal_request_attempts = None;
-                record.cutoff.get_or_insert(TerminalCutoff::Censored);
-            }
-            if let Some(reductions) = record.reductions.as_mut() {
-                // A checkpoint that stopped at the cutoff cannot date any
-                // outcomes already committed before its saved WAL cut.
-                reductions.interrupted |= record.interrupted
-                    || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
-            }
-        }
+        self.rebind_terminal_disposal(state);
         self.previous = Some((sequence, hash));
         Ok(())
+    }
+
+    /// What the encoding of a restored terminal disposal observation cannot
+    /// carry, checked against the Core state it continues at.
+    fn rebind_terminal_disposal(&mut self, state: &State) {
+        let Some(record) = self.terminal_disposal.as_mut() else { return };
+        if !record.matches_authorization(state) {
+            record.interrupted = true;
+            record.disposal_request_attempts = None;
+            record.cutoff.get_or_insert(TerminalCutoff::Censored);
+        }
+        if let Some(reductions) = record.reductions.as_mut() {
+            // A checkpoint that stopped at the cutoff cannot date any
+            // outcomes already committed before its saved WAL cut.
+            reductions.interrupted |= record.interrupted
+                || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
+        }
+    }
+
+    /// Continue statistics saved at `saved` from the later Core cut `cut`,
+    /// whose state is `state`, when the records between them are not
+    /// available to observe. Sufficient statistics of matured labels stay as
+    /// they are; everything still open at `saved` is closed the way a restart
+    /// closes it (final design §12: an interrupted exposure is truncated or
+    /// censored, never a zero): pending markouts become unavailable, open
+    /// queue generations and the open inventory episode are censored, sent
+    /// commands are interrupted, the open operating window is dropped.
+    pub(super) fn resume_after_gap(
+        &mut self,
+        config: &ConfigFile,
+        saved: (u64, [u8; 32]),
+        cut: (u64, [u8; 32]),
+        state: &Arc<State>,
+    ) -> Result<()> {
+        if cut.0 <= saved.0 {
+            return Err("an unobserved span must end after the saved learning cut".into());
+        }
+        let maximum_horizon_error_ns = config.public_learning.as_ref()
+            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
+        // The snapshot a pending refresh named may have been replaced unseen.
+        self.continuation_refresh = None;
+        self.rebind_terminal_disposal(state);
+        self.memory_continuity_interrupted = true;
+        let interruption = Event::Restart;
+        let records = mm_core::learning::execution_increments(
+            state, &interruption, state, &mut self.pending_markouts, &mut self.markout_schedule,
+            maximum_horizon_error_ns,
+        );
+        for record in &records {
+            self.execution.consume(record, state);
+        }
+        self.execution.queue_service.observe(state, &interruption, state);
+        self.execution.interrupt(state);
+        // An order still open rested through records that were not observed
+        // (its fills there are not counted): its exposure is not counted
+        // either. A fee booked in that span was not seen arriving: the
+        // markouts waiting for it stay without their fee.
+        for track in self.execution.tracks.values_mut() {
+            track.resting_ns = None;
+        }
+        self.execution.markouts_awaiting_fee.clear();
+        self.statistics.observe(state, state, &interruption);
+        self.inventory_exits.observe(state, state, &interruption);
+        self.windows.interrupt();
+        TerminalDisposalObservation::observe(
+            &mut self.terminal_disposal, cut.0, cut.1, Some(saved), state, state, &interruption,
+        );
+        self.previous = Some(cut);
+        Ok(())
+    }
+
+    /// Mark statistics formed without continuing a learning checkpoint.
+    pub(super) fn begin_without_history(&mut self, reason: &str) {
+        self.began_without_history = Some(reason.to_owned());
+    }
+
+    /// Whether statistics saved at record `saved`, whose cut the ledger can
+    /// no longer authenticate, are consistent with the model the Core holds
+    /// installed: statistics that continue the deployment's whole history
+    /// hold at least the own-order evidence of a law formed at or before
+    /// their cut. Statistics that began without history are exempt: holding
+    /// less is what they are.
+    pub(super) fn continues_installed(&self, saved: u64, installed: &Model) -> Result<()> {
+        if self.began_without_history.is_some() || installed.execution.evidence.through.sequence > saved {
+            return Ok(());
+        }
+        match self.execution.missing_from(&installed.execution) {
+            Some(missing) => Err(format!(
+                "learning checkpoint holds less own-order evidence than the installed model ({missing})"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Apply a reconciliation the solver made on a copy of these statistics
+    /// taken at its cut: the counts take its difference, outcomes observed
+    /// since stay.
+    pub(super) fn reconcile_commands(&mut self, reconciliation: &CommandReconciliation) {
+        self.execution.reconcile(&reconciliation.held, &reconciliation.retained);
+        self.commands_reconciled = true;
     }
 
     /// The cut of a continuation refresh a Decision requested, if pending.
@@ -2644,6 +2949,9 @@ impl LearnerState {
             execution.consume(record, after);
         }
         execution.queue_service.observe(before, event, after);
+        if matches!(event, Event::Restart) {
+            execution.interrupt(after);
+        }
         execution.settle_markout_fees(before, after);
         if let Some(request) = self.continuation_refresh.as_mut() {
             let applies = if let Some(snapshot) = after.control.as_ref()
@@ -2946,6 +3254,10 @@ struct Status<'a> {
     command_effect_counts: [[u64; 5]; 3],
     amendments_terminated: u64,
     unresolved_attempts: u64,
+    interrupted_command_outcomes: u64,
+    /// The last reconciliation of the command outcome counts with the
+    /// commands the Core state retains, by this solver.
+    command_reconciliation: Option<&'a CommandReconciliation>,
     windows_completed: usize,
     markout_window_started_ns: Option<u64>,
     markout_evicted_fill_through_ns: Option<u64>,
@@ -2967,7 +3279,22 @@ struct Status<'a> {
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
+    /// The own-order evidence the model in force holds and the statistics do
+    /// not: while set, that model keeps its execution law.
+    execution_law_withheld: Option<&'a str>,
+    /// Why these statistics hold no history from before they were formed.
+    statistics_began_without_history: Option<&'a str>,
     last_refusal: Option<&'a str>,
+}
+
+/// The execution law of the model the Core holds installed with verified
+/// publication cuts, when a model on `market` would replace that model in
+/// place (`MarketLaw::shares_memory_basis`: the lifecycle switches instead
+/// of retiring it).
+fn installed_law_in_force<'a>(state: &'a State, market: &MarketLaw) -> Option<&'a ExecutionLaw> {
+    state.model.as_deref()
+        .filter(|installed| state.model_cuts_verified() && market.shares_memory_basis(&installed.market))
+        .map(|installed| &installed.execution)
 }
 
 /// What a solve's refusal waits for when no later cut alone can change
@@ -2995,9 +3322,19 @@ pub(super) struct ControlSolver {
     inventory_replacement: Option<InventoryReplacementObservation>,
     last_inventory_solve_ns: Option<u64>,
     last_publication: Option<Arc<Publication>>,
+    /// The last reconciliation of command outcome counts, and whether the
+    /// host has yet to apply it to the observing statistics.
+    command_reconciliation: Option<CommandReconciliation>,
+    reconciliation_unapplied: bool,
 }
 
 impl ControlSolver {
+    /// The reconciliation this solve made on its copy of the statistics,
+    /// for the host to apply to the observing ones.
+    pub(super) fn take_reconciliation(&mut self) -> Option<CommandReconciliation> {
+        std::mem::take(&mut self.reconciliation_unapplied).then(|| self.command_reconciliation.clone()).flatten()
+    }
+
     /// One solve over an immutable snapshot: the Core state at the latest
     /// observed record and a copy of the statistics through it. Returns the
     /// release, if any, for the lifecycle to install on the event thread.
@@ -3017,6 +3354,31 @@ impl ControlSolver {
         let mut inventory_replacement = self.inventory_replacement.take();
         let mut last_inventory_solve_ns = self.last_inventory_solve_ns.take();
         let mut last_publication = self.last_publication.take();
+        // Statistics formed since the last reconciliation (restored, continued
+        // across unobserved records, rebuilt or started empty) take the
+        // outcome counts of every command the Core state retains before any
+        // law is formed from them. One pass over the retained commands, here
+        // on the learning thread; afterwards the counts move by observation.
+        if !current.commands_reconciled
+            && let Some((sequence, _, state)) = current.position.as_ref()
+        {
+            let held = current.execution.outcomes;
+            let (retained, commands) = CommandOutcomes::recount(state);
+            let timed = |operation: usize| current.execution.decision_confirmations[operation].iter()
+                .filter(|(seconds, _)| seconds.is_some()).count() as u64;
+            let reconciliation = CommandReconciliation {
+                through: *sequence,
+                held,
+                retained,
+                commands,
+                timed_confirmations: [timed(0), timed(1), timed(2)],
+                queue_generations: current.execution.queue_service.generations,
+            };
+            current.reconcile_commands(&reconciliation);
+            self.command_reconciliation = Some(reconciliation);
+            self.reconciliation_unapplied = true;
+        }
+        let command_reconciliation = self.command_reconciliation.clone();
         let result = (|| -> Result<()> {
         let policy = config.model_lifecycle.as_ref().ok_or("missing model lifecycle policy")?;
         let public = config.public_learning.as_ref().ok_or("control learning requires the public policy")?;
@@ -3177,13 +3539,37 @@ impl ControlSolver {
         }
         let previous_model = model.as_ref().map(|(model, _)| model);
         let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
+        // The installed execution law this pass keeps, and what the
+        // statistics lack of it.
+        let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
+            let installed = installed_law_in_force(state, market)?;
+            Some((installed.clone(), current.execution.missing_from(installed)?))
+        });
         if let Some(market) = market
             && let Some(expires_ns) = expires_ns
             && let Some((seq, hash, state)) = &current.position
             && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-            match current.execution.law(&current.statistics, through.clone()) {
+            // K0: a result from incomplete statistics does not replace the
+            // law in force. The law in force is that of the model the Core
+            // holds installed with its publication cuts verified, and it is
+            // kept only in a model that replaces that one in place (the same
+            // market memory basis: a switch): there the Core still
+            // authenticates the kept evidence cut from the installed model.
+            // A model that retires the installed one, or one formed with
+            // none installed, takes the law of the present statistics at
+            // this cut: once the old model is retired its evidence cut is
+            // no longer authenticated, and a gap in evidence is reported as
+            // it is (§16.1), not carried under an old cut.
+            // (The outcome counts were reconciled above with every command
+            // the Core state retains; this guards what that state cannot
+            // give back: answer times, exposure and queue generations.)
+            let execution = match &withheld {
+                Some((installed, _)) => Ok(installed.clone()),
+                None => current.execution.law(&current.statistics, through.clone()),
+            };
+            match execution {
                 Ok(execution) => {
                     // Every touch law is an anytime enclosure (its threshold
                     // spends the coverage over all counts at once), so an
@@ -3656,8 +4042,10 @@ impl ControlSolver {
                         effects.rejected,
                     ]
                 }),
-                amendments_terminated: current.execution.amendments_terminated,
+                amendments_terminated: current.execution.outcomes.amend_terminations,
                 unresolved_attempts: current.execution.unresolved_attempts,
+                interrupted_command_outcomes: current.execution.interrupted_command_outcomes,
+                command_reconciliation: command_reconciliation.as_ref(),
                 windows_completed: current.windows.completed.len(),
                 markout_window_started_ns: current.execution.markout_window.started_ns,
                 markout_evicted_fill_through_ns: current.execution.markout_window.evicted_fill_through_ns,
@@ -3695,6 +4083,8 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
+                execution_law_withheld: withheld.as_ref().map(|(_, missing)| missing.as_str()),
+                statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
             },
         )?;
