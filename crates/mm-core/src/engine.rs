@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 171;
+pub const STATE_VERSION: u32 = 172;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -4343,16 +4343,22 @@ impl State {
             memory_h: memory.h,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
-            unresolved_order_ids: self.pending_commands().filter_map(|(_, intent)| match &intent.command.action {
-                Action::Post { key, .. } | Action::Amend { key, .. } | Action::Cancel { key } => Some(key.id),
-                Action::Reduce { .. } => None,
+            pending: self.pending_commands().filter_map(|(_, intent)| {
+                use crate::control::model::CommandOperation;
+                let (order_id, operation, amend) = match &intent.command.action {
+                    Action::Post { key, .. } => (key.id, CommandOperation::Post, None),
+                    Action::Cancel { key } => (key.id, CommandOperation::Cancel, None),
+                    Action::Amend { key, price, total_lots, .. } => (key.id, CommandOperation::Amend, Some((*price, *total_lots))),
+                    Action::Reduce { .. } => return None,
+                };
+                Some(crate::control::select::PendingCommand { order_id, operation, since_ns: intent.created_ns, amend })
             }).collect(),
+            post_rejection_test: self.post_rejection_test,
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             own_price_bounds: account.obligations.values().flat_map(|order| {
                 order.prices.iter().map(|price| (order.side as i8, price / units.tick))
             }).collect(),
-            unallocated_execution: self.has_unsettled_terminal_reports()
-                || self.pending_commands().any(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. })),
+            unallocated: self.unallocated_inventory_lots().map_err(|reason| reason.to_string()),
             bid_lots,
             ask_lots,
             amend_allowed: contract.capabilities.amend_loses_priority,
@@ -4360,6 +4366,17 @@ impl State {
             money_per_lot_tick,
             capital_money,
             request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
+            request_windows: {
+                // The cost of one economic Post, Cancel and Amend in a
+                // dimension; a dimension none of them spends needs no
+                // baseline (it constrains no economic command).
+                let costs = |dimension: &str| ["place", "cancel", "amend"].map(|kind| self.requests.command_costs.get(kind)
+                    .and_then(|costs| costs.get(dimension)).copied().unwrap_or(0));
+                self.requests.budget.window_states(|dimension| costs(dimension) != [0; 3])
+                    .map(|states| states.into_iter().map(|state| {
+                        crate::control::select::RequestWindow { costs: costs(&state.dimension), state }
+                    }).collect()).map_err(|reason| reason.to_string())
+            },
             funding_review_limit_ns,
             seconds_to_expiry,
             next_order_id,
@@ -5101,11 +5118,6 @@ impl State {
         let control = self.economic_control(now_ns)?;
         if record.decision.basis_sha256 != control.sha256()? || record.review_ns > control.active_valid_until_ns() {
             return Err("decision does not bind the current cut: control".into());
-        }
-        if record.decision.continuation_replacement_error_per_second.is_some_and(|bound| {
-            !bound.is_finite() || bound < 0.0
-        }) {
-            return Err("decision has an invalid continuation replacement bound".into());
         }
         if self
             .last_decision
@@ -6071,6 +6083,47 @@ impl State {
                 })
                 .collect()
         })
+    }
+
+    /// The support of the lots by which the inventory at the cut differs
+    /// from the booked position (#407 K7, final design §6: an unknown order
+    /// obligation is not zero), [lower, upper]: every unsettled terminal
+    /// report's executions the ledger has not booked yet (a cumulative venue
+    /// claim, exactly its difference), plus up to every remaining lot of a
+    /// protective reduce-only order or Reduce command, which may have
+    /// filled. Unknown when an unsettled report names no order of the Core,
+    /// whose side and booked part are then unknown.
+    pub(crate) fn unallocated_inventory_lots(&self) -> Result<[i64; 2]> {
+        let lot = self.config.contract.units().lot;
+        let lots = |atoms: i64| -> Result<i64> {
+            (atoms % lot == 0).then_some(atoms / lot).ok_or_else(|| "unallocated quantity is not a lot multiple".into())
+        };
+        let mut support = [0_i64; 2];
+        let mut widen = |side: i64, low: i64, high: i64| {
+            let (a, b) = (side * low, side * high);
+            support[0] += a.min(b);
+            support[1] += a.max(b);
+        };
+        for (id, report) in self.unsettled_terminal_reports() {
+            let managed = self.orders.get(&id).filter(|managed| managed.generation == report.order.generation)
+                .ok_or("Unknown: an unsettled terminal report names no order generation of the Core")?;
+            let unbooked = lots(report.filled.checked_sub(managed.order.filled).filter(|atoms| *atoms >= 0)
+                .ok_or("Unknown: an unsettled terminal report is behind the booked fills")?)?;
+            widen(managed.order.side, unbooked, unbooked);
+        }
+        let mut reduce_orders = std::collections::BTreeSet::new();
+        for (&id, managed) in self.active_orders().filter(|(_, managed)| managed.reduce_only) {
+            reduce_orders.insert(id);
+            widen(managed.order.side, 0, lots(managed.order.remaining_bound())?);
+        }
+        for (id, intent) in self.pending_commands() {
+            if let Action::Reduce { side, lots: requested, .. } = intent.command.action
+                && !reduce_orders.contains(&id)
+            {
+                widen(i64::from(side), 0, requested);
+            }
+        }
+        Ok(support)
     }
 
     pub(crate) fn has_unsettled_terminal_reports(&self) -> bool {

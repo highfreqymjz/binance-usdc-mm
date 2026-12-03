@@ -955,6 +955,12 @@ impl ConfirmationLatencyLaw {
         Self::point_cdf(points, seconds)
     }
 
+    /// `answered_point` over a random time, as `confirmed_point_over`.
+    pub fn answered_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        let points = &self.answered[Self::index(operation)];
+        (!points.is_empty()).then(|| Self::point_cdf_over(points, reached))
+    }
+
     /// Point P(a resting order has left the book within `seconds` of its
     /// first Cancel's cut, refused Cancels sent again) (`cancel_gone`).
     /// None before the first answered Cancel.

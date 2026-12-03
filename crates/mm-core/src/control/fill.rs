@@ -29,47 +29,6 @@ impl FillMoments {
     }
 }
 
-/// The fill moments of own orders over the nodes of one review, from the
-/// shared tails of each node's price row (final design §8): with
-/// F = min(Q, K) and T_k = P(K ≥ k),
-///   P(F > 0) = T_1,  EF = Σ_k T_k,  EF² = Σ_k (2k − 1) T_k,
-/// each node weighted by the mass with which its order generation is live.
-///
-/// One node is one aggregate trade: it has one aggressor and one price, so
-/// it reaches the orders of one side only. The bid and ask fills of a node
-/// are never both positive, E[F_b F_a] = 0 at every node, and the moments of
-/// the two sides add: EY² = EF_b² + EF_a² − 2E[F_b F_a] with a zero cross
-/// term. Generations of the same side (the old and the amended generation
-/// of one order) are disjoint events of a node: their masses add.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct TailMoments {
-    fill: f64,
-    lots: f64,
-    squared: f64,
-}
-
-impl TailMoments {
-    /// One node of mass `weight`: `tails` gives T_k for k = 1, 2, … up to
-    /// the generation's quantity.
-    pub(super) fn add(&mut self, weight: f64, tails: impl Iterator<Item = f64>) {
-        for (index, tail) in tails.enumerate() {
-            if index == 0 {
-                self.fill += weight * tail;
-            }
-            self.lots += weight * tail;
-            self.squared += weight * (2 * index + 1) as f64 * tail;
-        }
-    }
-
-    pub(super) fn finish(self) -> FillMoments {
-        FillMoments {
-            probability: Interval::point(self.fill.clamp(0.0, 1.0)),
-            lots: Interval::point(self.lots),
-            lots_squared: Interval::point(self.squared),
-        }
-    }
-}
-
 /// The command under which an own order generation goes through a review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Life {
@@ -114,6 +73,22 @@ pub(super) struct Standing {
     /// Post, an effective Cancel, the old generation of an applied Amend, or
     /// an order the venue terminated instead of amending.
     pub gone: f64,
+}
+
+impl Standing {
+    /// The node of a Post sent at the cut under rejection share `rejection`,
+    /// from its node on the settlement clock with share zero
+    /// (`CommandClock::on_post_settlement`): each outcome's incidence is
+    /// its share times the settlement clock R (`ConfirmationLatencyLaw`,
+    /// F_c = p_c·R), so at age 0 the applied and answered mass is (1 − ρ)·E[R],
+    /// the accepted one still to be applied (1 − ρ)·(1 − E[R]), and ρ is
+    /// gone. Each end of the support of an unknown share is its own node
+    /// (final design §6: no point is made up for it).
+    pub(super) fn posted_with_rejection(self, rejection: f64) -> Self {
+        let accepted = (1.0 - rejection).clamp(0.0, 1.0);
+        let (live, pending) = (accepted * self.live, accepted * self.pending);
+        Self { live, pending, gone: (1.0 - live - pending).max(0.0) }
+    }
 }
 
 /// The bound that sets the upper end of the rejection share of a new Post
@@ -222,6 +197,9 @@ pub fn post_rejection_support(
 pub(super) struct CommandClock<'a> {
     latency: Option<&'a ConfirmationLatencyLaw>,
     rejection: Option<f64>,
+    /// A Post reads the settlement clock R with share zero
+    /// (`on_post_settlement`).
+    post_settlement: bool,
 }
 
 impl<'a> CommandClock<'a> {
@@ -229,7 +207,27 @@ impl<'a> CommandClock<'a> {
         Self {
             latency: execution.confirmation_latency.as_ref(),
             rejection: super::kernel::point_post_rejection(execution),
+            post_settlement: false,
         }
+    }
+
+    /// Before the first answered Post (no point rejection share), the same
+    /// command laws with a Post read on its settlement clock R
+    /// (`ConfirmationLatencyLaw::answered`, published from the channel's
+    /// base law) at share zero: the node every end of the share's support
+    /// follows from (`Standing::posted_with_rejection`). With a point share
+    /// the clock is unchanged. A Post already in flight keeps needing the
+    /// point share and its rejection answers (`node`).
+    pub(super) fn on_post_settlement(self) -> Self {
+        if self.rejection.is_some() {
+            return self;
+        }
+        Self { rejection: Some(0.0), post_settlement: true, ..self }
+    }
+
+    /// The point Post rejection share; None before the first matured own Post.
+    pub(super) fn post_rejection(&self) -> Option<f64> {
+        self.rejection
     }
 
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
@@ -262,7 +260,10 @@ impl<'a> CommandClock<'a> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         self.node(
             life, age,
-            &|operation| self.law()?.confirmed_point(operation, at).ok_or_else(missing),
+            &|operation| match operation {
+                CommandOperation::Post if self.post_settlement => self.law()?.answered_point(operation, at),
+                _ => self.law()?.confirmed_point(operation, at),
+            }.ok_or_else(missing),
             &|| self.law()?.terminated_point(at).ok_or_else(missing),
             &|| self.law()?.cancel_gone_point(at).ok_or_else(missing),
         )
@@ -280,7 +281,10 @@ impl<'a> CommandClock<'a> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         self.node(
             life, age,
-            &|operation| self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing),
+            &|operation| match operation {
+                CommandOperation::Post if self.post_settlement => self.law()?.answered_point_over(operation, reached),
+                _ => self.law()?.confirmed_point_over(operation, reached),
+            }.ok_or_else(missing),
             &|| self.law()?.terminated_point_over(reached).ok_or_else(missing),
             &|| self.law()?.cancel_gone_point_over(reached).ok_or_else(missing),
         )
@@ -380,7 +384,7 @@ impl<'a> CommandClock<'a> {
     /// caller carries the width). Unknown without a base law.
     fn post_clock(&self) -> Result<&'a [ConfirmationLatencyPoint]> {
         let law = self.law()?;
-        let points = if self.rejection.is_some() { &law.operations[0] } else { &law.answered[0] };
+        let points = if self.rejection.is_some() && !self.post_settlement { &law.operations[0] } else { &law.answered[0] };
         if points.is_empty() {
             return Err("Unknown: no Post settlement clock".into());
         }

@@ -66,6 +66,25 @@ impl Usage {
             .ok_or("request usage overflow".into())
     }
 }
+/// One fixed request window at the budget's proven server time (final
+/// design §4: the remaining quota of each request window, the part held by
+/// requests in flight, and the time to its reset).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowState {
+    pub dimension: String,
+    pub window_ms: u64,
+    pub capacity: u64,
+    /// Capacity less observed, attempted and reserved use and the reserve
+    /// protected for safety requests: what an economic request may use.
+    pub remaining: u64,
+    /// Use reserved or attempted by requests not yet counted by the venue.
+    pub in_flight: u64,
+    /// From the proven server time to the end of the window it lies in:
+    /// the true time to reset is at most this.
+    pub to_reset_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CounterSnapshot {
     pub dimension: String,
@@ -545,6 +564,34 @@ impl RequestBudget {
     /// New risk requires room for the whole independent protective plan,
     /// including dimensions the risk request itself does not consume (for
     /// example a zero-weight order still needs IP weight to cancel/reconcile).
+    /// Every fixed window at the proven server time `latest_server_lower_ms`
+    /// of the dimensions `charged` names (those an economic command spends:
+    /// a window no such command is charged in constrains none of them).
+    /// Unknown without the server-counter baseline of such a window.
+    pub fn window_states(&self, charged: impl Fn(&str) -> bool) -> Result<Vec<WindowState>> {
+        let now = self.latest_server_lower_ms;
+        let mut states = Vec::with_capacity(self.limits.len());
+        for (dimension, limit) in self.limits.iter().filter(|(dimension, _)| charged(dimension)) {
+            if limit.window_ms == 0 {
+                return Err("invalid request window duration".into());
+            }
+            let start = now / limit.window_ms * limit.window_ms;
+            let usage = self.usage.get(dimension).and_then(|windows| windows.get(&start))
+                .ok_or("Unknown: no server-counter baseline for the current request window")?;
+            let protected = self.protected.get(dimension).copied().unwrap_or(0);
+            let used = usage.upper_bound()?.checked_add(protected).ok_or("request usage overflow")?;
+            states.push(WindowState {
+                dimension: dimension.clone(),
+                window_ms: limit.window_ms,
+                capacity: limit.capacity,
+                remaining: limit.capacity.saturating_sub(used),
+                in_flight: usage.attempted.checked_add(usage.reserved).ok_or("request usage overflow")?,
+                to_reset_ms: start.checked_add(limit.window_ms).ok_or("window end overflow")? - now,
+            });
+        }
+        Ok(states)
+    }
+
     fn check_protected_headroom(&self, time: TimeRange) -> Result<()> {
         for (dimension, reserve) in &self.protected {
             if let Some(rule) = self.token_buckets.get(dimension) {
