@@ -588,6 +588,55 @@ fn post_rows(
     Ok((rows, complete_by_side))
 }
 
+/// Whether `quote_candidates_with_work` would generate the Post (`side`,
+/// `price` in ticks, `lots`) at this cut, without visiting the surface:
+/// the same per-price test as `post_rows` and `PostRow::visit_lots` (post
+/// only and a request left, the side's capacity, the passive and covered
+/// price range, displayed depth coverage at the price, the venue minimum
+/// and the side's largest order, the contract's price and quantity limits).
+pub(crate) fn post_generated(inputs: &ControlInputs<'_>, model: &Model, side: i8, price: i64, lots: i64) -> Result<bool> {
+    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
+        return Ok(false);
+    }
+    let Some(max_lots) = (if side > 0 { inputs.bid_lots } else { inputs.ask_lots }) else { return Ok(false) };
+    let max_lots = max_lots.min(model.support.maximum_order_lots)
+        .min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
+    let passive = passive_price_ticks(inputs, side);
+    if !passive.contains(&price) || !covered_price_ticks(inputs, side, &passive).is_some_and(|covered| covered.contains(&price)) {
+        return Ok(false);
+    }
+    let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
+    if super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_none() {
+        return Ok(false);
+    }
+    let row = PostRow {
+        side, price, price_atoms, minimum: inputs.contract.minimum_post_lots(price_atoms)?, max_lots, certified: false,
+    };
+    Ok(row.minimum <= lots && lots <= row.max_lots && row.legal(inputs, lots)?)
+}
+
+/// The size of the quote surface, counted without visiting it, for the
+/// time plan of a reference solve (`SolvePlan`): (the Post geometries
+/// `quote_candidates_with_work` can visit, the covered passive prices times
+/// the quantities up to each side's largest order; the reference posts kept
+/// of them, per price the smallest and largest size and the powers of two
+/// between, at most ⌊log₂ max⌋ + 3).
+pub(crate) fn quote_surface_size(inputs: &ControlInputs<'_>, model: &Model) -> (f64, f64) {
+    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
+        return (0.0, 0.0);
+    }
+    [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)].into_iter().map(|(side, capacity)| {
+        let Some(max_lots) = capacity else { return (0.0, 0.0) };
+        let max_lots = max_lots.min(model.support.maximum_order_lots)
+            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms).max(0);
+        let passive = passive_price_ticks(inputs, side);
+        let prices = covered_price_ticks(inputs, side, &passive)
+            .map_or(0, |covered| covered.end().saturating_sub(*covered.start()).saturating_add(1).max(0)) as f64;
+        let kept = if max_lots > 0 { f64::from(max_lots.ilog2()) + 3.0 } else { 0.0 };
+        (prices * max_lots as f64, prices * kept.min(max_lots as f64))
+    }).fold((0.0, 0.0), |(surface, posts), (side_surface, side_posts)| (surface + side_surface, posts + side_posts))
+}
+
 /// Stream executable Post geometries into the caller’s work budget.
 /// Coverage is indexed by side > 0 and is returned only after a complete scan.
 fn visit_posts(
@@ -721,7 +770,7 @@ pub(crate) fn reference_quotes(
     }
 }
 
-fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {
+pub(crate) fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {
     Candidate {
         label: format!("post-{side}-{price}-{lots}"),
         kind: CandidateKind::Post { side, price_ticks: price, lots },
