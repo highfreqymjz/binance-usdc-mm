@@ -16,12 +16,16 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h]
 //!
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
 //! sent 29 ms before the cut and unanswered; `thin`: the disposal depth law
-//! learns from thin books (5–400 lots a side). Peak RSS is reported after the
+//! learns from thin books (5–400 lots a side); `t1d`/`t1h`: the cut lies 1
+//! day or 1 hour before the 7-day mandate end T (default 7 days). Funding
+//! settles every 8 hours on the UTC grid with the venue forecast as the
+//! cold-start prior; the clock proof lasts the Trader's 300 s check
+//! interval plus admission and timeout. Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
 //!
 //! Run it only under a wall-clock alarm and an RSS watchdog: the reference
@@ -131,7 +135,10 @@ fn config(expires_ns: u64) -> Result<mm_core::engine::Config> {
                 "maximum_multiplier_step": 1.0, "signal_noise_floor": 1e-9,
                 "initial_risk_multiplier": 1.0,
                 "evidence_window_seconds": 3600.0, "minimum_window_fills": 5,
-                "review_seconds": 30.0
+                // The authorization's review horizon is the 7-day mandate:
+                // the finite horizon ends where the clock proof, the Funding
+                // calendar or T end it, not at a short review.
+                "review_seconds": 7.0 * 86_400.0
             }
         },
         "maximum_orders": 4, "maximum_book_levels": 1000, "maximum_frame_facts": 1000,
@@ -240,7 +247,25 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     let authorization = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?;
     let through = watermark(1);
     let started = std::time::Instant::now();
-    let funding = state.funding_horizon_from_facts(model, &through, None)?;
+    // The cold-start Funding prior (#646): the venue's own forecast is the
+    // point of the next settlement, its support the adjusted rate bounds.
+    let forecast = state.funding_forecast.as_ref().ok_or("no Funding forecast")?;
+    let history = state.funding_history.as_ref().ok_or("no Funding history")?;
+    let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)
+        .ok_or("no following regular settlement")?;
+    let (floor, cap) = history.adjusted_rate_bounds.ok_or("no adjusted rate bounds")?;
+    let scale = 1e18;
+    let point_rate = forecast.rate_interval()?.midpoint();
+    let prediction = mm_core::facts::LocalFundingPrediction {
+        target_ms: forecast.next_funding_ms, following_ms,
+        rate: Interval { lower: floor as f64 / scale, upper: cap as f64 / scale }.hull(Interval::point(point_rate)),
+        point_rate, point_data_weight: 0.0,
+        evidence_sha256: mm_core::joint::controller::fingerprint(&("bench-venue-forecast-prior", forecast, history))?,
+    };
+    let funding = state.funding_horizon_from_facts(model, &through, Some(&prediction))?;
+    eprintln!("operating horizon: {:.1} s to the finite-horizon end ({} Funding settlements inside), T in {:.1} h",
+        funding.operating_end_ns.saturating_sub(now_ns) as f64 / 1e9, funding.settlements.len(),
+        state.config.mandate.expires_ns.unwrap_or(0).saturating_sub(now_ns) as f64 / 3.6e12);
     let end = funding.operating_end_ns;
     let response = price_response(model, tape, end.saturating_sub(now_ns) as f64 / 1e9)?;
     let rate = Interval { lower: 0.8, upper: 1.2 };
@@ -504,7 +529,11 @@ fn run() -> Result<()> {
     let resting = words.iter().any(|word| word == "resting" || word == "inflight");
     let inflight = words.iter().any(|word| word == "inflight");
     let thin = words.iter().any(|word| word == "thin");
-    let expires_ns = now_ns + 7 * 86_400 * 1_000_000_000;
+    // T, the authorized operating end: 7 days after the start of the
+    // mandate. `t1d` and `t1h` place the cut 1 day or 1 hour before it.
+    let remaining_ns: u64 = if words.iter().any(|word| word == "t1h") { 3_600 }
+        else if words.iter().any(|word| word == "t1d") { 86_400 } else { 7 * 86_400 } * 1_000_000_000;
+    let expires_ns = now_ns + remaining_ns;
     let config = config(expires_ns)?;
     let mut state = mm_core::engine::State::new(config)?;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -720,18 +749,24 @@ fn run() -> Result<()> {
     }
     eprintln!("initial halts cleared by the reconciled account: {:?}", state.halted);
     state.halted.clear();
-    // Funding three hours ahead, and the official clock proof that maps it.
+    // Funding every 8 hours on the UTC grid, forecast at 0.01 %, with the
+    // venue's adjusted rate floor and cap (±0.3 %, 1e-18 scale), and the
+    // official clock proof that maps it.
     let now_ms = now_ns / 1_000_000;
+    let period_ms = 8 * 3_600_000;
+    let next_funding_ms = (now_ms / period_ms + 1) * period_ms;
     state.funding_forecast = Some(mm_core::facts::FundingForecast {
-        rate_atoms: 100, rate_scale: 6, next_funding_ms: now_ms + 3 * 3_600_000,
+        rate_atoms: 100, rate_scale: 6, next_funding_ms,
         event_ms: now_ms - 1_000, receive_ns: now_ns - 1_000_000_000,
     });
     state.funding_history = Some(mm_core::facts::FundingHistory {
-        adjusted_interval_ms: None, adjusted_rate_bounds: None, since_ms: now_ms - 30 * 86_400_000, requested_end_ms: now_ms,
+        adjusted_interval_ms: None,
+        adjusted_rate_bounds: Some((-3_000_000_000_000_000, 3_000_000_000_000_000)),
+        since_ms: now_ms - 30 * 86_400_000, requested_end_ms: now_ms,
         complete: true,
         regular: Some(mm_core::facts::FundingRateRange { settlements: 90, minimum_rate_atoms: -100_000_000_000_000, maximum_rate_atoms: 300_000_000_000_000 }),
         special: None,
-        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: now_ms + 3 * 3_600_000 - 8 * 3_600_000, rate_atoms: 100_000_000_000_000 }),
+        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000 }),
     });
     // The latest venue request counter: 20 orders used in the current
     // 10 s window, at a server time just before the cut.
@@ -753,8 +788,10 @@ fn run() -> Result<()> {
     state.authority_sources.insert("/fapi/v1/time".into(), mm_core::input::AuthorityObservation {
         endpoint: "/fapi/v1/time".into(), evidence_hash: "cd".repeat(32),
         contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
+        // The Trader's clock proof: valid for its check interval (300 s)
+        // plus admission and timeout after the request (`clock_check.rs`).
         receive_ns: now_ns - 1_000_000_000, wall_time_ns: Some(now_ns - 1_000_000_000),
-        valid_until_ns: Some(now_ns + 600_000_000_000), clock_offset_ms: Some((-5, 5)),
+        valid_until_ns: Some(now_ns - 1_000_000_000 + (300_000 + 400 + 300) * 1_000_000), clock_offset_ms: Some((-5, 5)),
         accounting_time_policy: Some(mm_core::input::AccountingTimePolicy { uncertainty_ms: 50, admission_ms: 400, timeout_ms: 300 }),
         rate_limits: Default::default(),
     });
