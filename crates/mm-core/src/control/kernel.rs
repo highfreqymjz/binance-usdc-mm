@@ -705,21 +705,21 @@ impl InventoryReview {
     ///
     /// With `calendar`, the law also carries the calendar the reference's
     /// cycles are cut at (`CalendarRequest`): its nodes chosen here from the
-    /// truncation law itself. From the request's nodes, every cell between
-    /// adjacent nodes over which some lot's law (filled, ended by an
-    /// own-side change, resting) moves by more than the request's total
-    /// variation is halved and the calendar solved again, until no cell
-    /// does, a halving no longer moves a node (binary64), or a solve does
-    /// not finish within `deadline` or the work (the last finished one is
-    /// kept, its cells' changes published: `QueueCalendar::cells`). The
-    /// nodes stop at the first at which every cycle has ended but for ε:
-    /// its Keep phase by v less the flights' settling time
-    /// (`keep_tail_bound`) plus the Cancels never answered, which keep their
-    /// order running (`execution`'s Cancel answer law).
+    /// truncation law itself. From the one cell (0, horizon], every cell
+    /// over which some lot's law (filled, ended by an own-side change,
+    /// resting) moves by more than the request's total variation is halved
+    /// and the calendar solved again, until no cell does, a halving no
+    /// longer moves a node (binary64), or a solve does not finish within
+    /// `deadline` or the work (the last finished one is kept, its cells'
+    /// changes published: `QueueCalendar::cells`). The nodes stop at the
+    /// first at which every cycle's running mass is at most that variation
+    /// too: its Keep phase by v less the flights' settling time
+    /// (`keep_tail_bound`) plus the Cancels never answered, which keep
+    /// their order running (`execution`'s Cancel answer law).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_service_law(
         &mut self, in_flight_seconds: f64, removal: &super::model::QueueRemovalLaw, own_lots: i64,
-        level_lots: [i64; 2], position_limits: [i64; 2], calendar: Option<CalendarRequest<'_>>, execution: &ExecutionLaw,
+        level_lots: [i64; 2], position_limits: [i64; 2], calendar: Option<CalendarRequest>, execution: &ExecutionLaw,
         deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
     ) -> Result<std::sync::Arc<QueueServiceLaw>> {
         let removal = QueueContinuationRemoval {
@@ -768,8 +768,7 @@ impl InventoryReview {
         // The tables without the calendar's, to the displayed depth.
         self.solve_queue_continuation(&law, law.removal.position_limits, deadline, false, work)?;
         if let Some(request) = calendar {
-            if request.seconds.is_empty() || request.seconds.iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
-                || request.seconds.windows(2).any(|pair| pair[0] >= pair[1])
+            if !(request.horizon.is_finite() && request.horizon > 0.0)
                 || !(request.cell_target.is_finite() && request.cell_target > 0.0)
             {
                 return Err("invalid calendar request".into());
@@ -786,17 +785,17 @@ impl InventoryReview {
                 },
                 Err(_) => (in_flight_seconds, 1.0),
             };
-            let mut nodes = request.seconds.to_vec();
+            let mut nodes = vec![request.horizon];
             let mut kept: Option<std::sync::Arc<CalendarLaw>> = None;
             loop {
                 let steps = self.step_pieces(&nodes, work)?;
                 work.charge(nodes.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
                 let stop = nodes.iter().position(|&v| [-1_i8, 1].iter()
-                    .all(|&side| keep_tail_bound(&steps, side, v - settling) + unanswered <= f64::EPSILON));
+                    .all(|&side| keep_tail_bound(&steps, side, v - settling) + unanswered <= request.cell_target));
                 nodes.truncate(stop.map_or(nodes.len(), |at| at + 1));
                 let (pieces, resolution) = self.calendar_pieces(&nodes, work)?;
                 let attempt = std::sync::Arc::new(CalendarLaw {
-                    requested: request.seconds.to_vec(), need: request.need, cell_target: request.cell_target,
+                    horizon: request.horizon, need: request.need, cell_target: request.cell_target,
                     seconds: nodes.clone(), pieces, resolution, cells: std::sync::OnceLock::new(),
                     solved: SolvedContinuation::default(),
                 });
@@ -1158,9 +1157,9 @@ pub(super) struct CalendarPiece {
 pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 
 pub(super) struct CalendarLaw {
-    /// The request (`CalendarRequest`): its first nodes, positions and the
+    /// The request (`CalendarRequest`): its horizon, positions and the
     /// total variation a cell may carry.
-    requested: Vec<f64>,
+    horizon: f64,
     need: [i64; 2],
     cell_target: f64,
     /// The nodes chosen (`InventoryReview::queue_service_law`).
@@ -1178,16 +1177,16 @@ pub(super) struct CalendarLaw {
 /// What the reference's cycles read of the calendar
 /// (`InventoryReview::queue_service_law`).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CalendarRequest<'a> {
-    /// The first nodes, seconds after a Post, increasing; the last is the
-    /// horizon.
-    pub seconds: &'a [f64],
+pub(crate) struct CalendarRequest {
+    /// The horizon, seconds after a Post: the last node.
+    pub horizon: f64,
     /// The deepest queue position a reference cycle reads, per ask (0) and
     /// bid (1): the lots ahead at its Post plus its lots.
     pub need: [i64; 2],
     /// The total variation a cell between adjacent nodes may carry: the
     /// change over it of a lot's law (filled, ended by an improving or a
-    /// receding own-side change, resting), at any position read.
+    /// receding own-side change, resting), at any position read; and the
+    /// running mass the last node may leave.
     pub cell_target: f64,
 }
 
@@ -1220,10 +1219,10 @@ fn calendar_cell_changes(solved: &QueueContinuationLaw, need: [i64; 2], work: &m
 
 impl QueueCalendar {
     /// Whether this calendar was built for `request` (none for none).
-    fn answers(&self, request: Option<&CalendarRequest<'_>>) -> bool {
+    fn answers(&self, request: Option<&CalendarRequest>) -> bool {
         match (self.0.as_ref(), request) {
             (None, None) => true,
-            (Some(law), Some(request)) => law.requested == request.seconds && law.need == request.need
+            (Some(law), Some(request)) => law.horizon == request.horizon && law.need == request.need
                 && law.cell_target == request.cell_target,
             _ => false,
         }
