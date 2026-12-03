@@ -2899,7 +2899,9 @@ impl State {
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
         let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|_| review.queue_continuation_work(in_flight_seconds, calendar_seconds.len(), position_limits)).unwrap_or(0.0);
+            .and_then(|removal| review.queue_continuation_work(
+                in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
+            )).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
         let calendar = segments * states * states * (fills + 1.0);
         // The source reference this solve starts from (#407 K5, 后台最小估值):

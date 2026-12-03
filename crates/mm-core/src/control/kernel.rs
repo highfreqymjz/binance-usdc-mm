@@ -138,8 +138,8 @@ pub(crate) struct InventoryReview {
     /// built once: the reference cycles are valued with it and the same law
     /// is published for the live decision (#407 K5/K6).
     queue_law: Option<std::sync::Arc<QueueServiceLaw>>,
-    /// `first_touch` by (side, removal rate, time), shared by the cycles.
-    touches: std::collections::HashMap<(i8, u64, u64), f64>,
+    /// `first_touch` by (side, time), shared by the cycles.
+    touches: std::collections::HashMap<(i8, u64), f64>,
 }
 
 impl InventoryReview {
@@ -301,17 +301,17 @@ impl InventoryReview {
         })
     }
 
-    /// An upper bound on the probability that an event touches a resting
-    /// order of `side` within `seconds` of the cut: a same-price trade on its
-    /// side, a change of its own touch, or a removal of a lot ahead (at
-    /// `removal_per_second`, the rate at its deepest position). The step's
-    /// first event is a touching one with F_t(s) = P(τ ≤ s, touching) and an
-    /// other one with F_o(s); after an other event the next step starts
-    /// afresh, so P(touched by s) ≤ F_t(s) + F_o(s)·P(touched by s) gives
-    /// F_t(s)/(1 − F_o(s)), plus the removals' P(N(s) ≥ 1) ≤ λs. The masses
-    /// are the point integrals of each row up to s (`row_piece`).
-    fn first_touch(&mut self, side: i8, removal_per_second: f64, seconds: f64, work: &mut dyn SolverWork) -> Result<f64> {
-        let key = (side, removal_per_second.to_bits(), seconds.to_bits());
+    /// An upper bound on the probability that a review event touches a
+    /// resting order of `side` within `seconds` of the cut: a same-price
+    /// trade on its side or a change of its own touch. The step's first
+    /// event is a touching one with F_t(s) = P(τ ≤ s, touching) and an other
+    /// one with F_o(s); after an other event the next step starts afresh, so
+    /// P(touched by s) ≤ F_t(s) + F_o(s)·P(touched by s) gives
+    /// F_t(s)/(1 − F_o(s)) (infinite when F_o(s) = 1). The masses are the
+    /// point integrals of each row up to s (`row_piece`). A removal of a lot
+    /// ahead, the order's own, is added by the caller (λs).
+    fn first_touch(&mut self, side: i8, seconds: f64, work: &mut dyn SolverWork) -> Result<f64> {
+        let key = (side, seconds.to_bits());
         if let Some(&bound) = self.touches.get(&key) {
             return Ok(bound);
         }
@@ -338,11 +338,11 @@ impl InventoryReview {
             if touches { touching += mass } else { other += mass }
         }
         let (touching, other) = (touching / total, other / total);
-        let bound = if other < 1.0 { (touching / (1.0 - other) + removal_per_second * seconds).min(1.0) } else { 1.0 };
-        if !bound.is_finite() {
-            return Err("Unknown: the first-touch bound is not finite".into());
+        let bound = if other < 1.0 { touching / (1.0 - other) } else { f64::INFINITY };
+        if bound.is_nan() {
+            return Err("Unknown: the first-touch bound is not a number".into());
         }
-        reserve_solver_items::<((i8, u64, u64), f64)>(work, 1)?;
+        reserve_solver_items::<((i8, u64), f64)>(work, 1)?;
         self.touches.insert(key, bound);
         Ok(bound)
     }
@@ -789,8 +789,17 @@ impl InventoryReview {
 
     /// The work the queue continuation of `queue_service_law` charges, as
     /// an upper bound: every position up to the limits at the work of one
-    /// position with every measure serving. None without the joint law.
-    pub(crate) fn queue_continuation_work(&self, in_flight_seconds: f64, months: usize, position_limits: [i64; 2]) -> Option<f64> {
+    /// position with every measure serving, its convolutions and its reads.
+    /// A read covers the removal mixture's width (`binomial_window`), the
+    /// widest at the deepest position and the review's longest event; the
+    /// groups read are each row in the step, in each window, and at each
+    /// calendar node its pieces (at most the rows and two cuts per row).
+    /// None without the joint law.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_continuation_work(
+        &self, in_flight_seconds: f64, months: usize, position_limits: [i64; 2], removal: &super::model::QueueRemovalLaw,
+        own_lots: i64, level_lots: [i64; 2],
+    ) -> Option<f64> {
         let prices = self.kernel.point_prices.as_ref()?;
         let nodes = if in_flight_seconds > 0.0 {
             1 + ARRIVAL_BOUNDARIES_NS.iter().filter(|&&ns| (ns as f64 / 1e9) < in_flight_seconds).count()
@@ -798,9 +807,21 @@ impl InventoryReview {
             0
         };
         let measures: usize = prices.branch_service.iter().map(ServicePmf::work).sum();
-        let per_position = measures.saturating_mul(12 + 5 * nodes + 12 * months)
-            .saturating_add(WINDOWS + WINDOW_TABLES * nodes + CALENDAR * months);
-        Some(position_limits.iter().map(|limit| limit.max(&1)).sum::<i64>() as f64 * per_position as f64)
+        let convolutions = if months > 0 { 12 + 5 * nodes + 12 * months } else { 8 + 3 * nodes };
+        let longest = self.rows.iter().map(|row| row.time_support_seconds.upper).fold(0.0, f64::max);
+        let groups = self.rows.len().saturating_mul(1 + nodes + 3 * months);
+        let per_read = 8 * prices.branch_service.len() + 16;
+        let mut total = 0.0;
+        for (index, (&limit, side)) in position_limits.iter().zip([-1_i8, 1]).enumerate() {
+            let ahead = (limit - own_lots).max(0);
+            let rate = removal.ahead_rate(side, ahead, level_lots[index]);
+            let width = binomial_window(ahead.unsigned_abs(), -(-rate * longest).exp_m1()).0.len();
+            let per_position = measures.saturating_mul(convolutions)
+                .saturating_add(WINDOWS + WINDOW_TABLES * nodes + CALENDAR * months)
+                .saturating_add(groups.saturating_mul(width).saturating_mul(per_read));
+            total += limit.max(1) as f64 * per_position as f64;
+        }
+        Some(total)
     }
 
     /// The service quantity law of each live row measure
@@ -1230,7 +1251,12 @@ fn queue_continuation(
         beyond[REST_SECONDS] = beyond_rest;
         beyond[RECEDE] = receded_limit;
         beyond[RECEDE_MARK] = (receded_limit * passing_mark + recede_mark + ending_mark) / terminal;
-        beyond[ABS_RECEDE_MARK] = (receded_limit * passing_abs + recede_abs + ending_abs) / terminal;
+        // The |·|⁺ tables serve only the calendar's error bounds: without
+        // calendar nodes they are neither solved nor held.
+        let absolute = months > 0;
+        if absolute {
+            beyond[ABS_RECEDE_MARK] = (receded_limit * passing_abs + recede_abs + ending_abs) / terminal;
+        }
         let mut serving: Vec<usize> = channels.iter().chain(&ending).map(|entry| entry.0).collect();
         serving.sort_unstable();
         serving.dedup();
@@ -1408,8 +1434,6 @@ fn queue_continuation(
             .map(|at| calendar_nodes.iter().flat_map(|node| node.groups.iter()).any(|group| group.serve[at][0] != 0.0)).collect();
         let window_served: Vec<bool> = (0..serving.len())
             .map(|at| window_groups.iter().flatten().any(|group| group.serve[at][0] != 0.0)).collect();
-        let group_count = whole_groups.len() + window_groups.iter().map(Vec::len).sum::<usize>()
-            + calendar_nodes.iter().map(|node| node.groups.len()).sum::<usize>();
         // One copy of every table per serving measure, carrying its ratio.
         let mut series: Vec<Vec<Series>> = serving.iter().map(|&measure| {
             let ratio = pmfs[measure].ratio();
@@ -1417,14 +1441,15 @@ fn queue_continuation(
         }).collect();
         let side_index = usize::from(side > 0);
         let removal_rate = removal.per_lot_rates[side_index];
-        let (odds, level) = (removal.ahead_odds, removal.level_lots[side_index]);
         let position_limit = removal.position_limits[side_index].max(1);
         // Convolutions per measure and position: the whole tables 12, each
         // window 5, each calendar node 12.
-        let convolutions = 12 + 5 * nodes + 12 * months;
+        let convolutions = if months > 0 { 12 + 5 * nodes + 12 * months } else { 8 + 3 * nodes };
+        // The reads themselves are charged per position once their removal
+        // mixtures are known (each group reads every position of its own).
         let per_position = serving.iter().map(|&measure| pmfs[measure].work()).sum::<usize>()
-            .saturating_mul(convolutions).saturating_add(tables)
-            .saturating_add(group_count.saturating_mul(8 * serving.len() + 16));
+            .saturating_mul(convolutions).saturating_add(tables);
+        let per_read = 8 * serving.len() + 16;
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut values = vec![0.0; tables];
         // With removal a read reaches earlier positions: their convolutions
@@ -1481,15 +1506,40 @@ fn queue_continuation(
             // K ~ Binomial(n, 1 − e^{−rt}), read exactly over K but for a
             // tail below binary64 (`removal_mixture`).
             let ahead = (x - removal.own_lots).max(0);
-            let lots_ahead = ahead as f64;
-            let others = (level as f64).max(lots_ahead);
-            let per_lot = if ahead > 0 { removal_rate * odds * others / (odds * lots_ahead + others - lots_ahead) } else { 0.0 };
+            let per_lot = if ahead > 0 { removal.per_lot_rate(side_index, ahead) } else { 0.0 };
             let mut mixes: Vec<Vec<(i64, f64)>> = Vec::with_capacity(times.len());
             let mut largest_tail = 0.0_f64;
+            let mut mixed = Ok(());
             for &time in &times {
-                let (weights, tail) = removal_mixture(ahead.unsigned_abs(), -(-per_lot * time).exp_m1(), work)?;
-                largest_tail = largest_tail.max(tail);
-                mixes.push(weights.into_iter().map(|(removed, weight)| (x - removed as i64, weight)).collect());
+                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * time).exp_m1(), work) {
+                    Ok((weights, tail)) => {
+                        largest_tail = largest_tail.max(tail);
+                        mixes.push(weights.into_iter().map(|(removed, weight)| (x - removed as i64, weight)).collect());
+                    }
+                    Err(reason) => {
+                        mixed = Err(reason);
+                        break;
+                    }
+                }
+            }
+            // Every group reads every position of its time's mixture, for
+            // each serving measure: charged here at that width, with the
+            // mixtures' own storage.
+            let reads: usize = whole_groups.iter().chain(window_groups.iter().flatten())
+                .chain(calendar_nodes.iter().flat_map(|node| node.groups.iter()))
+                .map(|group| mixes.get(group.time_index).map_or(0, Vec::len)).sum();
+            let admitted = mixed
+                .and_then(|()| work.charge(reads.saturating_mul(per_read)))
+                .and_then(|()| reserve_solver_items::<(i64, f64)>(work, mixes.iter().map(Vec::len).sum()));
+            match admitted {
+                Ok(()) => {}
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
+                    // The position is not solved: the tables end before it.
+                    x -= 1;
+                    (complete, ended_by_budget) = (false, true);
+                    break;
+                }
+                Err(reason) => return Err(reason),
             }
             removal_tails += largest_tail;
             let held = |values: &[f64], table: usize, y: i64| -> Result<f64> {
@@ -1510,9 +1560,14 @@ fn queue_continuation(
                     pmf.convolve(&held[MARK], x, x - 1)?, pmf.convolve(&held[FILL_SECONDS], x, x - 1)?,
                     pmf.convolve(&held[REST_SECONDS], x, x - 1)?, pmf.convolve(&held[RECEDE], x, x - 1)?,
                     impact.convolve(&held[RECEDE], x, x - 1)?, pmf.convolve(&held[RECEDE_MARK], x, x - 1)?,
-                    abs_impact.convolve(&held[FILL], x, x - 1)?, pmf.convolve(&held[ABS_MARK], x, x - 1)?,
-                    abs_impact.convolve(&held[RECEDE], x, x - 1)?, pmf.convolve(&held[ABS_RECEDE_MARK], x, x - 1)?,
+                    0.0, 0.0, 0.0, 0.0,
                 ];
+                if absolute {
+                    convolved_whole[at][8..].copy_from_slice(&[
+                        abs_impact.convolve(&held[FILL], x, x - 1)?, pmf.convolve(&held[ABS_MARK], x, x - 1)?,
+                        abs_impact.convolve(&held[RECEDE], x, x - 1)?, pmf.convolve(&held[ABS_RECEDE_MARK], x, x - 1)?,
+                    ]);
+                }
             }
             let whole_at = |at: usize, y: i64| -> [f64; 12] {
                 if y == x { convolved_whole[at] } else { whole_history[(y - 1) as usize][at] }
@@ -1589,12 +1644,12 @@ fn queue_continuation(
             let r_value = (sum[RECEDE] / own).clamp(0.0, 1.0);
             values[FILL] = fill;
             values[MARK] = (sum[MARK] + own_change * fill) / own;
-            values[ABS_MARK] = (sum[ABS_MARK] + own_abs * fill) / own;
+            values[ABS_MARK] = if absolute { (sum[ABS_MARK] + own_abs * fill) / own } else { 0.0 };
             values[FILL_SECONDS] = (sum[FILL_SECONDS] + own_time * fill) / own;
             values[REST_SECONDS] = sum[REST_SECONDS] / own;
             values[RECEDE] = r_value;
             values[RECEDE_MARK] = (sum[RECEDE_MARK] + own_change * r_value) / own;
-            values[ABS_RECEDE_MARK] = (sum[ABS_RECEDE_MARK] + own_abs * r_value) / own;
+            values[ABS_RECEDE_MARK] = if absolute { (sum[ABS_RECEDE_MARK] + own_abs * r_value) / own } else { 0.0 };
             // The in-flight windows: K, K^C, |K^C|⁺ of each, from the
             // convolutions [K, I∗K, K^C, |I|∗K, |K^C|⁺].
             let mut convolved_window = vec![vec![[0.0_f64; 5]; nodes + 1]; serving.len()];
@@ -1607,8 +1662,12 @@ fn queue_continuation(
                     let table = |kind: usize| &held[WINDOWS + WINDOW_TABLES * (h - 1) + kind];
                     convolved_window[at][h] = [
                         pmf.convolve(table(0), x, x - 1)?, impact.convolve(table(0), x, x - 1)?, pmf.convolve(table(1), x, x - 1)?,
-                        abs_impact.convolve(table(0), x, x - 1)?, pmf.convolve(table(2), x, x - 1)?,
+                        0.0, 0.0,
                     ];
+                    if absolute {
+                        convolved_window[at][h][3] = abs_impact.convolve(table(0), x, x - 1)?;
+                        convolved_window[at][h][4] = pmf.convolve(table(2), x, x - 1)?;
+                    }
                 }
             }
             let window_at = |at: usize, h: usize, y: i64| -> [f64; 5] {
@@ -1674,7 +1733,7 @@ fn queue_continuation(
                 let within = (sum[0] / own).clamp(0.0, 1.0);
                 values[index(0)] = within;
                 values[index(1)] = (sum[1] + own_change * within) / own;
-                values[index(2)] = (sum[2] + own_abs * within) / own;
+                values[index(2)] = if absolute { (sum[2] + own_abs * within) / own } else { 0.0 };
             }
             // The calendar nodes (see above): the convolutions of each node's
             // tables [A, I∗A, C, D, E^I, E^R, I∗E^R, C^R, |I|∗A, |C|⁺, |I|∗E^R,
@@ -1811,10 +1870,12 @@ fn queue_continuation(
             }
             for tables in &mut series {
                 for (index, (table, &value)) in tables.iter_mut().zip(&values).enumerate() {
-                    let open = if index < WINDOWS {
+                    let open = if index == ABS_MARK || index == ABS_RECEDE_MARK {
+                        absolute
+                    } else if index < WINDOWS {
                         true
                     } else if index < base {
-                        !closed[(index - WINDOWS) / WINDOW_TABLES + 1]
+                        !closed[(index - WINDOWS) / WINDOW_TABLES + 1] && (absolute || (index - WINDOWS) % WINDOW_TABLES != 2)
                     } else {
                         !calendar_closed[(index - base) / CALENDAR + 1]
                     };
@@ -1942,22 +2003,24 @@ fn queue_continuation(
 
 /// The law of K ~ Binomial(n, p), the lots ahead removed before an event
 /// (`queue_continuation`): (k, P(K = k)) over the k that hold all of it but
-/// the returned tail, at most binary64 precision on each side. From the
-/// mode outward by the pmf's ratios; on each side the ratio falls
-/// monotonically, so once P(k)·r/(1 − r) is below ε, with r the next
-/// ratio, it bounds all the mass left beyond k.
-fn removal_mixture(n: u64, p: f64, work: &mut dyn SolverWork) -> Result<(Vec<(u64, f64)>, f64)> {
+/// the returned tail, at most binary64 precision on each side, and the steps
+/// it took. From the mode outward by the pmf's ratios; on each side the
+/// ratio falls monotonically, so once P(k)·r/(1 − r) is below ε, with r the
+/// next ratio, it bounds all the mass left beyond k. The tail also holds
+/// the pmf's own rounding: ln C(n, m) summed over `short` logarithms and
+/// each step's ratio, at most (short + width) ulps of the peak, and the
+/// kept mass's distance from one.
+fn binomial_window(n: u64, p: f64) -> (Vec<(u64, f64)>, f64, usize) {
     if n == 0 || !(p > 0.0) {
-        return Ok((vec![(0, 1.0)], 0.0));
+        return (vec![(0, 1.0)], 0.0, 1);
     }
     if !(p < 1.0) {
-        return Ok((vec![(n, 1.0)], 0.0));
+        return (vec![(n, 1.0)], 0.0, 1);
     }
     let q = 1.0 - p;
     let mode = (((n + 1) as f64 * p).floor() as u64).min(n);
     // ln C(n, m) over the shorter of its two products.
     let short = mode.min(n - mode);
-    work.charge(usize::try_from(short).unwrap_or(usize::MAX).saturating_add(1))?;
     let mut log_choose = 0.0_f64;
     for i in 1..=short {
         log_choose += ((n - short + i) as f64 / i as f64).ln();
@@ -1989,9 +2052,20 @@ fn removal_mixture(n: u64, p: f64, work: &mut dyn SolverWork) -> Result<(Vec<(u6
         k -= 1;
         weights.push((k, pmf));
     }
-    work.charge(weights.len())?;
     let held: f64 = weights.iter().map(|(_, weight)| weight).sum();
-    Ok((weights, tail.max(1.0 - held).max(0.0)))
+    let steps = usize::try_from(short).unwrap_or(usize::MAX).saturating_add(weights.len());
+    let rounding = steps as f64 * f64::EPSILON * peak;
+    (weights, tail + rounding + (1.0 - held).abs(), steps)
+}
+
+/// `binomial_window`, charged to `work`.
+fn removal_mixture(n: u64, p: f64, work: &mut dyn SolverWork) -> Result<(Vec<(u64, f64)>, f64)> {
+    let short = n.min(n.saturating_sub(((n + 1) as f64 * p.clamp(0.0, 1.0)).floor() as u64));
+    work.charge(usize::try_from(short).unwrap_or(usize::MAX).saturating_add(1))?;
+    let (weights, tail, steps) = binomial_window(n, p);
+    work.charge(steps)?;
+    reserve_solver_items::<(u64, f64)>(work, weights.len())?;
+    Ok((weights, tail))
 }
 
 /// The law of the queue ahead at one event on whole lots, exact, with the
@@ -2463,6 +2537,20 @@ pub struct QueueContinuationRemoval {
 }
 
 impl QueueContinuationRemoval {
+    /// The rate at which each of `ahead` external lots ahead leaves without
+    /// a trade on side `side_index` (0 the ask, 1 the bid), 1/s:
+    /// r(n) = ωκL/(ωn + L − n) with L = max(level, n), the formula of
+    /// `QueueRemovalLaw::ahead_rate` on the continuation's published inputs.
+    pub(super) fn per_lot_rate(&self, side_index: usize, ahead: i64) -> f64 {
+        let ahead = ahead.max(0) as f64;
+        let level = (self.level_lots[side_index].max(0) as f64).max(ahead);
+        let (rate, odds) = (self.per_lot_rates[side_index], self.ahead_odds);
+        if level <= 0.0 {
+            return rate * odds;
+        }
+        rate * odds * level / (odds * ahead + level - ahead)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.per_lot_rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
             || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
@@ -2603,8 +2691,19 @@ impl QueueContinuationLaw {
 
     /// The same law without its calendar tables.
     fn without_calendar(&self) -> Self {
+        // The |·|⁺ tables serve the calendar only: the live copy holds them
+        // empty (each read as 0, and never read).
+        let keep = |index: usize, table: &Series| if index == ABS_MARK || index == ABS_RECEDE_MARK
+            || (index >= WINDOWS && (index - WINDOWS) % WINDOW_TABLES == 2)
+        {
+            Series::new(table.ratio, 0.0)
+        } else {
+            table.clone()
+        };
         let strip = |side: &QueueContinuation| QueueContinuation {
-            channels: side.channels.iter().map(|(measure, tables)| (*measure, tables[..side.calendar_base].to_vec())).collect(),
+            channels: side.channels.iter().map(|(measure, tables)| {
+                (*measure, tables[..side.calendar_base].iter().enumerate().map(|(index, table)| keep(index, table)).collect())
+            }).collect(),
             positions: side.positions,
             complete: side.complete,
             beyond: side.beyond[..side.calendar_base].to_vec(),
@@ -3012,7 +3111,11 @@ pub(crate) struct CycleTruncation {
     /// change carried into the fills after a receding end can move).
     pub recede_moves: f64,
     /// The same as `filled_lots` and `price_moves` for the terminal flight:
-    /// E[lots filled in it] and the |price changes| to those fills.
+    /// E[lots filled in it] and the |price changes| to those fills. Not
+    /// monotone in v: the flight's fills are the Keep law's A(v + s) − A(v),
+    /// which shrink as v grows, so their change between two nodes does not
+    /// bound their change inside the cell. (`filled_lots`, `price_moves` and
+    /// `recede_moves` are nondecreasing in v.)
     pub terminal_filled_lots: f64,
     pub terminal_price_moves: f64,
     /// Upper bounds on this node's errors, each over the node's entries
@@ -3168,23 +3271,21 @@ impl InventoryReview {
             // The touch bound of the order at its deepest lot (`first_touch`):
             // removal there is the fastest the cycle meets.
             let side_index = usize::from(side > 0);
-            let removal = &law.removal;
-            let ahead = (queue + lots - removal.own_lots).max(0) as f64;
-            let others = (removal.level_lots[side_index] as f64).max(ahead);
-            let removal_per_second = if ahead > 0.0 {
-                ahead * removal.per_lot_rates[side_index] * removal.ahead_odds * others
-                    / (removal.ahead_odds * ahead + others - ahead)
-            } else {
-                0.0
+            let ahead = (queue + lots - law.removal.own_lots).max(0);
+            let removal_per_second = ahead as f64 * law.removal.per_lot_rate(side_index, ahead);
+            // P(touched by s) ≤ the review events' bound plus the removals'
+            // P(N(s) ≥ 1) ≤ λs, at most one.
+            let mut touch = |seconds: f64, work: &mut dyn SolverWork| -> Result<f64> {
+                Ok((self.first_touch(side, seconds, work)? + removal_per_second * seconds).min(1.0))
             };
             let (answers, never) = clock.post_answers()?;
             let mut steps = Vec::with_capacity(answers.len());
             for (seconds, mass) in answers {
-                steps.push((seconds, mass, self.first_touch(side, removal_per_second, seconds, work)?));
+                steps.push((seconds, mass, touch(seconds, work)?));
             }
             let mut nodes = vec![0.0];
             for &v in &solved.calendar[1..] {
-                nodes.push(self.first_touch(side, removal_per_second, v, work)?);
+                nodes.push(touch(v, work)?);
             }
             let post_touch = PostTouch { steps, never, calendar: solved.calendar.clone(), nodes };
             cycle.truncated = truncated_cycle(&solved, table, &clock, queue, lots, live, edge, s * u, &margins, &post_touch, work)?;
