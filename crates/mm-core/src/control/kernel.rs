@@ -780,18 +780,6 @@ impl InventoryReview {
             {
                 return Err("invalid calendar request".into());
             }
-            // The flights' settling time (every Cancel answer step and
-            // in-flight window past), and the Cancels never answered: their
-            // order rests on (`truncated_cycle`). Without the Cancel answer
-            // law no cycle has a value, nor an end.
-            let clock = super::fill::CommandClock::of(execution);
-            let (settling, unanswered) = match clock.in_flight_knots() {
-                Ok(knots) => match knots.last() {
-                    Some(&last) => (last.max(in_flight_seconds), clock.standing(super::fill::Life::Cancelling, 0.0, last)?.live),
-                    None => (in_flight_seconds, 0.0),
-                },
-                Err(_) => (in_flight_seconds, 1.0),
-            };
             // The first nodes: the previous calendar's (`CalendarRequest::
             // previous`) within the horizon, two cells merged where together
             // they moved no more than the target there, and the horizon;
@@ -854,15 +842,15 @@ impl InventoryReview {
                     }
                 }
             }
-            if nodes.is_empty() {
-                // Without one, from the review's expected row time e,
-                // doubling: e·2^k below the horizon (each cell then holds
-                // about as many of the step's events as all those below it).
-                let mut node = law.expected_seconds;
-                while node.is_finite() && node > 0.0 && node < request.horizon {
-                    nodes.push(node);
-                    node *= 2.0;
-                }
+            // Past the previous calendar's last node (or from the review's
+            // expected row time e without one), doubling below the horizon:
+            // each cell then holds about as many of the step's events as all
+            // those below it, and the stop test finds its node wherever this
+            // cut's cycles end.
+            let mut node = nodes.last().map_or(law.expected_seconds, |&last| 2.0 * last);
+            while node.is_finite() && node > 0.0 && node < request.horizon {
+                nodes.push(node);
+                node *= 2.0;
             }
             nodes.push(request.horizon);
             reserve_solver_items::<f64>(work, nodes.len().saturating_mul(4))?;
@@ -872,15 +860,14 @@ impl InventoryReview {
             let mut measured: Option<(f64, f64, std::time::Duration)> = request.previous
                 .and_then(|calendar| calendar.0.as_ref()).and_then(|previous| previous.cost.get().copied());
             loop {
-                let steps = self.step_pieces(&nodes, work)?;
-                work.charge(nodes.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
-                // Per node, the bound on a cycle still running (its Keep
-                // phase by v less the settling time, or its Cancel never
-                // answered), and on the Keep phase itself by v, per side.
-                let running: Vec<f64> = nodes.iter().map(|&v| ([-1_i8, 1].iter()
-                    .map(|&side| keep_tail_bound(&steps, side, v - settling)).fold(0.0, f64::max) + unanswered).min(1.0)).collect();
+                // Per node, the bound on a cycle still running
+                // (`cycle_running_bound`), and on the Keep phase itself by v,
+                // per side.
+                let running = self.cycle_running_bound(execution, in_flight_seconds, &nodes, work)?;
                 let stop = running.iter().position(|&left| left <= request.cell_target);
                 nodes.truncate(stop.map_or(nodes.len(), |at| at + 1));
+                let steps = self.step_pieces(&nodes, work)?;
+                work.charge(nodes.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
                 let solved_ranges = ranges_by(*nodes.last().ok_or("calendar lost its nodes")?, work)?;
                 // The solve's memory, admitted before it runs: its tables
                 // and histories to the positions asked for, beside the last
@@ -988,9 +975,11 @@ impl InventoryReview {
             if let Some(kept) = kept {
                 law.calendar = QueueCalendar(Some(kept));
             }
-            eprintln!("queue calendar: {} nodes to {:.3} s, reached {:?} for the target {:.3e}, {rounds} solves, stopped by {stopped}",
+            let solved_positions = law.calendar.solved_ranges()
+                .map(|ranges| ranges.iter().map(|&(first, last)| last - first + 1).sum::<i64>());
+            eprintln!("queue calendar: {} nodes to {:.3} s, nodes solved at positions ask {} bid {}, reached {:?} for the target {:.3e}, {rounds} solves, stopped by {stopped}",
                 law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0),
-                law.calendar.reached(), request.cell_target);
+                solved_positions[0], solved_positions[1], law.calendar.reached(), request.cell_target);
         }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
@@ -1092,6 +1081,31 @@ impl InventoryReview {
                 solved.work_parts[0], solved.work_parts[1], solved.work_parts[2], solved.work_parts[3]);
         }
         Ok(slot.install(std::sync::Arc::new(solved)))
+    }
+
+    /// Per elapsed time v of `seconds` (increasing, positive), an upper
+    /// bound on the probability that a reference cycle (either side, any
+    /// position, from its Post) has not regenerated by v: its Keep phase
+    /// not over by v less the flights' settling time (`keep_tail_bound`, a
+    /// Chernoff bound of this review's step law cut at `seconds`) or its
+    /// Cancel never answered (`execution`'s Cancel answer law). The same
+    /// quantity as `QueueCalendar::running`, without a calendar: in [0, 1]
+    /// and nonincreasing in v. Work: the step law's pieces and one bound
+    /// per time and side.
+    pub(crate) fn cycle_running_bound(
+        &mut self, execution: &ExecutionLaw, in_flight_seconds: f64, seconds: &[f64], work: &mut dyn SolverWork,
+    ) -> Result<Vec<f64>> {
+        if seconds.iter().any(|v| !(v.is_finite() && *v > 0.0)) || seconds.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("cycle running bound times are not increasing positive seconds".into());
+        }
+        if seconds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (settling, unanswered) = cycle_settling(execution, in_flight_seconds)?;
+        let steps = self.step_pieces(seconds, work)?;
+        work.charge(seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+        reserve_solver_items::<f64>(work, seconds.len())?;
+        Ok(running_bounds(&steps, seconds, settling, unanswered))
     }
 
     /// The bytes a calendar solve holds (`queue_continuation`): per position
@@ -1570,6 +1584,36 @@ fn keep_tail_bound(steps: &[StepPiece], side: i8, seconds: f64) -> f64 {
         if exponent(left) <= exponent(right) { high = right } else { low = left }
     }
     exponent(low).min(exponent(high)).min(0.0).exp()
+}
+
+/// The flights' settling time (every Cancel answer step and in-flight
+/// window past) and the Cancels never answered, whose order rests on
+/// (`truncated_cycle`). Without the Cancel answer law no cycle has an end:
+/// every one may still run.
+fn cycle_settling(execution: &ExecutionLaw, in_flight_seconds: f64) -> Result<(f64, f64)> {
+    let clock = super::fill::CommandClock::of(execution);
+    Ok(match clock.in_flight_knots() {
+        Ok(knots) => match knots.last() {
+            Some(&last) => (last.max(in_flight_seconds), clock.standing(super::fill::Life::Cancelling, 0.0, last)?.live),
+            None => (in_flight_seconds, 0.0),
+        },
+        Err(_) => (in_flight_seconds, 1.0),
+    })
+}
+
+/// Per time of `seconds`, the bound on a cycle still running
+/// (`InventoryReview::cycle_running_bound`): the Keep tail at v less the
+/// settling time, the larger side's, plus the never-answered share, at
+/// most one, and never above an earlier time's (the true share does not
+/// grow).
+fn running_bounds(steps: &[StepPiece], seconds: &[f64], settling: f64, unanswered: f64) -> Vec<f64> {
+    let mut least = 1.0_f64;
+    seconds.iter().map(|&v| {
+        let bound = ([-1_i8, 1].iter().map(|&side| keep_tail_bound(steps, side, v - settling)).fold(0.0, f64::max) + unanswered)
+            .clamp(0.0, 1.0);
+        least = least.min(bound);
+        least
+    }).collect()
 }
 
 /// The nodes that bracket a read at the remaining time `split` places
