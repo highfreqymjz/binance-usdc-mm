@@ -29,7 +29,7 @@ use mm_core::control::snapshot::ControlSnapshot;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const CHECKPOINT: &str = "trader-learning-v3.json.gz";
@@ -55,11 +55,6 @@ pub struct LearningCost {
     pub status_encode_total_ns: u64,
     #[serde(default)]
     pub status_encode_maximum_ns: u64,
-    /// Wall time of the last background solve.
-    pub last_solve_ns: Option<u64>,
-    /// CPU time the learning thread received for it.
-    #[serde(default)]
-    pub last_solve_cpu_ns: Option<u64>,
 }
 
 /// The statistics the Trader learns, observed on the event thread.
@@ -624,9 +619,9 @@ enum Outcome {
         publication: Result<Option<Arc<Publication>>>,
         refusal: Option<String>,
         awaits: Option<Awaits>,
-        elapsed: Duration,
-        /// CPU time of the pass on the learning thread.
-        cpu_ns: Option<u64>,
+        /// Wall and CPU time of the pass on the learning thread, and whether
+        /// it was stopped for a resource or abandoned.
+        measured: background::Measured,
         /// Whether the pass ran policy improvement of the reference.
         improved_reference: bool,
         /// Whether the pass evaluated the published policy at its cut.
@@ -668,7 +663,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     .unwrap_or_else(|_| Err("public warmup catch-up panicked".into())))
             }
             Job::Solve(generation, job) => {
-                let unit = background::Unit::begin(Kind::ControlSolve);
+                let mut unit = background::Unit::begin(Kind::ControlSolve);
                 let improvements = background::units(Kind::FullReference);
                 let evaluations = background::units(Kind::FixedReference);
                 let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
@@ -677,6 +672,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     memory_continuity_interrupted, &status_path,
                 ))).unwrap_or_else(|_| {
                     solver = ControlSolver::default();
+                    unit.abandon();
                     Err("control solve panicked".into())
                 });
                 let measured = unit.end();
@@ -684,8 +680,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
-                    elapsed: measured.wall,
-                    cpu_ns: measured.cpu_ns,
+                    measured,
                     improved_reference: background::units(Kind::FullReference) != improvements,
                     evaluated_reference: background::units(Kind::FixedReference) != evaluations,
                     touch_evaluated: solver.touch_shifts_evaluated(),
@@ -700,7 +695,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                 let latest = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 // Operator status only: a failed write leaves the older file.
                 if let Some((path, bytes)) = latest {
-                    let _unit = background::Unit::begin(Kind::Status);
+                    let _unit = background::Unit::begin(Kind::LearningStatus);
                     let _ = super::learner::publish_bytes(&path, &bytes);
                 }
                 continue;
@@ -754,11 +749,10 @@ pub struct LearningStatus {
     #[serde(default)]
     pub solve_awaits: Option<String>,
     pub cost: LearningCost,
-    /// Host capacity, background CPU, deferrals and their causes.
-    #[serde(default)]
+    /// Host capacity, background CPU, deferrals and their causes. The wall
+    /// and CPU time of the control solve are `kinds.control_solve` there.
     pub background: BackgroundStatus,
     /// When the control solver ran, and what served the fast path meanwhile.
-    #[serde(default)]
     pub reference: ReferenceStatus,
 }
 
@@ -804,7 +798,7 @@ impl SolveRequests {
         if !self.deferred_by.contains(&cause) {
             if self.deferred_by.is_empty() {
                 let need = need.map_or_else(String::new, |need| format!(
-                    "; needs {} ms of CPU inside {} ms of validity", need.cpu_ns / 1_000_000, need.validity_ns / 1_000_000,
+                    "; needs {} ms of CPU inside a solve budget of {} ms", need.cpu_ns / 1_000_000, need.budget_ns / 1_000_000,
                 ));
                 self.note = Some(format!(
                     "background control solve deferred: {} ({}{need}); the published reference serves until its own validity ends",
@@ -819,7 +813,11 @@ impl SolveRequests {
     /// again (a release was installed, or the facts returned to its domain)
     /// and no input changed.
     fn lapse(&mut self) {
-        if self.pending.take().is_some() && !self.deferred_by.is_empty() {
+        if self.pending.take().is_none() {
+            return;
+        }
+        background::note_admitted(Kind::ControlSolve);
+        if !self.deferred_by.is_empty() {
             let causes = std::mem::take(&mut self.deferred_by).into_iter().map(Shortage::name).collect::<Vec<_>>();
             self.note = Some(format!(
                 "background control solve deferred by {} is no longer due: the reference in force serves",
@@ -994,7 +992,7 @@ impl Host {
     /// A deferral of the control solve that began or ended, or a change in
     /// what the fast path is served by, for the run log.
     pub(crate) fn take_background_note(&mut self) -> Option<String> {
-        self.requests.note.take().or_else(|| self.notes.pop_front())
+        self.requests.note.take().or_else(|| self.notes.pop_front()).or_else(background::take_note)
     }
 
     /// The statistics at a Core checkpoint cut, for its checkpoint thread.
@@ -1114,7 +1112,7 @@ impl Host {
                     decided = true;
                 }
                 Ok(Outcome::Solved {
-                    publication, refusal, awaits, elapsed, cpu_ns, improved_reference, evaluated_reference,
+                    publication, refusal, awaits, measured, improved_reference, evaluated_reference,
                     touch_evaluated, unreleased_model, reconciliation,
                 }) => {
                     self.solving = false;
@@ -1131,18 +1129,20 @@ impl Host {
                     self.touch_evaluated = touch_evaluated;
                     self.unreleased_model = unreleased_model;
                     if std::mem::take(&mut self.renewing) {
-                        let wall_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                        let wall_ns = u64::try_from(measured.wall.as_nanos()).unwrap_or(u64::MAX);
                         self.status.reference.last_renewal_pass_ns = Some(wall_ns);
                         self.status.reference.maximum_renewal_pass_ns =
                             self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
                     }
-                    // A pass that found the reference in force serving built
-                    // nothing: it does not measure what a useful pass needs.
-                    if !improved_reference && evaluated_reference && cpu_ns.is_some() {
-                        self.requests.pass_cpu_ns = cpu_ns;
-                    }
-                    if refusal.as_deref().is_some_and(|reason| reason.contains("publication deadline")) {
-                        background::note_deadline_stop();
+                    // What a useful pass needs is measured by one that ran
+                    // to its end and evaluated the published policy. A pass
+                    // that found the reference in force serving built
+                    // nothing, and one stopped for a resource or abandoned
+                    // only bounds the need from below.
+                    if measured.stopped.is_none() && !improved_reference && evaluated_reference
+                        && measured.cpu_ns.is_some()
+                    {
+                        self.requests.pass_cpu_ns = measured.cpu_ns;
                     }
                     // Statistics formed again since that solve began are not
                     // the ones it reconciled: their own first solve does.
@@ -1151,8 +1151,6 @@ impl Host {
                         .map(|(_, reconciliation)| reconciliation);
                     let reconciled = {
                         let mut learning = self.lock();
-                        learning.cost.last_solve_ns = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
-                        learning.cost.last_solve_cpu_ns = cpu_ns;
                         learning.control.note_refusal(refusal);
                         reconciliation.filter(|_| learning.failure.is_none()).inspect(|reconciliation| {
                             learning.control.reconcile_commands(reconciliation);
@@ -1337,17 +1335,28 @@ impl Host {
                 }
             } else if let Some(trigger) = trigger {
                 // A pass renews or replaces a reference that still applies only
-                // if it can return inside the validity its result would carry:
-                // the CPU the last pass without policy improvement took, at the
-                // rate the host delivers now, against the validity window of the
-                // installed control (the window the solver publishes with). With
-                // no applicable reference there is nothing to keep using, and
-                // the pass is judged on the host's shortages alone.
+                // if it can return before the solver's own deadline: the CPU
+                // the last completed pass without policy improvement took, at
+                // the rate the host delivers now, against the solver's budget
+                // for the window of the installed control (the window the
+                // solver publishes with, and the same budget function its
+                // deadline is set from). With no applicable reference there
+                // is nothing to keep using, and the pass is judged on the
+                // host's shortages alone. A pass that must improve the
+                // reference (its renewal, or none applies) is not started
+                // while the last improvement was stopped for want of CPU and
+                // the host delivers no more than it obtained then: it would
+                // be stopped again and leave nothing.
                 let need = installed.as_ref().ok().zip(self.requests.pass_cpu_ns).map(|(control, cpu_ns)| Need {
                     cpu_ns,
-                    validity_ns: control.valid_until_ns.saturating_sub(control.published_at_ns),
+                    budget_ns: u64::try_from(mm_core::control::inventory::ResourceLimitedWork::budget(
+                        control.published_at_ns, control.valid_until_ns,
+                    ).as_nanos()).unwrap_or(u64::MAX),
                 });
-                if let Some(cause) = background::shortage(need) {
+                if let Some(cause) = background::shortage(need).or_else(|| {
+                    matches!(trigger, "renewal" | "unserved")
+                        .then(|| background::stopped_shortage(Kind::FullReference)).flatten()
+                }) {
                     // Nothing is copied or queued: the statistics keep observing
                     // and the next turn judges the then newest cut. The
                     // reference in force serves until its own validity ends.
@@ -1431,7 +1440,7 @@ impl Host {
             reported.oldest_pending_request_age_ns = reported.oldest_pending_request_age_ns.max(pending_ns);
             reported.solve_requests_merged = self.requests.merged;
             reported.solve_need_cpu_ns = self.requests.admitted_on.map(|need| need.cpu_ns);
-            reported.solve_validity_ns = self.requests.admitted_on.map(|need| need.validity_ns);
+            reported.solve_budget_ns = self.requests.admitted_on.map(|need| need.budget_ns);
             self.status.background = reported;
         }
         if decided {

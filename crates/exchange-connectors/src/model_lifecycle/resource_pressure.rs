@@ -12,25 +12,28 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        LazyLock, Once,
+        Once,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     time::Instant,
 };
 
+/// How often the observer reads the host files. An engineering sampling
+/// period, not a contract quantity and not measured: the kernel counts CPU
+/// in 10 ms ticks, so one interval resolves a CPU share to 4%.
 pub(super) const OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// A reading older than this many observation intervals is not current:
+/// the observer itself did not get to run, and nothing is claimed from it.
 #[cfg(target_os = "linux")]
-const MAXIMUM_OBSERVATION_AGE_MS: u64 = 1_000;
+const MAXIMUM_MISSED_OBSERVATIONS: u32 = 4;
 
 #[cfg(target_os = "linux")]
 static OBSERVER_START: Once = Once::new();
-#[cfg(target_os = "linux")]
-static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 // A monotone debit allows a new observation to account for allocations
 // admitted while its host files were being read.
 #[cfg(target_os = "linux")]
 static RESERVED_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Measured headroom at the latest sample (0 under memory pressure).
+/// Measured memory headroom at the latest sample (0 under memory pressure).
 #[cfg(target_os = "linux")]
 static HEADROOM: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
@@ -44,6 +47,12 @@ static OBSERVATION_EXPIRES_MS: AtomicU64 = AtomicU64::new(0);
 static MEMORY_PRESSURED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
+/// `/proc/pressure/io` avg10 of `some` and `full`, in millionths, plus one;
+/// 0 while the file is not readable.
+#[cfg(target_os = "linux")]
+static IO_SOME_PPM: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static IO_FULL_PPM: AtomicU64 = AtomicU64::new(0);
 /// CPU readings of the last observation interval; `CPUS` is 0 until two
 /// samples of `/proc/stat` and `/proc/self/stat` exist.
 #[cfg(target_os = "linux")]
@@ -131,12 +140,11 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
                 .get()
                 .and_then(|bytes| bytes.checked_add(requested))
                 .ok_or("Unknown: missing solver reservation or allocation size overflow")?;
-            if current_limit().is_none() {
-                let cause = limit_shortage();
+            if let Some(cause) = limit_shortage() {
                 super::background::note_stopped(cause);
                 return Err(match cause {
                     Shortage::Unobserved => "Unknown: solver unavailable: the host resource observation is stale",
-                    Shortage::Steal => "Unknown: solver unavailable: the cgroup CPU quota throttles the Trader",
+                    Shortage::CpuQuota => "Unknown: solver unavailable: the cgroup CPU quota throttles the Trader",
                     _ => "Unknown: solver unavailable under memory pressure",
                 }.into());
             }
@@ -176,17 +184,16 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
 }
 
 /// Why the host cannot take routine background work now, from what the
-/// observer last read: no current reading, memory (a measured stall, an
-/// enforced boundary, or the solver reservations at the measured headroom),
-/// or CPU the cgroup quota withheld.
+/// observer last read: no current reading, CPU the cgroup quota withheld,
+/// or memory (a measured stall, an enforced boundary, or the solver
+/// reservations at the measured headroom).
 pub(super) fn host_shortage() -> Option<Shortage> {
     #[cfg(target_os = "linux")]
     {
         start_observer();
-        match current_limit() {
-            None => Some(limit_shortage()),
-            Some(limit) => (RESERVED_TOTAL.load(SeqCst) >= limit).then_some(Shortage::Memory),
-        }
+        limit_shortage().or_else(|| {
+            (RESERVED_TOTAL.load(SeqCst) >= RESERVATION_LIMIT.load(SeqCst)).then_some(Shortage::Memory)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -194,15 +201,17 @@ pub(super) fn host_shortage() -> Option<Shortage> {
     }
 }
 
-/// Which reading leaves no reservation limit.
+/// Which reading refuses any solver buffer now.
 #[cfg(target_os = "linux")]
-fn limit_shortage() -> Shortage {
+fn limit_shortage() -> Option<Shortage> {
     if elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst) {
-        Shortage::Unobserved
-    } else if CPU_THROTTLED.load(SeqCst) && !MEMORY_PRESSURED.load(SeqCst) {
-        Shortage::Steal
+        Some(Shortage::Unobserved)
+    } else if CPU_THROTTLED.load(SeqCst) {
+        Some(Shortage::CpuQuota)
+    } else if RESERVATION_LIMIT.load(SeqCst) == 0 {
+        Some(Shortage::Memory)
     } else {
-        Shortage::Memory
+        None
     }
 }
 
@@ -237,29 +246,34 @@ pub(super) fn cpu() -> Option<Cpu> {
     }
 }
 
-/// The memory side of the last observation.
+/// What the last observation read besides the CPU rates, each on its own:
+/// memory, the cgroup CPU quota, I/O stalls.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Memory {
-    pub headroom_bytes: Option<u64>,
-    pub pressured: bool,
+pub(super) struct Host {
+    pub memory_headroom_bytes: Option<u64>,
+    pub memory_pressured: bool,
     pub cpu_throttled: bool,
+    /// `(some, full)` avg10 of `/proc/pressure/io`, in millionths.
+    pub io_stalled_ppm: Option<(u64, u64)>,
     pub stale: bool,
 }
 
-pub(super) fn memory() -> Memory {
+pub(super) fn host() -> Host {
     #[cfg(target_os = "linux")]
     {
         let stale = elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst);
-        Memory {
-            headroom_bytes: (!stale).then(|| HEADROOM.load(SeqCst)),
-            pressured: MEMORY_PRESSURED.load(SeqCst),
+        Host {
+            memory_headroom_bytes: (!stale).then(|| HEADROOM.load(SeqCst)),
+            memory_pressured: MEMORY_PRESSURED.load(SeqCst),
             cpu_throttled: CPU_THROTTLED.load(SeqCst),
+            io_stalled_ppm: IO_SOME_PPM.load(SeqCst).checked_sub(1).zip(IO_FULL_PPM.load(SeqCst).checked_sub(1))
+                .filter(|_| !stale),
             stale,
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Memory::default()
+        Host::default()
     }
 }
 
@@ -300,17 +314,8 @@ pub(super) fn learning_thread_cpu_ns() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn current_limit() -> Option<u64> {
-    if elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst) {
-        return None;
-    }
-    let limit = RESERVATION_LIMIT.load(SeqCst);
-    (limit != 0).then_some(limit)
-}
-
-#[cfg(target_os = "linux")]
 fn elapsed_ms() -> u64 {
-    u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
+    super::background::elapsed_ns() / 1_000_000
 }
 
 /// What the observer keeps between samples.
@@ -320,6 +325,9 @@ struct Counters {
     /// `nr_throttled` of each cgroup directory's `cpu.stat`.
     throttled: BTreeMap<PathBuf, u64>,
     cpu: Option<CpuSample>,
+    /// When the last observation was made, and the event thread's time
+    /// behind in all at it.
+    observed: Option<(Instant, u64)>,
 }
 
 /// Cumulative CPU counters at one instant.
@@ -424,8 +432,15 @@ fn observe_resources(counters: &mut Counters) {
     let observed_ms = elapsed_ms();
     let total = RESERVED_TOTAL.load(SeqCst);
     observe_cpu(&mut counters.cpu);
-    let (memory_pressured, cpu_throttled, cgroup) = cgroup_pressure(&mut counters.throttled);
-    let pressured = memory_pressured || cpu_throttled;
+    let now = Instant::now();
+    let (interval_ns, behind_before_ns) = counters.observed.map_or((0, 0), |(at, behind)| {
+        (u64::try_from(now.duration_since(at).as_nanos()).unwrap_or(u64::MAX), behind)
+    });
+    counters.observed = Some((now, super::background::observe_interval(behind_before_ns, interval_ns)));
+    let (pressured, cpu_throttled, cgroup) = cgroup_pressure(&mut counters.throttled);
+    let (io_some, io_full) = io_stalled().map_or((0, 0), |(some, full)| (some + 1, full + 1));
+    IO_SOME_PPM.store(io_some, SeqCst);
+    IO_FULL_PPM.store(io_full, SeqCst);
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
@@ -448,11 +463,11 @@ fn observe_resources(counters: &mut Counters) {
     HEADROOM.store(if pressured { 0 } else {
         host.into_iter().chain(cgroup).min().unwrap_or(0)
     }, SeqCst);
-    MEMORY_PRESSURED.store(memory_pressured, SeqCst);
+    MEMORY_PRESSURED.store(pressured, SeqCst);
     CPU_THROTTLED.store(cpu_throttled, SeqCst);
     RESERVATION_LIMIT.store(limit, SeqCst);
     OBSERVATION_EXPIRES_MS.store(
-        observed_ms.saturating_add(MAXIMUM_OBSERVATION_AGE_MS),
+        observed_ms.saturating_add(u64::try_from((OBSERVATION_INTERVAL * MAXIMUM_MISSED_OBSERVATIONS).as_millis()).unwrap_or(u64::MAX)),
         SeqCst,
     );
     SAMPLES.fetch_add(1, SeqCst);
@@ -497,6 +512,20 @@ fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, bool, Option
     // the current hierarchy, independent of the number of migrations.
     counters.retain(|path, _| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent)));
     (pressured, throttled_now, headroom)
+}
+
+/// `(some, full)` avg10 of `/proc/pressure/io`, in millionths: the share of
+/// the last 10 s in which some task, and every task, waited for I/O.
+#[cfg(target_os = "linux")]
+fn io_stalled() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/pressure/io").ok()?;
+    let share = |kind: &str| text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == kind).then_some(())?;
+        let percent = fields.find_map(|field| field.strip_prefix("avg10="))?.parse::<f64>().ok()?;
+        (percent.is_finite() && percent >= 0.0).then(|| (percent * 1e4).round() as u64)
+    });
+    Some((share("some")?, share("full")?))
 }
 
 #[cfg(target_os = "linux")]

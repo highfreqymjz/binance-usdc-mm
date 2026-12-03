@@ -1972,12 +1972,22 @@ pub(crate) fn run_stoppable(
                 });
                 last_counts = now_counts;
             }
-            // Background work yields while this thread's own drain bound,
-            // not an empty queue, ended the batch. Reported on every turn,
-            // before anything below can end the turn early.
-            crate::model_lifecycle::background::event_turn(
-                drained >= MAXIMUM_BATCH_RECORDS || drain_cut, last_ingress_lag_ns,
-            );
+            // Background work yields while a record is still queued at the
+            // end of this turn. A drain that ended on its own bound (count,
+            // time or a checkpoint cut) did not see the queue empty: the
+            // record at its head, if there is one, is taken now and applied
+            // first by the next turn, and its age is the backlog's. Reported
+            // on every turn, before anything below can end the turn early.
+            if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut)
+                && buffered.is_none()
+                && let Ok(record) = rx.try_recv()
+            {
+                buffered = Some(record);
+            }
+            crate::model_lifecycle::background::event_turn(buffered.as_ref().map(|queued| {
+                let now = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                queued.as_ref().map_or(0, |record| now.saturating_sub(record.receive_ns))
+            }));
             let committing = Instant::now();
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {

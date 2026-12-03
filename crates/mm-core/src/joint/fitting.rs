@@ -182,15 +182,18 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 ///
 /// Chain rule: ln L(split, end | F_split) = ln L(start, end) - ln L(start, split).
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
-    fit_hawkes_observations(request, None)
+    fit_hawkes_observations(request, None, || {})
 }
 
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
 /// and include every covered empty interval. The training cut, observations
 /// and covariate changes inside a covered window must lie on batch endpoints.
+/// `between_evaluations` is called before each evaluation of the training
+/// objective: a caller that fits in the background may stand still there.
 pub fn fit_hawkes_batches(
     request: &HawkesRequest,
     endpoints: &[Vec<f64>],
+    between_evaluations: fn(),
 ) -> Result<HawkesFit> {
     if endpoints.len() != request.windows.len() {
         return Err("batch endpoints do not match observation windows".into());
@@ -213,12 +216,13 @@ pub fn fit_hawkes_batches(
             return Err("invalid covered batch endpoints, fit cutoff or covariate boundary".into());
         }
     }
-    fit_hawkes_observations(request, Some(endpoints))
+    fit_hawkes_observations(request, Some(endpoints), between_evaluations)
 }
 
 fn fit_hawkes_observations(
     request: &HawkesRequest,
     batch_endpoints: Option<&[Vec<f64>]>,
+    between_evaluations: fn(),
 ) -> Result<HawkesFit> {
     if !request.split_time.is_finite() {
         return Err("invalid Hawkes calibration time cutoff".into());
@@ -431,7 +435,10 @@ fn fit_hawkes_observations(
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
     // Start each scale at the geometric midpoint of its observed quantities.
     start.extend(std::iter::repeat_n(0.0, n));
-    let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
+    let fit = minimize(&start, &request.options, |x| {
+        between_evaluations();
+        train_nll(&decode(x)?)
+    })?;
     let parameters = decode(&fit.parameters)?;
     let holdout_events: usize = holdout().map(|part| part.events.len() - part.training_end).sum();
     let mut batch_calibration = super::hawkes::batch::CountCalibration::default();

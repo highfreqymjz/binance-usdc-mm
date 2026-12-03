@@ -160,7 +160,7 @@ impl StatusWriter {
                 while woken.recv().is_ok() {
                     let latest = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                     let Some(status) = latest else { continue };
-                    let _unit = background::Unit::begin(background::Kind::Status);
+                    let _unit = background::Unit::begin(background::Kind::LifecycleStatus);
                     let Ok(text) = serde_json::to_string(&status) else { continue };
                     // Operator status only: a failed write leaves the older file.
                     let tmp = path.with_extension("json.partial");
@@ -396,8 +396,9 @@ impl Lifecycle {
                     eprintln!("learning host tick took {} ms", host_started.elapsed().as_millis());
                 }
                 self.status.learning = Some(learning.status().clone());
-                // A change in what defers the control solve, for the run log.
-                if let Some(detail) = learning.take_background_note() {
+                // Changes in what background work waits for and in what the
+                // fast path is served by, for the run log.
+                while let Some(detail) = learning.take_background_note() {
                     notes.push(Note { phase: self.status.phase, detail, model_sha256: None });
                 }
                 release

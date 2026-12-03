@@ -2363,7 +2363,7 @@ impl State {
             // spends the whole window installs an expired control; spend at
             // most half of it, so the published control is usable for at
             // least as long as it took to solve.
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, std::time::Duration::from_nanos((valid_until_ns - now_ns) / 2))?;
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns))?;
             let funding = if end < earliest_ns && clock.valid_until_ns.is_some_and(|until| end < until) {
                 let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
                 if !funding_scope.settlements.is_empty() || funding_scope.first_excluded_earliest_ns != earliest_ns
@@ -2660,7 +2660,7 @@ impl State {
         // of this window, both counted from this cut: spend at most half of
         // it, so the control stays usable at least as long as it took.
         let mut work = ResourceLimitedWork::new(settlement.maximum_solver_work, check_solver_resources, started,
-            std::time::Duration::from_nanos((certified_until_ns - now_ns) / 2))?;
+            ResourceLimitedWork::budget(now_ns, certified_until_ns))?;
         let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
             .map_err(|_| "inventory lattice exceeds solver budget")?;
         if let Some(source) = frozen_source {
