@@ -2881,6 +2881,11 @@ impl State {
         // published with the reason.
         let in_flight_seconds = model.execution.confirmation_latency.as_ref()
             .map_or(0.0, |latency| latency.in_flight_seconds());
+        // The calendar nodes at which each cycle is also cut
+        // (`kernel::CycleTruncation`): the nodes of the finite-horizon
+        // values that read the truncated law. None until that solver
+        // passes its nodes here; the cycles then carry no truncation.
+        let calendar_seconds: Vec<f64> = Vec::new();
         let lot = self.config.contract.units().lot;
         let own_lots = model.support.maximum_order_lots
             .min(self.config.contract.limits.max_quantity / lot)
@@ -2920,7 +2925,7 @@ impl State {
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
         let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|_| review.queue_continuation_work(in_flight_seconds, position_limits)).unwrap_or(0.0);
+            .and_then(|_| review.queue_continuation_work(in_flight_seconds, calendar_seconds.len(), position_limits)).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
         let calendar = segments * states * states * (fills + 1.0);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
@@ -2962,7 +2967,7 @@ impl State {
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
-                in_flight_seconds, removal, own_lots, level_lots, position_limits, queue_end, &mut work,
+                in_flight_seconds, removal, own_lots, level_lots, position_limits, &calendar_seconds, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };

@@ -233,18 +233,6 @@ impl Interval {
         Ok(Self::rounded(self.lower.sqrt(), self.upper.sqrt())?.max(Self::point(0.0)))
     }
 
-    /// Encloses 1 - exp(-x) without cancellation near zero.
-    pub(crate) fn event_probability(self) -> Result<Self> {
-        self.validate()?;
-        if self.lower < 0.0 {
-            return Err("negative integrated hazard".into());
-        }
-        let lower = event_probability_point(self.lower)?;
-        if self.lower == self.upper {
-            return Ok(lower);
-        }
-        Self::new(lower.lower, event_probability_point(self.upper)?.upper)
-    }
     /// A probability: the enclosure intersected with [0, 1].
     pub fn probability(self) -> Result<Self> {
         self.clamp(0.0, 1.0)
@@ -345,31 +333,6 @@ pub(crate) fn log_ratio_series(z: Interval) -> Result<Interval> {
     sum.add(Interval::new(0.0, remainder.upper.max(0.0))?)?
         .scale(2.0)
         .map(|hazard| hazard.max(Interval::point(0.0)))
-}
-
-fn event_probability_point(x: f64) -> Result<Interval> {
-    let one = Interval::point(1.0);
-    if x == 0.0 {
-        return Ok(Interval::point(0.0));
-    }
-    if x >= 1.0 {
-        return one.sub(exp_point(-x)?)?.probability();
-    }
-    let (excess, squarings) = reduced_exp_excess(x)?;
-    let mut probability = excess.div_positive(one.add(excess)?)?.probability()?;
-    for _ in 0..squarings {
-        // y(2-y) is increasing on [0,1]. Evaluate both endpoints
-        // to avoid treating the two occurrences of y as independent.
-        let double_horizon = |y| -> Result<Interval> {
-            let y = Interval::point(y);
-            y.mul(Interval::point(2.0).sub(y)?)
-        };
-        probability = Interval::new(
-            double_horizon(probability.lower)?.lower.max(0.0),
-            double_horizon(probability.upper)?.upper.min(1.0),
-        )?;
-    }
-    Ok(probability)
 }
 
 /// A feasible nominal point of a bounded simplex. Every coordinate uses the
