@@ -1112,6 +1112,7 @@ impl Session {
                         filled: observed.filled,
                         terminal: observed.terminal,
                         effective_ms: Some(effective_ms),
+                        placed_ms: None,
                         evidence: evidence.evidence_hash.clone(),
                     }));
                 }
@@ -1156,6 +1157,7 @@ impl Session {
                             filled: observed.filled,
                             terminal: observed.terminal,
                             effective_ms: Some(effective_ms),
+                            placed_ms: None,
                             evidence: evidence.evidence_hash.clone(),
                         }));
                     }
@@ -1231,6 +1233,7 @@ impl Session {
                                 filled,
                                 terminal: true,
                                 effective_ms: None,
+                                placed_ms: None,
                                 evidence: evidence.evidence_hash.clone(),
                             });
                         }

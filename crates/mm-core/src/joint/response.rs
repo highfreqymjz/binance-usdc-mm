@@ -89,15 +89,6 @@ pub struct EventImpact {
     /// the same aggressor: the share of the node attribution
     /// (`QuantityImpact`).
     pub shared_node_weight: f64,
-    /// The declared clock approximation of the price mark: a node's quote
-    /// change is placed at the receipt of its last trade. Over the
-    /// attributed nodes whose quote changed: their weight, and the mean,
-    /// mean square and largest magnitude of the receipt time of that quote
-    /// less the receipt time of that trade, seconds.
-    pub quote_offset_weight: f64,
-    pub quote_offset_seconds: f64,
-    pub quote_offset_seconds_squared: f64,
-    pub quote_offset_max_seconds: f64,
     /// Prospective score of the conditional class law
     /// (`joint::online::ConditionalClassLaw`): each classed trade whose
     /// class already held weight was forecast by the law before it learned
@@ -125,16 +116,21 @@ impl EventImpact {
 /// quantity (`lower_lots` = 0). Only a category holding weight is a class:
 /// the weight of its trades is its frequency, so the classes are the joint
 /// law of the service quantity of an aggregate trade, its price and memory
-/// marks and whether the touch changed with it. A class lacking any of
-/// these has no value; nothing is taken from a neighbouring category or
-/// from the law of the total quantity.
+/// marks and whether the touch changed with it. A class whose trades all lie
+/// in nodes without an identifiable quote change has its frequency but no
+/// marks (`marked`): it is published so the service quantity law stays
+/// whole, and whatever needs its marks is Unknown; nothing is taken from a
+/// neighbouring category or from the law of the total quantity.
 ///
 /// One event node (final design §5): the trades of one aggressor in one
 /// exchange millisecond (a sweep) and the BBO change of that millisecond.
-/// The node's mid change is attributed once, to its last trade; its other
-/// trades carry a change of zero (a structural assumption: the trades of a
-/// node are not ordered by the quotes). Every trade of a node shares its
-/// touch outcome.
+/// The node's mid change is attributed once, to its trade at the price
+/// nearest the touch it met: the lowest price a buyer lifted, the highest
+/// a seller hit. A sweep takes the touch first, and an order resting at
+/// the touch is served by that trade and so bears the node's change; the
+/// node's deeper trades carry a change of zero (a structural assumption:
+/// the quotes do not order the trades of a node, the prices do). Every
+/// trade of a node shares its touch outcome.
 ///
 /// The probability of a class given the visible state is the conditional
 /// class law: its weight tilted by exp(`tilt`ᵀ z), normalized over the
@@ -159,7 +155,7 @@ pub struct QuantityImpact {
     /// `effective_observations`.
     pub jump_weight: f64,
     pub effective_jump_events: f64,
-    /// E[J | channel, S in the class], ticks, over those.
+    /// E[J | channel, S in the class], ticks, over those; zero without one.
     pub jump_ticks: f64,
     /// Mean squared attributed change of the class, ticks².
     pub jump_ticks_squared: f64,
@@ -178,9 +174,15 @@ pub struct QuantityImpact {
 }
 
 impl QuantityImpact {
-    /// P(the touch changes with the trade | channel, S in the class).
-    pub fn touch_change(&self) -> f64 {
-        self.touch_changed_weight / self.touch_weight
+    /// The class has an attributed price mark and touch outcome.
+    pub fn marked(&self) -> bool {
+        self.jump_weight > 0.0 && self.touch_weight > 0.0
+    }
+
+    /// P(the touch changes with the trade | channel, S in the class); None
+    /// without an observed outcome.
+    pub fn touch_change(&self) -> Option<f64> {
+        (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
     }
 
     pub fn jump_standard_error(&self) -> Option<f64> {
@@ -392,10 +394,6 @@ impl PriceResponse {
                 || !(impact.jump_weight > 0.0 && impact.jump_weight.is_finite())
                 || !(impact.effective_jump_events > 0.0 && impact.effective_jump_events.is_finite())
                 || !(impact.shared_node_weight >= 0.0 && impact.shared_node_weight.is_finite())
-                || !(impact.quote_offset_weight >= 0.0 && impact.quote_offset_weight.is_finite())
-                || ![impact.quote_offset_seconds, impact.quote_offset_seconds_squared, impact.quote_offset_max_seconds]
-                    .iter().all(|value| value.is_finite())
-                || impact.quote_offset_seconds_squared < 0.0 || impact.quote_offset_max_seconds < 0.0
                 || !(impact.class_forecast_weight >= 0.0 && impact.class_forecast_weight.is_finite())
                 || !(impact.class_log_likelihood <= 0.0 && impact.class_frequency_log_likelihood <= 0.0)
                 || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
@@ -418,9 +416,10 @@ impl PriceResponse {
                     || class.tilt.iter().any(|value| !value.is_finite()))
                 || classes.iter().any(|class| class.lower_lots < 0
                     || !(class.weight > 0.0 && class.weight.is_finite())
-                    || !(class.jump_weight > 0.0 && class.jump_weight.is_finite())
+                    || !(class.jump_weight >= 0.0 && class.jump_weight.is_finite())
+                    || (class.jump_weight == 0.0 && (class.jump_ticks != 0.0 || class.jump_ticks_squared != 0.0))
                     || !(class.effective_jump_events >= 0.0 && class.effective_jump_events.is_finite())
-                    || !(class.touch_weight > 0.0 && class.touch_weight.is_finite())
+                    || !(class.touch_weight >= 0.0 && class.touch_weight.is_finite())
                     || !(class.touch_changed_weight >= 0.0 && class.touch_changed_weight <= class.touch_weight)
                     || !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64)
                     || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
@@ -884,8 +883,7 @@ mod tests {
     fn impact(strength: f64, jump: f64) -> EventImpact {
         EventImpact {
             weight: 10.0, excitation_strength: strength, jump_weight: 10.0, effective_jump_events: 10.0,
-            jump_ticks: jump, jump_ticks_squared: jump * jump, shared_node_weight: 0.0, quote_offset_weight: 0.0,
-            quote_offset_seconds: 0.0, quote_offset_seconds_squared: 0.0, quote_offset_max_seconds: 0.0,
+            jump_ticks: jump, jump_ticks_squared: jump * jump, shared_node_weight: 0.0,
             class_forecast_weight: 0.0, class_log_likelihood: 0.0, class_frequency_log_likelihood: 0.0,
         }
     }

@@ -146,7 +146,7 @@ impl RestingState {
                 .ok_or("merged resting states differ in their orders")?;
             order.ahead_lots = order.ahead_lots.hull(peer.ahead_lots);
             // A merged state keeps a queue law only where both agree on it.
-            if order.ahead_point != peer.ahead_point {
+            if order.ahead_point != peer.ahead_point || order.level_lots != peer.level_lots {
                 order.ahead_point = None;
             }
         }

@@ -22,7 +22,7 @@ const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 22;
+const CANDIDATE_VERSION: u32 = 23;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -104,7 +104,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v5", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v6", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came

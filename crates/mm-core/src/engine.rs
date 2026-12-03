@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 161;
+pub const STATE_VERSION: u32 = 162;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -463,6 +463,12 @@ pub struct Receipt {
     /// Exchange transaction time at which an accepted post or amendment became effective.
     /// Absent when the evidence does not establish that boundary.
     pub effective_ms: Option<u64>,
+    /// Exchange time at which an accepted post or amendment put its
+    /// generation in the book as its order record states it (a REST order).
+    /// The private order event's `effective_ms` is the effect time; this one
+    /// stands in only where that event is missing or late, so the two are
+    /// kept apart and never conflict.
+    pub placed_ms: Option<u64>,
     pub evidence: String,
 }
 /// An authoritative terminal may precede individual execution notifications.
@@ -3107,9 +3113,19 @@ impl State {
             let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
                 .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
             let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
+            // The others' displayed lots at each touch: the level the lots
+            // ahead of a position leave from (`QueueRemovalLaw::ahead_rate`).
+            let tick = self.config.contract.units().tick;
+            let others_at = |best: Option<(&i64, &i64)>, side: i8| best.map_or(0, |(price, quantity)| {
+                let own: i64 = self.execution.orders.values()
+                    .filter(|order| order.resting && order.side == side && order.price_ticks.checked_mul(tick) == Some(*price))
+                    .map(|order| order.remaining_lots).sum();
+                (*quantity / lot - own).max(0)
+            });
+            let level_lots = [others_at(self.book.asks.iter().next(), -1), others_at(self.book.bids.iter().next_back(), 1)];
             let queue_law = match reference_review.as_ref().map(|review| match model.execution.queue_removal.as_ref() {
                 _ if own_lots < 1 => Err("the continuation funds no own order".into()),
-                Some(removal) => review.queue_service_law(removal, own_lots, position_limits, &mut work),
+                Some(removal) => review.queue_service_law(removal, own_lots, level_lots, position_limits, &mut work),
                 None => Err("no released law of the queue ahead leaving without a trade".into()),
             }) {
                 Some(Ok(law)) => Some(std::sync::Arc::new(law)),
@@ -3720,6 +3736,22 @@ impl State {
     }
     /// `ExecutionBelief::condition` on the authoritative order and command
     /// facts (final design §5).
+    /// The exchange time at which generation `generation` of order `id` took
+    /// effect: that of the accepted Post that created it or amendment that
+    /// requested it. Until its private order event has arrived, the
+    /// generation's entry in the book as its order record states it.
+    fn generation_effective_ms(&self, id: u64, generation: u64) -> Option<u64> {
+        self.order_generation_commands(id).find_map(|intent| {
+            let creates = match &intent.command.action {
+                Action::Post { key, .. } => key.id == id && key.generation == generation,
+                Action::Amend { key, new_generation, .. } => key.id == id && *new_generation == generation,
+                _ => false,
+            };
+            let receipt = intent.receipt.as_ref().filter(|receipt| creates && receipt.outcome == ReceiptOutcome::Accepted)?;
+            receipt.effective_ms.or(receipt.placed_ms)
+        })
+    }
+
     fn refresh_execution(&mut self) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
@@ -3744,17 +3776,7 @@ impl State {
                 resting: !unacknowledged,
                 command_pending: managed.order.pending != Pending::None,
                 reduce_only: managed.reduce_only,
-                // The exchange time at which this generation took effect:
-                // the accepted Post that created it or amendment that
-                // requested it, once its private order event has arrived.
-                effective_ms: self.order_generation_commands(id).find_map(|intent| {
-                    let creates = match &intent.command.action {
-                        Action::Post { key, .. } => key.id == id && key.generation == managed.generation,
-                        Action::Amend { key, new_generation, .. } => key.id == id && *new_generation == managed.generation,
-                        _ => false,
-                    };
-                    intent.receipt.as_ref().filter(|receipt| creates && receipt.outcome == ReceiptOutcome::Accepted)?.effective_ms
-                }),
+                effective_ms: self.generation_effective_ms(id, managed.generation),
                 pending_amend: self.pending_commands_for_order(id).find_map(|(_, intent)| match &intent.command.action {
                     Action::Amend { key, new_generation, price, .. } if key.id == id && key.generation == managed.generation
                         && matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared
@@ -8014,6 +8036,7 @@ impl State {
                     let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
                     let mut updated = receipt.clone();
                     updated.effective_ms = updated.effective_ms.or(prior.effective_ms);
+                    updated.placed_ms = updated.placed_ms.or(prior.placed_ms);
                     item.receipt = Some(updated);
                     item.resolved_evidence = Some(receipt.evidence.clone());
                     if missing_fills {
@@ -8037,6 +8060,12 @@ impl State {
                 {
                     return Err("effective time belongs only to an accepted post or amendment".into());
                 }
+                if receipt.placed_ms.is_some()
+                    && (!matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+                        || receipt.outcome != ReceiptOutcome::Accepted)
+                {
+                    return Err("book entry time belongs only to an accepted post or amendment".into());
+                }
                 let id = Self::command_order_id(&intent.command);
                 let booked_filled = self
                     .orders
@@ -8058,6 +8087,7 @@ impl State {
                 // original deferred acknowledgement. Keep it in the resolved record.
                 let mut merged = receipt.clone();
                 merged.effective_ms = merged.effective_ms.or_else(|| intent.receipt.as_ref()?.effective_ms);
+                merged.placed_ms = merged.placed_ms.or_else(|| intent.receipt.as_ref()?.placed_ms);
                 let receipt = &merged;
                 if receipt.filled > booked_filled {
                     let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
@@ -8334,6 +8364,25 @@ impl State {
                         | "private_evidence_invalid"
                 ) {
                     self.interrupt_observation(reason)?;
+                    // A generation acknowledged before any evidence stated
+                    // its effect time waits for its private order event; the
+                    // private stream that would carry it is broken, so its
+                    // entry is not completed (final design §6): it has no
+                    // queue law and may be cancelled once the account is
+                    // reconciled.
+                    let waiting: Vec<OrderKey> = self.execution.orders.iter()
+                        .filter(|(key, belief)| belief.queue_entering && belief.queue_track.is_none()
+                            && self.generation_effective_ms(key.id, key.generation).is_none())
+                        .map(|(key, _)| key.clone()).collect();
+                    if !waiting.is_empty() {
+                        let orders = Arc::make_mut(&mut self.execution.orders);
+                        for key in waiting {
+                            if let Some(belief) = orders.get_mut(&key) {
+                                belief.queue_entry = None;
+                                belief.queue_entering = false;
+                            }
+                        }
+                    }
                 }
                 if reason == WATCHDOG_TAKEOVER_HALT || reason == SHUTDOWN_HALT || reason == "driver_failure" {
                     self.handback_sequence = None;

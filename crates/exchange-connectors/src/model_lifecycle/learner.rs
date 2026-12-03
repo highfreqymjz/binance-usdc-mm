@@ -98,7 +98,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v54", policy, binding))
+    fingerprint(&("control-learner-v55", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -115,12 +115,24 @@ struct MarketStatistics {
     /// millisecond: (ms, [bid, ask] changed and whether it improved). A
     /// change in a trade's own millisecond is that trade's price mark
     /// (`TradeImpacts`), not a touch shift (final design §5: one node).
-    /// Transient: a restart starts afresh.
-    #[serde(skip)]
+    /// Each waits only until the trade connection has passed its
+    /// millisecond (`trade_through_ms`), so they span no more than that
+    /// connection's delivery of one Mark interval and one publication lag.
     pending_shifts: VecDeque<(u64, [Option<bool>; 2])>,
-    /// Exchange milliseconds of the trades not yet behind the quote stream.
-    #[serde(skip)]
+    /// Exchange milliseconds of the trades not yet behind the quote stream;
+    /// every committed quote passes those before it.
     trade_ms: VecDeque<u64>,
+    /// The aggregate-trade connection (epoch, connection), the latest event
+    /// time (ms) it delivered, a trade's or a Mark's, and the largest event
+    /// time less transaction time of its trades (ms) observed. A connection
+    /// sends in event-time order, and a trade is published no later than
+    /// that lag after it executed, as far as observed: no trade before
+    /// latest − lag is still to come (`trade_through_ms`). A later trade
+    /// that executed earlier widens the lag; the shifts it would have
+    /// owned were already counted (a measured, declared approximation).
+    trade_connection: Option<(u64, Option<u32>)>,
+    trade_event_ms: Option<u64>,
+    trade_lag_ms: Option<u64>,
     /// Identifiable removals of displayed lots at the best levels.
     level_removal: LevelRemovalStatistics,
 }
@@ -331,6 +343,8 @@ impl MarketStatistics {
             self.last_ticker = None;
             self.pending_shifts.clear();
             self.trade_ms.clear();
+            self.trade_connection = None;
+            self.trade_event_ms = None;
             self.level_removal.observe(before, after, event);
             return;
         }
@@ -342,10 +356,37 @@ impl MarketStatistics {
             return;
         }
         // The frame's exchange transaction time.
-        let frame_ms = frame.facts.iter().find_map(|fact| match fact {
-            mm_core::input::Fact::PublicObservation(observation) => Some(observation.transaction_ms),
+        let observation = frame.facts.iter().find_map(|fact| match fact {
+            mm_core::input::Fact::PublicObservation(observation) => Some(observation),
             _ => None,
-        }).flatten();
+        });
+        let frame_ms = observation.and_then(|observation| observation.transaction_ms);
+        // How far the trade connection has delivered: its trades and its
+        // Mark updates, in the order it sends them.
+        if let Some(observation) = observation.filter(|observation| matches!(observation.stream,
+            mm_core::input::PublicStream::AggregateTrade | mm_core::input::PublicStream::Mark))
+        {
+            let connection = (observation.epoch, observation.connection);
+            // A trade names its connection; once the lag of its trades has
+            // been measured, a Mark names it too (after a restart or a
+            // coverage break, the next Mark bounds the shifts again).
+            let names = observation.stream == mm_core::input::PublicStream::AggregateTrade
+                || (self.trade_connection.is_none() && self.trade_lag_ms.is_some());
+            if names && self.trade_connection != Some(connection) {
+                self.trade_connection = Some(connection);
+                self.trade_event_ms = None;
+            }
+            if self.trade_connection == Some(connection) {
+                if observation.stream == mm_core::input::PublicStream::AggregateTrade
+                    && let (Some(event), Some(executed)) = (observation.event_ms, observation.transaction_ms)
+                {
+                    self.trade_lag_ms = Some(self.trade_lag_ms.unwrap_or(0).max(event.saturating_sub(executed)));
+                }
+                if let Some(event) = observation.event_ms {
+                    self.trade_event_ms = Some(self.trade_event_ms.map_or(event, |last| last.max(event)));
+                }
+            }
+        }
         if frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::PublicTrade(_))) {
             match frame_ms {
                 Some(ms) => {
@@ -368,6 +409,13 @@ impl MarketStatistics {
                 }
             }
         }
+        // Shifts no trade can still share are touch shifts.
+        if let Some(through) = self.trade_through_ms() {
+            while let Some((_, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= through) {
+                self.pending_shifts.pop_front();
+                self.count_shift(sides);
+            }
+        }
         let Some(ticker) = after.last_ticker.as_ref().filter(|ticker| {
             before.last_ticker.as_ref().is_none_or(|previous| previous.receive_ns < ticker.receive_ns)
         }) else {
@@ -383,17 +431,21 @@ impl MarketStatistics {
                 (ticker.bid != last.bid).then_some(ticker.bid > last.bid),
                 (ticker.ask != last.ask).then_some(ticker.ask < last.ask),
             ];
+            // The quote stream is at its own exchange time: trades before it
+            // can no longer share a later change.
+            if let Some(ms) = frame_ms {
+                while self.trade_ms.front().is_some_and(|trade| *trade < ms) {
+                    self.trade_ms.pop_front();
+                }
+            }
             if sides.iter().any(Option::is_some) {
-                // The quote stream is at its own exchange time: trades
-                // before it can no longer share a later change.
                 match frame_ms {
                     Some(ms) => {
-                        while self.trade_ms.front().is_some_and(|trade| *trade < ms) {
-                            self.trade_ms.pop_front();
-                        }
                         if self.trade_ms.front() == Some(&ms) {
                             // The change of a trade's millisecond: its mark.
-                        } else if self.trade_ms.front().is_some_and(|trade| *trade > ms) {
+                        } else if self.trade_ms.front().is_some_and(|trade| *trade > ms)
+                            || self.trade_through_ms().is_some_and(|through| ms <= through)
+                        {
                             self.count_shift(sides);
                         } else {
                             self.pending_shifts.push_back((ms, sides));
@@ -406,6 +458,13 @@ impl MarketStatistics {
             }
         }
         self.last_ticker = Some(ticker.clone());
+    }
+
+    /// The latest exchange millisecond no trade still to come executed in:
+    /// the trade connection's latest event time less the largest lag of
+    /// its trades observed. None before the connection has delivered.
+    fn trade_through_ms(&self) -> Option<u64> {
+        Some(self.trade_event_ms?.saturating_sub(self.trade_lag_ms?).saturating_sub(1))
     }
 
     fn count_shift(&mut self, sides: [Option<bool>; 2]) {
@@ -493,23 +552,25 @@ struct ReachedLabel {
     native_trade_id: Option<u64>,
     fill_lots: i64,
     ahead_at_rest_lots: i64,
-    removal_exposure_lots: f64,
+    ahead_removals: mm_core::control::execution::AheadRemovals,
     /// The order still had lots resting after the fill.
     partial: bool,
 }
 
 /// Private calibration of the removal allocation (final design §6, §12):
-/// the odds ω that a removed lot is ahead of an own order relative to the
-/// uniform (hypergeometric) base allocation.
+/// ω, the rate of a lot ahead of an own order leaving without a trade over
+/// that of a lot behind it, the one ω of the queue belief and the forward
+/// law (`mm_core::control::model::QueueRemovalLaw`).
 ///
 /// Label of one own resting generation. Under price-time priority it is
 /// first filled when nothing external is ahead, so the A₀ lots ahead when
 /// it rested left by service or removal: K = A₀ − V lots were removed
 /// ahead, V the ordinary lots printed at its price that the queue ahead
-/// took. The Core holds A₀ and the exposure X = Σ c·E[A]/L, the removals
-/// ahead that the uniform allocation expects over the identifiable
-/// removals c of the L others (`QueueTrack`). What V is known to be fixes
-/// the label's support:
+/// took. The Core holds A₀ and, over the identifiable removals of its
+/// generation, the removals ahead its belief expects: μ = Σ E[C] at the ω
+/// each window was conditioned under, the slope s = Σ ∂E[C]/∂θ (θ = ln ω)
+/// and b = Σ θ_w ∂E[C]/∂θ (`AheadRemovals`), so E[K](θ) ≈ μ + sθ − b. What
+/// V is known to be fixes the label's support:
 /// - reached, lots still resting after the print that reached it: that
 ///   print served the queue ahead with all its other lots, K is exact;
 /// - reached and filled completely by that print: its other lots went
@@ -519,13 +580,15 @@ struct ReachedLabel {
 ///   label of the executed policy; the queue it would have had by staying
 ///   is not observed.
 ///
-/// Quasi-likelihood: K ~ Poisson(ω X) on that support. The lots of one
-/// removal leave together, so counts are over-dispersed against Poisson;
-/// the estimating equation Σ(K − ωX) = 0 does not depend on the dispersion
-/// where K is exact, and the censored labels enter by their conditional
-/// mean at the current ω (one online EM step per label, no history kept).
-/// Prior: one generation of average exposure showing exactly the base law,
-/// so ω = (X̄ + ΣK̂)/(X̄ + ΣX) with X̄ = ΣX/G: ω = 1 without labels and the
+/// Quasi-likelihood: K has mean μ + sθ − b and Poisson variance μ on that
+/// support. The lots of one removal leave together, so counts are
+/// over-dispersed against Poisson; the weighted least-squares estimate
+/// θ̂ = Σ s·y/μ / Σ s²/μ with y = K − μ + b does not depend on the
+/// dispersion where K is exact, and the censored labels enter by their
+/// conditional mean at the current θ̂ (one online EM step per label, no
+/// history kept). Prior: one generation of average information showing
+/// exactly the base law (θ = 0), so θ̂ = Σ s·y/μ / (Σ s²/μ · (1 + 1/G)) over
+/// the G generations with information: ω = 1 without labels and the
 /// private correction grows with their number (final design §12).
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -533,20 +596,21 @@ struct QueueRemovalCalibration {
     open: Vec<QueueLabelTrack>,
     reached_generations: u64,
     unreached_generations: u64,
-    ahead_removed_lots: f64,
-    uniform_ahead_removed_lots: f64,
+    informative_generations: u64,
+    /// Σ s·y/μ and Σ s²/μ over the informative generations.
+    odds_score: f64,
+    odds_information: f64,
 }
 
 impl QueueRemovalCalibration {
-    /// ω at the matured labels; 1 without removal exposure.
+    /// ω at the matured labels; 1 without removal information.
     fn odds(&self) -> f64 {
-        let labels = (self.reached_generations + self.unreached_generations) as f64;
-        let exposure = self.uniform_ahead_removed_lots;
-        if !(labels > 0.0 && exposure > 0.0) {
+        let generations = self.informative_generations as f64;
+        if !(generations > 0.0 && self.odds_information > 0.0) {
             return 1.0;
         }
-        let prior = exposure / labels;
-        let odds = (prior + self.ahead_removed_lots) / (prior + exposure);
+        let log_odds = self.odds_score / (self.odds_information * (1.0 + 1.0 / generations));
+        let odds = log_odds.exp();
         if odds.is_finite() && odds > 0.0 { odds } else { 1.0 }
     }
 
@@ -582,19 +646,32 @@ impl QueueRemovalCalibration {
         first / mass
     }
 
-    /// Mature one label: K removed ahead within [least, most] at exposure X.
-    fn close(&mut self, reached: bool, least: i64, most: i64, exposure: f64) {
-        if !(exposure.is_finite() && exposure >= 0.0) {
+    /// Mature one label: K removed ahead within [least, most], its belief's
+    /// expected removals ahead `removals`.
+    fn close(&mut self, reached: bool, least: i64, most: i64, removals: &mm_core::control::execution::AheadRemovals) {
+        let (mean, slope, offset) = (removals.expected_lots, removals.slope_lots, removals.slope_log_odds_lots);
+        if ![mean, slope, offset].iter().all(|value| value.is_finite()) {
             return;
         }
-        let removed = Self::conditional_mean(self.odds() * exposure, least, most);
         if reached {
             self.reached_generations = self.reached_generations.saturating_add(1);
         } else {
             self.unreached_generations = self.unreached_generations.saturating_add(1);
         }
-        self.ahead_removed_lots += removed;
-        self.uniform_ahead_removed_lots += exposure;
+        // Without expected removals ahead, or without their dependence on
+        // ω, the label says nothing of ω.
+        if !(mean > 0.0 && slope > 0.0) {
+            return;
+        }
+        let now = (mean + slope * self.odds().ln() - offset).max(0.0);
+        let removed = Self::conditional_mean(now, least, most);
+        let response = removed - mean + offset;
+        let (score, information) = (self.odds_score + slope * response / mean, self.odds_information + slope * slope / mean);
+        if score.is_finite() && information.is_finite() {
+            self.informative_generations = self.informative_generations.saturating_add(1);
+            self.odds_score = score;
+            self.odds_information = information;
+        }
     }
 
     /// The label of a reached generation once the print that carried its
@@ -612,7 +689,7 @@ impl QueueRemovalCalibration {
             // The print never arrived: the queue ahead it took is unknown.
             None => (0, most),
         };
-        self.close(true, least, most, label.removal_exposure_lots);
+        self.close(true, least, most, &label.ahead_removals);
     }
 
     fn observe(&mut self, before: &State, event: &Event, after: &State) {
@@ -698,7 +775,7 @@ impl QueueRemovalCalibration {
                         native_trade_id: trade.native_trade_id,
                         fill_lots: trade.quantity / units.lot,
                         ahead_at_rest_lots: queue.ahead_at_rest_lots.round() as i64,
-                        removal_exposure_lots: queue.removal_exposure_lots,
+                        ahead_removals: queue.ahead_removals,
                         partial: after.execution.orders.get(&key).is_some_and(|order| order.remaining_lots > 0),
                     };
                     let carried = self.open[index].last_print.filter(|((first, last), _)| label.native_trade_id
@@ -737,7 +814,8 @@ impl QueueRemovalCalibration {
                         .filter(|queue| !queue.reached)
                     {
                         // At least one lot was still ahead when it ended.
-                        self.close(false, 0, queue.ahead_at_rest_lots.round() as i64 - track.printed_lots - 1, queue.removal_exposure_lots);
+                        let removals = queue.ahead_removals;
+                        self.close(false, 0, queue.ahead_at_rest_lots.round() as i64 - track.printed_lots - 1, &removals);
                     }
                 }
             }
@@ -773,8 +851,9 @@ const MAX_FILL_OUTCOMES: usize = 20_000;
 pub(super) struct ExecutionInputs {
     outcomes: CommandOutcomes,
     /// The matured labels of the queue removal odds: reached and unreached
-    /// generations, and the bits of Σ K̂ and Σ X (`QueueRemovalCalibration`).
-    queue_removal: (u64, u64, u64, u64),
+    /// generations, the informative ones, and the bits of Σ s·y/μ and Σ s²/μ
+    /// (`QueueRemovalCalibration`).
+    queue_removal: (u64, u64, u64, u64, u64),
     confirmations: [u64; 3],
 }
 
@@ -1474,7 +1553,8 @@ impl ExecutionStatistics {
             outcomes: self.outcomes,
             queue_removal: (
                 self.queue_removal.reached_generations, self.queue_removal.unreached_generations,
-                self.queue_removal.ahead_removed_lots.to_bits(), self.queue_removal.uniform_ahead_removed_lots.to_bits(),
+                self.queue_removal.informative_generations,
+                self.queue_removal.odds_score.to_bits(), self.queue_removal.odds_information.to_bits(),
             ),
             confirmations: self.decision_confirmation_samples,
         }
@@ -1514,8 +1594,9 @@ impl ExecutionStatistics {
                     lot_seconds: removal.lot_seconds,
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
-                    ahead_removed_lots: self.queue_removal.ahead_removed_lots,
-                    uniform_ahead_removed_lots: self.queue_removal.uniform_ahead_removed_lots,
+                    informative_generations: self.queue_removal.informative_generations,
+                    odds_score: self.queue_removal.odds_score,
+                    odds_information: self.queue_removal.odds_information,
                 },
             }
         });
@@ -3002,11 +3083,10 @@ fn local_mark_risk(
                     if let Some(reason) = rejected {
                         eprintln!("conditional price response not applied: {reason}");
                     }
-                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: weight, mean s, rms s, max |s|; class law forecasts: weight, mean ln p conditional, mean ln p by frequency alone): {:?}; operator defect {defect:e} over {horizon_seconds} s",
+                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error: class law forecasts: weight, mean ln p conditional, mean ln p by frequency alone): {:?}; operator defect {defect:e} over {horizon_seconds} s",
                         response.impacts.iter().map(|impact| (impact.weight, impact.excitation_strength, impact.jump_weight,
                             impact.effective_jump_events, impact.shared_node_weight, impact.jump_ticks, impact.jump_standard_error(),
-                            impact.quote_offset_weight, impact.quote_offset_seconds, impact.quote_offset_seconds_squared.sqrt(),
-                            impact.quote_offset_max_seconds, (impact.class_forecast_weight, impact.class_log_likelihood,
+                            (impact.class_forecast_weight, impact.class_log_likelihood,
                             impact.class_frequency_log_likelihood))).collect::<Vec<_>>());
                     eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, weight, mean lots, P(touch changes), mean g, attributed weight, its effective trades, mean mid jump ticks, its standard error, forecast weight, mean forecast error ticks, mean squared forecast error ticks², tilt θ per covariate): {:?}",
                         response.classes.iter().map(|classes| classes.iter().map(|class| (class.lower_lots, class.weight,
@@ -3027,7 +3107,7 @@ fn local_mark_risk(
         Ok((response, _, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
-    let law = fingerprint(&("local-conditional-price-response-v3", &law, &price_response, &price_response_unavailable))?;
+    let law = fingerprint(&("local-conditional-price-response-v4", &law, &price_response, &price_response_unavailable))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,

@@ -83,9 +83,13 @@ pub struct OrderBelief {
     #[serde(deserialize_with = "Option::deserialize")]
     pub amend_entry: Option<(u64, i64, QueueEntry)>,
     /// The generation rests without a queue law yet, but its entry is being
-    /// recorded: its effect time or the depth update that closes its entry
-    /// window has not arrived. Its law follows from committed messages; a
-    /// resting generation with no law and no entry has lost it for good.
+    /// recorded: its effect time (the private order event's, or the book
+    /// entry its order record states) or the depth update after it has not
+    /// arrived. The effect time comes on the private stream, whose gap halts
+    /// the account until its recovery has read the order record again; the
+    /// depth update comes on the depth stream, whose gap or rebuild ends the
+    /// record. A resting generation with no law and no entry has lost it for
+    /// good.
     pub queue_entering: bool,
     pub filled_lots: i64,
     /// The order is confirmed resting at the venue (a placement that is
@@ -292,12 +296,12 @@ impl ExecutionBelief {
                                 !inside
                             });
                             let window = QueueWindow {
-                                before: track.settled.clone(), exposure_before: track.removal_exposure_lots,
+                                before: track.settled.clone(), removals_before: track.ahead_removals,
                                 level_before_lots: before, fall_lots: fall, from_ms: from, to_ms: to, prints,
                             };
-                            let (settled, exposure) = window.settle(removal_ahead_odds)?;
+                            let (settled, removals) = window.settle(removal_ahead_odds)?;
                             track.settled = settled;
-                            track.removal_exposure_lots = window.exposure_before + exposure;
+                            track.ahead_removals = window.removals_before.plus(removals);
                             track.last_window = Some(window);
                             track.depth_ms = Some(to);
                         }
@@ -328,7 +332,12 @@ impl ExecutionBelief {
                     }
                 }
             } else if queue_entry.is_some() && fact.effective_ms.is_none() {
-                // Resting before its private order event gave its effect time.
+                // Acknowledged before any evidence stated its effect time:
+                // its order record had none (a fill after the amendment) and
+                // its private order event is still to come. That event comes
+                // on the private stream; a gap there halts the account and
+                // its recovery reads the order record again. The decision
+                // waits for it (entering), keeping the entry.
                 queue_ahead = None;
                 queue_entering = true;
             } else if let (Some(entry), Some(effective_ms)) = (queue_entry.as_ref(), fact.effective_ms) {
@@ -447,9 +456,9 @@ impl ExecutionBelief {
                 // the belief before that window.
                 window.prints.push((ms, lots));
                 track.printed_lots = track.printed_lots.saturating_add(lots);
-                let (settled, exposure) = window.settle(removal_ahead_odds)?;
+                let (settled, removals) = window.settle(removal_ahead_odds)?;
                 track.settled = settled;
-                track.removal_exposure_lots = window.exposure_before + exposure;
+                track.ahead_removals = window.removals_before.plus(removals);
                 if let Some(now) = track.others_level_lots {
                     track.settled.cap(now);
                 }
@@ -478,9 +487,9 @@ pub struct QueueTrack {
     /// Ordinary lots printed at the price after the effect time and before
     /// the order was first reached.
     pub printed_lots: i64,
-    /// Σ c·E[A]/L over the identifiable removals before the order was first
-    /// reached: the removals ahead the uniform allocation expects.
-    pub removal_exposure_lots: f64,
+    /// The removals ahead the belief expects over the identifiable removals
+    /// before the order was first reached (`AheadRemovals`).
+    pub ahead_removals: AheadRemovals,
     /// An own fill reached the order: nothing external is ahead since.
     pub reached: bool,
     /// The belief conditioned through `depth_ms`.
@@ -495,7 +504,7 @@ impl QueueTrack {
     /// A generation an own fill has reached.
     fn reached(depth_ms: Option<u64>) -> Self {
         Self {
-            others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, printed_lots: 0, removal_exposure_lots: 0.0,
+            others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, printed_lots: 0, ahead_removals: AheadRemovals::default(),
             reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), last_window: None,
         }
     }
@@ -578,7 +587,7 @@ impl QueueEntry {
         let later_lots: i64 = later.iter().map(|print| print.1).sum();
         let unattributed = before_level - after_level - earlier - later_lots;
         let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
-        let (mut atoms, mut exposure, mut ahead) = (Vec::new(), 0.0, 0.0);
+        let (mut atoms, mut removals, mut ahead) = (Vec::new(), AheadRemovals::default(), 0.0);
         for (split, weight) in binomial(unattributed.abs(), position) {
             let split = split.clamp(0, unattributed.abs());
             let (at_effect, removed_after) = if unattributed >= 0 {
@@ -587,12 +596,12 @@ impl QueueEntry {
                 ((before_level - earlier + split).max(0), 0)
             };
             let window = QueueWindow {
-                before: QueueBelief::point(at_effect), exposure_before: 0.0, level_before_lots: at_effect,
+                before: QueueBelief::point(at_effect), removals_before: AheadRemovals::default(), level_before_lots: at_effect,
                 fall_lots: later_lots + removed_after, from_ms: effective_ms, to_ms: to, prints: later.clone(),
             };
             let (belief, added) = window.settle(odds)?;
             ahead += weight * at_effect as f64;
-            exposure += weight * added;
+            removals = removals.plus(added.scaled(weight));
             atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
         }
         let mut settled = QueueBelief { atoms };
@@ -601,19 +610,19 @@ impl QueueEntry {
         let mut track = QueueTrack {
             others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots: ahead,
             printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
-            removal_exposure_lots: exposure, reached: false, settled, pending_prints: Vec::new(), last_window: None,
+            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(), last_window: None,
         };
         for pair in self.updates[index..].windows(2) {
             let (level_before, level_now) = (others(&pair[0]), others(&pair[1]));
             let window = QueueWindow {
-                before: track.settled.clone(), exposure_before: track.removal_exposure_lots,
+                before: track.settled.clone(), removals_before: track.ahead_removals,
                 level_before_lots: level_before, fall_lots: (level_before - level_now).max(0),
                 from_ms: pair[0].0, to_ms: pair[1].0, prints: lots_in(pair[0].0, pair[1].0),
             };
             let (settled, added) = window.settle(odds)?;
             track.settled = settled;
             track.settled.cap(level_now);
-            track.removal_exposure_lots = window.exposure_before + added;
+            track.ahead_removals = window.removals_before.plus(added);
             track.others_level_lots = Some(level_now);
             track.depth_ms = Some(pair[1].0);
             track.last_window = Some(window);
@@ -631,7 +640,7 @@ impl QueueEntry {
 #[serde(deny_unknown_fields)]
 pub struct QueueWindow {
     before: QueueBelief,
-    exposure_before: f64,
+    removals_before: AheadRemovals,
     level_before_lots: i64,
     fall_lots: i64,
     from_ms: u64,
@@ -640,47 +649,90 @@ pub struct QueueWindow {
 }
 
 impl QueueWindow {
-    /// The belief after the window and the removal exposure it adds. The
+    /// The belief after the window and the removals ahead it expects. The
     /// prints serve V lots; the fall they do not account for is c removed
     /// lots among the L others. With both, the c removals are spread evenly
     /// over the window (the base law), so the number before the prints is
     /// Binomial(c, θ), θ the prints' lot-weighted position in the window;
     /// the belief is the mixture over it of removal, service, removal, on
-    /// the Gauss atoms of that binomial.
-    fn settle(&self, odds: f64) -> Result<(QueueBelief, f64)> {
+    /// every atom of that binomial.
+    fn settle(&self, odds: f64) -> Result<(QueueBelief, AheadRemovals)> {
         let printed: i64 = self.prints.iter().map(|print| print.1).sum();
         let removed = (self.fall_lots - printed).max(0);
-        let remove = |belief: &mut QueueBelief, lots: i64, population: i64| -> Result<f64> {
+        let log_odds = odds.ln();
+        let remove = |belief: &mut QueueBelief, lots: i64, population: i64| -> Result<AheadRemovals> {
             if lots <= 0 || population <= 0 {
-                return Ok(0.0);
+                return Ok(AheadRemovals::default());
             }
-            let exposure = lots.min(population) as f64 * belief.mean().min(population as f64) / population as f64;
-            belief.remove(lots, population, odds)?;
-            Ok(exposure)
+            let (expected, slope) = belief.remove(lots, population, odds)?;
+            Ok(AheadRemovals { expected_lots: expected, slope_lots: slope, slope_log_odds_lots: slope * log_odds })
         };
         if printed == 0 || removed == 0 {
             let mut belief = self.before.clone();
             belief.serve(printed);
-            let exposure = remove(&mut belief, removed, self.level_before_lots)?;
-            return Ok((belief, exposure));
+            let removals = remove(&mut belief, removed, self.level_before_lots)?;
+            return Ok((belief, removals));
         }
         let weighted: f64 = self.prints.iter().map(|&(ms, lots)| ms.saturating_sub(self.from_ms) as f64 * lots as f64).sum();
         let span = self.to_ms.saturating_sub(self.from_ms) as f64;
         let position = if span > 0.0 { (weighted / printed as f64 / span).clamp(0.0, 1.0) } else { 1.0 };
         let mut atoms = Vec::new();
-        let mut exposure = 0.0;
+        let mut removals = AheadRemovals::default();
         for (earlier, weight) in binomial(removed, position) {
             let earlier = earlier.clamp(0, removed);
             let mut belief = self.before.clone();
             let mut added = remove(&mut belief, earlier, self.level_before_lots)?;
             belief.serve(printed);
-            added += remove(&mut belief, removed - earlier, self.level_before_lots - earlier - printed)?;
-            exposure += weight * added;
+            added = added.plus(remove(&mut belief, removed - earlier, self.level_before_lots - earlier - printed)?);
+            removals = removals.plus(added.scaled(weight));
             atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
         }
         let mut belief = QueueBelief { atoms };
         belief.settle();
-        Ok((belief, exposure))
+        Ok((belief, removals))
+    }
+}
+
+/// The removals ahead of one own generation that its queue belief expects
+/// (final design §6, §12), the label's model side. One law of removal
+/// allocation holds everywhere: every external lot leaves at its own rate,
+/// a lot ahead of the order at ω times the rate of one behind it
+/// (`QueueRemovalLaw`). Of c identifiable removals among L others, a of them
+/// ahead, the number C ahead is then Fisher's noncentral hypergeometric law
+/// with odds ω, the exponential family p_θ(k) ∝ C(a,k)C(L−a,c−k)e^{θk},
+/// θ = ln ω (`QueueBelief::remove`), so ∂E[C]/∂θ = Var[C]. Over the
+/// generation the belief gives Σ E[C] and Σ Var[C], each window at the ω it
+/// was conditioned under, and Σ θ·Var[C]: the linearization
+/// E[K](θ) ≈ Σ E[C] + θ Σ Var[C] − Σ θ_w Var[C] of the removals ahead the
+/// label K counts (`QueueRemovalCalibration` in the Learner). The belief of
+/// each window is held fixed: the change of earlier windows' allocation
+/// with θ is left out of the slope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AheadRemovals {
+    /// Σ E[C], lots.
+    pub expected_lots: f64,
+    /// Σ ∂E[C]/∂θ = Σ E_A Var[C | A], lots.
+    pub slope_lots: f64,
+    /// Σ θ_w ∂E[C]/∂θ, each window's slope at the log odds it was taken at.
+    pub slope_log_odds_lots: f64,
+}
+
+impl AheadRemovals {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            expected_lots: self.expected_lots + other.expected_lots,
+            slope_lots: self.slope_lots + other.slope_lots,
+            slope_log_odds_lots: self.slope_log_odds_lots + other.slope_log_odds_lots,
+        }
+    }
+
+    fn scaled(self, weight: f64) -> Self {
+        Self {
+            expected_lots: self.expected_lots * weight,
+            slope_lots: self.slope_lots * weight,
+            slope_log_odds_lots: self.slope_log_odds_lots * weight,
+        }
     }
 }
 
@@ -725,18 +777,16 @@ impl QueueBelief {
         self.atoms.last().map_or(0, |atom| atom.0)
     }
 
-    /// Every lot ahead stays with probability `survival`, independently:
-    /// each atom a becomes Binomial(a, survival), exactly (final design §6:
-    /// removals before the service of the event). Mass below binary64
-    /// precision of each binomial's mode is dropped, nothing else.
-    pub fn thinned(&self, survival: f64) -> Self {
-        let survival = survival.clamp(0.0, 1.0);
-        if survival >= 1.0 {
-            return self.clone();
-        }
+    /// With a ahead, every lot ahead stays with probability `survival(a)`,
+    /// independently: each atom a becomes Binomial(a, survival(a)), exactly
+    /// (final design §6: removals before the service of the event; the
+    /// rate of a lot ahead depends on how many are ahead,
+    /// `QueueRemovalLaw::ahead_rate`). Mass below binary64 precision of each
+    /// binomial's mode is dropped, nothing else.
+    pub fn thinned(&self, survival: impl Fn(i64) -> f64) -> Self {
         let mut atoms = Vec::new();
         for &(lots, weight) in &self.atoms {
-            atoms.extend(binomial(lots, survival).into_iter().map(|(kept, mass)| (kept, weight * mass)));
+            atoms.extend(binomial(lots, survival(lots).clamp(0.0, 1.0)).into_iter().map(|(kept, mass)| (kept, weight * mass)));
         }
         let mut belief = Self { atoms };
         belief.settle();
@@ -790,11 +840,13 @@ impl QueueBelief {
     ///   P(C = k) ∝ C(a, k) C(L − a, c − k) ω^k,
     /// the hypergeometric allocation of uniform cancellation at ω = 1 and
     /// its support-preserving exponential tilt otherwise (final design §12:
-    /// p_θ ∝ p_0 e^{θk}, ω = e^θ, the odds that a removed lot is ahead).
-    /// Each atom moves to a − k with that mass.
-    pub fn remove(&mut self, removed: i64, population: i64, odds: f64) -> Result<()> {
+    /// p_θ ∝ p_0 e^{θk}, ω = e^θ): the allocation of the c removals when a
+    /// lot ahead leaves at ω times the rate of a lot behind
+    /// (`AheadRemovals`). Each atom moves to a − k with that mass. Returns
+    /// E[C] and E_A Var[C | A] under the belief before the removal.
+    pub fn remove(&mut self, removed: i64, population: i64, odds: f64) -> Result<(f64, f64)> {
         if removed <= 0 {
-            return Ok(());
+            return Ok((0.0, 0.0));
         }
         if population <= 0 || !(odds.is_finite() && odds > 0.0) {
             return Err("invalid queue removal".into());
@@ -804,6 +856,7 @@ impl QueueBelief {
         let lowest = (self.atoms.first().map_or(0, |atom| atom.0.min(population)) - removed).max(0);
         let width = usize::try_from(highest - lowest + 1).map_err(|_| "queue belief support overflow")?;
         let mut mass = vec![0.0_f64; width];
+        let (mut expected, mut variance) = (0.0, 0.0);
         for &(lots, weight) in &self.atoms {
             let ahead = lots.min(population);
             let behind = population - ahead;
@@ -837,6 +890,10 @@ impl QueueBelief {
                 weights.push((k, value));
             }
             let total: f64 = weights.iter().map(|entry| entry.1).sum();
+            let mean = weights.iter().map(|&(k, value)| k as f64 * value).sum::<f64>() / total;
+            let spread = weights.iter().map(|&(k, value)| (k as f64 - mean).powi(2) * value).sum::<f64>() / total;
+            expected += weight * mean;
+            variance += weight * spread;
             for (k, value) in weights {
                 mass[(ahead - k - lowest) as usize] += weight * value / total;
             }
@@ -844,7 +901,7 @@ impl QueueBelief {
         self.atoms = mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
             .map(|(offset, mass)| (lowest + offset as i64, mass)).collect();
         self.settle();
-        Ok(())
+        Ok((expected, variance))
     }
 }
 
