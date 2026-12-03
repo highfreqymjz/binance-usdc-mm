@@ -108,6 +108,128 @@ struct MarketStatistics {
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],
     touch_exposure_seconds: f64,
+    /// Identifiable removals of displayed lots at the best levels.
+    #[serde(default)]
+    level_removal: LevelRemovalStatistics,
+}
+
+/// The best level of one side as the removal statistics follow it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowedLevel {
+    price_atoms: i64,
+    /// Lots displayed at the price, and the own confirmed lots among them.
+    level_lots: i64,
+    own_lots: i64,
+    since_ns: u64,
+    /// Printed lots at the price, and own lots cancelled there, not yet
+    /// seen as a fall of the level.
+    unmatched_trade_lots: i64,
+    /// The latest fall counted as a removal, which a later print may claim.
+    unmatched_removal_lots: i64,
+}
+
+/// Public base law of the queue leaving without a trade (final design §6,
+/// §12): over the covered canonical book, the lots of the best bid (0) and
+/// best ask (1) level that left without an aggregate trade at that price
+/// accounting for them, and the lot-seconds others displayed there. Own
+/// lots are not part of either: an own fill is in its print, and an own
+/// cancellation is matched like a print. The ratio is the removal rate per
+/// displayed lot, `QueueRemovalLaw::per_lot_second`.
+///
+/// A print and the depth update that reflects it come on different
+/// connections, so they are matched by quantity at the followed price, in
+/// either order: printed lots are taken out of the next falls, and a fall
+/// already counted is taken back when its print arrives. Only the net fall
+/// of a depth update is observable; a removal offset by an addition inside
+/// it is not counted.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LevelRemovalStatistics {
+    followed: [Option<FollowedLevel>; 2],
+    removed_lots: [f64; 2],
+    lot_seconds: [f64; 2],
+}
+
+impl LevelRemovalStatistics {
+    fn observe(&mut self, before: &State, after: &State, event: &Event) {
+        let covered = |state: &State| state.book.invalid.is_none() && state.book.coverage.is_some()
+            && !state.public_sources.values().any(|source| source.identified_gap());
+        let units = *after.config.contract.units();
+        if !covered(before) || !covered(after) || after.clock_ns < before.clock_ns || units.lot <= 0 || units.tick <= 0
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        {
+            self.followed = [None, None];
+            return;
+        }
+        let facts: &[mm_core::input::Fact] = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
+            _ => return,
+        };
+        for fact in facts {
+            match fact {
+                mm_core::input::Fact::PublicTrade(trade) => {
+                    // A buyer aggressor (+1) takes from the ask level.
+                    let side = usize::from(trade.side > 0);
+                    let Some(level) = self.followed[side].as_mut().filter(|level| level.price_atoms == trade.price) else { continue };
+                    let lots = trade.normal_quantity.unwrap_or(trade.quantity) / units.lot;
+                    let claimed = lots.min(level.unmatched_removal_lots);
+                    level.unmatched_removal_lots -= claimed;
+                    self.removed_lots[side] = (self.removed_lots[side] - claimed as f64).max(0.0);
+                    level.unmatched_trade_lots = level.unmatched_trade_lots.saturating_add(lots - claimed);
+                }
+                _ => {}
+            }
+        }
+        for side in 0..2 {
+            let (levels, best, own_side) = if side == 0 {
+                (&after.book.bids, after.book.bids.last_key_value().map(|(price, _)| *price), 1_i8)
+            } else {
+                (&after.book.asks, after.book.asks.first_key_value().map(|(price, _)| *price), -1_i8)
+            };
+            let own_at = |price_atoms: i64| -> i64 {
+                after.execution.orders.values()
+                    .filter(|order| order.resting && order.side == own_side
+                        && order.price_ticks.checked_mul(units.tick) == Some(price_atoms))
+                    .map(|order| order.remaining_lots).sum()
+            };
+            let level_at = |price_atoms: i64| levels.get(&price_atoms).copied().unwrap_or(0) / units.lot;
+            if let Some(level) = self.followed[side].as_mut() {
+                self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64
+                    * after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
+                level.since_ns = after.clock_ns;
+                // Own lots that left the level without a fill (a cancel or
+                // an amendment) are not others' removals: matched like a print.
+                let own = own_at(level.price_atoms);
+                let own_filled: i64 = facts.iter().filter_map(|fact| match fact {
+                    mm_core::input::Fact::Fill { trade, .. }
+                        if trade.price == level.price_atoms && (trade.side > 0) == (own_side > 0) => Some(trade.quantity / units.lot),
+                    _ => None,
+                }).sum();
+                let own_left = (level.own_lots - own - own_filled).max(0);
+                let claimed = own_left.min(level.unmatched_removal_lots);
+                level.unmatched_removal_lots -= claimed;
+                self.removed_lots[side] = (self.removed_lots[side] - claimed as f64).max(0.0);
+                level.unmatched_trade_lots = level.unmatched_trade_lots.saturating_add(own_left - claimed);
+                level.own_lots = own;
+                let now = level_at(level.price_atoms);
+                let fall = level.level_lots - now;
+                if fall > 0 {
+                    let printed = fall.min(level.unmatched_trade_lots);
+                    level.unmatched_trade_lots -= printed;
+                    self.removed_lots[side] += (fall - printed) as f64;
+                    level.unmatched_removal_lots = fall - printed;
+                }
+                level.level_lots = now;
+            }
+            if self.followed[side].as_ref().map(|level| level.price_atoms) != best {
+                self.followed[side] = best.map(|price_atoms| FollowedLevel {
+                    price_atoms, level_lots: level_at(price_atoms), own_lots: own_at(price_atoms),
+                    since_ns: after.clock_ns, unmatched_trade_lots: 0, unmatched_removal_lots: 0,
+                });
+            }
+        }
+    }
 }
 
 impl MarketStatistics {
@@ -120,8 +242,10 @@ impl MarketStatistics {
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
             self.last_ticker = None;
+            self.level_removal.observe(before, after, event);
             return;
         }
+        self.level_removal.observe(before, after, event);
         let Event::EvidenceApplied { frame, .. } = event else {
             return;
         };
@@ -200,66 +324,158 @@ struct OrderTrack {
     total_atoms: i64,
 }
 
-/// One own resting generation followed through the same-price FIFO: the
-/// external queue bound ahead of it when it first rested, the running bound
-/// since, and the ordinary same-price aggressor quantity printed against its
-/// side before the print that first reached it.
+/// One own resting generation followed from its first resting state to
+/// its label: the ordinary same-price lots printed against it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QueueTrack {
+struct QueueLabelTrack {
     order_id: u64,
     generation: u64,
     side: i8,
     price_atoms: i64,
-    ahead_at_rest_lots: i64,
-    ahead_bound_lots: i64,
-    traded_lots: i64,
-    /// Native trade id range and lots of the latest counted print, so the
-    /// print that carried the first own fill is not counted as queue ahead.
+    /// Ordinary lots printed at the price against the order so far.
+    printed_lots: i64,
+    /// Native trade id range and lots of the latest print.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_print: Option<((u64, u64), i64)>,
+    /// The order's first fill, when the print that carried it has not
+    /// arrived yet: its native trade id, its lots, and the removal exposure
+    /// and queue at rest the Core held then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reached: Option<ReachedLabel>,
 }
 
-/// Evidence of the trade share of queue-ahead depletion (final design §6:
-/// the queue ahead A leaves by ordinary same-price service V or by cancels
-/// C). Per generation the depleted queue ahead is D = A₀ when the order was
-/// first reached (FIFO: nothing external is left ahead), otherwise the fall
-/// of the running level bound A₀ − A_end; the trade-consumed part is
-/// T = min(V, D), with V the ordinary (non-RPI) aggressor lots printed at the
-/// order's price before the print that first filled it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReachedLabel {
+    native_trade_id: Option<u64>,
+    fill_lots: i64,
+    ahead_at_rest_lots: i64,
+    removal_exposure_lots: f64,
+    /// The order still had lots resting after the fill.
+    partial: bool,
+}
+
+/// Private calibration of the removal allocation (final design §6, §12):
+/// the odds ω that a removed lot is ahead of an own order relative to the
+/// uniform (hypergeometric) base allocation.
+///
+/// Label of one own resting generation. Under price-time priority it is
+/// first filled when nothing external is ahead, so the A₀ lots ahead when
+/// it rested left by service or removal: K = A₀ − V lots were removed
+/// ahead, V the ordinary lots printed at its price that the queue ahead
+/// took. The Core holds A₀ and the exposure X = Σ c·E[A]/L, the removals
+/// ahead that the uniform allocation expects over the identifiable
+/// removals c of the L others (`QueueTrack`). What V is known to be fixes
+/// the label's support:
+/// - reached, lots still resting after the print that reached it: that
+///   print served the queue ahead with all its other lots, K is exact;
+/// - reached and filled completely by that print: its other lots went
+///   ahead or behind, K is known within that print's other lots;
+/// - not reached when the generation ended (cancelled, amended): at least
+///   one lot was still ahead, K ≤ A₀ − V − 1 (left-censored). This is the
+///   label of the executed policy; the queue it would have had by staying
+///   is not observed.
+///
+/// Quasi-likelihood: K ~ Poisson(ω X) on that support. The lots of one
+/// removal leave together, so counts are over-dispersed against Poisson;
+/// the estimating equation Σ(K − ωX) = 0 does not depend on the dispersion
+/// where K is exact, and the censored labels enter by their conditional
+/// mean at the current ω (one online EM step per label, no history kept).
+/// Prior: one generation of average exposure showing exactly the base law,
+/// so ω = (X̄ + ΣK̂)/(X̄ + ΣX) with X̄ = ΣX/G: ω = 1 without labels and the
+/// private correction grows with their number (final design §12).
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct QueueServiceStatistics {
+struct QueueRemovalCalibration {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    open: Vec<QueueTrack>,
-    /// Generations with positive depletion.
-    generations: u64,
-    traded_lots: u64,
-    depleted_lots: u64,
-    depleted_lots_squared: u128,
+    open: Vec<QueueLabelTrack>,
+    reached_generations: u64,
+    unreached_generations: u64,
+    ahead_removed_lots: f64,
+    uniform_ahead_removed_lots: f64,
 }
 
-impl QueueServiceStatistics {
+impl QueueRemovalCalibration {
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    fn close(&mut self, track: &QueueTrack, reached: bool) {
-        let depleted = if reached {
-            track.ahead_at_rest_lots
-        } else {
-            track.ahead_at_rest_lots - track.ahead_bound_lots
-        }.max(0);
-        if depleted == 0 {
+    /// ω at the matured labels; 1 without removal exposure.
+    fn odds(&self) -> f64 {
+        let labels = (self.reached_generations + self.unreached_generations) as f64;
+        let exposure = self.uniform_ahead_removed_lots;
+        if !(labels > 0.0 && exposure > 0.0) {
+            return 1.0;
+        }
+        let prior = exposure / labels;
+        let odds = (prior + self.ahead_removed_lots) / (prior + exposure);
+        if odds.is_finite() && odds > 0.0 { odds } else { 1.0 }
+    }
+
+    /// E[K | least ≤ K ≤ most] for K ~ Poisson(mean): the terms from the
+    /// largest one outward until they are below binary64 precision of it.
+    /// Where the law has no mass on the support, its least element: the
+    /// fewest removals the observation allows.
+    fn conditional_mean(mean: f64, least: i64, most: i64) -> f64 {
+        let (least, most) = (least.max(0), most.max(least.max(0)));
+        if !(mean.is_finite() && mean > 0.0) || least == most {
+            return least as f64;
+        }
+        let mode = (mean.floor() as i64).clamp(least, most);
+        let (mut mass, mut first) = (1.0, mode as f64);
+        let mut term = 1.0;
+        let mut k = mode;
+        while k < most {
+            k += 1;
+            term *= mean / k as f64;
+            if term <= f64::EPSILON { break; }
+            mass += term;
+            first += term * k as f64;
+        }
+        term = 1.0;
+        k = mode;
+        while k > least {
+            term *= k as f64 / mean;
+            k -= 1;
+            if term <= f64::EPSILON { break; }
+            mass += term;
+            first += term * k as f64;
+        }
+        first / mass
+    }
+
+    /// Mature one label: K removed ahead within [least, most] at exposure X.
+    fn close(&mut self, reached: bool, least: i64, most: i64, exposure: f64) {
+        if !(exposure.is_finite() && exposure >= 0.0) {
             return;
         }
-        let traded = track.traded_lots.clamp(0, depleted);
-        let depleted = depleted.unsigned_abs();
-        self.generations = self.generations.saturating_add(1);
-        self.traded_lots = self.traded_lots.saturating_add(traded.unsigned_abs());
-        self.depleted_lots = self.depleted_lots.saturating_add(depleted);
-        self.depleted_lots_squared = self.depleted_lots_squared
-            .saturating_add(u128::from(depleted) * u128::from(depleted));
+        let removed = Self::conditional_mean(self.odds() * exposure, least, most);
+        if reached {
+            self.reached_generations = self.reached_generations.saturating_add(1);
+        } else {
+            self.unreached_generations = self.unreached_generations.saturating_add(1);
+        }
+        self.ahead_removed_lots += removed;
+        self.uniform_ahead_removed_lots += exposure;
+    }
+
+    /// The label of a reached generation once the print that carried its
+    /// first fill is known: `before_lots` printed before that print, the
+    /// print's `print_lots`.
+    fn close_reached(&mut self, label: &ReachedLabel, before_lots: i64, print_lots: Option<i64>) {
+        // Without that print's other lots the queue ahead took V₀ lots.
+        let most = label.ahead_at_rest_lots - before_lots;
+        let (least, most) = match print_lots {
+            Some(lots) => {
+                let with_print = most - (lots - label.fill_lots).max(0);
+                // All its other lots were ahead of an order it left resting.
+                (with_print, if label.partial { with_print } else { most })
+            }
+            // The print never arrived: the queue ahead it took is unknown.
+            None => (0, most),
+        };
+        self.close(true, least, most, label.removal_exposure_lots);
     }
 
     fn observe(&mut self, before: &State, event: &Event, after: &State) {
@@ -272,8 +488,8 @@ impl QueueServiceStatistics {
             self.open.clear();
             return;
         }
-        let lot = after.config.contract.units().lot;
-        if lot <= 0 {
+        let units = *after.config.contract.units();
+        if units.lot <= 0 {
             self.open.clear();
             return;
         }
@@ -281,29 +497,75 @@ impl QueueServiceStatistics {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
             _ => &[],
         };
-        let mut reached: Vec<(u64, u64)> = Vec::new();
+        let key_of = |track: &QueueLabelTrack| mm_core::joint::control::OrderKey { id: track.order_id, generation: track.generation };
         for fact in facts {
             match fact {
                 mm_core::input::Fact::PublicTrade(trade) => {
-                    let lots = trade.normal_quantity.unwrap_or(trade.quantity) / lot;
-                    for track in &mut self.open {
+                    let lots = trade.normal_quantity.unwrap_or(trade.quantity) / units.lot;
+                    let mut index = 0;
+                    while index < self.open.len() {
+                        let track = &mut self.open[index];
+                        // The trade stream is ordered by trade id: once it
+                        // is past the fill, the print that carried it is not
+                        // coming.
+                        let passed = track.reached.as_ref().is_some_and(|label| label.native_trade_id
+                            .zip(trade.trade_ids).is_some_and(|(id, (first, _))| first > id));
+                        if passed {
+                            let track = self.open.swap_remove(index);
+                            if let Some(label) = &track.reached {
+                                self.close_reached(label, track.printed_lots, None);
+                            }
+                            continue;
+                        }
                         // The aggressor side opposite the resting order at its price.
-                        if trade.price == track.price_atoms && trade.side == -track.side {
-                            track.traded_lots = track.traded_lots.saturating_add(lots);
+                        if trade.price != track.price_atoms || trade.side != -track.side {
+                            index += 1;
+                            continue;
+                        }
+                        let carries_fill = track.reached.as_ref().is_some_and(|label| label.native_trade_id
+                            .zip(trade.trade_ids).is_some_and(|(id, (first, last))| (first..=last).contains(&id)));
+                        if carries_fill {
+                            let track = self.open.swap_remove(index);
+                            if let Some(label) = &track.reached {
+                                self.close_reached(label, track.printed_lots, Some(lots));
+                            }
+                            continue;
+                        }
+                        if track.reached.is_none() {
+                            track.printed_lots = track.printed_lots.saturating_add(lots);
                             track.last_print = trade.trade_ids.map(|range| (range, lots));
                         }
+                        index += 1;
                     }
                 }
                 mm_core::input::Fact::Fill { order_id, generation, trade } => {
-                    if let Some(track) = self.open.iter_mut().find(|track| track.order_id == *order_id
-                        && generation.is_none_or(|generation| generation == track.generation))
-                    {
-                        if let (Some(id), Some(((first, last), lots))) = (trade.native_trade_id, track.last_print)
-                            && (first..=last).contains(&id)
-                        {
-                            track.traded_lots -= lots;
+                    let Some(index) = self.open.iter().position(|track| track.order_id == *order_id
+                        && generation.is_none_or(|generation| generation == track.generation)) else { continue };
+                    if self.open[index].reached.is_some() {
+                        continue;
+                    }
+                    // The Core's queue track of the generation before this fill.
+                    let key = key_of(&self.open[index]);
+                    let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref()) else {
+                        self.open.swap_remove(index);
+                        continue;
+                    };
+                    let label = ReachedLabel {
+                        native_trade_id: trade.native_trade_id,
+                        fill_lots: trade.quantity / units.lot,
+                        ahead_at_rest_lots: queue.ahead_at_rest_lots,
+                        removal_exposure_lots: queue.removal_exposure_lots,
+                        partial: after.execution.orders.get(&key).is_some_and(|order| order.remaining_lots > 0),
+                    };
+                    let carried = self.open[index].last_print.filter(|((first, last), _)| label.native_trade_id
+                        .is_some_and(|id| (*first..=*last).contains(&id)));
+                    match carried {
+                        // The print that carried the fill is already counted.
+                        Some((_, lots)) => {
+                            let track = self.open.swap_remove(index);
+                            self.close_reached(&label, track.printed_lots - lots, Some(lots));
                         }
-                        reached.push((track.order_id, track.generation));
+                        None => self.open[index].reached = Some(label),
                     }
                 }
                 _ => {}
@@ -312,60 +574,49 @@ impl QueueServiceStatistics {
         let orders = &after.execution.orders;
         let mut index = 0;
         while index < self.open.len() {
-            let track = &self.open[index];
-            let key = mm_core::joint::control::OrderKey { id: track.order_id, generation: track.generation };
-            let belief = orders.get(&key);
-            let filled = reached.contains(&(track.order_id, track.generation))
-                || belief.is_some_and(|order| order.filled_lots > 0);
-            if filled || belief.is_none_or(|order| !order.resting) {
-                let track = self.open.swap_remove(index);
-                self.close(&track, filled);
+            let key = key_of(&self.open[index]);
+            if orders.get(&key).is_some_and(|order| order.resting) {
+                index += 1;
                 continue;
             }
-            if let Some(bound) = belief.and_then(|order| order.same_level_ahead_lots) {
-                self.open[index].ahead_bound_lots = self.open[index].ahead_bound_lots.min(bound);
+            // The generation ended. One reached by a fill whose print is
+            // still to come waits for it.
+            if self.open[index].reached.as_ref().is_some_and(|label| label.native_trade_id.is_some()) {
+                index += 1;
+                continue;
             }
-            index += 1;
+            let track = self.open.swap_remove(index);
+            match &track.reached {
+                Some(label) => self.close_reached(label, track.printed_lots, None),
+                None => {
+                    if let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref())
+                        .filter(|queue| !queue.reached)
+                    {
+                        // At least one lot was still ahead when it ended.
+                        self.close(false, 0, queue.ahead_at_rest_lots - track.printed_lots - 1, queue.removal_exposure_lots);
+                    }
+                }
+            }
         }
-        let tick = after.config.contract.units().tick;
         for (key, order) in orders.iter() {
             if order.reduce_only || !order.resting || order.filled_lots != 0
+                || order.queue_track.as_ref().is_none_or(|queue| queue.reached)
                 || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
-                || before.execution.orders.get(key).is_some_and(|prior| prior.resting)
+                || before.execution.orders.get(key).is_some_and(|prior| prior.resting && prior.queue_track.is_some())
             {
                 // Only a generation seen from its first resting state, unfilled.
                 continue;
             }
-            let Some(ahead) = order.same_level_ahead_lots else { continue };
-            self.open.push(QueueTrack {
+            self.open.push(QueueLabelTrack {
                 order_id: key.id,
                 generation: key.generation,
                 side: order.side,
-                price_atoms: order.price_ticks.saturating_mul(tick),
-                ahead_at_rest_lots: ahead,
-                ahead_bound_lots: ahead,
-                traded_lots: 0,
+                price_atoms: order.price_ticks.saturating_mul(units.tick),
+                printed_lots: 0,
                 last_print: None,
+                reached: None,
             });
         }
-    }
-
-    /// The point trade share ΣT/ΣD and a Hoeffding enclosure of the
-    /// depletion-weighted mean of the per-generation shares T_i/D_i, at the
-    /// touch laws' anytime threshold. Unknown without depleted queue ahead.
-    fn law(&self) -> Result<(Option<f64>, Interval)> {
-        if self.depleted_lots == 0 {
-            return Ok((None, Interval::new(0.0, 1.0)?));
-        }
-        let depleted = Interval::from_integer(i128::from(self.depleted_lots));
-        let share = Interval::from_integer(i128::from(self.traded_lots)).div_positive(depleted)?.probability()?;
-        let point = self.traded_lots as f64 / self.depleted_lots as f64;
-        let concentration = Interval::from_integer(i128::try_from(self.depleted_lots_squared)
-            .map_err(|_| "queue depletion moment overflow")?)
-            .div_positive(depleted.mul(depleted)?)?;
-        let margin = touch_log_threshold(self.generations)?.mul(concentration)?.scale(0.5)?.sqrt()?.upper;
-        let enclosure = share.add(Interval::new(-margin, margin)?)?.probability()?;
-        Ok((Some(point.clamp(enclosure.lower, enclosure.upper)), enclosure))
     }
 }
 
@@ -513,9 +764,13 @@ struct ExecutionStatistics {
     markouts_awaiting_fee: BTreeMap<u64, Vec<(MarkoutSeries, f64)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     markout_fee_capacity_omissions: Option<u64>,
-    /// Trade share of queue-ahead depletion of own resting generations.
-    #[serde(default, skip_serializing_if = "QueueServiceStatistics::is_empty")]
-    queue_service: QueueServiceStatistics,
+    /// Written by releases that estimated a scalar trade share of queue
+    /// depletion; read and dropped so their checkpoints still load.
+    #[serde(default, skip_serializing, rename = "queue_service")]
+    _queue_service: serde::de::IgnoredAny,
+    /// Private calibration of the removal allocation ahead of own orders.
+    #[serde(default, skip_serializing_if = "QueueRemovalCalibration::is_empty")]
+    queue_removal: QueueRemovalCalibration,
 }
 
 /// Diagnostic projection of existing schedule outcomes. The ledger supplies
@@ -882,14 +1137,31 @@ impl ExecutionStatistics {
         }
     }
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
-        let (service_fraction_point, service_fraction) = self.queue_service.law()?;
+        // The public base law needs displayed exposure on both sides; until
+        // then the queue ahead has no removal law (Unknown, never a default).
+        let removal = &market.level_removal;
+        let queue_removal = removal.lot_seconds.iter().all(|exposure| exposure.is_finite() && *exposure > 0.0).then(|| {
+            mm_core::control::model::QueueRemovalLaw {
+                per_lot_second: [0, 1].map(|side| (removal.removed_lots[side] / removal.lot_seconds[side]).max(0.0)),
+                ahead_odds: self.queue_removal.odds(),
+                evidence: mm_core::control::model::QueueRemovalEvidence {
+                    removed_lots: removal.removed_lots,
+                    lot_seconds: removal.lot_seconds,
+                    reached_generations: self.queue_removal.reached_generations,
+                    unreached_generations: self.queue_removal.unreached_generations,
+                    ahead_removed_lots: self.queue_removal.ahead_removed_lots,
+                    uniform_ahead_removed_lots: self.queue_removal.uniform_ahead_removed_lots,
+                },
+            }
+        });
         let exposure = market.touch_exposure_seconds;
         if !exposure.is_finite() || exposure <= 0.0 {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            service_fraction,
-            service_fraction_point,
+            service_fraction: None,
+            service_fraction_point: None,
+            queue_removal,
             touch_shift_rates: [
                 touch_rate(market.touch_shifts[0], exposure)?,
                 touch_rate(market.touch_shifts[1], exposure)?,
@@ -912,13 +1184,7 @@ impl ExecutionStatistics {
                 touch_exposure_seconds: exposure,
                 tracked_orders: self.tracked_orders,
                 through,
-                queue_service: (self.queue_service.generations > 0).then_some(
-                    mm_core::control::model::QueueServiceEvidence {
-                        generations: self.queue_service.generations,
-                        traded_lots: self.queue_service.traded_lots,
-                        depleted_lots: self.queue_service.depleted_lots,
-                    },
-                ),
+                queue_service: None,
             },
         })
     }
@@ -2638,7 +2904,7 @@ impl LearnerState {
         for record in &records {
             execution.consume(record, after);
         }
-        execution.queue_service.observe(before, event, after);
+        execution.queue_removal.observe(before, event, after);
         execution.settle_markout_fees(before, after);
         if let Some(request) = self.continuation_refresh.as_mut() {
             let applies = if let Some(snapshot) = after.control.as_ref()
@@ -3184,8 +3450,8 @@ impl ControlSolver {
                     // spends the coverage over all counts at once), so an
                     // earlier law stays a valid enclosure and a refreshed one
                     // only tightens it. The command law (rejection, timing)
-                    // and the queue service share change only with own
-                    // orders and are taken at once;
+                    // and the private odds of the queue removal law change
+                    // only with own orders and are taken at once;
                     // the touch laws, which move with every ticker, are
                     // re-estimated at the public publication cadence of
                     // `public_learner::cadence_due` in touch shifts.
@@ -3194,8 +3460,9 @@ impl ControlSolver {
                         execution.same_execution_parameters(prior)
                             || (execution.post_rejection == prior.post_rejection
                                 && execution.confirmation_latency == prior.confirmation_latency
-                                && execution.service_fraction == prior.service_fraction
-                                && execution.service_fraction_point == prior.service_fraction_point
+                                && execution.queue_removal.is_some() == prior.queue_removal.is_some()
+                                && execution.queue_removal.as_ref().map(|law| law.ahead_odds)
+                                    == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
                                 && !super::public_learner::cadence_due(
                                     execution.evidence.touch_shifts.iter().sum(),
                                     prior.evidence.touch_shifts.iter().sum(),

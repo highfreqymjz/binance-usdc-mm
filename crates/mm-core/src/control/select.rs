@@ -626,6 +626,16 @@ fn reserve_candidate_batch(
         .map_err(|_| "candidate vector allocation failed".into())
 }
 
+/// The others' displayed lots at a price: the covered level without the own
+/// confirmed quantity resting there. None where the depth is not covered.
+fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64) -> Option<i64> {
+    let price_atoms = price.checked_mul(inputs.tick_atoms)?;
+    let level = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)?;
+    let own: i64 = inputs.orders.iter().filter(|order| order.resting && order.side == side && order.price_ticks == price)
+        .map(|order| order.remaining_lots).sum();
+    Some((level - own).max(0))
+}
+
 // Only reuse entry depth within a single immutable order-book cut.
 fn command_transition_with_depth(
     inputs: &ControlInputs<'_>, candidate: &Candidate, last_depth: &mut Option<((i8, i64), Interval)>,
@@ -645,6 +655,9 @@ fn command_transition_with_depth(
         Ok(KernelOrder {
             key, side, price_ticks: price, remaining_lots: lots, total_lots: lots,
             ahead_lots,
+            // A new generation joins the back of its level: the others'
+            // displayed lots there are ahead of it (final design §6).
+            ahead_point: others_depth_lots(inputs, side, price).map(super::execution::QueueMoments::point),
             resting_age: RestingAge::Entry,
         })
     };
@@ -977,13 +990,13 @@ impl Life {
     }
 }
 
-/// An own order in the live step: side, price and point queue ahead (lots),
-/// `(ρ·A).max(A_lower)` over the queue belief A as in `point_fill_law`.
+/// An own order in the live step: side, price and the law of the external
+/// lots ahead of it at the cut, by its factorial moments (final design §6).
 #[derive(Debug, Clone, Copy)]
 struct ScanOrder {
     side: i8,
     price: i64,
-    queue: f64,
+    queue: super::execution::QueueMoments,
 }
 
 /// One order present in a branch of a live row, with its remaining lots and
@@ -1055,7 +1068,9 @@ struct LiveScan<'a> {
     request_weight: f64,
     capital_weight: f64,
     remaining: f64,
-    tails: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[f64]>>>,
+    /// The released law of the queue ahead leaving without a trade.
+    removal: Option<&'a super::model::QueueRemovalLaw>,
+    tails: std::cell::RefCell<std::collections::HashMap<(usize, [u64; 3]), std::rc::Rc<[f64]>>>,
     capital: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
 }
 
@@ -1064,25 +1079,40 @@ struct LiveScan<'a> {
 type RowCache = std::collections::HashMap<(usize, i64, bool), Vec<f64>>;
 
 impl LiveScan<'_> {
-    fn point_queue(share: Option<f64>, ahead: Interval) -> Result<f64> {
-        let share = share.ok_or("Unknown: no point queue service share")?;
-        Ok((share * ahead.upper).max(ahead.lower))
+    /// The queue ahead of `order` `seconds` after the cut, as whole-lot
+    /// atoms: every lot ahead at the cut has left without a trade by then
+    /// with probability 1 − e^{−κt}, κ the released rate of the order's side
+    /// (final design §6: removals first, then the service of the event).
+    fn queue_at(&self, order: &ScanOrder, seconds: f64) -> Result<super::execution::QueueMoments> {
+        let removal = self.removal.ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
+        let survival = (-removal.ahead_rate(order.side) * seconds).exp();
+        if !(survival.is_finite() && seconds >= 0.0) {
+            return Err("Unknown: queue removal over the row is not finite".into());
+        }
+        Ok(order.queue.thinned(survival))
     }
 
-    /// T_k = P(S ≥ ⌈a + k⌉) for k = 0..=lots (at least) on `channel`
-    /// (T_0 = 1), shared by every action and quantity of the decision.
-    fn tails(&self, channel: usize, queue: f64, lots: i64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<[f64]>> {
+    /// T_k = P(S ≥ A_t + k) for k = 0..=lots (at least) on `channel`
+    /// (T_0 = 1), A_t the order's queue ahead `seconds` after the cut:
+    /// shared by every action and quantity of the decision.
+    fn tails(&self, channel: usize, order: &ScanOrder, seconds: f64, lots: i64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<[f64]>> {
         let lots = usize::try_from(lots).map_err(|_| "negative point service quantity")?;
-        let key = (channel, queue.to_bits());
+        let queue = self.queue_at(order, seconds)?;
+        let key = (channel, queue.factorial.map(f64::to_bits));
         if let Some(tails) = self.tails.borrow().get(&key).filter(|tails| tails.len() > lots) {
             return Ok(std::rc::Rc::clone(tails));
         }
-        work.charge(lots + 1)?;
+        work.charge(lots.saturating_mul(4).saturating_add(1))?;
         reserve_solver_items::<f64>(work, lots + 1)?;
+        let atoms = queue.atoms();
         let mut tails = Vec::with_capacity(lots + 1);
         tails.push(1.0);
         for k in 1..=lots {
-            tails.push(self.review.point_service_tail(channel, queue + k as f64)?);
+            let mut tail = 0.0;
+            for &(ahead, weight) in atoms.iter().filter(|atom| atom.1 > 0.0) {
+                tail += weight * self.review.point_service_tail(channel, ahead.saturating_add(k as i64))?;
+            }
+            tails.push(tail.clamp(0.0, 1.0));
         }
         let tails: std::rc::Rc<[f64]> = tails.into();
         self.tails.borrow_mut().insert(key, std::rc::Rc::clone(&tails));
@@ -1144,16 +1174,6 @@ impl LiveScan<'_> {
         if side > 0 { price >= bid } else { price <= ask }
     }
 
-    /// The integer served volume ahead of an order: lot j of the order fills
-    /// once the served volume reaches ⌈a⌉ + j, a the point queue ahead.
-    fn ahead_lots(queue: f64) -> Result<i64> {
-        let ahead = queue.ceil();
-        if !(ahead.is_finite() && ahead >= 0.0 && ahead < (i64::MAX / 4) as f64) {
-            return Err("Unknown: queue position outside the queue service law".into());
-        }
-        Ok(ahead as i64)
-    }
-
     /// E[T_serving(x − S); S < x] = Σ_{k<x} P(S = k) P(S' ≥ x − k): a lot at
     /// position x that the live row's aggregate S on `live` does not fill,
     /// served by one aggregate on `serving` afterwards.
@@ -1167,7 +1187,7 @@ impl LiveScan<'_> {
             work.charge(more)?;
             reserve_solver_items::<f64>(work, more.saturating_mul(3))?;
             while series.len() < needed {
-                series.push(self.review.point_service_tail(serving, (series.len() + 1) as f64)?);
+                series.push(self.review.point_service_tail(serving, series.len() + 1)?);
             }
         }
         work.charge(pmf.work())?;
@@ -1202,8 +1222,9 @@ impl LiveScan<'_> {
     ///             − ν_c Δc_j D_j] − ν_r (1 − N_ℓ − W_ℓ),
     ///   cancel(ℓ) = −ν_r (1 − N_ℓ),
     /// with e = s u (M + ΔM_row − p) − f u p the edge at the row's Mark,
-    /// (W, C, F, D)_j the continuation at lot j's position after the row
-    /// (its expectation over S when the row serves the order), N_j the
+    /// (W, C, F, D)_j the continuation at lot j's position after the row,
+    /// in expectation over the queue ahead at the row's time (the Gauss
+    /// atoms of `queue_at`) and over S when the row serves the order, N_j the
     /// probability that the row itself fills lot j, Δc_j lot j's margin and
     /// t_j = t − τ_row − F_j/W_j its conditional mean fill time: exact for V
     /// affine in time over the fill times. An order behind its touch after
@@ -1217,9 +1238,9 @@ impl LiveScan<'_> {
         let width = usize::try_from(present.width).map_err(|_| "negative remainder quantity")?;
         work.charge(width.saturating_add(1))?;
         reserve_solver_items::<f64>(work, width.saturating_add(1))?;
-        let ScanOrder { side, price, queue } = present.order;
+        let ScanOrder { side, price, .. } = present.order;
         let filled_now = match served {
-            Some(channel) => Some(self.tails(channel, queue, present.width, work)?),
+            Some(channel) => Some(self.tails(channel, &present.order, row.elapsed_seconds, present.width, work)?),
             None => None,
         };
         let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j]);
@@ -1236,7 +1257,12 @@ impl LiveScan<'_> {
                 .ok_or("Unknown: the queue continuation lacks the serving channel of this row")?)),
             None => None,
         };
-        let ahead = Self::ahead_lots(queue)?;
+        let atoms = self.queue_at(&present.order, row.elapsed_seconds)?.atoms();
+        let deepest = atoms.iter().filter(|atom| atom.1 > 0.0).map(|atom| atom.0).max().unwrap_or(0)
+            .saturating_add(present.width);
+        if !table.covers(deepest) {
+            return Err("Unknown: queue position beyond the published queue continuation".into());
+        }
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
         let later = self.remaining - row.elapsed_seconds;
@@ -1245,17 +1271,24 @@ impl LiveScan<'_> {
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
         for j in 1..=width {
-            let x = ahead + j as i64;
-            let (fill, mark, seconds, rest) = match &series {
-                Some((channel, series)) => {
-                    let pmf = &self.pmfs[*channel];
-                    work.charge(pmf.work().saturating_mul(4))?;
-                    let [w, c, f, d] = *series;
-                    (pmf.convolve(w, x, x - 1)?, pmf.convolve(c, x, x - 1)?,
-                        pmf.convolve(f, x, x - 1)?, pmf.convolve(d, x, x - 1)?)
-                }
-                None => table.at(x),
-            };
+            let (mut fill, mut mark, mut seconds, mut rest) = (0.0, 0.0, 0.0, 0.0);
+            for &(ahead, weight) in atoms.iter().filter(|atom| atom.1 > 0.0) {
+                let x = ahead + j as i64;
+                let at = match &series {
+                    Some((channel, series)) => {
+                        let pmf = &self.pmfs[*channel];
+                        work.charge(pmf.work().saturating_mul(4))?;
+                        let [w, c, f, d] = *series;
+                        (pmf.convolve(w, x, x - 1)?, pmf.convolve(c, x, x - 1)?,
+                            pmf.convolve(f, x, x - 1)?, pmf.convolve(d, x, x - 1)?)
+                    }
+                    None => table.at(x),
+                };
+                fill += weight * at.0;
+                mark += weight * at.1;
+                seconds += weight * at.2;
+                rest += weight * at.3;
+            }
             if fill > 0.0 {
                 // Binary64 guard: the conditional mean fill time lies in the
                 // continuation's duration.
@@ -1295,41 +1328,45 @@ impl LiveScan<'_> {
         let width = usize::try_from(present.width).map_err(|_| "negative remainder quantity")?;
         work.charge(width.saturating_add(1))?;
         reserve_solver_items::<f64>(work, width.saturating_mul(3).saturating_add(3))?;
-        let ScanOrder { side, price, queue } = present.order;
+        let ScanOrder { side, price, .. } = present.order;
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
         let filled_now = match served {
-            Some(channel) => Some(self.tails(channel, queue, present.width, work)?),
+            Some(channel) => Some(self.tails(channel, &present.order, row.elapsed_seconds, present.width, work)?),
             None => None,
         };
         let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j]);
         let mut served_tails = vec![0.0; width + 1];
         let mut markout = vec![0.0; width + 1];
         if Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks) {
-            // (channel, Σ π' S, Σ π' S ΔM') over the serving rows.
-            let mut channels: Vec<(usize, f64, f64)> = Vec::new();
+            // Each serving row at its command survival S. A queue the live
+            // row did not serve keeps losing lots until the serving row's
+            // trade; one it served is taken at the live row's time (the
+            // removals after it are left out: fewer fills, never more).
+            let atoms = self.queue_at(&present.order, row.elapsed_seconds)?.atoms();
             for serving in &self.serving[usize::from(side > 0)] {
                 let weight = serving.probability * self.survival(present.life, row.elapsed_seconds, serving.elapsed_seconds)?;
                 if weight == 0.0 { continue; }
-                match channels.iter_mut().find(|entry| entry.0 == serving.channel) {
-                    Some(entry) => {
-                        entry.1 += weight;
-                        entry.2 += weight * serving.mark_change_ticks;
-                    }
-                    None => channels.push((serving.channel, weight, weight * serving.mark_change_ticks)),
-                }
-            }
-            let ahead = Self::ahead_lots(queue)?;
-            for (channel, weight, mark) in channels {
-                let tails = if served.is_none() { Some(self.tails(channel, queue, present.width, work)?) } else { None };
+                let tails = match served {
+                    None => Some(self.tails(
+                        serving.channel, &present.order, row.elapsed_seconds + serving.elapsed_seconds, present.width, work,
+                    )?),
+                    Some(_) => None,
+                };
                 for j in 1..=width {
                     let tail = match (&tails, served) {
                         (Some(tails), _) => tails[j],
-                        (None, Some(live)) => self.tail_after_service(live, channel, ahead + j as i64, work)?,
+                        (None, Some(live)) => {
+                            let mut tail = 0.0;
+                            for &(ahead, share) in atoms.iter().filter(|atom| atom.1 > 0.0) {
+                                tail += share * self.tail_after_service(live, serving.channel, ahead + j as i64, work)?;
+                            }
+                            tail
+                        }
                         (None, None) => return Err("in-flight remainder lost its service".into()),
                     };
                     served_tails[j] += weight * tail;
-                    markout[j] += mark * tail;
+                    markout[j] += weight * serving.mark_change_ticks * tail;
                 }
             }
         }
@@ -1403,7 +1440,7 @@ impl LiveScan<'_> {
         };
         let filled = present[index];
         let side = i64::from(filled.order.side);
-        let tails = self.tails(channel, filled.order.queue, filled.lots, work)?;
+        let tails = self.tails(channel, &filled.order, row.elapsed_seconds, filled.lots, work)?;
         let u = self.money_per_lot_tick;
         let edge = f64::from(filled.order.side) * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - filled.order.price as f64)
             - self.maker_fee_rate * u * filled.order.price as f64;
@@ -1500,7 +1537,7 @@ impl LiveScan<'_> {
                     continue;
                 }
                 let weight = row.probability * self.alive(life, row.elapsed_seconds)?;
-                let tails = self.tails(channel, order.queue, quantity, work)?;
+                let tails = self.tails(channel, &order, row.elapsed_seconds, quantity, work)?;
                 fill += weight * tails[1];
                 for k in 1..=quantity as usize {
                     lots += weight * tails[k];
@@ -1652,10 +1689,6 @@ fn score_live_candidates(
     } else {
         Some(std::sync::Arc::clone(&published))
     };
-    // The trade share of the queue ahead has a point only from own resting
-    // generations; without one no queue position has a point (K8: the
-    // missing base law is reported, not made from the [0, 1] enclosure).
-    let share = model.execution.service_fraction_point;
     let resting: Vec<&OrderBelief> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
     let resting_lots: i64 = resting.iter().map(|order| order.remaining_lots).sum();
     // The inventories any action can reach through the step and the
@@ -1676,6 +1709,7 @@ fn score_live_candidates(
         values: strip,
         latency: model.execution.confirmation_latency.as_ref(),
         rejection: kernel::point_post_rejection(&model.execution),
+        removal: model.execution.queue_removal.as_ref(),
         contract: inputs.contract,
         touch: inputs.touch.clone(),
         inventory: lots,
@@ -1689,26 +1723,21 @@ fn score_live_candidates(
         capital: Default::default(),
     };
     let expected_seconds: f64 = scan.rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
-    // The resting orders at their real queue positions (`queue_ahead_lots`,
-    // capped by the running same-level bound).
+    // The resting orders at their queue beliefs (final design §6): the
+    // distribution the Core conditioned on the committed prints, removals
+    // and fills. A resting order without one has no queue law.
     let mut orders = Vec::with_capacity(resting.len());
     for order in &resting {
-        let level = order.same_level_ahead_lots.map(|lots| lots.max(0) as f64);
-        let ahead = match (order.queue_ahead_lots, level) {
-            (Some(ahead), Some(level)) => Interval::new(ahead.lower.clamp(0.0, level), ahead.upper.clamp(0.0, level))?,
-            (Some(ahead), None) => ahead,
-            (None, Some(level)) => Interval::new(0.0, level)?,
-            (None, None) => return Err("Unknown: resting order has no queue position".into()),
-        };
-        orders.push((*order, ScanOrder { side: order.side, price: order.price_ticks, queue: LiveScan::point_queue(share, ahead)? }));
+        let belief = order.queue_ahead.as_ref().ok_or("Unknown: resting order has no queue belief")?;
+        orders.push((*order, ScanOrder { side: order.side, price: order.price_ticks, queue: belief.moments() }));
     }
     let other_than = |order_id: u64| orders.iter().find(|(order, _)| order.order_id != order_id)
         .map(|(order, scan)| (*scan, order.remaining_lots));
-    let entry_queue = |side: i8, price: i64| -> Result<f64> {
-        let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
-        let ahead = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)
-            .ok_or("Unknown: candidate price has no queue coverage")?;
-        LiveScan::point_queue(share, Interval::new(0.0, Interval::from_integer(i128::from(ahead)).upper)?)
+    // A new generation joins the back of its level: the others' displayed
+    // lots there are ahead of it.
+    let entry_queue = |side: i8, price: i64| -> Result<super::execution::QueueMoments> {
+        others_depth_lots(inputs, side, price).map(super::execution::QueueMoments::point)
+            .ok_or_else(|| "Unknown: candidate price has no queue coverage".into())
     };
 
     // Baseline: Keep what rests, or Wait.

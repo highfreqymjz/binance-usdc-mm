@@ -2931,7 +2931,21 @@ impl State {
             // from this review's point service law and the queue continuation
             // solved on it here (#407 K6/K7). Without one it values no resting
             // remainder and reports that as Unknown.
-            let queue_law = match reference_review.as_ref().map(|review| review.queue_service_law(&mut work)) {
+            // The continuation covers the queue positions an order at the
+            // touch can have: the displayed lots of the best level of each
+            // side, or of the next one (the touch after it recedes), and
+            // the largest own order behind them. Without a released removal
+            // law no remainder has a continuation (final design §12: a
+            // missing base law is reported, not replaced).
+            let own_lots = model.support.maximum_order_lots;
+            let lot = self.config.contract.units().lot;
+            let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
+                .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
+            let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
+            let queue_law = match reference_review.as_ref().map(|review| match model.execution.queue_removal.as_ref() {
+                Some(removal) => review.queue_service_law(removal, own_lots, position_limits, &mut work),
+                None => Err("no released law of the queue ahead leaving without a trade".into()),
+            }) {
                 Some(Ok(law)) => Some(std::sync::Arc::new(law)),
                 Some(Err(reason)) if crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
                 Some(Err(reason)) => {
@@ -3554,8 +3568,12 @@ impl State {
                 reduce_only: managed.reduce_only,
             });
         }
+        // The privately calibrated odds of the removal allocation; the
+        // uniform base allocation without a released law (final design §6).
+        let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
+            .map_or(1.0, |law| law.ahead_odds);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, now_ns)?;
+            .condition(facts, &self.book, units.tick, units.lot, now_ns, removal_odds)?;
         self.execution_inputs = Some(ExecutionInputs {
             orders: self.orders.clone(),
             book: self.book.clone(),
@@ -6856,9 +6874,20 @@ impl State {
                     self.public_trade_bridge.record(self.sequence, trade);
                 }
                 self.last_public_trade = Some(trade.clone());
+                // Its ordinary lots serve the same-price queue ahead of an
+                // own resting order (final design §6); the depth update
+                // that reflects them is matched by quantity, not served twice.
+                {
+                    let units = *self.config.contract.units();
+                    if trade.price % units.tick == 0 {
+                        self.execution.observe_trade(
+                            trade.side, trade.price / units.tick,
+                            trade.normal_quantity.unwrap_or(trade.quantity) / units.lot,
+                        );
+                    }
+                }
                 // The aggregate trade is an observed public event of the
-                // installed market law. The same trade may already be
-                // reflected in the public depth used for the queue range.
+                // installed market law.
                 if let (Some(model), Some(market)) = (self.model.clone(), self.market.as_mut())
                     && self.model_unavailable.is_none()
                 {
