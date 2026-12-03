@@ -26,7 +26,7 @@ pub enum MarkClock {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(from = "MarkVariationRecord")]
+#[serde(deny_unknown_fields)]
 pub struct MarkVariation {
     pub clock: MarkClock,
     /// Uncovered probability conditional on each supported review branch.
@@ -40,37 +40,6 @@ pub struct MarkVariation {
     /// expected change is bounded by its second moment alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_ticks_per_second: Option<Interval>,
-}
-
-/// The serialized form of `MarkVariation`. Snapshots published before the
-/// conditional price response (#407 K1) also carried the unconditional
-/// 1/10/60/300 s trade markouts and the point drift; those values are read
-/// and dropped.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MarkVariationRecord {
-    clock: MarkClock,
-    uncovered_mass: Interval,
-    uncovered_review_ticks_squared: Option<Interval>,
-    #[serde(default)]
-    drift_ticks_per_second: Option<Interval>,
-    #[serde(default, rename = "fill_markout_ticks")]
-    _fill_markout_ticks: serde::de::IgnoredAny,
-    #[serde(default, rename = "drift_point_ticks_per_second")]
-    _drift_point_ticks_per_second: serde::de::IgnoredAny,
-    #[serde(default, rename = "fill_markout_point_ticks")]
-    _fill_markout_point_ticks: serde::de::IgnoredAny,
-}
-
-impl From<MarkVariationRecord> for MarkVariation {
-    fn from(record: MarkVariationRecord) -> Self {
-        Self {
-            clock: record.clock,
-            uncovered_mass: record.uncovered_mass,
-            uncovered_review_ticks_squared: record.uncovered_review_ticks_squared,
-            drift_ticks_per_second: record.drift_ticks_per_second,
-        }
-    }
 }
 
 /// Qualification of the Mark variation law over all relevant review
@@ -107,6 +76,7 @@ impl OfficialMarkRiskEvidence {
             if response.market_parameters_sha256 != market_sha256
                 || response.maximum_seconds < self.operating_end_ns.saturating_sub(self.valid_from_ns) as f64 / 1e9
             {
+                // Every review of the continuation ends by its operating end.
                 return Err("Unknown: conditional price response does not cover this market or operating horizon".into());
             }
         }

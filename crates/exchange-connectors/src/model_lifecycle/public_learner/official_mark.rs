@@ -401,12 +401,13 @@ pub(in crate::model_lifecycle) struct Learning {
     #[serde(default)]
     drift_sample: [f64; RESPONSES],
     /// Conditional event marks of the public aggressive trades (#407 K1).
-    #[serde(default)]
     trade_impacts: TradeImpacts,
-    /// Checkpoints written before the conditional price response carried
-    /// the unconditional 1/10/60/300 s trade markouts: read and dropped.
-    #[serde(default, skip_serializing, rename = "trade_markouts")]
-    _trade_markouts: serde::de::IgnoredAny,
+    /// The last qualified Official Mark receipt as the start of a response
+    /// interval, and the intervals completed. Transient.
+    #[serde(skip)]
+    response_anchor: Option<ResponseAnchor>,
+    #[serde(skip)]
+    response_intervals: std::collections::VecDeque<ResponseInterval>,
     last_missing: Option<String>,
 }
 
@@ -435,6 +436,11 @@ pub(in crate::model_lifecycle) struct Learning {
 /// E[g | aggressor, category]. A quantity outside every category has no
 /// class and contributes nothing.
 ///
+/// Prospective error. Before a J joins its category's sums it is compared
+/// with the category's mean so far (the forecast the law would have made of
+/// it): (m, Σ e, Σ e²) of e = J − mean are kept beside the sums. The first J
+/// of a category has no forecast and is not scored.
+///
 /// A trade whose successor is not observed on the same run (a coverage
 /// break, a model change) has no J and contributes nothing. The sums restart
 /// when the market observation basis (channels, mark scales, decays) changes.
@@ -446,9 +452,36 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     #[serde(skip)]
     open: Option<OpenTrade>,
     market_basis_sha256: Option<String>,
-    /// [aggressor sell, aggressor buy][mark category] = (n, Σ g, Σ J, Σ J²),
-    /// J in ticks; categories are the law's bins in order, then its tail.
-    sums: [Vec<[f64; 4]>; 2],
+    /// [aggressor sell, aggressor buy][mark category] =
+    /// (n, Σ g, Σ J, Σ J², m, Σ e, Σ e²), J and e in ticks; categories are
+    /// the law's bins in order, then its tail.
+    sums: [Vec<[f64; 7]>; 2],
+}
+
+/// One covered interval between two consecutive Official Mark receipts, for
+/// the prospective score of the memory response (`ResponseScore`): the
+/// Hawkes memory and the external touch mid at its start, the realized mid
+/// change over it. Held in memory only, the most recent
+/// `PublicLearning::minimum_records` of them (the cadence bound of the
+/// Official Mark laws); the Learner thread scores each once.
+#[derive(Clone)]
+pub(in crate::model_lifecycle) struct ResponseInterval {
+    pub start_sequence: u64,
+    pub end_sequence: u64,
+    pub seconds: f64,
+    pub memory: Vec<Vec<f64>>,
+    pub change_ticks: f64,
+}
+
+#[derive(Clone)]
+struct ResponseAnchor {
+    sequence: u64,
+    receive_ns: u64,
+    epoch: u64,
+    connection: Option<u32>,
+    market_basis_sha256: String,
+    memory: Vec<Vec<f64>>,
+    doubled_mid_ticks: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -503,10 +536,18 @@ impl TradeImpacts {
             let jump = (current.doubled_mid_ticks - previous.doubled_mid_ticks) as f64 / 2.0;
             let sums = &mut self.sums[previous.side];
             if sums.len() <= category {
-                sums.resize(category + 1, [0.0; 4]);
+                sums.resize(category + 1, [0.0; 7]);
             }
             let sum = &mut sums[category];
-            let next = [sum[0] + 1.0, sum[1] + previous.strength, sum[2] + jump, sum[3] + jump * jump];
+            // Score the forecast this J had before it enters the mean.
+            let scored = if sum[0] >= 1.0 {
+                let error = jump - sum[2] / sum[0];
+                [sum[4] + 1.0, sum[5] + error, sum[6] + error * error]
+            } else {
+                [sum[4], sum[5], sum[6]]
+            };
+            let next = [sum[0] + 1.0, sum[1] + previous.strength, sum[2] + jump, sum[3] + jump * jump,
+                scored[0], scored[1], scored[2]];
             if next.iter().all(|value| value.is_finite()) {
                 *sum = next;
             }
@@ -531,11 +572,11 @@ impl TradeImpacts {
             categories.push((marks.tail_start, marks.bins.len()));
         }
         categories.sort_unstable();
-        let mut total = [0.0; 4];
-        let mut classes: Vec<(i64, [f64; 4])> = Vec::new();
+        let mut total = [0.0; 7];
+        let mut classes: Vec<(i64, [f64; 7])> = Vec::new();
         let mut leading = None;
         for (lower, index) in categories {
-            let sum = sums.get(index).copied().unwrap_or([0.0; 4]);
+            let sum = sums.get(index).copied().unwrap_or([0.0; 7]);
             for (total, value) in total.iter_mut().zip(sum) {
                 *total += value;
             }
@@ -549,7 +590,7 @@ impl TradeImpacts {
                 leading.get_or_insert(lower);
             }
         }
-        let [n, strength, jump, squared] = total;
+        let [n, strength, jump, squared, ..] = total;
         (n >= 1.0 && !classes.is_empty()).then(|| (
             mm_core::joint::response::EventImpact {
                 events: n as u64,
@@ -557,8 +598,14 @@ impl TradeImpacts {
                 jump_ticks: jump / n,
                 jump_ticks_squared: squared / n,
             },
-            classes.into_iter().map(|(lower_lots, [n, strength, jump, _])| mm_core::joint::response::QuantityImpact {
-                lower_lots, events: n as u64, excitation_strength: strength / n, jump_ticks: jump / n,
+            classes.into_iter().map(|(lower_lots, [n, strength, jump, squared, scored, error, error_squared])| {
+                mm_core::joint::response::QuantityImpact {
+                    lower_lots, events: n as u64, excitation_strength: strength / n, jump_ticks: jump / n,
+                    jump_ticks_squared: squared / n,
+                    forecast_events: scored as u64,
+                    forecast_error_ticks: if scored > 0.0 { error / scored } else { 0.0 },
+                    forecast_error_ticks_squared: if scored > 0.0 { error_squared / scored } else { 0.0 },
+                }
             }).collect(),
         ))
     }
@@ -737,6 +784,7 @@ impl Learning {
         if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
             return;
         }
+        self.response_anchor = None;
         if let Some(previous) = self.previous.take() {
             self.coverage_breaks = self.coverage_breaks.saturating_add(1);
             if let Some(frozen) = &mut self.frozen
@@ -770,6 +818,50 @@ impl Learning {
 
     pub(in crate::model_lifecycle) fn trade_impacts(&self) -> &TradeImpacts {
         &self.trade_impacts
+    }
+
+    pub(in crate::model_lifecycle) fn response_intervals(&self) -> impl Iterator<Item = &ResponseInterval> {
+        self.response_intervals.iter()
+    }
+
+    /// A qualified Official Mark receipt closes the response interval its
+    /// predecessor opened (same connection run and observation basis, within
+    /// the covered age) and opens the next. A receipt whose memory or touch
+    /// is unavailable opens none.
+    fn observe_response_interval(&mut self, batch: &LearningReceipt<'_>, current: &Observation, policy: &PublicLearning) {
+        let state = batch.applied_state;
+        let anchor = (|| -> Result<ResponseAnchor> {
+            let model = state.model.as_ref().ok_or("no installed model")?;
+            let market = state.market.as_ref().filter(|market| market.degraded.is_none())
+                .ok_or("market coordinates unavailable")?;
+            let mut memory = market.memory.clone();
+            memory.advance(&model.market.parameters,
+                mm_core::control::model::model_time(model.market.time_origin_ns, current.receive_ns)?)?;
+            let touch = state.external_touch()?;
+            Ok(ResponseAnchor {
+                sequence: batch.record_sequence, receive_ns: current.receive_ns,
+                epoch: current.epoch, connection: current.connection,
+                market_basis_sha256: current.market_basis_sha256.clone(), memory: memory.h,
+                doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
+            })
+        })().ok();
+        if let (Some(start), Some(end)) = (&self.response_anchor, &anchor)
+            && start.epoch == end.epoch && start.connection == end.connection
+            && start.market_basis_sha256 == end.market_basis_sha256
+            && let Some(duration) = end.receive_ns.checked_sub(start.receive_ns)
+                .filter(|&ns| ns > 0 && ns <= policy.maximum_market_age_ns)
+        {
+            let capacity = usize::try_from(policy.minimum_records).unwrap_or(usize::MAX).max(1);
+            while self.response_intervals.len() >= capacity {
+                self.response_intervals.pop_front();
+            }
+            self.response_intervals.push_back(ResponseInterval {
+                start_sequence: start.sequence, end_sequence: end.sequence,
+                seconds: duration as f64 / 1e9, memory: start.memory.clone(),
+                change_ticks: (end.doubled_mid_ticks - start.doubled_mid_ticks) as f64 / 2.0,
+            });
+        }
+        self.response_anchor = anchor;
     }
 
     pub(super) fn expire_preceding_receipt(&mut self, sequence: u64, receive_ns: u64, maximum_age_ns: u64) {
@@ -849,6 +941,9 @@ impl Learning {
                 receive_ns: mark.receive_ns, price_atoms: mark.price_atoms, residual: mark.residual,
                 epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
+        if let Ok(current) = &qualified {
+            self.observe_response_interval(batch, current, policy);
+        }
         let current = match qualified {
             Ok(current) => current,
             Err(reason) => {
