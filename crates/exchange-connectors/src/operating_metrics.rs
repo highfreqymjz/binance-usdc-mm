@@ -293,6 +293,11 @@ struct Totals {
     /// return: the attribution of a window with either is not checked.
     unpriced_closed_lots: u64,
     unresolved_fills: u64,
+    /// Windows after which the lots were anchored again to the ledger's
+    /// position at the Official Mark, because they no longer matched it or
+    /// held a lot without a price: the attribution across one is not
+    /// checked.
+    attribution_reanchors: u64,
     halted_with_position_ns: u64,
     reduce_order_ns: u64,
     unknown_command_ns: u64,
@@ -301,9 +306,11 @@ struct Totals {
     /// commands) or the economic observation (market and account facts),
     /// seen at the end of a turn while the gates are open and no command is
     /// in flight. Changes before the last one is valued merge into one
-    /// episode; an episode ends when a record the engine applied valued
-    /// its latest state (`revaluations`), or is dropped when the gates
-    /// close or a command goes out first.
+    /// episode; an episode ends once, either revalued (`revaluations`) when
+    /// a record the engine applied valued its latest state, in a later turn
+    /// or in the turn that saw the change (then opened and closed at once,
+    /// latency 0), or dropped when the gates close or a command goes out
+    /// first. So revaluations + dropped + open ≤ change_episodes.
     relevant_changes: u64,
     change_episodes: u64,
     changes_merged: u64,
@@ -401,6 +408,7 @@ impl Totals {
         put("inherited_close_atoms", self.inherited_close_atoms);
         put("unpriced_closed_lots", i128::from(self.unpriced_closed_lots));
         put("unresolved_fills", i128::from(self.unresolved_fills));
+        put("attribution_reanchors", i128::from(self.attribution_reanchors));
         put("halted_with_position_ns", i128::from(self.halted_with_position_ns));
         put("reduce_order_ns", i128::from(self.reduce_order_ns));
         put("unknown_command_ns", i128::from(self.unknown_command_ns));
@@ -500,7 +508,8 @@ impl Wealth {
             out.push(("unpaired_mtm_change_18", change));
         }
         let checked = self.inventory_matches && open.inventory_matches && self.projecting && open.projecting
-            && totals.unpriced_closed_lots == 0 && totals.unresolved_fills == 0;
+            && totals.unpriced_closed_lots == 0 && totals.unresolved_fills == 0
+            && totals.attribution_reanchors == 0;
         match (wealth, unpaired) {
             (Some(wealth), Some(unpaired)) if checked => {
                 let e = &totals.economics;
@@ -650,7 +659,8 @@ pub struct OperatingMetrics {
     shed_total: u64,
     /// The execution signature and economic observation last seen while a
     /// decision could be made, the open change episode (since when, and the
-    /// inputs it waits to see valued), and those of the last applied record.
+    /// inputs it waits to see valued), and those a record applied in this
+    /// turn valued.
     inputs: Option<(String, String)>,
     change: Option<(u64, (String, String))>,
     valued: Option<(String, String)>,
@@ -669,13 +679,7 @@ pub struct OperatingMetrics {
 impl OperatingMetrics {
     pub fn new(state: &State, now_ns: u64, log: &RunLog) -> Self {
         let resources = Resources::read(log);
-        let position = state.ledger.position;
-        let opening = Lot {
-            opened_ns: None,
-            lots: position.unsigned_abs(),
-            price: state.official_mark.as_ref().map(|mark| mark.price_atoms),
-        };
-        let open_lots: VecDeque<Lot> = (position != 0).then_some(opening).into_iter().collect();
+        let (position, open_lots) = Self::anchor(state);
         let wealth = Self::wealth_of(state, position, &open_lots);
         let mut metrics = Self {
             last_ns: now_ns,
@@ -744,12 +748,15 @@ impl OperatingMetrics {
         }
         self.read(state, now_ns, review_due, Some(latency));
         if ingress.is_some() && (changed || self.inputs.is_none()) {
-            self.note_inputs(state, now_ns);
+            self.note_inputs(state, now_ns, latency);
         }
     }
 
     /// A relevant change at the end of a turn (`Totals::relevant_changes`).
-    fn note_inputs(&mut self, state: &State, now_ns: u64) {
+    fn note_inputs(&mut self, state: &State, now_ns: u64, latency: &mut Latency) {
+        // What a record applied in this turn valued; it answers this turn's
+        // change only.
+        let valued = self.valued.take();
         if !self.decidable {
             self.inputs = None;
             if self.change.take().is_some() {
@@ -766,8 +773,18 @@ impl OperatingMetrics {
             return;
         }
         self.each(|totals| totals.relevant_changes += 1);
-        if self.valued.as_ref() == Some(&inputs) {
-            // A record applied earlier in this turn valued it already.
+        if valued.as_ref() == Some(&inputs) {
+            // A record applied in this turn valued the changed state: the
+            // open episode, or one opened and closed within this turn, ends
+            // revalued.
+            let since = match self.change.take() {
+                Some((since, _)) => since,
+                None => {
+                    self.each(|totals| totals.change_episodes += 1);
+                    now_ns
+                }
+            };
+            latency.record(Stage::ChangeToRevaluation, now_ns.saturating_sub(since));
             self.each(|totals| totals.revaluations += 1);
             return;
         }
@@ -854,6 +871,18 @@ impl OperatingMetrics {
             _ => {}
         }
         self.held.backlog = backlog;
+    }
+
+    /// The ledger's position as one lot held from before, opened at the
+    /// Official Mark.
+    fn anchor(state: &State) -> (i64, VecDeque<Lot>) {
+        let position = state.ledger.position;
+        let opening = Lot {
+            opened_ns: None,
+            lots: position.unsigned_abs(),
+            price: state.official_mark.as_ref().map(|mark| mark.price_atoms),
+        };
+        (position, (position != 0).then_some(opening).into_iter().collect())
     }
 
     /// The wealth of now and the mark value of the open lots.
@@ -1484,6 +1513,16 @@ impl OperatingMetrics {
         self.window = Totals::default();
         self.window_open_ns = self.last_ns;
         self.wealth_window = now.wealth;
+        // Lots that no longer make up the ledger's position, or hold a lot
+        // without a price once a Mark is known, are anchored again so the
+        // next window can be checked.
+        let unpriced = state.official_mark.is_some() && self.open_lots.iter().any(|lot| lot.price.is_none());
+        if !now.wealth.inventory_matches || unpriced {
+            (self.position, self.open_lots) = Self::anchor(state);
+            self.wealth_window = Self::wealth_of(state, self.position, &self.open_lots);
+            self.run.attribution_reanchors += 1;
+            event = event.value("attribution_reanchored", 1);
+        }
         self.resources_window = now.resources;
         for peak in self.request_peaks.values_mut() {
             *peak = 0;

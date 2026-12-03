@@ -135,6 +135,9 @@ pub struct CommandFill {
     pub price: i64,
     pub maker: Option<bool>,
     pub execution_ms: Option<u64>,
+    /// The execution cash and the fees the ledger booked for this trade in
+    /// the period; no fee while the venue has not reported it.
+    pub gross_cash_18: i128,
     pub fee_18: Option<i128>,
 }
 
@@ -156,7 +159,6 @@ pub struct CommandTotals {
     pub exact_trading_cash_change_18: i128,
     pub residual_quantity: i64,
     pub unresolved_commands: usize,
-    pub position_at_close: i64,
 }
 
 /// Read the fixed operating period from a verified Core checkpoint.
@@ -216,6 +218,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut unresolved = Vec::new();
     // Liquidity metadata can arrive after the first booking.
     let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>)>::new();
+    // Per trade, its booked execution cash and fees, for the command rows.
+    let mut booked_trade_cash = BTreeMap::<u64, (i128, i128)>::new();
     projection.visit_bookings(|sequence, batch| {
         if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
@@ -224,6 +228,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             fees_18 = fees_18
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
+            let cash = booked_trade_cash.entry(trade.trade_id).or_default();
+            cash.1 = cash.1.checked_add(trade.fee_delta_18).ok_or("trade fee overflow")?;
             if !trade.newly_booked {
                 if let Some((_, maker)) = booked_trade_metadata.get_mut(&trade.trade_id) {
                     *maker = (*maker).or(trade.maker);
@@ -231,6 +237,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
                 continue;
             }
             booked_fills += 1;
+            cash.0 = trade.gross_cash_18;
             gross_18 = gross_18
                 .checked_add(trade.gross_cash_18)
                 .ok_or("period gross cash overflow")?;
@@ -298,6 +305,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         closing_state,
         opened_ns,
         closed_ns,
+        &booked_trade_cash,
         gross_18.checked_sub(fees_18).ok_or("period net fill cash overflow")?,
         (funding_18, other_18, exact),
     )?;
@@ -378,15 +386,11 @@ fn command_rows(
     state: &mm_core::engine::State,
     opened_ns: u64,
     closed_ns: u64,
+    booked_trade_cash: &BTreeMap<u64, (i128, i128)>,
     booked_net_fill_cash_18: i128,
     (funding_18, other_18, exact_18): (i128, i128, i128),
 ) -> Result<(Vec<CommandRow>, CommandTotals)> {
     use mm_core::joint::control::Action;
-    let contract = &state.config.contract;
-    let scale = 10i128
-        .checked_pow(u32::from(mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
-            .ok_or("money unit finer than the residual unit")?))
-        .ok_or("settlement scale overflow")?;
     let mut rows = Vec::new();
     let mut totals = CommandTotals {
         rows: 0,
@@ -400,7 +404,6 @@ fn command_rows(
         exact_trading_cash_change_18: exact_18,
         residual_quantity: 0,
         unresolved_commands: 0,
-        position_at_close: state.ledger.position,
     };
     for (&command_id, intent) in &state.commands {
         if !(opened_ns..=closed_ns).contains(&intent.created_ns) {
@@ -418,17 +421,11 @@ fn command_rows(
         if creates && let Some(order) = order {
             for (trade_id, _) in order.order.trades_in(0, u64::MAX) {
                 let trade = state.ledger.lookup_trade(trade_id)?.ok_or("order execution missing from the ledger")?;
-                let notional = contract.notional(trade.price, trade.quantity)?;
-                gross = notional
-                    .checked_mul(-i128::from(trade.side))
-                    .and_then(|cash| cash.checked_mul(scale))
-                    .and_then(|cash| gross.checked_add(cash))
-                    .ok_or("command execution cash overflow")?;
-                let fee_18 = trade.fee
-                    .map(|fee| fee.checked_mul(scale).and_then(|fee| fee.checked_add(trade.fee_residual)))
-                    .map(|fee| fee.ok_or("command fee overflow"))
-                    .transpose()?;
-                fees = fees.checked_add(fee_18.unwrap_or(0)).ok_or("command fee overflow")?;
+                let &(gross_cash_18, fee_18) = booked_trade_cash
+                    .get(&trade_id)
+                    .ok_or("order execution not booked in the operating period")?;
+                gross = gross.checked_add(gross_cash_18).ok_or("command execution cash overflow")?;
+                fees = fees.checked_add(fee_18).ok_or("command fee overflow")?;
                 fills.push(CommandFill {
                     trade_id,
                     side: trade.side,
@@ -436,7 +433,8 @@ fn command_rows(
                     price: trade.price,
                     maker: trade.maker,
                     execution_ms: trade.execution_ms,
-                    fee_18,
+                    gross_cash_18,
+                    fee_18: trade.fee.map(|_| fee_18),
                 });
             }
         }

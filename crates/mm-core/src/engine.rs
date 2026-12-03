@@ -1329,8 +1329,7 @@ pub struct State {
     /// No reduce is planned before this instant after a refusal.
     pub reduce_retry_ns: u64,
 }
-/// The authorized opening cut and its transfer-adjusted equity in 10^-18
-/// settlement units. Subsequent reconciliations cannot reset this basis.
+/// The release and approved configuration a service run declared at start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceIdentity {
@@ -1349,6 +1348,8 @@ pub struct ServiceStop {
     pub clean: bool,
 }
 
+/// The authorized opening cut and its transfer-adjusted equity in 10^-18
+/// settlement units. Subsequent reconciliations cannot reset this basis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingOpening {
