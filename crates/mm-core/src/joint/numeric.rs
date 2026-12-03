@@ -2,9 +2,17 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 pub fn positive_mass(xs: &[f64]) -> Result<f64> {
-    let z: f64 = xs.iter().sum();
-    if xs.is_empty() || xs.iter().any(|x| !x.is_finite() || *x < 0.0) || !z.is_finite() || z <= 0.0
-    {
+    positive_mass_of(xs.iter().copied())
+}
+/// `positive_mass` of the values in iteration order, without collecting them.
+pub(crate) fn positive_mass_of(xs: impl Iterator<Item = f64>) -> Result<f64> {
+    let (mut z, mut empty, mut valid) = (0.0, true, true);
+    for x in xs {
+        z += x;
+        empty = false;
+        valid &= x.is_finite() && x >= 0.0;
+    }
+    if empty || !valid || !z.is_finite() || z <= 0.0 {
         return Err("invalid probability mass".into());
     }
     Ok(z)
@@ -124,54 +132,221 @@ pub(crate) fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
     }
 }
 
-/// Collatz-Wielandt certificate with a strictly positive binary64 witness.
-/// Every dot product and ratio is enclosed upward; 1-margin is enclosed
-/// downward. Thus acceptance proves B w <= bound w < (1-margin) w in real
-/// arithmetic for the supplied nonnegative matrix, even next to criticality.
-/// The witness search itself need not be exact: any positive witness suffices.
+/// Reusable storage for Collatz-Wielandt stability certificates of one
+/// nonnegative matrix at a time, and the record of the last matrix it
+/// certified incrementally.
+///
+/// A certificate is a strictly positive binary64 witness w with
+/// B w <= bound w < (1-margin) w. Every dot product and ratio of that test is
+/// enclosed upward and 1-margin downward, so acceptance proves the inequality
+/// in real arithmetic for the supplied matrix, even next to criticality. The
+/// witness search itself need not be exact: any positive witness suffices.
+///
+/// Both searches draw their witnesses from the Neumann partial sums
+/// S(a) = sum_{k<a} B^k 1 with at most `terms` terms:
+///
+/// - `certify` tests S(1), S(2), ... in order (S(a+1) = 1 + B S(a)), then the
+///   partial sums of `certify_incremental`. It is the acceptance rule of every
+///   published, installed or restored law.
+/// - `certify_incremental` tests only the partial sums along the binary
+///   expansion of `terms` (S(2a) = S(a) + B^a S(a), then S(a+1) when the next
+///   bit is set), ending at the same S(terms): O(n^3 log terms) whether it
+///   accepts or refuses. What it accepts `certify` accepts, because `certify`
+///   runs this same search on the same matrix.
+///
+/// A certificate belongs to one matrix under one (margin, terms). The
+/// incremental search keeps the last matrix it certified and answers again
+/// without work only while a queried matrix equals that matrix entry by
+/// entry; any other matrix is searched anew. Nothing else carries a certificate over.
+#[derive(Debug, Clone, Default)]
+pub struct StabilityWorkspace {
+    order: usize,
+    /// Row major n×n.
+    matrix: Vec<f64>,
+    witness: Vec<f64>,
+    /// Upper enclosure of `matrix · witness` from the last test.
+    product: Vec<f64>,
+    /// B^a for the partial sum in `witness`, and scratch for its products.
+    power: Vec<f64>,
+    scratch: Vec<f64>,
+    shifted: Vec<f64>,
+    certified: Vec<f64>,
+    /// (margin bits, terms, bound) of the certificate of `certified`.
+    certified_for: Option<(u64, usize, f64)>,
+}
+
+impl StabilityWorkspace {
+    /// The row-major n×n matrix of the next certificate, zeroed, to fill.
+    pub fn matrix_mut(&mut self, order: usize) -> &mut [f64] {
+        self.order = order;
+        self.matrix.clear();
+        self.matrix.resize(order * order, 0.0);
+        &mut self.matrix
+    }
+
+    /// The witness of the certificate the last accepting search returned.
+    pub fn witness(&self) -> &[f64] {
+        &self.witness
+    }
+
+    fn threshold(&self, margin: f64, terms: usize) -> Result<f64> {
+        let n = self.order;
+        if n == 0
+            || terms == 0
+            || !margin.is_finite()
+            || !(0.0..1.0).contains(&margin)
+            || self.matrix.len() != n * n
+            || self.matrix.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err("invalid common dominating kernel".into());
+        }
+        Ok(if margin == 0.0 {
+            1.0
+        } else {
+            (1.0 - margin).next_down()
+        })
+    }
+
+    /// Upper enclosure of max_i (B w)_i / w_i for the stored witness.
+    fn enclose(&mut self) -> Result<f64> {
+        let n = self.order;
+        self.product.clear();
+        for row in self.matrix.chunks_exact(n) {
+            self.product.push(row.iter().zip(&self.witness).try_fold(0.0, |sum, (&a, &b)| {
+                nonnegative_add_upper(sum, nonnegative_product_upper(a, b)?)
+            })?);
+        }
+        Ok(self
+            .product
+            .iter()
+            .zip(&self.witness)
+            .map(|(a, b)| if *a == 0.0 { 0.0 } else { (a / b).next_up() })
+            .fold(0.0, f64::max))
+    }
+
+    fn sequential(&mut self, threshold: f64, terms: usize) -> Result<f64> {
+        self.witness.clear();
+        self.witness.resize(self.order, 1.0);
+        for _ in 0..terms {
+            let bound = self.enclose()?;
+            if bound.is_finite() && bound < threshold {
+                return Ok(bound);
+            }
+            for (witness, product) in self.witness.iter_mut().zip(&self.product) {
+                *witness = 1.0 + product;
+            }
+            if self.witness.iter().any(|v| !v.is_finite()) {
+                break;
+            }
+        }
+        Err("common kernel stability not certified within budget".into())
+    }
+
+    /// `out = a · b` for row-major n×n matrices.
+    fn multiply(n: usize, a: &[f64], b: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        out.resize(n * n, 0.0);
+        for (a_row, out_row) in a.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            for (&coefficient, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
+                if coefficient != 0.0 {
+                    for (value, &entry) in out_row.iter_mut().zip(b_row) {
+                        *value += coefficient * entry;
+                    }
+                }
+            }
+        }
+    }
+
+    fn binary(&mut self, threshold: f64, terms: usize) -> Result<f64> {
+        let n = self.order;
+        let refused = || Err("common kernel stability not certified within budget".into());
+        // a = 1: S(1) = 1 and B^1.
+        self.witness.clear();
+        self.witness.resize(n, 1.0);
+        self.power.clone_from(&self.matrix);
+        let bound = self.enclose()?;
+        if bound.is_finite() && bound < threshold {
+            return Ok(bound);
+        }
+        for bit in (0..terms.ilog2()).rev() {
+            // S(2a) = S(a) + B^a S(a), B^{2a} = (B^a)^2.
+            self.shifted.clear();
+            for row in self.power.chunks_exact(n) {
+                self.shifted.push(row.iter().zip(&self.witness).map(|(a, b)| a * b).sum::<f64>());
+            }
+            for (witness, shifted) in self.witness.iter_mut().zip(&self.shifted) {
+                *witness += shifted;
+            }
+            Self::multiply(n, &self.power, &self.power, &mut self.scratch);
+            std::mem::swap(&mut self.power, &mut self.scratch);
+            if self.witness.iter().chain(&self.power).any(|v| !v.is_finite()) {
+                return refused();
+            }
+            let bound = self.enclose()?;
+            if bound.is_finite() && bound < threshold {
+                return Ok(bound);
+            }
+            if terms >> bit & 1 == 1 {
+                // S(a+1) = 1 + B S(a), B^{a+1} = B^a B.
+                for (witness, product) in self.witness.iter_mut().zip(&self.product) {
+                    *witness = 1.0 + product;
+                }
+                Self::multiply(n, &self.power, &self.matrix, &mut self.scratch);
+                std::mem::swap(&mut self.power, &mut self.scratch);
+                if self.witness.iter().chain(&self.power).any(|v| !v.is_finite()) {
+                    return refused();
+                }
+                let bound = self.enclose()?;
+                if bound.is_finite() && bound < threshold {
+                    return Ok(bound);
+                }
+            }
+        }
+        refused()
+    }
+
+    /// Certify the stored matrix; `witness` holds the witness on acceptance.
+    pub fn certify(&mut self, margin: f64, terms: usize) -> Result<f64> {
+        let threshold = self.threshold(margin, terms)?;
+        match self.sequential(threshold, terms) {
+            Ok(bound) => Ok(bound),
+            Err(reason) => self.binary(threshold, terms).map_err(|_| reason),
+        }
+    }
+
+    /// Certify the stored matrix in O(n^3 log terms), or recognise it as the
+    /// matrix this workspace certified last under the same margin and terms.
+    pub fn certify_incremental(&mut self, margin: f64, terms: usize) -> Result<f64> {
+        let threshold = self.threshold(margin, terms)?;
+        if let Some((certified_margin, certified_terms, bound)) = self.certified_for
+            && certified_margin == margin.to_bits()
+            && certified_terms == terms
+            && self.certified == self.matrix
+        {
+            return Ok(bound);
+        }
+        let bound = self.binary(threshold, terms)?;
+        self.certified.clone_from(&self.matrix);
+        self.certified_for = Some((margin.to_bits(), terms, bound));
+        Ok(bound)
+    }
+}
+
+/// `StabilityWorkspace::certify` of a matrix given by rows: the bound and
+/// the witness of its certificate.
 pub fn stability_certificate(
     matrix: &[Vec<f64>],
     margin: f64,
     iterations: usize,
 ) -> Result<(f64, Vec<f64>)> {
     let n = matrix.len();
-    if n == 0
-        || iterations == 0
-        || !margin.is_finite()
-        || !(0.0..1.0).contains(&margin)
-        || matrix
-            .iter()
-            .any(|r| r.len() != n || r.iter().any(|v| !v.is_finite() || *v < 0.0))
-    {
+    if matrix.iter().any(|row| row.len() != n) {
         return Err("invalid common dominating kernel".into());
     }
-    let threshold = if margin == 0.0 {
-        1.0
-    } else {
-        (1.0 - margin).next_down()
-    };
-    let mut witness = vec![1.0; n];
-    for _ in 0..iterations {
-        let product: Vec<f64> = matrix
-            .iter()
-            .map(|r| {
-                r.iter().zip(&witness).try_fold(0.0, |sum, (&a, &b)| {
-                    nonnegative_add_upper(sum, nonnegative_product_upper(a, b)?)
-                })
-            })
-            .collect::<Result<_>>()?;
-        let bound = product
-            .iter()
-            .zip(&witness)
-            .map(|(a, b)| if *a == 0.0 { 0.0 } else { (a / b).next_up() })
-            .fold(0.0, f64::max);
-        if bound.is_finite() && bound < threshold {
-            return Ok((bound, witness));
-        }
-        witness = product.iter().map(|v| 1.0 + v).collect();
-        if witness.iter().any(|v| !v.is_finite()) {
-            break;
-        }
+    let mut workspace = StabilityWorkspace::default();
+    for (target, row) in workspace.matrix_mut(n).chunks_exact_mut(n.max(1)).zip(matrix) {
+        target.copy_from_slice(row);
     }
-    Err("common kernel stability not certified within budget".into())
+    let bound = workspace.certify(margin, iterations)?;
+    Ok((bound, workspace.witness))
 }

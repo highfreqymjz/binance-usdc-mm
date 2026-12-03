@@ -15,7 +15,8 @@
 //! where event counts and compensators describe the installed law on the
 //! covered exposure. Inter-event compensator moments are tracked separately
 //! for the superposed process.
-use super::hawkes::{Mark, Memory, Parameters};
+use super::hawkes::{Channel, Mark, MarkLaw, Memory, MemoryBasis, Parameters};
+use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -113,7 +114,8 @@ impl Forgetting {
         let mut parameter_sensitivity = Vec::new();
         for r in &estimator.information_factors {
             let n = (r.len() as f64).sqrt() as usize;
-            let excess = ProjectedNaturalGradient::excess_information(r, n);
+            let mut excess = Vec::new();
+            ProjectedNaturalGradient::excess_information(r, n, &mut excess);
             information_age.push(mean_age * (0..n).map(|i| excess[i * n + i]).sum::<f64>());
             information_sensitivity.push(excess.into_iter().map(|value| -mean_age * value).collect());
             parameter_sensitivity.push(vec![0.0; n]);
@@ -148,6 +150,38 @@ impl Forgetting {
             forward_log_likelihood: 0.0,
             forward_rate_score: 0.0,
         }
+    }
+
+    /// Copy `source` into this state's storage.
+    fn assign(&mut self, source: &Self) {
+        let Self {
+            rate,
+            rate_information,
+            information_sensitivity,
+            information_age,
+            parameter_sensitivity,
+            mark_prior_category_mass,
+            mark_prior_tail_success_mass,
+            mark_prior_tail_failure_mass,
+            mark_category_sensitivity,
+            mark_tail_success_sensitivity,
+            mark_tail_failure_sensitivity,
+            forward_log_likelihood,
+            forward_rate_score,
+        } = source;
+        self.rate = *rate;
+        self.rate_information = *rate_information;
+        self.information_sensitivity.clone_from(information_sensitivity);
+        self.information_age.clone_from(information_age);
+        self.parameter_sensitivity.clone_from(parameter_sensitivity);
+        self.mark_prior_category_mass.clone_from(mark_prior_category_mass);
+        self.mark_prior_tail_success_mass.clone_from(mark_prior_tail_success_mass);
+        self.mark_prior_tail_failure_mass.clone_from(mark_prior_tail_failure_mass);
+        self.mark_category_sensitivity.clone_from(mark_category_sensitivity);
+        self.mark_tail_success_sensitivity.clone_from(mark_tail_success_sensitivity);
+        self.mark_tail_failure_sensitivity.clone_from(mark_tail_failure_sensitivity);
+        self.forward_log_likelihood = *forward_log_likelihood;
+        self.forward_rate_score = *forward_rate_score;
     }
 
     fn valid_for(&self, estimator: &ProjectedNaturalGradient) -> bool {
@@ -338,13 +372,34 @@ impl ProjectedNaturalGradient {
                 })
             && self.forgetting.as_ref().is_none_or(|forgetting| forgetting.valid_for(self))
     }
+    /// Copy `source` into this estimator's storage.
+    fn assign(&mut self, source: &Self) {
+        let Self {
+            updates,
+            information_factors,
+            mark_category_mass,
+            mark_tail_success_mass,
+            mark_tail_failure_mass,
+            forgetting,
+        } = source;
+        self.updates = *updates;
+        self.information_factors.clone_from(information_factors);
+        self.mark_category_mass.clone_from(mark_category_mass);
+        self.mark_tail_success_mass.clone_from(mark_tail_success_mass);
+        self.mark_tail_failure_mass.clone_from(mark_tail_failure_mass);
+        match (&mut self.forgetting, forgetting) {
+            (Some(target), Some(source)) => target.assign(source),
+            (target, source) => target.clone_from(source),
+        }
+    }
     /// RᵀR − I₀, dense row major.
-    fn excess_information(r: &[f64], n: usize) -> Vec<f64> {
-        (0..n * n).map(|index| {
+    fn excess_information(r: &[f64], n: usize, excess: &mut Vec<f64>) {
+        excess.clear();
+        excess.extend((0..n * n).map(|index| {
             let (i, j) = (index / n, index % n);
             let value = (0..=i.min(j)).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>();
             if i == j { value - 1.0 } else { value }
-        }).collect()
+        }));
     }
     /// Stack a row below R and restore the triangle by plane rotations:
     /// RᵀR gains rowᵀrow.
@@ -365,8 +420,8 @@ impl ProjectedNaturalGradient {
             }
         }
     }
-    /// Solve RᵀR x = b by triangular substitution.
-    fn solve(r: &[f64], mut b: Vec<f64>) -> Result<Vec<f64>> {
+    /// Solve RᵀR x = b in place by triangular substitution.
+    fn solve(r: &[f64], b: &mut [f64]) -> Result<()> {
         let n = b.len();
         for i in 0..n {
             let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
@@ -379,11 +434,18 @@ impl ProjectedNaturalGradient {
         if b.iter().chain(r.iter()).any(|v| !v.is_finite()) {
             return Err("online estimator: nonfinite information solve".into());
         }
-        Ok(b)
+        Ok(())
     }
     /// Apply to a staged estimator. Publish the parameters only after validation.
     /// `history` is the covered time already learned from, used only to
     /// reconstruct κ state for a checkpoint written before it existed.
+    ///
+    /// Each step is O(Σ_target n³) in the per-target parameter count n plus
+    /// one incremental stability certificate per tried step fraction
+    /// (`StabilityWorkspace::certify_incremental`), in the workspace's
+    /// storage. `parameters` is replaced only by a candidate that
+    /// `validate_incremental` accepted in this call: a law without a
+    /// certificate of its own integrated kernel is never left in it.
     #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
@@ -395,6 +457,7 @@ impl ProjectedNaturalGradient {
         counts: &[u64],
         mark_counts: &[Vec<u64>],
         tail_excess: &[u64],
+        workspace: &mut StepWorkspace,
     ) -> Result<()> {
         if !dt.is_finite() || dt <= 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
@@ -414,8 +477,31 @@ impl ProjectedNaturalGradient {
         if !(0.0..=1.0).contains(&rho) {
             return Err("online estimator: invalid forgetting factor".into());
         }
-        let mut candidate = parameters.clone();
-        memory.validate(&candidate)?;
+        let StepWorkspace {
+            candidate,
+            proposed,
+            stability,
+            integrals,
+            mean_gradient,
+            gradient,
+            fisher_row,
+            gradient_tangent,
+            fisher_tangent,
+            excess,
+            row,
+            correction,
+            tangents,
+            clamped,
+        } = workspace;
+        let candidate = match candidate {
+            Some(candidate) => {
+                copy_law(candidate, parameters);
+                candidate
+            }
+            None => candidate.insert(parameters.clone()),
+        };
+        let proposed = proposed.get_or_insert_with(|| parameters.clone());
+        memory.validate(candidate)?;
         candidate.check_baseline_features(features)?;
         let channels = candidate.channels.len();
         if counts.len() != channels
@@ -498,13 +584,11 @@ impl ProjectedNaturalGradient {
                 return Err("online estimator: invalid learned mark law".into());
             }
         }
-        let integrals: Vec<f64> = candidate
-            .beta
-            .iter()
-            .map(|&beta| Memory::integrated_decay(beta, dt))
-            .collect();
+        integrals.clear();
+        integrals.extend(candidate.beta.iter().map(|&beta| Memory::integrated_decay(beta, dt)));
         // Per target: ∂A/∂κ and which coordinates the projection clamped.
-        let mut tangents = Vec::with_capacity(channels);
+        tangents.resize_with(channels, Vec::new);
+        clamped.resize_with(channels, Vec::new);
         for (target, &observed) in counts.iter().enumerate() {
             let channel = &mut candidate.channels[target];
             let fraction = channel.baseline_fraction(features)?;
@@ -524,7 +608,7 @@ impl ProjectedNaturalGradient {
             }
             // ∇μ: baseline weights (logistic), then excitation (linear).
             let slope = baseline * (1.0 - fraction) * dt;
-            let mut mean_gradient = Vec::with_capacity(n);
+            mean_gradient.clear();
             mean_gradient.extend(features.iter().map(|feature| slope * feature));
             for start in &memory.h {
                 for (basis, h) in start.iter().enumerate() {
@@ -533,10 +617,10 @@ impl ProjectedNaturalGradient {
             }
             // ∇²μ = bend · x xᵀ on the weight block, 0 elsewhere.
             let bend = slope * (1.0 - 2.0 * fraction);
-            let mut gradient = vec![0.0; n];
-            let mut fisher_row = vec![0.0; n];
-            let mut gradient_tangent = vec![0.0; n];
-            let mut fisher_tangent = vec![0.0; n];
+            for buffer in [&mut *gradient, &mut *fisher_row, &mut *gradient_tangent, &mut *fisher_tangent] {
+                buffer.clear();
+                buffer.resize(n, 0.0);
+            }
             if informative {
                 // The marked batch count likelihood n ln μ − μ contributes
                 // (n − μ) times the derivative of ln μ.
@@ -561,7 +645,7 @@ impl ProjectedNaturalGradient {
             }
             // D' = ρ D − Δt ρ (I − I₀) + (∂f v) fᵀ + f (∂f v)ᵀ.
             let r = &mut self.information_factors[target];
-            let excess = Self::excess_information(r, n);
+            Self::excess_information(r, n, excess);
             let sensitivity = &mut forgetting.information_sensitivity[target];
             for i in 0..n {
                 for j in 0..n {
@@ -578,25 +662,31 @@ impl ProjectedNaturalGradient {
                 r.iter_mut().for_each(|value| *value *= scale);
                 let prior = (1.0 - rho).sqrt();
                 for i in 0..n {
-                    let mut row = vec![0.0; n];
+                    row.clear();
+                    row.resize(n, 0.0);
                     row[i] = prior;
-                    Self::rank_one(r, &mut row);
+                    Self::rank_one(r, row);
                 }
             }
             if informative {
-                Self::rank_one(r, &mut fisher_row.clone());
+                // The Fisher row is not read again: the rotations may use it up.
+                Self::rank_one(r, fisher_row);
             }
-            let direction = Self::solve(r, gradient)?;
-            let correction: Vec<f64> = (0..n).map(|i| {
+            Self::solve(r, gradient)?;
+            let direction = &*gradient;
+            correction.clear();
+            correction.extend((0..n).map(|i| {
                 gradient_tangent[i]
                     - (0..n).map(|j| sensitivity[i * n + j] * direction[j]).sum::<f64>()
-            }).collect();
-            let direction_tangent = Self::solve(r, correction)?;
+            }));
+            Self::solve(r, correction)?;
             let (baseline, excitation) = direction.split_at(weights);
             for (weight, delta) in channel.weights.iter_mut().zip(baseline) {
                 *weight += delta;
             }
-            let mut clamped = vec![false; n];
+            let clamped = &mut clamped[target];
+            clamped.clear();
+            clamped.resize(n, false);
             for ((coefficient, delta), clamp) in candidate.excitation[target]
                 .iter_mut()
                 .flatten()
@@ -610,7 +700,7 @@ impl ProjectedNaturalGradient {
                 *clamp = next < 0.0;
                 *coefficient = next.max(0.0);
             }
-            tangents.push((direction_tangent, clamped));
+            tangents[target].clone_from(correction);
         }
         if candidate
             .channels
@@ -630,13 +720,13 @@ impl ProjectedNaturalGradient {
         // Backtrack along that direction until the same stability certificate
         // used for published laws accepts the update.
         let mut accepted = 1.0;
-        if candidate.validate(0.0, 10000).is_err() {
-            let proposed = candidate;
+        if candidate.validate_incremental(0.0, 10000, stability).is_err() {
+            std::mem::swap(proposed, candidate);
             let mut fraction = 0.5;
             loop {
-                candidate = parameters.clone();
+                copy_law(candidate, parameters);
                 for (channel, target) in candidate.channels.iter_mut().zip(&proposed.channels) {
-                    channel.marks.clone_from(&target.marks);
+                    copy_marks(&mut channel.marks, &target.marks);
                     for (weight, proposed_weight) in channel.weights.iter_mut().zip(&target.weights)
                     {
                         *weight = (1.0 - fraction) * *weight + fraction * *proposed_weight;
@@ -652,7 +742,7 @@ impl ProjectedNaturalGradient {
                         }
                     }
                 }
-                if candidate.validate(0.0, 10000).is_ok() {
+                if candidate.validate_incremental(0.0, 10000, stability).is_ok() {
                     accepted = fraction;
                     break;
                 }
@@ -663,9 +753,9 @@ impl ProjectedNaturalGradient {
             }
         }
         // v' = v + α dA; a clamped coordinate is (1 − α) θ + α·0.
-        for (v, (tangent, clamped)) in forgetting.parameter_sensitivity.iter_mut().zip(tangents) {
+        for ((v, tangent), clamped) in forgetting.parameter_sensitivity.iter_mut().zip(&*tangents).zip(&*clamped) {
             for ((value, delta), clamp) in v.iter_mut().zip(tangent).zip(clamped) {
-                *value = if clamp { (1.0 - accepted) * *value } else { *value + accepted * delta };
+                *value = if *clamp { (1.0 - accepted) * *value } else { *value + accepted * delta };
             }
         }
         // κ step: Newton on the discounted forward curvature, bounded by
@@ -732,8 +822,83 @@ impl ProjectedNaturalGradient {
         }
         self.forgetting = Some(forgetting);
         self.updates = self.updates.saturating_add(1);
-        *parameters = candidate;
+        // The accepted candidate becomes the law; its storage is reused.
+        std::mem::swap(parameters, candidate);
         Ok(())
+    }
+}
+
+/// Copy the mark law `source` into the storage of `target`.
+fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
+    let MarkLaw { bins, tail_start, tail_probability, tail_success, tail_offset } = source;
+    target.bins.clone_from(bins);
+    target.tail_start = *tail_start;
+    target.tail_probability = *tail_probability;
+    target.tail_success = *tail_success;
+    target.tail_offset = *tail_offset;
+}
+
+/// Copy the law `source` into the storage of `target`.
+fn copy_law(target: &mut Parameters, source: &Parameters) {
+    let Parameters { beta, excitation, channels } = source;
+    target.beta.clone_from(beta);
+    target.excitation.clone_from(excitation);
+    if target.channels.len() != channels.len() {
+        target.channels.clone_from(channels);
+        return;
+    }
+    for (target, channel) in target.channels.iter_mut().zip(channels) {
+        let Channel { kind, cap, weights, mark_scale, marks } = channel;
+        target.kind = *kind;
+        target.cap = *cap;
+        target.weights.clone_from(weights);
+        target.mark_scale = *mark_scale;
+        copy_marks(&mut target.marks, marks);
+    }
+}
+
+/// Copy the memory `source` into the storage of `target`.
+fn copy_memory(target: &mut Memory, source: &Memory) {
+    let Memory { time, h, basis } = source;
+    let MemoryBasis { beta, channels } = basis;
+    target.time = *time;
+    target.h.clone_from(h);
+    target.basis.beta.clone_from(beta);
+    target.basis.channels.clone_from(channels);
+}
+
+/// Storage an estimator step reuses: the candidate and proposed laws, the
+/// per-target vectors and the stability certificate of the last accepted law.
+#[derive(Debug, Default)]
+struct StepWorkspace {
+    candidate: Option<Parameters>,
+    proposed: Option<Parameters>,
+    stability: StabilityWorkspace,
+    integrals: Vec<f64>,
+    mean_gradient: Vec<f64>,
+    gradient: Vec<f64>,
+    fisher_row: Vec<f64>,
+    gradient_tangent: Vec<f64>,
+    fisher_tangent: Vec<f64>,
+    excess: Vec<f64>,
+    row: Vec<f64>,
+    correction: Vec<f64>,
+    tangents: Vec<Vec<f64>>,
+    clamped: Vec<Vec<bool>>,
+}
+
+/// Storage the learning intervals of one filter reuse. It holds no
+/// statistics: a copy of the filter starts with it empty.
+#[derive(Debug, Default)]
+struct LearningWorkspace {
+    staged: Option<ProjectedNaturalGradient>,
+    interval: Option<LearningInterval>,
+    step: StepWorkspace,
+}
+
+impl Clone for LearningWorkspace {
+    fn clone(&self) -> Self {
+        Self::default()
     }
 }
 
@@ -896,6 +1061,8 @@ pub struct OnlineFilter {
     pending_learning: Option<LearningInterval>,
     #[serde(skip)]
     baseline: BaselineCache,
+    #[serde(skip)]
+    workspace: LearningWorkspace,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LearningInterval {
@@ -957,6 +1124,7 @@ impl OnlineFilter {
             },
             pending_learning: None,
             baseline: BaselineCache::default(),
+            workspace: LearningWorkspace::default(),
         })
     }
     pub fn enable_batch_scoring(&mut self) {
@@ -1077,11 +1245,22 @@ impl OnlineFilter {
         let exposure = self.stats.exposure_seconds - pending_exposure;
         (exposure.is_finite() && exposure > 0.0).then_some(exposure)
     }
+    /// Apply the completed interval to the estimator and `parameters`. The
+    /// step runs on a staged copy of the estimator in reused storage; a
+    /// refused step leaves the estimator, the interval and `parameters` as
+    /// they were.
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {
-            let mut estimator = self.stats.estimator.clone().ok_or("missing online estimator")?;
+            let estimator = self.stats.estimator.as_ref().ok_or("missing online estimator")?;
+            let mut staged = match self.workspace.staged.take() {
+                Some(mut staged) => {
+                    staged.assign(estimator);
+                    staged
+                }
+                None => estimator.clone(),
+            };
             let dt = group.end - group.start_memory.time;
-            estimator.step(
+            let stepped = staged.step(
                 parameters,
                 &group.start_memory,
                 &group.features,
@@ -1090,9 +1269,14 @@ impl OnlineFilter {
                 &group.counts,
                 &group.mark_counts,
                 &group.tail_excess,
-            )?;
-            self.stats.estimator = Some(estimator);
-            self.pending_learning = None;
+                &mut self.workspace.step,
+            );
+            if let Err(reason) = stepped {
+                self.workspace.staged = Some(staged);
+                return Err(reason);
+            }
+            self.workspace.staged = self.stats.estimator.replace(staged);
+            self.workspace.interval = self.pending_learning.take();
         }
         Ok(())
     }
@@ -1128,15 +1312,33 @@ impl OnlineFilter {
         if let Some(memory) = &self.stats.memory
             && time > memory.time
         {
-            self.pending_learning = Some(LearningInterval {
-                end: time,
-                start_memory: memory.clone(),
-                features: self.stats.features.clone(),
-                counts: vec![0; parameters.channels.len()],
-                mark_counts: parameters.channels.iter()
-                    .map(|channel| vec![0; channel.marks.bins.len() + 1])
-                    .collect(),
-                tail_excess: vec![0; parameters.channels.len()],
+            let channels = parameters.channels.len();
+            self.pending_learning = Some(match self.workspace.interval.take() {
+                Some(mut group) => {
+                    group.end = time;
+                    copy_memory(&mut group.start_memory, memory);
+                    group.features.clone_from(&self.stats.features);
+                    group.counts.clear();
+                    group.counts.resize(channels, 0);
+                    group.mark_counts.resize_with(channels, Vec::new);
+                    for (counts, channel) in group.mark_counts.iter_mut().zip(&parameters.channels) {
+                        counts.clear();
+                        counts.resize(channel.marks.bins.len() + 1, 0);
+                    }
+                    group.tail_excess.clear();
+                    group.tail_excess.resize(channels, 0);
+                    group
+                }
+                None => LearningInterval {
+                    end: time,
+                    start_memory: memory.clone(),
+                    features: self.stats.features.clone(),
+                    counts: vec![0; channels],
+                    mark_counts: parameters.channels.iter()
+                        .map(|channel| vec![0; channel.marks.bins.len() + 1])
+                        .collect(),
+                    tail_excess: vec![0; channels],
+                },
             });
         }
         if let Some(group) = &mut self.pending_learning {
