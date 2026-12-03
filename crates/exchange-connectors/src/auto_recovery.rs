@@ -751,7 +751,7 @@ impl Recovery {
                 }
                 // Advance the watermark only after a clean reconciliation.
                 if checkpoint(engine.state()).is_none_or(|through| self.end_ms > through) {
-                    engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+                    engine.apply(Event::EvidenceFrame(std::sync::Arc::new(mm_core::input::Frame {
                         epoch: 1,
                         run_id: binding.deployment.clone(),
                         identity: binding.contract.identity.clone(),
@@ -1861,7 +1861,7 @@ impl Refresh {
                     until,
                     full,
                 ))?;
-                engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+                engine.apply(Event::EvidenceFrame(std::sync::Arc::new(mm_core::input::Frame {
                     epoch: 1,
                     run_id: binding.deployment.clone(),
                     identity: binding.contract.identity.clone(),
