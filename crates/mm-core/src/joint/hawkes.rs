@@ -241,17 +241,32 @@ impl Parameters {
         workspace.certify(margin, iterations)?;
         Ok(())
     }
-    /// The same checks for a law that follows another by an online step,
-    /// certified by the incremental search in the caller's reused storage.
-    /// What this accepts `validate` accepts.
+    /// The same checks for a candidate of an online step from `current`,
+    /// the law in force, in the caller's reused storage. The candidate is
+    /// certified by the incremental search; one whose integrated kernel
+    /// equals that of `current` entry by entry is, failing that, certified by
+    /// the rule `current` itself was accepted under (`certify`). What this
+    /// accepts `validate` accepts.
     pub fn validate_incremental(
         &self,
+        current: &Parameters,
         margin: f64,
         iterations: usize,
         workspace: &mut StabilityWorkspace,
     ) -> Result<()> {
         self.integrate_into(workspace)?;
-        workspace.certify_incremental(margin, iterations)?;
+        let refused = match workspace.certify_incremental(margin, iterations) {
+            Ok(_) => return Ok(()),
+            Err(reason) => reason,
+        };
+        let n = self.channels.len();
+        if current.excitation.len() != n
+            || current.excitation.iter().any(|row| row.len() != n)
+            || current.fill_integrated(workspace.reference_mut(n), n).is_err()
+            || !workspace.certify_as_reference(margin, iterations)?
+        {
+            return Err(refused);
+        }
         Ok(())
     }
     fn integrate_into(&self, workspace: &mut StabilityWorkspace) -> Result<()> {
@@ -285,7 +300,10 @@ impl Parameters {
                 return Err("invalid excitation tensor".into());
             }
         }
-        let matrix = workspace.matrix_mut(n);
+        self.fill_integrated(workspace.matrix_mut(n), n)
+    }
+    /// The integrated kernel of an n-channel square tensor, row major.
+    fn fill_integrated(&self, matrix: &mut [f64], n: usize) -> Result<()> {
         for (target, row) in matrix.chunks_exact_mut(n).zip(&self.excitation) {
             for (entry, a) in target.iter_mut().zip(row) {
                 *entry = Self::integrated_entry(a)?;

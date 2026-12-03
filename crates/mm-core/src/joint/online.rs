@@ -720,7 +720,7 @@ impl ProjectedNaturalGradient {
         // Backtrack along that direction until the same stability certificate
         // used for published laws accepts the update.
         let mut accepted = 1.0;
-        if candidate.validate_incremental(0.0, 10000, stability).is_err() {
+        if candidate.validate_incremental(parameters, 0.0, 10000, stability).is_err() {
             std::mem::swap(proposed, candidate);
             let mut fraction = 0.5;
             loop {
@@ -742,7 +742,7 @@ impl ProjectedNaturalGradient {
                         }
                     }
                 }
-                if candidate.validate_incremental(0.0, 10000, stability).is_ok() {
+                if candidate.validate_incremental(parameters, 0.0, 10000, stability).is_ok() {
                     accepted = fraction;
                     break;
                 }
