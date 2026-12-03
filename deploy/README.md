@@ -1,6 +1,6 @@
 # 实时系统部署
 
-旧版本退出、权威状态交接与数据清理见[迁移清单](../docs/CLEANUP_AND_MIGRATION.md)。
+旧版本退出、权威状态交接与数据清理见[迁移清单](../docs/FINAL_SYSTEM_DESIGN.md#164-迁移与旧消费者删除)。
 
 本页记录当前 Live 配置、发布和只读查询入口，不是新的数学或授权合同。最终发布、真实账户授权、证据交接和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) 为准。
 
@@ -10,7 +10,7 @@
 
 ## 发布反馈
 
-当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
+当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/FINAL_SYSTEM_DESIGN.md#17-唯一数学与生产验收)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
 
 学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
@@ -154,7 +154,7 @@ Real 的处置授权需区分正常 post-only 报价、主动 reduce-only 与模
 
 ## 东京主机新合同验收
 
-使用[分阶段放行](../docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。Real Operating 核对有效发送及处置授权后启用。文档中的 CPU 时间估算仅用于制定测量预算。
+使用[分阶段放行](../docs/FINAL_SYSTEM_DESIGN.md#分阶段放行)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。Real Operating 核对有效发送及处置授权后启用。文档中的 CPU 时间估算仅用于制定测量预算。
 
 目标机核对持续及突发输入、CPU 和内存压力、峰值积压、最老未消费事实、WAL 提交、保护发送与续租尾延迟，以及长期 RSS 与磁盘占用。背压时有界后台让位，账务及未决命令持续处理。
 
