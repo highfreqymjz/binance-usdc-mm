@@ -327,6 +327,9 @@ struct Flow {
     /// form them through; the event thread answers with its durable head.
     anchor_wanted: AtomicBool,
     anchor: Mutex<Option<(u64, [u8; 32])>>,
+    /// The cut of the latest Core checkpoint begun (durable when begun): a
+    /// refused forming is tried again there, once per checkpoint interval.
+    core_checkpoint: Mutex<Option<(u64, [u8; 32])>>,
     report: Mutex<Arc<Report>>,
 }
 
@@ -908,7 +911,8 @@ struct Driver {
     held: Option<Record>,
     /// The statistics an observation failure stopped are being formed
     /// again: a durable cut was asked for (`Asked`), or forming them
-    /// through the cut `Refused.0` was refused and waits for a later one.
+    /// through the cut `Refused.0` was refused and waits for a later Core
+    /// checkpoint cut.
     forming: Forming,
     /// Incremented when the statistics are formed again; work started on
     /// earlier statistics is dropped.
@@ -1163,7 +1167,7 @@ impl Driver {
     /// observed, across a reported gap where they cannot, and empty at the
     /// cut when nothing on disk can be continued. A cut they cannot be
     /// formed through at all (its records could not be read) is tried again
-    /// at the next durable one: nothing here stops for good. The installed
+    /// at the next Core checkpoint cut: nothing here stops for good. The installed
     /// model, control and protection stay as they are. Returns whether
     /// statistics were formed.
     fn form_again(&mut self) -> bool {
@@ -1176,12 +1180,16 @@ impl Driver {
                 self.forming = Forming::Asked(false);
                 return false;
             }
-            Forming::Refused(through) if self.flow.durable.load(Ordering::Acquire) > through => {
-                self.flow.anchor_wanted.store(true, Ordering::Release);
+            Forming::Refused(through) => {
+                // Tried again at the next Core checkpoint cut, whose state is
+                // read from that checkpoint once written (or the one before
+                // it and the WAL between): a refusal that persists costs one
+                // attempt per checkpoint interval.
+                let next = *Flow::slot(&self.flow.core_checkpoint);
+                let Some(cut) = next.filter(|cut| cut.0 > through) else { return false };
                 self.forming = Forming::Asked(true);
-                return false;
+                *Flow::slot(&self.flow.anchor) = Some(cut);
             }
-            Forming::Refused(_) => return false,
             Forming::Asked(_) => {}
         }
         let Some(cut) = Flow::slot(&self.flow.anchor).take() else { return false };
@@ -1215,7 +1223,7 @@ impl Driver {
             }
             Err(refused) => {
                 let refusal = format!(
-                    "{reason}; forming at WAL record {} refused: {refused}; it is tried again at the next durable record",
+                    "{reason}; forming at WAL record {} refused: {refused}; it is tried again at the next Core checkpoint",
                     cut.0,
                 );
                 // Reported once per stop; the status carries each retry.
@@ -1511,6 +1519,7 @@ impl Host {
     /// the observation thread copies them when it stands at `cut`. An older
     /// request still waiting is replaced: only the newest cut is copied.
     pub(crate) fn checkpoint(&self, cut: (u64, [u8; 32])) -> LearningCheckpoint {
+        *Flow::slot(&self.flow.core_checkpoint) = Some(cut);
         let (reply, statistics) = mpsc::channel();
         // Without an observation thread the request is dropped here and
         // its checkpoint thread does not wait.

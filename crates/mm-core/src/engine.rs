@@ -9234,8 +9234,10 @@ impl Replay {
 pub struct Follower {
     replay: Replay,
     cut: (u64, [u8; 32]),
-    /// Where the last WAL read ended; a later one resumes there.
-    position: Option<crate::journal::ReadPosition>,
+    /// Where the last WAL read ended and the record it ended after. Records
+    /// adopted since are skipped by their frame links from there, not read
+    /// again from the first retained frame.
+    position: Option<(crate::journal::ReadPosition, (u64, [u8; 32]))>,
 }
 impl Follower {
     /// Start from the writer's state at `cut`.
@@ -9291,26 +9293,28 @@ impl Follower {
             return Ok(());
         }
         // Read-only: an incomplete final frame of the live writer ends the
-        // iteration and the file is left as it is.
+        // iteration and the file is left as it is. From where the last read
+        // ended (or, the first time, from the first retained frame) the
+        // frames up to the follower's cut are passed by their links: the
+        // records adopted since that read, each read once.
         let mut reader = match self.position {
-            Some(position) => Journal::reader_after_position_with_policy(
-                path, max_record, TailPolicy::RepairTorn, position, self.cut,
+            Some((position, cut)) => Journal::reader_after_position_with_policy(
+                path, max_record, TailPolicy::RepairTorn, position, cut,
             )?,
-            None => {
-                let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
-                while reader.head().0 <= self.cut.0 {
-                    match reader.next_cut() {
-                        Some(Ok(_)) => {}
-                        Some(Err(reason)) => return Err(reason),
-                        None => break,
-                    }
-                }
-                if reader.head() != (self.cut.0 + 1, self.cut.1) {
-                    return Err("follower cut is not retained in the Core WAL".into());
-                }
-                reader
-            }
+            None => Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?,
         };
+        while reader.head().0 <= self.cut.0 {
+            match reader.next_cut() {
+                Some(Ok(_)) => {}
+                Some(Err(reason)) => return Err(reason),
+                None => break,
+            }
+        }
+        // The chain at the follower's cut is the one it stands on.
+        if reader.head() != (self.cut.0 + 1, self.cut.1) {
+            return Err("follower cut is not retained in the Core WAL".into());
+        }
+        self.position = Some((reader.read_position(), self.cut));
         while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(self.replay.state.as_deref(), hash)) {
             let (row, cached) = row?;
             if row.sequence <= self.cut.0 {
@@ -9331,7 +9335,7 @@ impl Follower {
                 },
             )?;
             self.cut = (sequence, reader.head().1);
-            self.position = Some(reader.read_position());
+            self.position = Some((reader.read_position(), self.cut));
             visited?;
             if sequence == through {
                 return Ok(());
