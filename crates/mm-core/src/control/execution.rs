@@ -5,8 +5,14 @@
 //! unresolved. Queue position is never an exchange fact. The belief is a
 //! discrete distribution conditioned on the committed messages:
 //!
-//! - a generation first seen resting joins the back of its level: A is the
-//!   others' displayed quantity at its price at that cut;
+//! - a generation joins the back of its level at its exchange effect time E
+//!   (the transaction time of its private order event). The level is
+//!   recorded from the first sight of its command; A at E is the others'
+//!   displayed quantity of the depth update before E, less the prints
+//!   before E, with the unattributed change of the update that contains E
+//!   split at E's position in it (binomial, the base law's even spread).
+//!   Prints after E serve it; prints before E never do. Without E, or
+//!   without a recorded level before E, the generation has no queue law;
 //! - an ordinary same-price print against it serves the queue from the
 //!   front, A' = max(A − V, 0) (`ExecutionBelief::observe_trade`);
 //! - a fall of the others' displayed quantity that no print accounts for is
@@ -68,6 +74,14 @@ pub struct OrderBelief {
     /// for the generation's matured label.
 #[serde(deserialize_with = "Option::deserialize")]
     pub queue_track: Option<QueueTrack>,
+    /// The level this generation is entering, recorded from the first sight
+    /// of its command until its effect time places it (final design §6).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub queue_entry: Option<QueueEntry>,
+    /// The same record for the generation an unresolved amendment of this
+    /// one requests: (generation, price ticks, record).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub amend_entry: Option<(u64, i64, QueueEntry)>,
     pub filled_lots: i64,
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
@@ -135,6 +149,12 @@ pub struct OrderFact {
     pub resting: bool,
     pub command_pending: bool,
     pub reduce_only: bool,
+    /// Exchange transaction time (ms) at which this generation became
+    /// effective at the venue, once its private order event has given it.
+    pub effective_ms: Option<u64>,
+    /// An unresolved amendment of this generation: the generation it
+    /// requests and its price.
+    pub pending_amend: Option<(u64, i64)>,
 }
 
 impl ExecutionBelief {
@@ -206,6 +226,39 @@ impl ExecutionBelief {
             let others = level.map(|level| (level - own_resting_lots(fact.side, fact.price_atoms)).max(0));
             let mut queue_ahead = prior.and_then(|prior| prior.queue_ahead.clone());
             let mut queue_track = prior.and_then(|prior| prior.queue_track.clone());
+            // The entry record: this generation's own, or the one kept for
+            // it under the generation whose amendment requested it.
+            let mut queue_entry = match prior {
+                Some(prior) => prior.queue_entry.clone(),
+                None => self.orders.values().find_map(|order| order.amend_entry.as_ref()
+                    .filter(|(generation, price, _)| order.order_id == fact.order_id
+                        && *generation == fact.generation && *price == price_ticks)
+                    .map(|(_, _, entry)| entry.clone()))
+                    .or_else(|| QueueEntry::begin(self.depth_ms, self.depth_rebased, level, own_resting_lots(fact.side, fact.price_atoms))),
+            };
+            if queue_track.is_none() {
+                QueueEntry::follow(&mut queue_entry, self.depth_ms, self.depth_rebased, level,
+                    own_resting_lots(fact.side, fact.price_atoms) - if fact.resting { remaining_lots } else { 0 });
+            }
+            // The record of the generation a pending amendment requests.
+            let amend_entry = fact.pending_amend.and_then(|(generation, amend_price_atoms)| {
+                if amend_price_atoms <= 0 || amend_price_atoms % tick != 0 {
+                    return None;
+                }
+                let amend_ticks = amend_price_atoms / tick;
+                let amend_level = covered_depth_lots(book, fact.side, amend_price_atoms, lot);
+                // The old generation's own lots leave that price at the effect.
+                let own_before = own_resting_lots(fact.side, amend_price_atoms);
+                let mut entry = match prior.and_then(|prior| prior.amend_entry.as_ref())
+                    .filter(|(held, price, _)| *held == generation && *price == amend_ticks)
+                {
+                    Some((_, _, entry)) => Some(entry.clone()),
+                    None => return QueueEntry::begin(self.depth_ms, self.depth_rebased, amend_level, own_before)
+                        .map(|entry| (generation, amend_ticks, entry)),
+                };
+                QueueEntry::follow(&mut entry, self.depth_ms, self.depth_rebased, amend_level, own_before);
+                entry.map(|entry| (generation, amend_ticks, entry))
+            });
             if !fact.resting {
                 // A placement not yet confirmed has no queue position.
                 queue_ahead = None;
@@ -214,7 +267,8 @@ impl ExecutionBelief {
                 // Price-time priority: the order was reached, so no external
                 // lot is ahead of it, and later arrivals join behind.
                 queue_ahead = Some(QueueBelief::point(0));
-                let track = queue_track.get_or_insert_with(|| QueueTrack::at_rest(0, self.depth_ms));
+                queue_entry = None;
+                let track = queue_track.get_or_insert_with(|| QueueTrack::reached(self.depth_ms));
                 track.reached = true;
                 track.others_level_lots = others;
                 track.depth_ms = self.depth_ms;
@@ -277,13 +331,23 @@ impl ExecutionBelief {
                         queue_track = None;
                     }
                 }
-            } else if let (Some(others), Some(_), true) = (others, self.depth_ms, prior.is_none_or(|prior| !prior.resting)) {
-                // The generation is first seen resting, on a covered level:
-                // it joined the back, behind the others displayed there. A
-                // generation already resting earlier has no entry depth and
-                // so no queue law (Unknown).
-                queue_ahead = Some(QueueBelief::point(others));
-                queue_track = Some(QueueTrack::at_rest(others, self.depth_ms));
+            } else if let (Some(entry), Some(effective_ms)) = (queue_entry.as_ref(), fact.effective_ms) {
+                // Resting, its effect time known: place it once a depth
+                // update at or after that time has closed its entry window.
+                match entry.rest(effective_ms, remaining_lots, removal_ahead_odds)? {
+                    QueueRest::Placed(track) => {
+                        queue_ahead = Some(track.view(track.others_level_lots));
+                        queue_track = Some(*track);
+                        queue_entry = None;
+                    }
+                    QueueRest::Waiting => queue_ahead = None,
+                    // No level was recorded before it took effect: there is
+                    // no entry depth and so no queue law (Unknown).
+                    QueueRest::Unknown => {
+                        queue_ahead = None;
+                        queue_entry = None;
+                    }
+                }
             } else {
                 queue_ahead = None;
             }
@@ -299,6 +363,8 @@ impl ExecutionBelief {
                     same_level_ahead_lots,
                     queue_ahead,
                     queue_track,
+                    queue_entry,
+                    amend_entry,
                     filled_lots,
                     resting: fact.resting,
                     confirmed_resting_since_ns,
@@ -330,10 +396,32 @@ impl ExecutionBelief {
     ) -> Result<()> {
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
             && order.price_ticks == price_ticks && order.queue_track.as_ref().is_some_and(|track| !track.reached);
+        let entering = |order: &OrderBelief| order.side == -aggressor
+            && ((order.price_ticks == price_ticks && order.queue_entry.is_some())
+                || order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks));
+        let print_ms = self.print_ms;
+        // The prints at a level a generation is entering are placed against
+        // its effect time when that is known.
+        if self.orders.values().any(entering) {
+            for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| entering(order)) {
+                let print = ordinary_lots.zip(print_ms);
+                if order.price_ticks == price_ticks {
+                    match (order.queue_entry.as_mut(), print) {
+                        (Some(entry), Some((lots, ms))) => entry.prints.push((ms, lots)),
+                        _ => order.queue_entry = None,
+                    }
+                }
+                if order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks) {
+                    match (order.amend_entry.as_mut(), print) {
+                        (Some((_, _, entry)), Some((lots, ms))) => entry.prints.push((ms, lots)),
+                        _ => order.amend_entry = None,
+                    }
+                }
+            }
+        }
         if !self.orders.values().any(touched) {
             return Ok(());
         }
-        let print_ms = self.print_ms;
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
             let (Some(lots), Some(ms), Some(track)) = (ordinary_lots, print_ms, order.queue_track.as_mut()) else {
                 order.queue_ahead = None;
@@ -351,10 +439,12 @@ impl ExecutionBelief {
             if ms > depth_ms || (ms == depth_ms && !closes) {
                 // After the last depth update: served now, settled with the next.
                 track.pending_prints.push((ms, lots));
+                track.printed_lots = track.printed_lots.saturating_add(lots);
             } else if let Some(window) = track.last_window.as_mut().filter(|window| ms > window.from_ms) {
                 // Its window was settled without it: settle it again from
                 // the belief before that window.
                 window.prints.push((ms, lots));
+                track.printed_lots = track.printed_lots.saturating_add(lots);
                 let (settled, exposure) = window.settle(removal_ahead_odds)?;
                 track.settled = settled;
                 track.removal_exposure_lots = window.exposure_before + exposure;
@@ -381,8 +471,11 @@ pub struct QueueTrack {
     pub others_level_lots: Option<i64>,
     /// Exchange time (ms) of the depth update `settled` is conditioned through.
     pub depth_ms: Option<u64>,
-    /// A when the generation was first seen resting.
-    pub ahead_at_rest_lots: i64,
+    /// E[A] at the generation's effect time.
+    pub ahead_at_rest_lots: f64,
+    /// Ordinary lots printed at the price after the effect time and before
+    /// the order was first reached.
+    pub printed_lots: i64,
     /// Σ c·E[A]/L over the identifiable removals before the order was first
     /// reached: the removals ahead the uniform allocation expects.
     pub removal_exposure_lots: f64,
@@ -397,10 +490,11 @@ pub struct QueueTrack {
 }
 
 impl QueueTrack {
-    fn at_rest(ahead: i64, depth_ms: Option<u64>) -> Self {
+    /// A generation an own fill has reached.
+    fn reached(depth_ms: Option<u64>) -> Self {
         Self {
-            others_level_lots: Some(ahead), depth_ms, ahead_at_rest_lots: ahead, removal_exposure_lots: 0.0,
-            reached: false, settled: QueueBelief::point(ahead), pending_prints: Vec::new(), last_window: None,
+            others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, printed_lots: 0, removal_exposure_lots: 0.0,
+            reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), last_window: None,
         }
     }
 
@@ -413,6 +507,121 @@ impl QueueTrack {
             belief.cap(others);
         }
         belief
+    }
+}
+
+/// The level a generation is entering (final design §6): the displayed
+/// lots at its price at each depth update since the first sight of its
+/// command, and the ordinary prints there, by exchange time. Its effect
+/// time places it among them (`QueueEntry::rest`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueEntry {
+    /// (exchange ms of the depth update, displayed lots, own lots among
+    /// them that leave when the generation takes effect).
+    updates: Vec<(u64, i64, i64)>,
+    /// (exchange ms, ordinary lots) of the prints at the price.
+    prints: Vec<(u64, i64)>,
+}
+
+enum QueueRest {
+    Placed(Box<QueueTrack>),
+    /// No depth update at or after the effect time yet.
+    Waiting,
+    Unknown,
+}
+
+impl QueueEntry {
+    fn begin(depth_ms: Option<u64>, rebased: bool, level: Option<i64>, own_before: i64) -> Option<Self> {
+        let (ms, level) = depth_ms.filter(|_| !rebased).zip(level)?;
+        Some(Self { updates: vec![(ms, level, own_before)], prints: Vec::new() })
+    }
+
+    /// Record the latest depth update; a level that is not covered, an
+    /// update without its exchange time or a rebuilt book ends the record.
+    fn follow(entry: &mut Option<Self>, depth_ms: Option<u64>, rebased: bool, level: Option<i64>, own_before: i64) {
+        let Some(held) = entry.as_mut() else { return };
+        match (depth_ms.filter(|_| !rebased), level, held.updates.last().map(|update| update.0)) {
+            (Some(ms), Some(level), Some(last)) if ms > last => held.updates.push((ms, level, own_before)),
+            (Some(ms), Some(_), Some(last)) if ms == last => {}
+            _ => *entry = None,
+        }
+    }
+
+    /// Place the generation at its effect time E, with `own_lots` resting.
+    /// The update that contains E closes the window (t₀, t₁], t₀ < E ≤ t₁:
+    /// L₀ others before it, L₁ after it (the own lots are displayed from E
+    /// on). Its prints before E took V_b lots that never served the order;
+    /// those from E on serve it. The change the prints do not account for
+    /// is c removed lots (or joined lots when the level rose), spread
+    /// evenly over the window under the base law: the part before E is
+    /// Binomial(·, (E − t₀)/(t₁ − t₀)), and
+    ///   A_E = L₀ − V_b − C_b   (removals)   or   L₀ − V_b + J_b   (joins).
+    /// Everyone displayed at E is ahead, so the rest of the window is
+    /// settled on a population of A_E; later updates are whole windows.
+    fn rest(&self, effective_ms: u64, own_lots: i64, odds: f64) -> Result<QueueRest> {
+        let others = |&(ms, level, own_before): &(u64, i64, i64)| (level - if ms >= effective_ms { own_lots } else { own_before }).max(0);
+        let Some(index) = self.updates.iter().position(|update| update.0 >= effective_ms) else { return Ok(QueueRest::Waiting) };
+        if index == 0 {
+            return Ok(QueueRest::Unknown);
+        }
+        let (from, to) = (self.updates[index - 1].0, self.updates[index].0);
+        let (before_level, after_level) = (others(&self.updates[index - 1]), others(&self.updates[index]));
+        let lots_in = |low: u64, high: u64| -> Vec<(u64, i64)> {
+            self.prints.iter().copied().filter(|print| print.0 > low && print.0 <= high).collect()
+        };
+        // A print at E's own millisecond is not known to follow it: it does not serve.
+        let earlier: i64 = self.prints.iter().filter(|print| print.0 > from && print.0 <= effective_ms).map(|print| print.1).sum();
+        let later = lots_in(effective_ms, to);
+        let later_lots: i64 = later.iter().map(|print| print.1).sum();
+        let unattributed = before_level - after_level - earlier - later_lots;
+        let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
+        let (mut atoms, mut exposure, mut ahead) = (Vec::new(), 0.0, 0.0);
+        for (split, weight) in QueueMoments::point(unattributed.abs()).thinned(position).atoms() {
+            if weight <= 0.0 {
+                continue;
+            }
+            let split = split.clamp(0, unattributed.abs());
+            let (at_effect, removed_after) = if unattributed >= 0 {
+                ((before_level - earlier - split).max(0), unattributed - split)
+            } else {
+                ((before_level - earlier + split).max(0), 0)
+            };
+            let window = QueueWindow {
+                before: QueueBelief::point(at_effect), exposure_before: 0.0, level_before_lots: at_effect,
+                fall_lots: later_lots + removed_after, from_ms: effective_ms, to_ms: to, prints: later.clone(),
+            };
+            let (belief, added) = window.settle(odds)?;
+            ahead += weight * at_effect as f64;
+            exposure += weight * added;
+            atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+        }
+        let mut settled = QueueBelief { atoms };
+        settled.settle();
+        settled.cap(after_level);
+        let mut track = QueueTrack {
+            others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots: ahead,
+            printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
+            removal_exposure_lots: exposure, reached: false, settled, pending_prints: Vec::new(), last_window: None,
+        };
+        for pair in self.updates[index..].windows(2) {
+            let (level_before, level_now) = (others(&pair[0]), others(&pair[1]));
+            let window = QueueWindow {
+                before: track.settled.clone(), exposure_before: track.removal_exposure_lots,
+                level_before_lots: level_before, fall_lots: (level_before - level_now).max(0),
+                from_ms: pair[0].0, to_ms: pair[1].0, prints: lots_in(pair[0].0, pair[1].0),
+            };
+            let (settled, added) = window.settle(odds)?;
+            track.settled = settled;
+            track.settled.cap(level_now);
+            track.removal_exposure_lots = window.exposure_before + added;
+            track.others_level_lots = Some(level_now);
+            track.depth_ms = Some(pair[1].0);
+            track.last_window = Some(window);
+        }
+        let last = track.depth_ms.unwrap_or(to);
+        track.pending_prints = self.prints.iter().copied().filter(|print| print.0 > last).collect();
+        Ok(QueueRest::Placed(Box::new(track)))
     }
 }
 

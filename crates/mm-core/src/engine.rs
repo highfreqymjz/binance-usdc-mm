@@ -3636,6 +3636,24 @@ impl State {
                 resting: !unacknowledged,
                 command_pending: managed.order.pending != Pending::None,
                 reduce_only: managed.reduce_only,
+                // The exchange time at which this generation took effect:
+                // the accepted Post that created it or amendment that
+                // requested it, once its private order event has arrived.
+                effective_ms: self.order_generation_commands(id).find_map(|intent| {
+                    let creates = match &intent.command.action {
+                        Action::Post { key, .. } => key.id == id && key.generation == managed.generation,
+                        Action::Amend { key, new_generation, .. } => key.id == id && *new_generation == managed.generation,
+                        _ => false,
+                    };
+                    intent.receipt.as_ref().filter(|receipt| creates && receipt.outcome == ReceiptOutcome::Accepted)?.effective_ms
+                }),
+                pending_amend: self.pending_commands_for_order(id).find_map(|(_, intent)| match &intent.command.action {
+                    Action::Amend { key, new_generation, price, .. } if key.id == id && key.generation == managed.generation
+                        && matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared
+                            | CommandStatus::Attempted | CommandStatus::Unknown) =>
+                        price.checked_mul(units.tick).map(|price_atoms| (*new_generation, price_atoms)),
+                    _ => None,
+                }),
             });
         }
         // The privately calibrated odds of the removal allocation; the

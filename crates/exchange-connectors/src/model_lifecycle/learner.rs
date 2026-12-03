@@ -632,7 +632,7 @@ impl QueueRemovalCalibration {
                     let label = ReachedLabel {
                         native_trade_id: trade.native_trade_id,
                         fill_lots: trade.quantity / units.lot,
-                        ahead_at_rest_lots: queue.ahead_at_rest_lots,
+                        ahead_at_rest_lots: queue.ahead_at_rest_lots.round() as i64,
                         removal_exposure_lots: queue.removal_exposure_lots,
                         partial: after.execution.orders.get(&key).is_some_and(|order| order.remaining_lots > 0),
                     };
@@ -672,7 +672,7 @@ impl QueueRemovalCalibration {
                         .filter(|queue| !queue.reached)
                     {
                         // At least one lot was still ahead when it ended.
-                        self.close(false, 0, queue.ahead_at_rest_lots - track.printed_lots - 1, queue.removal_exposure_lots);
+                        self.close(false, 0, queue.ahead_at_rest_lots.round() as i64 - track.printed_lots - 1, queue.removal_exposure_lots);
                     }
                 }
             }
@@ -681,9 +681,10 @@ impl QueueRemovalCalibration {
             if order.reduce_only || !order.resting || order.filled_lots != 0
                 || order.queue_track.as_ref().is_none_or(|queue| queue.reached)
                 || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
-                || before.execution.orders.get(key).is_some_and(|prior| prior.resting)
+                || before.execution.orders.get(key).is_some_and(|prior| prior.queue_track.is_some())
             {
-                // Only a generation seen from its first resting state, unfilled.
+                // Only a generation the Core has just placed in its queue
+                // (it places one only from its recorded entry), unfilled.
                 continue;
             }
             self.open.push(QueueLabelTrack {
@@ -691,7 +692,8 @@ impl QueueRemovalCalibration {
                 generation: key.generation,
                 side: order.side,
                 price_atoms: order.price_ticks.saturating_mul(units.tick),
-                printed_lots: 0,
+                // The prints since its effect time that the Core has placed.
+                printed_lots: order.queue_track.as_ref().map_or(0, |queue| queue.printed_lots),
                 last_print: None,
                 reached: None,
             });
