@@ -4129,7 +4129,7 @@ impl InventoryReview {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_cycle(
         &mut self, execution: &ExecutionLaw, contract: &crate::contracts::Contract, side: i8, price: i64, lots: i64,
-        ahead: i64, origin: i64, fee: &super::reward::MakerFee, post_rejection_test: &super::fill::PostRejectionTest,
+        ahead: i64, origin: i64, fee: &super::reward::MakerFee, _post_rejection_test: &super::fill::PostRejectionTest,
         work: &mut dyn SolverWork,
     ) -> Result<ReferenceCycle> {
         let count = usize::try_from(lots).ok().filter(|&count| count > 0).ok_or("reference cycle has no quantity")?;
@@ -4143,20 +4143,11 @@ impl InventoryReview {
         // One source for every command law (`fill::CommandClock`), the
         // same the live scan reads.
         let clock = super::fill::CommandClock::of(execution);
-        // The Post rejection share (`fill::post_rejection_support`): a point,
-        // or before the Post's first own answer its support [0, ρ̄] from the
-        // review's rows, tested on every real rejection (#409 C8; [0, 1]
-        // once refuted). The cycle is valued at the support's lower end and
-        // its width moves into the truncation error (`truncated_cycle` 5).
-        let rows = self.live_point_rows(work)?;
-        work.charge(rows.len())?;
-        let support = super::fill::post_rejection_support(
-            execution, rows.iter().map(|row| (row.probability, row.support_lower_seconds)), post_rejection_test,
-        );
-        if !(0.0 <= support.share.lower && support.share.lower <= support.share.upper && support.share.upper <= 1.0) {
-            return Err("Unknown: the Post rejection support is not a share".into());
+        let support = super::fill::post_rejection_support(execution);
+        if support.share.lower != support.share.upper {
+            return Err("Unknown: reference cycle requires bounded ranking for Post rejection support".into());
         }
-        let (accepted, rejection_bound) = (1.0 - support.share.lower, support.share.upper - support.share.lower);
+        let (accepted, rejection_bound) = (1.0 - support.share.lower, 0.0);
         // A new Post joins the back of its level: the lots ahead are the
         // others' displayed lots there, a point (final design §6); the
         // continuation's removal moves it up from there.

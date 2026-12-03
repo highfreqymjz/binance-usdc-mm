@@ -1382,21 +1382,43 @@ impl SideLaw {
 /// row's event arrived.
 type SideStates = [(f64, Option<(Generation, bool)>); 3];
 
-/// One side's marginal at a row, or the two ends of its support
+/// One side's marginal at a row, or the evaluated points of its support
 /// (`LiveScan::side_states`), without a heap allocation.
 #[derive(Clone, Copy)]
 struct Marginals {
-    states: [SideStates; 2],
+    states: [SideStates; 4],
     count: usize,
 }
 
 impl Marginals {
     fn one(states: SideStates) -> Self {
-        Self { states: [states, states], count: 1 }
+        Self { states: [states; 4], count: 1 }
     }
 
     fn as_slice(&self) -> &[SideStates] {
         &self.states[..self.count]
+    }
+
+    fn post(generation: Generation, acceptance: Interval) -> Self {
+        let at = |accepted: f64, live: f64| [
+            (live, Some((generation, true))),
+            (accepted - live, Some((generation, false))),
+            (1.0 - accepted, None),
+        ];
+        let low = acceptance.lower;
+        let high = acceptance.upper;
+        let mut states = [at(low, 0.0); 4];
+        let mut count = 0;
+        for accepted in [low, high] {
+            for live in [0.0, accepted] {
+                let candidate = at(accepted, live);
+                if !states[..count].iter().any(|state| state[0].0 == live && state[1].0 == accepted - live) {
+                    states[count] = candidate;
+                    count += 1;
+                }
+            }
+        }
+        Self { states, count }
     }
 }
 
@@ -1509,10 +1531,8 @@ struct LiveScan<'a> {
     pmfs: Vec<kernel::ServicePmf>,
     values: super::inventory::PointValueStrip,
     /// The point command laws, and the node of every command sent at this
-    /// cut at every row (`kernel::InventoryReview::command_nodes`); without
-    /// a point Post rejection share, the Post's node under share zero, and
-    /// each end of the share's support from it
-    /// (`fill::Standing::posted_with_rejection`).
+    /// cut at every row (`kernel::InventoryReview::command_nodes`). New
+    /// Posts construct their support without a point command node.
     clock: super::fill::CommandClock<'a>,
     nodes: kernel::CommandNodes,
     /// The nodes of each command in flight at the cut, by its age's bits
@@ -1521,9 +1541,6 @@ struct LiveScan<'a> {
     /// The rejection share of a Post sent at this cut at each end of its
     /// support (`fill::post_rejection_support`): equal ends for a point.
     rejection_ends: [f64; 2],
-    /// Which end of the support each side's unknown outcome mass takes in
-    /// the valuation under way: index 0 the ask side, 1 the bid side.
-    corner: std::cell::Cell<[usize; 2]>,
     contract: &'a crate::contracts::Contract,
     touch: Touch,
     /// The inventory at the cut under valuation: one point of the support
@@ -1704,7 +1721,9 @@ impl LiveScan<'_> {
         for (index, row) in self.rows.iter().enumerate() {
             if row.aggressor.zip(row.measure).is_none() { continue; }
             let states = self.side_states(target, index)?;
-            let Some(states) = states.as_slice().first() else { continue };
+            let [states] = states.as_slice() else {
+                return Err("fill support does not identify a point prediction".into());
+            };
             for &(mass, state) in states {
                 let Some((generation, in_row)) = state.filter(|_| mass > 0.0) else { continue };
                 let quantity = if Some(generation.slot) == variable { lots } else { generation.lots };
@@ -1763,57 +1782,59 @@ impl LiveScan<'_> {
         }))
     }
 
-    /// The end of the support that `side`'s unknown outcome mass takes in
-    /// the valuation under way.
-    fn end(&self, side: i8) -> usize {
-        self.corner.get()[usize::from(side > 0)]
-    }
-
     /// The command node of a generation of this life at live row `index`,
-    /// its command sent `age` seconds before the cut. A Post sent at this
-    /// cut without a point rejection share takes the end of its support
-    /// under valuation; a Post in flight needs the point share (the answer
-    /// times of rejected Posts are not retained: `fill::CommandClock::node`).
-    fn node(&self, life: Life, side: i8, age: f64, index: usize) -> Result<super::fill::Standing> {
+    /// its command sent `age` seconds before the cut.
+    fn node(&self, life: Life, age: f64, index: usize) -> Result<super::fill::Standing> {
         if age > 0.0 {
             let nodes = self.aged.iter().find(|(bits, _)| *bits == age.to_bits())
                 .ok_or("command age without its nodes")?;
             return nodes.1.standing(life, index);
         }
-        let standing = self.nodes.standing(life, index)?;
-        Ok(match life {
-            Life::Posted if self.clock.post_rejection().is_none() =>
-                standing.posted_with_rejection(self.rejection_ends[self.end(side)]),
-            _ => standing,
-        })
+        self.nodes.standing(life, index)
+    }
+
+    fn new_post_acceptance(&self, index: usize) -> Result<Interval> {
+        let probability = self.rows[index].probability;
+        // Fréchet bounds on acceptance intersected with this row.
+        Interval::new(
+            ((probability - self.rejection_ends[1]) / probability).max(0.0),
+            ((1.0 - self.rejection_ends[0]) / probability).min(1.0),
+        )
     }
 
     /// The states of one side at live row `index`, as one marginal, or as
     /// the ends of its support when it is not determined: a following Post
     /// is sent at the next decision, whose lag after this cut has no
-    /// published law, so its mass in the book at the row lies anywhere from
-    /// 0 (a lag past the row) to the mass of a Post sent at this cut.
+    /// published law. Its in-book mass can range from zero to its entire
+    /// accepted mass, since an effect can precede its receipt.
     fn side_states(&self, side: &SideLaw, index: usize) -> Result<Marginals> {
         let none = (0.0, None);
         Ok(match *side {
             SideLaw::Empty => Marginals::one([(1.0, None), none, none]),
+            SideLaw::One(generation) if generation.life == Life::Posted && generation.order.age == 0.0 => {
+                Marginals::post(generation, self.new_post_acceptance(index)?)
+            }
             SideLaw::One(generation) => {
-                let node = self.node(generation.life, generation.order.side, generation.order.age, index)?;
-                Marginals::one([(node.live, Some((generation, true))), (node.pending, Some((generation, false))), (node.gone, None)])
+                let node = self.node(generation.life, generation.order.age, index)?;
+                if generation.life == Life::Posted {
+                    Marginals::post(generation, Interval::point(node.live + node.pending))
+                } else {
+                    Marginals::one([
+                        (node.live, Some((generation, true))),
+                        (node.pending, Some((generation, false))),
+                        (node.gone, None),
+                    ])
+                }
             }
             SideLaw::Following(generation) => {
                 // In the book at the row, accepted but not yet there (it
                 // rests from the row's end), or rejected.
-                let node = self.node(Life::Posted, generation.order.side, 0.0, index)?;
-                let at = |live: f64| [
-                    (live, Some((generation, true))), (node.live + node.pending - live, Some((generation, false))), (node.gone, None),
-                ];
-                Marginals { states: [at(node.live), at(0.0)], count: 2 }
+                Marginals::post(generation, self.new_post_acceptance(index)?)
             }
             SideLaw::Amend { new, old } => {
                 // Applied (the new generation), in flight or refused (the
                 // old one), or terminated by the venue.
-                let node = self.node(Life::Amended, new.order.side, new.order.age, index)?;
+                let node = self.node(Life::Amended, new.order.age, index)?;
                 Marginals::one([(node.live, Some((new, true))), (node.pending, Some((old, true))), (node.gone, None)])
             }
         })
@@ -2401,37 +2422,59 @@ impl LiveScan<'_> {
         // One accumulator per end of the outcome support: the masses differ
         // by end, the branch values do not (no branch reads an outcome
         // share: remainders read only whether a command was answered).
+        let post_forecast = matches!(action.target, SideLaw::One(generation) | SideLaw::Following(generation)
+            if generation.life == Life::Posted);
         let mut valued: Vec<Valued> = ends.iter().map(|_| Valued {
             values: base.clone(), upper: base.clone(), reads: vec![0.0; count], spread: vec![0.0; count],
-            forecast: RowForecast { fill: 0.0, fixed: [0.0; 2], lots: vec![0.0; count], squared: vec![0.0; count] },
+            forecast: RowForecast {
+                fill: 0.0, fixed: [0.0; 2], lots: vec![0.0; count], squared: vec![0.0; count],
+                upper_only: post_forecast,
+            },
         }).collect();
-        let booked_end = self.corner.get();
         // The branch value and reads of each (target state, other state) of
         // a row, per quantity.
         let mut branches: Vec<Vec<f64>> = (0..9).map(|_| vec![0.0; count]).collect();
         let mut branch_reads: Vec<Vec<f64>> = (0..9).map(|_| vec![0.0; count]).collect();
         let (mut row_low, mut row_high, mut row_reads) = (vec![0.0_f64; count], vec![0.0_f64; count], vec![0.0_f64; count]);
-        let mut states: Vec<(SideStates, Marginals)> = Vec::with_capacity(ends.len());
+        let mut states: Vec<(Marginals, Marginals)> = Vec::with_capacity(ends.len());
         let mut vertices: Vec<[f64; 9]> = Vec::new();
+        let fixed_other_state = match action.other {
+            SideLaw::Empty => Some(2),
+            SideLaw::One(generation) if generation.life == Life::Resting => Some(0),
+            _ => None,
+        };
+        let mut single_post = if matches!(action.target, SideLaw::One(generation)
+            if generation.life == Life::Posted && generation.order.age == 0.0)
+            && fixed_other_state.is_some()
+        {
+            let rows = self.rows.len();
+            let search = if matches!(self.rejection_ends, [0.0, 0.0] | [0.0, 1.0] | [1.0, 1.0]) {
+                0
+            } else {
+                (usize::BITS - rows.leading_zeros()) as usize
+            };
+            work.charge(count.saturating_mul(rows).saturating_mul(2 * search + 1))?;
+            reserve_solver_items::<(f64, f64, f64)>(work, count.saturating_mul(rows))?;
+            Some((0..count).map(|_| Vec::with_capacity(rows)).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let mut rejected_value = 0.0;
         for (index, row) in self.rows.iter().enumerate() {
             states.clear();
-            for &end in ends {
-                self.corner.set(end);
-                let target = self.side_states(&action.target, index);
-                let other = self.side_states(&action.other, index);
-                self.corner.set(booked_end);
-                let target = target?;
-                let [target] = target.as_slice() else {
-                    return Err("the scanned side has one marginal at a row".into());
-                };
-                states.push((*target, other?));
-            }
-            let mut target_present = [false; 3];
+            let target = self.side_states(&action.target, index)?;
+            let other = self.side_states(&action.other, index)?;
+            states.resize(ends.len(), (target, other));
+            // The mass allocator measures both accepted states against the
+            // value of rejection, even when the rejection share is zero.
+            let mut target_present = [false, false, single_post.is_some()];
             let mut other_present = [false; 3];
             let mut other_state: [Option<(Generation, bool)>; 3] = [None; 3];
-            for (target, others) in &states {
-                for i in 0..3 {
-                    target_present[i] |= target[i].0 > 0.0;
+            for (targets, others) in &states {
+                for target in targets.as_slice() {
+                    for i in 0..3 {
+                        target_present[i] |= target[i].0 > 0.0;
+                    }
                 }
                 for other in others.as_slice() {
                     for j in 0..3 {
@@ -2445,10 +2488,21 @@ impl LiveScan<'_> {
             // The target's state at index i is the same generation at every
             // end; only its mass differs.
             let target_state: [Option<(Generation, bool)>; 3] = [0, 1, 2].map(|i| states.iter()
-                .find(|(target, _)| target[i].0 > 0.0).and_then(|(target, _)| target[i].1));
-            for (end, (target_states, _)) in states.iter().enumerate() {
+                .flat_map(|(targets, _)| targets.as_slice())
+                .find(|target| target[i].0 > 0.0).and_then(|target| target[i].1));
+            for (end, (targets, _)) in states.iter().enumerate() {
                 let forecast = &mut valued[end].forecast;
-                for &(target_mass, target) in target_states {
+                let forecast_states = if post_forecast {
+                    // An accepted Post can still be pending throughout the
+                    // first step. Its live mass bounds each nonnegative fill moment.
+                    let live = targets.as_slice().iter().map(|states| states[0])
+                        .max_by(|left, right| left.0.total_cmp(&right.0))
+                        .unwrap_or((0.0, None));
+                    [live, (0.0, None), (0.0, None)]
+                } else {
+                    targets.states[0]
+                };
+                for (target_mass, target) in forecast_states {
                     if target_mass <= 0.0 { continue; }
                     let scanned = target.filter(|(generation, _)| variable.is_some_and(|variable| variable.slot == generation.slot));
                     let Some((generation, in_row)) = target else { continue };
@@ -2509,28 +2563,99 @@ impl LiveScan<'_> {
                     }
                 }
             }
+            if let (Some(increments), Some(other)) = (&mut single_post, fixed_other_state) {
+                let rejected = branches[6 + other][0];
+                rejected_value += row.probability * rejected;
+                for (offset, increments) in increments.iter_mut().enumerate() {
+                    let live = branches[other][offset];
+                    let pending = branches[3 + other][offset];
+                    let accepted_low = live.min(pending);
+                    let accepted_high = live.max(pending);
+                    increments.push((accepted_low - rejected, accepted_high - rejected, row.probability));
+                    let reads = (0..3).filter(|&state| target_present[state])
+                        .map(|state| branch_reads[3 * state + other][offset]).fold(0.0_f64, f64::max);
+                    let spread = if self.rejection_ends[0] == 1.0 {
+                        0.0
+                    } else if self.rejection_ends[1] == 0.0 {
+                        accepted_high - accepted_low
+                    } else {
+                        accepted_high.max(rejected) - accepted_low.min(rejected)
+                    };
+                    for value in &mut valued {
+                        value.reads[offset] += row.probability * reads;
+                        value.spread[offset] += row.probability * spread;
+                    }
+                }
+                continue;
+            }
             // The range of Σ J B over the joint masses of this row, per end,
             // with the largest reads; and the spread of the present branches.
-            for (end, (target_states, other_alternatives)) in states.iter().enumerate() {
+            for (end, (target_alternatives, other_alternatives)) in states.iter().enumerate() {
                 row_low.fill(f64::INFINITY);
                 row_high.fill(f64::NEG_INFINITY);
                 row_reads.fill(0.0);
-                let p: [f64; 3] = [0, 1, 2].map(|i| target_states[i].0.max(0.0));
-                for other_states in other_alternatives.as_slice() {
-                    let q: [f64; 3] = [0, 1, 2].map(|j| other_states[j].0.max(0.0));
-                    couplings(p, q, &mut vertices, work)?;
-                    for coupling in &vertices {
-                        for offset in 0..count {
-                            let (mut value, mut read) = (0.0, 0.0);
-                            for (cell, &mass) in coupling.iter().enumerate() {
-                                if mass > 0.0 {
-                                    value += mass * branches[cell][offset];
-                                    read += mass * branch_reads[cell][offset];
+                let target_count = target_present.iter().filter(|&&present| present).count();
+                let other_count = other_present.iter().filter(|&&present| present).count();
+                if target_count > 1 && other_count > 1
+                    && (target_alternatives.count > 1 || other_alternatives.count > 1)
+                {
+                    // Joint extrema can occur at interior marginal masses.
+                    // Bound each side by relaxing the opposite marginal,
+                    // then intersect the two bounds.
+                    for offset in 0..count {
+                        let by_side = |marginals: &Marginals, transpose: bool| {
+                            let mut lower = [0.0; 3];
+                            let mut upper = [0.0; 3];
+                            let mut reads = [0.0_f64; 3];
+                            let (own, opposite) = if transpose { (other_present, target_present) }
+                                else { (target_present, other_present) };
+                            for i in (0..3).filter(|&i| own[i]) {
+                                lower[i] = f64::INFINITY;
+                                upper[i] = f64::NEG_INFINITY;
+                                for j in (0..3).filter(|&j| opposite[j]) {
+                                    let cell = if transpose { 3 * j + i } else { 3 * i + j };
+                                    lower[i] = lower[i].min(branches[cell][offset]);
+                                    upper[i] = upper[i].max(branches[cell][offset]);
+                                    reads[i] = reads[i].max(branch_reads[cell][offset]);
                                 }
                             }
-                            row_low[offset] = row_low[offset].min(value);
-                            row_high[offset] = row_high[offset].max(value);
-                            row_reads[offset] = row_reads[offset].max(read);
+                            let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, 0.0_f64];
+                            for states in marginals.as_slice() {
+                                let weighted = |values: [f64; 3]| -> f64 {
+                                    (0..3).map(|i| states[i].0 * values[i]).sum()
+                                };
+                                bounds[0] = bounds[0].min(weighted(lower));
+                                bounds[1] = bounds[1].max(weighted(upper));
+                                bounds[2] = bounds[2].max(weighted(reads));
+                            }
+                            bounds
+                        };
+                        let target = by_side(target_alternatives, false);
+                        let other = by_side(other_alternatives, true);
+                        row_low[offset] = target[0].max(other[0]);
+                        row_high[offset] = target[1].min(other[1]);
+                        row_reads[offset] = target[2].min(other[2]);
+                    }
+                } else {
+                    for target_states in target_alternatives.as_slice() {
+                        let p: [f64; 3] = [0, 1, 2].map(|i| target_states[i].0.max(0.0));
+                        for other_states in other_alternatives.as_slice() {
+                            let q: [f64; 3] = [0, 1, 2].map(|j| other_states[j].0.max(0.0));
+                            couplings(p, q, &mut vertices, work)?;
+                            for coupling in &vertices {
+                                for offset in 0..count {
+                                    let (mut value, mut read) = (0.0, 0.0);
+                                    for (cell, &mass) in coupling.iter().enumerate() {
+                                        if mass > 0.0 {
+                                            value += mass * branches[cell][offset];
+                                            read += mass * branch_reads[cell][offset];
+                                        }
+                                    }
+                                    row_low[offset] = row_low[offset].min(value);
+                                    row_high[offset] = row_high[offset].max(value);
+                                    row_reads[offset] = row_reads[offset].max(read);
+                                }
+                            }
                         }
                     }
                 }
@@ -2541,7 +2666,7 @@ impl LiveScan<'_> {
                     valued.reads[offset] += row.probability * row_reads[offset];
                     if commanded {
                         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-                        for i in (0..3).filter(|&i| p[i] > 0.0) {
+                        for i in (0..3).filter(|&i| target_alternatives.as_slice().iter().any(|states| states[i].0 > 0.0)) {
                             for j in (0..3).filter(|&j| other_present[j]) {
                                 low = low.min(branches[3 * i + j][offset]);
                                 high = high.max(branches[3 * i + j][offset]);
@@ -2554,6 +2679,17 @@ impl LiveScan<'_> {
                 }
             }
         }
+        if let Some(increments) = &mut single_post {
+            let acceptance = [1.0 - self.rejection_ends[1], 1.0 - self.rejection_ends[0]];
+            for (offset, increments) in increments.iter_mut().enumerate() {
+                let low = allocate_acceptance(increments, acceptance, false);
+                let high = allocate_acceptance(increments, acceptance, true);
+                for value in &mut valued {
+                    value.values[offset] = base[offset] + rejected_value + low;
+                    value.upper[offset] = base[offset] + rejected_value + high;
+                }
+            }
+        }
         if valued.iter().any(|valued| valued.values.iter().chain(&valued.upper).chain(&valued.reads).chain(&valued.spread)
             .any(|value| !value.is_finite()))
         {
@@ -2562,32 +2698,17 @@ impl LiveScan<'_> {
         Ok(valued)
     }
 
-    /// `value_action` at every end of the support of the unknown outcome
-    /// masses (one valuation when every outcome has a point law). An
-    /// action's value is affine in each side's mass, so its envelope over
-    /// the support is attained at these ends; the queue laws do not depend
-    /// on the masses and are built once. The branch values do not depend
-    /// on the ends, so the ends of one inventory share one pass over the
-    /// rows (`value_action`); each inventory of the support is its own
-    /// pass. The results follow the order of `corners`.
-    fn value_corners(&self, action: &ScanAction, corners: &[Corner], work: &mut dyn SolverWork) -> Result<Vec<Valued>> {
-        let mut valued: Vec<Option<Valued>> = corners.iter().map(|_| None).collect();
+    /// Evaluate the complete command support for each possible starting inventory.
+    fn value_inventories(&self, action: &ScanAction, inventories: &[i64], work: &mut dyn SolverWork) -> Result<Vec<Valued>> {
+        let mut valued = Vec::with_capacity(inventories.len());
         let booked = self.inventory.get();
-        let mut start = 0;
-        while start < corners.len() {
-            let inventory = corners[start].1;
-            let indices: Vec<usize> = (start..corners.len()).filter(|&index| corners[index].1 == inventory)
-                .filter(|&index| valued[index].is_none()).collect();
-            let ends: Vec<[usize; 2]> = indices.iter().map(|&index| corners[index].0).collect();
+        for &inventory in inventories {
             self.inventory.set(inventory);
-            let result = self.value_action(action, &ends, work);
+            let result = self.value_action(action, &[[0, 0]], work);
             self.inventory.set(booked);
-            for (index, value) in indices.into_iter().zip(result?) {
-                valued[index] = Some(value);
-            }
-            start = (start..corners.len()).find(|&index| valued[index].is_none()).unwrap_or(corners.len());
+            valued.extend(result?);
         }
-        valued.into_iter().map(|value| value.ok_or_else(|| "a corner was not valued".into())).collect()
+        Ok(valued)
     }
 
     /// Σ_r π_r [u q ΔM_r − μ u² q² Var_r]: the holding reward of the
@@ -2602,6 +2723,31 @@ impl LiveScan<'_> {
     fn end_price_row(&self) {
         self.remainders[1].borrow_mut().entries.clear();
     }
+}
+
+/// Optimize a linear objective over per-row mass capacities and one common
+/// interval on their sum. Negative costs are taken up to the upper total;
+/// nonnegative costs are taken only to satisfy the lower total.
+fn allocate_acceptance(rows: &mut [(f64, f64, f64)], acceptance: [f64; 2], maximize: bool) -> f64 {
+    let cost = |row: &(f64, f64, f64)| if maximize { -row.1 } else { row.0 };
+    let direction = if maximize { -1.0 } else { 1.0 };
+    match acceptance {
+        [0.0, 0.0] => return 0.0,
+        [1.0, 1.0] => return direction * rows.iter().map(|row| row.2 * cost(row)).sum::<f64>(),
+        [0.0, 1.0] => return direction * rows.iter().map(|row| row.2 * cost(row).min(0.0)).sum::<f64>(),
+        _ => {}
+    }
+    rows.sort_unstable_by(|left, right| cost(left).total_cmp(&cost(right)));
+    let mut used = 0.0;
+    let mut total = 0.0;
+    for row in rows {
+        let increment = cost(row);
+        let limit = if increment < 0.0 { acceptance[1] } else { acceptance[0] };
+        let mass = row.2.min((limit - used).max(0.0));
+        used += mass;
+        total += mass * increment;
+    }
+    direction * total
 }
 
 /// The values of one action over its quantity range, with the fill
@@ -2711,14 +2857,16 @@ struct RowForecast {
     fixed: [f64; 2],
     lots: Vec<f64>,
     squared: Vec<f64>,
+    upper_only: bool,
 }
 
 impl RowForecast {
     fn at(&self, offset: usize) -> FillMoments {
+        let moment = |upper| Interval { lower: if self.upper_only { 0.0 } else { upper }, upper };
         FillMoments {
-            probability: Interval::point(self.fill.clamp(0.0, 1.0)),
-            lots: Interval::point(self.fixed[0] + self.lots[offset]),
-            lots_squared: Interval::point(self.fixed[1] + self.squared[offset]),
+            probability: moment(self.fill.clamp(0.0, 1.0)),
+            lots: moment(self.fixed[0] + self.lots[offset]),
+            lots_squared: moment(self.fixed[1] + self.squared[offset]),
         }
     }
 }
@@ -2876,11 +3024,6 @@ struct Leg {
     queue: QueueRef,
 }
 
-/// One end of the supports a candidate is valued at: the ends of the two
-/// sides' unknown outcome masses, and one inventory of the support of the
-/// unbooked and protective fills.
-type Corner = ([usize; 2], i64);
-
 /// A plan another plan is compared with at one end of the outcome support
 /// (Keep/Wait, or the two-sided plan without its first command): its value
 /// [least, greatest] over the joint command states it leaves open, and the
@@ -2952,9 +3095,7 @@ type PlanQuota = Result<Vec<[[f64; 2]; 2]>>;
 struct Search<'s, 'a> {
     scan: &'s LiveScan<'a>,
     /// The ends of the outcome support each candidate is valued at.
-    corners: &'s [Corner],
-    /// The first inventory of the support: `PlanQuota` is indexed from it.
-    inventory_base: i64,
+    starting_inventories: &'s [i64],
     /// Keep/Wait at each end.
     keep: Vec<Baseline>,
     /// (D_num, D_rank), the bounds on the numerical and the ranking error of
@@ -3043,7 +3184,7 @@ impl Search<'_, '_> {
             self.results.try_reserve(1).map_err(|reason| {
                 format!("Unknown: inventory solver resource admission stopped: live row allocation failed: {reason}")
             })?;
-            self.scan.value_corners(&action, self.corners, work)
+            self.scan.value_inventories(&action, self.starting_inventories, work)
         })();
         self.scan.end_price_row();
         self.slowest = self.slowest.max(begun.elapsed());
@@ -3069,8 +3210,7 @@ impl Search<'_, '_> {
                 // and of the baseline, is a model approximation of the same
                 // kind as the rejection share's: it joins the ranking error.
                 let advantage = |corner: usize, valued: &Valued, offset: usize| -> Result<(f64, f64, f64)> {
-                    let at = usize::try_from(self.corners[corner].1 - self.inventory_base).map_err(|_| "corner outside the inventory support")?;
-                    let [quota, own_quota] = *quotas.get(at).ok_or("request quota lacks an inventory of the support")?;
+                    let [quota, own_quota] = *quotas.get(corner).ok_or("request quota lacks an inventory of the support")?;
                     let keep = self.keep[corner];
                     let without = follower.map_or(keep, |(_, without)| without[corner]);
                     Ok((valued.values[offset] - keep.value[1] - quota[1], valued.upper[offset] - keep.value[0] - quota[0],
@@ -3078,8 +3218,6 @@ impl Search<'_, '_> {
                 };
                 let all = &valued;
                 for (corner, valued) in all.iter().enumerate() {
-                    let point_corner = self.corners.iter().position(|&(end, inventory)| end == [0, 0] && inventory == self.corners[corner].1)
-                        .ok_or("the outcome support lacks its point end")?;
                     let keep = self.keep[corner];
                     let without = follower.map_or(keep, |(_, without)| without[corner]);
                     for offset in 0..count {
@@ -3092,12 +3230,8 @@ impl Search<'_, '_> {
                         let width = (valued.upper[offset] - valued.values[offset]) + (keep.value[1] - keep.value[0]);
                         numerical[offset] = numerical[offset].max(value_error);
                         increment_numerical[offset] = increment_numerical[offset].max(self.errors(reads, spread, &without).0);
-                        if corner == point_corner {
-                            low[offset] = low[offset].min(least);
-                            ranking[offset] = ranking[offset].max(rank_error + width);
-                        } else {
-                            ranking[offset] = ranking[offset].max(rank_error + width);
-                        }
+                        low[offset] = low[offset].min(least);
+                        ranking[offset] = ranking[offset].max(rank_error + width);
                     }
                 }
                 match follower {
@@ -3150,34 +3284,6 @@ impl Search<'_, '_> {
         }
         Ok(())
     }
-}
-
-/// A reference whose policy waits everywhere is evidence that no quote has
-/// a positive advantage only when quotes were valued and lost: at least one
-/// quote's cycle was valued (`ReferenceSolveReport::scanned_quotes` in the
-/// scan, `materialized` at its own state, the evaluation of a source policy
-/// included) and no stage was stopped by its time or resources
-/// (`budget_stops`). Waiting
-/// because every cycle was refused, none was generated, the queue law was
-/// missing or the solve was cut short is no evidence about quotes: the live
-/// decision is Unknown on it (the protective path only).
-fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Result<()> {
-    if let super::snapshot::ContinuationApproximation::LocalReview { solve, policy, .. } = &control.active_continuation().approximation
-        && policy.iter().all(Option::is_none)
-        && (solve.stopped_by_budget() || solve.scanned_quotes + solve.materialized == 0)
-    {
-        let counts = format!("{} scanned, {} valued at their state, {} refused{}", solve.scanned_quotes, solve.materialized,
-            solve.refused_quotes, solve.queue_law_unavailable.as_deref().map_or(String::new(), |reason| format!(", no queue law: {reason}")));
-        return Err(if solve.stopped_by_budget() {
-            // Valued quotes lost, but a quote the stopped stages did not
-            // value may win: the coverage is incomplete.
-            format!("Unknown: the reference waits everywhere, but its solve was stopped at [{}], so its coverage of quotes is incomplete ({counts}): a quote not valued may win",
-                solve.budget_stops.join(", "))
-        } else {
-            format!("Unknown: the reference waits everywhere without having valued a quote ({counts}): no evidence about quotes")
-        });
-    }
-    Ok(())
 }
 
 /// Whether the published values reach every read of V a live decision at
@@ -3295,7 +3401,6 @@ fn score_live_candidates(
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
     published_values_reach(values, queue_law, remaining, horizon)?;
-    reference_not_cut_to_wait(control)?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         law: &model.market,
@@ -3330,16 +3435,11 @@ fn score_live_candidates(
         return Err("Unknown: no review time remains before a calendar boundary".into());
     }
     let rows = review.live_point_rows_until(until, work)?;
-    // The command laws (#407 K2/K3). A Post sent at this cut without a
-    // point rejection share is valued at each end of its support: its node
-    // on the settlement clock at share zero gives every end
-    // (`fill::CommandClock::on_post_settlement`,
-    // `fill::Standing::posted_with_rejection`).
+    // The command laws (#407 K2/K3). New Posts use the acceptance support
+    // directly, without a point effect clock synthesized from receipts.
     let clock = super::fill::CommandClock::of(&model.execution);
-    let rejection = super::fill::post_rejection_support(
-        &model.execution, rows.iter().map(|row| (row.probability, row.support_lower_seconds)), &inputs.post_rejection_test,
-    );
-    let nodes = review.command_nodes(&clock.on_post_settlement(), &rows, work)?;
+    let rejection = super::fill::post_rejection_support(&model.execution);
+    let nodes = review.command_nodes(&clock, &rows, work)?;
     // The nodes of every command in flight at the cut, at its age.
     let mut aged: Vec<(u64, kernel::CommandNodes)> = Vec::new();
     for command in &inputs.pending {
@@ -3511,7 +3611,6 @@ fn score_live_candidates(
         nodes,
         aged,
         rejection_ends: [rejection.share.lower, rejection.share.upper],
-        corner: Default::default(),
         contract: inputs.contract,
         touch: inputs.touch.clone(),
         inventory: std::cell::Cell::new(lots),
@@ -3603,23 +3702,20 @@ fn score_live_candidates(
     let side_of = |side: i8| sides[usize::from(side > 0)];
     let fixed_range = |law: &SideLaw| law.variable().map_or(0..=0, |generation| generation.lots..=generation.lots);
 
-    // A Post rejection share without a point law: every candidate is valued
-    // at each end of its support on each side, beside Keep/Wait at the same
-    // end. An inventory the cut does not determine: every inventory of its
-    // support, since a value need not be monotone or convex in inventory.
+    // Value every inventory of the support: value need not be monotone or
+    // convex in inventory. Each pass already spans the command support.
     let rejection_unknown = rejection.bound.is_some();
-    let ends: &[[usize; 2]] = if rejection_unknown { &[[0, 0], [0, 1], [1, 0], [1, 1]] } else { &[[0, 0]] };
     let width = usize::try_from(inventories.end() - inventories.start() + 1).map_err(|_| "inventory support overflow")?;
-    reserve_solver_items::<Corner>(work, ends.len().saturating_mul(width))?;
-    let corners: Vec<Corner> = inventories.clone().flat_map(|inventory| ends.iter().map(move |&end| (end, inventory))).collect();
-    let corners = corners.as_slice();
-    if corners.len() > 1 {
+    reserve_solver_items::<i64>(work, width)?;
+    let starting_inventories = inventories.clone().collect::<Vec<_>>();
+    let starting_inventories = starting_inventories.as_slice();
+    if rejection_unknown || width > 1 {
         decision.outcome_support = Some(OutcomeSupport {
             post_rejection: rejection_unknown.then_some([rejection.share.lower, rejection.share.upper]),
             post_rejection_bound: rejection.bound,
             post_rejection_test: inputs.post_rejection_test,
             inventory: (width > 1).then_some([*inventories.start(), *inventories.end()]),
-            valuations: corners.len() as u32,
+            valuations: width as u32,
             joint_states_open: false,
         });
     }
@@ -3631,9 +3727,9 @@ fn score_live_candidates(
     }
     // Baseline: Keep what rests or is in flight, or Wait.
     let first = resting.first().map_or(1, |order| order.side);
-    let baseline = scan.value_corners(&ScanAction {
+    let baseline = scan.value_inventories(&ScanAction {
         target: side_of(first), lots: fixed_range(&side_of(first)), other: side_of(-first), requests: 0.0, transient: false,
-    }, corners, work)?;
+    }, starting_inventories, work)?;
     decision.evaluated[0].candidate.label = if resting.is_empty() { "wait".into() } else { "keep".into() };
     decision.evaluated[0].elapsed_seconds = Interval::point(expected_seconds);
     decision.evaluated[0].command_fill_forecast = (!resting.is_empty())
@@ -3689,7 +3785,7 @@ fn score_live_candidates(
         };
         let pair = match action {
             Some(action) => {
-                let chosen = Baseline::of(&scan.value_corners(&action, corners, work)?)?;
+                let chosen = Baseline::of(&scan.value_inventories(&action, starting_inventories, work)?)?;
                 chosen.iter().zip(&keep).map(|(chosen, keep)| [keep.value[1], chosen.value[0]])
                     .min_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0]))).ok_or("revaluation has no end")?
             }
@@ -3699,7 +3795,7 @@ fn score_live_candidates(
         return Ok(());
     }
     let mut search = Search {
-        scan: &scan, corners, inventory_base: *inventories.start(), keep: keep.clone(),
+        scan: &scan, starting_inventories, keep: keep.clone(),
         step_error: scan.values.step_error(window.clone()),
         discretization: scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max)),
         results: Vec::new(), ranked: Default::default(),
@@ -3886,11 +3982,11 @@ fn score_live_candidates(
         // the support.
         let least_quota = amend_quota.as_ref().ok()
             .map(|costs| costs.iter().map(|cost| cost[0][0]).fold(f64::INFINITY, f64::min));
-        let bound = scan.value_corners(&ScanAction {
+        let bound = scan.value_inventories(&ScanAction {
             target: SideLaw::One(old), lots: old.lots..=old.lots, other, requests: 1.0, transient: false,
-        }, corners, work).and_then(|valued| Baseline::of(&valued)).ok()
-            .map(|values| values.iter().zip(&keep).zip(corners).filter(|(_, (end, _))| *end == [0, 0])
-                .map(|((value, keep), _)| value.value[1] - keep.value[0]).fold(f64::INFINITY, f64::min))
+        }, starting_inventories, work).and_then(|valued| Baseline::of(&valued)).ok()
+            .map(|values| values.iter().zip(&keep)
+                .map(|(value, keep)| value.value[1] - keep.value[0]).fold(f64::INFINITY, f64::min))
             .zip(least_quota).map(|(bound, quota)| bound - quota);
         let variable_slot = slot();
         let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
@@ -3966,9 +4062,9 @@ fn score_live_candidates(
             if best_single[usize::from(side > 0)].is_none() || !search.open { continue; }
             let following = SideLaw::Following(generation(
                 ScanOrder { side: leg.side, price: leg.price, queue: leg.queue, age: 0.0 }, leg.lots, Life::Posted));
-            let without = scan.value_corners(&ScanAction {
+            let without = scan.value_inventories(&ScanAction {
                 target: SideLaw::Empty, lots: 0..=0, other: following, requests: 1.0, transient: false,
-            }, corners, work).and_then(|valued| Baseline::of(&valued));
+            }, starting_inventories, work).and_then(|valued| Baseline::of(&valued));
             match without {
                 Ok(without) => {
                     scan_posts(side, Some((leg, following, &without)), &mut search, decision, work)?;
@@ -4141,15 +4237,22 @@ fn score_live_candidates(
     if result.joint_open {
         let support = decision.outcome_support.get_or_insert(OutcomeSupport {
             post_rejection: None, post_rejection_bound: None, post_rejection_test: inputs.post_rejection_test,
-            inventory: None, valuations: corners.len() as u32, joint_states_open: false,
+            inventory: None, valuations: width as u32, joint_states_open: false,
         });
         support.joint_states_open = true;
     }
     // The winner's label (#409 M4): its target side as valued, with the
     // resting order on the other side of the step.
     let quantity = result.lowest + offset as i64;
+    let fill_forecast = result.forecast(offset)?;
     let forecast_label = if coverage.budget_ended {
         decision.omissions.push(("forecast-label".into(), "the decision budget ended before optional calibration labelling".into()));
+        None
+    } else if fill_forecast.probability.lower != fill_forecast.probability.upper
+        || fill_forecast.lots.lower != fill_forecast.lots.upper
+        || fill_forecast.lots_squared.lower != fill_forecast.lots_squared.upper
+    {
+        decision.omissions.push(("forecast-label".into(), "the chosen command has a fill support without a point forecast".into()));
         None
     } else {
         let order_id = match result.command {
@@ -4171,7 +4274,7 @@ fn score_live_candidates(
         score: Interval::new(result.least[offset].min(advantage), result.high[offset].max(advantage))?,
         elapsed_seconds: Interval::point(expected_seconds),
         rows: scan.rows.len(),
-        command_fill_forecast: Some(result.forecast(offset)?),
+        command_fill_forecast: Some(fill_forecast),
         forecast_label,
     });
     decision.desired_state = Some(desired);

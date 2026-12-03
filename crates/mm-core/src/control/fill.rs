@@ -75,22 +75,6 @@ pub(super) struct Standing {
     pub gone: f64,
 }
 
-impl Standing {
-    /// The node of a Post sent at the cut under rejection share `rejection`,
-    /// from its node on the settlement clock with share zero
-    /// (`CommandClock::on_post_settlement`): each outcome's incidence is
-    /// its share times the settlement clock R (`ConfirmationLatencyLaw`,
-    /// F_c = p_c·R), so at age 0 the applied and answered mass is (1 − ρ)·E[R],
-    /// the accepted one still to be applied (1 − ρ)·(1 − E[R]), and ρ is
-    /// gone. Each end of the support of an unknown share is its own node
-    /// (final design §6: no point is made up for it).
-    pub(super) fn posted_with_rejection(self, rejection: f64) -> Self {
-        let accepted = (1.0 - rejection).clamp(0.0, 1.0);
-        let (live, pending) = (accepted * self.live, accepted * self.pending);
-        Self { live, pending, gone: (1.0 - live - pending).max(0.0) }
-    }
-}
-
 /// The bound that sets the upper end of the rejection share of a new Post
 /// before the matured own Posts give its point (#407 K7, C8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,15 +82,8 @@ impl Standing {
 pub enum PostRejectionBound {
     /// The venue's rule alone: a share in [0, 1].
     VenueRule,
-    /// The venue rejects a post-only order only when the book has come to
-    /// cross its price before it arrives. A price that is passive at the
-    /// cut is crossed only after a public book event, so the share is at
-    /// most the probability that the Post is still unanswered when the
-    /// cut's row ends (its first public event, or the review horizon):
-    /// Σ_r π_r (1 − F(a_r)), a_r the lower end of row r's time support.
-    /// A structural hypothesis, not an observation of own commands, tested
-    /// on every real rejection (`PostRejectionTest`); refuted, it is not
-    /// used again.
+    /// Historical diagnostic for the book-event-before-answer assumption.
+    /// Reporting no counterexample does not qualify a bound for pricing.
     BookEventBeforeAnswer,
 }
 
@@ -144,45 +121,15 @@ pub struct PostRejectionSupport {
     pub bound: Option<PostRejectionBound>,
 }
 
-/// The rejection share of a Post sent at the cut (`age` = 0) over the
-/// rows of the cut's review, each `(π_r, a_r)`: its probability and the
-/// lower end of its time support, seconds. The point law when the
-/// matured own Posts give one; otherwise [0, Σ_r π_r (1 − F(a_r))] under
-/// `BookEventBeforeAnswer` while `test` has not refuted it and the Post
-/// answer law has a point at every a_r; otherwise [0, 1].
-///
-/// Every row counts, the one without an event by the review horizon too
-/// (an event may still precede an answer later than the horizon). The
-/// row's event lies in its time support [a, b] and 1 − F is
-/// nonincreasing, so 1 − F(a) bounds the row from above whatever the law
-/// of the time inside it; the point time could understate the bound
-/// (1 − F convex). F is the Post's settlement clock whatever the outcome
-/// (`ConfirmationLatencyLaw::answered_point`, #409 M4): a Post answered,
-/// accepted or rejected, before the row's event is not rejected by that
-/// event, and the clock has a point from the channel's base law before
-/// the first own Post. A Post already in flight at the cut is not covered:
-/// its share is conditioned on its age.
-pub fn post_rejection_support(
-    execution: &ExecutionLaw, rows: impl IntoIterator<Item = (f64, f64)>, test: &PostRejectionTest,
-) -> PostRejectionSupport {
+/// Outcome support of a new Post. An answer clock alone cannot bound the
+/// incidence of refusals, including refusals unrelated to the book.
+pub fn post_rejection_support(execution: &ExecutionLaw) -> PostRejectionSupport {
     if let Some(share) = super::kernel::point_post_rejection(execution) {
         return PostRejectionSupport { share: Interval { lower: share, upper: share }, bound: None };
     }
-    let before_answer = execution.confirmation_latency.as_ref().filter(|_| test.refuted.is_none()).and_then(|law| {
-        rows.into_iter()
-            .map(|(probability, lower)| law.answered_point(CommandOperation::Post, lower)
-                .map(|answered| probability * (1.0 - answered)))
-            .sum::<Option<f64>>()
-    });
-    match before_answer {
-        Some(mass) if mass.is_finite() => PostRejectionSupport {
-            share: Interval { lower: 0.0, upper: mass.clamp(0.0, 1.0) },
-            bound: Some(PostRejectionBound::BookEventBeforeAnswer),
-        },
-        _ => PostRejectionSupport {
-            share: Interval { lower: 0.0, upper: 1.0 },
-            bound: Some(PostRejectionBound::VenueRule),
-        },
+    PostRejectionSupport {
+        share: Interval { lower: 0.0, upper: 1.0 },
+        bound: Some(PostRejectionBound::VenueRule),
     }
 }
 
@@ -197,9 +144,6 @@ pub fn post_rejection_support(
 pub(super) struct CommandClock<'a> {
     latency: Option<&'a ConfirmationLatencyLaw>,
     rejection: Option<f64>,
-    /// A Post reads the settlement clock R with share zero
-    /// (`on_post_settlement`).
-    post_settlement: bool,
 }
 
 impl<'a> CommandClock<'a> {
@@ -207,27 +151,7 @@ impl<'a> CommandClock<'a> {
         Self {
             latency: execution.confirmation_latency.as_ref(),
             rejection: super::kernel::point_post_rejection(execution),
-            post_settlement: false,
         }
-    }
-
-    /// Before the first answered Post (no point rejection share), the same
-    /// command laws with a Post read on its settlement clock R
-    /// (`ConfirmationLatencyLaw::answered`, published from the channel's
-    /// base law) at share zero: the node every end of the share's support
-    /// follows from (`Standing::posted_with_rejection`). With a point share
-    /// the clock is unchanged. A Post already in flight keeps needing the
-    /// point share and its rejection answers (`node`).
-    pub(super) fn on_post_settlement(self) -> Self {
-        if self.rejection.is_some() {
-            return self;
-        }
-        Self { rejection: Some(0.0), post_settlement: true, ..self }
-    }
-
-    /// The point Post rejection share; None before the first matured own Post.
-    pub(super) fn post_rejection(&self) -> Option<f64> {
-        self.rejection
     }
 
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
@@ -260,10 +184,7 @@ impl<'a> CommandClock<'a> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         self.node(
             life, age,
-            &|operation| match operation {
-                CommandOperation::Post if self.post_settlement => self.law()?.answered_point(operation, at),
-                _ => self.law()?.confirmed_point(operation, at),
-            }.ok_or_else(missing),
+            &|operation| self.law()?.confirmed_point(operation, at).ok_or_else(missing),
             &|| self.law()?.terminated_point(at).ok_or_else(missing),
             &|| self.law()?.cancel_gone_point(at).ok_or_else(missing),
         )
@@ -281,10 +202,7 @@ impl<'a> CommandClock<'a> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         self.node(
             life, age,
-            &|operation| match operation {
-                CommandOperation::Post if self.post_settlement => self.law()?.answered_point_over(operation, reached),
-                _ => self.law()?.confirmed_point_over(operation, reached),
-            }.ok_or_else(missing),
+            &|operation| self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing),
             &|| self.law()?.terminated_point_over(reached).ok_or_else(missing),
             &|| self.law()?.cancel_gone_point_over(reached).ok_or_else(missing),
         )
@@ -384,7 +302,7 @@ impl<'a> CommandClock<'a> {
     /// caller carries the width). Unknown without a base law.
     fn post_clock(&self) -> Result<&'a [ConfirmationLatencyPoint]> {
         let law = self.law()?;
-        let points = if self.rejection.is_some() && !self.post_settlement { &law.operations[0] } else { &law.answered[0] };
+        let points = if self.rejection.is_some() { &law.operations[0] } else { &law.answered[0] };
         if points.is_empty() {
             return Err("Unknown: no Post settlement clock".into());
         }
