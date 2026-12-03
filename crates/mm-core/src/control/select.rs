@@ -44,7 +44,6 @@ pub struct ControlInputs<'a> {
     pub bid_lots: Option<i64>,
     pub ask_lots: Option<i64>,
     pub amend_allowed: bool,
-    pub cancel_allowed: bool,
     pub money_per_lot_tick: f64,
     pub maker_fee_rate: f64,
     pub capital_money: f64,
@@ -82,7 +81,7 @@ impl ControlInputs<'_> {
         }
         let can_amend = self.amend_allowed && occupied.into_iter().zip([self.bid_lots, self.ask_lots])
             .any(|(present, capacity)| present && capacity.is_some());
-        if (occupied.contains(&true) && self.cancel_allowed) || can_amend {
+        if can_amend {
             return Ok(false);
         }
         if occupied == [true; 2] || !self.contract.capabilities.post_only {
@@ -297,6 +296,11 @@ impl DesiredState {
 pub enum EconomicQualification {
     NotApplicable,
     PositiveEstimatedAdvantage,
+    /// The best-valued quote of a side that has none (`score_live_candidates`):
+    /// a market maker's side stays quoted whenever a quote is legal and the
+    /// risk gates admit it; valuation chooses its price and quantity, not
+    /// whether it exists. Its advantage over Wait is not positive.
+    QuotePresence,
     PositiveReferenceApproximation,
     PositiveMarginalAdvantage,
     PositiveLocalImprovement,
@@ -379,14 +383,24 @@ impl Decision {
         }
     }
 
-    /// An economic command is admitted only with the positive point
-    /// advantage over Keep/Wait that the live decision computed at its own
-    /// cut (#407 K7): `Q(a) − Q(Keep/Wait) > 0` with the published values.
+    /// An economic command is admitted with the positive point advantage
+    /// over Keep/Wait that the live decision computed at its own cut (#407
+    /// K7): `Q(a) − Q(Keep/Wait) > 0` with the published values; or, as the
+    /// quote of a side that has none, with whatever finite advantage the
+    /// best-valued legal Post of that side has (`QuotePresence`). Nothing
+    /// else is: in particular no order is withdrawn for a point advantage.
     pub(crate) fn economic_admission_matches(&self, chosen: &Evaluated) -> bool {
         let score = chosen.score;
         let center = chosen.decision_center_per_second.unwrap_or_else(|| score.midpoint());
-        score.validate().is_ok() && center > 0.0 && score.contains(center)
-            && self.economic_qualification == EconomicQualification::PositiveEstimatedAdvantage
+        if score.validate().is_err() || !score.contains(center) {
+            return false;
+        }
+        match self.economic_qualification {
+            EconomicQualification::PositiveEstimatedAdvantage => center > 0.0,
+            EconomicQualification::QuotePresence =>
+                center <= 0.0 && matches!(chosen.candidate.kind, CandidateKind::Post { .. }),
+            _ => false,
+        }
     }
 
     pub(crate) fn selected_plan(&self, inputs: &ControlInputs<'_>) -> Result<Plan> {
@@ -952,8 +966,6 @@ enum Life {
     /// A new Post: rejected with the point rejection share, else it rests
     /// from the back of its level.
     Posted,
-    /// Rests while its Cancel is in flight, until the cancel is effective.
-    Cancelling,
     /// The new generation of an Amend: rests from the back of its level
     /// once the venue has applied the amendment.
     Amended,
@@ -1096,7 +1108,6 @@ impl LiveScan<'_> {
         Ok(match life {
             Life::Resting => 1.0,
             Life::Posted => 1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?,
-            Life::Cancelling => 1.0 - point(self.latency()?.confirmed_point(CommandOperation::Cancel, seconds))?,
             Life::Amended => point(self.latency()?.confirmed_point(CommandOperation::Amend, seconds))?,
             Life::AmendInFlight => {
                 let latency = self.latency()?;
@@ -1363,7 +1374,6 @@ pub struct LiveScanCoverage {
 /// A valued live command, before its plan is formed.
 #[derive(Debug, Clone, Copy)]
 enum LiveCommand {
-    Cancel { order_id: u64 },
     Post { side: i8, price: i64, lots: i64 },
     Amend { order_id: u64, price: i64, total_lots: i64 },
 }
@@ -1526,13 +1536,17 @@ fn score_live_candidates(
         .map(|(order, _)| scan.forecast(&baseline, order.remaining_lots, work)).transpose()?;
     let mut coverage = LiveScanCoverage { quantities_valued: 1, ..LiveScanCoverage::default() };
     let mut positives: Vec<(f64, LiveCommand)> = Vec::new();
+    // The best-valued Post of each price valued on an empty side, when no
+    // quantity there beats Keep/Wait: the side's quote if nothing does.
+    let mut presence: Vec<(f64, LiveCommand)> = Vec::new();
     let mut best_q = keep_q;
     let mut slowest = std::time::Duration::ZERO;
     // Value one action over its quantity range within the deadline. A
     // false return stops the scan: the deadline or the work budget ended it.
     let mut value_action = |action: ScanAction, command: &dyn Fn(i64) -> Option<LiveCommand>,
                             label: &str, decision: &mut Decision, coverage: &mut LiveScanCoverage,
-                            positives: &mut Vec<(f64, LiveCommand)>, best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
+                            positives: &mut Vec<(f64, LiveCommand)>, presence: &mut Vec<(f64, LiveCommand)>,
+                            best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
         if work.time_left().is_some_and(|left| left <= slowest) {
             coverage.prices_uncovered += 1;
             return Ok(false);
@@ -1544,13 +1558,22 @@ fn score_live_candidates(
             Ok(values) => {
                 coverage.prices_valued += 1;
                 coverage.quantities_valued += values.len() as u64;
+                let mut quote: Option<(f64, LiveCommand)> = None;
                 for (q, target_lots) in values.into_iter().zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
                     *best_q = best_q.max(q);
                     if q - keep_q > 0.0 {
                         reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
                         positives.push((q - keep_q, command));
+                    } else if matches!(command, LiveCommand::Post { .. })
+                        && quote.as_ref().is_none_or(|(best, _)| q > *best)
+                    {
+                        quote = Some((q, command));
                     }
+                }
+                if let Some((q, command)) = quote {
+                    reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
+                    presence.push((q - keep_q, command));
                 }
                 Ok(true)
             }
@@ -1566,22 +1589,10 @@ fn score_live_candidates(
         }
     };
 
+    // No order is withdrawn for a point advantage: a resting order is kept
+    // or moved (Amend below). An order the risk gates no longer admit is
+    // withdrawn by the kernel's protective cancel, not here.
     let mut open = true;
-    // Cancel each resting order: the queue it holds is lost, the cancel
-    // races fills until the venue applies it.
-    if inputs.cancel_allowed && inputs.request_headroom > 0 {
-        for (order, scan_order) in &orders {
-            let action = ScanAction {
-                target: Some((*scan_order, Life::Cancelling)),
-                lots: order.remaining_lots..=order.remaining_lots,
-                alternate: None, concurrent: other_than(order.order_id), requests: 1.0,
-            };
-            let order_id = order.order_id;
-            open = value_action(action, &|_| Some(LiveCommand::Cancel { order_id }), &format!("cancel-{order_id}"),
-                decision, &mut coverage, &mut positives, &mut best_q, work)?;
-            if !open { break; }
-        }
-    }
     // The reach of each side: a price neither at or inside the cut touch
     // nor at or inside its own side's touch after any row is never served
     // in the step or by its remainder's review.
@@ -1635,7 +1646,7 @@ fn score_live_candidates(
             let legal = |target_lots: i64| (row.certified || row.legal(inputs, target_lots).unwrap_or(false))
                 .then_some(LiveCommand::Post { side, price, lots: target_lots });
             open = value_action(action, &legal, &format!("post-{side}-{price}"),
-                decision, &mut coverage, &mut positives, &mut best_q, work)?;
+                decision, &mut coverage, &mut positives, &mut presence, &mut best_q, work)?;
         }
     }
     // Amendments of each resting order. The new generation joins the back
@@ -1697,28 +1708,28 @@ fn score_live_candidates(
                     .then_some(LiveCommand::Amend { order_id, price, total_lots })
             };
             open = value_action(action, &legal, &format!("amend-{order_id}-{price}"),
-                decision, &mut coverage, &mut positives, &mut best_q, work)?;
+                decision, &mut coverage, &mut positives, &mut presence, &mut best_q, work)?;
         }
     }
 
     // The winner: the largest positive advantage among commands that are
-    // legal to send now, in descending advantage.
-    work.charge(positives.len().saturating_mul(usize::BITS as usize))?;
+    // legal to send now, in descending advantage. Without one, an empty
+    // side is still quoted: the best-valued legal Post among the prices
+    // valued there (its best quantity is the smallest the venue admits
+    // when no quantity adds value). A market maker's quote exists whenever
+    // it is legal and the risk gates admit it; the valuation chooses where
+    // and how much. Requiring `Q(Post) > Q(Wait)` for the quote to exist
+    // left the account without orders almost always (Tokyo, advantages of
+    // 1e-6 USDC), and with no own fills the execution model has nothing to
+    // learn from: that information is in no candidate's value.
+    work.charge((positives.len() + presence.len()).saturating_mul(usize::BITS as usize))?;
     positives.sort_by(|a, b| b.0.total_cmp(&a.0));
+    presence.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let positive_commands = positives.len();
     let command_id = inputs.next_command_id;
     let mut chosen = None;
-    for (advantage, command) in positives {
+    for (rank, (advantage, command)) in positives.into_iter().chain(presence).enumerate() {
         let candidate = match command {
-            LiveCommand::Cancel { order_id } => {
-                let key = orders.iter().find(|(order, _)| order.order_id == order_id)
-                    .map(|(order, _)| OrderKey { id: order.order_id, generation: order.generation })
-                    .ok_or("cancelled order left the cut")?;
-                Candidate {
-                    label: format!("cancel-{order_id}"), kind: CandidateKind::Cancel { order_id },
-                    plan: Plan { commands: vec![Command { id: command_id, after_ack: Vec::new(), action: Action::Cancel { key } }] },
-                    risk_increasing: false, requests: 1,
-                }
-            }
             LiveCommand::Post { side, price, lots: quote_lots } => {
                 reserve_live_candidate_storage(work, 1)?;
                 post_candidate(side, price, quote_lots, inputs.next_order_id, command_id)
@@ -1748,7 +1759,7 @@ fn score_live_candidates(
         });
         match legal {
             Ok(desired) => {
-                chosen = Some((advantage, command, candidate, desired));
+                chosen = Some((advantage, command, candidate, desired, rank >= positive_commands));
                 break;
             }
             Err(reason) => decision.omissions.push((label, reason)),
@@ -1759,7 +1770,7 @@ fn score_live_candidates(
     let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
     decision.evaluated_count = Some(usize::try_from(coverage.quantities_valued).unwrap_or(usize::MAX));
     decision.live_scan = Some(coverage);
-    let Some((advantage, command, candidate, desired)) = chosen else {
+    let Some((advantage, command, candidate, desired, quote_presence)) = chosen else {
         static LAST_WAIT_LOG_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if inputs.now_ns.saturating_sub(LAST_WAIT_LOG_NS.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000 {
             LAST_WAIT_LOG_NS.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
@@ -1771,11 +1782,6 @@ fn score_live_candidates(
     };
     // The winner's first prediction, from the law that valued it.
     let forecast = match command {
-        LiveCommand::Cancel { order_id } => orders.iter().find(|(order, _)| order.order_id == order_id)
-            .map(|(order, scan_order)| scan.forecast(&ScanAction {
-                target: Some((*scan_order, Life::Cancelling)), lots: order.remaining_lots..=order.remaining_lots,
-                alternate: None, concurrent: None, requests: 1.0,
-            }, order.remaining_lots, work)).transpose()?,
         LiveCommand::Post { side, price, lots: quote_lots } => Some(scan.forecast(&ScanAction {
             target: Some((ScanOrder { side, price, queue: entry_queue(side, price)? }, Life::Posted)),
             lots: quote_lots..=quote_lots, alternate: None, concurrent: None, requests: 1.0,
@@ -1790,10 +1796,15 @@ fn score_live_candidates(
                 }, remaining, work)
             }).transpose()?,
     };
-    eprintln!("live scoring: {} advantage {advantage:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
-        candidate.label, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
+    eprintln!("live scoring: {}{} advantage {advantage:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
+        candidate.label, if quote_presence { " (side quote)" } else { "" },
+        decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
         coverage.prices_uncovered, coverage.quantities_valued);
-    decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
+    decision.economic_qualification = if quote_presence {
+        EconomicQualification::QuotePresence
+    } else {
+        EconomicQualification::PositiveEstimatedAdvantage
+    };
     decision.choice = Choice::Candidate(decision.evaluated.len());
     decision.evaluated.push(Evaluated {
         candidate,
