@@ -367,8 +367,7 @@ impl ChannelClock {
 struct OwnAnswer {
     at_ns: u64,
     resolved: f64,
-    #[serde(default)]
-    answered: Option<bool>,
+    answered: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     direct: Option<f64>,
 }
@@ -767,7 +766,7 @@ impl CommandCalibration {
         self.own[operation].push(OwnAnswer {
             at_ns,
             resolved: local_seconds + follow_up,
-            answered: Some(answer),
+            answered: answer,
             direct: direct.map(|delay| local_seconds + delay),
         });
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
@@ -929,8 +928,7 @@ impl CommandCalibration {
             if let Some(seconds) = answer.direct.filter(|seconds| seconds.is_finite()) {
                 direct.push((seconds, mass));
             }
-            // Older checkpoints establish this only for a recorded direct answer.
-            if answer.answered.unwrap_or(answer.direct.is_some()) && answer.resolved.is_finite() {
+            if answer.answered && answer.resolved.is_finite() {
                 resolved.push((answer.resolved, mass));
             }
         }
@@ -1254,9 +1252,9 @@ struct DecisionLabel {
     action: LabelAction,
     command_id: Option<u64>,
     order_id: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     amend_generation: Option<u64>,
     side: i8,
     price_ticks: i64,
@@ -1265,7 +1263,7 @@ struct DecisionLabel {
     endpoint_ns: u64,
     /// The reference captured as the committed clock first reaches that
     /// endpoint, while private fills can still be awaiting attribution.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     endpoint_reference_ticks: Option<f64>,
     corrected: Forecast,
     base: Forecast,
@@ -1291,9 +1289,9 @@ struct DecisionLabel {
 #[serde(deny_unknown_fields)]
 struct OtherSide {
     order_id: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     price_ticks: Option<i64>,
     probability: f64,
     joint_probability: f64,
@@ -1320,7 +1318,7 @@ struct LabelVersion {
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
     order_id: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
     native_trade_id: u64,
     trade_id: u64,
@@ -1417,9 +1415,7 @@ pub(super) struct LabelCounts {
     /// native trade id, or of no label's step at all.
     fills_before_cut: u64,
     fills_without_identity: u64,
-    #[serde(default)]
     fills_without_generation: u64,
-    #[serde(default)]
     unidentified_generation_labels: u64,
     fills_outside_labels: u64,
     /// Front-of-queue steps ended by a print of known ordinary quantity S

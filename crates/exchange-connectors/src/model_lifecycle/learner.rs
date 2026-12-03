@@ -1091,12 +1091,6 @@ impl ExecutionStatistics {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
-            "order_channel_round_trip" => {
-                if let Some(elapsed_ns) = record["elapsed_ns"].as_u64() {
-                    retain_execution_sample(&mut self.order_channel_round_trips, elapsed_ns as f64 / 1e9);
-                    self.order_channel_samples = self.order_channel_samples.saturating_add(1);
-                }
-            }
             "command" | "command_effect_time" => {
                 let status = record["status"].as_str().unwrap_or("");
                 let timing_revision = kind == "command_effect_time";
