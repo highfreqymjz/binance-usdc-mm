@@ -80,6 +80,34 @@ pub struct QuantityImpact {
     pub excitation_strength: f64,
     /// E[J | channel, S in the class], ticks.
     pub jump_ticks: f64,
+    /// Mean squared attributed change of the class, ticks².
+    pub jump_ticks_squared: f64,
+    /// Prospective score of the class mean: each observed J was first
+    /// compared with the mean of the J observed before it in its own mark
+    /// category, then added to that mean. Forecasts scored, mean error
+    /// J − forecast (ticks) and mean squared error (ticks²).
+    pub forecast_events: u64,
+    pub forecast_error_ticks: f64,
+    pub forecast_error_ticks_squared: f64,
+}
+
+/// Prospective score of the memory response Ψ(v; h) against realized BBO-mid
+/// changes on the Official Mark receipt clock: over each covered interval
+/// between two consecutive Official Mark receipts, of length v, the realized
+/// mid change less cᵀΦ(v)h of the response published before the interval
+/// began, h the Hawkes memory at its start. The forecast omits the baseline
+/// term μ(z) and whatever the events of the interval add beyond their
+/// expected cascade: those are in the error.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseScore {
+    pub intervals: u64,
+    /// Mean realized − forecast, ticks.
+    pub error_ticks: f64,
+    /// Mean squared error, ticks².
+    pub error_ticks_squared: f64,
+    /// Mean squared realized change, ticks²: the error of forecasting zero.
+    pub realized_ticks_squared: f64,
 }
 
 /// The published inputs of the response operator of one market law. The
@@ -97,10 +125,14 @@ pub struct PriceResponse {
     /// `lower_lots`: the joint law of an event's quantity and its price and
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
     pub classes: Vec<Vec<QuantityImpact>>,
-    /// The response horizon W, seconds: the operating horizon at
-    /// publication. The cached nodes cover [0, W] and the rows of a step are
-    /// valued to the common endpoint cut + W.
+    /// Horizon the cached nodes cover, seconds: the operating horizon at
+    /// publication, which bounds every review of the continuation. A review
+    /// evaluates the response at its own horizon, never at this bound.
     pub maximum_seconds: f64,
+    /// Score of the responses published before this one for the same law
+    /// over the intervals that followed each; None before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prospective: Option<ResponseScore>,
     #[serde(skip)]
     operator: CachedOperator,
 }
@@ -129,7 +161,10 @@ impl PriceResponse {
         market_parameters_sha256: String, impacts: Vec<EventImpact>, classes: Vec<Vec<QuantityImpact>>,
         maximum_seconds: f64,
     ) -> Result<Self> {
-        let response = Self { market_parameters_sha256, impacts, classes, maximum_seconds, operator: CachedOperator::default() };
+        let response = Self {
+            market_parameters_sha256, impacts, classes, maximum_seconds, prospective: None,
+            operator: CachedOperator::default(),
+        };
         response.validate()?;
         Ok(response)
     }
@@ -149,7 +184,15 @@ impl PriceResponse {
                 || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
                 || classes.iter().any(|class| class.lower_lots < 1 || class.events == 0
                     || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
-                    || !class.jump_ticks.is_finite()))
+                    || !class.jump_ticks.is_finite()
+                    || !(class.jump_ticks_squared.is_finite() && class.jump_ticks_squared >= 0.0)
+                    || class.forecast_events > class.events
+                    || !class.forecast_error_ticks.is_finite()
+                    || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
+            || self.prospective.is_some_and(|score| score.intervals == 0
+                || !score.error_ticks.is_finite()
+                || !(score.error_ticks_squared.is_finite() && score.error_ticks_squared >= 0.0)
+                || !(score.realized_ticks_squared.is_finite() && score.realized_ticks_squared >= 0.0))
         {
             return Err("invalid conditional price response inputs".into());
         }
