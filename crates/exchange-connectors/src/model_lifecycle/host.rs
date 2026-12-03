@@ -19,7 +19,7 @@
 //!   Only without a usable statistics checkpoint are they rebuilt from the
 //!   retained WAL, or started empty at the head.
 use super::{
-    learner::{Awaits, ControlSolver, LearnerState, Publication},
+    learner::{Awaits, CommandReconciliation, ControlSolver, LearnerState, Publication},
     public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
@@ -390,7 +390,8 @@ enum Job {
     /// The fitted trainer of generation `.0` replays the operations deferred
     /// during its fit, off the event thread.
     CatchUp(u64, CatchUp),
-    Solve(Box<SolveJob>),
+    /// A solve of statistics of learning generation `.0`.
+    Solve(u64, Box<SolveJob>),
     /// Read the statistics checkpoint again: an observation failed.
     Reload,
     /// The status slot holds a newer operator status to write.
@@ -455,6 +456,9 @@ enum Outcome {
         refusal: Option<String>,
         awaits: Option<Awaits>,
         elapsed: Duration,
+        /// The command outcome counts this solve reconciled on its copy of
+        /// the statistics of this learning generation.
+        reconciliation: Option<(u64, CommandReconciliation)>,
     },
     Reloaded(Result<Saved>),
 }
@@ -481,7 +485,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                 Outcome::CaughtUp(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
                     .unwrap_or_else(|_| Err("public warmup catch-up panicked".into())))
             }
-            Job::Solve(job) => {
+            Job::Solve(generation, job) => {
                 let started = Instant::now();
                 let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
                 let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.solve(
@@ -496,6 +500,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
                     elapsed: started.elapsed(),
+                    reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
                 }
             }
             Job::Reload => Outcome::Reloaded(
@@ -534,6 +539,12 @@ pub struct LearningStatus {
     /// (rebuilt from the retained WAL, or started empty at the head).
     #[serde(default)]
     pub history_lost: Option<String>,
+    /// The reconciliation of the command outcome counts (Post rejections,
+    /// amend terminations) with every command the Core state retains, made
+    /// once after the statistics were formed: what they held, what the
+    /// retained commands give, and what those commands cannot give.
+    #[serde(default)]
+    pub commands: Option<CommandReconciliation>,
     pub failure: Option<String>,
     /// Observation failures after which the statistics were formed again at
     /// the Core head (from their checkpoint, or empty), and the last such
@@ -735,15 +746,27 @@ impl Host {
                     }
                     decided = true;
                 }
-                Ok(Outcome::Solved { publication, refusal, awaits, elapsed }) => {
+                Ok(Outcome::Solved { publication, refusal, awaits, elapsed, reconciliation }) => {
                     self.solving = false;
                     self.status.solves += 1;
                     self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
                     self.awaiting = awaits.zip(self.solve_dependencies.take());
-                    {
+                    // Statistics formed again since that solve began are not
+                    // the ones it reconciled: their own first solve does.
+                    let reconciliation = reconciliation
+                        .filter(|(generation, _)| *generation == self.generation)
+                        .map(|(_, reconciliation)| reconciliation);
+                    let reconciled = {
                         let mut learning = self.lock();
                         learning.cost.last_solve_ns = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
                         learning.control.note_refusal(refusal);
+                        reconciliation.filter(|_| learning.failure.is_none()).inspect(|reconciliation| {
+                            learning.control.reconcile_commands(reconciliation);
+                        })
+                    };
+                    if reconciled.is_some() {
+                        self.status.commands = reconciled;
+                        decided = true;
                     }
                     match publication {
                         Ok(Some(publication)) => {
@@ -837,6 +860,7 @@ impl Host {
                             self.status.continued_from = formed.continued_from;
                             self.status.unobserved = formed.unobserved;
                             self.status.history_lost = formed.history_lost;
+                            self.status.commands = None;
                             self.status.last_resynchronized_failure = Some(reason);
                             decided = true;
                         }
@@ -890,7 +914,7 @@ impl Host {
                     official_mark,
                 };
                 learning.note_snapshot(started);
-                self.jobs.send(Job::Solve(Box::new(job))).map_err(|_| "learning thread stopped")?;
+                self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
                 self.solving = true;
                 self.solved_inputs = Some(SolveInputs {
                     cut,
