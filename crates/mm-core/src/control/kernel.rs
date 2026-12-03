@@ -4146,11 +4146,8 @@ impl InventoryReview {
         // One source for every command law (`fill::CommandClock`), the
         // same the live scan reads.
         let clock = super::fill::CommandClock::of(execution);
-        // The Post rejection share (`fill::post_rejection_support`): a point,
-        // or before the Post's first own answer its support [0, ρ̄] from the
-        // review's rows, tested on every real rejection (#409 C8; [0, 1]
-        // once refuted). The cycle is valued at the support's lower end and
-        // its width moves into the truncation error (`truncated_cycle` 5).
+        // ReferenceCycle publishes a single transition, reward and duration.
+        // The reference SMDP cannot rank this cycle on a rejection interval.
         let rows = self.live_point_rows(work)?;
         work.charge(rows.len())?;
         let support = super::fill::post_rejection_support(
@@ -4159,7 +4156,10 @@ impl InventoryReview {
         if !(0.0 <= support.share.lower && support.share.lower <= support.share.upper && support.share.upper <= 1.0) {
             return Err("Unknown: the Post rejection support is not a share".into());
         }
-        let (accepted, rejection_bound) = (1.0 - support.share.lower, support.share.upper - support.share.lower);
+        if support.share.lower != support.share.upper {
+            return Err("Unknown: reference cycle requires bounded ranking for Post rejection support".into());
+        }
+        let accepted = 1.0 - support.share.lower;
         // A new Post joins the back of its level: the lots ahead are the
         // others' displayed lots there, a point (final design §6); the
         // continuation's removal moves it up from there.
@@ -4255,7 +4255,7 @@ impl InventoryReview {
             }
             let post_touch = PostTouch { steps, never, calendar: solved.calendar.clone(), nodes };
             cycle.truncated = truncated_cycle(
-                &solved, table, &clock, queue, lots, live, rejection_bound, edge, s * u, &margins, &post_touch, work,
+                &solved, table, &clock, queue, lots, live, edge, s * u, &margins, &post_touch, work,
             )?;
         }
         if !(cycle.seconds.is_finite() && cycle.seconds > 0.0 && cycle.profit.is_finite() && cycle.capital_seconds.is_finite()) {
@@ -4291,6 +4291,24 @@ impl PostTouch {
             later += mass;
         }
         Ok(upper.min(later))
+    }
+}
+
+#[cfg(test)]
+mod post_touch_tests {
+    use super::PostTouch;
+
+    #[test]
+    fn bounds_touch_when_late_answers_and_touches_coincide() {
+        let law = PostTouch {
+            steps: vec![(0.5, 0.5, 0.0), (1.5, 0.5, 0.5)],
+            never: 0.0,
+            calendar: vec![1.0, 1.5],
+            nodes: vec![0.5, 0.5],
+        };
+        // All touches at one second can coincide with the late answers.
+        assert_eq!(law.coupling(0).unwrap(), 0.5);
+        assert_eq!(law.coupling(1).unwrap(), 0.5);
     }
 }
 
@@ -4333,7 +4351,7 @@ impl PostTouch {
 #[allow(clippy::too_many_arguments)]
 fn truncated_cycle(
     solved: &QueueContinuationLaw, table: &QueueContinuation, clock: &super::fill::CommandClock<'_>,
-    queue: i64, lots: i64, live: f64, rejection_bound: f64, edge: f64, money_per_tick: f64, margins: &[f64],
+    queue: i64, lots: i64, live: f64, edge: f64, money_per_tick: f64, margins: &[f64],
     post_touch: &PostTouch, work: &mut dyn SolverWork,
 ) -> Result<Vec<CycleTruncation>> {
     let months = solved.calendar.len() - 1;
@@ -4888,9 +4906,7 @@ fn truncated_cycle(
         // pending at v; the Post law's discretization moves its steps. The
         // capital of an order not yet in the book: at most its margin over
         // E[min(s_P, v)].
-        // A rejection share known only within [0, ρ̄], valued at 0: at most
-        // ρ̄ more of the Posts end at once with nothing filled.
-        let touched = post_touch.coupling(g)? + (1.0 - live) + rejection_bound + discretization[0];
+        let touched = post_touch.coupling(g)? + (1.0 - live) + discretization[0];
         add(2.0 * touched, 2.0 * v * touched);
         // (6) The law read at v (the ends by v, then the terminal flight's
         // ends) and the computed one both have mass one, so a value V read
