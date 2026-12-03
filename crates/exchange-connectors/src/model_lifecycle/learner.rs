@@ -2340,6 +2340,10 @@ fn local_mark_risk(
                     .map(|impact| (impact.events, impact.excitation_strength, impact.jump_ticks, impact.jump_standard_error()))
                     .collect::<Vec<_>>()),
                 operator.as_ref().map(|operator| operator.defect));
+            eprintln!("conditional price response by quantity class (per law channel: from lots, events, mean g, mean mid jump ticks): {:?}",
+                price_response.as_ref().map(|response| response.classes.iter().map(|classes| classes.iter()
+                    .map(|class| (class.lower_lots, class.events, class.excitation_strength, class.jump_ticks))
+                    .collect::<Vec<_>>()).collect::<Vec<_>>()));
         }
     }
     let law = match drift {

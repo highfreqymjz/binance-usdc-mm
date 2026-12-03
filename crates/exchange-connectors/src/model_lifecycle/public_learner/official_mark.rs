@@ -428,6 +428,13 @@ pub(in crate::model_lifecycle) struct Learning {
 /// sample mean over the same events, the conditional expected memory jump
 /// per event (in units of β).
 ///
+/// Quantity. Both marks are kept by the mark category of the trade's
+/// quantity under the installed law (its quantity bins in order, then its
+/// geometric tail), so the published law is the joint one of quantity,
+/// price mark and memory mark: E[J | aggressor, category] and
+/// E[g | aggressor, category]. A quantity outside every category has no
+/// class and contributes nothing.
+///
 /// A trade whose successor is not observed on the same run (a coverage
 /// break, a model change) has no J and contributes nothing. The sums restart
 /// when the market observation basis (channels, mark scales, decays) changes.
@@ -439,13 +446,16 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     #[serde(skip)]
     open: Option<OpenTrade>,
     market_basis_sha256: Option<String>,
-    /// [aggressor sell, aggressor buy] = (n, Σ g, Σ J, Σ J²), J in ticks.
-    sums: [[f64; 4]; 2],
+    /// [aggressor sell, aggressor buy][mark category] = (n, Σ g, Σ J, Σ J²),
+    /// J in ticks; categories are the law's bins in order, then its tail.
+    sums: [Vec<[f64; 4]>; 2],
 }
 
 #[derive(Clone, Copy)]
 struct OpenTrade {
     side: usize,
+    /// Mark category of the quantity; None outside every category.
+    category: Option<usize>,
     strength: f64,
     /// bid + ask of the external touch, ticks (twice the mid).
     doubled_mid_ticks: i64,
@@ -466,10 +476,15 @@ impl TradeImpacts {
                 return Err("aggregate trade quantity is not a lot multiple".into());
             }
             let channel = law.channel_for_aggressor(trade.side)?;
-            let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
+            let lots = trade.quantity / lot;
+            let strength = law.parameters.channels[channel].excitation_strength(lots)?;
+            let marks = &law.parameters.channels[channel].marks;
+            let category = marks.bins.iter()
+                .position(|bin| bin.offset == 0 && bin.lower <= lots && lots <= bin.upper)
+                .or_else(|| (lots >= marks.tail_start && marks.tail_offset == 0).then_some(marks.bins.len()));
             let touch = state.external_touch()?;
             Ok((model.market_basis_sha256()?, OpenTrade {
-                side: usize::from(trade.side > 0), strength,
+                side: usize::from(trade.side > 0), category, strength,
                 doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
             }))
         })();
@@ -482,9 +497,15 @@ impl TradeImpacts {
         if self.market_basis_sha256.as_ref() != Some(&basis) {
             *self = Self { open: None, market_basis_sha256: Some(basis), sums: Default::default() };
         }
-        if let Some(previous) = self.open.replace(current) {
+        if let Some(previous) = self.open.replace(current)
+            && let Some(category) = previous.category
+        {
             let jump = (current.doubled_mid_ticks - previous.doubled_mid_ticks) as f64 / 2.0;
-            let sum = &mut self.sums[previous.side];
+            let sums = &mut self.sums[previous.side];
+            if sums.len() <= category {
+                sums.resize(category + 1, [0.0; 4]);
+            }
+            let sum = &mut sums[category];
             let next = [sum[0] + 1.0, sum[1] + previous.strength, sum[2] + jump, sum[3] + jump * jump];
             if next.iter().all(|value| value.is_finite()) {
                 *sum = next;
@@ -493,18 +514,53 @@ impl TradeImpacts {
     }
 
     fn finite(&self) -> bool {
-        self.sums.iter().flatten().all(|value| value.is_finite())
+        self.sums.iter().flatten().flatten().all(|value| value.is_finite())
     }
 
-    /// The sample means of one aggressor side; None without an event.
-    fn impact(&self, side: usize) -> Option<mm_core::joint::response::EventImpact> {
-        let [n, strength, jump, squared] = self.sums[side];
-        (n >= 1.0).then(|| mm_core::joint::response::EventImpact {
-            events: n as u64,
-            excitation_strength: strength / n,
-            jump_ticks: jump / n,
-            jump_ticks_squared: squared / n,
-        })
+    /// The sample means of one aggressor side over all its events and by
+    /// quantity class of `marks`; None without an event. Categories are
+    /// taken in increasing quantity; one without an observed event joins
+    /// the class below it (the first observed class, for those below it).
+    fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw)
+        -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
+    {
+        let sums = &self.sums[side];
+        let mut categories: Vec<(i64, usize)> = marks.bins.iter().enumerate()
+            .filter(|(_, bin)| bin.offset == 0).map(|(index, bin)| (bin.lower, index)).collect();
+        if marks.tail_offset == 0 {
+            categories.push((marks.tail_start, marks.bins.len()));
+        }
+        categories.sort_unstable();
+        let mut total = [0.0; 4];
+        let mut classes: Vec<(i64, [f64; 4])> = Vec::new();
+        let mut leading = None;
+        for (lower, index) in categories {
+            let sum = sums.get(index).copied().unwrap_or([0.0; 4]);
+            for (total, value) in total.iter_mut().zip(sum) {
+                *total += value;
+            }
+            if sum[0] >= 1.0 {
+                classes.push((leading.take().unwrap_or(lower), sum));
+            } else if let Some((_, class)) = classes.last_mut() {
+                for (class, value) in class.iter_mut().zip(sum) {
+                    *class += value;
+                }
+            } else {
+                leading.get_or_insert(lower);
+            }
+        }
+        let [n, strength, jump, squared] = total;
+        (n >= 1.0 && !classes.is_empty()).then(|| (
+            mm_core::joint::response::EventImpact {
+                events: n as u64,
+                excitation_strength: strength / n,
+                jump_ticks: jump / n,
+                jump_ticks_squared: squared / n,
+            },
+            classes.into_iter().map(|(lower_lots, [n, strength, jump, _])| mm_core::joint::response::QuantityImpact {
+                lower_lots, events: n as u64, excitation_strength: strength / n, jump_ticks: jump / n,
+            }).collect(),
+        ))
     }
 
     /// The response inputs of `market` over `maximum_seconds`, in its
@@ -517,11 +573,11 @@ impl TradeImpacts {
         if self.market_basis_sha256.as_deref() != Some(basis) {
             return None;
         }
-        let impacts = (0..market.parameters.channels.len()).map(|channel| {
+        let (impacts, classes) = market.parameters.channels.iter().enumerate().map(|(channel, law)| {
             let aggressor = market.aggressor_of_channel(channel).ok()?;
-            self.impact(usize::from(aggressor > 0))
-        }).collect::<Option<Vec<_>>>()?;
-        mm_core::joint::response::PriceResponse::new(market.parameters_sha256.clone(), impacts, maximum_seconds).ok()
+            self.impact(usize::from(aggressor > 0), &law.marks)
+        }).collect::<Option<(Vec<_>, Vec<_>)>>()?;
+        mm_core::joint::response::PriceResponse::new(market.parameters_sha256.clone(), impacts, classes, maximum_seconds).ok()
     }
 }
 
