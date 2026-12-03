@@ -8,4 +8,5 @@ pub mod fitting;
 pub mod hawkes;
 pub mod numeric;
 pub mod online;
+pub mod response;
 pub mod statistics;

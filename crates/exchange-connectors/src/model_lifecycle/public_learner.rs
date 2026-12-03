@@ -527,6 +527,7 @@ impl PublicState {
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
                 self.official_mark.interrupt(batch.record_sequence, "public conditioning run changed");
+                self.official_mark.interrupt_trades();
                 self.run_serial += 1;
                 if warming_up {
                     // A run that never held a record leaves nothing behind.
@@ -575,9 +576,10 @@ impl PublicState {
         if !coverage_open {
             self.interrupt_scores()?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
+            self.official_mark.interrupt_trades();
         }
         if coverage_open {
-            self.official_mark.observe_trades(batch, policy.maximum_market_age_ns);
+            self.official_mark.observe_trades(batch);
         }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
@@ -651,6 +653,7 @@ impl PublicState {
         };
         if let Some(reason) = coverage_break {
             self.official_mark.interrupt(sequence, reason);
+            self.official_mark.interrupt_trades();
             if let Some(gate) = &mut self.gate {
                 gate.end(reason);
             }

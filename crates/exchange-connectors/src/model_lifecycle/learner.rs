@@ -2526,27 +2526,45 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
+    state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
-    let drift = official_mark.drift_per_second(confidence);
-    let fill_markout = official_mark.trade_markouts().conditional(confidence);
+    // The response operator of the installed law at the learned event marks
+    // (#407 K1), over the operating horizon: built here, on the Learner
+    // thread, and carried in memory with the evidence.
+    let horizon_seconds = end.saturating_sub(state.clock_ns) as f64 / 1e9;
+    let mut price_response = official_mark.trade_impacts()
+        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds);
+    let operator = price_response.as_ref().map(|response| response.operator(&model.market.parameters)).transpose()?;
+    // Its prospective score over the Official-Mark intervals completed so
+    // far (#407 K1), kept by the public learner with its checkpoint.
+    if let Some(response) = price_response.as_mut() {
+        response.prospective = official_mark.response_score(&model.market.parameters_sha256);
+    }
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("official mark: variance {rate:?} ticks²/s drift {drift:?} ticks/s at confidence {confidence}");
-            eprintln!("official mark after trades (ticks, [sell, buy aggressor][1/10/60/300 s]): {:?}",
-                fill_markout.map(|sides| sides.map(|side| side.map(|value| (value.midpoint(), value.width())))));
+            eprintln!("official mark: variance {rate:?} ticks²/s");
+            eprintln!("conditional price response (per law channel: events, mean g, mean mid jump ticks, its standard error): {:?}; operator defect {:?} over {horizon_seconds} s",
+                price_response.as_ref().map(|response| response.impacts.iter()
+                    .map(|impact| (impact.events, impact.excitation_strength, impact.jump_ticks, impact.jump_standard_error()))
+                    .collect::<Vec<_>>()),
+                operator.as_ref().map(|operator| operator.defect));
+            eprintln!("conditional price response by quantity class (per law channel: from lots, events, mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
+                price_response.as_ref().map(|response| response.classes.iter().map(|classes| classes.iter()
+                    .map(|class| (class.lower_lots, class.events, class.excitation_strength, class.jump_ticks,
+                        class.jump_ticks_squared, class.forecast_events, class.forecast_error_ticks,
+                        class.forecast_error_ticks_squared))
+                    .collect::<Vec<_>>()).collect::<Vec<_>>()));
+            eprintln!("conditional price response prospective score over Official-Mark intervals (intervals, mean error ticks, mean squared error ticks², mean squared realized mid change ticks²): {:?}",
+                price_response.as_ref().and_then(|response| response.prospective)
+                    .map(|score| (score.intervals, score.error_ticks, score.error_ticks_squared, score.realized_ticks_squared)));
         }
     }
-    let law = match drift {
-        Some(drift) => fingerprint(&("local-mark-drift-v1", &law, drift, confidence))?,
-        None => law,
-    };
-    let law = match fill_markout {
-        Some(markout) => fingerprint(&("local-mark-fill-markout-v1", &law, markout))?,
+    let law = match &price_response {
+        Some(response) => fingerprint(&("local-conditional-price-response-v1", &law, response))?,
         None => law,
     };
     Ok(OfficialMarkRiskEvidence {
@@ -2563,12 +2581,8 @@ fn local_mark_risk(
             clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
-            drift_ticks_per_second: drift,
-            fill_markout_ticks: fill_markout,
-            drift_point_ticks_per_second: drift.and(official_mark.drift_point())
-                .filter(|point| drift.is_some_and(|drift| drift.lower <= *point && *point <= drift.upper)),
-            fill_markout_point_ticks: fill_markout.and(official_mark.trade_markouts().conditional_point()),
         },
+        price_response,
     })
 }
 
@@ -3669,7 +3683,7 @@ impl ControlSolver {
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
