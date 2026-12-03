@@ -32,8 +32,7 @@
 //! Far from a boundary the values are affine in time (the cycles have ended
 //! and every value is a convex combination of earlier ones). The deviation
 //! is tracked over consecutive windows of the longest lag read: once a
-//! whole window's range is no wider than the window before it and within
-//! the ranking precision (`CalendarInputs::resolution`), the segment
+//! whole window's range is no wider than the window before it, the segment
 //! is extended on g t + b + the window's middle deviation, its error the
 //! window's half range, the window's largest value error, and the drift of
 //! the two windows' mean deviations carried to the extension's end. At the
@@ -43,7 +42,6 @@
 use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
 use super::kernel::{CycleTruncation, ReferenceCycle};
 use crate::Result;
-use serde::{Deserialize, Serialize};
 
 /// One state of the published policy as the calendar reads it.
 pub(crate) enum CalendarAction<'a> {
@@ -72,10 +70,6 @@ pub(crate) struct CalendarInputs<'a> {
     /// Each state's mean time between inventory changes: the step of the
     /// calendar times is the shortest.
     pub step_seconds: f64,
-    /// The ranking precision (USDC): a segment's deviation is taken as
-    /// contracted once a whole window's range is within it
-    /// (`BoundaryWindow`).
-    pub resolution: f64,
 }
 
 pub(crate) struct CalendarOutput {
@@ -104,37 +98,6 @@ pub(crate) struct CalendarOutput {
     /// counts as not computed; one because a segment settled counts as
     /// computed).
     pub completed: f64,
-    /// Per boundary (the operating end, each settlement) whose transient
-    /// contracted before `now`: how long after it the deviation's window
-    /// range fell within the ranking precision, and the evidence.
-    pub windows: Vec<BoundaryWindow>,
-}
-
-/// The transient after one boundary of the calendar, as measured by the
-/// recursion (#660, R3 §10: V = g t + b + the transient, contracting at the
-/// policy's mixing speed): a whole lag window ending `seconds` after the
-/// boundary had every state's deviation d = V − g t − b within
-/// `half_range` of its middle, no wider than the window before, whose mean
-/// deviations differ from it by `drift` per second.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BoundaryWindow {
-    /// The boundary, in seconds before the operating end (0: the end).
-    pub boundary: f64,
-    pub seconds: f64,
-    pub half_range: f64,
-    pub drift: f64,
-    /// The largest value error recorded in the window.
-    pub error: f64,
-}
-
-impl BoundaryWindow {
-    /// The bound on a state's deviation from its middle at `elapsed`
-    /// seconds after the boundary, at least `seconds`: the window's half
-    /// range and value error, and the drift carried there.
-    pub fn bound(&self, elapsed: f64) -> f64 {
-        self.half_range + self.error + self.drift * (elapsed - self.seconds).max(0.0)
-    }
 }
 
 /// The change of a cycle's reads over one cell of its truncation nodes,
@@ -344,7 +307,6 @@ pub(crate) fn calendar_values(
         || inputs.gain.len() != count || inputs.bias.len() != count
         || !(horizon.is_finite() && horizon > 0.0 && now > 0.0 && now <= horizon && 0.0 <= low && low <= now)
         || !(inputs.step_seconds.is_finite() && inputs.step_seconds > 0.0)
-        || !(inputs.resolution.is_finite() && inputs.resolution > 0.0)
     {
         return Err("invalid calendar inputs".into());
     }
@@ -426,7 +388,7 @@ pub(crate) fn calendar_values(
     let at_now = times.iter().position(|&time| time == now).ok_or("calendar lacks the current time")?;
     let mut output = CalendarOutput {
         nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
-        at_now: Vec::new(), slope: Vec::new(), stopped: None, times: 0, extended: 0, completed: 1.0, windows: Vec::new(),
+        at_now: Vec::new(), slope: Vec::new(), stopped: None, times: 0, extended: 0, completed: 1.0,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
     // t = 0: the terminal disposal, with a settlement at the operating end.
@@ -564,14 +526,10 @@ pub(crate) fn calendar_values(
                         let mut closed = window.take().ok_or("calendar window lost")?;
                         if let Some(before) = &last_window {
                             closed.drift = Some(closed.drift_from(before, lag));
-                            if closed.width() <= before.width() && closed.width() <= inputs.resolution {
+                            if closed.width() <= before.width() {
                                 let end = boundaries.iter().copied().find(|&end| end >= time).unwrap_or(horizon).min(now);
-                                let measured = BoundaryWindow {
-                                    boundary: segment_start, seconds: time - segment_start, half_range: closed.width() / 2.0,
-                                    drift: closed.drift.unwrap_or(0.0), error: closed.error,
-                                };
-                                extension = Some((closed.middle(), measured.bound(end - segment_start), true));
-                                output.windows.push(measured);
+                                let bound = closed.width() / 2.0 + closed.error + closed.drift.unwrap_or(0.0) * (end - time);
+                                extension = Some((closed.middle(), bound, true));
                             }
                         }
                         last_window = Some(closed);

@@ -20,3 +20,4 @@ pub mod select;
 pub mod smdp;
 pub mod snapshot;
 pub mod terminal;
+pub mod transient;

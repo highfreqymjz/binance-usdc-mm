@@ -3163,38 +3163,22 @@ impl State {
             _ => first_target,
         };
         plan.reestimate("queue continuation", queue_stage_work(first_nodes.len(), need))?;
-        // One public review of this cut: every Wait law and every cycle.
-        // First without a calendar (the continuation to the displayed depth
-        // and the read window). The values are published far from every
-        // boundary when the source measured the transient of the nearest
-        // boundary below the clock under the same market law, and the read
-        // window starts past it (R3 §10: V = g t + b + a transient that
-        // contracts at the policy's mixing speed); no calendar is solved
-        // then. Otherwise the calendar is solved and the recursion measures
-        // each boundary's window again (a cold start always does).
+        // One public review of this cut: every Wait law and every cycle, first
+        // without a calendar. The calendar is solved only when a published
+        // policy's values are near a boundary (`inventory::ValueWindows`):
+        // far from every boundary they are the long-run reference within the
+        // embedded chain's transient bound (`control::transient`).
         let queue_end = plan.begin("queue continuation", &work)?;
-        let boundary_below = std::iter::once(0.0)
-            .chain(settlement.funding.iter().map(|cash| cash.remaining_seconds))
-            .filter(|&boundary| 0.0 <= boundary && boundary <= remaining.upper).fold(0.0_f64, f64::max);
         let source_solve = source.and_then(|source| match &source.approximation {
             ContinuationApproximation::LocalReview { solve, .. } => Some(std::sync::Arc::clone(solve)),
             _ => None,
         });
-        let plain = match model.execution.queue_removal.as_ref() {
+        let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
                 in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
-        };
-        let far_window = match (&plain, &source_solve) {
-            (Ok(law), Some(solve)) if solve.windows_market_parameters_sha256.as_deref() == Some(law.market_parameters_sha256.as_str()) => {
-                let read = law.read_window_seconds(review_window_seconds).unwrap_or(review_window_seconds);
-                let low = (remaining.lower - read).max(0.0);
-                solve.boundary_windows.iter().find(|window| window.boundary == boundary_below)
-                    .filter(|window| window.boundary + window.seconds <= low).cloned()
-            }
-            _ => None,
         };
         // At a renewal the source's calendar seeds the nodes and its measured
         // cost bounds the first solve (`kernel::CalendarRequest::previous`).
@@ -3202,47 +3186,8 @@ impl State {
             ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
             _ => None,
         });
-        let queue_law = match (&far_window, plain, model.execution.queue_removal.as_ref()) {
-            (None, Ok(_), Some(removal)) => review.queue_service_law(
-                in_flight_seconds, removal, own_lots, level_lots, position_limits,
-                Some(crate::control::kernel::CalendarRequest {
-                    horizon: remaining.upper, need, cell_target, previous: source_law.as_deref().map(|law| &law.calendar),
-                    reads: [&reads[0], &reads[1]],
-                }),
-                &model.execution, queue_end, &mut work,
-            ),
-            (_, plain, _) => plain,
-        };
-        let value_windows = crate::control::inventory::ValueWindows { resolution, far: far_window.clone() };
-        eprintln!("inventory reference: calendar request need {need:?}, read ranges ask {:?} bid {:?}", reads[0], reads[1]);
-        match &far_window {
-            Some(window) => eprintln!("inventory reference: far from every boundary, window {:.0} s after the boundary at {:.0} s (measured at {:?}); no calendar solved",
-                window.seconds, window.boundary, source_solve.as_ref().and_then(|solve| solve.windows_measured_at_ns)),
-            None => eprintln!("inventory reference: calendar solved; boundary windows measured by this solve"),
-        }
-        // The later stages again on the nodes the law chose.
-        if let Ok(law) = queue_law.as_ref() {
-            let (cycle_work, calendar) = estimates(law.calendar.seconds(), &review);
-            eprintln!("inventory reference: queue service law chose {} calendar nodes (estimated on {}, cell target {cell_target:.3e}, reached {:?}, jumps excluded), cycle work {cycle_work:.3e}",
-                law.calendar.seconds().len(), first_nodes.len(), law.calendar.reached());
-            for (stage, estimate) in [
-                ("quote scan", kept * (rows + fills + cycle_work)),
-                ("materialization", 2.0 * states * (rows + fills + cycle_work)),
-                ("evaluation", 2.0 * states * (rows + fills + cycle_work)),
-                ("calendar values", calendar),
-                ("calendar values of the reverted policy", calendar),
-                ("evaluation calendar values", calendar),
-                ("evaluation calendar values of the reverted policy", calendar),
-            ] {
-                if plan.plans(stage) {
-                    plan.reestimate(stage, estimate)?;
-                }
-            }
-        }
-        let calendar_precision = queue_law.as_ref().ok().filter(|_| far_window.is_none())
-            .map(|law| (cell_target, law.calendar.reached()));
+        eprintln!("inventory reference: calendar request, if one is needed: need {need:?}, read ranges ask {:?} bid {:?}", reads[0], reads[1]);
         let queue_by_budget = queue_law.as_ref().is_ok_and(|law| law.continuation_ended_by_budget());
-        let calendar_by_budget = queue_law.as_ref().is_ok_and(|law| law.calendar_ended_by_budget());
         let (queue_law, queue_law_unavailable) = match queue_law {
             Ok(law) => (Some(law), None),
             Err(reason) => {
@@ -3268,6 +3213,33 @@ impl State {
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
+        // The review is shared by the scan, the cycles' length tail the
+        // transient bound reads, and the calendar request near a boundary.
+        let review = std::cell::RefCell::new(review);
+        let calendar_law: std::cell::RefCell<Option<std::sync::Arc<crate::control::kernel::QueueServiceLaw>>> = std::cell::RefCell::new(None);
+        let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
+            review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
+        };
+        let mut request_calendar = |work: &mut dyn SolverWork| -> Result<()> {
+            let removal = model.execution.queue_removal.as_ref()
+                .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
+            let law = review.borrow_mut().queue_service_law(
+                in_flight_seconds, removal, own_lots, level_lots, position_limits,
+                Some(crate::control::kernel::CalendarRequest {
+                    horizon: remaining.upper, need, cell_target, previous: source_law.as_deref().map(|law| &law.calendar),
+                    reads: [&reads[0], &reads[1]],
+                }),
+                &model.execution, None, work,
+            )?;
+            eprintln!("inventory reference: queue service law chose {} calendar nodes (cell target {cell_target:.3e}, reached {:?}, jumps excluded)",
+                law.calendar.seconds().len(), law.calendar.reached());
+            *calendar_law.borrow_mut() = Some(law);
+            Ok(())
+        };
+        let value_windows = crate::control::inventory::ValueWindows {
+            resolution, running: std::cell::RefCell::new(&mut running_bound), calendar: std::cell::RefCell::new(&mut request_calendar),
+            calendar_ready: std::cell::Cell::new(false),
+        };
         let mut legal_quotes = Vec::with_capacity(64);
         let mut funding_bases: std::collections::HashMap<i64, Option<FundedExposureBase>> = std::collections::HashMap::new();
         let mut scan = |lots: i64, selected: Option<&crate::control::inventory::ReferenceQuote>, offset: usize, work: &mut dyn SolverWork| {
@@ -3285,7 +3257,7 @@ impl State {
                     )? {
                         return Err("selected reference quote is not legal at its own inventory".into());
                     }
-                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], &self.post_rejection_test, work)
+                    return reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &[reference_posts[position]], &self.post_rejection_test, work)
                         .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
@@ -3316,7 +3288,7 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let choices = match reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, &self.post_rejection_test, work) {
+                let choices = match reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &legal_quotes, &self.post_rejection_test, work) {
                     Ok(choices) => choices,
                     // A batch of one legal quote reports that quote's refusal
                     // (`reference_quotes`): for the scan it is one refused
@@ -3471,11 +3443,11 @@ impl State {
             }
         };
         solve.queue_law_unavailable = queue_law_unavailable;
-        // Which measurement the boundary windows are: carried from the source
-        // far from every boundary, or this solve's own.
-        // The calendar's precision as requested and reached (far from every
-        // boundary, the source's, with its value error).
-        match calendar_precision {
+        // The calendar, when one was solved (near a boundary): its precision
+        // as requested and reached; far from every boundary, the source's.
+        let calendar = calendar_law.borrow().clone();
+        let calendar_by_budget = calendar.as_ref().is_some_and(|law| law.calendar_ended_by_budget());
+        match calendar.as_ref().map(|law| (cell_target, law.calendar.reached())) {
             Some((target, reached)) => {
                 solve.calendar_cell_target = Some(target);
                 solve.calendar_cells_reached = reached;
@@ -3489,13 +3461,10 @@ impl State {
                 solve.calendar_value_error = source_solve.as_ref().and_then(|source| source.calendar_value_error);
             }
         }
-        if solve.far_from_boundary {
-            solve.windows_measured_at_ns = source_solve.as_ref().and_then(|source| source.windows_measured_at_ns);
-            solve.windows_market_parameters_sha256 = source_solve.as_ref().and_then(|source| source.windows_market_parameters_sha256.clone());
-        } else {
-            solve.windows_measured_at_ns = Some(now_ns);
-            solve.windows_market_parameters_sha256 = queue_law.as_ref().map(|law| law.market_parameters_sha256.clone());
-        }
+        solve.windows_market_parameters_sha256 = match &calendar {
+            Some(law) => Some(law.market_parameters_sha256.clone()),
+            None => source_solve.as_ref().and_then(|source| source.windows_market_parameters_sha256.clone()),
+        };
         if queue_by_budget {
             solve.budget_stops.insert(0, "queue continuation".into());
         }
