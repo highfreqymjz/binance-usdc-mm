@@ -69,6 +69,10 @@ pub struct KernelInput<'a> {
     pub capital_money: f64,
     /// Venue requests the action spends at the cut.
     pub requests: f64,
+    /// Conditional price response of the market law (K1), when published.
+    /// Every row of the step is valued to the common endpoint
+    /// H = cut + `PriceResponse::maximum_seconds`.
+    pub price_response: Option<&'a crate::joint::response::PriceResponse>,
 }
 
 /// Shared strata for prediction and prospective execution evidence.
@@ -128,6 +132,35 @@ pub(super) struct StepRow {
 pub(super) struct PointRow {
     pub probability: f64,
     pub elapsed_seconds: f64,
+    /// The row's conditional price law (K1); Unknown without a published
+    /// response for this market law and horizon.
+    pub price: Option<PointPrice>,
+}
+
+/// Point conditional price of one review row in the prediction coordinate
+/// M̃ = BBO mid + Ψ(W; h) (design K1, K4 potential transformation with
+/// α = M̃ − Official Mark), ticks. h is the Hawkes memory and W the
+/// response's own horizon `PriceResponse::maximum_seconds` (the operating
+/// horizon at its publication); the rows of one step share the endpoint
+/// H = t + W (design K3: a common H, every stopping time ≤ H).
+///
+/// `reference_ticks` is M̃ at the cut: mid_t + Ψ(W; h_t).
+/// `change_ticks` is E[mid_H | row] less M̃ at the cut:
+///   aggregate trade of channel i at v:  d_i + Ψ(W−v; e^{−Bv}h_t + βḡ_i e_i) − Ψ(W; h_t),
+///   touch shift at v:                   Δmid + Ψ(W−v; e^{−Bv}h_t) − Ψ(W; h_t),
+///   nothing by the horizon v:           Ψ(W−v; e^{−Bv}h_t) − Ψ(W; h_t),
+/// with d_i, ḡ_i the learned event marks (`joint::response::EventImpact`)
+/// and v the row's point (conditional mean) time.
+/// A position q held through the row earns u·q·change; a fill of side s at
+/// p earns u·s·(reference + change − p): the transformed step reward
+/// D′ = D + Φ(s′) − Φ(s), Φ = u·q·α, whose position term is a martingale
+/// increment under the model, so the predicted drift is counted once. The
+/// next cut's potential is Ψ(W; h′), which differs from the Ψ(W−v; h′)
+/// credited here by cᵀe^{D(W−v)}Φ(v)h′.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PointPrice {
+    pub change_ticks: f64,
+    pub reference_ticks: f64,
 }
 
 impl StepRow {
@@ -564,9 +597,8 @@ impl InventoryReview {
                 EventTag::AggregateTrade { aggressor } => Some(aggressor),
                 _ => None,
             };
-            let mark_change = self.mark_variation.point_change(aggressor, point.elapsed_seconds)
-                .filter(|change| change.is_finite())
-                .ok_or("Unknown: live review row lacks a point Official Mark change")?;
+            let price = point.price
+                .ok_or("Unknown: live review row lacks its conditional price response")?;
             let variance = self.mark_variation.point_variance(point.elapsed_seconds)
                 .filter(|variance| variance.is_finite())
                 .ok_or("Unknown: live review row lacks a point Official Mark variance")?;
@@ -576,7 +608,8 @@ impl InventoryReview {
                 support_upper_seconds: row.time_support_seconds.upper,
                 aggressor,
                 channel: row.aggregate_channel.filter(|_| aggressor.is_some()),
-                mark_change_ticks: mark_change,
+                mark_change_ticks: price.change_ticks,
+                fill_reference_ticks: price.reference_ticks,
                 mark_variance_ticks: variance,
                 bid_after_ticks: row.bid_after_ticks,
                 ask_after_ticks: row.ask_after_ticks,
@@ -972,8 +1005,12 @@ pub(super) struct LivePointRow {
     /// The aggressor of a same-price aggregate trade row.
     pub aggressor: Option<i8>,
     pub channel: Option<usize>,
-    /// Point Official Mark change over the row (`MarkVariation::point_change`).
+    /// Point conditional change of the prediction price over the row
+    /// (`PointPrice::change_ticks`).
     pub mark_change_ticks: f64,
+    /// The prediction price at the cut, which a fill in the row is valued
+    /// from: reference + change − price (`PointPrice::reference_ticks`).
+    pub fill_reference_ticks: f64,
     /// Point Official Mark variance over the row, ticks².
     pub mark_variance_ticks: f64,
     pub bid_after_ticks: i64,
@@ -1545,9 +1582,9 @@ pub(super) fn point_capital_money(
 /// The point reward of one review row with the given own fills (#407 K4):
 /// fills execute at the row's event, which ends the step, so the position
 /// through the step is the origin q and the fills are marked with the rest
-/// of the position at the cut Mark plus the row's point Mark change ΔM
-/// (`MarkVariation::point_change`):
-///   profit = u[(q + ΣsF)ΔM + ΣsF(M − p)] − f·uΣFp,
+/// of the position in the prediction coordinate of `PointPrice`: its value
+/// M̃ at the cut plus the row's conditional change ΔM̃:
+///   profit = u[(q + ΣsF)ΔM̃ + ΣsF(M̃ − p)] − f·uΣFp,
 ///   path risk = u²q²·Var(t),
 /// requests at the cut and capital over the row's point time. The path-risk
 /// cross term 2u²E[∫Y_(s−) d[M]_s] of the fills Y is zero over the step:
@@ -1568,17 +1605,14 @@ pub(super) struct PointRowReward {
 impl PointRowReward {
     #[allow(clippy::too_many_arguments)]
     fn with(
-        row: &StepRow, origin: i64, mark_ticks: f64, variation: super::mark_risk::MarkVariation,
+        row: &StepRow, origin: i64, variation: super::mark_risk::MarkVariation,
         money_per_lot_tick: f64, maker_fee_rate: f64, requests: f64, capital_money: f64,
     ) -> Option<Self> {
         let point = row.point?;
-        let aggressor = match row.event {
-            EventTag::AggregateTrade { aggressor } => Some(aggressor),
-            _ => None,
-        };
+        let price = point.price?;
         Some(Self {
-            origin, mark_ticks,
-            mark_change: variation.point_change(aggressor, point.elapsed_seconds)?,
+            origin, mark_ticks: price.reference_ticks,
+            mark_change: price.change_ticks,
             variance: variation.point_variance(point.elapsed_seconds)?,
             elapsed: point.elapsed_seconds,
             money_per_lot_tick, maker_fee_rate, requests, capital_money,
@@ -1587,7 +1621,7 @@ impl PointRowReward {
 
     fn new(input: &KernelInput<'_>, row: &StepRow, capital_money: f64) -> Option<Self> {
         Self::with(
-            row, input.inventory_lots, input.touch.mark_point_ticks(), input.mark_variation,
+            row, input.inventory_lots, input.mark_variation,
             input.money_per_lot_tick, input.maker_fee_rate, input.requests, capital_money,
         )
     }
@@ -1595,7 +1629,7 @@ impl PointRowReward {
     /// A waiting row of an inventory-only review: no request, no fees.
     fn of_review(review: &InventoryReview, row: &StepRow, origin: i64, capital_money: f64) -> Option<Self> {
         Self::with(
-            row, origin, review.touch.mark_point_ticks(), review.mark_variation,
+            row, origin, review.mark_variation,
             review.money_per_lot_tick, 0.0, 0.0, capital_money,
         )
     }
@@ -2181,6 +2215,70 @@ pub(super) struct InventoryReviewKernel {
     /// Point hazards of the same step, when the evidence identifies them.
     point: Option<PointHazards>,
     point_cache: std::collections::HashMap<(u64, u64), PointIntegrals>,
+    /// Conditional price response at this cut's memory (K1).
+    point_prices: Option<PointPrices>,
+}
+
+/// The cached response operator read at one cut: Ψ(W; h_t) and the pieces
+/// each row combines. No matrix exponential is formed here: `price` composes
+/// one response row from the operator's cached nodes per review row.
+struct PointPrices {
+    source: crate::joint::response::PriceResponse,
+    operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
+    beta: Vec<f64>,
+    /// W, seconds.
+    seconds: f64,
+    mid_ticks: f64,
+    /// Ψ(W; h_t), ticks.
+    base_ticks: f64,
+}
+
+impl PointPrices {
+    /// None (Unknown) without a response published for this market law.
+    fn new(input: &KernelInput<'_>) -> Option<Self> {
+        let source = input.price_response?;
+        if source.market_parameters_sha256 != input.law.parameters_sha256 {
+            return None;
+        }
+        let seconds = source.maximum_seconds;
+        let operator = source.operator(&input.law.parameters).ok()?;
+        let beta = input.law.parameters.beta.clone();
+        let mut row = vec![0.0; operator.dimension()];
+        operator.response_row(seconds, &mut row).ok()?;
+        let base_ticks = operator.decayed(&row, input.memory_h, &beta, 0.0).ok()?;
+        let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
+        base_ticks.is_finite().then(|| Self {
+            source: source.clone(), operator, beta, seconds, mid_ticks, base_ticks,
+        })
+    }
+
+    fn matches(&self, input: &KernelInput<'_>) -> bool {
+        input.price_response == Some(&self.source)
+    }
+
+    fn price(
+        &self, memory_h: &[Vec<f64>], touch: &Touch, row: &StepRow, elapsed: f64, scratch: &mut Vec<f64>,
+    ) -> Result<PointPrice> {
+        scratch.resize(self.operator.dimension(), 0.0);
+        self.operator.response_row((self.seconds - elapsed).max(0.0), scratch)?;
+        let carried = self.operator.decayed(scratch, memory_h, &self.beta, elapsed)?;
+        let event = match (row.event, row.aggregate_channel) {
+            (EventTag::AggregateTrade { .. }, Some(channel)) => {
+                let impact = self.source.impacts.get(channel).ok_or("price response lacks the row's channel")?;
+                impact.jump_ticks + impact.excitation_strength * self.operator.excited(scratch, channel, &self.beta)?
+            }
+            (EventTag::AggregateTrade { .. }, None) => return Err("aggregate trade row lacks its channel".into()),
+            (EventTag::TouchShift { .. }, _) => {
+                ((row.bid_after_ticks + row.ask_after_ticks) - (touch.bid_ticks + touch.ask_ticks)) as f64 / 2.0
+            }
+            (EventTag::Horizon, _) => 0.0,
+        };
+        let change_ticks = event + carried - self.base_ticks;
+        if !change_ticks.is_finite() {
+            return Err("conditional price response overflow".into());
+        }
+        Ok(PointPrice { change_ticks, reference_ticks: self.mid_ticks + self.base_ticks })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2293,6 +2391,7 @@ impl InventoryReviewKernel {
                 .collect::<Result<Vec<_>>>()?,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
+            point_prices: PointPrices::new(input),
         })
     }
     /// Whether `input` shares this kernel's market state and laws.
@@ -2311,6 +2410,10 @@ impl InventoryReviewKernel {
             && p.excitation == self.excitation
             && p.channels.iter().map(|channel| &channel.marks)
                 .eq(self.quantity_laws.iter().map(|law| &law.marks))
+            && match &self.point_prices {
+                Some(prices) => prices.matches(input),
+                None => PointPrices::new(input).is_none(),
+            }
     }
     fn cache_integrals(
         &mut self, a: f64, b: f64, work: &mut dyn SolverWork,
@@ -2608,6 +2711,7 @@ impl InventoryReviewKernel {
                         point: point_shift.map(|(row, up_share)| PointRow {
                             probability: row.probability * if up { up_share } else { 1.0 - up_share },
                             elapsed_seconds: row.elapsed_seconds,
+                            price: None,
                         }),
                     });
                 }
@@ -2633,7 +2737,7 @@ impl InventoryReviewKernel {
             elapsed,
         )?;
         let point_survival = self.point.as_ref()
-            .map(|point| PointRow { probability: point.survival(horizon), elapsed_seconds: horizon });
+            .map(|point| PointRow { probability: point.survival(horizon), elapsed_seconds: horizon, price: None });
         rows.push(StepRow {
             point: point_survival,
             event: EventTag::Horizon,
@@ -2650,6 +2754,18 @@ impl InventoryReviewKernel {
             bid_after_ticks: input.touch.bid_ticks,
             ask_after_ticks: input.touch.ask_ticks,
         });
+        // The conditional price of every point row at this cut's memory.
+        if let Some(prices) = &self.point_prices {
+            work.charge(rows.len().saturating_mul(prices.operator.work()))?;
+            let mut scratch = Vec::new();
+            for index in 0..rows.len() {
+                let Some(elapsed) = rows[index].point.map(|point| point.elapsed_seconds) else { continue };
+                let price = prices.price(&self.memory_h, &input.touch, &rows[index], elapsed, &mut scratch)?;
+                if let Some(point) = rows[index].point.as_mut() {
+                    point.price = Some(price);
+                }
+            }
+        }
         // The rows enclose the law: their total mass must contain 1.
         validate_mixture_mass_iter(rows.iter().map(|row| (row.probability, ())))?;
         Ok(rows)
@@ -2778,7 +2894,7 @@ struct PointIntegrals {
 impl PointIntegrals {
     fn row(&(mass, moment): &(f64, f64), a: f64, b: f64) -> PointRow {
         let elapsed_seconds = if mass > 0.0 { (moment / mass).clamp(a, b) } else { a };
-        PointRow { probability: mass, elapsed_seconds }
+        PointRow { probability: mass, elapsed_seconds, price: None }
     }
 }
 
