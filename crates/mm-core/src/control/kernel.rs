@@ -3239,6 +3239,15 @@ impl QueueServiceLaw {
         self.continuation.state().0.map(|solved| solved.fill_seconds.max(self.in_flight_seconds))
     }
 
+    /// The share of the positions to its limits the continuation held with
+    /// the law solved (the smaller side's): 1 when complete or unsolved.
+    pub fn solved_share(&self) -> f64 {
+        self.continuation.state().0.map_or(1.0, |solved| (0..2).map(|side| {
+            let limit = self.removal.position_limits[side].max(1) as f64;
+            if solved.sides[side].complete { 1.0 } else { (solved.sides[side].positions as f64 / limit).min(1.0) }
+        }).fold(1.0, f64::min))
+    }
+
     /// Whether the calendar nodes ended where the queue stage's time or the
     /// solver's resources did (`InventoryReview::calendar_pieces`).
     pub fn calendar_ended_by_budget(&self) -> bool {

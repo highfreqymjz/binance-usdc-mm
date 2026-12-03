@@ -938,6 +938,9 @@ pub struct ReferenceSolveReport {
     /// (deeper positions incomplete), the scan, the improvement, the
     /// materialization, the calendar values.
     pub budget_stops: Vec<String>,
+    /// Every stage as it ran (`SolvePlan::measures`): the next solve weighs
+    /// its time shares by them.
+    pub stages: Vec<StageMeasure>,
 }
 
 impl ReferenceSolveReport {
@@ -977,6 +980,23 @@ pub struct SolvePlan {
     deadline: Option<std::time::Instant>,
     stages: Vec<(&'static str, f64)>,
     next: usize,
+    /// The stage begun last and when.
+    open: Option<(usize, std::time::Instant)>,
+    /// Per stage: its seconds, and the share of its work it completed.
+    measured: Vec<(Option<f64>, f64)>,
+}
+
+/// One stage of a reference solve as it ran (`SolvePlan::measures`): its
+/// estimate, its wall seconds, and the share of its work it completed
+/// (1 unless its time or the solver's resources stopped it). The next solve
+/// weighs its stages by these (`SolvePlan::from_measures`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageMeasure {
+    pub stage: String,
+    pub estimate: f64,
+    pub seconds: f64,
+    pub completed: f64,
 }
 
 impl SolvePlan {
@@ -986,7 +1006,54 @@ impl SolvePlan {
         {
             return Err("invalid reference solve plan".into());
         }
-        Ok(Self { deadline, stages, next: 0 })
+        let measured = vec![(None, 1.0); stages.len()];
+        Ok(Self { deadline, stages, next: 0, open: None, measured })
+    }
+
+    /// The weights of `stages` from the stages of the last solve as they ran
+    /// (#660 C2): each stage's need is its seconds over the share it
+    /// completed; a stage the last solve did not run keeps its estimate in
+    /// seconds at the rate of the stages both share (their needs over their
+    /// estimates). Without a measure in common, the estimates.
+    /// Also returns the rate (seconds per unit of estimate) when the
+    /// weights are in seconds, for estimates made later (`reestimate`).
+    pub fn weighed(stages: Vec<(&'static str, f64)>, last: &[StageMeasure]) -> (Vec<(&'static str, f64)>, Option<f64>) {
+        let need = |measure: &StageMeasure| (measure.completed > 0.0 && measure.seconds.is_finite())
+            .then(|| measure.seconds / measure.completed);
+        let common: Vec<(f64, f64)> = stages.iter().filter_map(|(name, _)| last.iter()
+            .find(|measure| measure.stage == *name).and_then(|measure| need(measure).map(|need| (need, measure.estimate))))
+            .collect();
+        let (needs, estimates): (f64, f64) = common.iter().fold((0.0, 0.0), |(needs, estimates), (need, estimate)| (needs + need, estimates + estimate));
+        if common.is_empty() || !(needs > 0.0 && estimates > 0.0) {
+            return (stages, None);
+        }
+        let rate = needs / estimates;
+        (stages.into_iter().map(|(name, estimate)| {
+            let measured = last.iter().find(|measure| measure.stage == name).and_then(need);
+            (name, measured.unwrap_or(estimate * rate))
+        }).collect(), Some(rate))
+    }
+
+    fn close(&mut self) {
+        if let Some((at, started)) = self.open.take() {
+            self.measured[at].0 = Some(started.elapsed().as_secs_f64());
+        }
+    }
+
+    /// The share of its work a stage completed (its time or the solver's
+    /// resources stopped it there).
+    pub fn complete(&mut self, stage: &str, share: f64) {
+        if let Some(at) = self.stages.iter().position(|(name, _)| *name == stage) {
+            self.measured[at].1 = share.clamp(0.0, 1.0);
+        }
+    }
+
+    /// The stages that ran, as they ran (`StageMeasure`), the last closed.
+    pub fn measures(&mut self) -> Vec<StageMeasure> {
+        self.close();
+        self.stages.iter().zip(&self.measured).filter_map(|((name, estimate), (seconds, completed))| seconds.map(|seconds| StageMeasure {
+            stage: (*name).to_owned(), estimate: *estimate, seconds, completed: *completed,
+        })).collect()
     }
 
     /// Begin `stage`, a stage at or after the next one: the time it ends.
@@ -994,6 +1061,8 @@ impl SolvePlan {
         let at = self.stages[self.next..].iter().position(|(name, _)| *name == stage)
             .map(|offset| self.next + offset).ok_or("reference solve stage out of its plan's order")?;
         self.next = at + 1;
+        self.close();
+        self.open = Some((at, std::time::Instant::now()));
         let total: f64 = self.stages[at..].iter().map(|(_, work)| work).sum();
         let share = if total > 0.0 { self.stages[at].1 / total } else { 1.0 / (self.stages.len() - at) as f64 };
         let now = std::time::Instant::now();
@@ -1044,7 +1113,7 @@ impl InventoryPolicy {
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution,
         constraints: &OperatingConstraints, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
-    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, Option<String>)> {
+    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, (Option<String>, f64))> {
         use super::calendar::{CalendarAction, CalendarInputs, calendar_values};
         let count = self.states.len();
         if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count
@@ -1090,7 +1159,7 @@ impl InventoryPolicy {
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count],
         };
-        Ok((values, output.at_now, output.slope, output.stopped))
+        Ok((values, output.at_now, output.slope, (output.stopped, output.completed)))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
@@ -1426,6 +1495,8 @@ impl InventoryPolicy {
             }
             if stopped.by_budget() {
                 budget_stops.push("policy improvement".into());
+                // At least the round it was in was left to do.
+                plan.complete("policy improvement", rounds as f64 / (rounds + 1) as f64);
             }
             improved_gain = Some(solution.gain[anchor]);
             eprintln!("inventory SMDP: {rounds} rounds from {warm_started} warm-started states (stopped: {stopped:?}), {} closed classes, gain at 0 {:.6}/s, residual {:.3e}, gain residual {:.3e}, κ₁ {:.3e}, quotes {}, {} ms",
@@ -1552,6 +1623,10 @@ impl InventoryPolicy {
         }
         if materialization_by_budget {
             budget_stops.push(stages[0].into());
+            // The share of the states with a quote reached.
+            let chosen = (0..count).filter(|&at| self.states[at].reference_action.is_some() || published_laws[at].is_some()).count()
+                .max(materialized + failed).max(1);
+            plan.complete(stages[0], (materialized + failed) as f64 / chosen as f64);
         }
         eprintln!("inventory SMDP {}: {materialized} quotes valued at their own inventory, failed {failed} {first_failure:?}, {} ms",
             stages[0], started.elapsed().as_millis());
@@ -1567,10 +1642,10 @@ impl InventoryPolicy {
             let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
-            let (values, at_now, slope, stopped) = policy.finite_horizon_values(
+            let (values, at_now, slope, (stopped, completed)) = policy.finite_horizon_values(
                 horizon, now, remaining.lower, window, &published, &reference, constraints, deadline, work,
             )?;
-            Ok::<_, String>((values, at_now, slope, reference, stopped))
+            Ok::<_, String>((values, at_now, slope, reference, stopped, completed))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
         // its own duration against the same values, less waiting's.
@@ -1581,8 +1656,9 @@ impl InventoryPolicy {
             };
             (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
-        let (mut values, at_now, slope, mut reference, mut values_stopped) =
+        let (mut values, at_now, slope, mut reference, mut values_stopped, completed) =
             evaluate(&self, &published_laws, plan.begin(stages[1])?, work)?;
+        plan.complete(stages[1], completed);
         let mut advantage = advantages(&published_laws, &at_now, &slope);
         let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|advantage| !(advantage > 0.0))).collect();
         if !reverted.is_empty() {
@@ -1596,8 +1672,9 @@ impl InventoryPolicy {
                 runner_laws[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
-            let (again, at_now, slope, again_reference, again_stopped) =
+            let (again, at_now, slope, again_reference, again_stopped, completed) =
                 evaluate(&self, &published_laws, plan.begin(stages[2])?, work)?;
+            plan.complete(stages[2], completed);
             values = again;
             reference = again_reference;
             values_stopped = again_stopped;
@@ -1713,6 +1790,7 @@ impl InventoryPolicy {
             opportunities.classes.len(), opportunities.classes.iter().map(|class| class.requests_per_second).collect::<Vec<_>>());
         let report = ReferenceSolveReport {
             budget_stops,
+            stages: Vec::new(),
             scan_complete,
             scanned_quotes: quotes.len(),
             refused_quotes: refused,

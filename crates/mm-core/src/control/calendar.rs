@@ -87,6 +87,11 @@ pub(crate) struct CalendarOutput {
     /// Calendar times computed, extended, and the largest error published.
     pub times: usize,
     pub extended: usize,
+    /// The share of the calendar times the recursion itself computed among
+    /// those it had to (an extension at the deadline or the resources
+    /// counts as not computed; one because a segment settled counts as
+    /// computed).
+    pub completed: f64,
 }
 
 /// The change of a cycle's reads over one cell of its truncation nodes,
@@ -272,7 +277,7 @@ pub(crate) fn calendar_values(
     let at_now = times.iter().position(|&time| time == now).ok_or("calendar lacks the current time")?;
     let mut output = CalendarOutput {
         nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
-        at_now: Vec::new(), slope: Vec::new(), stopped: None, times: 0, extended: 0,
+        at_now: Vec::new(), slope: Vec::new(), stopped: None, times: 0, extended: 0, completed: 1.0,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
     // t = 0: the terminal disposal, with a settlement at the operating end.
@@ -377,6 +382,9 @@ pub(crate) fn calendar_values(
                     }
                 }
                 output.extended += 1;
+                if !*until_boundary {
+                    output.completed += 1.0;
+                }
             } else {
                 let mut next = vec![0.0; count];
                 let mut next_errors = vec![0.0; count];
@@ -454,6 +462,9 @@ pub(crate) fn calendar_values(
         }
         previous_time = time;
     }
+    // `completed` counted 1 plus every time extended at the deadline.
+    let cut = output.completed - 1.0;
+    output.completed = if output.times > 0 { 1.0 - cut / output.times as f64 } else { 1.0 };
     if output.at_now.len() != count || output.nodes.len() < 2 {
         return Err("calendar values lack the current time".into());
     }

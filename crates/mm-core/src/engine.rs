@@ -2958,6 +2958,15 @@ impl State {
                 ("opportunity law", opportunity_work),
             ]);
         }
+        // The stages weighed by what they needed in the last solve as they
+        // ran (#660 C2): its own estimates over- or under-state a stage by
+        // factors the measure does not.
+        let last_measures: &[crate::control::inventory::StageMeasure] = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { solve, .. } => Some(&solve.stages[..]),
+            _ => None,
+        }).unwrap_or(&[]);
+        let measured_stages: Vec<&str> = last_measures.iter().map(|measure| measure.stage.as_str()).collect();
+        let (stages, rate) = crate::control::inventory::SolvePlan::weighed(stages, last_measures);
         let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
         // The candidates, on the solve's own budget. Past its deadline or its
@@ -3003,9 +3012,15 @@ impl State {
         }));
         // The scan and the improvement from the posts kept.
         let kept = reference_posts.len() as f64;
+        // (A stage weighed by its last measure keeps it.)
         if plan.plans("quote scan") {
-            plan.reestimate("quote scan", kept * (rows + fills))?;
-            plan.reestimate("policy improvement", 2.0 * states * kept * (kept.max(1.0).log2() + 1.0 + fills))?;
+            let scale = rate.unwrap_or(1.0);
+            if !measured_stages.contains(&"quote scan") {
+                plan.reestimate("quote scan", scale * kept * (rows + fills))?;
+            }
+            if !measured_stages.contains(&"policy improvement") {
+                plan.reestimate("policy improvement", scale * 2.0 * states * kept * (kept.max(1.0).log2() + 1.0 + fills))?;
+            }
         }
         // The surface emits buys before sells, then ascending prices and sizes.
         // Filtering keeps that order. Check it once before using binary searches.
@@ -3239,6 +3254,16 @@ impl State {
         if candidates_by_budget {
             solve.budget_stops.insert(0, "candidates".into());
         }
+        // The shares of the stopped stages this function sees, then every
+        // stage as it ran, published for the next solve's plan.
+        if solve.budget_stops.iter().any(|stop| stop == "quote scan") {
+            let total = reference_posts.len().max(1) as f64;
+            plan.complete("quote scan", (solve.scanned_quotes + solve.refused_quotes) as f64 / total);
+        }
+        if queue_by_budget || calendar_by_budget {
+            plan.complete("queue continuation", queue_law.as_ref().map_or(1.0, |law| law.solved_share()));
+        }
+        solve.stages = plan.measures();
         eprintln!("inventory reference: improvement done at {} ms, {} of {} states quote, {solve:?}",
             started.elapsed().as_millis(), policy.reference_quotes().flatten().count(), count);
         if !provisional_renewal {

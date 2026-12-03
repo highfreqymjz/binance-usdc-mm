@@ -1733,10 +1733,16 @@ fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Resu
         && policy.iter().all(Option::is_none)
         && (solve.stopped_by_budget() || solve.scanned_quotes + solve.materialized == 0)
     {
-        return Err(format!(
-            "Unknown: the reference waits everywhere without having valued a quote ({} scanned, {} valued at their state, {} refused, stops [{}]{}): no evidence about quotes",
-            solve.scanned_quotes, solve.materialized, solve.refused_quotes, solve.budget_stops.join(", "),
-            solve.queue_law_unavailable.as_deref().map_or(String::new(), |reason| format!(", no queue law: {reason}"))));
+        let counts = format!("{} scanned, {} valued at their state, {} refused{}", solve.scanned_quotes, solve.materialized,
+            solve.refused_quotes, solve.queue_law_unavailable.as_deref().map_or(String::new(), |reason| format!(", no queue law: {reason}")));
+        return Err(if solve.stopped_by_budget() {
+            // Valued quotes lost, but a quote the stopped stages did not
+            // value may win: the coverage is incomplete.
+            format!("Unknown: the reference waits everywhere, but its solve was stopped at [{}], so its coverage of quotes is incomplete ({counts}): a quote not valued may win",
+                solve.budget_stops.join(", "))
+        } else {
+            format!("Unknown: the reference waits everywhere without having valued a quote ({counts}): no evidence about quotes")
+        });
     }
     Ok(())
 }
