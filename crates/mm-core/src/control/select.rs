@@ -1753,7 +1753,8 @@ fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Resu
 }
 
 /// Whether the published values reach every read of V a live decision at
-/// `remaining` seconds left can make: its review, at most `review_seconds`,
+/// `remaining` seconds left can make: its review, `review_seconds` (this
+/// decision's own, ending by the publication's review end),
 /// then the queue law's reads after it (`QueueServiceLaw::after_review_seconds`).
 /// The publication covers them through its validity
 /// (`InventoryPolicy::finite_horizon_values`); past it, at the end of that
@@ -1813,7 +1814,7 @@ fn score_live_candidates(
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
-    published_values_reach(values, queue_law, remaining, control.review_seconds)?;
+    published_values_reach(values, queue_law, remaining, horizon)?;
     reference_not_cut_to_wait(control)?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,

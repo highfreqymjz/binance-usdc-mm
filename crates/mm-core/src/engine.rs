@@ -2843,6 +2843,13 @@ impl State {
         if review_end_ns <= now_ns {
             return Err("Unknown: no reference review time remains before Funding or publication expiry".into());
         }
+        // The longest review a live decision under this publication makes:
+        // its reviews end by this one's end (`select::live_decision`'s
+        // `latest_review_ns`), so the reads of V below a clock reach back at
+        // most this far, then the queue law's reads after it. Not the
+        // authorization's review time, which the certification and the next
+        // Funding window cut.
+        let review_window_seconds = (review_end_ns - now_ns) as f64 / 1e9;
         self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -3180,7 +3187,7 @@ impl State {
         };
         let far_window = match (&plain, &source_solve) {
             (Ok(law), Some(solve)) if solve.windows_market_parameters_sha256.as_deref() == Some(law.market_parameters_sha256.as_str()) => {
-                let read = law.read_window_seconds(review_seconds).unwrap_or(review_seconds);
+                let read = law.read_window_seconds(review_window_seconds).unwrap_or(review_window_seconds);
                 let low = (remaining.lower - read).max(0.0);
                 solve.boundary_windows.iter().find(|window| window.boundary == boundary_below)
                     .filter(|window| window.boundary + window.seconds <= low).cloned()
@@ -3205,6 +3212,7 @@ impl State {
             (_, plain, _) => plain,
         };
         let value_windows = crate::control::inventory::ValueWindows { resolution, far: far_window.clone() };
+        eprintln!("inventory reference: calendar request need {need:?}, read ranges ask {:?} bid {:?}", reads[0], reads[1]);
         match &far_window {
             Some(window) => eprintln!("inventory reference: far from every boundary, window {:.0} s after the boundary at {:.0} s (measured at {:?}); no calendar solved",
                 window.seconds, window.boundary, source_solve.as_ref().and_then(|solve| solve.windows_measured_at_ns)),
@@ -3358,7 +3366,7 @@ impl State {
                 )
             };
         let horizon = continuation.maximum_remaining_seconds;
-        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds(review_seconds)).unwrap_or(review_seconds);
+        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds(review_window_seconds)).unwrap_or(review_window_seconds);
         // The evaluation of the source policy, kept whatever improvement does.
         // When improvement is asked, an evaluation without a result does not
         // stop it: improvement then starts from the source policy itself (and
