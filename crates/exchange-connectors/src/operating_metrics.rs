@@ -664,6 +664,8 @@ pub struct OperatingMetrics {
     inputs: Option<(String, String)>,
     change: Option<(u64, (String, String))>,
     valued: Option<(String, String)>,
+    /// The state changed since the last end-of-turn observation.
+    inputs_pending: bool,
     /// Gates open and no command in flight at the last `read`.
     decidable: bool,
     /// Per request dimension, the largest use of one of its budget windows
@@ -702,6 +704,7 @@ impl OperatingMetrics {
             inputs: None,
             change: None,
             valued: None,
+            inputs_pending: false,
             decidable: false,
             wealth_window: wealth,
             wealth_run: wealth,
@@ -739,6 +742,7 @@ impl OperatingMetrics {
         self.each(|totals| totals.accrue(&held, dt));
         let changed = state.sequence != self.sequence;
         if changed {
+            self.inputs_pending = true;
             self.sequence = state.sequence;
             self.book(state, latency);
             self.note_requests(state);
@@ -747,8 +751,14 @@ impl OperatingMetrics {
             self.note_ingress(backlog, shed_total, now_ns, latency);
         }
         self.read(state, now_ns, review_due, Some(latency));
-        if ingress.is_some() && (changed || self.inputs.is_none()) {
-            self.note_inputs(state, now_ns, latency);
+        if ingress.is_some() {
+            // The end of a turn: the state may have changed at an earlier
+            // observation of this turn (a decision note's).
+            if std::mem::take(&mut self.inputs_pending) || self.inputs.is_none() {
+                self.note_inputs(state, now_ns, latency);
+            }
+            // What this turn's records valued answers this turn only.
+            self.valued = None;
         }
     }
 
