@@ -10206,14 +10206,13 @@ impl Engine {
     }
     /// Observe the retained successors of the Core checkpoint written at
     /// record `anchor`, through `through`. `start` sees the checkpoint's chain
-    /// hash and state first. `chain_hash`, when the consumer holds its own
-    /// durable cut there, must be the checkpoint's. Fails before any visit
+    /// hash and state first: a consumer with its own durable cut there
+    /// compares the hash and refuses another chain. Fails before any visit
     /// when no verified checkpoint has that cut.
     pub fn inspect_history_after_checkpoint<F>(
         path: &Path,
         max_record: usize,
         anchor: u64,
-        chain_hash: Option<[u8; 32]>,
         through: u64,
         decoded_events: &DecodedWalEvents,
         start: impl FnOnce([u8; 32], &Arc<State>) -> Result<()>,
@@ -10228,9 +10227,6 @@ impl Engine {
             .ok_or("no Core checkpoint at the requested cut")?;
         let checkpoint = crate::checkpoint::load_checked(&candidate).map_err(|reason| reason.to_string())?;
         let hash = checkpoint.chain_hash()?;
-        if chain_hash.is_some_and(|expected| expected != hash) {
-            return Err("Core checkpoint at the requested cut belongs to another chain".into());
-        }
         let bookmark = checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?;
         let state = Arc::new(checkpoint.state);
         state.pending_command_index();

@@ -216,6 +216,13 @@ pub struct Unobserved {
     /// The Core cut they continue at: records `after + 1 ..= through` are
     /// not in them.
     pub through: u64,
+    /// The ledger's chain confirmed the saved cut by its hash (its first
+    /// retained record follows that cut, or the writer retains the cut). False:
+    /// the records that would link it are gone, and the checkpoint was
+    /// accepted by its deployment identity and its agreement with the cuts
+    /// and counts the Core state carries as verified.
+    #[serde(default)]
+    pub saved_cut_authenticated: bool,
     pub reason: String,
 }
 
@@ -242,9 +249,10 @@ fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
 
 /// Saved statistics bound to the cut they were saved at. `state` is the Core
 /// state there, or `gap`: the later Core cut they continue at when the
-/// records between are not observed, with its state.
+/// records between are not observed, with its state. `authenticated`: the
+/// saved cut is a cut of this ledger's chain by its hash.
 fn continue_saved(
-    config: &Arc<ConfigFile>, saved: Saved, gap: Option<(u64, [u8; 32])>, state: &Arc<State>,
+    config: &Arc<ConfigFile>, saved: Saved, gap: Option<(u64, [u8; 32])>, authenticated: bool, state: &Arc<State>,
 ) -> Result<(Learning, Recovery)> {
     let policy = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     let Saved { sequence, chain_hash, control, public } = saved;
@@ -263,11 +271,14 @@ fn continue_saved(
         None => learning.control.resume_at(cut.0, cut.1, state)?,
         Some(later) => {
             // Across records that cannot be read the chain cannot be
-            // followed from the saved cut. The checkpoint is this
-            // deployment's (its identity binds the policy and the account
-            // binding); beyond that it must agree with every cut and count
-            // the Core state itself carries as verified.
-            if let Some(model) = state.model.as_deref().filter(|_| state.model_cuts_verified()) {
+            // followed from the saved cut. Unless the cut was authenticated
+            // by its hash, the checkpoint is known to be this deployment's
+            // only by its identity (the policy and the account binding);
+            // then it must agree with every cut and count the Core state
+            // itself carries as verified.
+            if !authenticated
+                && let Some(model) = state.model.as_deref().filter(|_| state.model_cuts_verified())
+            {
                 if mm_core::engine::model_publication_cuts(model).into_iter().any(|verified| {
                     verified.sequence == cut.0 && verified.chain_sha256 != chain_hash
                 }) || learning.public.incumbent().is_some_and(|incumbent| {
@@ -309,6 +320,19 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
     };
     if let Some(cut) = saved.as_ref().map(|saved| (saved.sequence, saved.chain_hash.clone())) {
         let hash = mm_core::journal::parse_hex(&cut.1);
+        // The ledger's first retained record names the hash of the record
+        // before it. When that record is the saved cut (the promoted ledger
+        // of a takeover forked at this very cut) the chain itself confirms
+        // or disproves the learning checkpoint.
+        let first_retained = mm_core::journal::Journal::reader(&config.core_wal, config.maximum_record_bytes)?.head();
+        let mut authenticated = false;
+        // The ledger holds another record chain at the saved cut: these are
+        // not this ledger's statistics, at any later cut either.
+        let mut disproved = hash.is_none();
+        if first_retained.0 == cut.0 + 1 {
+            authenticated = hash == Some(first_retained.1);
+            disproved |= !authenticated;
+        }
         // The Core checkpoint at the saved cut first; then the later ones,
         // oldest first: the most of the retained ledger is observed.
         let mut anchors: Vec<u64> = mm_core::checkpoint::list(&config.core_wal)?.into_iter()
@@ -318,6 +342,14 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         anchors.push(cut.0);
         anchors.reverse();
         for anchor in anchors {
+            if disproved {
+                refusals.push(format!(
+                    "the learning checkpoint at {} names a chain hash this ledger does not have at that cut: \
+                     it is not continued",
+                    cut.0,
+                ));
+                break;
+            }
             // An attempt that failed after it bound the statistics spent them.
             if saved.is_none() {
                 saved = match read_saved(config) {
@@ -326,13 +358,17 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
                 };
             }
             let restored = std::cell::RefCell::new(None);
+            let mut other_chain = false;
             let replayed = Engine::inspect_history_after_checkpoint(
-                &config.core_wal, config.maximum_record_bytes, anchor, hash.filter(|_| anchor == cut.0), head.0,
-                &DECODED_EVENTS,
+                &config.core_wal, config.maximum_record_bytes, anchor, head.0, &DECODED_EVENTS,
                 |anchor_hash, state| {
+                    if anchor == cut.0 && Some(anchor_hash) != hash {
+                        other_chain = true;
+                        return Err("Core checkpoint at the learning checkpoint cut belongs to another chain".into());
+                    }
                     let saved = saved.take().ok_or("learning statistics already restored")?;
                     let gap = (anchor != cut.0).then_some((anchor, anchor_hash));
-                    *restored.borrow_mut() = Some(continue_saved(config, saved, gap, state)?);
+                    *restored.borrow_mut() = Some(continue_saved(config, saved, gap, authenticated, state)?);
                     Ok(())
                 },
                 |sequence, hash, _, before, event, after| {
@@ -346,6 +382,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
                     let unobserved = (anchor != cut.0).then(|| Unobserved {
                         after: cut.0,
                         through: anchor,
+                        saved_cut_authenticated: authenticated,
                         reason: refusals.join("; "),
                     });
                     let note = match &unobserved {
@@ -364,6 +401,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
                 (Err(reason), _) => reason,
             };
             refusals.push(format!("from Core checkpoint {anchor}: {refusal}"));
+            disproved |= other_chain;
         }
     }
     let lost = refusals.join("; ");
@@ -377,6 +415,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
     match rebuilt {
         Ok(_) => {
             learning.recovery.wal_sequence = Some(head.0);
+            learning.control.begin_without_history(&lost);
             let note = format!("{lost}; statistics rebuilt from the retained WAL through {}", head.0);
             Ok((learning, Formed::lost(note, lost)))
         }
@@ -630,14 +669,19 @@ impl Host {
             Ok(restored) => restored,
             // Statistics that cannot be formed from history start at the
             // head; the Trader still recovers, reconciles and protects.
-            Err(reason) => (
-                start_at(&config, (sequence, hash), &engine.shared_state())?,
-                Formed::lost(format!("{reason}; statistics start at WAL record {sequence}"), reason),
-            ),
+            Err(reason) => {
+                let mut fresh = start_at(&config, (sequence, hash), &engine.shared_state())?;
+                fresh.control.begin_without_history(&reason);
+                (fresh, Formed::lost(format!("{reason}; statistics start at WAL record {sequence}"), reason))
+            }
         };
-        if formed.unobserved.is_some() || formed.history_lost.is_some() {
-            // The statistics checkpoint on disk is not on this ledger's
-            // retained cuts: write one that is at the next opportunity.
+        if formed.unobserved.is_some() || formed.history_lost.is_some()
+            || formed.continued_from.is_some_and(|saved| engine.retained_checkpoint_hash(saved).is_none())
+        {
+            // The statistics checkpoint on disk is not at a Core checkpoint
+            // this writer retains (it predates a handback, or was not
+            // continued): write one that is at the next opportunity, so a
+            // later observation failure can continue from it.
             engine.request_checkpoint();
         }
         let learning = Arc::new(Mutex::new(learning));
@@ -826,13 +870,15 @@ impl Host {
                         }
                         let after = saved.sequence;
                         let gap = (cut != (after, saved_hash)).then_some(cut);
-                        let (mut fresh, recovery) = continue_saved(&self.config, saved, gap, &state)?;
+                        let (mut fresh, recovery) = continue_saved(&self.config, saved, gap, true, &state)?;
                         fresh.recovery = recovery;
                         Ok((fresh, after, gap.is_some()))
                     });
                     let formed = match continued {
                         Ok((fresh, after, gap)) => {
-                            let unobserved = gap.then(|| Unobserved { after, through: sequence, reason: reason.clone() });
+                            let unobserved = gap.then(|| Unobserved {
+                                after, through: sequence, saved_cut_authenticated: true, reason: reason.clone(),
+                            });
                             let note = format!(
                                 "{reason}; statistics restored at WAL record {after} and continued at {sequence}",
                             );
@@ -840,9 +886,11 @@ impl Host {
                         }
                         Err(lost) => {
                             self.reloaded = Some(Err(lost.clone()));
-                            start_at(&self.config, cut, &state).map(|fresh| {
-                                let note = format!("{reason}; {lost}; statistics restarted at WAL record {sequence}");
-                                (fresh, Formed::lost(note, format!("{reason}; {lost}")))
+                            start_at(&self.config, cut, &state).map(|mut fresh| {
+                                let lost = format!("{reason}; {lost}");
+                                fresh.control.begin_without_history(&lost);
+                                let note = format!("{lost}; statistics restarted at WAL record {sequence}");
+                                (fresh, Formed::lost(note, lost))
                             })
                         }
                     };

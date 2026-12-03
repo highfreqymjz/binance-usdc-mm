@@ -2757,6 +2757,13 @@ pub(super) struct LearnerState {
     /// start) reconciles once, on the learning thread.
     #[serde(skip)]
     commands_reconciled: bool,
+    /// Set when these statistics were formed without continuing a learning
+    /// checkpoint (rebuilt from the retained WAL, or started empty), with the
+    /// reason, and saved with them: they hold less than the deployment's
+    /// history by construction, so a model installed before they began may
+    /// rest on more own-order evidence than they do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    began_without_history: Option<String>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -2841,6 +2848,14 @@ impl LearnerState {
         }
         self.execution.queue_service.observe(state, &interruption, state);
         self.execution.interrupt(state);
+        // An order still open rested through records that were not observed
+        // (its fills there are not counted): its exposure is not counted
+        // either. A fee booked in that span was not seen arriving: the
+        // markouts waiting for it stay without their fee.
+        for track in self.execution.tracks.values_mut() {
+            track.resting_ns = None;
+        }
+        self.execution.markouts_awaiting_fee.clear();
         self.statistics.observe(state, state, &interruption);
         self.inventory_exits.observe(state, state, &interruption);
         self.windows.interrupt();
@@ -2851,12 +2866,19 @@ impl LearnerState {
         Ok(())
     }
 
-    /// Statistics saved at record `saved` that continue this deployment's
-    /// history hold at least the own-order evidence of a model the Core
-    /// installed from an evidence cut at or before it.
+    /// Mark statistics formed without continuing a learning checkpoint.
+    pub(super) fn begin_without_history(&mut self, reason: &str) {
+        self.began_without_history = Some(reason.to_owned());
+    }
+
+    /// Whether statistics saved at record `saved`, whose cut the ledger can
+    /// no longer authenticate, are consistent with the model the Core holds
+    /// installed: statistics that continue the deployment's whole history
+    /// hold at least the own-order evidence of a law formed at or before
+    /// their cut. Statistics that began without history are exempt: holding
+    /// less is what they are.
     pub(super) fn continues_installed(&self, saved: u64, installed: &Model) -> Result<()> {
-        let evidence = &installed.execution.evidence;
-        if evidence.through.sequence > saved {
+        if self.began_without_history.is_some() || installed.execution.evidence.through.sequence > saved {
             return Ok(());
         }
         match self.execution.missing_from(&installed.execution) {
@@ -3266,7 +3288,19 @@ struct Status<'a> {
     /// The own-order evidence the model in force holds and the statistics do
     /// not: while set, that model keeps its execution law.
     execution_law_withheld: Option<String>,
+    /// Why these statistics hold no history from before they were formed.
+    statistics_began_without_history: Option<&'a str>,
     last_refusal: Option<&'a str>,
+}
+
+/// The execution law of the model the Core holds installed with verified
+/// publication cuts, when a model on `market` would replace that model in
+/// place (`MarketLaw::shares_memory_basis`: the lifecycle switches instead
+/// of retiring it).
+fn installed_law_in_force<'a>(state: &'a State, market: &MarketLaw) -> Option<&'a ExecutionLaw> {
+    state.model.as_deref()
+        .filter(|installed| state.model_cuts_verified() && market.shares_memory_basis(&installed.market))
+        .map(|installed| &installed.execution)
 }
 
 /// What a solve's refusal waits for when no later cut alone can change
@@ -3518,17 +3552,24 @@ impl ControlSolver {
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             // K0: a result from incomplete statistics does not replace the
-            // law in force. The model this pass would replace keeps its
-            // execution law, evidence and evidence cut until the statistics
-            // hold at least the own-order evidence that law was formed on.
+            // law in force. The law in force is that of the model the Core
+            // holds installed with its publication cuts verified, and it is
+            // kept only in a model that replaces that one in place (the same
+            // market memory basis: a switch): there the Core still
+            // authenticates the kept evidence cut from the installed model.
+            // A model that retires the installed one, or one formed with
+            // none installed, takes the law of the present statistics at
+            // this cut: once the old model is retired its evidence cut is
+            // no longer authenticated, and a gap in evidence is reported as
+            // it is (§16.1), not carried under an old cut.
             // (The outcome counts were reconciled above with every command
             // the Core state retains; this guards what that state cannot
             // give back: answer times, exposure and queue generations.)
-            let incomplete = previous_model
-                .and_then(|previous| current.execution.missing_from(&previous.execution));
-            let execution = match (&incomplete, previous_model) {
-                (Some(_), Some(previous)) => Ok(previous.execution.clone()),
-                _ => current.execution.law(&current.statistics, through.clone()),
+            let in_force = installed_law_in_force(state, market)
+                .filter(|installed| current.execution.missing_from(installed).is_some());
+            let execution = match in_force {
+                Some(installed) => Ok(installed.clone()),
+                None => current.execution.law(&current.statistics, through.clone()),
             };
             match execution {
                 Ok(execution) => {
@@ -4042,8 +4083,10 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
-                execution_law_withheld: model.as_ref()
-                    .and_then(|(model, _)| current.execution.missing_from(&model.execution)),
+                execution_law_withheld: model.as_ref().zip(current.position.as_ref())
+                    .and_then(|((model, _), (_, _, state))| installed_law_in_force(state, &model.market))
+                    .and_then(|installed| current.execution.missing_from(installed)),
+                statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
             },
         )?;
