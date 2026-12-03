@@ -2620,19 +2620,31 @@ fn local_mark_risk(
     })
 }
 
-/// Compare a forecast already committed before settlement to the public
-/// settled rate. A late history refresh can label the immediately prior
-/// schedule after the stream has advanced to the next one.
+/// Compare forecasts already committed before a settlement to the public
+/// settled rate, at every lead the forecast stream offers. For the target
+/// settlement the latest forecast in each power-of-two band of its lead
+/// (ms to the settlement) is kept; each becomes one pair when the settlement
+/// is published, in its band. A late history refresh can label the
+/// immediately prior target after the stream has advanced to the next one.
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastCalibration {
-    current: Option<CommittedFundingForecast>,
-    previous: Option<CommittedFundingForecast>,
+    current: Option<PendingFundingForecasts>,
+    previous: Option<PendingFundingForecasts>,
     matched: u64,
     skipped_unlabelled: u64,
+    /// The most recent pair, any band.
     latest: Option<FundingForecastPair>,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    scored: VecDeque<FundingForecastPair>,
+    /// Pairs by lead band ⌊log₂ lead ms⌋, oldest first.
+    scored: BTreeMap<u32, VecDeque<FundingForecastPair>>,
+}
+
+/// The forecasts committed for one target settlement, by lead band.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingFundingForecasts {
+    target_ms: u64,
+    bands: BTreeMap<u32, CommittedFundingForecast>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2651,21 +2663,26 @@ struct FundingForecastPair {
     actual_less_forecast_rate: Interval,
 }
 
+/// Pairs retained per lead band: the resource bound of the band's history.
+const FUNDING_PAIRS_PER_BAND: usize = 256;
+
 impl FundingForecastCalibration {
-    /// Conditional one-settlement prediction. The rank interval assumes
-    /// exchangeable forecast errors at the same lead and regular cadence.
-    /// The point is the conditional mean under the same exchangeability:
-    /// the current forecast plus the sample mean of the signed errors
-    /// (settled − forecast) of those matched settlements, the posterior mean
-    /// of the forecast's bias under a flat prior. The interval stays the
-    /// support (hulled with the point), never a source of the point.
-    fn prediction(
-        &self, state: &State, through: &Watermark, minimum: u64,
-    ) -> Option<mm_core::facts::LocalFundingPrediction> {
+    /// Conditional one-settlement prediction from the pairs of the current
+    /// forecast's lead band, over consecutive regular settlements ending at
+    /// the latest one. The rank interval assumes exchangeable forecast
+    /// errors at the same lead band and regular cadence, and exists once the
+    /// band holds the samples its 95% rank needs. The point is the
+    /// conditional mean under the same exchangeability: the current forecast
+    /// plus the sample mean of the signed errors (settled − forecast) of
+    /// those pairs, the posterior mean of the forecast's bias under a flat
+    /// prior. The interval stays the support (hulled with the point), never a
+    /// source of the point.
+    fn prediction(&self, state: &State, through: &Watermark) -> Option<mm_core::facts::LocalFundingPrediction> {
         let forecast = state.funding_forecast.as_ref()?;
         let history = state.funding_history.as_ref()?;
         let last = history.latest_regular?;
-        let mut covered = self.latest.iter().chain(self.scored.iter().rev())
+        let band = forecast.lead_ms()?.checked_ilog2()?;
+        let mut covered = self.scored.get(&band)?.iter().rev()
             .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
             .peekable();
         if covered.peek()?.actual != last {
@@ -2673,7 +2690,6 @@ impl FundingForecastCalibration {
         }
         let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
         let cadence = following_ms - forecast.next_funding_ms;
-        let lead = forecast.next_funding_ms.checked_sub(forecast.event_ms)?;
         let mut errors = Vec::new();
         let mut signed = Vec::new();
         let mut evidence = Vec::new();
@@ -2681,32 +2697,26 @@ impl FundingForecastCalibration {
         for pair in covered {
             if pair.actual.settlement_ms != expected || expected < history.since_ms
                 || expected > history.requested_end_ms { break; }
-            let old = &pair.forecast.forecast;
-            let old_lead = old.next_funding_ms.checked_sub(old.event_ms)?;
-            if old_lead.checked_ilog2() == lead.checked_ilog2() {
-                errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
-                // Exact difference of the two integer-scaled rates.
-                let scale = 10_f64.powi(i32::from(old.rate_scale));
-                signed.push(pair.actual.rate_atoms as f64 / 1e18 - old.rate_atoms as f64 / scale);
-                evidence.push(pair);
-            }
+            errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
+            // Both rates rounded to binary64, then subtracted.
+            signed.push(pair.actual.rate() - pair.forecast.forecast.rate());
+            evidence.push(pair);
             expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
         }
         // Absolute split-conformal score, 95% marginal prediction interval.
         let rank = ((errors.len() + 1) * 95).div_ceil(100);
-        if errors.len() < usize::try_from(minimum).ok()? || rank > errors.len() { return None; }
+        if errors.is_empty() || rank > errors.len() { return None; }
         errors.sort_by(f64::total_cmp);
         let radius = errors[rank - 1];
-        let current = forecast.rate_atoms as f64 / 10_f64.powi(i32::from(forecast.rate_scale));
-        let point_rate = current + signed.iter().sum::<f64>() / signed.len() as f64;
+        let point_rate = forecast.rate() + signed.iter().sum::<f64>() / signed.len() as f64;
+        point_rate.is_finite().then_some(())?;
         let rate = forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
             .hull(Interval::point(point_rate));
-        point_rate.is_finite().then_some(())?;
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: forecast.next_funding_ms,
             following_ms,
-            rate, point_rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-mean-v3",
-                through, history, forecast, evidence, rate, point_rate)).ok()?,
+            rate, point_rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-mean-v4",
+                through, history, forecast, band, evidence, rate, point_rate)).ok()?,
         })
     }
 
@@ -2714,24 +2724,26 @@ impl FundingForecastCalibration {
         let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) };
         if let Some(forecast) = &after.funding_forecast
             && before.funding_forecast.as_ref() != Some(forecast)
-            && forecast.event_ms < forecast.next_funding_ms
+            && let Some(band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)
             && after.model.as_deref().is_some_and(|m| after.current_inventory_funding(m, after.clock_ns).is_ok())
             && after.funding_history.as_ref().and_then(|h| h.latest_regular)
                 .is_none_or(|last| last.settlement_ms < forecast.next_funding_ms)
             && self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < forecast.next_funding_ms)
         {
-            if self.current.as_ref().is_some_and(|current| {
-                current.forecast.next_funding_ms != forecast.next_funding_ms
-            }) {
+            if self.current.as_ref().is_some_and(|current| current.target_ms != forecast.next_funding_ms) {
                 let prior = self.current.take();
                 // A schedule correction can return to the previous target.
-                // Replace that target's own old forecast without counting it.
-                let evicted = std::mem::replace(&mut self.previous, prior);
-                if evicted.is_some_and(|old| old.forecast.next_funding_ms != forecast.next_funding_ms) {
-                    self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+                // Replace that target's own old forecasts without counting them.
+                match std::mem::replace(&mut self.previous, prior) {
+                    Some(old) if old.target_ms == forecast.next_funding_ms => self.current = Some(old),
+                    Some(_) => self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1),
+                    None => {}
                 }
             }
-            self.current = Some(CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
+            let pending = self.current.get_or_insert_with(|| PendingFundingForecasts {
+                target_ms: forecast.next_funding_ms, bands: BTreeMap::new(),
+            });
+            pending.bands.insert(band, CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
         }
         let Some(history) = after.funding_history.as_ref().filter(|history| {
             history.complete && before.funding_history.as_ref() != Some(*history)
@@ -2739,25 +2751,29 @@ impl FundingForecastCalibration {
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
-        let Some(forecast) = [self.current.as_ref(), self.previous.as_ref()].into_iter().flatten()
-            .find(|entry| entry.through.sequence < sequence && entry.forecast.next_funding_ms == actual.settlement_ms)
+        let Some(pending) = [&mut self.current, &mut self.previous].into_iter()
+            .find(|entry| entry.as_ref().is_some_and(|pending| pending.target_ms == actual.settlement_ms))
+            .and_then(Option::take)
         else { return Ok(()) };
-        let actual_rate = Interval::from_integer(actual.rate_atoms)
-            .div_positive(Interval::from_integer(1_000_000_000_000_000_000))?;
-        let actual_less_forecast_rate = actual_rate.sub(forecast.forecast.rate_interval()?)?;
-        if let Some(previous) = self.latest.take() {
-            if self.scored.len() >= 256 { self.scored.pop_front(); }
-            self.scored.push_back(previous);
-        }
-        self.latest = Some(FundingForecastPair {
-            forecast: (*forecast).clone(), actual_through: watermark(), actual, actual_less_forecast_rate,
-        });
-        for entry in [&mut self.current, &mut self.previous] {
-            if entry.as_ref().is_some_and(|entry| entry.forecast.next_funding_ms == actual.settlement_ms) {
-                *entry = None;
+        let actual_rate = actual.rate_interval()?;
+        let mut paired = false;
+        for (band, forecast) in pending.bands {
+            if forecast.through.sequence >= sequence {
+                continue;
             }
+            let pair = FundingForecastPair {
+                actual_less_forecast_rate: actual_rate.sub(forecast.forecast.rate_interval()?)?,
+                forecast, actual_through: watermark(), actual,
+            };
+            let band = self.scored.entry(band).or_default();
+            if band.len() >= FUNDING_PAIRS_PER_BAND { band.pop_front(); }
+            band.push_back(pair.clone());
+            self.latest = Some(pair);
+            paired = true;
         }
-        self.matched = self.matched.saturating_add(1);
+        if paired {
+            self.matched = self.matched.saturating_add(1);
+        }
         Ok(())
     }
 }
@@ -3349,6 +3365,11 @@ struct Status<'a> {
     funding_forecast_pairs: u64,
     funding_forecasts_evicted_before_label: u64,
     latest_funding_forecast_pair: Option<&'a FundingForecastPair>,
+    /// The disposal depth law's learned forgetting rate (1/s) and the
+    /// prospective scores of its forecasts at the operating end, per
+    /// reducing side [sell, buy] (#407 K4/K6).
+    exit_depth_forgetting_rate: f64,
+    exit_depth_scores: [exit_value::DepthScore; 2],
     inventory_exits: &'a InventoryExitStatistics,
     inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
     inventory_replacement: Option<&'a InventoryReplacementObservation>,
@@ -3791,9 +3812,7 @@ impl ControlSolver {
                 });
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                let funding_prediction = current.funding_forecast_calibration.prediction(
-                    state, &through, authorization.minimum_window_fills,
-                );
+                let funding_prediction = current.funding_forecast_calibration.prediction(state, &through);
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
@@ -4298,6 +4317,8 @@ impl ControlSolver {
                 funding_forecast_pairs: current.funding_forecast_calibration.matched,
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
                 latest_funding_forecast_pair: current.funding_forecast_calibration.latest.as_ref(),
+                exit_depth_forgetting_rate: current.exit_depth.rate(),
+                exit_depth_scores: current.exit_depth.score(),
                 inventory_exits: &current.inventory_exits,
                 inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
                     current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence >= observation.wal_sequence)

@@ -67,11 +67,15 @@ pub(super) fn rows(
         .disposal_cutoff_ns
         .ok_or("missing authorized exit cutoff")?;
     let end = funding.operating_end_ns;
-    let covers_nonflat_disposal = funding.covers_funding_free_disposal(cutoff);
-    // The structural exit sweeps at the operating end, so only a
-    // settlement at that end can reach it, not every one before the
-    // mandate's disposal cutoff.
-    let covers_immediate_disposal = funding.covers_funding_free_disposal(end);
+    // The exit may run from the operating end until the mandate's cutoff or
+    // the first settlement the continuation does not value, whichever comes
+    // first: through that end it is free of Funding. When the operating end
+    // was set by the review horizon this leaves a window for a remainder;
+    // when it was set just before an excluded settlement only an immediate
+    // exit is valued.
+    let disposal_end = cutoff.min(funding.first_excluded_earliest_ns.saturating_sub(1)).max(end);
+    let covers_disposal = funding.covers_funding_free_disposal(disposal_end);
+    let window_seconds = (disposal_end > end).then(|| (disposal_end - end) as f64 / 1e9);
     let count = usize::try_from(lattice.end().abs_diff(*lattice.start()))
         .map_err(|_| "exit lattice exceeds address space")?.saturating_add(2);
     let bytes = count
@@ -84,7 +88,7 @@ pub(super) fn rows(
         .map_err(|_| "exit lattice allocation refused")?;
     // Publish the contiguous component around flat. Every inventory in
     // the funded lattice is valued by the point disposal law.
-    let mut sizes = if covers_nonflat_disposal || covers_immediate_disposal {
+    let mut sizes = if covers_disposal {
         lattice.clone().collect::<std::collections::BTreeSet<_>>()
     } else {
         std::collections::BTreeSet::new()
@@ -111,7 +115,7 @@ pub(super) fn rows(
                     remainder: TerminalRemainder::SettledFlat,
                 }]));
             }
-            disposal.row(lots, opening_mark, covers_nonflat_disposal.then(|| cutoff.saturating_sub(end) as f64 / 1e9))
+            disposal.row(lots, opening_mark, window_seconds)
         })();
         let Ok(valuation) = valued else { continue };
         rows.push(TerminalExitRow {
@@ -144,7 +148,7 @@ pub(super) fn rows(
             authorization_sha256: fingerprint(&state.config.mandate)?,
             operating_end_ns: end,
             disposal_cutoff_ns: cutoff,
-            immediate_disposal_end_ns: (!covers_nonflat_disposal).then_some(end),
+            disposal_end_ns: disposal_end,
             conditional_exit_law_sha256: fingerprint(&(
                 "local-retained-inventory-exit-v3", disposal.identity(),
                 through,
@@ -158,26 +162,60 @@ pub(super) fn rows(
 
 /// Time-weighted public law of the displayed depth an authorized reduction
 /// sweeps (#407 K4/K6 terminal disposal, final design §1 "退出价由可成交盘口、
-/// 费用、深度覆盖和执行不确定性给出", §7 point law from a normalized model).
+/// 费用、深度覆盖和执行不确定性给出", §7 point law from a normalized model,
+/// §12/§16.2 forgetting from the prospective error).
 ///
 /// Observed on every committed record from the public book less own
 /// displayed quantity (what a reduction can take): for each reducing side,
-/// the whole lots D displayed inside the covered book (D counted up to the
-/// tracked maximum, `seconds[K]` holding D ≥ K) and the distance from the
-/// mid of each lot j ≤ D, ticks (lot j's own average price over the atoms it
-/// spans). Each standing profile is credited for the time it stood, so the
-/// sums are the time averages of the book's depth law:
-///   P(D = d)                   = seconds[d] / Σ seconds,
-///   E[Σ_{j≤m} dist_j ; D = d]  = cost[d][m−1] / Σ seconds     (m ≤ d).
-/// `changes` counts how often the side's profile changed: Σ seconds over it
-/// is the mean time a displayed profile stands, the time between two
-/// independent draws of the law (`DisposalLaw`).
+/// the whole lots D displayed inside the covered book (counted up to the
+/// tracked maximum K, the last cell holding D ≥ K) and the distance from
+/// the mid of each lot j ≤ D, ticks (lot j's own average price over the
+/// atoms it spans). Each standing profile is credited for the time it
+/// stood, discounted by exp(−κ·age):
+///   P(D = d)                   = m_d / Σ m,
+///   E[Σ_{j≤m} dist_j ; D = d]  = cost[d][m−1] / Σ m              (m ≤ d),
+/// m_d the discounted seconds with D = d. `changes` counts (discounted) how
+/// often the side's profile changed: Σ m over it is the mean time a
+/// displayed profile stands, the time between two independent draws of the
+/// law (`DisposalLaw`).
+///
+/// Storage. Every sum is kept relative to the reference time t₀
+/// (`scale_ns`): the discounted value is stored × exp(−κ(t − t₀)), and a
+/// credit at time u (the midpoint of the sojourn it credits) is stored with
+/// weight exp(κ(u − t₀)). `age[d]` = Σ (t₀ − u)·weight of the same credits,
+/// so the mass-weighted age of the cell at t is (t − t₀) + age/m and its
+/// κ-derivative is ∂m_d/∂κ = −exp(−κ(t − t₀))·((t − t₀)·m_d + age[d]).
+/// Changing κ, and keeping the stored factors in binary64 range, folds
+/// exp(−κ(t − t₀)) into the sums and moves t₀ to t.
+///
+/// Forgetting κ (1/s), learned from the prospective error at the horizon
+/// the law serves. At a record that finds no forecast outstanding for a
+/// side and a published control, the law at that record is frozen as the
+/// forecast of the side's D at the control's operating end T (the moment
+/// the disposal sweeps). At the first record at or after T it is scored
+/// with the profile that stood at T: log-score ℓ = ln p_D, κ-score
+/// s = (∂p_D/∂κ)/p_D, Fisher curvature h = Σ_d (∂p_d/∂κ)²/p_d. With
+/// H' = exp(−κΔ)H + h (Δ the time since the previous score) the step is
+/// Newton on that curvature in the trust region of the retained mass's
+/// mean age τ, as for the market estimator (`joint::online::Forgetting`):
+///   κ' = max(0, κ + clamp(s/H', −1/τ, 1/τ)).
+/// One forecast per side is outstanding at a time, so the forecasts are
+/// spaced by the horizon they test. The same scores measure the declared
+/// independence of the disposal book from the cut's book: `persisted` counts
+/// the scored forecasts whose D at T equalled the D standing at the freeze,
+/// beside the law's own mean probability of the realized D.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExitDepthLaw {
     /// (tick atoms, lot atoms, lots tracked) of the sums.
     basis: Option<(i64, i64, usize)>,
     sides: [DepthSide; 2],
+    /// κ, 1/s.
+    rate: f64,
+    /// Discounted Fisher information of the forward score along κ (s²).
+    rate_information: f64,
+    last_scored_ns: Option<u64>,
+    scale_ns: u64,
     /// The profile standing since the last record (not saved: a resumed law
     /// starts crediting at the next record).
     #[serde(skip)]
@@ -188,8 +226,38 @@ pub(super) struct ExitDepthLaw {
 #[serde(deny_unknown_fields)]
 struct DepthSide {
     seconds: Vec<f64>,
+    age: Vec<f64>,
     cost: Vec<Vec<f64>>,
-    changes: u64,
+    changes: f64,
+    forecast: Option<DepthForecast>,
+    score: DepthScore,
+}
+
+/// The law of one side frozen at a record, for its D at `target_ns`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthForecast {
+    target_ns: u64,
+    /// p_d and ∂p_d/∂κ at the freeze.
+    probability: Vec<f64>,
+    derivative: Vec<f64>,
+    /// D standing at the freeze.
+    standing_lots: usize,
+}
+
+/// Prospective scores of one side's frozen forecasts.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DepthScore {
+    pub scored: u64,
+    /// Realized D the frozen law gave no mass (its log-score is −∞).
+    pub impossible: u64,
+    /// Σ ln p_D over the scored forecasts with p_D > 0.
+    pub log_score: f64,
+    /// Σ p_D: the law's mean probability of the realized D, times `scored`.
+    pub probability: f64,
+    /// Forecasts whose realized D equalled the D standing at the freeze.
+    pub persisted: u64,
 }
 
 #[derive(Clone)]
@@ -202,9 +270,66 @@ struct Standing {
     profiles: [Option<Vec<f64>>; 2],
 }
 
+/// Largest exponent κ(t − t₀) kept before folding (binary64 range).
+const MAXIMUM_SCALE_EXPONENT: f64 = 600.0;
+
 impl ExitDepthLaw {
-    /// Credit the profile that stood until this record, then take the one
-    /// the record leaves standing.
+    /// Seconds from t₀ to `ns`.
+    fn offset(&self, ns: u64) -> f64 {
+        (ns as f64 - self.scale_ns as f64) / 1e9
+    }
+
+    /// Fold exp(−κ(now − t₀)) into the stored sums and move t₀ to now.
+    fn fold(&mut self, now: u64) {
+        let delta = self.offset(now);
+        if delta <= 0.0 {
+            return;
+        }
+        let factor = (-self.rate * delta).exp();
+        for side in &mut self.sides {
+            for (mass, age) in side.seconds.iter_mut().zip(&mut side.age) {
+                *age = factor * (*age + delta * *mass);
+                *mass *= factor;
+            }
+            for cell in side.cost.iter_mut().flatten() {
+                *cell *= factor;
+            }
+            side.changes *= factor;
+        }
+        self.scale_ns = now;
+    }
+
+    /// p_d and ∂p_d/∂κ of one side at `now`, with the side's discounted
+    /// mass. None without mass.
+    fn law(&self, side: &DepthSide, now: u64) -> Option<(Vec<f64>, Vec<f64>, f64, f64)> {
+        let delta = self.offset(now);
+        let factor = (-self.rate * delta).exp();
+        let total: f64 = side.seconds.iter().sum::<f64>() * factor;
+        if !(total > 0.0 && total.is_finite()) {
+            return None;
+        }
+        let sensitivity: Vec<f64> = side.seconds.iter().zip(&side.age)
+            .map(|(mass, age)| -factor * (delta * mass + age)).collect();
+        let total_sensitivity: f64 = sensitivity.iter().sum();
+        let probability: Vec<f64> = side.seconds.iter().map(|mass| mass * factor / total).collect();
+        let derivative = probability.iter().zip(&sensitivity)
+            .map(|(p, q)| (q - p * total_sensitivity) / total).collect();
+        // Mass-weighted mean age of the side's retained seconds.
+        let age = -total_sensitivity / total;
+        Some((probability, derivative, total, age))
+    }
+
+    pub(super) fn score(&self) -> [DepthScore; 2] {
+        [self.sides[0].score, self.sides[1].score]
+    }
+
+    pub(super) fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Credit the profile that stood until this record, score a forecast
+    /// whose target it reached, freeze a new one, then take the profile the
+    /// record leaves standing.
     pub(super) fn observe(&mut self, after: &State) {
         let now = after.clock_ns;
         let units = after.config.contract.units();
@@ -212,23 +337,63 @@ impl ExitDepthLaw {
             .and_then(|model| usize::try_from(model.support.maximum_inventory_lots).ok()) else { return };
         let basis = (units.tick, units.lot, tracked);
         if self.basis != Some(basis) {
-            *self = Self { basis: Some(basis), ..Self::default() };
+            *self = Self { basis: Some(basis), scale_ns: now, ..Self::default() };
             for side in &mut self.sides {
                 side.seconds = vec![0.0; tracked + 1];
+                side.age = vec![0.0; tracked + 1];
                 side.cost = (0..=tracked).map(|d| vec![0.0; d]).collect();
             }
         }
-        if let Some(standing) = &self.standing
-            && now > standing.since_ns
-        {
-            let dt = (now - standing.since_ns) as f64 / 1e9;
-            for (side, profile) in self.sides.iter_mut().zip(&standing.profiles) {
-                let Some(prefix) = profile else { continue };
-                let d = prefix.len();
-                side.seconds[d] += dt;
-                for (sum, value) in side.cost[d].iter_mut().zip(prefix) {
-                    *sum += dt * value;
+        if self.rate * self.offset(now) > MAXIMUM_SCALE_EXPONENT {
+            self.fold(now);
+        }
+        if let Some(standing) = self.standing.take() {
+            if now > standing.since_ns {
+                let dt = (now - standing.since_ns) as f64 / 1e9;
+                // The sojourn credited at its midpoint u.
+                let middle = self.offset(standing.since_ns) + 0.5 * dt;
+                let weight = dt * (self.rate * middle).exp();
+                for (side, profile) in self.sides.iter_mut().zip(&standing.profiles) {
+                    let Some(prefix) = profile else { continue };
+                    let d = prefix.len();
+                    side.seconds[d] += weight;
+                    side.age[d] -= middle * weight;
+                    for (sum, value) in side.cost[d].iter_mut().zip(prefix) {
+                        *sum += weight * value;
+                    }
                 }
+            }
+            // Forecasts whose target this sojourn reached: the D standing at T.
+            for index in 0..2 {
+                let due = self.sides[index].forecast.as_ref()
+                    .is_some_and(|forecast| forecast.target_ns <= now && forecast.target_ns >= standing.since_ns);
+                let stale = self.sides[index].forecast.as_ref()
+                    .is_some_and(|forecast| forecast.target_ns < standing.since_ns);
+                if stale {
+                    // The book was not observed at T (a gap or restart).
+                    self.sides[index].forecast = None;
+                }
+                if !due {
+                    continue;
+                }
+                let Some(forecast) = self.sides[index].forecast.take() else { continue };
+                let Some(realized) = standing.profiles[index].as_ref().map(Vec::len) else { continue };
+                self.score_forecast(index, &forecast, realized, now);
+            }
+            self.standing = Some(standing);
+        }
+        // Freeze forecasts for sides with none outstanding.
+        if let Some(target) = after.control.as_ref().map(|control| control.continuation.operating_end_ns)
+            .filter(|target| *target > now)
+        {
+            for index in 0..2 {
+                if self.sides[index].forecast.is_some() {
+                    continue;
+                }
+                let standing_lots = self.standing.as_ref().and_then(|standing| standing.profiles[index].as_ref()).map(Vec::len);
+                let (Some(standing_lots), Some((probability, derivative, _, _))) =
+                    (standing_lots, self.law(&self.sides[index], now)) else { continue };
+                self.sides[index].forecast = Some(DepthForecast { target_ns: target, probability, derivative, standing_lots });
             }
         }
         let book = (after.book.epoch, after.book.sequence);
@@ -244,13 +409,51 @@ impl ExitDepthLaw {
         }
         let profiles = Self::profiles(after, own, tracked);
         if let Some(standing) = &self.standing {
+            let at = self.offset(now);
+            let weight = (self.rate * at).exp();
             for ((side, old), new) in self.sides.iter_mut().zip(&standing.profiles).zip(&profiles) {
                 if old.is_some() && new.is_some() && old != new {
-                    side.changes = side.changes.saturating_add(1);
+                    side.changes += weight;
                 }
             }
         }
         self.standing = Some(Standing { since_ns: now, book, own: own.clone(), profiles });
+    }
+
+    /// Score one matured forecast and take the Newton step on κ.
+    fn score_forecast(&mut self, index: usize, forecast: &DepthForecast, realized: usize, now: u64) {
+        let score = &mut self.sides[index].score;
+        score.scored = score.scored.saturating_add(1);
+        if realized == forecast.standing_lots {
+            score.persisted = score.persisted.saturating_add(1);
+        }
+        let Some(&probability) = forecast.probability.get(realized) else { return };
+        score.probability += probability;
+        if !(probability > 0.0) {
+            score.impossible = score.impossible.saturating_add(1);
+            return;
+        }
+        score.log_score += probability.ln();
+        let gradient = forecast.derivative[realized] / probability;
+        let curvature: f64 = forecast.probability.iter().zip(&forecast.derivative)
+            .filter(|(p, _)| **p > 0.0).map(|(p, q)| q * q / p).sum();
+        let elapsed = self.last_scored_ns.map_or(0.0, |last| now.saturating_sub(last) as f64 / 1e9);
+        self.rate_information = (-self.rate * elapsed).exp() * self.rate_information + curvature;
+        self.last_scored_ns = Some(now);
+        // Mean age of the retained mass over both sides.
+        let ages: Vec<(f64, f64)> = self.sides.iter().filter_map(|side| self.law(side, now))
+            .map(|(_, _, total, age)| (total, age)).collect();
+        let total: f64 = ages.iter().map(|(total, _)| total).sum();
+        let age = ages.iter().map(|(total, age)| total * age).sum::<f64>() / total;
+        if !(self.rate_information > 0.0 && age > 0.0 && gradient.is_finite()) {
+            return;
+        }
+        let step = (gradient / self.rate_information).clamp(-1.0 / age, 1.0 / age);
+        let rate = (self.rate + step).max(0.0);
+        if rate != self.rate && rate.is_finite() {
+            self.fold(now);
+            self.rate = rate;
+        }
     }
 
     /// Distances of the displayed lots from the external mid, ticks, as
@@ -306,26 +509,31 @@ impl ExitDepthLaw {
 }
 
 /// The point disposal law of the authorized exit at the operating end
-/// (#407 K4/K6), from `ExitDepthLaw` and the cut's mid and Official Mark.
+/// (#407 K4/K6), from `ExitDepthLaw` at this cut and the cut's mid and
+/// Official Mark.
 ///
-/// Approximations, declared: the book the reduction meets at the operating
-/// end is a draw of the time-averaged law, independent of the book at this
-/// cut (the operating end lies beyond the life of one displayed profile);
-/// a reduction that finds d < m lots fills those d and retries after the
-/// mean standing time τ of a profile, against an independent draw; the
-/// mid − Official Mark basis at the operating end is this cut's (the same
-/// basis the arriving potential removes, `TerminalExitRow`); the taker fee
-/// is the account's rate on the expected notional (its rounding adds at most
-/// one fee unit per fill).
+/// Declared structural assumption, measured by `ExitDepthLaw`'s prospective
+/// scores (its `persisted` count against the law's probability of the
+/// realized D): the book the reduction meets at the operating end is a draw
+/// of the discounted law, independent of the book at this cut. Further
+/// approximations: a reduction that finds d < m lots fills those d and
+/// retries after the mean standing time τ of a profile, against an
+/// independent draw; the mid − Official Mark basis at the operating end is
+/// this cut's (the basis the arriving potential removes,
+/// `TerminalExitRow`); the taker fee is the account's rate on the expected
+/// notional (its rounding adds at most one fee unit per fill).
 ///
-/// For a side with P_d = P(D = d), the renewal of disposing m lots:
+/// For a side with P_d = P(D = d), the renewal of disposing m lots that
+/// starts with a draw:
 ///   F(m)(1−P_0) = E[Σ_{j≤m}dist; D≥m] + Σ_{1≤d<m}(E[Σ_{j≤d}dist; D=d] + P_d F(m−d)),
 ///   H(m)(1−P_0) = P_0 τ + Σ_{1≤d<m} P_d (τ + H(m−d)),
 ///   R(m)(1−P_0) = P_0 u²m²vτ + Σ_{1≤d<m} P_d (u²(m−d)²vτ + R(m−d)),
 ///   C(m)(1−P_0) = P_0 c(m)τ + Σ_{1≤d<m} P_d (c(m−d)τ + C(m−d)),
 /// F the expected distance cost (ticks), H the expected time to complete,
 /// R the path risk (money², v the point Official Mark variance rate,
-/// ticks²/s), C the margin money·seconds (c(m) the margin of m lots).
+/// ticks²/s), C the margin money·seconds (c(m) the margin of m lots). A
+/// remainder m left at the operating end first waits τ for its next draw:
+/// its H, R, C add τ, u²m²vτ and c(m)τ.
 pub(super) struct DisposalLaw {
     /// Money of one lot moving one tick.
     tick_money: f64,
@@ -339,15 +547,17 @@ pub(super) struct DisposalLaw {
 }
 
 struct SideLaw {
-    /// P(D = d), d = 0..=K (K: at least K).
-    mass: Vec<f64>,
+    /// Discounted seconds with D = d, d = 0..=K (K: at least K), and their sum.
+    seconds: Vec<f64>,
+    total: f64,
     /// E[Σ_{j≤m} dist; D ≥ m], m = 1..=K, ticks.
     covered_cost: Vec<f64>,
     /// E[Σ_{j≤d} dist; D = d], d = 1..K, ticks.
     partial_cost: Vec<f64>,
-    /// F, H, R, C of disposing m lots, m = 1..=K; None where τ or P_0 < 1
-    /// leaves them undefined.
-    renewal: Option<Vec<[f64; 4]>>,
+    /// F, H, R, C of disposing m lots from a draw, m = 1..=K, and the first
+    /// wait (τ, u²m²vτ, c(m)τ) of a remainder of m; None where τ, v or
+    /// P_0 < 1 leaves them undefined.
+    renewal: Option<(Vec<[f64; 4]>, Vec<[f64; 3]>)>,
 }
 
 impl DisposalLaw {
@@ -365,15 +575,17 @@ impl DisposalLaw {
         let taker_rate = fees.taker_fee_millibp as f64 / mm_core::contracts::FEE_RATE_DENOMINATOR as f64;
         let tracked = usize::try_from(model.support.maximum_inventory_lots).map_err(|_| "inventory support overflow")?;
         let margin_atoms = mark.margin_atoms()?;
-        let margin = |lots: usize| -> Result<f64> {
+        let margin = (0..=tracked).map(|lots| -> Result<f64> {
             let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(units.lot))
                 .ok_or("exit margin quantity overflow")?;
             Ok(contract.required_margin(contract.notional(margin_atoms, quantity)?)? as f64 / scale)
-        };
+        }).collect::<Result<Vec<f64>>>()?;
         let variance = variance.filter(|rate| rate.is_finite() && *rate >= 0.0);
         let mut sides = [None, None];
         if law.basis == Some((units.tick, units.lot, tracked)) {
             for (slot, side) in sides.iter_mut().zip(&law.sides) {
+                // Ratios of sums stored relative to the same t₀: the common
+                // discount factor cancels.
                 let total: f64 = side.seconds.iter().sum();
                 if !(total > 0.0) {
                     continue;
@@ -387,35 +599,38 @@ impl DisposalLaw {
                 }
                 let partial_cost: Vec<f64> = (0..=tracked)
                     .map(|d| if d == 0 { 0.0 } else { side.cost[d][d - 1] / total }).collect();
-                let stand = (side.changes > 0).then(|| total / side.changes as f64);
+                let stand = (side.changes > 0.0).then(|| total / side.changes);
                 let renewal = match (stand, variance) {
                     (Some(tau), Some(v)) if mass[0] < 1.0 => {
                         let keep = 1.0 - mass[0];
+                        let exposure = |lots: usize| tick_money * tick_money * (lots * lots) as f64 * v * tau;
                         let mut values: Vec<[f64; 4]> = vec![[0.0; 4]; tracked + 1];
                         for m in 1..=tracked {
-                            let exposure = |lots: usize| tick_money * tick_money * (lots * lots) as f64 * v * tau;
                             let mut f = covered_cost[m];
                             let mut h = mass[0] * tau;
                             let mut r = mass[0] * exposure(m);
-                            let mut c = mass[0] * margin(m)? * tau;
+                            let mut c = mass[0] * margin[m] * tau;
                             for d in 1..m {
                                 let rest = values[m - d];
                                 f += partial_cost[d] + mass[d] * rest[0];
                                 h += mass[d] * (tau + rest[1]);
                                 r += mass[d] * (exposure(m - d) + rest[2]);
-                                c += mass[d] * (margin(m - d)? * tau + rest[3]);
+                                c += mass[d] * (margin[m - d] * tau + rest[3]);
                             }
                             values[m] = [f / keep, h / keep, r / keep, c / keep];
                         }
-                        Some(values)
+                        let wait = (0..=tracked).map(|m| [tau, exposure(m), margin[m] * tau]).collect();
+                        Some((values, wait))
                     }
                     _ => None,
                 };
-                *slot = Some(SideLaw { mass, covered_cost, partial_cost, renewal });
+                *slot = Some(SideLaw { seconds: side.seconds.clone(), total, covered_cost, partial_cost, renewal });
             }
         }
-        let identity = fingerprint(&("exit-depth-law-v1", &law.basis, &law.sides.iter()
-            .map(|side| (&side.seconds, &side.cost, side.changes)).collect::<Vec<_>>(),
+        let identity = fingerprint(&("exit-depth-law-v2-independent-draw-at-operating-end", &law.basis,
+            law.rate, law.sides.iter().map(|side| (&side.seconds, &side.cost, side.changes,
+                (side.score.scored, side.score.impossible, side.score.log_score, side.score.probability, side.score.persisted)))
+                .collect::<Vec<_>>(),
             mark.price_atoms, touch.bid_ticks, touch.ask_ticks, fees.taker_fee_millibp, variance))?;
         Ok(Self {
             tick_money, basis_money: mid_money - mark_money, mid_money, taker_rate, sides, identity,
@@ -431,14 +646,14 @@ impl DisposalLaw {
     /// partial fill carries its expected disposal value relative to the
     /// closing Mark. Unknown without depth evidence for the reducing side,
     /// or when a remainder has positive mass but no completed disposal law
-    /// within the authorized window (`disposal_seconds` None: immediate
+    /// within the Funding-free window (`window_seconds` None: immediate
     /// disposal only).
-    fn row(&self, lots: i64, opening_mark: Interval, disposal_seconds: Option<f64>) -> Result<TerminalExitValuation> {
+    fn row(&self, lots: i64, opening_mark: Interval, window_seconds: Option<f64>) -> Result<TerminalExitValuation> {
         let k = usize::try_from(lots.unsigned_abs()).map_err(|_| "exit inventory overflow")?;
         let sign = lots.signum() as f64;
         let law = self.sides[usize::from(lots < 0)].as_ref()
             .ok_or("Unknown: no displayed depth law for the reducing side")?;
-        if k >= law.mass.len() {
+        if k >= law.seconds.len() {
             return Err("Unknown: exit inventory beyond the tracked depth".into());
         }
         let u = self.tick_money;
@@ -449,7 +664,11 @@ impl DisposalLaw {
             let notional = filled as f64 * self.mid_money - sign * u * cost;
             (sign * notional, self.taker_rate * notional)
         };
-        let covered: f64 = law.mass[k..].iter().sum();
+        // The complement of the partial branches' own probabilities, so the
+        // branches sum to one up to the rounding of that one subtraction
+        // (whatever their number), and exactly to one when no mass lies
+        // below k.
+        let covered = 1.0 - law.seconds[..k].iter().map(|seconds| seconds / law.total).sum::<f64>();
         let mut outcomes = Vec::with_capacity(k + 1);
         if covered > 0.0 {
             let (cash, fees) = fill(k, law.covered_cost[k] / covered);
@@ -466,28 +685,30 @@ impl DisposalLaw {
             });
         }
         for d in 0..k {
-            if law.mass[d] == 0.0 {
+            if law.seconds[d] == 0.0 {
                 continue;
             }
-            let window = disposal_seconds
+            let probability = law.seconds[d] / law.total;
+            let window = window_seconds
                 .ok_or("Unknown: the immediate exit can leave a remainder")?;
-            let renewal = law.renewal.as_ref()
+            let (renewal, wait) = law.renewal.as_ref()
                 .ok_or("Unknown: no completed disposal law for the remainder")?;
             let m = k - d;
             let [cost, hold, risk, capital] = renewal[m];
-            if !(hold <= window) {
-                return Err("Unknown: the remainder's expected disposal outlasts the authorized window".into());
+            let [first_wait, first_risk, first_capital] = wait[m];
+            if !(first_wait + hold <= window) {
+                return Err("Unknown: the remainder's expected disposal outlasts the Funding-free window".into());
             }
-            let (cash, fees) = fill(d, law.partial_cost[d] / law.mass[d]);
+            let (cash, fees) = fill(d, law.partial_cost[d] / probability);
             // Relative to marking the m remaining lots at the closing Mark.
             let later_notional = m as f64 * self.mid_money - sign * u * cost;
             let mut remainder = ValueVector::zero();
             remainder.profit = point(sign * m as f64 * self.basis_money - u * cost - self.taker_rate * later_notional);
-            remainder.running_risk = point(risk);
-            remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(capital);
+            remainder.running_risk = point(first_risk + risk);
+            remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(first_capital + capital);
             let filled = -(lots.signum()) * d as i64;
             outcomes.push(TerminalExitOutcome {
-                probability: point(law.mass[d]),
+                probability: point(probability),
                 net_fill_lots: (filled, filled),
                 closing_mark_money_per_lot: opening_mark,
                 mark_change_money_per_lot: zero,
