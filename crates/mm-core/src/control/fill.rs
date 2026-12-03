@@ -161,34 +161,50 @@ impl<'a> CommandClock<'a> {
 
     /// The node `seconds` after the cut of a generation whose command was
     /// sent `age` seconds before the cut and has no answer at the cut
-    /// (`age` = 0: the command the evaluated action sends at the cut).
+    /// (`age` = 0: the command the evaluated action sends at the cut). Each
+    /// share is a point of the answer law, by binary search: O(log K) for K
+    /// retained points.
     pub(super) fn standing(&self, life: Life, age: f64, seconds: f64) -> Result<Standing> {
         if !(age.is_finite() && age >= 0.0 && seconds.is_finite() && seconds >= 0.0) {
             return Err("command node time is not finite".into());
         }
         let at = age + seconds;
-        self.standing_over(life, age, &|step| if step <= at { 1.0 } else { 0.0 })
+        let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
+        self.node(
+            life, age,
+            &|operation| self.law()?.confirmed_point(operation, at).ok_or_else(missing),
+            &|| self.law()?.terminated_point(at).ok_or_else(missing),
+        )
     }
 
     /// The node of a generation over a random node time T: `reached(s)` is
-    /// P(age + T ≥ s), read at the steps of the command law. Every share of
-    /// the node is linear in the answer laws, so the node at a random time
-    /// is the answer laws integrated against that time: the command and the
-    /// public event that ends the row compete on the row's own time law,
-    /// the chain P(event at dτ) · P(command answered by τ), with the answer
-    /// time taken independent of the public events given the cut.
-    ///
-    /// The law is the answer law conditioned on no answer by `age`. Unknown
-    /// where the evidence holds no point for a needed share, where the law
-    /// says the command was answered by `age` with certainty, and for an
-    /// aged Post when Posts are rejected: the time of a rejection's answer
-    /// is not retained, so the share of rejections still to come at `age`
-    /// has no law.
+    /// P(age + T ≥ s), read at the steps of the command law (O(K)). Every
+    /// share of the node is linear in the answer laws, so the node at a
+    /// random time is the answer laws integrated against that time: the
+    /// command and the public event that ends the row compete on the row's
+    /// own time law, the chain P(event at dτ) · P(command answered by τ),
+    /// with the answer time taken independent of the public events given
+    /// the cut.
     pub(super) fn standing_over(&self, life: Life, age: f64, reached: &dyn Fn(f64) -> f64) -> Result<Standing> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
-        let answered = |operation: CommandOperation| -> Result<f64> {
-            self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing)
-        };
+        self.node(
+            life, age,
+            &|operation| self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing),
+            &|| Ok(self.law()?.terminated_point_over(reached)),
+        )
+    }
+
+    /// The node from the answered shares by the node (`answered`, and
+    /// `terminated` for the amendments the venue terminated), conditioned on
+    /// no answer by `age`. Unknown where the evidence holds no point for a
+    /// needed share, where the law says the command was answered by `age`
+    /// with certainty, and for an aged Post when Posts are rejected: the
+    /// time of a rejection's answer is not retained, so the share of
+    /// rejections still to come at `age` has no law.
+    fn node(
+        &self, life: Life, age: f64, answered: &dyn Fn(CommandOperation) -> Result<f64>, terminated: &dyn Fn() -> Result<f64>,
+    ) -> Result<Standing> {
+        let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         let answered_by_age = |operation: CommandOperation| -> Result<f64> {
             if age > 0.0 { self.law()?.confirmed_point(operation, age).ok_or_else(missing) } else { Ok(0.0) }
         };
@@ -225,7 +241,7 @@ impl<'a> CommandClock<'a> {
             }
             Life::Amended | Life::AmendInFlight => {
                 let applied = answered(CommandOperation::Amend)?;
-                let terminated = self.law()?.terminated_point_over(reached).ok_or_else(missing)?;
+                let terminated = terminated()?;
                 let before = (
                     answered_by_age(CommandOperation::Amend)?,
                     if age > 0.0 { self.law()?.terminated_point(age).ok_or_else(missing)? } else { 0.0 },
@@ -244,5 +260,11 @@ impl<'a> CommandClock<'a> {
             }
         };
         Ok(standing)
+    }
+
+    /// Retained points of the largest answer law: the work of one
+    /// `standing_over`, and the log of which bounds one `standing`.
+    pub(super) fn points(&self) -> usize {
+        self.latency.map_or(0, ConfirmationLatencyLaw::points)
     }
 }

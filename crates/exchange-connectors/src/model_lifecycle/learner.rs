@@ -823,40 +823,58 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
 }
 
 /// Each operation's confirmation-time law: the empirical CDF over every
-/// attempted decision command of the answered times, at each distinct
-/// answered time (rejected, abandoned or untimed attempts count as never
-/// answered).
+/// attempted decision command of the answered times (rejected, abandoned or
+/// untimed attempts count as never answered), published on its sampling
+/// resolution (`ConfirmationLatencyLaw`): with n attempts, the answered
+/// times at the CDF levels i/⌈√n⌉ and the last one, about √n points, with
+/// the largest share of attempts answered strictly between two retained
+/// times as the law's published discretization.
 fn confirmation_latency_law(
     samples: &[VecDeque<(Option<f64>, bool)>; 3],
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
-    let cdf_points = |answered: &mut Vec<f64>, total: usize| -> Vec<ConfirmationLatencyPoint> {
+    let cdf_points = |answered: &mut Vec<f64>, total: usize| -> (Vec<ConfirmationLatencyPoint>, f64) {
         if total == 0 || answered.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         answered.sort_by(f64::total_cmp);
-        let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
-        for (rank, &seconds) in answered.iter().enumerate() {
-            let point = (rank + 1) as f64 / total as f64;
-            match points.last_mut() {
-                Some(last) if last.seconds == seconds => last.point = Some(point),
-                _ => points.push(ConfirmationLatencyPoint { seconds, point: Some(point) }),
+        let levels = (total as f64).sqrt().ceil() as usize;
+        // The ranks (1-based, among all attempts) at the levels i/levels that
+        // an answered time reaches, and the last answered rank.
+        let mut ranks: Vec<usize> = (1..=levels).map(|level| (level * total).div_ceil(levels))
+            .filter(|&rank| rank <= answered.len()).collect();
+        ranks.push(answered.len());
+        let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(ranks.len());
+        for rank in ranks {
+            let seconds = answered[rank - 1];
+            if points.last().is_some_and(|last| last.seconds >= seconds) {
+                continue;
             }
+            // Every attempt answered at or before it (ties included).
+            let within = answered.partition_point(|&sample| sample <= seconds);
+            points.push(ConfirmationLatencyPoint { seconds, point: within as f64 / total as f64 });
         }
-        points
+        // The published law holds each retained value to the next time: it
+        // misses the answers strictly between them (and before the first).
+        let mut below = 0.0_f64;
+        let mut largest = 0.0_f64;
+        for point in &points {
+            let before = answered.partition_point(|&sample| sample < point.seconds) as f64 / total as f64;
+            largest = largest.max(before - below);
+            below = point.point;
+        }
+        (points, largest)
     };
     let timed = |seconds: &Option<f64>| seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
     let mut law = ConfirmationLatencyLaw::default();
     let amends = &samples[2];
-    if !amends.is_empty() {
-        let mut answered: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
-            .filter_map(|(seconds, _)| timed(seconds)).collect();
-        law.amend_terminated = Some(cdf_points(&mut answered, amends.len()));
-    }
+    let mut terminated: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
+        .filter_map(|(seconds, _)| timed(seconds)).collect();
+    (law.amend_terminated, law.discretization[3]) = cdf_points(&mut terminated, amends.len());
     for (operation, observations) in samples.iter().enumerate() {
         let mut confirmed: Vec<f64> = observations.iter().filter(|(_, terminated)| !*terminated)
             .filter_map(|(seconds, _)| timed(seconds)).collect();
-        law.operations[operation] = cdf_points(&mut confirmed, observations.len());
+        (law.operations[operation], law.discretization[operation]) = cdf_points(&mut confirmed, observations.len());
     }
     law.validate()?;
     Ok(law)

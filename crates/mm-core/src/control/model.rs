@@ -625,39 +625,43 @@ pub struct ExecutionLaw {
     pub evidence: ExecutionEvidence,
 }
 
-/// One point of a confirmation-time distribution enclosure.
+/// One retained point of a command's answer-time law.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyPoint {
-    /// Seconds from the decision cut to the received venue confirmation.
+    /// Seconds from the decision cut to the received venue answer.
     pub seconds: f64,
-    /// The empirical CDF itself at `seconds`: the share of all attempts of
-    /// the operation answered within it (#407 K2 point command law). None in
-    /// a law learned before the point was retained.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub point: Option<f64>,
+    /// The empirical CDF at `seconds`: the share of all attempts of the
+    /// operation answered within it (#407 K2 point command law).
+    pub point: f64,
 }
 
-/// Empirical distribution of the time from a decision cut to the received
-/// confirmation of an accepted command, for Post, Cancel and Amend. The
-/// population is every attempted decision command; rejected, abandoned or
-/// untimed commands count as never confirmed. Each point is the empirical
-/// CDF at an order statistic widened by a uniform (Dvoretzky-Kiefer-Wolfowitz)
-/// band at the Learner's coverage. A venue applies a command before its
-/// confirmation is received, so the lower end bounds the probability that the
-/// command is effective by that time; the upper end bounds only receipt.
+/// The time from a decision cut to the received answer of a command, for
+/// Post, Cancel and Amend, and of the amendments the venue terminated: each
+/// the empirical CDF over every attempted decision command (rejected,
+/// abandoned or untimed attempts count as never answered), published as a
+/// step law on its own sampling resolution. With n attempts the empirical
+/// CDF resolves no finer than its sampling error, of order 1/√n, so the
+/// Learner keeps the answered times at the CDF levels i/⌈√n⌉ (and the last
+/// answered time): about √n points. The published law is the empirical CDF
+/// at those times held to the next one; `discretization` is, per law, the
+/// largest share of attempts answered strictly between two retained times
+/// (or before the first), so sup |published − empirical| ≤ that value.
+/// A venue applies a command before its answer is received, so the law is
+/// the law of "effective by that time" this evidence gives.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
-    /// Post, Cancel and Amend, each sorted by strictly increasing time.
+    /// Post, Cancel and Amend, each sorted by strictly increasing time;
+    /// empty without attempts of the operation.
     pub operations: [Vec<ConfirmationLatencyPoint>; 3],
-    /// Time from the decision cut to the received answer of the amendments
-    /// the venue terminated instead of amending: the empirical CDF over all
-    /// attempted decision amendments, built like `operations`. A termination
-    /// without its answer time counts as not answered. None in a law learned
-    /// before termination times were retained (#407 K2).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub amend_terminated: Option<Vec<ConfirmationLatencyPoint>>,
+    /// Amendments the venue terminated instead of amending: the empirical
+    /// CDF of their answer times over all attempted decision amendments.
+    /// Empty when none was terminated (its CDF is zero).
+    pub amend_terminated: Vec<ConfirmationLatencyPoint>,
+    /// sup |published − empirical CDF| of Post, Cancel, Amend and the
+    /// terminated amendments.
+    pub discretization: [f64; 4],
 }
 
 impl ConfirmationLatencyLaw {
@@ -669,18 +673,15 @@ impl ConfirmationLatencyLaw {
         }
     }
 
-    /// The point CDF of `points` at `seconds`: the empirical CDF at the
-    /// latest answered time at or before it, zero before the first. None when the operation has
-    /// no retained evidence or a retained point lacks its CDF value.
+    /// The point CDF of `points` at `seconds` by binary search: the value
+    /// at the latest retained time at or before it, zero before the first.
+    /// None when `seconds` is not a time.
     fn point_cdf(points: &[ConfirmationLatencyPoint], seconds: f64) -> Option<f64> {
-        if points.is_empty() || !(seconds.is_finite() && seconds >= 0.0) {
+        if !(seconds.is_finite() && seconds >= 0.0) {
             return None;
         }
         let before = points.partition_point(|point| point.seconds <= seconds);
-        match before.checked_sub(1) {
-            Some(index) => points[index].point,
-            None => points.iter().all(|point| point.point.is_some()).then_some(0.0),
-        }
+        Some(before.checked_sub(1).map_or(0.0, |index| points[index].point))
     }
 
     /// The times at which the point answer laws of a Cancel and an Amend
@@ -688,7 +689,7 @@ impl ConfirmationLatencyLaw {
     /// to one of them (#407 K6).
     pub fn in_flight_knots(&self) -> Vec<f64> {
         let mut knots: Vec<f64> = self.operations[1].iter().chain(&self.operations[2])
-            .chain(self.amend_terminated.iter().flatten()).map(|point| point.seconds).collect();
+            .chain(&self.amend_terminated).map(|point| point.seconds).collect();
         knots.sort_unstable_by(f64::total_cmp);
         knots.dedup();
         knots
@@ -703,77 +704,74 @@ impl ConfirmationLatencyLaw {
     /// E[F(T)] of the point CDF F behind `points` at a random time T with
     /// P(T ≥ s) = `reached(s)`: F steps by ΔF_i at its retained times s_i, so
     /// E[F(T)] = Σ_i ΔF_i P(T ≥ s_i). `reached` is read at those times only.
-    /// None when the operation has no retained evidence or a point lacks
-    /// its CDF value.
-    fn point_cdf_over(points: &[ConfirmationLatencyPoint], reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        if points.is_empty() {
-            return None;
-        }
+    fn point_cdf_over(points: &[ConfirmationLatencyPoint], reached: &dyn Fn(f64) -> f64) -> f64 {
         let (mut total, mut before) = (0.0, 0.0);
         for point in points {
-            let cdf = point.point?;
-            total += (cdf - before) * reached(point.seconds);
-            before = cdf;
+            total += (point.point - before) * reached(point.seconds);
+            before = point.point;
         }
-        Some(total)
+        total
     }
 
     /// E[P(accepted and confirmed within T of the cut)] over a random time
     /// T with P(T ≥ s) = `reached(s)` (#407 K2): the command's answer time
     /// integrated against the time of a review node on the law's own steps.
+    /// None when the operation has no retained evidence.
     pub fn confirmed_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        Self::point_cdf_over(&self.operations[Self::index(operation)], reached)
+        let points = &self.operations[Self::index(operation)];
+        (!points.is_empty()).then(|| Self::point_cdf_over(points, reached))
     }
 
     /// `terminated_point` over a random time, as `confirmed_point_over`.
-    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        let points = self.amend_terminated.as_ref()?;
-        if points.is_empty() {
-            return Some(0.0);
-        }
-        Self::point_cdf_over(points, reached)
+    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> f64 {
+        Self::point_cdf_over(&self.amend_terminated, reached)
     }
 
     /// Every time at which a point CDF of this law steps, increasing: the
     /// nodes of an integral against it.
     pub fn step_seconds(&self) -> Vec<f64> {
-        let mut seconds: Vec<f64> = self.operations.iter().chain(self.amend_terminated.as_ref())
+        let mut seconds: Vec<f64> = self.operations.iter().chain(std::iter::once(&self.amend_terminated))
             .flatten().map(|point| point.seconds).filter(|seconds| seconds.is_finite()).collect();
         seconds.sort_by(f64::total_cmp);
         seconds.dedup();
         seconds
     }
 
-    /// Point P(accepted and confirmed within `seconds` of the cut) (#407 K2).
+    /// Point P(accepted and confirmed within `seconds` of the cut) (#407
+    /// K2), O(log points). None without retained evidence of the operation.
     pub fn confirmed_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
-        Self::point_cdf(&self.operations[Self::index(operation)], seconds)
-    }
-
-    /// Point P(the venue terminated an amendment and answered within
-    /// `seconds` of the cut) (#407 K2). An empty retained law means no
-    /// amendment was terminated: the CDF is zero everywhere.
-    pub fn terminated_point(&self, seconds: f64) -> Option<f64> {
-        let points = self.amend_terminated.as_ref()?;
+        let points = &self.operations[Self::index(operation)];
         if points.is_empty() {
-            return (seconds.is_finite() && seconds >= 0.0).then_some(0.0);
+            return None;
         }
         Self::point_cdf(points, seconds)
     }
 
+    /// Point P(the venue terminated an amendment and answered within
+    /// `seconds` of the cut) (#407 K2), zero when none was terminated.
+    pub fn terminated_point(&self, seconds: f64) -> Option<f64> {
+        Self::point_cdf(&self.amend_terminated, seconds)
+    }
+
+    /// The largest number of retained points of one law: the work of a
+    /// pass over a law.
+    pub fn points(&self) -> usize {
+        self.operations.iter().chain(std::iter::once(&self.amend_terminated)).map(Vec::len).max().unwrap_or(0)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        for points in self.operations.iter().chain(self.amend_terminated.as_ref()) {
+        for points in self.operations.iter().chain(std::iter::once(&self.amend_terminated)) {
             for point in points {
-                if !point.seconds.is_finite() || point.seconds < 0.0
-                    || point.point.is_some_and(|cdf| !(0.0..=1.0).contains(&cdf))
-                {
+                if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
                     return Err("confirmation latency point outside its support".into());
                 }
             }
-            if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds
-                || pair[0].point.zip(pair[1].point).is_some_and(|(left, right)| left > right))
-            {
+            if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds || pair[0].point > pair[1].point) {
                 return Err("confirmation latency law is unsorted or not monotone".into());
             }
+        }
+        if self.discretization.iter().any(|error| !(0.0..=1.0).contains(error)) {
+            return Err("confirmation latency discretization outside the unit interval".into());
         }
         Ok(())
     }

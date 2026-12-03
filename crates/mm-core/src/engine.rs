@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 166;
+pub const STATE_VERSION: u32 = 167;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -3921,7 +3921,6 @@ impl State {
         {
             return Err("reference market ticker outside the model freshness".into());
         }
-        let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
         let support = &model.support;
@@ -4001,7 +4000,6 @@ impl State {
             tick_atoms: units.tick,
             lot_atoms: units.lot,
             memory_h: memory.h,
-            memory_error_by_decay,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
             unresolved_order_ids: self.pending_commands().filter_map(|(_, intent)| match &intent.command.action {
