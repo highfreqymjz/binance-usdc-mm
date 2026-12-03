@@ -1848,6 +1848,17 @@ pub(crate) struct CycleTruncation {
     pub capital_seconds: f64,
     /// E[seconds within [0, min(σ, v)] at inventory origin + s·k], k = 0..=L.
     pub holding: Vec<f64>,
+    /// The order still out at v closed at v (the authorization end: Cancel
+    /// sent at v when none is in flight, then the flight to its answer):
+    /// P(σ > v, F = k after that flight), k = 0..=L, Σ = Σ `running`. The
+    /// terminal disposal G applies to origin + s·k after it.
+    pub terminal: Vec<f64>,
+    /// The fills of that flight (as `profit`), its Cancel requests, its
+    /// margin-seconds, and its seconds at each inventory.
+    pub terminal_profit: f64,
+    pub terminal_requests: f64,
+    pub terminal_capital_seconds: f64,
+    pub terminal_holding: Vec<f64>,
 }
 
 impl InventoryReview {
@@ -1964,6 +1975,18 @@ impl InventoryReview {
 ///   own answer time is not carried (as in `reference_cycle`).
 /// The integrals over the flight are exact for K linear between windows and
 /// the answer law constant between its steps.
+///
+/// Terminal flight (`terminal…`, the authorization end at v). An order
+/// resting under Keep at v gets its Cancel at v (one request) and goes on
+/// filling by the Keep tables at v + s for each answer step s (linear
+/// between nodes, the last node past it), its never-answered share by the
+/// whole Keep law. An order whose Cancel is already in flight at v gets no
+/// new request and goes on filling by the windows until its answer. Lots
+/// fill in queue order, so the inventory after the flight follows from the
+/// lots' fill probabilities. Declared: a receding change inside the
+/// terminal flight of a Keep order stops its fills (the Keep law's own
+/// end), where the order would rest at the front; the seconds of the
+/// never-answered share are counted to the last answer step only.
 #[allow(clippy::too_many_arguments)]
 fn truncated_cycle(
     solved: &QueueContinuationLaw, table: &QueueContinuation, clock: &super::fill::CommandClock<'_>,
@@ -2002,12 +2025,19 @@ fn truncated_cycle(
     // The flight of θ seconds since the change, per front position i =
     // 0..=L (+1 a zero): answered K and K^C mixed over the answers by θ,
     // the same at θ for the unanswered mass, and ∫_0^θ alive(s) K_s(i) ds.
-    struct Flight { answered: Vec<f64>, answered_mark: Vec<f64>, open: Vec<f64>, open_mark: Vec<f64>, occupied: Vec<f64>, alive: f64 }
+    // `later`, `later_mark` and `remaining` are the same flight carried on
+    // to its answer: K and K^C mixed over the answers after θ (and the
+    // unanswered share at the last window), and ∫_θ^{last answer} alive K.
+    struct Flight {
+        answered: Vec<f64>, answered_mark: Vec<f64>, open: Vec<f64>, open_mark: Vec<f64>, occupied: Vec<f64>, alive: f64,
+        later: Vec<f64>, later_mark: Vec<f64>, remaining: Vec<f64>,
+    }
     let flight = |theta: f64| -> Result<Flight> {
         let mut flight = Flight {
             answered: vec![0.0; count + 2], answered_mark: vec![0.0; count + 2],
             open: vec![0.0; count + 2], open_mark: vec![0.0; count + 2], occupied: vec![0.0; count + 2],
             alive: alive(theta)?,
+            later: vec![0.0; count + 2], later_mark: vec![0.0; count + 2], remaining: vec![0.0; count + 2],
         };
         let mut previous = 1.0;
         for &knot in knots.iter().filter(|&&knot| knot >= 0.0 && knot <= theta) {
@@ -2026,6 +2056,37 @@ fn truncated_cycle(
             let (k, k_mark) = window(i, theta);
             flight.open[i] = flight.alive * k;
             flight.open_mark[i] = flight.alive * k_mark;
+        }
+        let mut previous = flight.alive;
+        for &knot in knots.iter().filter(|&&knot| knot > theta) {
+            let now = alive(knot)?.min(previous);
+            let mass = previous - now;
+            previous = now;
+            if mass > 0.0 {
+                for i in 0..=count {
+                    let (k, k_mark) = window(i, knot);
+                    flight.later[i] += mass * k;
+                    flight.later_mark[i] += mass * k_mark;
+                }
+            }
+        }
+        for i in 0..=count {
+            let (k, k_mark) = window(i, f64::INFINITY);
+            flight.later[i] += previous * k;
+            flight.later_mark[i] += previous * k_mark;
+        }
+        let end = knots.last().copied().unwrap_or(theta).max(theta);
+        let mut tail: Vec<f64> = windows.iter().chain(&knots).copied().filter(|&point| point > theta && point < end).collect();
+        tail.push(theta);
+        tail.push(end);
+        tail.sort_by(f64::total_cmp);
+        tail.dedup();
+        for pair in tail.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let weight = alive(a)? * (b - a) / 2.0;
+            for i in 0..=count {
+                flight.remaining[i] += weight * (window(i, a).0 + window(i, b).0);
+            }
         }
         // Breakpoints of the integrand on [0, θ].
         let mut points: Vec<f64> = windows.iter().chain(&knots).copied().filter(|&point| point > 0.0 && point < theta).collect();
@@ -2056,12 +2117,45 @@ fn truncated_cycle(
         (0..=count).map(|k| table.calendar(node, queue + k as i64)).collect()
     };
     let keep: Vec<Vec<CalendarLot>> = (0..=months).map(lots_at).collect();
+    // The Keep tables at any time t ≥ 0: linear between nodes, the last
+    // node past it (the cycle has ended there to the nodes' precision).
+    let keep_at = |t: f64| -> Vec<CalendarLot> {
+        let calendar = &solved.calendar;
+        if t >= calendar[months] {
+            return keep[months].clone();
+        }
+        let at = calendar.partition_point(|&node| node <= t).saturating_sub(1);
+        let share = (t - calendar[at]) / (calendar[at + 1] - calendar[at]);
+        keep[at].iter().zip(&keep[at + 1]).map(|(low, high)| {
+            let mix = |a: f64, b: f64| a + share * (b - a);
+            CalendarLot {
+                fill: mix(low.fill, high.fill), mark: mix(low.mark, high.mark),
+                rest_seconds: mix(low.rest_seconds, high.rest_seconds), improve: mix(low.improve, high.improve),
+                recede: mix(low.recede, high.recede), recede_mark: mix(low.recede_mark, high.recede_mark),
+            }
+        }).collect()
+    };
+    // The Cancel answer steps from its sending, and the share never answered.
+    let mut answers: Vec<(f64, f64)> = Vec::new();
+    let mut previous = 1.0;
+    for &knot in knots.iter().filter(|&&knot| knot >= 0.0) {
+        let now = alive(knot)?.min(previous);
+        if previous - now > 0.0 {
+            answers.push((knot, previous - now));
+        }
+        previous = now;
+    }
+    let never = previous;
+    // Each lot's whole Keep law (no cut), for the share never answered.
+    let whole: Vec<ContinuationLot> = (0..=count).map(|k| table.lot(queue + k as i64)).collect();
     let mut truncated = Vec::with_capacity(months);
     for g in 1..=months {
         let v = solved.calendar[g];
         let mut cut = CycleTruncation {
             seconds: v, running: vec![0.0; count + 1], ended: vec![0.0; count + 1],
             profit: 0.0, requests: 1.0, capital_seconds: 0.0, holding: vec![0.0; count + 1],
+            terminal: vec![0.0; count + 1], terminal_profit: 0.0, terminal_requests: 0.0,
+            terminal_capital_seconds: 0.0, terminal_holding: vec![0.0; count + 1],
         };
         cut.ended[0] += 1.0 - live;
         let at = &keep[g];
@@ -2076,6 +2170,43 @@ fn truncated_cycle(
             cut.capital_seconds += live * margins[k] * at[k].rest_seconds;
         }
         cut.requests += live * (at[count].improve + at[count].recede);
+        // The order resting under Keep at v: its Cancel is sent at v and the
+        // lots keep filling by the Keep law until it is answered (declared:
+        // a receding change in that flight stops the fills, as Keep does).
+        // Lots fill in queue order, so the order resting at v with lot j
+        // filled after the flight is B(x_L) − B(x_j) plus lot j's fills in
+        // the flight.
+        {
+            let mut extra = vec![[0.0_f64; 3]; count + 1];
+            for &(step, mass) in &answers {
+                let later = keep_at(v + step);
+                for j in 1..=count {
+                    extra[j][0] += mass * (later[j].fill - at[j].fill);
+                    extra[j][1] += mass * (later[j].mark - at[j].mark);
+                    extra[j][2] += mass * (later[j].rest_seconds - at[j].rest_seconds);
+                }
+            }
+            for j in 1..=count {
+                extra[j][0] += never * (whole[j].fill - at[j].fill).max(0.0);
+                extra[j][1] += never * (whole[j].mark - at[j].mark);
+                extra[j][2] += never * (whole[j].rest_seconds - at[j].rest_seconds).max(0.0);
+            }
+            let open = resting(&at[count], count);
+            let filled_after = |j: usize| -> f64 {
+                if j == 0 { open } else if j > count { 0.0 } else { open - resting(&at[j], j) + extra[j][0] }
+            };
+            for k in 0..=count {
+                cut.terminal[k] += live * (filled_after(k) - filled_after(k + 1));
+            }
+            cut.terminal_requests += live * open;
+            for j in 1..=count {
+                cut.terminal_profit += live * (extra[j][0] * edge + money_per_tick * extra[j][1]);
+                cut.terminal_capital_seconds += live * margins[j] * extra[j][2];
+            }
+            for k in 0..count {
+                cut.terminal_holding[k] += live * (extra[k + 1][2] - if k == 0 { 0.0 } else { extra[k][2] });
+            }
+        }
         // Changes by cell, each followed by its Cancel flight.
         for h in 1..=g {
             let (now, before) = (&keep[h], &keep[h - 1]);
@@ -2091,6 +2222,10 @@ fn truncated_cycle(
                     cut.running[j] += improved * flown.alive;
                     cut.holding[j] += improved * flown.occupied[0];
                     cut.capital_seconds += improved * unfilled_margin * flown.occupied[0];
+                    // Its Cancel is already in flight: no new request.
+                    cut.terminal[j] += improved * flown.alive;
+                    cut.terminal_holding[j] += improved * flown.remaining[0];
+                    cut.terminal_capital_seconds += improved * unfilled_margin * flown.remaining[0];
                 }
                 if receded != 0.0 {
                     let remaining = count - j;
@@ -2109,6 +2244,25 @@ fn truncated_cycle(
                             cut.holding[j + i] += receded * (flown.occupied[i] - flown.occupied[i + 1]);
                         }
                     }
+                    // Still in flight at v, not yet filled in full: its
+                    // Cancel was sent at the change and the lots go on
+                    // filling until it is answered. (An order filled in full
+                    // by v has ended: it is in `later` and in `open` alike.)
+                    let full = k_at(remaining, &flown.open);
+                    for i in 0..=remaining {
+                        let after = (k_at(i, &flown.later) - full)
+                            - if i < remaining { k_at(i + 1, &flown.later) - full } else { 0.0 };
+                        cut.terminal[j + i] += receded * after;
+                        if i < remaining {
+                            cut.terminal_holding[j + i] += receded * (flown.remaining[i] - flown.remaining[i + 1]);
+                        }
+                    }
+                    for i in 1..=remaining {
+                        let gained = flown.later[i] - flown.open[i];
+                        cut.terminal_profit += receded * gained * edge
+                            + money_per_tick * (receded_mark * gained + receded * (flown.later_mark[i] - flown.open_mark[i]));
+                        cut.terminal_capital_seconds += receded * margins[j + i] * (flown.remaining[0] - flown.remaining[i]);
+                    }
                     for i in 1..=remaining {
                         let filled = flown.answered[i] + flown.open[i];
                         let filled_mark = flown.answered_mark[i] + flown.open_mark[i];
@@ -2117,6 +2271,13 @@ fn truncated_cycle(
                     }
                 }
             }
+        }
+        let terminal: f64 = cut.terminal.iter().sum();
+        let running: f64 = cut.running.iter().sum();
+        if !((terminal - running).abs() <= 1e-9 && cut.terminal_profit.is_finite() && cut.terminal_capital_seconds.is_finite()
+            && cut.terminal.iter().chain(&cut.terminal_holding).all(|value| value.is_finite()))
+        {
+            return Err(format!("Unknown: terminal flight of the reference cycle at {v} s is not the running mass"));
         }
         let total: f64 = cut.running.iter().chain(&cut.ended).sum();
         if !(total.is_finite() && (total - 1.0).abs() <= 1e-9 && cut.profit.is_finite() && cut.capital_seconds.is_finite()
