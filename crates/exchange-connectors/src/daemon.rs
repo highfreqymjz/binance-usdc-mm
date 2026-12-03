@@ -1647,7 +1647,9 @@ pub(crate) fn run_stoppable(
                         break;
                     }
                     if !checkpoint_contended {
-                        match crate::model_lifecycle::try_background_work() {
+                        match crate::model_lifecycle::background::try_slot(
+                            crate::model_lifecycle::background::Kind::Checkpoint, None,
+                        ) {
                             Some(slot) => {
                                 checkpoint_slot = Some(slot);
                                 checkpoint_cut = true;
@@ -1970,6 +1972,12 @@ pub(crate) fn run_stoppable(
                 });
                 last_counts = now_counts;
             }
+            // Background work yields while this thread's own drain bound,
+            // not an empty queue, ended the batch. Reported on every turn,
+            // before anything below can end the turn early.
+            crate::model_lifecycle::background::event_turn(
+                drained >= MAXIMUM_BATCH_RECORDS || drain_cut, last_ingress_lag_ns,
+            );
             let committing = Instant::now();
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {
@@ -2014,6 +2022,9 @@ pub(crate) fn run_stoppable(
                             // lower the whole Trader process with setpriority.
                             #[cfg(target_os = "linux")]
                             crate::model_lifecycle::lower_priority();
+                            let _unit = crate::model_lifecycle::background::Unit::begin(
+                                crate::model_lifecycle::background::Kind::Checkpoint,
+                            );
                             let written = work.write();
                             let learned = written.is_ok().then(|| learning.map(|learning| learning.write())).flatten();
                             let _ = sender.send((written, learned));

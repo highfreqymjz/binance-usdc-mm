@@ -3407,7 +3407,9 @@ impl ControlSolver {
                             };
                             let bound_required = transported.transport_requires_frozen_bound();
                             if (bound_required || estimate_change)
-                                && let Some(_slot) = super::try_background_work()
+                                && let Some(_unit) = super::background::try_unit(
+                                    super::background::Kind::FixedReference, None,
+                                )
                                 && let Ok(mm_core::engine::InventoryReferenceResult::FrozenPerturbation(change)) =
                                     super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                                         now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
@@ -3443,12 +3445,44 @@ impl ControlSolver {
                     let can_defer_solve = early_source.is_some()
                         && snapshot.as_ref().and_then(|candidate| candidate.transport.as_ref())
                             .is_some_and(|transport| transport.frozen_score_change.is_some());
-                    let solve_slot = if refresh && !can_defer_solve && m.evidence_covered_by(&evidence_through) {
-                        super::try_background_work()
+                    let improvement_due = refresh && !can_defer_solve && m.evidence_covered_by(&evidence_through);
+                    // Policy improvement is worth starting only if it can
+                    // finish inside the validity it would publish with: the
+                    // CPU its last run took, at the rate the host delivers
+                    // now, against what is left of that validity in real
+                    // time. When it cannot, the published reference is
+                    // evaluated under the new law or kept instead (K5: fixed
+                    // policy evaluation serves the next fast-path reference),
+                    // within that reference's own validity. Only a pass left
+                    // without any reference attempts the improvement anyway,
+                    // inside its deadline.
+                    let improvement_refused = if improvement_due {
+                        let spent_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        super::background::last_cpu_ns(super::background::Kind::FullReference)
+                            .and_then(|cpu_ns| super::background::shortage(Some(super::background::Need {
+                                cpu_ns,
+                                validity_ns: valid_until_ns.saturating_sub(now_ns).saturating_sub(spent_ns),
+                            })))
                     } else {
                         None
                     };
-                    let inventory_values = if let Some(_slot) = solve_slot {
+                    let mut reused_instead = false;
+                    if improvement_refused.is_some() && early_source.is_none()
+                        && let Some(previous) = transport_source
+                        && let Some(reused) = reuse_reference(previous, current.continuation_refresh.is_none())?
+                    {
+                        snapshot = Some(reused);
+                        reused_instead = true;
+                    }
+                    let solve_slot = match improvement_refused {
+                        Some(cause) if snapshot.is_some() => {
+                            super::background::note_deferred(super::background::Kind::FullReference, cause);
+                            None
+                        }
+                        _ if improvement_due => super::background::try_unit(super::background::Kind::FullReference, None),
+                        _ => None,
+                    };
+                    let inventory_values = if let Some(_unit) = solve_slot {
                         let mut residual = None;
                         let started = std::time::Instant::now();
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
@@ -3523,7 +3557,9 @@ impl ControlSolver {
                                 && previous.continuation.operating_end_ns == next.continuation.operating_end_ns
                                 && previous.continuation.inventory_boundary.terminal == next.continuation.inventory_boundary.terminal
                                 && previous.continuation.inventory_boundary.funding == next.continuation.inventory_boundary.funding
-                                && let Some(_slot) = super::try_background_work()
+                                && let Some(_unit) = super::background::try_unit(
+                                    super::background::Kind::ReplacementScore, None,
+                                )
                             {
                                 let result = super::resource_pressure::with_solver_memory(|| {
                                     let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
@@ -3554,7 +3590,7 @@ impl ControlSolver {
                             current.last_refusal = Some("Unknown: renewal continuation has no publication certificate".into());
                         }
                     }
-                    if !published_at_cut && early_source.is_none()
+                    if !published_at_cut && early_source.is_none() && !reused_instead
                         && let Some(previous) = transport_source
                         && let Some(reused) = reuse_reference(previous, current.continuation_refresh.is_none())?
                     {

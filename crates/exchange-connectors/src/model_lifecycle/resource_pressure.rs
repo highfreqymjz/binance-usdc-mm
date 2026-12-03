@@ -1,5 +1,10 @@
-//! Admission for rebuildable numerical work using the running host's limits.
-//! Required evidence persistence and incremental WAL consumption bypass this gate.
+//! The running host's limits, read from `/proc` and the cgroup files by one
+//! observer thread: memory headroom and stalls, cgroup CPU throttling, CPU
+//! steal, and the CPU the Trader and its learning thread consume. Admission
+//! of rebuildable numerical work against them is in `background`. Required
+//! evidence persistence and incremental WAL consumption bypass these gates.
+
+use super::background::Shortage;
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -8,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         LazyLock, Once,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     time::Instant,
 };
@@ -36,6 +41,30 @@ static RESERVATION_LIMIT: AtomicU64 = AtomicU64::new(0);
 static OBSERVATION_EXPIRES_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
+static MEMORY_PRESSURED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
+/// CPU readings of the last observation interval; `CPUS` is 0 until two
+/// samples of `/proc/stat` and `/proc/self/stat` exist.
+#[cfg(target_os = "linux")]
+static CPUS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static STEAL_PPM: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static PROCESS_PPM: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static LEARNING_PPM: AtomicU64 = AtomicU64::new(0);
+/// Kernel thread id of the learning thread; 0 until it registers.
+#[cfg(target_os = "linux")]
+static LEARNING_TID: AtomicU64 = AtomicU64::new(0);
+/// CPU time of the learning thread since it started, plus one; 0 unread.
+#[cfg(target_os = "linux")]
+static LEARNING_CPU_NS: AtomicU64 = AtomicU64::new(0);
+/// Incremented by every observation.
+#[cfg(target_os = "linux")]
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
 thread_local! {
     static SOLVER_RESERVED: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -44,7 +73,7 @@ thread_local! {
 pub(crate) fn start_observer() {
     #[cfg(target_os = "linux")]
     OBSERVER_START.call_once(|| {
-        let mut counters = BTreeMap::new();
+        let mut counters = Counters::default();
         observe_resources(&mut counters);
         // If startup fails, the initial observation expires and routine work
         // defers. Authoritative processing and protection still proceed.
@@ -90,6 +119,9 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
 
 /// Reserve estimated buffer bytes without reading host files or taking a lock.
 pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()> {
+    // A background solver stands still here while the event thread has a
+    // backlog; the decision worker and the event thread pass straight on.
+    super::background::yield_to_foreground();
     #[cfg(target_os = "linux")]
     {
         let requested = u64::try_from(additional_bytes)
@@ -99,14 +131,22 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
                 .get()
                 .and_then(|bytes| bytes.checked_add(requested))
                 .ok_or("Unknown: missing solver reservation or allocation size overflow")?;
-            current_limit().ok_or(
-                "Unknown: solver unavailable under host resource pressure or stale observation",
-            )?;
+            if current_limit().is_none() {
+                let cause = limit_shortage();
+                super::background::note_stopped(cause);
+                return Err(match cause {
+                    Shortage::Unobserved => "Unknown: solver unavailable: the host resource observation is stale",
+                    Shortage::Steal => "Unknown: solver unavailable: the cgroup CPU quota throttles the Trader",
+                    _ => "Unknown: solver unavailable under memory pressure",
+                }.into());
+            }
+            let exceeds_headroom = || -> String {
+                super::background::note_stopped(Shortage::Memory);
+                "Unknown: solver buffer exceeds current memory headroom".into()
+            };
             if requested == 0 {
                 // A zero-byte probe asks whether any headroom remains now.
-                return (HEADROOM.load(SeqCst) > 0)
-                    .then_some(())
-                    .ok_or_else(|| "Unknown: solver buffer exceeds current memory headroom".into());
+                return (HEADROOM.load(SeqCst) > 0).then_some(()).ok_or_else(exceeds_headroom);
             }
             // The sample reads cumulative reservations before active ones.
             // Publish this active reservation before charging the total.
@@ -121,7 +161,7 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             // and the cgroup maximum confines any overrun to the Learner.
             if requested >= HEADROOM.load(SeqCst) {
                 RESERVED_ACTIVE.fetch_sub(requested, SeqCst);
-                return Err("Unknown: solver buffer exceeds current memory headroom".into());
+                return Err(exceeds_headroom());
             }
             RESERVED_TOTAL.fetch_add(requested, SeqCst);
             reserved.set(Some(next));
@@ -135,17 +175,127 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
     }
 }
 
-/// Defer routine refinement while measured memory stalls, an enforced memory
-/// boundary, or new CPU throttling competes with authoritative processing.
-pub(super) fn routine_work_should_wait() -> bool {
+/// Why the host cannot take routine background work now, from what the
+/// observer last read: no current reading, memory (a measured stall, an
+/// enforced boundary, or the solver reservations at the measured headroom),
+/// or CPU the cgroup quota withheld.
+pub(super) fn host_shortage() -> Option<Shortage> {
     #[cfg(target_os = "linux")]
     {
         start_observer();
-        current_limit().is_none_or(|limit| RESERVED_TOTAL.load(SeqCst) >= limit)
+        match current_limit() {
+            None => Some(limit_shortage()),
+            Some(limit) => (RESERVED_TOTAL.load(SeqCst) >= limit).then_some(Shortage::Memory),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        None
+    }
+}
+
+/// Which reading leaves no reservation limit.
+#[cfg(target_os = "linux")]
+fn limit_shortage() -> Shortage {
+    if elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst) {
+        Shortage::Unobserved
+    } else if CPU_THROTTLED.load(SeqCst) && !MEMORY_PRESSURED.load(SeqCst) {
+        Shortage::Steal
+    } else {
+        Shortage::Memory
+    }
+}
+
+/// CPU over the last observation interval, in millionths of a core.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Cpu {
+    /// `cpuN` lines of `/proc/stat`.
+    pub cpus: u64,
+    /// Steal jiffies over all jiffies of the aggregate `cpu` line.
+    pub steal_ppm: u64,
+    /// `utime + stime` of `/proc/self/stat`.
+    pub process_ppm: u64,
+    /// `utime + stime` of the learning thread's `/proc/self/task/<tid>/stat`.
+    pub learning_ppm: u64,
+}
+
+/// `None` off Linux, before two samples, or while the observation is stale.
+pub(super) fn cpu() -> Option<Cpu> {
+    #[cfg(target_os = "linux")]
+    {
+        let cpus = CPUS.load(SeqCst);
+        (cpus != 0 && elapsed_ms() < OBSERVATION_EXPIRES_MS.load(SeqCst)).then(|| Cpu {
+            cpus,
+            steal_ppm: STEAL_PPM.load(SeqCst),
+            process_ppm: PROCESS_PPM.load(SeqCst),
+            learning_ppm: LEARNING_PPM.load(SeqCst),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The memory side of the last observation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Memory {
+    pub headroom_bytes: Option<u64>,
+    pub pressured: bool,
+    pub cpu_throttled: bool,
+    pub stale: bool,
+}
+
+pub(super) fn memory() -> Memory {
+    #[cfg(target_os = "linux")]
+    {
+        let stale = elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst);
+        Memory {
+            headroom_bytes: (!stale).then(|| HEADROOM.load(SeqCst)),
+            pressured: MEMORY_PRESSURED.load(SeqCst),
+            cpu_throttled: CPU_THROTTLED.load(SeqCst),
+            stale,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Memory::default()
+    }
+}
+
+/// The number of observations made; a status built at one is current
+/// until the next.
+pub(super) fn samples() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        SAMPLES.load(SeqCst)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// The calling thread is the learning thread: read its CPU time with the
+/// process's.
+pub(super) fn register_learning_thread() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `gettid` takes no arguments and cannot fail.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        LEARNING_TID.store(u64::try_from(tid).unwrap_or(0), SeqCst);
+    }
+}
+
+/// CPU time the learning thread has consumed, at the last observation.
+pub(super) fn learning_thread_cpu_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        LEARNING_CPU_NS.load(SeqCst).checked_sub(1)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -163,11 +313,119 @@ fn elapsed_ms() -> u64 {
     u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// What the observer keeps between samples.
 #[cfg(target_os = "linux")]
-fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
+#[derive(Default)]
+struct Counters {
+    /// `nr_throttled` of each cgroup directory's `cpu.stat`.
+    throttled: BTreeMap<PathBuf, u64>,
+    cpu: Option<CpuSample>,
+}
+
+/// Cumulative CPU counters at one instant.
+#[cfg(target_os = "linux")]
+struct CpuSample {
+    at: Instant,
+    /// Jiffies of the aggregate `cpu` line: all states, and steal.
+    host_total: u64,
+    host_steal: u64,
+    /// Clock ticks (`utime + stime`) of the process, and of the learning
+    /// thread with its kernel thread id.
+    process_ticks: u64,
+    learning: Option<(u64, u64)>,
+}
+
+/// `(cpus, all jiffies, steal jiffies)` from `/proc/stat`. The aggregate
+/// line is `cpu user nice system idle iowait irq softirq steal guest
+/// guest_nice`; guest time is already inside user and nice.
+#[cfg(target_os = "linux")]
+fn host_cpu() -> Option<(u64, u64, u64)> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let mut fields = text.lines().next()?.strip_prefix("cpu ")?.split_whitespace();
+    let (mut total, mut steal) = (0u64, 0u64);
+    for index in 0..8 {
+        let value = fields.next()?.parse::<u64>().ok()?;
+        total = total.checked_add(value)?;
+        if index == 7 {
+            steal = value;
+        }
+    }
+    let cpus = text.lines()
+        .filter(|line| line.strip_prefix("cpu").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
+        .count();
+    Some((u64::try_from(cpus).ok().filter(|&cpus| cpus != 0)?, total, steal))
+}
+
+/// `utime + stime` in clock ticks from a `stat` file of this process or of
+/// one of its threads. The command name may contain spaces and parentheses;
+/// the fields counted here follow its closing one (state is field 3,
+/// `utime` 14, `stime` 15).
+#[cfg(target_os = "linux")]
+fn task_ticks(path: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut fields = text.get(text.rfind(')')? + 1..)?.split_whitespace().skip(11);
+    fields.next()?.parse::<u64>().ok()?.checked_add(fields.next()?.parse::<u64>().ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_cpu(previous: &mut Option<CpuSample>) {
+    let sample = (|| {
+        let at = Instant::now();
+        let (cpus, host_total, host_steal) = host_cpu()?;
+        let process_ticks = task_ticks("/proc/self/stat")?;
+        let learning = Some(LEARNING_TID.load(SeqCst)).filter(|&tid| tid != 0).and_then(|tid| {
+            Some((tid, task_ticks(&format!("/proc/self/task/{tid}/stat"))?))
+        });
+        Some((cpus, CpuSample { at, host_total, host_steal, process_ticks, learning }))
+    })();
+    let Some((cpus, sample)) = sample else {
+        // Without a reading nothing is claimed about the CPU.
+        CPUS.store(0, SeqCst);
+        *previous = None;
+        return;
+    };
+    // SAFETY: `sysconf` reads a constant of the running kernel.
+    let ticks_per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(0);
+    let rates = previous.as_ref().and_then(|before| {
+        let host = sample.host_total.checked_sub(before.host_total).filter(|&jiffies| jiffies != 0)?;
+        let steal = sample.host_steal.checked_sub(before.host_steal)?;
+        let seconds = sample.at.duration_since(before.at).as_secs_f64();
+        if ticks_per_second == 0 || seconds <= 0.0 {
+            return None;
+        }
+        let share = |ticks: u64| (ticks as f64 / ticks_per_second as f64 / seconds * 1e6).round() as u64;
+        let process = share(sample.process_ticks.checked_sub(before.process_ticks)?);
+        // The same thread in both samples; a thread first seen now has
+        // consumed nothing that the earlier process reading did not hold.
+        let learning = match (sample.learning, before.learning) {
+            (Some((tid, now)), Some((before_tid, before))) if tid == before_tid => share(now.checked_sub(before)?),
+            _ => 0,
+        };
+        Some((steal.saturating_mul(1_000_000) / host, process, learning.min(process)))
+    });
+    if let Some((_, ticks)) = sample.learning && ticks_per_second != 0 {
+        let cpu_ns = u128::from(ticks) * 1_000_000_000 / u128::from(ticks_per_second);
+        LEARNING_CPU_NS.store(u64::try_from(cpu_ns).unwrap_or(u64::MAX - 1).saturating_add(1), SeqCst);
+    }
+    match rates {
+        Some((steal, process, learning)) => {
+            STEAL_PPM.store(steal, SeqCst);
+            PROCESS_PPM.store(process, SeqCst);
+            LEARNING_PPM.store(learning, SeqCst);
+            CPUS.store(cpus, SeqCst);
+        }
+        None => CPUS.store(0, SeqCst),
+    }
+    *previous = Some(sample);
+}
+
+#[cfg(target_os = "linux")]
+fn observe_resources(counters: &mut Counters) {
     let observed_ms = elapsed_ms();
     let total = RESERVED_TOTAL.load(SeqCst);
-    let (pressured, cgroup) = cgroup_pressure(counters);
+    observe_cpu(&mut counters.cpu);
+    let (memory_pressured, cpu_throttled, cgroup) = cgroup_pressure(&mut counters.throttled);
+    let pressured = memory_pressured || cpu_throttled;
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
@@ -190,17 +448,23 @@ fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
     HEADROOM.store(if pressured { 0 } else {
         host.into_iter().chain(cgroup).min().unwrap_or(0)
     }, SeqCst);
+    MEMORY_PRESSURED.store(memory_pressured, SeqCst);
+    CPU_THROTTLED.store(cpu_throttled, SeqCst);
     RESERVATION_LIMIT.store(limit, SeqCst);
     OBSERVATION_EXPIRES_MS.store(
         observed_ms.saturating_add(MAXIMUM_OBSERVATION_AGE_MS),
         SeqCst,
     );
+    SAMPLES.fetch_add(1, SeqCst);
 }
 
+/// `(memory pressured, CPU throttled, memory headroom)` over the cgroup
+/// hierarchy of this process.
 #[cfg(target_os = "linux")]
-fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, Option<u64>) {
+fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, bool, Option<u64>) {
     let mut headroom: Option<u64> = None;
     let mut pressured = memory_stalled(Path::new("/proc/pressure/memory"));
+    let mut throttled_now = false;
     let directories = cgroup_directories();
     for directory in &directories {
         let current = std::fs::read_to_string(directory.join("memory.current"))
@@ -226,13 +490,13 @@ fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, Option<u64>)
             })
         }) {
             let previous = counters.insert(path, throttled);
-            pressured |= previous.is_some_and(|previous| throttled > previous);
+            throttled_now |= previous.is_some_and(|previous| throttled > previous);
         }
     }
     // A cgroup move ends the old counters' scope and bounds this cache by
     // the current hierarchy, independent of the number of migrations.
     counters.retain(|path, _| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent)));
-    (pressured, headroom)
+    (pressured, throttled_now, headroom)
 }
 
 #[cfg(target_os = "linux")]

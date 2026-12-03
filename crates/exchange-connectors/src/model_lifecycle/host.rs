@@ -15,6 +15,7 @@
 //!   observer; without a usable statistics checkpoint it rebuilds once from
 //!   the retained WAL.
 use super::{
+    background::{self, BackgroundStatus, Kind, Need, Shortage},
     learner::{Awaits, ControlSolver, LearnerState, Publication},
     public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
@@ -50,6 +51,9 @@ pub struct LearningCost {
     pub status_encode_maximum_ns: u64,
     /// Wall time of the last background solve.
     pub last_solve_ns: Option<u64>,
+    /// CPU time the learning thread received for it.
+    #[serde(default)]
+    pub last_solve_cpu_ns: Option<u64>,
 }
 
 /// The statistics the Trader learns, observed on the event thread.
@@ -335,6 +339,10 @@ enum Outcome {
         refusal: Option<String>,
         awaits: Option<Awaits>,
         elapsed: Duration,
+        /// CPU time of the pass on the learning thread.
+        cpu_ns: Option<u64>,
+        /// Whether the pass ran policy improvement of the reference.
+        improved_reference: bool,
     },
 }
 
@@ -343,25 +351,29 @@ enum Outcome {
 type StatusSlot = Arc<Mutex<Option<(PathBuf, Vec<u8>)>>>;
 
 fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Sender<Outcome>, status: StatusSlot) {
-    // Linux nice is per thread: the event and checkpoint threads go first.
-    #[cfg(target_os = "linux")]
-    super::lower_priority();
+    // Every other thread of the Trader goes first (idle scheduling class).
+    background::enter_learning_thread();
     let mut solver = ControlSolver::default();
     let status_path = crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE);
     while let Ok(job) = jobs.recv() {
         let outcome = match job {
             Job::Fit(generation, fit) => {
-                let _slot = super::wait_for_background_work();
+                let _slot = background::wait_for_slot(Kind::PublicFit, true);
+                let _unit = background::Unit::begin(Kind::PublicFit);
                 Outcome::Fit(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit.run()))
                     .unwrap_or_else(|_| Err("public market fit panicked".into())))
             }
             Job::CatchUp(generation, job) => {
-                let _slot = super::wait_for_background_work();
+                // Real observations deferred for the fitted law: their
+                // replay waits for memory only, never for the foreground.
+                let _slot = background::wait_for_slot(Kind::PublicCatchUp, false);
+                let _unit = background::Unit::begin(Kind::PublicCatchUp);
                 Outcome::CaughtUp(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
                     .unwrap_or_else(|_| Err("public warmup catch-up panicked".into())))
             }
             Job::Solve(job) => {
-                let started = Instant::now();
+                let unit = background::Unit::begin(Kind::ControlSolve);
+                let improvements = background::units(Kind::FullReference);
                 let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
                 let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
@@ -370,17 +382,21 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     solver = ControlSolver::default();
                     Err("control solve panicked".into())
                 });
+                let measured = unit.end();
                 Outcome::Solved {
                     awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
-                    elapsed: started.elapsed(),
+                    elapsed: measured.wall,
+                    cpu_ns: measured.cpu_ns,
+                    improved_reference: background::units(Kind::FullReference) != improvements,
                 }
             }
             Job::Status => {
                 let latest = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 // Operator status only: a failed write leaves the older file.
                 if let Some((path, bytes)) = latest {
+                    let _unit = background::Unit::begin(Kind::Status);
                     let _ = super::learner::publish_bytes(&path, &bytes);
                 }
                 continue;
@@ -416,6 +432,75 @@ pub struct LearningStatus {
     #[serde(default)]
     pub solve_awaits: Option<String>,
     pub cost: LearningCost,
+    /// Host capacity, background CPU, deferrals and their causes.
+    #[serde(default)]
+    pub background: BackgroundStatus,
+}
+
+/// The control solve requests the host has not started, and what the next
+/// one is admitted against. A request is the newest confirmed cut: a newer
+/// cut replaces an unstarted one (the statistics behind it are observed
+/// either way), so at most one is ever pending.
+#[derive(Default)]
+struct SolveRequests {
+    /// CPU time of the last pass that ran no policy improvement: what the
+    /// smallest useful pass needs (model, continuation, and the published
+    /// reference evaluated or transported).
+    pass_cpu_ns: Option<u64>,
+    /// The need and validity the last admitted solve was judged on.
+    admitted_on: Option<Need>,
+    /// Sequence of the pending request's cut and when the oldest request
+    /// it replaced became due.
+    pending: Option<(u64, Instant)>,
+    merged: u64,
+    /// The causes of the current deferral episode, in order of appearance.
+    deferred_by: Vec<Shortage>,
+    /// A change for the run log, taken by the lifecycle.
+    note: Option<String>,
+}
+
+impl SolveRequests {
+    /// A solve is due at the cut `sequence` and has not started.
+    fn pend(&mut self, sequence: u64) {
+        match &mut self.pending {
+            Some((pending, _)) if *pending == sequence => {}
+            Some((pending, _)) => {
+                *pending = sequence;
+                self.merged += 1;
+            }
+            None => self.pending = Some((sequence, Instant::now())),
+        }
+    }
+
+    fn defer(&mut self, sequence: u64, cause: Shortage, need: Option<Need>) {
+        self.pend(sequence);
+        background::note_deferred(Kind::ControlSolve, cause);
+        if !self.deferred_by.contains(&cause) {
+            if self.deferred_by.is_empty() {
+                let need = need.map_or_else(String::new, |need| format!(
+                    "; needs {} ms of CPU inside {} ms of validity", need.cpu_ns / 1_000_000, need.validity_ns / 1_000_000,
+                ));
+                self.note = Some(format!(
+                    "background control solve deferred: {} ({}{need}); the published reference serves until its own validity ends",
+                    cause.name(), background::describe(),
+                ));
+            }
+            self.deferred_by.push(cause);
+        }
+    }
+
+    fn start(&mut self, need: Option<Need>) {
+        background::note_admitted(Kind::ControlSolve);
+        let waited = self.pending.take().map(|(_, since)| since.elapsed());
+        if !self.deferred_by.is_empty() {
+            let causes = std::mem::take(&mut self.deferred_by).into_iter().map(Shortage::name).collect::<Vec<_>>();
+            self.note = Some(format!(
+                "background control solve started after {} ms deferred by {}",
+                waited.map_or(0, |waited| waited.as_millis()), causes.join(", "),
+            ));
+        }
+        self.admitted_on = need;
+    }
 }
 
 /// The learning host the lifecycle drives at the quiet point of each turn.
@@ -442,6 +527,9 @@ pub(crate) struct Host {
     awaiting: Option<(Awaits, Dependencies)>,
     status_written: Option<Instant>,
     latest: Option<Arc<Publication>>,
+    requests: SolveRequests,
+    /// The host observation `status.background` was built at.
+    background_sample: Option<u64>,
     status: LearningStatus,
 }
 
@@ -509,6 +597,8 @@ impl Host {
             awaiting: None,
             status_written: None,
             latest: None,
+            requests: SolveRequests::default(),
+            background_sample: None,
             status: LearningStatus {
                 formed,
                 formation_ns: u64::try_from(forming.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -523,6 +613,11 @@ impl Host {
 
     pub(crate) fn status(&self) -> &LearningStatus {
         &self.status
+    }
+
+    /// A deferral of the control solve that began or ended, for the run log.
+    pub(crate) fn take_background_note(&mut self) -> Option<String> {
+        self.requests.note.take()
     }
 
     /// The statistics at a Core checkpoint cut, for its checkpoint thread.
@@ -585,14 +680,21 @@ impl Host {
                     }
                     decided = true;
                 }
-                Ok(Outcome::Solved { publication, refusal, awaits, elapsed }) => {
+                Ok(Outcome::Solved { publication, refusal, awaits, elapsed, cpu_ns, improved_reference }) => {
                     self.solving = false;
                     self.status.solves += 1;
                     self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
                     self.awaiting = awaits.zip(self.solve_dependencies.take());
+                    if !improved_reference && cpu_ns.is_some() {
+                        self.requests.pass_cpu_ns = cpu_ns;
+                    }
+                    if refusal.as_deref().is_some_and(|reason| reason.contains("publication deadline")) {
+                        background::note_deadline_stop();
+                    }
                     {
                         let mut learning = self.lock();
                         learning.cost.last_solve_ns = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+                        learning.cost.last_solve_cpu_ns = cpu_ns;
                         learning.control.note_refusal(refusal);
                     }
                     match publication {
@@ -663,6 +765,14 @@ impl Host {
         // The continuation and its release stand at a cut with a confirmed
         // position and granted account health; the event thread waits for one.
         let confirmed = state.position_confirmed && state.health.is_some();
+        if self.solving && learning.failure.is_none() && confirmed
+            && let Some(cut) = learning.control.observed()
+            && self.solved_inputs.as_ref().is_some_and(|inputs| inputs.cut != cut)
+        {
+            // A newer cut while a solve runs: one request, replaced by each
+            // newer cut, waits for the running solve to return.
+            self.requests.pend(cut.0);
+        }
         if learning.failure.is_none() && !self.solving && confirmed
             && let Some(cut) = learning.control.observed()
             && head == (cut.0 + 1, cut.1)
@@ -674,7 +784,30 @@ impl Host {
                     inputs.cut != cut || inputs.incumbent != dependencies.incumbent || inputs.refresh != dependencies.refresh
                 }),
             };
-            if due {
+            // A pass renews or replaces a reference that still applies only
+            // if it can return inside the validity its result would carry:
+            // the CPU the last pass without policy improvement took, at the
+            // rate the host delivers now, against the validity window of the
+            // installed control (the window the solver publishes with). With
+            // no applicable reference there is nothing to keep using, and
+            // the pass is judged on the host's shortages alone.
+            let need = if due {
+                state.applicable_installed_control(state.clock_ns).ok()
+                    .zip(self.requests.pass_cpu_ns)
+                    .map(|(control, cpu_ns)| Need {
+                        cpu_ns,
+                        validity_ns: control.valid_until_ns.saturating_sub(control.published_at_ns),
+                    })
+            } else {
+                None
+            };
+            let shortage = if due { background::shortage(need) } else { None };
+            if let Some(cause) = shortage {
+                // Nothing is copied or queued: the statistics keep observing
+                // and the next turn judges the then newest cut.
+                self.requests.defer(cut.0, cause, need);
+            } else if due {
+                self.requests.start(need);
                 let (sequence, hash) = cut;
                 let started = Instant::now();
                 let official_mark = learning.public.official_mark()
@@ -720,6 +853,19 @@ impl Host {
         self.status.solve_running = self.solving;
         self.status.cost = learning.cost;
         drop(learning);
+        // The host readings change once per observation; so does this copy.
+        let sample = super::resource_pressure::samples();
+        if self.background_sample != Some(sample) {
+            self.background_sample = Some(sample);
+            let mut reported = background::status();
+            let pending_ns = self.requests.pending.as_ref()
+                .map(|(_, since)| u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            reported.oldest_pending_request_age_ns = reported.oldest_pending_request_age_ns.max(pending_ns);
+            reported.solve_requests_merged = self.requests.merged;
+            reported.solve_need_cpu_ns = self.requests.admitted_on.map(|need| need.cpu_ns);
+            reported.solve_validity_ns = self.requests.admitted_on.map(|need| need.validity_ns);
+            self.status.background = reported;
+        }
         if decided {
             // A fitted law, a started fit or restarted statistics are state
             // the next restart must not lose or repeat from an earlier window.
