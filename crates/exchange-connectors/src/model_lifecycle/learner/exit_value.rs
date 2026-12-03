@@ -165,11 +165,16 @@ pub(super) fn rows(
             operating_end_ns: end,
             disposal_cutoff_ns: cutoff,
             disposal_end_ns: disposal_end,
+            // The rows are a function of these inputs: the disposal law's
+            // identity (depth law state, Mark, touch, fee, variance point,
+            // horizon), the published inventories, the opening domain and
+            // the arrival basis. Hashing them, not the rows, keeps the same
+            // identity at a fraction of the cost.
             conditional_exit_law_sha256: fingerprint(&(
-                "local-retained-inventory-exit-v4", disposal.identity(), &horizon, bounded,
-                through,
-                end,
-                &rows,
+                "local-retained-inventory-exit-v5", disposal.identity(), &horizon, bounded,
+                through, end, cutoff, disposal_end,
+                rows.first().map(|row| row.inventory_lots), rows.last().map(|row| row.inventory_lots),
+                opening_mark, basis_per_lot,
             ))?,
         },
         rows,
@@ -480,6 +485,48 @@ impl ExitDepthLaw {
         // Mass-weighted mean age of the side's retained seconds.
         let age = -total_sensitivity / total;
         Some((probability, derivative, total, age))
+    }
+
+    /// SHA-256 of the law's state from its binary64 bits, in a fixed order:
+    /// basis, K, κ and its information, then per side the masses, ages,
+    /// cost rows (with their d), change count, truncated mass, forecast and
+    /// scores. The identity of the disposal law at a cut, without the cost
+    /// of serializing the cost table.
+    fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut number = |value: f64| hash.update(value.to_bits().to_le_bytes());
+        let (tick, lot) = self.basis.unwrap_or((0, 0));
+        for value in [tick as f64, lot as f64, self.tracked as f64, self.rate, self.rate_information,
+            self.last_scored_ns.map_or(-1.0, |ns| ns as f64), self.scale_ns as f64]
+        {
+            number(value);
+        }
+        for side in &self.sides {
+            number(side.seconds.len() as f64);
+            side.seconds.iter().chain(&side.age).for_each(|&value| number(value));
+            number(side.cost.len() as f64);
+            for (&d, row) in &side.cost {
+                number(d as f64);
+                row.iter().for_each(|&value| number(value));
+            }
+            number(side.changes);
+            match &side.truncated {
+                Some(truncated) => [1.0, truncated.level as f64, truncated.seconds, truncated.age].into_iter().for_each(&mut number),
+                None => number(0.0),
+            }
+            match &side.forecast {
+                Some(forecast) => {
+                    [1.0, forecast.target_ns as f64, forecast.standing_lots as f64].into_iter().for_each(&mut number);
+                    forecast.probability.iter().chain(&forecast.derivative).for_each(|&value| number(value));
+                }
+                None => number(0.0),
+            }
+            let score = side.score;
+            [score.scored as f64, score.impossible as f64, score.log_score, score.probability, score.persisted as f64]
+                .into_iter().for_each(&mut number);
+        }
+        mm_core::journal::hex(hash.finalize().as_slice())
     }
 
     pub(super) fn score(&self) -> [DepthScore; 2] {
@@ -910,11 +957,7 @@ impl DisposalLaw {
                 *slot = Some(SideLaw { seconds: effective.seconds, total, covered_cost, partial_cost, valid: effective.valid, remainder });
             }
         }
-        let identity = fingerprint(&("exit-depth-law-v3-independent-draw-truncated-at-window", &law.basis, law.tracked,
-            law.rate, law.sides.iter().map(|side| (&side.seconds, &side.cost, side.changes,
-                side.truncated.as_ref().map(|truncated| (truncated.level, truncated.seconds)),
-                (side.score.scored, side.score.impossible, side.score.log_score, side.score.probability, side.score.persisted)))
-                .collect::<Vec<_>>(),
+        let identity = fingerprint(&("exit-depth-law-v4-independent-draw-truncated-at-window", law.digest(),
             mark.price_atoms, touch.bid_ticks, touch.ask_ticks, fees.taker_fee_millibp, variance, horizon))?;
         Ok(Self { tick_money, mid_money, mark_money, taker_rate, sides, identity })
     }
@@ -954,15 +997,32 @@ impl DisposalLaw {
             let notional = filled as f64 * self.mid_money - sign * u * cost;
             (sign * notional, self.taker_rate * notional)
         };
-        // The complement of the partial branches' own probabilities, so the
-        // branches sum to one up to the rounding of that one subtraction
-        // (whatever their number), and exactly to one when no mass lies
-        // below k.
-        let covered = 1.0 - law.seconds[..k].iter().map(|seconds| seconds / law.total).sum::<f64>();
+        // Branch probabilities on the grid of binary64's unit in the last
+        // place of one, ε = 2⁻⁵²: each partial branch is its rounded number
+        // of units and the complete fill takes the units left, so the
+        // branches are exact binary64 values summing to exactly one, each
+        // within ε/2 of its own mass (and a branch below ε/2 is dropped).
+        let units = (1u64 << f64::MANTISSA_DIGITS.saturating_sub(1)) as f64;
+        let mut grid: Vec<u64> = law.seconds[..k].iter()
+            .map(|seconds| (seconds / law.total * units).round() as u64).collect();
+        let whole = units as u64;
+        let mut partial: u64 = grid.iter().sum();
+        // Rounding can overshoot the whole only by the partial branches'
+        // half units; take the excess off the largest of them.
+        while partial > whole {
+            let (largest, _) = grid.iter().enumerate().max_by_key(|(_, units)| **units)
+                .ok_or("exit branch grid is empty")?;
+            let excess = (partial - whole).min(grid[largest]);
+            grid[largest] -= excess;
+            partial -= excess;
+        }
+        let covered = (whole - partial) as f64 / units;
         let mut outcomes = Vec::with_capacity(k + 1);
         let mut at_bound = false;
         if covered > 0.0 {
-            let (cash, fees) = fill(k, law.covered_cost[k] / covered);
+            // Conditional on D ≥ k, from the cells' own mass.
+            let covered_mass = 1.0 - law.seconds[..k].iter().sum::<f64>() / law.total;
+            let (cash, fees) = fill(k, if covered_mass > 0.0 { law.covered_cost[k] / covered_mass } else { 0.0 });
             outcomes.push(TerminalExitOutcome {
                 probability: point(covered),
                 net_fill_lots: (-lots, -lots),
@@ -976,10 +1036,10 @@ impl DisposalLaw {
             });
         }
         for d in 0..k {
-            if law.seconds[d] == 0.0 {
+            if grid[d] == 0 {
                 continue;
             }
-            let probability = law.seconds[d] / law.total;
+            let probability = grid[d] as f64 / units;
             let values = law.remainder.as_ref()
                 .ok_or("Unknown: no disposal recursion for the remainder")?;
             let [profit, risk, capital, held] = values[k - d];
@@ -988,7 +1048,8 @@ impl DisposalLaw {
             remainder.profit = point(profit);
             remainder.running_risk = point(risk);
             remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(capital);
-            let (cash, fees) = fill(d, law.partial_cost[d] / probability);
+            // Conditional on D = d, from the cell's own mass.
+            let (cash, fees) = fill(d, law.partial_cost[d] * law.total / law.seconds[d]);
             let filled = -(lots.signum()) * d as i64;
             outcomes.push(TerminalExitOutcome {
                 probability: point(probability),
