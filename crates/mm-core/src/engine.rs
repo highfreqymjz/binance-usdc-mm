@@ -2664,22 +2664,31 @@ impl State {
     }
 
     /// Enumerate the common quote geometry before applying lot-specific gates.
-    fn inventory_reference_candidates(
+    /// The control inputs of the reference quote surface: the actual-cut
+    /// caps do not apply at another inventory coordinate, each quote is
+    /// gated later at its own price and reachable domain.
+    fn reference_surface_inputs<'a>(
         &self,
-        mut inputs: ControlInputs<'_>,
+        mut inputs: ControlInputs<'a>,
         model: &Model,
         lattice: &std::ops::RangeInclusive<i64>,
         continuation: &crate::control::snapshot::LocalContinuation,
-        work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Vec<crate::control::select::Candidate>, [bool; 2])> {
-        // The actual-cut caps do not apply at another inventory coordinate.
-        // Each quote is gated below using its own price and reachable domain.
+    ) -> ControlInputs<'a> {
         let max = model.support.maximum_order_lots
             .min(lattice.end().saturating_sub(*lattice.start()))
             .min(inputs.contract.limits.max_quantity / inputs.lot_atoms)
             .min(i64::from(continuation.maximum_gross_lots));
         inputs.bid_lots = self.config.mandate.allows_side(1).then_some(max);
         inputs.ask_lots = self.config.mandate.allows_side(-1).then_some(max);
+        inputs
+    }
+
+    fn inventory_reference_candidates(
+        &self,
+        inputs: ControlInputs<'_>,
+        model: &Model,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<(Vec<crate::control::select::Candidate>, [bool; 2])> {
         let (mut candidates, mut complete) = crate::control::select::quote_candidates_with_work(&inputs, model, work)?;
         candidates.retain(|candidate| {
             candidate.requests <= inputs.request_headroom
@@ -2825,8 +2834,154 @@ impl State {
             .map_err(|_| "inventory lattice exceeds solver budget")?;
         work.charge(count)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.saturating_mul(4))?;
-        let (candidates, surface_complete_by_side) =
-            self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
+        let mut review = reference_review(&inputs, model, continuation, review_end_ns, &mut work)?;
+        // The queue service law of this review and its continuation, which
+        // value every reference cycle and are published for the live
+        // decision (#407 K6). The continuation covers the queue positions an
+        // order at the touch can have: the displayed lots of the best level
+        // of each side, or of the next one (the touch after it recedes), and
+        // the largest own order behind them. The largest own order is the
+        // largest the account can hold: the support and the exchange cap
+        // bound it only above the funded gross domain of this continuation.
+        // Without the law (no released removal law, no funded own order, or
+        // the solve's resources) no reference cycle has a continuation
+        // (final design §12: a missing base law is reported, not replaced):
+        // every state waits, and that reference and its values are still
+        // published with the reason.
+        let in_flight_seconds = model.execution.confirmation_latency.as_ref()
+            .map_or(0.0, |latency| latency.in_flight_seconds());
+        let lot = self.config.contract.units().lot;
+        let own_lots = model.support.maximum_order_lots
+            .min(self.config.contract.limits.max_quantity / lot)
+            .min(i64::from(continuation.maximum_gross_lots));
+        let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
+            .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
+        let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
+        // The others' displayed lots at each touch: the level the lots ahead
+        // of a position leave from (`QueueRemovalLaw::ahead_rate`).
+        let tick = self.config.contract.units().tick;
+        let others_at = |best: Option<(&i64, &i64)>, side: i8| best.map_or(0, |(price, quantity)| {
+            let own: i64 = self.execution.orders.values()
+                .filter(|order| order.resting && order.side == side && order.price_ticks.checked_mul(tick) == Some(*price))
+                .map(|order| order.remaining_lots).sum();
+            (*quantity / lot - own).max(0)
+        });
+        let level_lots = [others_at(self.book.asks.iter().next(), -1), others_at(self.book.bids.iter().next_back(), 1)];
+        // The time plan of the rest of the solve (`SolvePlan`), from here to
+        // the solve's deadline: the review, done above (one pass over the
+        // market law, the same the live decision builds at every decision),
+        // and the quote surface give the sizes its estimates are made of. Each estimate is the work
+        // the stage charges, in the solver's own units:
+        // - the queue continuation: every position to its limits at the work
+        //   of one position (`queue_continuation_work`);
+        // - the Wait laws: one pass over the review's rows per state;
+        // - the scan: per quote, the rows and the continuation of each lot;
+        // - the improvement: per state and quote a legality search and a
+        //   cycle law over its fills, for the improving round and the round
+        //   that finds no state improving (a policy iteration has both);
+        // - the materialization: one scan of one quote per state;
+        // - each calendar evaluation: per segment between settlements (the
+        //   recursion restarts at each), one uniformized step per state of
+        //   the lattice (the walk crosses it before the range of δ can
+        //   contract), each over a state's successors (its fills);
+        // - the opportunity law: band solves of the fills' width.
+        let rows = review.row_count() as f64;
+        // The quote surface the candidates visit, and the reference posts
+        // kept of it (per price only some sizes), which the scan and the
+        // improvement value (`select::quote_surface_size`).
+        let surface_inputs = self.reference_surface_inputs(inputs.clone(), model, &lattice, continuation);
+        let (surface, posts) = crate::control::select::quote_surface_size(&surface_inputs, model);
+        let states = count as f64;
+        let fills = own_lots.max(1) as f64;
+        let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
+            .and_then(|_| review.queue_continuation_work(in_flight_seconds, position_limits)).unwrap_or(0.0);
+        let segments = (settlement.funding.len() + 1) as f64;
+        let calendar = segments * states * states * (fills + 1.0);
+        // The source reference this solve starts from (#407 K5, 后台最小估值):
+        // its published policy and choices, on the same lattice. With it the
+        // published policy is first evaluated under this cut's laws (each
+        // published quote and its runner-up valued at its own state) and
+        // kept; improvement, when asked, then starts from that policy and
+        // replaces it only with a higher value at the current inventory.
+        let warm = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { policy, choices, .. }
+                if source.inventory_boundary.terminal.iter().map(|state| state.lots).eq(lattice.clone())
+                    && policy.len() == count && choices.len() == count => Some((policy.clone(), choices.clone())),
+            _ => None,
+        });
+        let improve = improve || warm.is_none();
+        let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
+        // The candidates come first: every later stage reads them. Then the
+        // stages of the solve's mode.
+        let mut stages = vec![("candidates", surface), ("queue continuation", queue_work), ("waiting laws", states * rows)];
+        if warm.is_some() {
+            stages.extend([
+                ("evaluation", 2.0 * states * (rows + fills)),
+                ("evaluation calendar values", calendar),
+                ("evaluation calendar values of the reverted policy", calendar),
+                ("evaluation opportunity law", opportunity_work),
+            ]);
+        }
+        if improve {
+            stages.extend([
+                ("quote scan", posts * (rows + fills)),
+                ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
+                ("materialization", 2.0 * states * (rows + fills)),
+                ("calendar values", calendar),
+                ("calendar values of the reverted policy", calendar),
+                ("opportunity law", opportunity_work),
+            ]);
+        }
+        let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
+        eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
+        // The candidates within their own stage. Past it, or past the
+        // solver's resources, the solve keeps what it can still value: with
+        // a source reference, the posts of its published policy (each still
+        // judged legal at its own state below), so that policy is evaluated
+        // under this cut's laws as before; without one, no post, and every
+        // state waits.
+        let candidates_end = plan.begin("candidates")?;
+        // An empty surface has nothing to enumerate and no share of time:
+        // it is enumerated on the solve's own budget. Otherwise the stage's
+        // work is a share of the same budget, charged back to it.
+        let enumerated = match candidates_end.filter(|_| surface > 0.0) {
+            Some(end) => {
+                let before = work.remaining();
+                let mut limited = ResourceLimitedWork::new(
+                    before, check_solver_resources, std::time::Instant::now(),
+                    end.saturating_duration_since(std::time::Instant::now()),
+                )?;
+                let enumerated = self.inventory_reference_candidates(surface_inputs.clone(), model, &mut limited);
+                match work.charge(before.saturating_sub(limited.remaining())) {
+                    Err(reason) if !crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                    _ => {}
+                }
+                enumerated
+            }
+            None => self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work),
+        };
+        let (candidates, surface_complete_by_side) = match enumerated {
+            Ok(enumerated) => enumerated,
+            Err(reason) if crate::control::inventory::solver_resource_exhausted(&reason) => {
+                // Only the source posts this cut would itself generate
+                // (final design §9: only legal generated candidates are
+                // compared), each still judged legal at its own state below.
+                let mut posts = Vec::new();
+                for quote in warm.as_ref().map_or(&[][..], |(policy, _)| &policy[..]).iter().flatten() {
+                    if crate::control::select::post_generated(&surface_inputs, model, quote.side, quote.price_ticks, quote.lots)? {
+                        posts.push((quote.side, quote.price_ticks, quote.lots));
+                    }
+                }
+                // The surface order: buys before sells, then price and size.
+                posts.sort_unstable_by_key(|&(side, price, lots)| (std::cmp::Reverse(side), price, lots));
+                posts.dedup();
+                eprintln!("inventory reference: candidates stopped ({reason}); {} posts of the source policy this cut generates kept", posts.len());
+                (posts.into_iter().map(|(side, price, lots)| crate::control::select::post_candidate(
+                    side, price, lots, inputs.next_order_id, inputs.next_command_id,
+                )).collect(), [false; 2])
+            }
+            Err(reason) => return Err(reason),
+        };
         eprintln!("inventory reference: {} candidates over {} states (quote surface complete by side {:?}), {} ms since solve start",
             candidates.len(), count, surface_complete_by_side, started.elapsed().as_millis());
         let (health, base_margin, base_worst_price) = account.funded_account.as_ref()
@@ -2865,99 +3020,6 @@ impl State {
         let buy_obligations = i128::from(account.reachable.1 / inputs.lot_atoms) - i128::from(inputs.inventory_lots);
         let sell_obligations = i128::from(inputs.inventory_lots) - i128::from(account.reachable.0 / inputs.lot_atoms);
         // One public review of this cut: every Wait law and every cycle.
-        let mut review = reference_review(&inputs, model, continuation, review_end_ns, &mut work)?;
-        // The queue service law of this review and its continuation, which
-        // value every reference cycle and are published for the live
-        // decision (#407 K6). The continuation covers the queue positions an
-        // order at the touch can have: the displayed lots of the best level
-        // of each side, or of the next one (the touch after it recedes), and
-        // the largest own order behind them. The largest own order is the
-        // largest the account can hold: the support and the exchange cap
-        // bound it only above the funded gross domain of this continuation.
-        // Without the law (no released removal law, no funded own order, or
-        // the solve's resources) no reference cycle has a continuation
-        // (final design §12: a missing base law is reported, not replaced):
-        // every state waits, and that reference and its values are still
-        // published with the reason.
-        let in_flight_seconds = model.execution.confirmation_latency.as_ref()
-            .map_or(0.0, |latency| latency.in_flight_seconds());
-        let lot = self.config.contract.units().lot;
-        let own_lots = model.support.maximum_order_lots
-            .min(self.config.contract.limits.max_quantity / lot)
-            .min(i64::from(continuation.maximum_gross_lots));
-        let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
-            .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
-        let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
-        // The others' displayed lots at each touch: the level the lots ahead
-        // of a position leave from (`QueueRemovalLaw::ahead_rate`).
-        let tick = self.config.contract.units().tick;
-        let others_at = |best: Option<(&i64, &i64)>, side: i8| best.map_or(0, |(price, quantity)| {
-            let own: i64 = self.execution.orders.values()
-                .filter(|order| order.resting && order.side == side && order.price_ticks.checked_mul(tick) == Some(*price))
-                .map(|order| order.remaining_lots).sum();
-            (*quantity / lot - own).max(0)
-        });
-        let level_lots = [others_at(self.book.asks.iter().next(), -1), others_at(self.book.bids.iter().next_back(), 1)];
-        // The time plan of the rest of the solve (`SolvePlan`), from here to
-        // the solve's deadline: the candidates and the review, done above,
-        // give the sizes its estimates are made of. Each estimate is the work
-        // the stage charges, in the solver's own units:
-        // - the queue continuation: every position to its limits at the work
-        //   of one position (`queue_continuation_work`);
-        // - the Wait laws: one pass over the review's rows per state;
-        // - the scan: per quote, the rows and the continuation of each lot;
-        // - the improvement: per state and quote a legality search and a
-        //   cycle law over its fills, for the improving round and the round
-        //   that finds no state improving (a policy iteration has both);
-        // - the materialization: one scan of one quote per state;
-        // - each calendar evaluation: per segment between settlements (the
-        //   recursion restarts at each), one uniformized step per state of
-        //   the lattice (the walk crosses it before the range of δ can
-        //   contract), each over a state's successors (its fills);
-        // - the opportunity law: band solves of the fills' width.
-        let rows = review.row_count() as f64;
-        let posts = reference_posts.len() as f64;
-        let states = count as f64;
-        let fills = own_lots.max(1) as f64;
-        let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|_| review.queue_continuation_work(in_flight_seconds, position_limits)).unwrap_or(0.0);
-        let segments = (settlement.funding.len() + 1) as f64;
-        let calendar = segments * states * states * (fills + 1.0);
-        // The source reference this solve starts from (#407 K5, 后台最小估值):
-        // its published policy and choices, on the same lattice. With it the
-        // published policy is first evaluated under this cut's laws (each
-        // published quote and its runner-up valued at its own state) and
-        // kept; improvement, when asked, then starts from that policy and
-        // replaces it only with a higher value at the current inventory.
-        let warm = source.and_then(|source| match &source.approximation {
-            ContinuationApproximation::LocalReview { policy, choices, .. }
-                if source.inventory_boundary.terminal.iter().map(|state| state.lots).eq(lattice.clone())
-                    && policy.len() == count && choices.len() == count => Some((policy.clone(), choices.clone())),
-            _ => None,
-        });
-        let improve = improve || warm.is_none();
-        let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
-        let mut stages = vec![("queue continuation", queue_work), ("waiting laws", states * rows)];
-        if warm.is_some() {
-            stages.extend([
-                ("evaluation", 2.0 * states * (rows + fills)),
-                ("evaluation calendar values", calendar),
-                ("evaluation calendar values of the reverted policy", calendar),
-                ("evaluation opportunity law", opportunity_work),
-            ]);
-        }
-        if improve {
-            stages.extend([
-                ("quote scan", posts * (rows + fills)),
-                ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
-                ("materialization", 2.0 * states * (rows + fills)),
-                ("calendar values", calendar),
-                ("calendar values of the reverted policy", calendar),
-                ("opportunity law", opportunity_work),
-            ]);
-        }
-        let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
-        eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
         let queue_end = plan.begin("queue continuation")?;
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
@@ -3092,6 +3154,7 @@ impl State {
                 )
             };
         let horizon = continuation.maximum_remaining_seconds;
+        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds()).unwrap_or(0.0);
         // The evaluation of the source policy, kept whatever improvement does.
         // When improvement is asked, an evaluation without a result does not
         // stop it: improvement then starts from the source policy itself (and
@@ -3099,7 +3162,7 @@ impl State {
         // a legal evaluable policy"), and the reason is reported.
         let evaluated = match &warm {
             Some((policy_geometry, choices)) => match policy.clone().improve_reference_smdp(
-                horizon, remaining, constraints, &mut plan, &mut work, &mut scan, &mut legal,
+                horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal,
                 Some(&WarmStart { policy: policy_geometry, choices }), false,
             ) {
                 Ok(evaluated) => Ok(evaluated),
@@ -3121,7 +3184,7 @@ impl State {
                     _ => warm.as_ref().map(|(policy_geometry, choices)| WarmStart { policy: policy_geometry, choices }),
                 };
                 let improved = policy.improve_reference_smdp(
-                    horizon, remaining, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
+                    horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
                 );
                 drop(start);
                 let mut chosen = match (evaluated, improved) {

@@ -310,7 +310,8 @@ pub struct InventoryValues {
     lots: Vec<i64>,
     nodes: Vec<f64>,
     /// Point value scores at the nodes, after any settlement there; the
-    /// node at t = 0 is the point score of the terminal disposal.
+    /// node at t = 0 is the point score of the terminal disposal plus a
+    /// settlement at the operating end itself (`settlements[0]`).
     scores: Vec<Vec<f64>>,
     /// Per segment between adjacent nodes, the bound on every state's value
     /// beyond the hull of its two node scores inside it: the numerical error
@@ -497,11 +498,24 @@ impl InventoryValues {
             }
         }
         if first == 0.0 {
+            // The operating end's own settlements, summed in the order the
+            // recursion sums them.
+            let mut at_end = 0.0;
+            for cash in boundary.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
+                at_end += cash.point_cash_per_long_lot.ok_or("published inventory values lack a settlement's point cash")?;
+            }
+            if self.settlements[0] != at_end {
+                return Err("published inventory values misstate the operating end's settlement".into());
+            }
             for (&lots, &score) in self.lots.iter().zip(&self.scores[0]) {
                 let index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
                     .map_err(|_| "published inventory exceeds authorized terminal disposal domain")?;
-                // The node at t = 0 is the point law's terminal disposal.
-                if boundary.terminal[index].point.as_ref().and_then(|point| point_score(constraints, point)) != Some(score) {
+                // The node at t = 0 is the point law's terminal disposal and
+                // a settlement at the operating end itself.
+                let settled = self.settlements[0] * lots as f64;
+                if boundary.terminal[index].point.as_ref().and_then(|point| point_score(constraints, point))
+                    .map(|disposal| disposal + settled) != Some(score)
+                {
                     return Err("published inventory changes the point terminal disposal".into());
                 }
             }
@@ -603,10 +617,16 @@ impl InventoryValues {
         let mut steps = Vec::with_capacity(width.saturating_sub(1));
         for pair in 0..width.saturating_sub(1) {
             let difference = |node: usize| scores[(node - first) * width + pair + 1] - scores[(node - first) * width + pair];
-            let chord = (first + 1..last).map(|node| {
+            let chord_at = |node: usize, value: f64| {
                 let share = (self.nodes[node] - self.nodes[first]) / (self.nodes[last] - self.nodes[first]);
-                (difference(node) - difference(first) - share * (difference(last) - difference(first))).abs()
-            }).fold(0.0, f64::max);
+                (value - difference(first) - share * (difference(last) - difference(first))).abs()
+            };
+            // At a settlement node inside the window the difference also
+            // takes its left limit (`PointValueStrip::value`): the node's
+            // value less one lot's settlement cash. Both are sampled.
+            let chord = (first + 1..=last).filter(|&node| node < last || self.settlements[node] != 0.0)
+                .map(|node| chord_at(node, difference(node)).max(chord_at(node, difference(node) - self.settlements[node])))
+                .fold(0.0, f64::max);
             // Each state's own sojourn bound |T|: the two states of a pair
             // may hold different actions (a Wait and a quote), whose
             // durations the exponential law misstates differently, so
@@ -1135,16 +1155,21 @@ impl InventoryPolicy {
         let settle = |cash: &InventoryFunding| -> Result<f64> {
             cash.point_cash_per_long_lot.ok_or_else(|| "Unknown: a Funding settlement's cash has no point law".into())
         };
+        // A settlement at the operating end itself is paid on the inventory
+        // held there: the t = 0 node carries it like every settlement node
+        // (its score includes the cash, `settlements` records it).
+        let mut at_end = 0.0;
         for cash in self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
-            let per_lot = settle(cash)?;
-            for (value, lots) in value.iter_mut().zip(&lots) {
-                *value += per_lot * lots;
-            }
+            at_end += settle(cash)?;
+        }
+        // One addition per state, as `InventoryValues::validate` checks it.
+        for (value, lots) in value.iter_mut().zip(&lots) {
+            *value += at_end * lots;
         }
         let mut nodes = vec![0.0];
         let mut transient = vec![vec![0.0; count]];
-        let mut settlements = vec![0.0];
-        let mut scores = vec![disposal];
+        let mut settlements = vec![at_end];
+        let mut scores = vec![value.clone()];
         let mut errors: Vec<f64> = Vec::with_capacity(targets.len());
         // Publish `value` at `time`; `error` bounds every state's V beyond
         // the hull of the two node values inside the segment that ends here.
@@ -1481,6 +1506,7 @@ impl InventoryPolicy {
         mut self,
         horizon: f64,
         remaining: Interval,
+        read_window: f64,
         constraints: &OperatingConstraints,
         plan: &mut SolvePlan,
         work: &mut dyn SolverWork,
@@ -1561,7 +1587,10 @@ impl InventoryPolicy {
         let mut runner_laws: Vec<Option<(Option<QuoteGeometry>, ReviewLaw, bool)>> = vec![None; count];
         let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
         let mut materialization_by_budget = false;
-        let mut window = waits.iter().map(|wait| wait.seconds).fold(0.0, f64::max);
+        // The live decision's reads below its clock: the published queue
+        // law's window (`QueueServiceLaw::read_window_seconds`) whatever
+        // quotes the policy holds, and at least a Wait's review.
+        let mut window = waits.iter().map(|wait| wait.seconds).fold(read_window, f64::max);
         let mut improved_gain = None;
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
