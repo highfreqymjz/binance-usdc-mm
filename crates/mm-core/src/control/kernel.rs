@@ -1516,6 +1516,9 @@ fn queue_continuation(
         let mut closed = vec![false; nodes + 1];
         // (T, I, |I|) of each serving measure at the current position.
         let mut tails = vec![[0.0_f64; 3]; serving.len()];
+        // The calendar nodes' gathered weights (reused at every node and x).
+        let (mut direct, mut ending_at, mut through, mut leaving): (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let amplification = stay / terminal;
         let mut x: i64 = 0;
         loop {
@@ -1572,11 +1575,23 @@ fn queue_continuation(
             // each serving measure: charged here at that width, with the
             // mixtures' own storage.
             let reads: usize = whole_groups.iter().chain(window_groups.iter().flatten())
-                .chain(calendar_nodes.iter().flat_map(|node| node.groups.iter()))
                 .map(|group| mixes.get(group.time_index).map_or(0, Vec::len)).sum();
+            // A calendar node gathers its groups' weights by position and node
+            // first (each weight a few additions), then reads each position
+            // and node once: its span of positions × the nodes up to it.
+            let node_low: Vec<i64> = calendar_nodes.iter().map(|node| node.groups.iter()
+                .filter_map(|group| mixes.get(group.time_index).and_then(|mix| mix.iter().map(|&(y, _)| y).min()))
+                .min().unwrap_or(x)).collect();
+            let gathered: usize = calendar_nodes.iter().flat_map(|node| node.groups.iter())
+                .map(|group| mixes.get(group.time_index).map_or(0, Vec::len)).sum::<usize>()
+                .saturating_mul(12 * serving.len() + 6);
+            let evaluated: usize = node_low.iter().enumerate()
+                .map(|(index, &low)| ((x - low + 1) as usize).saturating_mul(index + 2).saturating_mul(12 * serving.len() + 12)).sum();
             let admitted = mixed
-                .and_then(|()| work.charge(reads.saturating_mul(per_read)))
-                .and_then(|()| reserve_solver_items::<(i64, f64)>(work, mixes.iter().map(Vec::len).sum()));
+                .and_then(|()| work.charge(reads.saturating_mul(per_read).saturating_add(gathered).saturating_add(evaluated)))
+                .and_then(|()| reserve_solver_items::<(i64, f64)>(work, mixes.iter().map(Vec::len).sum()))
+                .and_then(|()| reserve_solver_items::<[f64; 3]>(work, node_low.iter().map(|&low| (x - low + 1) as usize).max().unwrap_or(0)
+                    .saturating_mul(months + 1).saturating_mul(2 * serving.len() + 1)));
             match admitted {
                 Ok(()) => {}
                 Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
@@ -1806,6 +1821,7 @@ fn queue_continuation(
             let calendar_at = |at: usize, h: usize, y: i64| -> [f64; 12] {
                 if y == x { convolved_calendar[at][h] } else { calendar_history[(y - 1) as usize][at][h] }
             };
+            let m = serving.len();
             for g in 1..=months {
                 let index = |kind: usize| base + CALENDAR * (g - 1) + kind;
                 if calendar_closed[g] {
@@ -1819,74 +1835,108 @@ fn queue_continuation(
                 let mut sum = [0.0_f64; CALENDAR];
                 sum[CAL_REST] = node.later * v;
                 let (mut own_mass, mut own_change, mut own_abs) = (0.0, 0.0, 0.0);
+                // The node's weights by position y ∈ [low, x] (index i) and
+                // node h: the serving trades' direct reach and their reads of
+                // node h's convolutions, the ending trades, and the rows that
+                // leave the lot read at node h. An exact regrouping of the
+                // node's sums over its groups and their removal mixtures.
+                let low = node_low[g - 1];
+                let span = (x - low + 1) as usize;
+                direct.clear();
+                direct.resize(span * m, [0.0; 3]);
+                ending_at.clear();
+                ending_at.resize(span * m, [0.0; 3]);
+                through.clear();
+                through.resize((g + 1) * span * m, [0.0; 3]);
+                leaving.clear();
+                leaving.resize((g + 1) * span, [0.0; 3]);
+                let add = |into: &mut [f64; 3], weight: f64, from: [f64; 3]| {
+                    for (to, value) in into.iter_mut().zip(from) {
+                        *to += weight * value;
+                    }
+                };
                 for group in &node.groups {
                     sum[CAL_IMPROVE] += group.improve;
                     sum[CAL_RECEDE] += group.recede;
                     sum[CAL_RECEDE_MARK] += group.recede_mark;
                     sum[CAL_ABS_RECEDE_MARK] += group.recede_abs;
                     sum[CAL_REST] += group.mass * group.time;
+                    let leave = [group.leave.0, group.leave.1, group.leave.2];
                     for &(y, weight) in &mixes[group.time_index] {
-                        for (at, &measure) in serving.iter().enumerate() {
-                            let [tail, tail_mark, tail_abs] = tails_at(at, measure, y);
-                            let [ended_mass, ended_carried, ended_abs] = group.ending[at];
-                            if ended_mass != 0.0 {
-                                // Filled by the trade, or ended unfilled by its touch change.
-                                let (mass, carried, carried_abs) = (weight * ended_mass, weight * ended_carried, weight * ended_abs);
-                                sum[CAL_FILL] += mass * tail;
-                                sum[CAL_MARK] += mass * tail_mark + carried * tail;
-                                sum[CAL_ABS_MARK] += mass * tail_abs + carried_abs * tail;
-                                sum[CAL_RECEDE] += mass * (1.0 - tail);
-                                sum[CAL_RECEDE_MARK] += mass * (impacts[measure].tail(0) - tail_mark) + carried * (1.0 - tail);
-                                sum[CAL_ABS_RECEDE_MARK] += mass * (abs_impacts[measure].tail(0) - tail_abs) + carried_abs * (1.0 - tail);
-                            }
-                            let [served, carried, carried_abs] = group.serve[at];
-                            if served == 0.0 {
-                                continue;
-                            }
-                            let (mass, carried, carried_abs) = (weight * served, weight * carried, weight * carried_abs);
-                            sum[CAL_FILL] += mass * tail;
-                            sum[CAL_MARK] += mass * tail_mark + carried * tail;
-                            sum[CAL_ABS_MARK] += mass * tail_abs + carried_abs * tail;
-                            for (h, share) in group.split {
-                                if h == 0 || share == 0.0 {
-                                    continue;
-                                }
-                                let c = calendar_at(at, h, y);
-                                let (mass, carried, carried_abs) = (share * mass, share * carried, share * carried_abs);
-                                sum[CAL_FILL] += mass * c[0];
-                                sum[CAL_MARK] += mass * (c[1] + c[2]) + carried * c[0];
-                                sum[CAL_ABS_MARK] += mass * (c[8] + c[9]) + carried_abs * c[0];
-                                sum[CAL_REST] += mass * c[3];
-                                sum[CAL_IMPROVE] += mass * c[4];
-                                sum[CAL_RECEDE] += mass * c[5];
-                                sum[CAL_RECEDE_MARK] += mass * (c[6] + c[7]) + carried * c[5];
-                                sum[CAL_ABS_RECEDE_MARK] += mass * (c[10] + c[11]) + carried_abs * c[5];
-                            }
+                        let i = (y - low) as usize;
+                        for at in 0..m {
+                            add(&mut direct[i * m + at], weight, group.serve[at]);
+                            add(&mut ending_at[i * m + at], weight, group.ending[at]);
                         }
                         for (h, share) in group.split {
-                            let (mass, change, change_abs) = (weight * share * group.leave.0, weight * share * group.leave.1, weight * share * group.leave.2);
-                            if h == 0 || mass == 0.0 {
+                            if h == 0 || share == 0.0 {
                                 continue;
                             }
-                            if h == g && y == x {
-                                own_mass += mass;
-                                own_change += change;
-                                own_abs += change_abs;
-                                continue;
+                            for at in 0..m {
+                                add(&mut through[(h * span + i) * m + at], weight * share, group.serve[at]);
                             }
-                            let mut earlier = [0.0_f64; CALENDAR];
-                            for (kind, value) in earlier.iter_mut().enumerate() {
-                                *value = held(&values, base + CALENDAR * (h - 1) + kind, y)?;
-                            }
-                            sum[CAL_FILL] += mass * earlier[CAL_FILL];
-                            sum[CAL_MARK] += mass * earlier[CAL_MARK] + change * earlier[CAL_FILL];
-                            sum[CAL_ABS_MARK] += mass * earlier[CAL_ABS_MARK] + change_abs * earlier[CAL_FILL];
-                            sum[CAL_REST] += mass * earlier[CAL_REST];
-                            sum[CAL_IMPROVE] += mass * earlier[CAL_IMPROVE];
-                            sum[CAL_RECEDE] += mass * earlier[CAL_RECEDE];
-                            sum[CAL_RECEDE_MARK] += mass * earlier[CAL_RECEDE_MARK] + change * earlier[CAL_RECEDE];
-                            sum[CAL_ABS_RECEDE_MARK] += mass * earlier[CAL_ABS_RECEDE_MARK] + change_abs * earlier[CAL_RECEDE];
+                            add(&mut leaving[h * span + i], weight * share, leave);
                         }
+                    }
+                }
+                for i in 0..span {
+                    let y = low + i as i64;
+                    for (at, &measure) in serving.iter().enumerate() {
+                        let [mass, carried, carried_abs] = ending_at[i * m + at];
+                        let [served, served_carried, served_abs] = direct[i * m + at];
+                        if mass == 0.0 && served == 0.0 {
+                            continue;
+                        }
+                        let [tail, tail_mark, tail_abs] = tails_at(at, measure, y);
+                        // Filled by the trade, or ended unfilled by its touch change.
+                        sum[CAL_FILL] += (mass + served) * tail;
+                        sum[CAL_MARK] += (mass + served) * tail_mark + (carried + served_carried) * tail;
+                        sum[CAL_ABS_MARK] += (mass + served) * tail_abs + (carried_abs + served_abs) * tail;
+                        sum[CAL_RECEDE] += mass * (1.0 - tail);
+                        sum[CAL_RECEDE_MARK] += mass * (impacts[measure].tail(0) - tail_mark) + carried * (1.0 - tail);
+                        sum[CAL_ABS_RECEDE_MARK] += mass * (abs_impacts[measure].tail(0) - tail_abs) + carried_abs * (1.0 - tail);
+                    }
+                }
+                for h in 1..=g {
+                    for i in 0..span {
+                        let y = low + i as i64;
+                        for at in 0..m {
+                            let [mass, carried, carried_abs] = through[(h * span + i) * m + at];
+                            if mass == 0.0 {
+                                continue;
+                            }
+                            let c = calendar_at(at, h, y);
+                            sum[CAL_FILL] += mass * c[0];
+                            sum[CAL_MARK] += mass * (c[1] + c[2]) + carried * c[0];
+                            sum[CAL_ABS_MARK] += mass * (c[8] + c[9]) + carried_abs * c[0];
+                            sum[CAL_REST] += mass * c[3];
+                            sum[CAL_IMPROVE] += mass * c[4];
+                            sum[CAL_RECEDE] += mass * c[5];
+                            sum[CAL_RECEDE_MARK] += mass * (c[6] + c[7]) + carried * c[5];
+                            sum[CAL_ABS_RECEDE_MARK] += mass * (c[10] + c[11]) + carried_abs * c[5];
+                        }
+                        let [mass, change, change_abs] = leaving[h * span + i];
+                        if mass == 0.0 {
+                            continue;
+                        }
+                        if h == g && y == x {
+                            own_mass += mass;
+                            own_change += change;
+                            own_abs += change_abs;
+                            continue;
+                        }
+                        let mut earlier = [0.0_f64; CALENDAR];
+                        for (kind, value) in earlier.iter_mut().enumerate() {
+                            *value = held(&values, base + CALENDAR * (h - 1) + kind, y)?;
+                        }
+                        sum[CAL_FILL] += mass * earlier[CAL_FILL];
+                        sum[CAL_MARK] += mass * earlier[CAL_MARK] + change * earlier[CAL_FILL];
+                        sum[CAL_ABS_MARK] += mass * earlier[CAL_ABS_MARK] + change_abs * earlier[CAL_FILL];
+                        sum[CAL_REST] += mass * earlier[CAL_REST];
+                        sum[CAL_IMPROVE] += mass * earlier[CAL_IMPROVE];
+                        sum[CAL_RECEDE] += mass * earlier[CAL_RECEDE];
+                        sum[CAL_RECEDE_MARK] += mass * earlier[CAL_RECEDE_MARK] + change * earlier[CAL_RECEDE];
+                        sum[CAL_ABS_RECEDE_MARK] += mass * earlier[CAL_ABS_RECEDE_MARK] + change_abs * earlier[CAL_RECEDE];
                     }
                 }
                 let own = 1.0 - own_mass;
