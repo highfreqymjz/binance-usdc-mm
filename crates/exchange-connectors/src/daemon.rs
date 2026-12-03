@@ -30,23 +30,41 @@ type Handed = std::result::Result<stream::Record, (bool, String)>;
 /// bounded on its own, so a full public queue never refuses a private
 /// record; each keeps its stream's order (one worker per queue). The record
 /// taken next is the earlier received of the two queue heads, the private
-/// one on a tie. A worker's end comes after all its records and is taken
-/// once the other head, if any, has been taken.
+/// one on a tie. With one head only, a frame the other worker has stamped
+/// earlier but not yet handed over (`stream::Options::inflight`) is waited
+/// for: it is the next record of that queue. A worker's end is ordered at
+/// the moment it was taken off its queue.
 struct Ingress {
     /// [public, private].
     queues: [mpsc::Receiver<Handed>; 2],
-    /// Each queue's head, taken off the queue but not yet handed out.
-    heads: [Option<Handed>; 2],
+    /// Each queue's head, taken off the queue but not yet handed out, with
+    /// its place in the receive order.
+    heads: [Option<(Handed, u64)>; 2],
     /// Queues whose worker is gone and which are empty.
     closed: [bool; 2],
+    /// Receive stamps of the frames each worker has read and not yet handed
+    /// over (0: none), [public, private].
+    inflight: [Arc<std::sync::atomic::AtomicU64>; 2],
+    /// The stream workers' clock: `base_ns` plus the time since `origin`.
+    origin: Instant,
+    base_ns: u64,
 }
 
 impl Ingress {
-    fn new(public: mpsc::Receiver<Handed>, private: mpsc::Receiver<Handed>) -> Self {
+    fn new(
+        public: mpsc::Receiver<Handed>,
+        private: mpsc::Receiver<Handed>,
+        inflight: [Arc<std::sync::atomic::AtomicU64>; 2],
+        origin: Instant,
+        base_ns: u64,
+    ) -> Self {
         Self {
             queues: [public, private],
             heads: [None, None],
             closed: [false, false],
+            inflight,
+            origin,
+            base_ns,
         }
     }
 
@@ -54,37 +72,56 @@ impl Ingress {
     fn fill(&mut self, side: usize) {
         if self.heads[side].is_none() && !self.closed[side] {
             match self.queues[side].try_recv() {
-                Ok(handed) => self.heads[side] = Some(handed),
+                Ok(handed) => {
+                    let order = match &handed {
+                        Ok(record) => record.receive_ns,
+                        Err(_) => self.base_ns.saturating_add(
+                            u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        ),
+                    };
+                    self.heads[side] = Some((handed, order));
+                }
                 Err(mpsc::TryRecvError::Disconnected) => self.closed[side] = true,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
 
-    /// The receive order of a held head; a worker's end is after anything.
-    fn order(head: &Option<Handed>) -> Option<u64> {
-        head.as_ref()
-            .map(|handed| handed.as_ref().map_or(u64::MAX, |record| record.receive_ns))
-    }
-
-    /// The side whose held head is taken next, with private winning a tie.
+    /// The side whose held head is taken next, with private winning a tie,
+    /// among the heads already held.
     fn first(&self) -> Option<usize> {
-        match (Self::order(&self.heads[0]), Self::order(&self.heads[1])) {
-            (Some(public), Some(private)) => Some(if public < private { 0 } else { 1 }),
+        match (&self.heads[0], &self.heads[1]) {
+            (Some((_, public)), Some((_, private))) => Some(if public < private { 0 } else { 1 }),
             (Some(_), None) => Some(0),
             (None, Some(_)) => Some(1),
             (None, None) => None,
         }
     }
 
-    /// Whether anything is queued: Disconnected once both workers are gone
-    /// and nothing of theirs is left.
-    fn poll(&mut self) -> std::result::Result<(), mpsc::TryRecvError> {
+    /// The side whose head is taken next, if it may be taken now. The other
+    /// worker's stamp is read before its queue is: a frame stamped before
+    /// that read is either queued by then or still stamped, and one stamped
+    /// after it was received after the held head.
+    fn ready(&mut self) -> Option<usize> {
+        let stamps = [0, 1].map(|side| self.inflight[side].load(Ordering::SeqCst));
         self.fill(0);
         self.fill(1);
-        if self.first().is_some() {
+        let side = self.first()?;
+        let other = 1 - side;
+        let order = self.heads[side].as_ref().map_or(0, |(_, order)| *order);
+        let waiting = self.heads[other].is_none()
+            && !self.closed[other]
+            && stamps[other] != 0
+            && stamps[other] < order;
+        (!waiting).then_some(side)
+    }
+
+    /// Whether a record may be taken now: Disconnected once both workers are
+    /// gone and nothing of theirs is left.
+    fn poll(&mut self) -> std::result::Result<(), mpsc::TryRecvError> {
+        if self.ready().is_some() {
             Ok(())
-        } else if self.closed == [true, true] {
+        } else if self.closed == [true, true] && self.first().is_none() {
             Err(mpsc::TryRecvError::Disconnected)
         } else {
             Err(mpsc::TryRecvError::Empty)
@@ -95,7 +132,7 @@ impl Ingress {
     fn next(&mut self) -> std::result::Result<Handed, mpsc::TryRecvError> {
         self.poll()?;
         let side = self.first().ok_or(mpsc::TryRecvError::Empty)?;
-        self.heads[side].take().ok_or(mpsc::TryRecvError::Empty)
+        self.heads[side].take().map(|(handed, _)| handed).ok_or(mpsc::TryRecvError::Empty)
     }
 
     /// Whether anything of the public stream is still queued.
@@ -104,15 +141,19 @@ impl Ingress {
         self.heads[0].is_some()
     }
 
-    /// Receipt time of the record taken next among the heads already held,
-    /// without taking anything off the queues; a worker's end counts as
-    /// received now.
-    fn held_receive_ns(&self) -> Option<Option<u64>> {
-        self.first().map(|side| {
-            self.heads[side]
-                .as_ref()
-                .and_then(|handed| handed.as_ref().ok().map(|record| record.receive_ns))
-        })
+    /// Whether any record is held or queued, whether or not it may be
+    /// taken yet.
+    fn queued(&mut self) -> bool {
+        self.fill(0);
+        self.fill(1);
+        self.first().is_some()
+    }
+
+    /// Place in the receive order of the record taken next among the heads
+    /// already held, without taking anything off the queues.
+    fn held_receive_ns(&self) -> Option<u64> {
+        self.first()
+            .and_then(|side| self.heads[side].as_ref().map(|(_, order)| *order))
     }
 }
 
@@ -452,7 +493,7 @@ pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
     REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL * 1_000_000;
 /// With execution, the longest account health lifetime
 /// (`execution.recovery.health_ttl_ms`).
-pub const MAXIMUM_EXECUTION_DELIVERY_MS: u64 = 5_000;
+pub const MAXIMUM_EXECUTION_HEALTH_TTL_MS: u64 = 5_000;
 /// Market freshness of a service that can hold orders: account health's
 /// lifetime is bounded, and a released model's market age is bounded.
 /// Deadman renewals, one per `renewal_interval_ms` whether confirmed or
@@ -492,11 +533,11 @@ pub fn validate_execution_freshness(
     execution: &crate::driver::Config,
     maximum_market_age_ns: Option<u64>,
 ) -> Result<()> {
-    let delivery = execution.recovery.health_ttl_ms;
-    if delivery > MAXIMUM_EXECUTION_DELIVERY_MS {
+    let health_ttl_ms = execution.recovery.health_ttl_ms;
+    if health_ttl_ms > MAXIMUM_EXECUTION_HEALTH_TTL_MS {
         return Err(format!(
-            "execution.recovery.health_ttl_ms ({delivery}) exceeds \
-             {MAXIMUM_EXECUTION_DELIVERY_MS} ms: it bounds how long account health \
+            "execution.recovery.health_ttl_ms ({health_ttl_ms}) exceeds \
+             {MAXIMUM_EXECUTION_HEALTH_TTL_MS} ms: it bounds how long account health \
              stays valid"
         ));
     }
@@ -1390,7 +1431,13 @@ pub(crate) fn run_stoppable(
     // private record; the two are taken in receive order (`Ingress`).
     let (tx_public, rx_public) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
     let (tx_private, rx_private) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
-    let mut ingress = Ingress::new(rx_public, rx_private);
+    // Receive stamps read by the public and private stream workers and not
+    // yet handed to this thread (see `stream::Options::inflight`).
+    let inflight = [
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    ];
+    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns);
     // What ends this thread's idle park (#409 K0): a queued stream record,
     // a finished decision, a durable order attempt, a venue response.
     let service_waker = crate::wake::Waker::current();
@@ -1415,12 +1462,6 @@ pub(crate) fn run_stoppable(
     // Immediate private pings requested by the account recovery.
     let private_ping = stream::PingNow::new();
     session.bind_private_ping(private_ping.clone());
-    // Receive stamps read by the public and private stream workers and not
-    // yet handed to this thread (see `stream::Options::inflight`).
-    let inflight = [
-        Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    ];
     // The contract the stream workers decode frames for.
     let stream_binding = Arc::new(config.binding.clone());
     for private in [false, true] {
@@ -2122,11 +2163,11 @@ pub(crate) fn run_stoppable(
             // applied first by the next turn, and its age is the backlog's. Reported
             // on every turn, before anything below can end the turn early.
             if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut) {
-                let _ = ingress.poll();
+                let _ = ingress.queued();
             }
             crate::model_lifecycle::background::event_turn(ingress.held_receive_ns().map(|queued| {
                 let now = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                queued.map_or(0, |receive_ns| now.saturating_sub(receive_ns))
+                now.saturating_sub(queued)
             }));
             // Only what takes or replaces the journal's files waits for a
             // turn without a flush in flight: beginning a checkpoint (its
@@ -2345,7 +2386,7 @@ pub(crate) fn run_stoppable(
                 // in flight but not yet seen: its stamp can precede `now`.
                 // The stamps were read first, so a frame is either still in
                 // flight there or already in the queue here.
-                if ingress.poll().is_err() && ceiling >= engine.state().clock_ns {
+                if !ingress.queued() && ceiling >= engine.state().clock_ns {
                     quiet = Some(ceiling);
                 }
             }
@@ -2503,7 +2544,7 @@ pub(crate) fn run_stoppable(
             if let Some(driver) = &mut driver {
                 driver.finish_mutation_turn();
             }
-            if drained == 0 && ingress.held_receive_ns().is_none() {
+            if drained == 0 && ingress.poll().is_err() {
                 // A bounded park avoids an idle spin while preserving
                 // deadline turns. A stream record, a finished decision, a
                 // durable attempt or a venue response ends it at once
@@ -2779,8 +2820,9 @@ fn report_input_fault(
 /// subscription cannot make the service faster. The book is still stale at
 /// apply time, so the gate admits no risk on it. The backlog is bounded by the
 /// public ingress queue alone: when it is full the connection overloads and
-/// its gap is declared after its queued records; private facts are taken
-/// ahead of it from their own queue.
+/// its gap is declared after its queued records. Private facts have their
+/// own bounded queue, which a full public queue never blocks; both are taken
+/// in receive order.
 pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u64) -> bool {
     // Snapshot delivery and its first buffered delta are separate records.
     // Neither quoting nor declaring a broken connection is justified in between.
