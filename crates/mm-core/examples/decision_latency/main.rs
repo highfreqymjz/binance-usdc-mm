@@ -16,7 +16,7 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=N]
 //!
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
@@ -27,7 +27,9 @@
 //! minutes). Funding settles every 8 hours on the UTC grid with the venue
 //! forecast as the cold-start prior; `paired`: instead, every settlement
 //! up to T has a local prediction of ±0.01 % around the forecast from 30
-//! paired samples (an assumption: no live source yet). The clock proof
+//! paired samples (an assumption: no live source yet); `renewals=N`: N
+//! more solves after the first, each from the reference the last one
+//! published, as the Learner renews it. The clock proof
 //! lasts the Trader's 300 s check
 //! interval plus admission and timeout. Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
@@ -371,9 +373,27 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         valid_until_ns, solve_started, resource_pressure::check_solver_memory, None, true,
     )?;
     eprintln!("reference solve: {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
-    let certified = certified.ok_or("reference solve has no publication certificate")?;
+    let mut certified = certified.ok_or("reference solve has no publication certificate")?;
+    let mut values = values;
     if let ContinuationApproximation::LocalReview { solve, .. } = &certified.approximation {
         eprintln!("reference solve report: {}", serde_json::to_string(solve).map_err(|error| error.to_string())?);
+    }
+    // `renewals=N`: the Learner's renewals, each solve from the reference the
+    // last one published (its policy, choices and stage measures), at the
+    // same cut.
+    let renewals: usize = std::env::args().find_map(|word| word.strip_prefix("renewals=").and_then(|n| n.parse().ok())).unwrap_or(0);
+    for renewal in 1..=renewals {
+        let solve_started = std::time::Instant::now();
+        let (next, next_values) = state.solve_inventory_reference(
+            now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
+            valid_until_ns, solve_started, resource_pressure::check_solver_memory, Some(&certified), true,
+        )?;
+        eprintln!("renewal {renewal}: reference solve {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
+        certified = next.ok_or("renewal solve has no publication certificate")?;
+        values = next_values;
+        if let ContinuationApproximation::LocalReview { solve, .. } = &certified.approximation {
+            eprintln!("renewal {renewal} solve report: {}", serde_json::to_string(solve).map_err(|error| error.to_string())?);
+        }
     }
     Ok(ControlSnapshot {
         sha256_cache: Default::default(),
