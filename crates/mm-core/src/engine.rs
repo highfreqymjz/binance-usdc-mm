@@ -2836,6 +2836,7 @@ impl State {
             values_sha256: fingerprint(&values)?,
             queue_law,
             opportunities: std::sync::Arc::new(opportunities),
+            policy: policy.geometry().into(),
         };
         certified.validate()?;
         Ok((Some(certified), values))

@@ -137,6 +137,10 @@ pub enum ContinuationApproximation {
         /// The law of future economic command opportunities under the
         /// published reference policy: λ and A of the request-quota value.
         opportunities: std::sync::Arc<super::inventory::OpportunityLaw>,
+        /// The published reference policy as action geometry, one entry per
+        /// state of the terminal lattice (None: Wait): what a later solve
+        /// evaluates under its own laws or starts its improvement from.
+        policy: std::sync::Arc<[Option<super::inventory::QuoteGeometry>]>,
     },
     /// Short-term evidence used by a solve or by a transport with a validated
     /// source value. This cannot qualify as the source of a publication.
@@ -212,9 +216,14 @@ impl LocalContinuation {
         match &self.approximation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
-            ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities } => {
+            ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, policy } => {
                 queue_law.validate()?;
                 opportunities.validate(self.inventory_boundary.terminal.len())?;
+                if policy.len() != self.inventory_boundary.terminal.len()
+                    || policy.iter().flatten().any(|quote| !matches!(quote.side, -1 | 1) || quote.price_ticks <= 0 || quote.lots <= 0)
+                {
+                    return Err("invalid published reference policy geometry".into());
+                }
                 if *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
                     || self.maximum_gross_lots == 0 || *inputs_sha256 != self.renewal_inputs_sha256()?
                     || [cut_sha256, valuation_inputs_sha256, values_sha256].iter().any(|hash| !is_sha256(hash))

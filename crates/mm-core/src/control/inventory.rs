@@ -157,6 +157,16 @@ pub struct InventoryState {
     pub(crate) reference_action: Option<ReferenceQuote>,
 }
 
+/// The geometry of a published reference quote: what a later solve can value
+/// again under new laws (it is a physical action, not a value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteGeometry {
+    pub side: i8,
+    pub price_ticks: i64,
+    pub lots: i64,
+}
+
 /// A reference quote: a new Post from a no-order inventory.
 /// Prices are expressed in venue ticks and quantity in exchange lots.
 #[derive(Debug, Clone, PartialEq)]
@@ -374,6 +384,13 @@ impl InventoryPolicy {
     /// The published reference quote of each inventory, in lattice order.
     pub fn reference_quotes(&self) -> impl Iterator<Item = Option<&ReferenceQuote>> + '_ {
         self.states.iter().map(|state| state.reference_action.as_ref())
+    }
+
+    /// The geometry of the published policy, in lattice order (None: Wait).
+    pub fn geometry(&self) -> Vec<Option<QuoteGeometry>> {
+        self.reference_quotes().map(|quote| quote.map(|quote| QuoteGeometry {
+            side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots,
+        })).collect()
     }
 }
 
@@ -945,6 +962,13 @@ impl InventoryPolicy {
     }
 
     /// Reference policy improvement and its published values (#407 K5/K6).
+    ///
+    /// Extension points (kept for the follow-up that evaluates a published
+    /// policy under new laws): the starting policy is chosen in one place
+    /// (`let mut policy: Vec<Option<usize>> = vec![None; count]`, Wait
+    /// everywhere), the improvement rounds in one loop, and the stop reason
+    /// is the one `stopped` value; the published geometry comes back through
+    /// `InventoryPolicy::geometry` and is carried in `LocalReview::policy`.
     ///
     /// States are inventories with no working order and no pending command.
     /// The actions of a state are Wait (one review) and each scanned quote's
