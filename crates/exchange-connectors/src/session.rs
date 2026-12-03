@@ -714,7 +714,7 @@ impl Session {
         let metadata_only = metadata_only(engine.state(), &frame)?;
         let trigger = frame.source.clone();
         let sequence = engine.apply(Event::EvidenceApplied {
-            frame: Box::new(frame),
+            frame: std::sync::Arc::new(frame),
             applied_ns: apply_ns,
             public_transport,
         })?;
@@ -1509,7 +1509,7 @@ impl Session {
             })?;
         let evidence_hash = crate::hash(format!("{source}:{sequence}:{now_ns}").as_bytes());
         let sequence = engine.apply(Event::EvidenceApplied {
-            frame: Box::new(Frame {
+            frame: std::sync::Arc::new(Frame {
                 epoch: if private {
                     self.private_epoch
                 } else {

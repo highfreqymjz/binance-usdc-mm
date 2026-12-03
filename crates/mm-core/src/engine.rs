@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 151;
+pub const STATE_VERSION: u32 = 155;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -583,7 +583,7 @@ impl TerminalSweepEvidence {
 /// the frame in its journal form it reads evidence records back
 /// (`JournaledEvidence`). One definition of the tags, fields and their
 /// serde attributes serves all three.
-pub type Event = EventOf<Arc<ControlSnapshot>, Arc<Model>, Arc<DecisionRecord>, Arc<str>, Box<crate::input::Frame>>;
+pub type Event = EventOf<Arc<ControlSnapshot>, Arc<Model>, Arc<DecisionRecord>, Arc<str>, Arc<crate::input::Frame>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EventOf<C, M, D, R, F> {
     FundingForecast(crate::facts::FundingForecast),
@@ -1048,6 +1048,29 @@ struct OwnDisplay {
     size: i128,
 }
 
+/// What the market covariates were last observed on (`State::refresh_market`):
+/// the installed law, the canonical depth inside coverage, the own displayed
+/// quantities, the reference imbalance and the public coverage. Equal inputs
+/// give equal covariates, so they are not recomputed.
+#[derive(Debug, Clone)]
+struct MarketInputs {
+    model: Arc<Model>,
+    book: crate::facts::Book,
+    own_displayed: Arc<BTreeMap<(i64, i64), i128>>,
+    reference_imbalance: Option<f64>,
+    gap: bool,
+}
+
+impl MarketInputs {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.model, &other.model)
+            && self.book.shares_queue_depth(&other.book)
+            && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
+            && self.reference_imbalance.map(f64::to_bits) == other.reference_imbalance.map(f64::to_bits)
+            && self.gap == other.gap
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct OwnDisplayedIndex {
     orders: imbl::OrdMap<u64, OwnDisplay>,
@@ -1207,6 +1230,8 @@ pub struct State {
     /// memory, covariates and coverage (`MarketState::apply`).
     #[serde(deserialize_with = "required_option")]
     pub market: Option<Arc<MarketState>>,
+    #[serde(skip)]
+    market_inputs: Option<MarketInputs>,
     /// The conditional execution belief over own orders (`ExecutionBelief::condition`).
     pub execution: ExecutionBelief,
     #[serde(skip)]
@@ -1659,6 +1684,7 @@ impl State {
             market: None,
             execution: ExecutionBelief::default(),
             execution_inputs: None,
+            market_inputs: None,
             control: None,
             model_cuts_verified: false,
             control_cuts_verified: false,
@@ -2641,17 +2667,13 @@ impl State {
         if !model.market.shares_memory_basis(&installed.market) {
             return Err("Unknown: candidate model needs a new market memory epoch".into());
         }
-        let mut market = self.market.as_deref().cloned().ok_or("Unknown: reference inventory lacks market state")?;
+        // The covariates are those of the committed facts (`refresh_market`).
+        let market = self.market.as_deref().ok_or("Unknown: reference inventory lacks market state")?;
         if let Some(reason) = &market.degraded {
             return Err(format!("Unknown: reference inventory lacks covered market memory: {reason}"));
         }
-        let own = self.own_displayed_index()?;
-        market.observe_book(
-            &model.market, &self.book, &own.totals,
-            self.reference_imbalance(now_ns, model.support.maximum_market_age_ns),
-        )?;
         let account = self.control_account_cut(now_ns)?;
-        let inputs = self.control_inputs_for_model(model, &market, now_ns, &account)?;
+        let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let lattice = self.inventory_lattice_from(
             now_ns, model.support.maximum_inventory_lots, continuation.maximum_gross_lots, account.reachable, account.margin(),
         )?;
@@ -3533,32 +3555,44 @@ impl State {
 
 
 
-    /// `MarketState::apply` at the committed facts of `now_ns`: decay the
-    /// memory, refresh the covariates from the canonical book without own
-    /// displayed quantity, and degrade on lost coverage. Trades excite the
-    /// memory where they are applied (`Event::PublicTrade`).
-    fn refresh_market(&mut self, now_ns: u64) -> Result<()> {
+    /// `MarketState::apply` at the committed facts: the covariates from the
+    /// canonical book without own displayed quantity, or the reason the
+    /// coordinates cannot support new risk. Recomputed only when one of its
+    /// inputs changed (`MarketInputs`). Trades excite the memory where they
+    /// are applied (`Event::PublicTrade`); its decay is analytic, so each
+    /// consumer advances a copy to its own clock and the state is not
+    /// decayed at every frame.
+    fn refresh_market(&mut self) -> Result<()> {
         let Some(model) = self.model.clone() else {
+            self.market_inputs = None;
             return Ok(());
         };
         if self.market.is_none() || self.model_unavailable.is_some() {
+            self.market_inputs = None;
             return Ok(());
         }
-        let gap = self.has_model_input_gap();
-        let book_invalid = self.book.invalid.is_some();
-        let own = self.own_displayed_index()?.totals.clone();
-        let reference = self.reference_imbalance(now_ns, model.support.maximum_market_age_ns);
+        let inputs = MarketInputs {
+            reference_imbalance: self.reference_imbalance(self.clock_ns, model.support.maximum_market_age_ns),
+            own_displayed: self.own_displayed_index()?.totals.clone(),
+            book: self.book.clone(),
+            gap: self.has_model_input_gap(),
+            model,
+        };
+        let market = self.market.as_ref().ok_or("market state missing")?;
+        if market.degraded.is_none()
+            && self.market_inputs.as_ref().is_some_and(|last| last.same(&inputs))
+        {
+            return Ok(());
+        }
         let market = Arc::make_mut(self.market.as_mut().ok_or("market state missing")?);
-        market.advance(&model.market, now_ns)?;
-        if book_invalid {
+        if inputs.book.invalid.is_some() {
             market.degrade("canonical book invalid");
-            return Ok(());
-        }
-        if gap {
+        } else if inputs.gap {
             market.degrade("identified public history gap");
-            return Ok(());
+        } else {
+            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, inputs.reference_imbalance)?;
         }
-        market.observe_book(&model.market, &self.book, &own, reference)?;
+        self.market_inputs = Some(inputs);
         Ok(())
     }
     /// `ExecutionBelief::condition` on the authoritative order and command
@@ -3699,20 +3733,6 @@ impl State {
             return Err("reference market ticker outside the model freshness".into());
         }
         let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
-        {
-            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
-            if now_ns.saturating_sub(last) > 60_000_000_000 {
-                LAST.store(now_ns, std::sync::atomic::Ordering::Relaxed);
-                let bound = model.market.memory_initialization_bound.as_ref();
-                eprintln!(
-                    "market memory: since {:?} age {:.3}s error {:?} bound {:?} formed [{:?},{:?}] beta {:?}",
-                    self.model_since_ns, self.model_since_ns.map_or(f64::NAN, |since| now_ns.saturating_sub(since) as f64 / 1e9),
-                    memory_error_by_decay, bound.map(|b| b.upper_by_decay.clone()),
-                    bound.map(|b| b.formed_from_ns), bound.map(|b| b.formed_through_ns), model.market.parameters.beta,
-                );
-            }
-        }
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
         let support = &model.support;
@@ -5993,9 +6013,18 @@ impl State {
         }
     }
 
-    /// One event and the state derived after every event (live commit and
-    /// journal replay alike, so a restart rebuilds the same state): the
-    /// latched margin first crossing and liquidation loss (final design §4.3, §6.5).
+    /// The single entry of a committed record (live commit and journal
+    /// replay alike, so a restart rebuilds the same state): the event's own
+    /// transitions, with every fact and nested event it carries, then the
+    /// state derived from the committed facts, once (final design §4 K0,
+    /// §16.3: each real event updates the state once).
+    fn apply_committed(&mut self, event: &Event) -> Result<()> {
+        self.apply_inner(event)?;
+        self.derive_committed()
+    }
+    /// One event's transitions, with the frames of its ledger rows. Nested
+    /// events of the same record enter here or at `apply_scoped`; neither
+    /// derives state (`derive_committed`).
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
         let (cash_rows, trade_rows) = match event {
             Event::Cash { .. } => (1, 0),
@@ -6021,8 +6050,12 @@ impl State {
         }
         Ok(())
     }
-    fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
-        self.apply_event_scoped(event, joint_frame)?;
+    /// The state derived from the committed facts after a whole record: the
+    /// latched margin first crossing and liquidation loss (final design
+    /// §4.3, §6.5), the execution belief over the authoritative order and
+    /// command facts (§6) and the market covariates (§5). Each follows its
+    /// own inputs and is recomputed only when they changed.
+    fn derive_committed(&mut self) -> Result<()> {
         if self.ledger.position != 0
             && let Some(h) = &self.health
         {
@@ -6100,7 +6133,7 @@ impl State {
         } else {
             self.execution_inputs = None;
         }
-        Ok(())
+        self.refresh_market()
     }
     fn invalidate_decision_inputs(&mut self) {
         self.execution_signature_cache.take();
@@ -6108,7 +6141,7 @@ impl State {
         self.working_transition_cut_cache.take();
     }
 
-    fn apply_event_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
+    fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::Restart | Event::AuthorizeHandback { .. }) {
             self.service_stop = None;
@@ -6485,7 +6518,6 @@ impl State {
                 self.market = Some(Arc::new(market));
                 self.model_since_ns = Some(*now_ns);
                 self.model_unavailable = None;
-                self.refresh_market(*now_ns)?;
             }
             Event::ModelUnavailable { reason, now_ns } => {
                 self.clock(*now_ns)?;
@@ -6561,12 +6593,13 @@ impl State {
                     .get(&frame.source)
                     .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
                 self.clock_ns = frame.receive_ns;
-                self.apply_scoped(&Event::EvidenceFrame(frame.clone()), false)?;
+                self.apply_scoped(&Event::EvidenceFrame(Arc::clone(frame)), false)?;
                 // The public market state follows the committed facts of this
                 // frame: trades excite the memory, depth refreshes the
                 // covariates, and lost coverage degrades it (final design §2).
-                if !repeated && self.model.is_some() {
-                    self.refresh_market(frame.receive_ns)?;
+                // The health below reads the covariates' coverage.
+                if !repeated {
+                    self.refresh_market()?;
                 }
                 self.clock_ns = *applied_ns;
                 // Replaces the per-frame HealthSystem record: a pure function
@@ -7082,7 +7115,6 @@ impl State {
                 self.model_since_ns = Some(formed_ns);
                 self.model_unavailable = None;
                 self.replacement_market = None;
-                self.refresh_market(*now_ns)?;
             }
             Event::InstallControl { snapshot, now_ns, cuts_verified } => {
                 self.clock(*now_ns)?;
@@ -8644,9 +8676,9 @@ impl Journaled {
     fn restore(self, state: Option<&State>) -> Result<Event> {
         match self {
             Self::Event(event) => Ok(event),
-            Self::Evidence(EventOf::EvidenceFrame(frame)) => Ok(Event::EvidenceFrame(Box::new(frame.restore(state)?))),
+            Self::Evidence(EventOf::EvidenceFrame(frame)) => Ok(Event::EvidenceFrame(Arc::new(frame.restore(state)?))),
             Self::Evidence(EventOf::EvidenceApplied { frame, applied_ns, public_transport }) => {
-                Ok(Event::EvidenceApplied { frame: Box::new(frame.restore(state)?), applied_ns, public_transport })
+                Ok(Event::EvidenceApplied { frame: Arc::new(frame.restore(state)?), applied_ns, public_transport })
             }
             Self::Evidence(_) => Err("evidence record holds another event".into()),
         }
@@ -9183,7 +9215,7 @@ impl Replay {
                     let projecting = state.operating_opening.is_some()
                         && state.operating_ledger.closing.is_none();
                     let owned_before = (projecting && observed_before.is_none()).then(|| state.clone());
-                    state.apply_inner(event)?;
+                    state.apply_committed(event)?;
                     if matches!(event, Event::Reconciliation(_)) {
                         state.bind_operating_boundary(record.sequence, record.frame_hash);
                     }
@@ -10059,7 +10091,7 @@ impl Engine {
         {
             return Err("decision belongs to a superseded ledger snapshot".into());
         }
-        next.apply_inner(&event)?;
+        next.apply_committed(&event)?;
         lap(2);
         let class = self.journal_class(&event);
         // The record is written straight from the event (#409 M0): no JSON
