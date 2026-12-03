@@ -2898,10 +2898,11 @@ impl State {
         //   cycle law over its fills, for the improving round and the round
         //   that finds no state improving (a policy iteration has both);
         // - the materialization: one scan of one quote per state;
-        // - each calendar evaluation: per segment between settlements (the
-        //   recursion restarts at each), one uniformized step per state of
-        //   the lattice (the walk crosses it before the range of δ can
-        //   contract), each over a state's successors (its fills);
+        // - each calendar evaluation (`calendar::calendar_values`): per
+        //   segment between settlements, the calendar times until every
+        //   cycle read has ended (about one per calendar node, past which
+        //   the segment settles on its affine line), and the read window's,
+        //   each over every state's node cells and fills;
         // - the opportunity law: band solves of the fills' width.
         let rows = review.row_count() as f64;
         // The quote surface the candidates visit, and the reference posts
@@ -2916,7 +2917,8 @@ impl State {
                 in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
             )).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
-        let calendar = segments * states * states * (fills + 1.0);
+        let nodes = calendar_seconds.len().max(1) as f64;
+        let calendar = (segments + 1.0) * nodes * states * nodes * (fills + 1.0);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
         // its published policy and choices, on the same lattice. With it the
         // published policy is first evaluated under this cut's laws (each
@@ -2931,9 +2933,13 @@ impl State {
         });
         let improve = improve || warm.is_none();
         let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
-        // The candidates come first: every later stage reads them. Then the
-        // stages of the solve's mode.
-        let mut stages = vec![("candidates", surface), ("queue continuation", queue_work), ("waiting laws", states * rows)];
+        // The candidates are not a share of the plan: every later stage reads
+        // them and they are a small O(prices × sizes) pass, so they take what
+        // they need within the solve's own deadline first, and the stages of
+        // the solve's mode share the time left. The scan and the improvement
+        // are estimated again from the posts actually kept.
+        let _ = surface;
+        let mut stages = vec![("queue continuation", queue_work), ("waiting laws", states * rows)];
         if warm.is_some() {
             stages.extend([
                 ("evaluation", 2.0 * states * (rows + fills)),
@@ -2954,32 +2960,14 @@ impl State {
         }
         let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
-        // The candidates within their own stage. Past it, or past the
-        // solver's resources, the solve keeps what it can still value: with
-        // a source reference, the posts of its published policy (each still
-        // judged legal at its own state below), so that policy is evaluated
-        // under this cut's laws as before; without one, no post, and every
-        // state waits.
-        let candidates_end = plan.begin("candidates")?;
-        // An empty surface has nothing to enumerate and no share of time:
-        // it is enumerated on the solve's own budget. Otherwise the stage's
-        // work is a share of the same budget, charged back to it.
-        let enumerated = match candidates_end.filter(|_| surface > 0.0) {
-            Some(end) => {
-                let before = work.remaining();
-                let mut limited = ResourceLimitedWork::new(
-                    before, check_solver_resources, std::time::Instant::now(),
-                    end.saturating_duration_since(std::time::Instant::now()),
-                )?;
-                let enumerated = self.inventory_reference_candidates(surface_inputs.clone(), model, &mut limited);
-                match work.charge(before.saturating_sub(limited.remaining())) {
-                    Err(reason) if !crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
-                    _ => {}
-                }
-                enumerated
-            }
-            None => self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work),
-        };
+        // The candidates, on the solve's own budget. Past its deadline or its
+        // resources the solve keeps what it can still value: with a source
+        // reference, the posts of its published policy (each still judged
+        // legal at its own state below), so that policy is evaluated under
+        // this cut's laws as before; without one, no post, and every state
+        // waits (reported: `ReferenceSolveReport::budget_stops`).
+        let enumerated = self.inventory_reference_candidates(surface_inputs.clone(), model, &mut work);
+        let candidates_by_budget = matches!(&enumerated, Err(reason) if crate::control::inventory::solver_resource_exhausted(reason));
         let (candidates, surface_complete_by_side) = match enumerated {
             Ok(enumerated) => enumerated,
             Err(reason) if crate::control::inventory::solver_resource_exhausted(&reason) => {
@@ -3013,6 +3001,12 @@ impl State {
         reference_posts.extend(candidates.iter().filter(|candidate| {
             matches!(candidate.kind, crate::control::select::CandidateKind::Post { .. })
         }));
+        // The scan and the improvement from the posts kept.
+        let kept = reference_posts.len() as f64;
+        if plan.plans("quote scan") {
+            plan.reestimate("quote scan", kept * (rows + fills))?;
+            plan.reestimate("policy improvement", 2.0 * states * kept * (kept.max(1.0).log2() + 1.0 + fills))?;
+        }
         // The surface emits buys before sells, then ascending prices and sizes.
         // Filtering keeps that order. Check it once before using binary searches.
         let post_key = |candidate: &crate::control::select::Candidate| match candidate.kind {
@@ -3049,6 +3043,7 @@ impl State {
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
         let queue_by_budget = queue_law.as_ref().is_ok_and(|law| law.continuation_ended_by_budget());
+        let calendar_by_budget = queue_law.as_ref().is_ok_and(|law| law.calendar_ended_by_budget());
         let (queue_law, queue_law_unavailable) = match queue_law {
             Ok(law) => (Some(law), None),
             Err(reason) => {
@@ -3237,6 +3232,12 @@ impl State {
         solve.queue_law_unavailable = queue_law_unavailable;
         if queue_by_budget {
             solve.budget_stops.insert(0, "queue continuation".into());
+        }
+        if calendar_by_budget {
+            solve.budget_stops.insert(0, "calendar nodes".into());
+        }
+        if candidates_by_budget {
+            solve.budget_stops.insert(0, "candidates".into());
         }
         eprintln!("inventory reference: improvement done at {} ms, {} of {} states quote, {solve:?}",
             started.elapsed().as_millis(), policy.reference_quotes().flatten().count(), count);

@@ -1700,6 +1700,22 @@ enum LiveCommand {
     Amend { order_id: u64, price: i64, total_lots: i64 },
 }
 
+/// A reference whose policy waits everywhere because a stage of its solve
+/// was stopped by its time or resources (`ReferenceSolveReport::budget_stops`)
+/// is not evidence that no quote has a positive advantage: the live decision
+/// is Unknown on it (the protective path only), told apart from a reference
+/// that waits because waiting is best.
+fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Result<()> {
+    if let super::snapshot::ContinuationApproximation::LocalReview { solve, policy, .. } = &control.active_continuation().approximation
+        && solve.stopped_by_budget() && policy.iter().all(Option::is_none)
+    {
+        return Err(format!(
+            "Unknown: the reference waits everywhere because its solve was stopped by its budget ({}): no evidence about quotes",
+            solve.budget_stops.join(", ")));
+    }
+    Ok(())
+}
+
 /// Whether the published values reach every read of V a live decision at
 /// `remaining` seconds left can make: its review, at most `review_seconds`,
 /// then the queue law's reads after it (`QueueServiceLaw::after_review_seconds`).
@@ -1762,6 +1778,7 @@ fn score_live_candidates(
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
     published_values_reach(values, queue_law, remaining, control.review_seconds)?;
+    reference_not_cut_to_wait(control)?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         law: &model.market,

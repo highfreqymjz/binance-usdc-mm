@@ -370,18 +370,36 @@ impl InventoryReview {
     /// v_g − t then lies in one cell between adjacent nodes, where the
     /// tables are linear, so reading them at the piece's mean time is exact.
     /// Work: one quadrature per piece (shared through the integral cache).
-    fn calendar_pieces(&mut self, calendar: &[f64], work: &mut dyn SolverWork) -> Result<Vec<Vec<CalendarPiece>>> {
+    /// The pieces of each calendar node, in node order, until `deadline` or
+    /// the solver's resources stop them: then the nodes computed so far and
+    /// `true` (the cycles carry their truncation only up to the last of
+    /// them, and the calendar values count every later end at the largest
+    /// value range, `calendar::calendar_values`).
+    fn calendar_pieces(
+        &mut self, calendar: &[f64], deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+    ) -> Result<(Vec<Vec<CalendarPiece>>, bool)> {
         let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
         if !(total.is_finite() && total > 0.0) {
             return Err("Unknown: live review has no point probability mass".into());
         }
-        work.charge(calendar.len().saturating_mul(self.rows.len() + calendar.len()))?;
         let mut nodes = Vec::with_capacity(calendar.len());
+        let out_of_time = || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
         for (g, &v) in calendar.iter().enumerate() {
+            if out_of_time() {
+                return Ok((nodes, true));
+            }
+            match work.charge(self.rows.len() + calendar.len()) {
+                Ok(()) => {}
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok((nodes, true)),
+                Err(reason) => return Err(reason),
+            }
             let cuts: Vec<f64> = std::iter::once(0.0).chain(calendar[..=g].iter().copied()).map(|node| v - node).collect();
             reserve_solver_items::<CalendarPiece>(work, self.rows.len().saturating_add(cuts.len().saturating_mul(16)))?;
             let mut pieces = Vec::new();
             for index in 0..self.rows.len() {
+                if out_of_time() {
+                    return Ok((nodes, true));
+                }
                 let (event, support, whole) = (self.rows[index].event, self.rows[index].time_support_seconds, self.rows[index].point);
                 if event == EventTag::Horizon {
                     // Nothing by the review's horizon: one time, counted once v reaches it.
@@ -414,7 +432,11 @@ impl InventoryReview {
                 points.sort_by(f64::total_cmp);
                 points.dedup();
                 for pair in points.windows(2) {
-                    let piece = self.row_piece(index, pair[0], pair[1], work)?;
+                    let piece = match self.row_piece(index, pair[0], pair[1], work) {
+                        Ok(piece) => piece,
+                        Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok((nodes, true)),
+                        Err(reason) => return Err(reason),
+                    };
                     if piece.probability > 0.0 {
                         let price = self.row_price(index, piece.elapsed_seconds, work)?;
                         pieces.push(CalendarPiece {
@@ -426,7 +448,7 @@ impl InventoryReview {
             }
             nodes.push(pieces);
         }
-        Ok(nodes)
+        Ok((nodes, false))
     }
 
     /// The command nodes of `rows` (those of `live_point_rows` or
@@ -674,9 +696,10 @@ impl InventoryReview {
         };
         let mut law = law;
         if !calendar_seconds.is_empty() {
-            let pieces = self.calendar_pieces(calendar_seconds, work)?;
+            let (pieces, ended_by_budget) = self.calendar_pieces(calendar_seconds, deadline, work)?;
             law.calendar = QueueCalendar(Some(std::sync::Arc::new(CalendarLaw {
-                seconds: calendar_seconds.to_vec(), pieces, solved: SolvedContinuation::default(),
+                seconds: calendar_seconds[..pieces.len()].to_vec(), pieces, solved: SolvedContinuation::default(),
+                ended_by_budget,
             })));
         }
         law.validate()?;
@@ -921,6 +944,9 @@ pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 pub(super) struct CalendarLaw {
     seconds: Vec<f64>,
     pieces: Vec<Vec<CalendarPiece>>,
+    /// The nodes stopped at the queue stage's time or the solver's
+    /// resources: `seconds` holds only the nodes computed before.
+    ended_by_budget: bool,
     /// The continuation with the calendar tables.
     solved: SolvedContinuation,
 }
@@ -2977,6 +3003,12 @@ impl QueueServiceLaw {
     /// time or a command's flight. None before the continuation is solved.
     pub fn after_review_seconds(&self) -> Option<f64> {
         self.continuation.state().0.map(|solved| solved.fill_seconds.max(self.in_flight_seconds))
+    }
+
+    /// Whether the calendar nodes ended where the queue stage's time or the
+    /// solver's resources did (`InventoryReview::calendar_pieces`).
+    pub fn calendar_ended_by_budget(&self) -> bool {
+        self.calendar.0.as_ref().is_some_and(|calendar| calendar.ended_by_budget)
     }
 
     /// Whether the continuation held with the law ended where its time or

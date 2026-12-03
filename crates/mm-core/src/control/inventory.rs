@@ -1000,6 +1000,23 @@ impl SolvePlan {
         Ok(self.deadline.map(|deadline| now + deadline.saturating_duration_since(now).mul_f64(share)))
     }
 
+    /// Replace the estimate of a stage not yet begun, once its size is known
+    /// (the scan and the improvement, after the candidates).
+    pub fn reestimate(&mut self, stage: &str, work: f64) -> Result<()> {
+        let at = self.stages[self.next..].iter().position(|(name, _)| *name == stage)
+            .map(|offset| self.next + offset).ok_or("reference solve stage already begun or not planned")?;
+        if !(work.is_finite() && work >= 0.0) {
+            return Err("invalid reference solve stage estimate".into());
+        }
+        self.stages[at].1 = work;
+        Ok(())
+    }
+
+    /// Whether `stage` is planned and not yet begun.
+    pub fn plans(&self, stage: &str) -> bool {
+        self.stages[self.next..].iter().any(|(name, _)| *name == stage)
+    }
+
     /// The stages and their estimated work, for the solve's log.
     pub fn stages(&self) -> &[(&'static str, f64)] {
         &self.stages
