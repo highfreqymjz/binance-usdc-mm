@@ -1,0 +1,638 @@
+//! Offline latency harness for one live decision (`State::decide`).
+//!
+//! Not part of any production binary. It assembles a synthetic but
+//! production-shaped SOLUSDC cut and times `State::decide` on it:
+//! - contract units of SOLUSDC (tick 0.01, lot 0.01 SOL), 50 USDC at 5×
+//!   isolated (funded domain ±345 lots), Binance USD-M request limits;
+//! - the public market law fitted by the production fitter
+//!   (`fit_hawkes`, two aggressor channels, the deployment trade-size
+//!   edges) on a subcritical synthetic tape of one hour;
+//! - a book 20 levels deep a side (about 15 SOL at the touch), Official
+//!   Mark, Funding forecast and history, official clock proof;
+//! - the control snapshot published by the production path:
+//!   `local_continuation_from_facts` with the Learner's structural exit and
+//!   order evidence (`learner.rs`, its sources included verbatim), then
+//!   `solve_inventory_reference`.
+//! The numbers are local-machine numbers, not the Tokyo host's.
+//!
+//!     cargo build --release -p mm-core --example decision_latency
+//!     decision_latency [decisions=200] [inventory_lots=0]
+//!
+//! Run it only under a wall-clock alarm and an RSS watchdog: the reference
+//! solve runs production code whose failure modes include unbounded loops.
+use mm_core::Result;
+use serde_json::json;
+
+/// The production structural exit and order evidence builders of the
+/// Learner, included verbatim: they read only public Core state.
+mod resource_pressure {
+    /// The bench's solver memory guard: refuse a single reservation above
+    /// 2 GiB (the process also runs under an external RSS watchdog).
+    pub fn check_solver_memory(bytes: usize) -> mm_core::Result<()> {
+        if bytes > 2 << 30 {
+            return Err(format!("bench solver reservation of {bytes} bytes refused"));
+        }
+        Ok(())
+    }
+}
+
+mod learner;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("decision_latency: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// Binance USD-M futures limits: REQUEST_WEIGHT 2400/min, ORDERS 300/10 s and 1200/min.
+fn venue_limits() -> std::collections::BTreeMap<String, mm_core::request_budget::Limit> {
+    use mm_core::request_budget::Limit;
+    [
+        ("x-mbx-used-weight-1m".to_owned(), Limit { window_ms: 60_000, capacity: 2_400 }),
+        ("x-mbx-order-count-10s".to_owned(), Limit { window_ms: 10_000, capacity: 300 }),
+        ("x-mbx-order-count-1m".to_owned(), Limit { window_ms: 60_000, capacity: 1_200 }),
+    ].into()
+}
+
+fn config(expires_ns: u64) -> Result<mm_core::engine::Config> {
+    let requests = mm_core::request_budget::ManagedRequests {
+        budget: mm_core::request_budget::RequestBudget::new(
+            1,
+            venue_limits(),
+            1, 1,
+        )?,
+        command_costs: ["place", "amend", "cancel", "reduce"].into_iter()
+            .map(|kind| (kind.to_owned(), [("x-mbx-order-count-10s".to_owned(), 1_u64), ("x-mbx-order-count-1m".to_owned(), 1)].into()))
+            .collect(),
+    };
+    de(json!({
+        "contract": {
+            "identity": {
+                "venue": "binance", "account": "bench", "instrument": "SOLUSDC",
+                "settlement_currency": "USDC", "rules_version": 1, "model_version": 1,
+                "mandate_version": 1
+            },
+            "limits": {
+                "symbol": "SOLUSDC", "version": 1,
+                "units": { "price_decimals": 2, "quantity_decimals": 2, "tick": 1, "lot": 1 },
+                "min_price": 1, "max_price": 10_000_000, "min_quantity": 1, "max_quantity": 1_000_000,
+                "min_notional_product_atoms": 50_000
+            },
+            "market_limits": {
+                "symbol": "SOLUSDC", "version": 1,
+                "units": { "price_decimals": 2, "quantity_decimals": 2, "tick": 1, "lot": 1 },
+                "min_price": 1, "max_price": 10_000_000, "min_quantity": 1, "max_quantity": 1_000_000,
+                "min_notional_product_atoms": 50_000
+            },
+            "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 4,
+            "capabilities": {
+                "post_only": true, "cancel": true, "amend_loses_priority": true,
+                "reduce_only_limit": true, "reduce_only_market": true
+            },
+            "account_policy": {
+                "leverage": 5, "margin_mode": "isolated", "position_mode": "one_way",
+                "auto_add_margin": false
+            },
+            "maintenance": [{ "floor": 0, "cap": 1_000_000_000_000_000i64, "rate_numerator": 5, "rate_denominator": 1000, "cumulative": 0 }], "exit_reserve_numerator": 0, "exit_reserve_denominator": 1,
+            "fee_schedule": {
+                "venue": "binance", "instrument": "SOLUSDC", "account": "bench", "source": "offline bench",
+                "version": 1, "effective_ms": 1, "expires_ms": null,
+                "maker_fee_millibp": 0, "taker_fee_millibp": 4000, "fee_currency": "USDC",
+                "eligible": true, "rounding_scale": 8
+            }
+        },
+        "mandate": {
+            "loss_reference_equity_product_atoms": 50_0000,
+            "capital_authorization": serde_json::to_value(mm_core::risk::CapitalAuthorization::AccountEquity).map_err(|e| e.to_string())?,
+            "protected_product_atoms": 0, "maximum_loss_product_atoms": 5_0000,
+            "provenance": "offline latency bench",
+            "expires_ns": expires_ns, "disposal_cutoff_ns": expires_ns, "quote_sides": { "bid": true, "ask": true }, "exit_policy": "authorized reduce-only disposal",
+            "operating": {
+                "minimum_profit_rate": 0.0,
+                "running_risk_rate_limit": 0.01,
+                "request_rate_limit": 1.0,
+                "capital_limit": 50.0,
+                "operating_stress": { "price_move_bps": 500, "maximum_incremental_loss_product_atoms": 5_0000 },
+                "risk_multiplier_step": 0.1, "request_multiplier_step": 0.1, "capital_multiplier_step": 0.1,
+                "risk_multiplier_cap": 10.0, "request_multiplier_cap": 10.0, "capital_multiplier_cap": 10.0,
+                "maximum_multiplier_step": 1.0, "signal_noise_floor": 1e-9,
+                "initial_risk_multiplier": 1.0,
+                "evidence_window_seconds": 3600.0, "minimum_window_fills": 5,
+                "review_seconds": 30.0
+            }
+        },
+        "maximum_orders": 4, "maximum_book_levels": 1000, "maximum_frame_facts": 1000,
+        "maximum_sources": 16, "maximum_commands": 4, "requests": requests,
+        "safety_policy": {
+            "provenance": "offline latency bench", "health_ttl_ms": 30_000, "countdown_ms": 10_000,
+            "delivery_budget_ms": 1_000
+        }
+    }))
+}
+
+/// The harness assembles the state from facts directly instead of replaying
+/// a WAL, so it marks the installed model and control as WAL-verified the
+/// way a checkpoint restore records it (a serde round trip of the state).
+fn verified(state: &mm_core::engine::State) -> Result<mm_core::engine::State> {
+    let mut value = serde_json::to_value(state).map_err(|error| error.to_string())?;
+    let object = value.as_object_mut().ok_or("state is not an object")?;
+    object.insert("model_cuts_verified".into(), json!(true));
+    if object.get("control").is_some_and(|control| !control.is_null()) {
+        object.insert("control_cuts_verified".into(), json!(true));
+    }
+    de(value)
+}
+
+/// The conditional price response the public learner publishes, as sample
+/// means over `tape` by the law's quantity classes: each aggressor event
+/// moves the mid in its direction by an amount growing with g(q).
+fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i64)], horizon: f64)
+    -> Result<mm_core::joint::response::PriceResponse>
+{
+    use mm_core::joint::response::{ClassKey, EventImpact, QuantityImpact};
+    let channels = &model.market.parameters.channels;
+    let mut impacts = Vec::new();
+    let mut classes = Vec::new();
+    for (index, channel) in channels.iter().enumerate() {
+        let sign = if index == 0 { 1.0 } else { -1.0 };
+        let categories = ClassKey::categories(&channel.marks);
+        let mut sums: Vec<(u64, f64, f64, f64)> = vec![(0, 0.0, 0.0, 0.0); categories.len()];
+        for &(_, c, lots) in tape.iter().filter(|event| event.1 == index) {
+            let _ = c;
+            let g = channel.excitation_strength(lots)?;
+            let jump = sign * 0.6 * g;
+            let class = categories.iter().rposition(|(lower, _)| *lower <= lots).unwrap_or(0);
+            let entry = &mut sums[class];
+            entry.0 += 1;
+            entry.1 += g;
+            entry.2 += jump;
+            entry.3 += jump * jump + 0.04;
+        }
+        let mut channel_classes = Vec::new();
+        let (mut events, mut g, mut jump, mut jump2) = (0u64, 0.0, 0.0, 0.0);
+        for ((lower, _), (n, sg, sj, sj2)) in categories.iter().zip(&sums) {
+            if *n == 0 {
+                continue;
+            }
+            let count = *n as f64;
+            channel_classes.push(QuantityImpact {
+                lower_lots: *lower, events: *n, excitation_strength: sg / count, jump_ticks: sj / count,
+                jump_ticks_squared: sj2 / count, forecast_events: *n, forecast_error_ticks: 0.0,
+                forecast_error_ticks_squared: 0.04,
+            });
+            events += n;
+            g += sg;
+            jump += sj;
+            jump2 += sj2;
+        }
+        // Merge an empty leading class into the first observed one.
+        if let Some(first) = channel_classes.first_mut() {
+            first.lower_lots = 1;
+        }
+        let count = events as f64;
+        impacts.push(EventImpact { events, excitation_strength: g / count, jump_ticks: jump / count, jump_ticks_squared: jump2 / count });
+        classes.push(channel_classes);
+    }
+    mm_core::joint::response::PriceResponse::new(model.market.parameters_sha256.clone(), impacts, classes, horizon)
+}
+
+/// The control snapshot the Learner would publish at this cut: Official
+/// Mark risk, the production structural exit and order evidence, the
+/// Funding horizon, `local_continuation_from_facts`, then the reference
+/// solve `solve_inventory_reference`.
+fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)])
+    -> Result<mm_core::control::snapshot::ControlSnapshot>
+{
+    use mm_core::control::{interval::Interval, mark_risk::*, snapshot::*};
+    let model = state.model.as_deref().ok_or("no model")?;
+    let authorization = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?;
+    let through = watermark(1);
+    let started = std::time::Instant::now();
+    let funding = state.funding_horizon_from_facts(model, &through, None)?;
+    let end = funding.operating_end_ns;
+    let response = price_response(model, tape, end.saturating_sub(now_ns) as f64 / 1e9)?;
+    let rate = Interval { lower: 0.8, upper: 1.2 };
+    let mark = OfficialMarkRiskEvidence {
+        through: through.clone(),
+        conditional_law_sha256: mm_core::joint::controller::fingerprint(&("bench-mark-law", &response))?,
+        future_domain_evidence_sha256: mm_core::joint::controller::fingerprint(&(
+            "local-official-mark-renewal-estimate-v1", state.working_transition_cut()?, end,
+        ))?,
+        market_parameters_sha256: model.market.parameters_sha256.clone(),
+        tick_atoms: state.config.contract.units().tick,
+        valid_from_ns: now_ns,
+        operating_end_ns: end,
+        variation: MarkVariation {
+            clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
+            uncovered_mass: Interval { lower: 0.0, upper: 1.0 },
+            uncovered_review_ticks_squared: None,
+        },
+        price_response: Some(response.clone()),
+    };
+    let terminal = learner::exit_rows(state, model, &through, &funding, authorization, Some(rate.upper), Some(&response))?;
+    let orders = learner::order_evidence(state, model, &through, &funding, &terminal.1, authorization, Some(rate.upper))?;
+    let inputs = ContinuationInputs {
+        official_mark: Ok(mark),
+        terminal: Ok((terminal.0.clone(), terminal.1.as_slice())),
+        orders: Ok(orders),
+        funding: Ok(funding),
+        solver: ContinuationSolverSettings::for_review(authorization, &state.config.contract, 256 << 20)?,
+    };
+    let continuation = state.local_continuation_from_facts(
+        model, now_ns, &through, inputs, started, resource_pressure::check_solver_memory,
+    )?;
+    eprintln!("continuation: {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+    let constraints = mm_core::control::reward::OperatingConstraints {
+        running_risk: authorization.initial_risk_multiplier,
+        resources: vec![0.0; mm_core::control::reward::RESOURCE_DIMENSIONS.len()],
+    };
+    let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
+    let valid_until_ns = model.expires_ns.min(continuation.valid_until_ns).min(continuation.operating_end_ns)
+        .min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
+    let solve_started = std::time::Instant::now();
+    let mut residual = None;
+    let result = state.solve_inventory_reference(
+        now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
+        valid_until_ns, solve_started, resource_pressure::check_solver_memory, &mut residual, None,
+    )?;
+    eprintln!("reference solve: {:.1} ms", solve_started.elapsed().as_secs_f64() * 1e3);
+    let mm_core::engine::InventoryReferenceResult::Solved(certified, values, coverage) = result else {
+        return Err("reference solve returned a frozen perturbation".into());
+    };
+    let certified = certified.ok_or("reference solve has no publication certificate")?;
+    Ok(ControlSnapshot {
+        sha256_cache: Default::default(),
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        model_sha256: model.sha256()?,
+        market_scope_sha256: ControlSnapshot::market_scope(model)?,
+        authorization_sha256: mm_core::joint::controller::fingerprint(&state.config.mandate)?,
+        valuation_cut_sha256: state.working_transition_cut()?,
+        published_at_ns: now_ns,
+        valid_until_ns,
+        expires_ns: model.expires_ns,
+        evidence_through: through,
+        review_seconds: authorization.review_seconds,
+        continuation: std::sync::Arc::new(certified),
+        inventory_values: values.into(),
+        stationary_wait_coverage: coverage.into(),
+        constraints,
+        transport: None,
+    })
+}
+
+/// The Learner's stationary residual bound of the memory formed from rest
+/// (`learner::stationary_memory_bound`, private there), verbatim.
+fn stationary_memory_bound(
+    law: &mm_core::control::model::MarketLaw,
+    through: &mm_core::control::model::Watermark,
+    confidence: f64,
+    formed_ns: u64,
+) -> Result<mm_core::control::model::MemoryInitializationBound> {
+    use mm_core::control::model::{MemoryInitializationBound, MemoryResidualMethod};
+    use mm_core::joint::controller::fingerprint;
+    if !(confidence.is_finite() && confidence > 0.0 && confidence < 1.0) {
+        return Err("invalid stationary memory residual confidence".into());
+    }
+    let branching = law.parameters.integrated()?;
+    let (rho, witness) = mm_core::joint::numeric::stability_certificate(
+        &branching, 0.0, 10_000,
+    )?;
+    let baseline_scale = law.parameters.channels.iter().zip(&witness)
+        .map(|(channel, weight)| (channel.cap / weight).next_up())
+        .fold(0.0f64, f64::max);
+    let witness_mass = witness.iter().try_fold(0.0f64, |sum, weight| {
+        let total = (sum + weight).next_up();
+        total.is_finite().then_some(total).ok_or("stationary Hawkes witness mass overflow")
+    })?;
+    let subcritical_gap = (1.0 - rho).next_down();
+    if !baseline_scale.is_finite() || subcritical_gap <= 0.0 {
+        return Err("stationary Hawkes residual is not finitely bounded".into());
+    }
+    let stationary_rate = ((baseline_scale * witness_mass).next_up() / subcritical_gap).next_up();
+    let failure_probability = (1.0 - confidence).next_down();
+    let coordinate_count = law.parameters.beta.len() as f64;
+    let upper_by_decay = law.parameters.beta.iter().map(|_| {
+        let upper = ((stationary_rate * coordinate_count).next_up() / failure_probability).next_up();
+        if !upper.is_finite() || upper < 0.0 {
+            return Err("stationary Hawkes residual bound overflow".into());
+        }
+        Ok(upper)
+    }).collect::<Result<Vec<_>>>()?;
+    let through = through.clone();
+    let evidence_sha256 = fingerprint(&(
+        "memory-residual-bound-v3",
+        MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        &law.parameters_sha256,
+        &through,
+        formed_ns,
+        formed_ns,
+        confidence,
+        &upper_by_decay,
+    ))?;
+    Ok(MemoryInitializationBound {
+        evidence_sha256,
+        assumption_parameters_sha256: law.parameters_sha256.clone(),
+        through,
+        formed_from_ns: formed_ns,
+        formed_through_ns: formed_ns,
+        upper_by_decay,
+        confidence,
+        method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+    })
+}
+
+fn de<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+/// Deterministic xorshift64* stream for the synthetic public tape.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        ((self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+}
+
+/// A two-channel self-exciting aggressor tape (Ogata thinning) with
+/// log-normal trade sizes in lots, and a depth-imbalance covariate path.
+/// Channel 0 is ConsumeAsk (buy aggressor), 1 is ConsumeBid.
+/// Integrated kernel [[a, b], [b, a]] has spectral radius a + b, which must
+/// be below one (a subcritical, stationary process); the tape is also capped
+/// at `MAXIMUM_EVENTS` so a mistake cannot grow it without bound.
+const MAXIMUM_EVENTS: usize = 200_000;
+
+fn synthetic_tape(seconds: f64, rng: &mut Rng) -> Result<(Vec<(f64, usize, i64)>, Vec<(f64, Vec<f64>)>)> {
+    let (mu, beta) = (0.8, 1.5);
+    let alpha = [[0.35, 0.15], [0.15, 0.35]];
+    let radius = alpha[0][0] + alpha[0][1];
+    if !(radius < 1.0) {
+        return Err(format!("synthetic tape kernel is not subcritical (spectral radius {radius})"));
+    }
+    let mut h = [0.0_f64; 2];
+    let (mut t, mut events) = (0.0_f64, Vec::new());
+    loop {
+        let bound = 2.0 * mu + h[0] + h[1];
+        let wait = -rng.next().ln() / bound;
+        let decay = (-beta * wait).exp();
+        h = [h[0] * decay, h[1] * decay];
+        t += wait;
+        if t >= seconds {
+            break;
+        }
+        let rates = [mu + h[0], mu + h[1]];
+        let u = rng.next() * bound;
+        let channel = if u < rates[0] { 0 } else if u < rates[0] + rates[1] { 1 } else { continue };
+        // Log-normal size, median 30 lots (0.30 SOL).
+        let normal = (-2.0 * rng.next().ln()).sqrt() * (std::f64::consts::TAU * rng.next()).cos();
+        let lots = (30.0 * (1.2 * normal).exp()).round().max(1.0) as i64;
+        if events.len() >= MAXIMUM_EVENTS {
+            return Err("synthetic tape exceeds its event cap".into());
+        }
+        events.push((t, channel, lots));
+        for (target, row) in alpha.iter().enumerate() {
+            h[target] += row[channel] * beta;
+        }
+    }
+    let mut covariates = Vec::new();
+    let mut at = 0.0;
+    while at < seconds {
+        covariates.push((at, vec![2.0 * rng.next() - 1.0]));
+        at += 5.0;
+    }
+    Ok((events, covariates))
+}
+
+fn watermark(sequence: u64) -> mm_core::control::model::Watermark {
+    mm_core::control::model::Watermark { sequence, chain_sha256: "ab".repeat(32) }
+}
+
+fn run() -> Result<()> {
+    let now_ns: u64 = 1_796_043_090_000_000_000;
+    // Inventory at the cut, lots (second argument; flat by default).
+    let inventory: i64 = std::env::args().nth(2).map_or(Ok(0), |n| n.parse()).map_err(|_| "inventory must be lots")?;
+    let expires_ns = now_ns + 7 * 86_400 * 1_000_000_000;
+    let config = config(expires_ns)?;
+    let mut state = mm_core::engine::State::new(config)?;
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+
+    // Market law: the production public fit (two aggressor channels, the
+    // deployment trade-size edges, one depth-imbalance covariate) on the
+    // synthetic tape.
+    let train_seconds = 3600.0;
+    let origin_ns = now_ns - (train_seconds * 1e9) as u64 - 60_000_000_000;
+    let (events, covariates) = synthetic_tape(train_seconds, &mut rng)?;
+    let fit_started = std::time::Instant::now();
+    let fit = mm_core::joint::fitting::fit_hawkes(&mm_core::joint::fitting::HawkesRequest {
+        kinds: vec![mm_core::joint::hawkes::EventKind::ConsumeAsk, mm_core::joint::hawkes::EventKind::ConsumeBid],
+        windows: vec![mm_core::joint::fitting::EventWindow {
+            start: 0.0, end: train_seconds, events: events.clone(), warmup: Vec::new(), covariates,
+        }],
+        mark_edges: vec![2, 4, 8, 16, 32, 64, 128, 256],
+        cap_multiple: 10.0,
+        options: mm_core::joint::numeric::FitOptions {
+            iterations: 400, initial_step: 0.5, parameter_tolerance: 1e-6, objective_tolerance: 1e-9,
+        },
+        split_time: 0.8 * train_seconds,
+        time_resolution: 1e-3,
+        covariates: 1,
+        execution_latency: 0.02,
+    })?;
+    let parameters = fit.parameters.ok_or_else(|| format!("public fit refused: {} {}", fit.status, fit.note))?;
+    eprintln!("public fit: {} events, {:.1} s, beta {:?}", events.len(), fit_started.elapsed().as_secs_f64(), parameters.beta);
+    let market = mm_core::control::model::MarketLaw {
+        time_origin_ns: origin_ns,
+        instrument: "SOLUSDC".into(),
+        parameters_sha256: mm_core::joint::controller::fingerprint(&parameters)?,
+        parameters,
+        features: vec![
+            mm_core::control::model::MarketFeature::Intercept,
+            mm_core::control::model::MarketFeature::DepthImbalance { levels: 5 },
+        ],
+        trained_through: watermark(1),
+        qualification: None,
+        memory_initialization: None,
+        memory_initialization_bound: None,
+    };
+    let formed_ns = now_ns - 600_000_000_000;
+    let mut market = market;
+    market.memory_initialization_bound = Some(stationary_memory_bound(&market, &watermark(1), 0.99, formed_ns)?);
+
+    // Execution law with the shape the Learner publishes from own lifecycles
+    // (Tokyo order of magnitude: confirmations in 3–60 ms).
+    let latency_points = |scale: f64| -> Vec<mm_core::control::model::ConfirmationLatencyPoint> {
+        (1..=20).map(|k| {
+            let seconds = scale * f64::from(k);
+            let cdf = 0.97 * (1.0 - (-f64::from(k) / 4.0).exp());
+            mm_core::control::model::ConfirmationLatencyPoint {
+                seconds,
+                confirmed: mm_core::control::interval::Interval { lower: (cdf - 0.03).max(0.0), upper: (cdf + 0.03).min(1.0) },
+                point: Some(cdf),
+            }
+        }).collect()
+    };
+    let execution = mm_core::control::model::ExecutionLaw {
+        service_fraction: mm_core::control::interval::Interval { lower: 0.3, upper: 0.8 },
+        service_fraction_point: Some(0.55),
+        touch_shift_rates: [mm_core::control::interval::Interval { lower: 0.3, upper: 0.5 }; 2],
+        touch_shift_up_fraction: [mm_core::control::interval::Interval { lower: 0.4, upper: 0.6 }; 2],
+        post_rejection: Some(mm_core::control::interval::Interval { lower: 0.01, upper: 0.04 }),
+        confirmation_latency: Some(mm_core::control::model::ConfirmationLatencyLaw {
+            operations: [latency_points(0.003), latency_points(0.003), latency_points(0.003)],
+            amend_termination: Some(mm_core::control::interval::Interval { lower: 0.0, upper: 0.02 }),
+            amend_terminated: Some(Vec::new()),
+        }),
+        evidence: mm_core::control::model::ExecutionEvidence {
+            attempts: 2000, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
+            exposure_seconds: 20_000.0, touch_shifts: [6000, 6000], touch_shift_up: [3000, 3000],
+            touch_exposure_seconds: 15_000.0, tracked_orders: 2000, through: watermark(1),
+            queue_service: Some(mm_core::control::model::QueueServiceEvidence {
+                generations: 400, traded_lots: 30_000, depleted_lots: 16_500,
+            }),
+        },
+    };
+    let units = state.config.contract.units().clone();
+    let maximum_lots = state.config.contract.limits.max_quantity / units.lot;
+    let support = mm_core::control::model::MarketSupport {
+        minimum_spread_ticks: 1,
+        maximum_spread_ticks: state.config.contract.limits.max_price / units.tick,
+        minimum_mark_ticks: 1,
+        maximum_mark_ticks: state.config.contract.limits.max_price / units.tick,
+        maximum_market_age_ns: 3_000_000_000,
+        maximum_order_lots: maximum_lots,
+        maximum_inventory_lots: maximum_lots,
+    };
+    let model = mm_core::control::model::Model::new(
+        mm_core::joint::controller::fingerprint(&state.config.contract)?, market, execution, support, expires_ns, watermark(1),
+    );
+    model.validate()?;
+    let model_sha256 = model.sha256()?;
+
+    // Public facts at the cut: SOL ~72.34, one-tick spread, 20 levels of
+    // depth a side, the tape replayed into the memory.
+    let mark_ticks = 7234_i64;
+    let mut book = mm_core::facts::Book::new(units.clone(), state.config.maximum_book_levels)?;
+    // Lots of 0.01 SOL: about 15 SOL at the touch, thickening with depth.
+    let level = |price: i64, k: i64| mm_core::facts::Level { price, quantity: 1_500 + 400 * k + (k * k) % 7 * 100 };
+    book.snapshot(&mm_core::facts::Snapshot {
+        epoch: 1, sequence: 1, receive_ns: now_ns - 1_000_000,
+        bids: (0..20).map(|k| level(mark_ticks - k, k)).collect(),
+        asks: (0..20).map(|k| level(mark_ticks + 1 + k, k)).collect(),
+        coverage: mm_core::facts::Coverage { bid_floor: mark_ticks - 19, ask_ceiling: mark_ticks + 20 },
+    })?;
+    state.book = book;
+    state.official_mark = Some(mm_core::facts::OfficialMark::from_venue(
+        i128::from(mark_ticks) * 10_000 + 4_567, 6, units.price_decimals, now_ns - 2_000_000,
+    )?);
+    let mut market_state = mm_core::control::market::MarketState::new(&model, model_sha256.clone(), origin_ns + 60_000_000_000)?;
+    // The last ten minutes of the tape, shifted to end at the cut.
+    let shift = now_ns as f64 / 1e9 - train_seconds;
+    let (tail, _) = synthetic_tape(600.0, &mut rng)?;
+    for (index, &(t, channel, lots)) in tail.iter().enumerate() {
+        let receive_ns = ((shift + train_seconds - 600.0 + t) * 1e9) as u64;
+        let trade = mm_core::facts::PublicTrade {
+            trade_id: index as u64 + 1, side: if channel == 0 { 1 } else { -1 },
+            price: (mark_ticks + i64::from(channel == 0)) * units.tick, quantity: lots * units.lot,
+            normal_quantity: None, receive_ns, trade_ids: None,
+        };
+        market_state.observe_trade(&model.market, &trade, units.lot)?;
+        state.last_public_trade = Some(trade);
+    }
+    market_state.advance(&model.market, now_ns)?;
+    market_state.observe_book(&model.market, &state.book, &Default::default(), None)?;
+    state.model_since_ns = Some(formed_ns);
+    state.model = Some(std::sync::Arc::new(model));
+    state.market = Some(std::sync::Arc::new(market_state));
+    state.clock_ns = now_ns;
+
+    // Account: 50 USDC isolated equity, flat and reconciled at the cut.
+    let money = 10_i128.pow(u32::from(state.config.contract.money_decimals));
+    state.health = Some(mm_core::engine::AccountHealth {
+        observed_ns: now_ns - 5_000_000, valid_until_ns: now_ns + 30_000_000_000,
+        mark_price: mark_ticks * units.tick, equity: 50 * money, free_margin: 50 * money,
+        position_equity: None, reconciled_position: inventory * units.lot, facts_version: 1,
+        public_valid_until_ns: now_ns + 30_000_000_000, private_valid_until_ns: now_ns + 30_000_000_000,
+        transport_valid_until_ns: now_ns + 30_000_000_000, book_epoch: 1, book_sequence: 1,
+    });
+    state.ledger.position = inventory * units.lot;
+    // Opened at the cut's mark: no realized cash, no missing fees.
+    state.ledger.cash_product_atoms = -i128::from(inventory * units.lot) * i128::from(mark_ticks * units.tick);
+    state.position_confirmed = true;
+    // The deadman's account health at the same cut.
+    state.safety.clock_ms = now_ns / 1_000_000;
+    state.safety.health = Some(mm_core::safety::Health {
+        observed_at_ms: now_ns / 1_000_000 - 5, public_valid_until_ms: now_ns / 1_000_000 + 30_000,
+        private_valid_until_ms: now_ns / 1_000_000 + 30_000, account_valid_until_ms: now_ns / 1_000_000 + 30_000,
+        transport_valid_until_ms: now_ns / 1_000_000 + 30_000, book_epoch: 1, book_sequence: 1,
+        mark: mark_ticks * units.tick, rules_version: state.config.contract.identity.rules_version,
+        isolated_equity: 50 * money, maintenance_and_exit: 0, free_margin: 50 * money,
+    });
+    eprintln!("initial halts cleared by the reconciled account: {:?}", state.halted);
+    state.halted.clear();
+    // Funding three hours ahead, and the official clock proof that maps it.
+    let now_ms = now_ns / 1_000_000;
+    state.funding_forecast = Some(mm_core::facts::FundingForecast {
+        rate_atoms: 100, rate_scale: 6, next_funding_ms: now_ms + 3 * 3_600_000,
+        event_ms: now_ms - 1_000, receive_ns: now_ns - 1_000_000_000,
+    });
+    state.funding_history = Some(mm_core::facts::FundingHistory {
+        adjusted_interval_ms: None, since_ms: now_ms - 30 * 86_400_000, requested_end_ms: now_ms,
+        complete: true,
+        regular: Some(mm_core::facts::FundingRateRange { settlements: 90, minimum_rate_atoms: -100_000_000_000_000, maximum_rate_atoms: 300_000_000_000_000 }),
+        special: None,
+        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: now_ms + 3 * 3_600_000 - 8 * 3_600_000, rate_atoms: 100_000_000_000_000 }),
+    });
+    // The latest venue request counter: 20 orders used in the current
+    // 10 s window, at a server time just before the cut.
+    // The protective plan's footprint (`Event::ProtectRequests`): cancel
+    // both sides and one reduction.
+    state.requests.budget.protect([("x-mbx-order-count-10s".to_owned(), 3_u64), ("x-mbx-order-count-1m".to_owned(), 3), ("x-mbx-used-weight-1m".to_owned(), 20)].into())?;
+    state.requests.budget.latest_server_lower_ms = now_ms - 50;
+    state.requests.budget.observe(
+        mm_core::request_budget::TimeRange { lower_ms: now_ms - 50, upper_ms: now_ms - 40 },
+        &[("x-mbx-order-count-10s".to_owned(), 20_u64), ("x-mbx-order-count-1m".to_owned(), 90), ("x-mbx-used-weight-1m".to_owned(), 300)].into(), None,
+    )?;
+    state.authority_sources.insert("/fapi/v1/exchangeInfo".into(), mm_core::input::AuthorityObservation {
+        endpoint: "/fapi/v1/exchangeInfo".into(), evidence_hash: "ef".repeat(32),
+        contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
+        receive_ns: now_ns - 60_000_000_000, wall_time_ns: Some(now_ns - 60_000_000_000),
+        valid_until_ns: Some(now_ns + 600_000_000_000), clock_offset_ms: None,
+        accounting_time_policy: None, rate_limits: venue_limits(),
+    });
+    state.authority_sources.insert("/fapi/v1/time".into(), mm_core::input::AuthorityObservation {
+        endpoint: "/fapi/v1/time".into(), evidence_hash: "cd".repeat(32),
+        contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
+        receive_ns: now_ns - 1_000_000_000, wall_time_ns: Some(now_ns - 1_000_000_000),
+        valid_until_ns: Some(now_ns + 600_000_000_000), clock_offset_ms: Some((-5, 5)),
+        accounting_time_policy: Some(mm_core::input::AccountingTimePolicy { uncertainty_ms: 50, admission_ms: 400, timeout_ms: 300 }),
+        rate_limits: Default::default(),
+    });
+    // The control snapshot, by the production Learner path at this cut.
+    let state = verified(&state)?;
+    let mut state = state;
+    let snapshot = control_snapshot(&state, now_ns, &tail)?;
+    state.control = Some(std::sync::Arc::new(snapshot));
+    let state = verified(&state)?;
+    let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
+    let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+    let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
+    for (_, reason) in &first.decision.omissions {
+        *reasons.entry(reason.clone()).or_default() += 1;
+    }
+    eprintln!("choice {:?}; omissions by reason: {reasons:?}", first.decision.choice);
+    let mut samples = Vec::with_capacity(decisions);
+    for _ in 0..decisions {
+        let started = std::time::Instant::now();
+        let record = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+        samples.push(started.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(record);
+    }
+    samples.sort_by(f64::total_cmp);
+    let at = |q: f64| samples[((samples.len() - 1) as f64 * q).round() as usize];
+    println!("decide x{decisions}: p50 {:.3} ms, p90 {:.3} ms, p99 {:.3} ms, max {:.3} ms",
+        at(0.5), at(0.9), at(0.99), at(1.0));
+    Ok(())
+}
