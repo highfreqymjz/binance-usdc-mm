@@ -1514,8 +1514,10 @@ impl LiveScan<'_> {
     /// share the row's tail vectors and queue value cache across L, so each
     /// price row is built once and the quantities follow in one scan.
     /// With each quantity's value, the weight in adjacent value differences
-    /// of its reads of V (`branch_lots`).
-    fn values(&self, action: &ScanAction, work: &mut dyn SolverWork) -> Result<(Vec<f64>, Vec<f64>)> {
+    /// of its reads of V (`branch_lots`), and Σ_rows P(row) times the spread
+    /// (largest less smallest) of the row's command branch values: the value
+    /// moves by at most twice that times an error of the command shares.
+    fn values(&self, action: &ScanAction, work: &mut dyn SolverWork) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
         let lots: Vec<i64> = if action.target.is_some() { action.lots.clone().collect() } else { vec![0] };
         if lots.is_empty() || lots.iter().any(|&lots| lots < 0) {
             return Err("live action has no target quantity".into());
@@ -1532,6 +1534,7 @@ impl LiveScan<'_> {
         reserve_solver_items::<f64>(work, lots.len())?;
         let mut totals = vec![-self.request_weight * action.requests; lots.len()];
         let mut read = vec![0.0; lots.len()];
+        let mut spread = vec![0.0; lots.len()];
         let mut cache = RowCache::new();
         for (index, row) in self.rows.iter().enumerate() {
             cache.clear();
@@ -1550,24 +1553,33 @@ impl LiveScan<'_> {
             let pending = if alternate.is_some() { 0.0 } else { standing.pending };
             let gone = (1.0 - alive - alternate_alive - pending).max(0.0);
             let (mut shared, mut shared_read) = (hold, 0.0);
+            // The branch values present at the row (each unweighted).
+            let mut branches: Vec<f64> = Vec::with_capacity(4);
             if alternate_alive > 0.0 {
                 let present: Vec<Present> = alternate.into_iter().chain(concurrent).collect();
-                shared += alternate_alive * self.branch_value(row, &present, &mut cache, work)?;
+                let branch = self.branch_value(row, &present, &mut cache, work)?;
+                branches.push(branch);
+                shared += alternate_alive * branch;
                 shared_read += alternate_alive * self.branch_lots(row, &present, &mut cache, work)?;
             }
-            if gone > 0.0 {
+            if gone > 0.0 || action.target.is_some() {
                 let present: Vec<Present> = concurrent.into_iter().collect();
-                shared += gone * self.branch_value(row, &present, &mut cache, work)?;
+                let branch = self.branch_value(row, &present, &mut cache, work)?;
+                branches.push(branch);
+                shared += gone * branch;
                 shared_read += gone * self.branch_lots(row, &present, &mut cache, work)?;
             }
-            for ((total, read), &target_lots) in totals.iter_mut().zip(read.iter_mut()).zip(&lots) {
+            for (((total, read), spread), &target_lots) in totals.iter_mut().zip(read.iter_mut()).zip(spread.iter_mut()).zip(&lots) {
                 let (mut value, mut lots_read) = (shared, shared_read);
+                let mut here = branches.clone();
                 if let Some((order, life)) = action.target.filter(|_| alive > 0.0) {
                     // The target's queue values are cached at its largest
                     // quantity, so every L reads the same vectors.
                     let target = Present { slot: TARGET, order, lots: target_lots, width: maximum, life: life.after() };
                     let present: Vec<Present> = std::iter::once(target).chain(concurrent).collect();
-                    value += alive * self.branch_value(row, &present, &mut cache, work)?;
+                    let branch = self.branch_value(row, &present, &mut cache, work)?;
+                    here.push(branch);
+                    value += alive * branch;
                     lots_read += alive * self.branch_lots(row, &present, &mut cache, work)?;
                 }
                 if let Some((order, life)) = action.target.filter(|_| pending > 0.0) {
@@ -1583,19 +1595,30 @@ impl LiveScan<'_> {
                     // adds a fill.
                     let coming = Present { slot: PENDING, order, lots: target_lots, width: maximum, life: life.after() };
                     let present: Vec<Present> = std::iter::once(coming).chain(concurrent).collect();
-                    value += pending * self.branch_value(row, &present, &mut cache, work)?;
+                    let branch = self.branch_value(row, &present, &mut cache, work)?;
+                    here.push(branch);
+                    value += pending * branch;
                     lots_read += pending * self.branch_lots(row, &present, &mut cache, work)?;
                 }
                 let gross = fixed + alternate_lots.max(target_lots.unsigned_abs());
                 value -= self.capital_weight * self.capital_money(price, gross)? * row.elapsed_seconds;
                 *total += row.probability * value;
                 *read += row.probability * lots_read;
+                if action.target.is_some_and(|(_, life)| life != Life::Resting) {
+                    let (low, high) = here.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| (low.min(value), high.max(value)));
+                    if high > low {
+                        *spread += row.probability * (high - low);
+                    }
+                }
             }
         }
         if totals.iter().chain(&read).any(|value| !value.is_finite()) {
             return Err("Unknown: live action value is not finite".into());
         }
-        Ok((totals, read))
+        if spread.iter().any(|value| !value.is_finite()) {
+            return Err("Unknown: live action value is not finite".into());
+        }
+        Ok((totals, read, spread))
     }
 
     /// The point fill moments of the action's target order (both
@@ -1900,9 +1923,10 @@ fn score_live_candidates(
         concurrent: orders.get(1).map(|(order, scan)| (*scan, order.remaining_lots)),
         requests: 0.0,
     };
-    let (keep_values, keep_reads) = scan.values(&baseline, work)?;
+    let (keep_values, keep_reads, keep_spread) = scan.values(&baseline, work)?;
     let keep_q = *keep_values.first().ok_or("live baseline lacks a value")?;
     let keep_read = *keep_reads.first().ok_or("live baseline lacks a value")?;
+    let keep_spread = *keep_spread.first().ok_or("live baseline lacks a value")?;
     decision.evaluated[0].candidate.label = if orders.is_empty() { "wait".into() } else { "keep".into() };
     decision.evaluated[0].elapsed_seconds = Interval::point(expected_seconds);
     decision.evaluated[0].command_fill_forecast = orders.first()
@@ -1918,11 +1942,17 @@ fn score_live_candidates(
     // of one difference over the inventories either can reach
     // (`PointValueStrip::step_error`). An advantage inside
     //   D · (reads of the action + reads of the baseline)
-    // orders nothing: it is recorded and sends no command.
-    let pair_error = |lots: i64, reads: f64| {
+    // orders nothing: it is recorded and sends no command. To it adds,
+    // once, the error of the command laws' published steps: each command
+    // share a row reads is within the largest discretization d of the
+    // answer laws (`ConfirmationLatencyLaw::discretization`), so an action
+    // value moves by at most 2d times its branch spread (`LiveScan::values`).
+    let discretization = scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max));
+    let pair_error = |lots: i64, reads: f64, spread: f64| {
         let reach = lots.saturating_add(resting_lots);
         scan.values.step_error(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach))
             * (reads + keep_read)
+            + 2.0 * discretization * (spread + keep_spread)
     };
     let mut unresolved = 0usize;
     let mut positives: Vec<(f64, LiveCommand)> = Vec::new();
@@ -1941,14 +1971,14 @@ fn score_live_candidates(
         let result = scan.values(&action, work);
         slowest = slowest.max(begun.elapsed());
         match result {
-            Ok((values, reads)) => {
+            Ok((values, reads, spreads)) => {
                 coverage.prices_valued += 1;
                 coverage.quantities_valued += values.len() as u64;
                 let others = action.alternate.map_or(0, |(_, lots)| lots) + action.concurrent.map_or(0, |(_, lots)| lots);
-                for ((q, reads), target_lots) in values.into_iter().zip(reads).zip(action.lots.clone()) {
+                for (((q, reads), spread), target_lots) in values.into_iter().zip(reads).zip(spreads).zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
                     *best_q = best_q.max(q);
-                    if q - keep_q > 0.0 && q - keep_q <= pair_error(target_lots + others, reads) {
+                    if q - keep_q > 0.0 && q - keep_q <= pair_error(target_lots + others, reads, spread) {
                         unresolved += 1;
                     } else if q - keep_q > 0.0 {
                         reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
@@ -2068,7 +2098,7 @@ fn score_live_candidates(
         let concurrent = other_than(order.order_id);
         let bound = scan.values(&ScanAction {
             target: None, lots: 0..=0, alternate: Some((*scan_order, order.remaining_lots)), concurrent, requests: 1.0,
-        }, work).ok().and_then(|(values, _)| values.first().copied());
+        }, work).ok().and_then(|(values, _, _)| values.first().copied());
         let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
         let maximum_total = own_lots;
         let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;

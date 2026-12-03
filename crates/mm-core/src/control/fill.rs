@@ -262,6 +262,36 @@ impl<'a> CommandClock<'a> {
         Ok(standing)
     }
 
+    /// The Post's own answer delay s_P, over which an accepted Post is not
+    /// yet in the book (`reference_cycle` starts its cycle at the Post):
+    /// (E[min(s_P, v); accepted], the last retained answer time of an
+    /// accepted Post, the accepted share with no answer by then), from the
+    /// Post answer law. Unknown without it.
+    pub(super) fn post_delay(&self, v: f64) -> Result<(f64, f64, f64)> {
+        let law = self.law()?;
+        let accepted = self.accepted()?;
+        let points = &law.operations[0];
+        let last = points.last().map_or(0.0, |point| point.seconds);
+        let (mut integral, mut from, mut answered) = (0.0, 0.0, 0.0);
+        for point in points {
+            if point.seconds >= v {
+                break;
+            }
+            integral += (accepted - answered).max(0.0) * (point.seconds - from);
+            (from, answered) = (point.seconds, point.point);
+        }
+        integral += (accepted - answered).max(0.0) * (v - from).max(0.0);
+        let unanswered = (accepted - points.last().map_or(0.0, |point| point.point)).max(0.0);
+        Ok((integral, last, unanswered))
+    }
+
+    /// The published discretization of the Post (0), Cancel (1) and Amend
+    /// (2) answer laws and of the terminated amendments (3)
+    /// (`ConfirmationLatencyLaw::discretization`).
+    pub(super) fn discretization(&self) -> Result<[f64; 4]> {
+        Ok(self.law()?.discretization)
+    }
+
     /// Retained points of the largest answer law: the work of one
     /// `standing_over`, and the log of which bounds one `standing`.
     pub(super) fn points(&self) -> usize {
