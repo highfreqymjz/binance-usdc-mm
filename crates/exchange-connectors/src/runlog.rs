@@ -4,6 +4,14 @@
 //! source for accounting and recovery. Discardable debug emitters only
 //! try_send into a bounded queue; file I/O runs on a separate writer.
 //! Write failures are surfaced through a diagnostic counter.
+//!
+//! Two retention classes share the byte budget (`maximum_total_bytes`).
+//! Debug records (connections, feeds, gates, commands, per-stage latency,
+//! decisions) expire after `debug_window_ms`. Summary records (`retained`:
+//! process start and exit, halts, faults, recovery, WAL resume and the
+//! operating windows of #408) go to their own `runlog-summary-*` segments,
+//! which never expire by age: the oldest segment is deleted only when the
+//! directory would pass the budget.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -99,6 +107,22 @@ pub enum Category {
     /// Core checkpoints and WAL retention.
     Wal,
     Model,
+    /// One record per window of the operating measurements (#408).
+    Operating,
+}
+/// Whether a record outlives the debug window (the summary class).
+fn retained(category: Category, reason: Reason) -> bool {
+    match category {
+        Category::Process
+        | Category::Trip
+        | Category::Emergency
+        | Category::Fault
+        | Category::Recovery
+        | Category::Operating => true,
+        // The periodic checkpoint record is as frequent as the debug class.
+        Category::Wal => reason != Reason::CoreCheckpoint,
+        _ => false,
+    }
 }
 
 /// Current diagnostic reason codes, shared with log consumers.
@@ -192,26 +216,6 @@ pub enum Reason {
     // Added with ingress queue and WAL commit observability.
     LatencyWalCommit,
     IngressBatch,
-    /// Book construction completed (decode→book boundary).
-    LatencyBook,
-    /// Posterior (Hawkes + Bayesian) update completed (belief boundary).
-    LatencyBelief,
-    /// Published policy decision selected (decision boundary).
-    LatencyDecide,
-    /// Proposal finalized (proposal boundary).
-    LatencyPlan,
-    /// Admission/readiness gate evaluated (admit boundary).
-    LatencyAdmit,
-    /// Command durable-before-send gate passed (durable boundary).
-    LatencyDurable,
-    /// Command entered actual network send (send boundary).
-    LatencySend,
-    /// Venue ACK received (ack boundary).
-    LatencyAck,
-    /// Venue private event observed (private boundary).
-    LatencyPrivate,
-    /// Order/account reconciled with venue truth (reconciled boundary).
-    LatencyReconciled,
     // Added with core checkpoints and WAL retention.
     CoreCheckpoint,
     CoreCheckpointFailed,
@@ -251,17 +255,53 @@ pub enum Reason {
     LatencyReceiveToDecode,
     LatencyReceiveToBook,
     LatencyReceiveToObserve,
-    LatencyReceiveToBelief,
     LatencyReceiveToDecide,
     LatencyReceiveToPlan,
     LatencyReceiveToAdmit,
-    LatencyReceiveToDurable,
-    LatencyReceiveToSend,
-    LatencyReceiveToAck,
     LatencyReceiveToPrivate,
     LatencyReceiveToReconciled,
     // Added with the separated operational rates (#111).
     OperationalRates,
+    // Added with the operating measurements (#408). The command chain is
+    // timed per command on the service clock (`execution::SendTrace`): the
+    // order write runs on its own thread, so no per-turn mark reaches it.
+    /// Review first seen due → its record or refusal applied (search queue,
+    /// search and the wait for the event thread included).
+    LatencyDecisionDueToProposal,
+    /// The evaluated cut → its record or refusal applied.
+    LatencyDecisionCutToProposal,
+    /// The search itself, on its worker.
+    LatencyDecisionCompute,
+    /// Command prepared by its decision → its Attempt event.
+    LatencyDecisionToAttempt,
+    /// Attempt event → its durable watermark seen by the event thread (the
+    /// journal's fsync wakes the service loop; the wake is inside the wait).
+    LatencyAttemptToDurable,
+    /// Attempt event → the socket handoff.
+    LatencyAttemptToSend,
+    /// Socket handoff → the response read (a receipt, not venue effect).
+    LatencySendToAck,
+    /// Socket handoff of a post → its order's first fill seen, its full
+    /// fill, or its end without a full fill (cancelled or expired).
+    LatencySendToFirstFill,
+    LatencySendToFilled,
+    LatencySendToCancelled,
+    /// A side's confirmed order gone → the next decision record the engine
+    /// applied (it binds the orders as they then are).
+    LatencyRefillToValuation,
+    /// … → the socket handoff of that side's next post.
+    LatencyRefillToSend,
+    /// … → that side's next order confirmed resting.
+    LatencyRefillToResting,
+    /// Start of one driver tick → start of the next.
+    LatencyDriverGap,
+    /// The ingress queue first left undrained by a turn → first drained again.
+    LatencyBacklogRecovery,
+    /// Opening of inventory lots → their closing, first in first out; one
+    /// sample per closed run of lots, not per lot.
+    HoldingTime,
+    /// The operating measurements of one window.
+    OperatingWindow,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -455,16 +495,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     ),
     (Reason::LatencyWalCommit, "latency_wal_commit"),
     (Reason::IngressBatch, "ingress_batch"),
-    (Reason::LatencyBook, "latency_book"),
-    (Reason::LatencyBelief, "latency_belief"),
-    (Reason::LatencyDecide, "latency_decide"),
-    (Reason::LatencyPlan, "latency_plan"),
-    (Reason::LatencyAdmit, "latency_admit"),
-    (Reason::LatencyDurable, "latency_durable"),
-    (Reason::LatencySend, "latency_send"),
-    (Reason::LatencyAck, "latency_ack"),
-    (Reason::LatencyPrivate, "latency_private"),
-    (Reason::LatencyReconciled, "latency_reconciled"),
     (Reason::CoreCheckpoint, "core_checkpoint"),
     (Reason::CoreCheckpointFailed, "core_checkpoint_failed"),
     (Reason::ResumeCheckpoint, "resume_checkpoint"),
@@ -496,19 +526,12 @@ const REASON_CODES: &[(Reason, &str)] = &[
         Reason::LatencyReceiveToObserve,
         "latency_receive_to_observe",
     ),
-    (Reason::LatencyReceiveToBelief, "latency_receive_to_belief"),
     (Reason::LatencyReceiveToDecide, "latency_receive_to_decide"),
     (
         Reason::LatencyReceiveToPlan,
         "latency_receive_to_plan",
     ),
     (Reason::LatencyReceiveToAdmit, "latency_receive_to_admit"),
-    (
-        Reason::LatencyReceiveToDurable,
-        "latency_receive_to_durable",
-    ),
-    (Reason::LatencyReceiveToSend, "latency_receive_to_send"),
-    (Reason::LatencyReceiveToAck, "latency_receive_to_ack"),
     (
         Reason::LatencyReceiveToPrivate,
         "latency_receive_to_private",
@@ -518,6 +541,23 @@ const REASON_CODES: &[(Reason, &str)] = &[
         "latency_receive_to_reconciled",
     ),
     (Reason::OperationalRates, "operational_rates"),
+    (Reason::LatencyDecisionDueToProposal, "latency_decision_due_to_proposal"),
+    (Reason::LatencyDecisionCutToProposal, "latency_decision_cut_to_proposal"),
+    (Reason::LatencyDecisionCompute, "latency_decision_compute"),
+    (Reason::LatencyDecisionToAttempt, "latency_decision_to_attempt"),
+    (Reason::LatencyAttemptToDurable, "latency_attempt_to_durable"),
+    (Reason::LatencyAttemptToSend, "latency_attempt_to_send"),
+    (Reason::LatencySendToAck, "latency_send_to_ack"),
+    (Reason::LatencySendToFirstFill, "latency_send_to_first_fill"),
+    (Reason::LatencySendToFilled, "latency_send_to_filled"),
+    (Reason::LatencySendToCancelled, "latency_send_to_cancelled"),
+    (Reason::LatencyRefillToValuation, "latency_refill_to_valuation"),
+    (Reason::LatencyRefillToSend, "latency_refill_to_send"),
+    (Reason::LatencyRefillToResting, "latency_refill_to_resting"),
+    (Reason::LatencyDriverGap, "latency_driver_gap"),
+    (Reason::LatencyBacklogRecovery, "latency_backlog_recovery"),
+    (Reason::HoldingTime, "holding_time"),
+    (Reason::OperatingWindow, "operating_window"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
@@ -624,7 +664,9 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     /// Bounded structured diagnostics. Set only for an explicit no-send model
-    /// decision trace; arbitrary log detail remains redacted and short.
+    /// decision trace and for the request budget of an operating window
+    /// (its dimensions are named by the venue); arbitrary log detail
+    /// remains redacted and short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<serde_json::Value>,
 }
@@ -709,11 +751,12 @@ impl Event {
         self
     }
     pub fn diagnostic(mut self, value: serde_json::Value) -> Self {
-        if self.category == Category::Model
+        if (self.category == Category::Model
             && matches!(
                 self.reason,
                 Reason::DecisionTaken | Reason::DecisionRefused
-            )
+            ))
+            || (self.category == Category::Operating && self.reason == Reason::OperatingWindow)
         {
             self.diagnostic = Some(value);
         }
@@ -732,6 +775,7 @@ struct Shared {
     dropped: AtomicU64,
     truncated_diagnostics: AtomicU64,
     persistence_errors: AtomicU64,
+    resources: ResourceCells,
     origin: Instant,
     base_ns: u64,
 }
@@ -778,6 +822,18 @@ impl RunLog {
         self.inner
             .as_ref()
             .map_or(0, |(_, s)| s.persistence_errors.load(Ordering::Relaxed))
+    }
+    /// The latest resource counters of the writer thread's sampling; None
+    /// while disabled or before the first sample.
+    pub fn resources(&self) -> Option<ResourceSample> {
+        self.inner.as_ref().and_then(|(_, s)| s.resources.read())
+    }
+    /// The largest resident size sampled since the last call.
+    pub fn take_rss_window_peak(&self) -> Option<u64> {
+        self.inner
+            .as_ref()
+            .map(|(_, s)| s.resources.rss_window_peak_bytes.swap(0, Ordering::Relaxed))
+            .filter(|peak| *peak != 0)
     }
     /// Never blocks and never fails; a full queue counts a drop.
     pub fn emit(&self, event: Event) {
@@ -932,6 +988,7 @@ pub fn start(
         dropped: AtomicU64::new(0),
         truncated_diagnostics: AtomicU64::new(0),
         persistence_errors: AtomicU64::new(0),
+        resources: ResourceCells::default(),
         origin,
         base_ns,
     });
@@ -957,32 +1014,62 @@ pub fn start(
     ))
 }
 
+/// An open summary segment: the file, its path, its size and the UTC day
+/// (days since the epoch) of its records.
+struct SummarySegment {
+    file: std::io::BufWriter<std::fs::File>,
+    path: PathBuf,
+    bytes: u64,
+    day: u64,
+}
+const SUMMARY_PREFIX: &str = "runlog-summary-";
+const DAY_MS: u64 = 86_400_000;
+
 struct Writer {
     config: Config,
     file: Option<(std::io::BufWriter<std::fs::File>, PathBuf, u64, Instant)>,
     file_index: u64,
+    summary: Option<SummarySegment>,
+    summary_index: u64,
     last_dropped: u64,
     stats: Stats,
     prefix: String,
+    summary_prefix: String,
     shared: Arc<Shared>,
     last_maintenance: Instant,
 }
 impl Writer {
     fn new(config: Config, shared: Arc<Shared>) -> Self {
-        let prefix = format!("runlog-{:013}-{}-", wall_ms(), std::process::id());
+        let started = wall_ms();
+        let prefix = format!("runlog-{:013}-{}-", started, std::process::id());
+        let summary_prefix = format!("{SUMMARY_PREFIX}{:013}-{}-", started, std::process::id());
         Self {
             config,
             file: None,
             file_index: 0,
+            summary: None,
+            summary_index: 0,
             last_dropped: 0,
             stats: Stats::default(),
             prefix,
+            summary_prefix,
             shared,
             last_maintenance: Instant::now(),
         }
     }
+    /// Bytes the directory may hold besides the debug segment being written.
+    fn reserve_floor(&self) -> u64 {
+        self.config.maximum_total_bytes - self.config.maximum_file_bytes
+    }
+    /// A summary segment closes at half the retained budget (and at each UTC
+    /// day): deleting the oldest segment then always leaves at least half
+    /// of the budget's history, never an empty class.
+    fn summary_segment_bytes(&self) -> u64 {
+        self.reserve_floor() / 2
+    }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
         self.prune();
+        self.shared.resources.sample();
         let mut open = true;
         while open {
             let first = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -1030,6 +1117,7 @@ impl Writer {
                     self.file = None;
                 }
                 self.prune();
+                self.shared.resources.sample();
             }
         }
     }
@@ -1071,11 +1159,12 @@ impl Writer {
             return;
         };
         let bytes = line.len() as u64 + 1;
+        if retained(entry.category, entry.reason) {
+            self.write_summary(entry, &line, bytes);
+            return;
+        }
         if bytes > self.config.maximum_file_bytes {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            if entry.category == Category::Fault {
-                self.write_failure();
-            }
             return;
         }
         let rotate = self.file.as_ref().is_some_and(|(_, _, size, opened)| {
@@ -1102,6 +1191,56 @@ impl Writer {
             self.file = None;
         }
     }
+    /// A record of the summary class, into the current summary segment.
+    fn write_summary(&mut self, entry: &Entry, line: &str, bytes: u64) {
+        let limit = self.summary_segment_bytes();
+        if bytes > limit {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            if entry.category == Category::Fault {
+                self.write_failure();
+            }
+            return;
+        }
+        let day = entry.wall_ms / DAY_MS;
+        if self.summary.as_ref().is_some_and(|segment| {
+            segment.day != day || segment.bytes.saturating_add(bytes) > limit
+        }) {
+            self.flush();
+            self.summary = None;
+        }
+        if self.summary.is_none() {
+            self.open_summary(day);
+        }
+        let Some(segment) = &mut self.summary else {
+            self.write_failure();
+            return;
+        };
+        if segment.file.write_all(line.as_bytes()).is_ok() && segment.file.write_all(b"\n").is_ok() {
+            segment.bytes = segment.bytes.saturating_add(bytes);
+            self.stats.written += 1;
+        } else {
+            self.write_failure();
+            self.summary = None;
+        }
+    }
+    fn create(&mut self, path: &std::path::Path) -> Option<std::io::BufWriter<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(file) => {
+                self.stats.files += 1;
+                Some(std::io::BufWriter::new(file))
+            }
+            Err(_) => {
+                self.write_failure();
+                None
+            }
+        }
+    }
     fn open(&mut self) {
         if !self.prune() {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1112,18 +1251,21 @@ impl Writer {
             .directory
             .join(format!("{}{:06}.ndjson", self.prefix, self.file_index));
         self.file_index += 1;
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => {
-                self.stats.files += 1;
-                self.file = Some((std::io::BufWriter::new(file), path, 0, Instant::now()));
-            }
-            Err(_) => self.write_failure(),
+        if let Some(file) = self.create(&path) {
+            self.file = Some((file, path, 0, Instant::now()));
+        }
+    }
+    fn open_summary(&mut self, day: u64) {
+        // The class is bounded by deleting its oldest segments; a directory
+        // still over the budget costs debug records (`open`), not these.
+        self.prune();
+        let path = self
+            .config
+            .directory
+            .join(format!("{}{:06}.ndjson", self.summary_prefix, self.summary_index));
+        self.summary_index += 1;
+        if let Some(file) = self.create(&path) {
+            self.summary = Some(SummarySegment { file, path, bytes: 0, day });
         }
     }
     fn flush(&mut self) {
@@ -1133,17 +1275,30 @@ impl Writer {
             self.write_failure();
             self.file = None;
         }
+        if let Some(segment) = &mut self.summary
+            && segment.file.flush().is_err()
+        {
+            self.write_failure();
+            self.summary = None;
+        }
     }
-    /// Ordinary debug segments rotate at most each second and expire after
-    /// the configured trailing window (one segment of granularity).
+    /// Debug segments rotate at most each second and expire after the
+    /// configured trailing window (one segment of granularity). Summary
+    /// segments do not expire by age. Over the byte budget the oldest
+    /// summary segments go first, then unexpired debug segments: the debug
+    /// class is small and bounded by its window, so the pressure is the
+    /// summary class reaching the budget, and the trailing debug window
+    /// stays whole.
     fn prune(&mut self) -> bool {
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
+        let current_summary = self.summary.as_ref().map(|segment| segment.path.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
             self.write_failure();
             return false;
         };
         let age = Duration::from_millis(self.config.maximum_file_age_ms.min(1_000));
-        let mut files: Vec<(String, PathBuf, u64, bool, bool)> = dir
+        // name, path, bytes, summary, removable, expired
+        let mut files: Vec<(String, PathBuf, u64, bool, bool, bool)> = dir
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
@@ -1151,32 +1306,39 @@ impl Writer {
                     return None;
                 }
                 let meta = e.metadata().ok()?;
+                let path = e.path();
+                if name.starts_with(SUMMARY_PREFIX) {
+                    let removable = Some(&path) != current_summary.as_ref();
+                    return Some((name, path, meta.len(), true, removable, false));
+                }
                 let own = name.starts_with(&self.prefix);
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.elapsed().ok())
-                    .is_some_and(|e| e >= age);
-                let expired = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.elapsed().ok())
+                let elapsed = meta.modified().ok().and_then(|m| m.elapsed().ok());
+                let stale = elapsed.is_some_and(|e| e >= age);
+                let expired = elapsed
                     .is_some_and(|e| e >= Duration::from_millis(self.config.debug_window_ms));
-                Some((name, e.path(), meta.len(), own || stale, expired))
+                let removable = (own || stale) && Some(&path) != current.as_ref();
+                Some((name, path, meta.len(), false, removable, expired))
             })
             .collect();
+        // Names order each class by start time and segment index.
         files.sort();
-        let reserve_floor = self.config.maximum_total_bytes - self.config.maximum_file_bytes;
+        let reserve_floor = self.reserve_floor();
         let mut total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.2));
-        for (_, path, len, removable, expired) in &files {
-            if !expired && total <= reserve_floor {
-                continue;
-            }
-            if !removable || Some(path) == current.as_ref() {
-                continue;
-            }
-            if std::fs::remove_file(path).is_ok() {
-                total = total.saturating_sub(*len);
+        let passes: [fn(bool, bool) -> bool; 3] = [
+            |summary, expired| !summary && expired,
+            |summary, _| summary,
+            |summary, _| !summary,
+        ];
+        for (pass, selects) in passes.iter().enumerate() {
+            for (_, path, len, summary, removable, expired) in &mut files {
+                if !*removable || !selects(*summary, *expired) || (pass > 0 && total <= reserve_floor) {
+                    continue;
+                }
+                if std::fs::remove_file(&*path).is_ok() {
+                    total = total.saturating_sub(*len);
+                    *removable = false;
+                    *len = 0;
+                }
             }
         }
         total <= reserve_floor
@@ -1187,10 +1349,12 @@ impl Writer {
     }
 }
 
-/// Log2-bucket latency histogram, flushed as one record per stage per window.
+/// Latency histogram, flushed as one record per stage per window. Eight
+/// buckets per power of two: a reported quantile is the upper bound of its
+/// bucket, at most 12.5% above the true value.
 #[derive(Clone)]
 struct Histogram {
-    buckets: [u64; 64],
+    buckets: [u64; Histogram::BUCKETS],
     count: u64,
     sum: u128,
     max: u64,
@@ -1198,7 +1362,7 @@ struct Histogram {
 impl Default for Histogram {
     fn default() -> Self {
         Self {
-            buckets: [0; 64],
+            buckets: [0; Self::BUCKETS],
             count: 0,
             sum: 0,
             max: 0,
@@ -1206,8 +1370,25 @@ impl Default for Histogram {
     }
 }
 impl Histogram {
+    /// Values below 8 one each, then 8 per power of two up to 2^64.
+    const BUCKETS: usize = 8 + 61 * 8;
+    fn bucket(ns: u64) -> usize {
+        if ns < 8 {
+            return ns as usize;
+        }
+        let exponent = 63 - ns.leading_zeros() as usize;
+        8 + (exponent - 3) * 8 + ((ns >> (exponent - 3)) & 7) as usize
+    }
+    fn upper(bucket: usize) -> u64 {
+        if bucket < 8 {
+            return bucket as u64;
+        }
+        let exponent = (bucket - 8) / 8 + 3;
+        let step = ((bucket - 8) % 8) as u128;
+        u64::try_from(((9 + step) << (exponent - 3)) - 1).unwrap_or(u64::MAX)
+    }
     fn record(&mut self, ns: u64) {
-        let bucket = 63 - (ns | 1).leading_zeros() as usize;
+        let bucket = Self::bucket(ns);
         self.buckets[bucket] = self.buckets[bucket].saturating_add(1);
         self.count = self.count.saturating_add(1);
         self.sum = self.sum.saturating_add(u128::from(ns));
@@ -1220,7 +1401,7 @@ impl Histogram {
         for (i, n) in self.buckets.iter().enumerate() {
             seen = seen.saturating_add(*n);
             if seen >= target {
-                return if i >= 63 { u64::MAX } else { (2u64 << i) - 1 }.min(self.max);
+                return Self::upper(i).min(self.max);
             }
         }
         self.max
@@ -1229,44 +1410,42 @@ impl Histogram {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// Receive → the record decoded and about to be applied: the wait in
+    /// the ingress queue and its one typed decode.
     IngressLag,
+    /// The session's application of a decoded record (no decoding).
     SessionApply,
     DriverTick,
-    /// Canonical book construction completed (decode→book stage boundary).
-    Book,
-    /// Posterior (Hawkes + Bayesian) update completed (belief stage boundary).
-    Belief,
-    /// QVI candidate decision computed (qvi stage boundary).
-    QVI,
-    /// Proposal finalized (proposal stage boundary).
-    Plan,
-    /// Admission/readiness gate evaluated (admit stage boundary).
-    Admit,
-    /// Command durable-before-send gate passed (durable stage boundary).
-    Durable,
-    /// Command entered actual network send (send stage boundary).
-    Send,
-    /// Venue ACK received (ack stage boundary).
-    Ack,
-    /// Venue private event observed (private stage boundary).
-    Private,
-    /// Order/account reconciled with venue truth (reconciled stage boundary).
-    Reconciled,
     /// One write and fsync of the Core journal by its durability worker.
     WalCommit,
     /// Receive → each full-chain mark (`stage_marks::Mark`).
     ReceiveToDecode,
     ReceiveToBook,
     ReceiveToObserve,
-    ReceiveToBelief,
     ReceiveToDecide,
     ReceiveToPlan,
     ReceiveToAdmit,
-    ReceiveToDurable,
-    ReceiveToSend,
-    ReceiveToAck,
     ReceiveToPrivate,
     ReceiveToReconciled,
+    /// The decision and command chain, an order's life and the refill
+    /// (`Reason::Latency*` of the same names), timed per decision, command,
+    /// order and refill.
+    DecisionDueToProposal,
+    DecisionCutToProposal,
+    DecisionCompute,
+    DecisionToAttempt,
+    AttemptToDurable,
+    AttemptToSend,
+    SendToAck,
+    SendToFirstFill,
+    SendToFilled,
+    SendToCancelled,
+    RefillToValuation,
+    RefillToSend,
+    RefillToResting,
+    DriverGap,
+    BacklogRecovery,
+    Holding,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1276,29 +1455,31 @@ impl Stage {
             Self::IngressLag => 0,
             Self::SessionApply => 1,
             Self::DriverTick => 2,
-            Self::Book => 3,
-            Self::Belief => 4,
-            Self::QVI => 5,
-            Self::Plan => 6,
-            Self::Admit => 7,
-            Self::Durable => 8,
-            Self::Send => 9,
-            Self::Ack => 10,
-            Self::Private => 11,
-            Self::Reconciled => 12,
-            Self::WalCommit => 13,
-            Self::ReceiveToDecode => 14,
-            Self::ReceiveToBook => 15,
-            Self::ReceiveToObserve => 16,
-            Self::ReceiveToBelief => 17,
-            Self::ReceiveToDecide => 18,
-            Self::ReceiveToPlan => 19,
-            Self::ReceiveToAdmit => 20,
-            Self::ReceiveToDurable => 21,
-            Self::ReceiveToSend => 22,
-            Self::ReceiveToAck => 23,
-            Self::ReceiveToPrivate => 24,
-            Self::ReceiveToReconciled => 25,
+            Self::WalCommit => 3,
+            Self::ReceiveToDecode => 4,
+            Self::ReceiveToBook => 5,
+            Self::ReceiveToObserve => 6,
+            Self::ReceiveToDecide => 7,
+            Self::ReceiveToPlan => 8,
+            Self::ReceiveToAdmit => 9,
+            Self::ReceiveToPrivate => 10,
+            Self::ReceiveToReconciled => 11,
+            Self::DecisionDueToProposal => 12,
+            Self::DecisionCutToProposal => 13,
+            Self::DecisionCompute => 14,
+            Self::DecisionToAttempt => 15,
+            Self::AttemptToDurable => 16,
+            Self::AttemptToSend => 17,
+            Self::SendToAck => 18,
+            Self::SendToFirstFill => 19,
+            Self::SendToFilled => 20,
+            Self::SendToCancelled => 21,
+            Self::RefillToValuation => 22,
+            Self::RefillToSend => 23,
+            Self::RefillToResting => 24,
+            Self::DriverGap => 25,
+            Self::BacklogRecovery => 26,
+            Self::Holding => 27,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1307,48 +1488,65 @@ impl Stage {
             crate::stage_marks::Mark::Decode => Stage::ReceiveToDecode,
             crate::stage_marks::Mark::Book => Stage::ReceiveToBook,
             crate::stage_marks::Mark::Observe => Stage::ReceiveToObserve,
-            crate::stage_marks::Mark::Belief => Stage::ReceiveToBelief,
             crate::stage_marks::Mark::Decide => Stage::ReceiveToDecide,
             crate::stage_marks::Mark::Plan => Stage::ReceiveToPlan,
             crate::stage_marks::Mark::Admit => Stage::ReceiveToAdmit,
-            crate::stage_marks::Mark::Durable => Stage::ReceiveToDurable,
-            crate::stage_marks::Mark::Send => Stage::ReceiveToSend,
-            crate::stage_marks::Mark::Ack => Stage::ReceiveToAck,
             crate::stage_marks::Mark::Private => Stage::ReceiveToPrivate,
             crate::stage_marks::Mark::Reconciled => Stage::ReceiveToReconciled,
         }
     }
 }
-const STAGES: [(Stage, Reason); 26] = [
-    (Stage::IngressLag, Reason::LatencyIngressLag),
-    (Stage::SessionApply, Reason::LatencySessionApply),
-    (Stage::DriverTick, Reason::LatencyDriverTick),
-    (Stage::Book, Reason::LatencyBook),
-    (Stage::Belief, Reason::LatencyBelief),
-    (Stage::QVI, Reason::LatencyDecide),
-    (Stage::Plan, Reason::LatencyPlan),
-    (Stage::Admit, Reason::LatencyAdmit),
-    (Stage::Durable, Reason::LatencyDurable),
-    (Stage::Send, Reason::LatencySend),
-    (Stage::Ack, Reason::LatencyAck),
-    (Stage::Private, Reason::LatencyPrivate),
-    (Stage::Reconciled, Reason::LatencyReconciled),
-    (Stage::WalCommit, Reason::LatencyWalCommit),
-    (Stage::ReceiveToDecode, Reason::LatencyReceiveToDecode),
-    (Stage::ReceiveToBook, Reason::LatencyReceiveToBook),
-    (Stage::ReceiveToObserve, Reason::LatencyReceiveToObserve),
-    (Stage::ReceiveToBelief, Reason::LatencyReceiveToBelief),
-    (Stage::ReceiveToDecide, Reason::LatencyReceiveToDecide),
-    (Stage::ReceiveToPlan, Reason::LatencyReceiveToPlan),
-    (Stage::ReceiveToAdmit, Reason::LatencyReceiveToAdmit),
-    (Stage::ReceiveToDurable, Reason::LatencyReceiveToDurable),
-    (Stage::ReceiveToSend, Reason::LatencyReceiveToSend),
-    (Stage::ReceiveToAck, Reason::LatencyReceiveToAck),
-    (Stage::ReceiveToPrivate, Reason::LatencyReceiveToPrivate),
-    (
-        Stage::ReceiveToReconciled,
-        Reason::LatencyReceiveToReconciled,
-    ),
+/// A segment the operating window reports (#408) and its field names there.
+struct Segment {
+    name: &'static str,
+    count: &'static str,
+    p50: &'static str,
+    p99: &'static str,
+    p999: &'static str,
+    max: &'static str,
+}
+macro_rules! segment {
+    ($name:literal) => {
+        Some(Segment {
+            name: $name,
+            count: concat!($name, "_n"),
+            p50: concat!($name, "_p50_ns"),
+            p99: concat!($name, "_p99_ns"),
+            p999: concat!($name, "_p999_ns"),
+            max: concat!($name, "_max_ns"),
+        })
+    };
+}
+/// Every stage, its per-stage record and its operating-window segment.
+const STAGES: [(Stage, Reason, Option<Segment>); 28] = [
+    (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
+    (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
+    (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
+    (Stage::WalCommit, Reason::LatencyWalCommit, segment!("wal_commit")),
+    (Stage::ReceiveToDecode, Reason::LatencyReceiveToDecode, None),
+    (Stage::ReceiveToBook, Reason::LatencyReceiveToBook, segment!("receive_to_commit")),
+    (Stage::ReceiveToObserve, Reason::LatencyReceiveToObserve, None),
+    (Stage::ReceiveToDecide, Reason::LatencyReceiveToDecide, segment!("receive_to_decision")),
+    (Stage::ReceiveToPlan, Reason::LatencyReceiveToPlan, None),
+    (Stage::ReceiveToAdmit, Reason::LatencyReceiveToAdmit, None),
+    (Stage::ReceiveToPrivate, Reason::LatencyReceiveToPrivate, None),
+    (Stage::ReceiveToReconciled, Reason::LatencyReceiveToReconciled, None),
+    (Stage::DecisionDueToProposal, Reason::LatencyDecisionDueToProposal, segment!("decision_due_to_proposal")),
+    (Stage::DecisionCutToProposal, Reason::LatencyDecisionCutToProposal, segment!("decision_cut_to_proposal")),
+    (Stage::DecisionCompute, Reason::LatencyDecisionCompute, segment!("decision_compute")),
+    (Stage::DecisionToAttempt, Reason::LatencyDecisionToAttempt, segment!("decision_to_attempt")),
+    (Stage::AttemptToDurable, Reason::LatencyAttemptToDurable, segment!("attempt_to_durable")),
+    (Stage::AttemptToSend, Reason::LatencyAttemptToSend, segment!("attempt_to_send")),
+    (Stage::SendToAck, Reason::LatencySendToAck, segment!("send_to_ack")),
+    (Stage::SendToFirstFill, Reason::LatencySendToFirstFill, segment!("send_to_first_fill")),
+    (Stage::SendToFilled, Reason::LatencySendToFilled, segment!("send_to_filled")),
+    (Stage::SendToCancelled, Reason::LatencySendToCancelled, segment!("send_to_cancelled")),
+    (Stage::RefillToValuation, Reason::LatencyRefillToValuation, segment!("refill_to_valuation")),
+    (Stage::RefillToSend, Reason::LatencyRefillToSend, segment!("refill_to_send")),
+    (Stage::RefillToResting, Reason::LatencyRefillToResting, segment!("refill_to_resting")),
+    (Stage::DriverGap, Reason::LatencyDriverGap, segment!("driver_gap")),
+    (Stage::BacklogRecovery, Reason::LatencyBacklogRecovery, segment!("backlog_recovery")),
+    (Stage::Holding, Reason::HoldingTime, segment!("holding")),
 ];
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
@@ -1379,14 +1577,177 @@ pub(crate) fn peak_rss_bytes() -> Option<u64> {
     None
 }
 
+/// Host and process resource counters (#408), sampled by the writer thread
+/// at its one-second maintenance and read by the event thread as plain
+/// loads. Counters are cumulative; a window reports their differences.
+#[derive(Default)]
+struct ResourceCells {
+    samples: AtomicU64,
+    cpu_total_ticks: AtomicU64,
+    cpu_steal_ticks: AtomicU64,
+    cpu_idle_ticks: AtomicU64,
+    process_cpu_ns: AtomicU64,
+    rss_bytes: AtomicU64,
+    rss_window_peak_bytes: AtomicU64,
+    memory_available_bytes: AtomicU64,
+    psi_cpu_some_us: AtomicU64,
+    psi_memory_some_us: AtomicU64,
+    psi_memory_full_us: AtomicU64,
+    psi_io_some_us: AtomicU64,
+    psi_io_full_us: AtomicU64,
+    /// `ResourceSample::HOST_CPU` and the other source bits.
+    sources: AtomicU64,
+}
+/// One reading of the resource counters. A source the host does not offer
+/// (no `/proc`, no pressure files) is absent from `sources` and reads 0.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceSample {
+    pub samples: u64,
+    /// Host CPU time of `/proc/stat` (all CPUs, clock ticks): total, the
+    /// part stolen by the hypervisor, and idle including I/O wait.
+    pub cpu_total_ticks: u64,
+    pub cpu_steal_ticks: u64,
+    pub cpu_idle_ticks: u64,
+    /// User and system CPU time of this process, all threads.
+    pub process_cpu_ns: u64,
+    pub rss_bytes: u64,
+    pub memory_available_bytes: u64,
+    /// Pressure stall totals of `/proc/pressure/*` (microseconds).
+    pub psi_cpu_some_us: u64,
+    pub psi_memory_some_us: u64,
+    pub psi_memory_full_us: u64,
+    pub psi_io_some_us: u64,
+    pub psi_io_full_us: u64,
+    pub sources: u64,
+}
+impl ResourceSample {
+    pub const HOST_CPU: u64 = 1;
+    pub const PROCESS_CPU: u64 = 2;
+    pub const RSS: u64 = 4;
+    pub const MEMORY_AVAILABLE: u64 = 8;
+    pub const PSI_CPU: u64 = 16;
+    pub const PSI_MEMORY: u64 = 32;
+    pub const PSI_IO: u64 = 64;
+    pub fn has(&self, source: u64) -> bool {
+        self.sources & source != 0
+    }
+}
+/// The first line of a small `/proc` file starting with `prefix`, after it.
+fn proc_line(path: &str, prefix: &str) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    for line in std::io::BufReader::new(file).lines().take(64) {
+        let line = line.ok()?;
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+/// `total=` of a pressure line (`some …` or `full …`), microseconds.
+fn pressure_total(path: &str, kind: &str) -> Option<u64> {
+    proc_line(path, kind)?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+impl ResourceCells {
+    /// Runs on the writer thread only.
+    fn sample(&self) {
+        let mut sources = 0;
+        if let Some(line) = proc_line("/proc/stat", "cpu ") {
+            // user nice system idle iowait irq softirq steal [guest guest_nice]:
+            // the guest columns are already inside user and nice.
+            let ticks: Vec<u64> = line.split_whitespace().take(8).filter_map(|t| t.parse().ok()).collect();
+            if ticks.len() == 8 {
+                self.cpu_total_ticks.store(ticks.iter().fold(0u64, |sum, t| sum.saturating_add(*t)), Ordering::Relaxed);
+                self.cpu_steal_ticks.store(ticks[7], Ordering::Relaxed);
+                self.cpu_idle_ticks.store(ticks[3].saturating_add(ticks[4]), Ordering::Relaxed);
+                sources |= ResourceSample::HOST_CPU;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            // getrusage initializes the complete record on successful return.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+                let usage = unsafe { usage.assume_init() };
+                let ns = |t: libc::timeval| {
+                    u64::try_from(t.tv_sec).unwrap_or(0).saturating_mul(1_000_000_000)
+                        .saturating_add(u64::try_from(t.tv_usec).unwrap_or(0).saturating_mul(1_000))
+                };
+                self.process_cpu_ns.store(ns(usage.ru_utime).saturating_add(ns(usage.ru_stime)), Ordering::Relaxed);
+                sources |= ResourceSample::PROCESS_CPU;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
+            .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+            && let Ok(page) = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        {
+            let rss = pages.saturating_mul(page);
+            self.rss_bytes.store(rss, Ordering::Relaxed);
+            self.rss_window_peak_bytes.fetch_max(rss, Ordering::Relaxed);
+            sources |= ResourceSample::RSS;
+        }
+        if let Some(kib) = proc_line("/proc/meminfo", "MemAvailable:")
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        {
+            self.memory_available_bytes.store(kib.saturating_mul(1024), Ordering::Relaxed);
+            sources |= ResourceSample::MEMORY_AVAILABLE;
+        }
+        if let Some(some) = pressure_total("/proc/pressure/cpu", "some ") {
+            self.psi_cpu_some_us.store(some, Ordering::Relaxed);
+            sources |= ResourceSample::PSI_CPU;
+        }
+        if let (Some(some), Some(full)) = (
+            pressure_total("/proc/pressure/memory", "some "),
+            pressure_total("/proc/pressure/memory", "full "),
+        ) {
+            self.psi_memory_some_us.store(some, Ordering::Relaxed);
+            self.psi_memory_full_us.store(full, Ordering::Relaxed);
+            sources |= ResourceSample::PSI_MEMORY;
+        }
+        if let (Some(some), Some(full)) = (
+            pressure_total("/proc/pressure/io", "some "),
+            pressure_total("/proc/pressure/io", "full "),
+        ) {
+            self.psi_io_some_us.store(some, Ordering::Relaxed);
+            self.psi_io_full_us.store(full, Ordering::Relaxed);
+            sources |= ResourceSample::PSI_IO;
+        }
+        self.sources.store(sources, Ordering::Relaxed);
+        self.samples.fetch_add(1, Ordering::Release);
+    }
+    fn read(&self) -> Option<ResourceSample> {
+        let samples = self.samples.load(Ordering::Acquire);
+        (samples != 0).then(|| ResourceSample {
+            samples,
+            cpu_total_ticks: self.cpu_total_ticks.load(Ordering::Relaxed),
+            cpu_steal_ticks: self.cpu_steal_ticks.load(Ordering::Relaxed),
+            cpu_idle_ticks: self.cpu_idle_ticks.load(Ordering::Relaxed),
+            process_cpu_ns: self.process_cpu_ns.load(Ordering::Relaxed),
+            rss_bytes: self.rss_bytes.load(Ordering::Relaxed),
+            memory_available_bytes: self.memory_available_bytes.load(Ordering::Relaxed),
+            psi_cpu_some_us: self.psi_cpu_some_us.load(Ordering::Relaxed),
+            psi_memory_some_us: self.psi_memory_some_us.load(Ordering::Relaxed),
+            psi_memory_full_us: self.psi_memory_full_us.load(Ordering::Relaxed),
+            psi_io_some_us: self.psi_io_some_us.load(Ordering::Relaxed),
+            psi_io_full_us: self.psi_io_full_us.load(Ordering::Relaxed),
+            sources: self.sources.load(Ordering::Relaxed),
+        })
+    }
+}
+
 /// Caller-side stage timing. Allocation-free on record; one record per
 /// non-empty stage per window.
 pub struct Latency {
     window: Duration,
     started: Instant,
-    stages: [Histogram; 26],
+    stages: [Histogram; 28],
     batches: Batches,
-    /// Core batch fsync totals and the last reported total.
+    /// The Core batch fsync total and the total at the last window's end.
     fsyncs: u64,
     flushed_fsyncs: u64,
     rates: Rates,
@@ -1406,12 +1767,22 @@ pub struct Rates {
     pub sends: u64,
     pub fills: u64,
 }
+/// Count and quantiles of one operating-window segment so far.
+#[derive(Debug, Clone, Serialize)]
+pub struct SegmentQuantiles {
+    pub segment: &'static str,
+    pub count: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    pub max_ns: u64,
+}
 impl Latency {
     pub fn new(window_ms: u64) -> Self {
         Self {
             window: Duration::from_millis(window_ms.max(1)),
             started: Instant::now(),
-            stages: Default::default(),
+            stages: std::array::from_fn(|_| Histogram::default()),
             batches: Batches::default(),
             fsyncs: 0,
             flushed_fsyncs: 0,
@@ -1455,16 +1826,45 @@ impl Latency {
             u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX),
         );
     }
-    pub fn flush_if_due(&mut self, log: &RunLog) {
-        if self.started.elapsed() >= self.window {
-            self.flush(log);
-        }
+    pub fn due(&self) -> bool {
+        self.started.elapsed() >= self.window
     }
-    pub fn flush(&mut self, log: &RunLog) {
-        for (i, (_, reason)) in STAGES.iter().enumerate() {
+    /// The operating-window segments of the current window so far.
+    pub fn segments(&self) -> Vec<SegmentQuantiles> {
+        STAGES
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, _, segment))| {
+                let h = &self.stages[i];
+                segment.as_ref().filter(|_| h.count != 0).map(|segment| SegmentQuantiles {
+                    segment: segment.name,
+                    count: h.count,
+                    p50_ns: h.quantile(500),
+                    p99_ns: h.quantile(990),
+                    p999_ns: h.quantile(999),
+                    max_ns: h.max,
+                })
+            })
+            .collect()
+    }
+    /// Ends the window: one record per non-empty stage, the batch and rate
+    /// records, and `operating` (the window record of the operating
+    /// measurements, #408) completed with the window's segments and counts.
+    pub fn flush(&mut self, log: &RunLog, operating: Option<Event>) {
+        let mut operating = operating;
+        for (i, (_, reason, segment)) in STAGES.iter().enumerate() {
             let h = std::mem::take(&mut self.stages[i]);
             if h.count == 0 {
                 continue;
+            }
+            if let (Some(segment), Some(event)) = (segment, operating.as_mut()) {
+                event.values.extend([
+                    (segment.count, i128::from(h.count)),
+                    (segment.p50, i128::from(h.quantile(500))),
+                    (segment.p99, i128::from(h.quantile(990))),
+                    (segment.p999, i128::from(h.quantile(999))),
+                    (segment.max, i128::from(h.max)),
+                ]);
             }
             log.emit(
                 Event::new(Category::Latency, *reason)
@@ -1479,18 +1879,17 @@ impl Latency {
             );
         }
         let b = std::mem::take(&mut self.batches);
+        // Each window reports the fsyncs since the previous window once.
+        let fsyncs = self.fsyncs.saturating_sub(self.flushed_fsyncs);
+        self.flushed_fsyncs = self.fsyncs;
         if b.batches > 0 {
             log.emit(
                 Event::new(Category::Latency, Reason::IngressBatch)
                     .value("batches", b.batches)
                     .value("records", b.records)
                     .value("max", b.max)
-                    .value(
-                        "core_fsyncs",
-                        self.fsyncs.saturating_sub(self.flushed_fsyncs),
-                    ),
+                    .value("core_fsyncs", fsyncs),
             );
-            self.flushed_fsyncs = self.fsyncs;
         }
         let r = std::mem::take(&mut self.rates);
         let seconds = self.started.elapsed().as_secs_f64().max(1e-9);
@@ -1511,6 +1910,15 @@ impl Latency {
                 .value("sends_per_s_milli", (per(r.sends) * 1e3) as u64)
                 .value("fills_per_s_milli", (per(r.fills) * 1e3) as u64),
         );
+        if let Some(event) = operating {
+            log.emit(
+                event
+                    .value("events", r.events)
+                    .value("ingress_batches", b.batches)
+                    .value("ingress_batch_max", b.max)
+                    .value("core_fsyncs", fsyncs),
+            );
+        }
         self.started = Instant::now();
     }
 }

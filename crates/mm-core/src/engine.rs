@@ -144,6 +144,16 @@ pub struct AccountHealth {
     pub book_epoch: u64,
     pub book_sequence: u64,
 }
+impl AccountHealth {
+    /// Any of its validities has ended: the engine refreshes health before
+    /// it decides (`Engine::next_work`).
+    pub fn expired(&self, now_ns: u64) -> bool {
+        now_ns >= self.valid_until_ns
+            || now_ns >= self.public_valid_until_ns
+            || now_ns >= self.private_valid_until_ns
+            || now_ns >= self.transport_valid_until_ns
+    }
+}
 /// The Core margin predicate against one marked account snapshot. The
 /// venue funds an increase of the position from the account's free margin
 /// (Binance `availableBalance`, already net of the open orders' margin);
@@ -10817,12 +10827,7 @@ impl Engine {
         if !self.state.halted.is_empty() {
             return Ok(idle(exit));
         }
-        if self.state.health.as_ref().is_none_or(|health| {
-            now_ns >= health.valid_until_ns
-                || now_ns >= health.public_valid_until_ns
-                || now_ns >= health.private_valid_until_ns
-                || now_ns >= health.transport_valid_until_ns
-        }) {
+        if self.state.health.as_ref().is_none_or(|health| health.expired(now_ns)) {
             return Ok(Work::RefreshHealth);
         }
         let health = self.state.health.as_ref().ok_or("account health unavailable")?;
@@ -10876,7 +10881,7 @@ impl Engine {
         // is in flight.
         let mut safety = self.state.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
-        if safety.renewal_due() || !safety.armed() {
+        if safety.renewal_needed() {
             return renewal_work(&safety);
         }
         if self.state.model.is_some() && self.state.control.is_some() {

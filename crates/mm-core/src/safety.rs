@@ -180,18 +180,24 @@ impl Safety {
     /// An attempt that is unconfirmed and still inside its delivery budget:
     /// its acknowledgement may yet be accepted.
     pub fn renewal_in_flight(&self) -> bool {
+        self.renewal_in_flight_at(self.clock_ms)
+    }
+    fn renewal_in_flight_at(&self, clock_ms: u64) -> bool {
         self.renewal.as_ref().is_some_and(|r| {
             r.confirmed_at_ms.is_none()
-                && self.clock_ms.saturating_sub(r.requested_at_ms) < self.policy.delivery_budget_ms
+                && clock_ms.saturating_sub(r.requested_at_ms) < self.policy.delivery_budget_ms
         })
     }
     /// When the next renewal may be requested: right after an attempt in
     /// flight runs out of its delivery budget, else one interval after the
     /// latest attempt (confirmed or lost); now when there has been none.
     pub fn renewal_due_at_ms(&self) -> u64 {
+        self.renewal_due_at_ms_at(self.clock_ms)
+    }
+    fn renewal_due_at_ms_at(&self, clock_ms: u64) -> u64 {
         match &self.renewal {
-            None => self.clock_ms,
-            Some(r) if self.renewal_in_flight() => r
+            None => clock_ms,
+            Some(r) if self.renewal_in_flight_at(clock_ms) => r
                 .requested_at_ms
                 .saturating_add(self.policy.delivery_budget_ms),
             Some(r) => r
@@ -200,7 +206,19 @@ impl Safety {
         }
     }
     pub fn renewal_due(&self) -> bool {
-        !self.renewal_in_flight() && self.clock_ms >= self.renewal_due_at_ms()
+        self.renewal_due_at(self.clock_ms)
+    }
+    fn renewal_due_at(&self, clock_ms: u64) -> bool {
+        !self.renewal_in_flight_at(clock_ms) && clock_ms >= self.renewal_due_at_ms_at(clock_ms)
+    }
+    /// The deadman comes before any decision: its renewal is due, or it is
+    /// not armed (`Engine::next_work`).
+    pub fn renewal_needed(&self) -> bool {
+        self.renewal_needed_at(self.clock_ms)
+    }
+    /// `renewal_needed` as it would read once ticked to `clock_ms`.
+    pub fn renewal_needed_at(&self, clock_ms: u64) -> bool {
+        self.renewal_due_at(clock_ms) || !self.armed_at(clock_ms)
     }
     pub fn request_renewal(&mut self, rules: u64) -> Result<u64> {
         if !self.healthy(rules) {
@@ -243,10 +261,13 @@ impl Safety {
     /// latest confirmed renewal, still has more than one delivery budget
     /// left.
     pub fn armed(&self) -> bool {
+        self.armed_at(self.clock_ms)
+    }
+    fn armed_at(&self, clock_ms: u64) -> bool {
         self.confirmed.as_ref().is_some_and(|r| {
             r.confirmed_at_ms.is_some()
-                && self.clock_ms >= r.requested_at_ms
-                && self.clock_ms - r.requested_at_ms
+                && clock_ms >= r.requested_at_ms
+                && clock_ms - r.requested_at_ms
                     < self.policy.countdown_ms - self.policy.delivery_budget_ms
         })
     }

@@ -1586,6 +1586,26 @@ pub struct LiveScanCoverage {
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
     pub elapsed_ns: u64,
+    /// The post prices of each side without an order (0 the ask, 1 the bid).
+    /// Counts only: nothing reads them to value or choose.
+    pub posts: [PostSideCoverage; 2],
+}
+
+/// What became of one side's post prices in a live scan. `prices` is every
+/// price generated; each is in exactly one of the other counts, or was left
+/// out with a reason in `Decision::omissions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostSideCoverage {
+    pub prices: u32,
+    /// All legal quantities valued.
+    pub valued: u32,
+    /// Excluded by the proven upper bound (out of every row's reach).
+    pub out_of_reach: u32,
+    /// No legal quantity: the inventory room is below the venue minimum.
+    pub no_legal_quantity: u32,
+    /// Left unvalued by the deadline or the work budget.
+    pub uncovered: u32,
 }
 
 /// A valued live command, before its plan is formed.
@@ -1869,13 +1889,21 @@ fn score_live_candidates(
         let mut side_rows: Vec<&PostRow> = post_rows.iter().filter(|row| row.side == side).collect();
         if side > 0 { side_rows.reverse(); }
         for row in side_rows {
+            let post = usize::from(side > 0);
+            coverage.posts[post].prices += 1;
             if !open {
                 coverage.prices_uncovered += 1;
+                coverage.posts[post].uncovered += 1;
                 continue;
             }
             let maximum = row.max_lots.min(room);
             if !reaches(side, row.price) || maximum < row.minimum {
                 coverage.prices_bounded += 1;
+                if reaches(side, row.price) {
+                    coverage.posts[post].no_legal_quantity += 1;
+                } else {
+                    coverage.posts[post].out_of_reach += 1;
+                }
                 continue;
             }
             let queue = match entry_queue(side, row.price) {
@@ -1895,8 +1923,11 @@ fn score_live_candidates(
             let price = row.price;
             let legal = |target_lots: i64| (row.certified || row.legal(inputs, target_lots).unwrap_or(false))
                 .then_some(LiveCommand::Post { side, price, lots: target_lots });
+            let (valued, uncovered) = (coverage.prices_valued, coverage.prices_uncovered);
             open = value_action(action, &legal, &format!("post-{side}-{price}"),
                 decision, &mut coverage, &mut positives, &mut best_q, work)?;
+            coverage.posts[post].valued += coverage.prices_valued - valued;
+            coverage.posts[post].uncovered += coverage.prices_uncovered - uncovered;
         }
     }
     // Amendments of each resting order. The new generation joins the back
