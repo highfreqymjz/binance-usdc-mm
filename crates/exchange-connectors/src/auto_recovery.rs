@@ -341,6 +341,7 @@ pub struct Recovery {
     pager_slots: Vec<usize>,
     funding_pager: Option<FundingPager>,
     adjusted_funding_interval_ms: Option<u64>,
+    adjusted_funding_rate_bounds: Option<(i128, i128)>,
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
@@ -419,6 +420,7 @@ impl Recovery {
             pager_slots: vec![],
             funding_pager: None,
             adjusted_funding_interval_ms: None,
+            adjusted_funding_rate_bounds: None,
             stage_trace: vec![],
         })
     }
@@ -772,6 +774,7 @@ impl Recovery {
                         facts: vec![mm_core::input::Fact::FundingHistory(
                             mm_core::facts::FundingHistory {
                                 adjusted_interval_ms: self.adjusted_funding_interval_ms,
+                                adjusted_rate_bounds: self.adjusted_funding_rate_bounds,
                                 ..self.funding_pager.as_ref().ok_or("missing recovery funding pager")?.history()
                             },
                         )],
@@ -898,9 +901,20 @@ impl Recovery {
                 let info = answered(&self.proof, queries.len() - 1)?;
                 let rows: Vec<serde_json::Value> = serde_json::from_slice(&info.body).map_err(|e| e.to_string())?;
                 let mut matching = rows.iter().filter(|row| row["symbol"].as_str() == Some(&binding.contract.identity.instrument));
-                self.adjusted_funding_interval_ms = matching.next().map(|row| {
+                let row = matching.next();
+                self.adjusted_funding_interval_ms = row.map(|row| {
                     row["fundingIntervalHours"].as_u64().filter(|hours| *hours > 0)
                         .and_then(|hours| hours.checked_mul(3_600_000)).ok_or("invalid adjusted Funding interval")
+                }).transpose()?;
+                // The rate floor and cap the venue applies to the symbol.
+                self.adjusted_funding_rate_bounds = row.map(|row| -> Result<(i128, i128)> {
+                    let atoms = |field: &str| -> Result<i128> {
+                        let text = row[field].as_str().ok_or_else(|| format!("fundingInfo lacks {field}"))?;
+                        mm_core::wide_atoms(text, mm_core::facts::SETTLED_FUNDING_RATE_SCALE)
+                    };
+                    let (floor, cap) = (atoms("adjustedFundingRateFloor")?, atoms("adjustedFundingRateCap")?);
+                    if floor > cap { return Err("fundingInfo floor above cap".into()); }
+                    Ok((floor, cap))
                 }).transpose()?;
                 if matching.next().is_some() { return Err("duplicate Funding adjustment for bound symbol".into()); }
                 self.hashes.push(info.body_sha256());

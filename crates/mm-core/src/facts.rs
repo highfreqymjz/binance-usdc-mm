@@ -18,11 +18,27 @@ pub struct FundingForecast {
 pub struct LocalFundingPrediction {
     pub target_ms: u64,
     pub following_ms: u64,
+    /// Support: the prediction interval hulled with the point.
     pub rate: crate::control::interval::Interval,
+    /// Conditional mean of the settled rate (the point law).
+    pub point_rate: f64,
+    /// Weight of the matched settlements in `point_rate`; 0 is the venue's
+    /// forecast alone (the prior).
+    pub point_data_weight: f64,
     pub evidence_sha256: String,
 }
 
 impl FundingForecast {
+    /// The forecast rate rounded to binary64.
+    pub fn rate(&self) -> f64 {
+        self.rate_atoms as f64 / 10_f64.powi(i32::from(self.rate_scale))
+    }
+
+    /// Time from the forecast's event to its settlement, ms.
+    pub fn lead_ms(&self) -> Option<u64> {
+        self.next_funding_ms.checked_sub(self.event_ms)
+    }
+
     pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
         use crate::control::interval::Interval;
         let denominator = 10_i128.checked_pow(u32::from(self.rate_scale))
@@ -37,6 +53,13 @@ pub struct FundingHistory {
     /// Symbol-specific adjustment published by fundingInfo at this recovery cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusted_interval_ms: Option<u64>,
+    /// The symbol's Funding rate floor and cap in `SETTLED_FUNDING_RATE_SCALE`
+    /// atoms, as fundingInfo published them at this recovery cut
+    /// (adjustedFundingRateFloor, adjustedFundingRateCap). None when the
+    /// venue published no adjustment for the symbol: no rule bound is then
+    /// known from the venue's interfaces.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub adjusted_rate_bounds: Option<(i128, i128)>,
     pub since_ms: u64,
     pub requested_end_ms: u64,
     pub complete: bool,
@@ -59,12 +82,29 @@ impl FundingHistory {
     }
 }
 
+/// Decimal places of `FundingSettlementObservation::rate_atoms`.
+pub const SETTLED_FUNDING_RATE_SCALE: u8 = 18;
+
 /// A public settled rate in 10^-18 units. This does not book private cash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FundingSettlementObservation {
     pub settlement_ms: u64,
     pub rate_atoms: i128,
+}
+
+impl FundingSettlementObservation {
+    /// The settled rate: an enclosure of the exact decimal.
+    pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+        Interval::from_integer(self.rate_atoms)
+            .div_positive(Interval::from_integer(10_i128.pow(u32::from(SETTLED_FUNDING_RATE_SCALE))))
+    }
+
+    /// The settled rate rounded to binary64.
+    pub fn rate(&self) -> f64 {
+        self.rate_atoms as f64 / 10_f64.powi(i32::from(SETTLED_FUNDING_RATE_SCALE))
+    }
 }
 
 /// Exact rates in 10^-18 units. Historical extrema do not bound future rates.
