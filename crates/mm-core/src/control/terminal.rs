@@ -134,6 +134,12 @@ pub struct TerminalExitRow {
     /// accumulated wealth to Official Mark accounting, where every branch
     /// below is priced. Zero for a flat arrival.
     pub arriving_potential_money: Interval,
+    /// Φ(s_T) computed in binary64 from the point inputs it is made of (the
+    /// touch, the Official Mark at its venue precision, the response's
+    /// memory term): the point the point disposal subtracts. None when an
+    /// input has no point. Never taken from `arriving_potential_money`,
+    /// whose outward rounding is that of its inputs' magnitude.
+    pub arriving_potential_point: Option<f64>,
     pub valuation: TerminalExitValuation,
 }
 
@@ -162,24 +168,82 @@ impl TerminalExitRow {
         }).transpose()
     }
 
-    /// Enclose exit values over every branch with positive probability.
-    pub fn clearance_value_envelope(&self, opening_mark_domain: Interval) -> Result<ValueVector> {
-        self.check_opening_mark(opening_mark_domain)?;
-        let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
-        let mut envelope: Option<ValueVector> = None;
-        for outcome in outcomes {
-            if let Some(value) = self.transformed_branch(outcome, opening_mark_domain)? {
-                envelope = Some(match envelope {
-                    Some(prior) => prior.hull(&value)?,
-                    None => value,
-                });
-            }
+    /// The disposal under the point law (#407 K6, final design §10): the
+    /// probability-weighted branch values at the point opening Mark,
+    /// computed in binary64 from the branches' point inputs (probability,
+    /// fills, closing Mark, cash, fees, Funding, remainder), less the point
+    /// arrival potential. It exists only when every positive-mass branch's
+    /// inputs are points, those probabilities sum to one, and the result is
+    /// finite. A branch value is a small difference of large terms (marked
+    /// inventory against cash), so it is never read back from the outward
+    /// rounded enclosure of `valued_branch`, whose width is that of the
+    /// terms. An exit law that only bounds how the exit splits between its
+    /// branches, or the price of a later disposal, has no point: the
+    /// disposal is then Unknown to the reference, never the center of its
+    /// enclosure.
+    fn point_disposal(&self, opening_mark: Option<f64>) -> Option<ValueVector> {
+        let mark = opening_mark.filter(|mark| mark.is_finite() && *mark > 0.0)?;
+        let potential = self.arriving_potential_point.filter(|potential| potential.is_finite())?;
+        if self.inventory_lots == 0 && potential != 0.0 {
+            return None;
         }
-        envelope.ok_or_else(|| "terminal exit lacks a branch with positive probability".into())
+        let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
+        let exact = |value: Interval| (value.lower == value.upper && value.lower.is_finite()).then_some(value.lower);
+        let mut total = [0.0_f64; 3];
+        let mut resources = ValueVector::zero().resources.map(|_| 0.0_f64);
+        let mut mass = 0.0;
+        for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
+            // The same reduce-only and support checks as the enclosure.
+            outcome.valued_branch(self.inventory_lots, Interval::point(mark)).ok()??;
+            let probability = exact(outcome.probability)?;
+            let (low, high) = outcome.net_fill_lots;
+            if low != high {
+                return None;
+            }
+            let closing_lots = self.inventory_lots.checked_add(low)? as f64;
+            let mut profit = closing_lots * exact(outcome.closing_mark_money_per_lot)? - self.inventory_lots as f64 * mark
+                + exact(outcome.gross_trade_cash)? - exact(outcome.fees)? + exact(outcome.funding)?
+                + exact(outcome.other_trading_cash)? - exact(outcome.operating_costs)? - potential;
+            let mut maker_notional = exact(outcome.maker_notional)?;
+            let mut running_risk = exact(outcome.running_risk)?;
+            let mut used = [0.0_f64; super::reward::RESOURCE_COUNT];
+            used[REQUESTS] = exact(outcome.requests)?;
+            used[CAPITAL_SECONDS] = exact(outcome.capital_seconds)?;
+            match &outcome.remainder {
+                TerminalRemainder::SettledFlat => {}
+                TerminalRemainder::Outstanding(Some(remainder)) => {
+                    profit += exact(remainder.profit)?;
+                    maker_notional += exact(remainder.maker_notional)?;
+                    running_risk += exact(remainder.running_risk)?;
+                    for (used, &component) in used.iter_mut().zip(&remainder.resources) {
+                        *used += exact(component)?;
+                    }
+                }
+                TerminalRemainder::Outstanding(None) => return None,
+            }
+            for (sum, component) in total.iter_mut().zip([profit, maker_notional, running_risk]) {
+                *sum += probability * component;
+            }
+            for (sum, component) in resources.iter_mut().zip(used) {
+                *sum += probability * component;
+            }
+            mass += probability;
+        }
+        // The branch probabilities are binary64 points of one law: the one
+        // branch mass rule (`reward::branch_mass_tolerance`).
+        ((mass - 1.0).abs() <= super::reward::branch_mass_tolerance(outcomes.len())
+            && total.iter().chain(&resources).all(|sum| sum.is_finite()))
+            .then_some(())?;
+        let mut value = ValueVector::zero();
+        value.profit = Interval::point(total[0]);
+        value.maker_notional = Interval::point(total[1]);
+        value.running_risk = Interval::point(total[2]);
+        value.resources = resources.map(Interval::point);
+        Some(value)
     }
 
     fn inventory_terminal(
-        &self, opening_mark_domain: Interval, scratch: &mut MixtureScratch,
+        &self, opening_mark_domain: Interval, opening_mark_point: Option<f64>, scratch: &mut MixtureScratch,
         work: &mut dyn SolverWork,
     ) -> Result<InventoryTerminal> {
         self.check_opening_mark(opening_mark_domain)?;
@@ -212,7 +276,7 @@ impl TerminalExitRow {
         } else {
             None
         };
-        Ok(InventoryTerminal { lots: self.inventory_lots, disposal, wealth })
+        Ok(InventoryTerminal { lots: self.inventory_lots, disposal, point: self.point_disposal(opening_mark_point), wealth })
     }
 }
 
@@ -257,7 +321,6 @@ impl TerminalExitScope {
 pub struct TerminalExitEvidence {
     pub scope: TerminalExitScope,
     pub opening_mark_money_per_lot: Interval,
-    conditional_rows_sha256: String,
     terminal_values_sha256: String,
 }
 
@@ -270,6 +333,7 @@ impl TerminalExitEvidence {
         rows: &[TerminalExitRow],
         lattice: std::ops::RangeInclusive<i64>,
         opening_mark_domain: Interval,
+        opening_mark_point: Option<f64>,
         work: &mut dyn SolverWork,
     ) -> Result<(Self, Vec<InventoryTerminal>)> {
         scope.validate()?;
@@ -286,12 +350,12 @@ impl TerminalExitEvidence {
         let mut values = Vec::with_capacity(rows.len());
         let mut scratch = MixtureScratch::default();
         for row in rows {
-            values.push(row.inventory_terminal(opening_mark_domain, &mut scratch, work)?);
+            values.push(row.inventory_terminal(opening_mark_domain, opening_mark_point, &mut scratch, work)?);
         }
+        // The rows are identified by `scope.conditional_exit_law_sha256`,
+        // the Learner's fingerprint of every input they are built from; the
+        // rows themselves are never serialized for a fingerprint.
         let evidence = Self {
-            conditional_rows_sha256: fingerprint(&(
-                "terminal-exit-reduce-only-rows-v2", &scope, opening_mark_domain, rows,
-            ))?,
             terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v2", opening_mark_domain, &values))?,
             opening_mark_money_per_lot: opening_mark_domain,
             scope,
@@ -302,7 +366,7 @@ impl TerminalExitEvidence {
     pub(crate) fn validate(&self, values: &[InventoryTerminal], operating_end_ns: u64) -> Result<()> {
         self.scope.validate()?;
         self.opening_mark_money_per_lot.validate()?;
-        if self.scope.operating_end_ns != operating_end_ns || !is_sha256(&self.conditional_rows_sha256)
+        if self.scope.operating_end_ns != operating_end_ns
             || self.opening_mark_money_per_lot.lower <= 0.0
             || self.terminal_values_sha256 != fingerprint(&(
                 "terminal-exit-reduce-only-values-v2", self.opening_mark_money_per_lot, values,
