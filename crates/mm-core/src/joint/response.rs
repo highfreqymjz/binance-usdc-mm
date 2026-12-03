@@ -59,6 +59,15 @@ pub struct EventImpact {
     /// Attributed trades whose millisecond held another trade of the same
     /// aggressor: the share of the node attribution (`QuantityImpact`).
     pub shared_node_events: u64,
+    /// The declared clock approximation of the price mark: a node's quote
+    /// change is placed at the receipt of its last trade. Over the
+    /// attributed nodes whose quote changed: their number, and the mean,
+    /// mean square and largest magnitude of the receipt time of that quote
+    /// less the receipt time of that trade, seconds.
+    pub quote_offset_events: u64,
+    pub quote_offset_seconds: f64,
+    pub quote_offset_seconds_squared: f64,
+    pub quote_offset_max_seconds: f64,
 }
 
 impl EventImpact {
@@ -264,6 +273,9 @@ impl PriceResponse {
             || !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0)
             || self.impacts.iter().any(|impact| impact.events == 0 || impact.jump_events == 0
                 || impact.jump_events > impact.events || impact.shared_node_events > impact.jump_events
+                || ![impact.quote_offset_seconds, impact.quote_offset_seconds_squared, impact.quote_offset_max_seconds]
+                    .iter().all(|value| value.is_finite())
+                || impact.quote_offset_seconds_squared < 0.0 || impact.quote_offset_max_seconds < 0.0
                 || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
                 || !impact.jump_ticks.is_finite()
                 || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
@@ -612,7 +624,8 @@ mod tests {
     fn impact(strength: f64, jump: f64) -> EventImpact {
         EventImpact {
             events: 10, excitation_strength: strength, jump_events: 10, jump_ticks: jump, jump_ticks_squared: jump * jump,
-            shared_node_events: 0,
+            shared_node_events: 0, quote_offset_events: 0, quote_offset_seconds: 0.0,
+            quote_offset_seconds_squared: 0.0, quote_offset_max_seconds: 0.0,
         }
     }
 

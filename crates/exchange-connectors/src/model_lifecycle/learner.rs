@@ -2982,10 +2982,11 @@ fn local_mark_risk(
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
             eprintln!("official mark: variance {rate:?} ticks²/s");
-            eprintln!("conditional price response (per law channel: trades, mean g, attributed trades, of them in shared millisecond nodes, mean mid jump ticks, its standard error): {:?}; operator defect {:?} over {horizon_seconds} s",
+            eprintln!("conditional price response (per law channel: trades, mean g, attributed trades, of them in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: nodes, mean s, rms s, max |s|): {:?}; operator defect {:?} over {horizon_seconds} s",
                 price_response.as_ref().map(|response| response.impacts.iter()
                     .map(|impact| (impact.events, impact.excitation_strength, impact.jump_events, impact.shared_node_events,
-                        impact.jump_ticks, impact.jump_standard_error()))
+                        impact.jump_ticks, impact.jump_standard_error(), impact.quote_offset_events, impact.quote_offset_seconds,
+                        impact.quote_offset_seconds_squared.sqrt(), impact.quote_offset_max_seconds))
                     .collect::<Vec<_>>()),
                 operator.as_ref().map(|operator| operator.defect));
             eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, trades, mean lots, P(touch changes), mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",

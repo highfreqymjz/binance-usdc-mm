@@ -431,6 +431,21 @@ pub(in crate::model_lifecycle) struct Learning {
 ///   node, not a touch shift: the execution statistics leave those
 ///   milliseconds out of their touch-shift counts, and the kernel takes it
 ///   from these frequencies (`QuantityImpact::touch_change`).
+/// Clocks (final design §2: event time and receipt time are not
+/// interchangeable). The exchange time only decides which quote change
+/// belongs to which node: the receipt order of two connections decides
+/// nothing (§2). Every duration of the law, the Hawkes intensities and
+/// compensators included, stays on the local receipt clock, where the
+/// node is the receipt of its trade. Its quote change, received on another
+/// connection, is placed at that same receipt time: the declared
+/// approximation. It is measured, not assumed small: for every attributed
+/// node whose quote changed, the receipt time of the quote that set the
+/// change less the receipt time of the node's last trade (seconds, signed)
+/// is kept per aggressor, and published with the response
+/// (`EventImpact::quote_offset_*`). Its mean and root mean square are the
+/// displacement the model makes in time; compared with the row times of
+/// the review they bound the timing error of the mark.
+///
 /// A millisecond with trades of both aggressors has one quote change that
 /// cannot be split between them, and so has one with a trade lacking its
 /// ordinary quantity: none of its trades gets a mark or an outcome (each
@@ -468,10 +483,11 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// restart starts a new covered run.
     #[serde(skip)]
     open: std::collections::VecDeque<OpenTrade>,
-    /// (exchange ms, bid, ask) of the bookTicker at each millisecond it
-    /// changed in, back to one entry before the oldest open trade.
+    /// (exchange ms, bid, ask, receipt ns) of the bookTicker at each
+    /// millisecond it changed in, back to one entry before the oldest open
+    /// trade.
     #[serde(skip)]
-    quotes: std::collections::VecDeque<(u64, i64, i64)>,
+    quotes: std::collections::VecDeque<(u64, i64, i64, u64)>,
     #[serde(skip)]
     quote_ms: Option<u64>,
     #[serde(skip)]
@@ -482,6 +498,10 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// ticks; categories are `ClassKey`'s: nq = 0, the law's bins in order,
     /// its tail.
     sums: [Vec<[f64; 12]>; 2],
+    /// [aggressor sell, aggressor buy] = (n, Σ d, Σ d², max |d|) of the
+    /// receipt offset d (seconds) of the quote change of an attributed node
+    /// from its last trade.
+    quote_offsets: [[f64; 4]; 2],
 }
 
 /// The start of one covered interval between two consecutive Official Mark
@@ -509,6 +529,8 @@ struct OpenTrade {
     category: Option<usize>,
     /// Exchange transaction time of the trade, ms.
     ms: u64,
+    /// Local receipt time of the trade, ns.
+    receive_ns: u64,
 }
 
 impl TradeImpacts {
@@ -536,9 +558,13 @@ impl TradeImpacts {
         let (bid, ask) = (ticker.bid / tick, ticker.ask / tick);
         self.quote_ms = Some(ms);
         match self.quotes.back_mut() {
-            Some(last) if last.0 == ms => (last.1, last.2) = (bid, ask),
+            Some(last) if last.0 == ms => {
+                if (last.1, last.2) != (bid, ask) {
+                    *last = (ms, bid, ask, ticker.receive_ns);
+                }
+            }
             Some(last) if (last.1, last.2) == (bid, ask) => {}
-            _ => self.quotes.push_back((ms, bid, ask)),
+            _ => self.quotes.push_back((ms, bid, ask, ticker.receive_ns)),
         }
         self.settle();
     }
@@ -558,7 +584,7 @@ impl TradeImpacts {
             let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(
                 &law.parameters.channels[channel].marks, lots,
             ));
-            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, ms },
+            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, ms, receive_ns: trade.receive_ns },
                 keyed.unwrap_or(0) as f64, strength)))
         })();
         let Ok((basis, (current, lots, strength))) = observed else {
@@ -595,6 +621,11 @@ impl TradeImpacts {
             let jump = ((at.1 + at.2) - (before.1 + before.2)) as f64 / 2.0;
             let changed = (at.1, at.2) != (before.1, before.2);
             let shared = node.len() > 1;
+            if changed && let Some(last) = node.last() {
+                let offset = (at.3 as f64 - last.receive_ns as f64) / 1e9;
+                let held = &mut self.quote_offsets[last.side];
+                *held = [held[0] + 1.0, held[1] + offset, held[2] + offset * offset, held[3].max(offset.abs())];
+            }
             for (index, trade) in node.iter().enumerate() {
                 let jump = if index + 1 == node.len() { jump } else { 0.0 };
                 let Some(category) = trade.category else { continue };
@@ -658,6 +689,7 @@ impl TradeImpacts {
             });
         }
         let [n, strength, _, jumps, jump, squared, .., shared] = total;
+        let [offsets, offset, offset_squared, offset_max] = self.quote_offsets[side];
         (n >= 1.0 && jumps >= 1.0).then(|| (
             mm_core::joint::response::EventImpact {
                 events: n as u64,
@@ -666,6 +698,10 @@ impl TradeImpacts {
                 jump_ticks: jump / jumps,
                 jump_ticks_squared: squared / jumps,
                 shared_node_events: shared as u64,
+                quote_offset_events: offsets as u64,
+                quote_offset_seconds: if offsets > 0.0 { offset / offsets } else { 0.0 },
+                quote_offset_seconds_squared: if offsets > 0.0 { offset_squared / offsets } else { 0.0 },
+                quote_offset_max_seconds: offset_max,
             },
             classes,
         ))
