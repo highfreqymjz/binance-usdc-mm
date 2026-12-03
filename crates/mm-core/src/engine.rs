@@ -3238,12 +3238,21 @@ impl State {
             )?;
             eprintln!("inventory reference: queue service law chose {} calendar nodes (cell target {cell_target:.3e}, reached {:?}, jumps excluded)",
                 law.calendar.seconds().len(), law.calendar.reached());
+            if law.calendar.reached().is_none() {
+                // No calendar finished by the stage's deadline: the review's
+                // law goes back to the one without a calendar every cycle
+                // read so far.
+                review.borrow_mut().queue_service_law(
+                    in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, None, work,
+                )?;
+                return Err("Unknown: the calendar did not finish within its stage".into());
+            }
             *calendar_law.borrow_mut() = Some(law);
             Ok(())
         };
         let value_windows = crate::control::inventory::ValueWindows {
             resolution, running: std::cell::RefCell::new(&mut running_bound), calendar: std::cell::RefCell::new(&mut request_calendar),
-            calendar_ready: std::cell::Cell::new(false),
+            calendar_ready: std::cell::Cell::new(false), calendar_failed: std::cell::Cell::new(false),
         };
         let mut legal_quotes = Vec::with_capacity(64);
         let mut funding_bases: std::collections::HashMap<i64, Option<FundedExposureBase>> = std::collections::HashMap::new();
@@ -3451,7 +3460,10 @@ impl State {
         // The calendar, when one was solved (near a boundary): its precision
         // as requested and reached; far from every boundary, the source's.
         let calendar = calendar_law.borrow().clone();
-        let calendar_by_budget = calendar.as_ref().is_some_and(|law| law.calendar_ended_by_budget());
+        // A calendar that did not finish (the values near a boundary then
+        // rest on the long-run reference) is a stopped stage too.
+        let calendar_by_budget = calendar.as_ref().is_some_and(|law| law.calendar_ended_by_budget())
+            || value_windows.calendar_failed.get();
         match calendar.as_ref().map(|law| (cell_target, law.calendar.reached())) {
             Some((target, reached)) => {
                 solve.calendar_cell_target = Some(target);

@@ -1155,6 +1155,10 @@ pub(crate) struct ValueWindows<'a> {
     /// (the stage's values are computed after it).
     pub calendar: std::cell::RefCell<&'a mut dyn FnMut(Option<std::time::Instant>, &mut dyn SolverWork) -> Result<()>>,
     pub calendar_ready: std::cell::Cell<bool>,
+    /// The calendar was requested and did not finish (`calendar`): values
+    /// near a boundary are the long-run reference within the transient
+    /// bound, published as their ranking error.
+    pub calendar_failed: std::cell::Cell<bool>,
 }
 
 /// A far-from-boundary publication's parts (`InventoryPolicy::far_test`).
@@ -1394,13 +1398,15 @@ impl InventoryPolicy {
     /// be published far from every boundary (`FarValues`, `transient`): the
     /// read window [low, now] holds no settlement, and the transient of the
     /// boundary below it, bounded by the embedded chain, is within the
-    /// ranking precision at its start. Ok(Err(reason)) when it is not (the
-    /// calendar is solved instead).
+    /// ranking precision at its start: the parts of such a publication, and
+    /// why it is near a boundary when the bound is above the precision (the
+    /// calendar is solved then). Ok(Err(reason)) when the read window holds
+    /// a settlement (no such publication).
     #[allow(clippy::too_many_arguments)]
     fn far_test(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
         solution: &super::smdp::Solution, constraints: &OperatingConstraints, windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
-    ) -> Result<std::result::Result<FarParts, String>> {
+    ) -> Result<std::result::Result<(FarParts, Option<String>), String>> {
         let count = self.states.len();
         let low = (earliest_clock - window).max(0.0);
         if let Some(cash) = self.funding.iter().find(|cash| low < cash.remaining_seconds && cash.remaining_seconds <= now) {
@@ -1540,11 +1546,10 @@ impl InventoryPolicy {
             let (boundary, _) = *boundaries.last().ok_or("no boundary below the read window")?;
             let mut bound = contraction.bound(boundary, low - boundary, span, &mut **running, work)?;
             bound.window = contraction.window(span, windows.resolution, horizon - boundary, &mut **running, work)?;
-            if !(bound.bound <= windows.resolution) {
-                return Ok(Err(format!("the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}), above the ranking precision {:.3e}; window {:?}",
-                    bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window)));
-            }
-            Ok(Ok(FarParts { bound, constants, classes }))
+            let near = (!(bound.bound <= windows.resolution)).then(|| format!(
+                "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}), above the ranking precision {:.3e}; window {:?}",
+                bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
+            Ok(Ok((FarParts { bound, constants, classes }, near)))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
@@ -2034,23 +2039,47 @@ impl InventoryPolicy {
             let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
-            let (far, near) = match policy.far_test(horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows, work)? {
-                Ok(parts) => (Some(parts), None),
+            let (parts, mut near) = match policy.far_test(horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows, work)? {
+                Ok((parts, near)) => (Some(parts), near),
                 Err(reason) => (None, Some(reason)),
             };
             if let Some(reason) = &near && !value_windows.calendar_ready.get() {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
-                (value_windows.calendar.borrow_mut())(deadline, work)?;
                 value_windows.calendar_ready.set(true);
-                for at in 0..count {
-                    let Some(quote) = policy.states[at].reference_action.clone() else { continue };
-                    let (quotes, _) = scan(policy.states[at].lots, Some(&quote), 0, work)?;
-                    let cycle = quotes.into_iter().next().and_then(|valued| valued.cycle)
-                        .ok_or("Unknown: a published quote has no cycle on the calendar")?;
-                    if let Some(published) = &mut policy.states[at].reference_action {
-                        published.cycle = Some(cycle);
+                // The published quotes valued again on the calendar, kept
+                // only when every one of them is.
+                let solved = (value_windows.calendar.borrow_mut())(deadline, work).and_then(|()| {
+                    let mut cycles = Vec::new();
+                    for at in 0..count {
+                        let Some(quote) = policy.states[at].reference_action.clone() else { continue };
+                        let (quotes, _) = scan(policy.states[at].lots, Some(&quote), 0, work)?;
+                        let cycle = quotes.into_iter().next().and_then(|valued| valued.cycle)
+                            .ok_or("Unknown: a published quote has no cycle on the calendar")?;
+                        cycles.push((at, cycle));
                     }
+                    Ok(cycles)
+                });
+                match solved {
+                    Ok(cycles) => for (at, cycle) in cycles {
+                        if let Some(published) = &mut policy.states[at].reference_action {
+                            published.cycle = Some(cycle);
+                        }
+                    },
+                    Err(reason) if reason.starts_with("Unknown") || solver_resource_exhausted(&reason) => {
+                        eprintln!("inventory values near a boundary without a calendar ({reason}): the long-run reference within the transient bound, a ranking error");
+                        value_windows.calendar_failed.set(true);
+                    }
+                    Err(reason) => return Err(reason),
                 }
+            }
+            // Near a boundary without a calendar, the long-run reference and
+            // the transient bound as its (ranking) error.
+            let far = match (&near, value_windows.calendar_failed.get()) {
+                (None, _) | (Some(_), true) => parts,
+                (Some(_), false) => None,
+            };
+            if far.is_none() && near.is_none() {
+                near = Some("no far-from-boundary publication".into());
             }
             let (values, at_now, slope, (stopped, completed, measured)) = policy.finite_horizon_values(
                 horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, far, deadline, work,
