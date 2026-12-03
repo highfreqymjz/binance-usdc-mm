@@ -43,7 +43,7 @@
 //!   retained WAL, or started empty at the head.
 use super::{
     background::{self, BackgroundStatus, Kind, Need, Shortage},
-    learner::{self, Awaits, CommandReconciliation, ControlSolver, ExecutionInputs, LearnerState, Publication},
+    learner::{Awaits, CommandReconciliation, ControlSolver, ExecutionInputs, LearnerState, Publication},
     public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
@@ -781,10 +781,6 @@ enum Reference {
     /// Applicable, and half of what it covers has passed: its successor is
     /// solved now so that it installs before this one ends.
     RenewalDue,
-    /// Applicable, but the displayed touch left the price domain in which
-    /// it values own orders: the published policy evaluated on the current
-    /// domain (a transport) is what serves again, not a new policy.
-    OutOfPriceDomain,
     /// None installed, or the installed one does not apply here: outside
     /// its validity, or the current facts (Funding window or rate, funded
     /// inventory lattice) left the domain it priced.
@@ -796,15 +792,12 @@ impl Reference {
         match self {
             Self::Serving => "serving",
             Self::RenewalDue => "renewal_due",
-            Self::OutOfPriceDomain => "out_of_price_domain",
             Self::Unserved => "unserved",
         }
     }
 
     fn of(control: &ControlSnapshot, state: &State) -> Self {
-        if !learner::prices_touch(control, state) {
-            Self::OutOfPriceDomain
-        } else if control.renewal_due(state.clock_ns) {
+        if control.renewal_due(state.clock_ns) {
             Self::RenewalDue
         } else {
             Self::Serving
@@ -844,7 +837,7 @@ struct Solved {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceStatus {
     /// What the reference in force can serve at the last judged cut:
-    /// `serving`, `renewal_due`, `out_of_price_domain` or `unserved`.
+    /// `serving`, `renewal_due` or `unserved`.
     pub state: Option<String>,
     /// Why no installed control applies, while none does.
     pub unserved_reason: Option<String>,
@@ -900,10 +893,11 @@ enum Outcome {
         /// Wall and CPU time of the pass on the learning thread, and whether
         /// it was stopped for a resource.
         measured: background::Measured,
-        /// Whether the pass ran policy improvement of the reference, and
-        /// whether it evaluated the published policy at its cut.
+        /// Whether the pass built a reference (policy improvement and the
+        /// values of the policy it publishes), and whether a stage of it
+        /// ended at its time or the solver's resources.
         improved_reference: bool,
-        evaluated_reference: bool,
+        reference_stopped_by_budget: bool,
         /// `ControlSolver::touch_shifts_evaluated` after the pass.
         touch_evaluated: Option<u64>,
         /// `ControlSolver::unreleased_model` after the pass.
@@ -949,7 +943,6 @@ fn work(
             Job::Solve(generation, job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
                 let improvements = background::units(Kind::FullReference);
-                let evaluations = background::units(Kind::FixedReference);
                 let SolveJob { inputs_epoch, mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
@@ -962,7 +955,7 @@ fn work(
                     refusal: statistics.last_refusal().map(str::to_owned),
                     measured,
                     improved_reference: background::units(Kind::FullReference) != improvements,
-                    evaluated_reference: background::units(Kind::FixedReference) != evaluations,
+                    reference_stopped_by_budget: solver.take_reference_stopped_by_budget(),
                     touch_evaluated: solver.touch_shifts_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
                     reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
@@ -1042,9 +1035,9 @@ pub struct LearningStatus {
 /// are observed either way), so at most one is ever pending.
 #[derive(Default)]
 struct SolveRequests {
-    /// CPU time of the last pass that ran no policy improvement: what the
-    /// smallest useful pass needs (model, continuation, and the published
-    /// reference evaluated or transported).
+    /// CPU time of the last pass that ran to its end and built a reference:
+    /// what a useful pass needs (model, continuation, the reference's policy
+    /// improvement and the values of the policy it publishes).
     pass_cpu_ns: Option<u64>,
     /// The need and validity the last admitted solve was judged on.
     admitted_on: Option<Need>,
@@ -1426,7 +1419,7 @@ impl Driver {
                 self.decided = true;
             }
             Outcome::Solved {
-                publication, refusal, awaits, measured, improved_reference, evaluated_reference,
+                publication, refusal, awaits, measured, improved_reference, reference_stopped_by_budget,
                 touch_evaluated, unreleased_model, reconciliation, exit_depth_required,
             } => {
                 self.solving = false;
@@ -1448,10 +1441,13 @@ impl Driver {
                         self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
                 }
                 // What a useful pass needs is measured by one that ran to
-                // its end and evaluated the published policy. A pass that
-                // found the reference in force serving built nothing, and one
-                // stopped for a resource only bounds the need from below.
-                if measured.stopped.is_none() && !improved_reference && evaluated_reference
+                // its end and built a reference: every reference is built by
+                // policy improvement and the evaluation of the policy it
+                // publishes. A pass that found the reference in force serving
+                // built nothing, and one stopped for a resource or whose
+                // reference a stage's time or resources ended only bounds
+                // the need from below.
+                if measured.stopped.is_none() && improved_reference && !reference_stopped_by_budget
                     && measured.cpu_ns.is_some()
                 {
                     self.requests.pass_cpu_ns = measured.cpu_ns;
@@ -1623,7 +1619,6 @@ impl Driver {
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
                         Reference::Serving => None,
                         Reference::RenewalDue => Some("renewal"),
-                        Reference::OutOfPriceDomain => Some("price_domain"),
                         Reference::Unserved => Some("unserved"),
                     }).flatten()),
             };
@@ -1637,7 +1632,7 @@ impl Driver {
             } else if let Some(trigger) = trigger {
                 // A pass renews or replaces a reference that still applies only
                 // if it can return before the solver's own deadline: the CPU
-                // the last completed pass without policy improvement took, at
+                // the last completed pass that built a reference took, at
                 // the rate the host delivers now, against the solver's budget
                 // for the window of the installed control (the window the
                 // solver publishes with, and the same budget function its

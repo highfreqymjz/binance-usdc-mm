@@ -120,10 +120,6 @@ pub(crate) enum Kind {
     ControlSolve,
     /// The inventory reference with policy improvement (Howard iteration).
     FullReference,
-    /// The published reference policy evaluated under the new law.
-    FixedReference,
-    /// The score range between a published reference and its replacement.
-    ReplacementScore,
     /// Encoding and writing a routine Core and learning checkpoint.
     Checkpoint,
     /// Encoding and writing `model_lifecycle.json`.
@@ -134,7 +130,7 @@ pub(crate) enum Kind {
     LearningStatus,
 }
 
-const KINDS: usize = 10;
+const KINDS: usize = 8;
 
 impl Kind {
     pub(crate) fn name(self) -> &'static str {
@@ -143,8 +139,6 @@ impl Kind {
             Self::PublicCatchUp => "public_catch_up",
             Self::ControlSolve => "control_solve",
             Self::FullReference => "full_reference",
-            Self::FixedReference => "fixed_reference",
-            Self::ReplacementScore => "replacement_score",
             Self::Checkpoint => "checkpoint",
             Self::LifecycleStatus => "lifecycle_status",
             Self::StatusFile => "status_file",
@@ -783,8 +777,6 @@ pub struct Kinds {
     pub public_catch_up: KindStatus,
     pub control_solve: KindStatus,
     pub full_reference: KindStatus,
-    pub fixed_reference: KindStatus,
-    pub replacement_score: KindStatus,
     pub checkpoint: KindStatus,
     pub lifecycle_status: KindStatus,
     pub status_file: KindStatus,
@@ -909,8 +901,6 @@ pub(crate) fn status() -> BackgroundStatus {
             public_catch_up: KindStatus::read(Kind::PublicCatchUp),
             control_solve: KindStatus::read(Kind::ControlSolve),
             full_reference: KindStatus::read(Kind::FullReference),
-            fixed_reference: KindStatus::read(Kind::FixedReference),
-            replacement_score: KindStatus::read(Kind::ReplacementScore),
             checkpoint: KindStatus::read(Kind::Checkpoint),
             lifecycle_status: KindStatus::read(Kind::LifecycleStatus),
             status_file: KindStatus::read(Kind::StatusFile),
