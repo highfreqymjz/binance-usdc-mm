@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 151;
+pub const STATE_VERSION: u32 = 152;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2931,8 +2931,10 @@ impl State {
             // from this review's point service law and the queue continuation
             // solved on it here (#407 K6/K7). Without one it values no resting
             // remainder and reports that as Unknown.
-            let queue_law = match reference_review.as_ref().map(|review| review.queue_service_law(&mut work)) {
-                Some(Ok(law)) => Some(std::sync::Arc::new(law)),
+            let in_flight_seconds = model.execution.confirmation_latency.as_ref()
+                .map_or(0.0, |latency| latency.in_flight_seconds());
+            let queue_law = match reference_review.as_mut().map(|review| review.queue_service_law(in_flight_seconds, &mut work)) {
+                Some(Ok(law)) => Some(law),
                 Some(Err(reason)) if crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
                 Some(Err(reason)) => {
                     eprintln!("inventory reference: no queue service law: {reason}");

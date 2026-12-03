@@ -767,8 +767,22 @@ pub(crate) fn inventory_reference_rows(
         let CandidateKind::Post { side, price_ticks, lots: quote_lots } = candidate.kind else {
             return Err("inventory-only reference cycle requires a new quote".into());
         };
+        let mut cycle = None;
         let state = (|| -> Result<InventoryState> {
             let command = command_transition_with_depth(inputs, candidate, &mut last_depth)?;
+            // The quote's regenerative cycle under the published
+            // continuation policy (#407 K5): what the reference solves b with.
+            // A quote without one (a missing point law) is no reference
+            // action; its review rows are still built for the callers that
+            // only compare them.
+            let ahead = command.requested.as_ref().ok_or("reference post lacks its order")?.ahead_lots;
+            cycle = match review.reference_cycle(
+                &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, inputs.maker_fee_rate, work,
+            ) {
+                Ok(cycle) => Some(std::sync::Arc::new(cycle)),
+                Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
+                Err(_) => None,
+            };
             let mut forecast_data = kernel::CommandForecast::default();
             let state = kernel::command_inventory_state(
                 &command_probe, review, &command, continuation, source_remaining, terminal_paths.take(), fee_rounding_scale,
@@ -788,7 +802,7 @@ pub(crate) fn inventory_reference_rows(
                 state.reference_action = Some(super::inventory::ReferenceQuote {
                     inventory_lots: lots, side, price_ticks, lots: quote_lots,
                     improvement_per_second: Interval::point(0.0),
-                    ranking_margin_per_second: None, paired: None,
+                    ranking_margin_per_second: None, paired: None, cycle,
                 });
                 alternatives.push(state);
             }
@@ -1032,20 +1046,15 @@ impl ScanAction {
 struct LiveScan<'a> {
     review: &'a kernel::InventoryReview,
     rows: Vec<kernel::LivePointRow>,
-    /// The published queue service rows that serve a resting bid (index 1)
-    /// or ask (index 0).
-    serving: [Vec<kernel::QueueServiceRow>; 2],
-    queue_seconds: f64,
-    /// The published queue continuation of a resting remainder, when its
-    /// window after the live review lies inside the operating horizon and
-    /// before any Funding settlement; without it a resting remainder is
-    /// cancelled at the next decision.
-    continuation: Option<std::sync::Arc<kernel::QueueContinuationLaw>>,
+    /// The published queue continuation: the continuation policy of every
+    /// order remainder to the no-order state.
+    continuation: std::sync::Arc<kernel::QueueContinuationLaw>,
+    /// The Keep policy's window after the live review holds no Funding
+    /// settlement; otherwise a resting remainder is cancelled at the next
+    /// decision (a realizable policy, so a lower bound on its value).
+    keep_covered: bool,
     /// The point quantity law of each aggregate-trade channel.
     pmfs: Vec<kernel::ServicePmf>,
-    /// By (live channel, serving channel, function of the serving channel:
-    /// 0 its tail T, 1 its D, 2 its G).
-    service_tails: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), kernel::Series>>,
     values: super::inventory::PointValueStrip,
     latency: Option<&'a super::model::ConfirmationLatencyLaw>,
     rejection: Option<f64>,
@@ -1061,6 +1070,8 @@ struct LiveScan<'a> {
     tails: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[f64]>>>,
     marks: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[[f64; 2]]>>>,
     capital: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
+    /// By (life, seconds since the command): `flight`.
+    flights: std::cell::RefCell<std::collections::HashMap<(u8, u64), std::rc::Rc<kernel::InFlight>>>,
 }
 
 /// Queue values of one row, cached by (slot, inventory its later fills
@@ -1156,19 +1167,6 @@ impl LiveScan<'_> {
         }.clamp(0.0, 1.0))
     }
 
-    /// The probability that a remainder resting at the end of the live row
-    /// (`start` seconds after the cut) still rests `elapsed` seconds later.
-    fn survival(&self, life: Life, start: f64, elapsed: f64) -> Result<f64> {
-        if life == Life::Resting {
-            return Ok(1.0);
-        }
-        let at_start = self.alive(life, start)?;
-        if at_start <= 0.0 {
-            return Ok(0.0);
-        }
-        Ok((self.alive(life, start + elapsed)? / at_start).clamp(0.0, 1.0))
-    }
-
     fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
         self.values.value(lots, remaining)
     }
@@ -1187,78 +1185,91 @@ impl LiveScan<'_> {
         Ok(ahead as i64)
     }
 
-    /// Σ_{k<x} m_live(k) f_serving(x − k): a lot at position x that the live
-    /// row's aggregate S on `live` does not fill, served by one aggregate on
-    /// `serving` afterwards. `measure` is the live quantity measure: 0 its
-    /// probability P(S = k), 1 and 2 that probability weighted by the class
-    /// jump d(k) and the class strength ḡ(k). `function` is f of the serving
-    /// channel: 0 its tail T, 1 its D, 2 its G (`marks`).
-    fn after_service(
-        &self, live: usize, measure: usize, serving: usize, function: usize, x: i64, work: &mut dyn SolverWork,
-    ) -> Result<f64> {
-        let pmf = self.pmfs.get(live).ok_or("queue service channel outside the market law")?;
-        let mut tails = self.service_tails.borrow_mut();
-        let series = tails.entry((live, serving, function)).or_insert_with(|| kernel::Series::new(pmf.ratio(), 0.0));
-        let needed = x.saturating_sub(1);
-        if series.len() < needed {
-            let more = usize::try_from(needed - series.len()).map_err(|_| "queue tail length overflow")?;
-            work.charge(more)?;
-            reserve_solver_items::<f64>(work, more.saturating_mul(3))?;
-            while series.len() < needed {
-                let position = (series.len() + 1) as f64;
-                series.push(match function {
-                    0 => self.review.point_service_tail(serving, position)?,
-                    _ => self.review.point_service_marks(serving, position)?[function - 1],
-                });
+    /// The exposure of an order of this life that is still live `elapsed`
+    /// seconds after its command, as a mixture of the published in-flight
+    /// windows (`QueueContinuationLaw::in_flight`).
+    fn flight(&self, life: Life, elapsed: f64) -> Result<std::rc::Rc<kernel::InFlight>> {
+        let key = (life as u8, elapsed.to_bits());
+        if let Some(flight) = self.flights.borrow().get(&key) {
+            return Ok(std::rc::Rc::clone(flight));
+        }
+        let knots = self.latency()?.in_flight_knots();
+        let flight = std::rc::Rc::new(self.continuation.in_flight(&knots, &|seconds| self.alive(life, seconds), elapsed)?);
+        self.flights.borrow_mut().insert(key, std::rc::Rc::clone(&flight));
+        Ok(flight)
+    }
+
+    /// (K, K_C) of the lot at position x through `flight`: the probability
+    /// that it fills before the command takes effect and E[price change to
+    /// that fill; filled] in ticks, the share of commands the law never
+    /// answers following the Keep policy (W, C). With `served` the lot was
+    /// left at x − S by the live row's aggregate on that channel, the
+    /// expectation over S < x with the row's change by S carried in.
+    fn flown(
+        &self, side: i8, flight: &kernel::InFlight, x: i64, row: &kernel::LivePointRow, served: Option<usize>,
+        work: &mut dyn SolverWork,
+    ) -> Result<(f64, f64)> {
+        let table = &self.continuation.sides[usize::from(side > 0)];
+        work.charge(flight.weights.len())?;
+        let Some(channel) = served else {
+            let lot = table.lot(x);
+            let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
+            for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
+                let (within, within_mark) = table.window(node, x);
+                fill += weight * within;
+                mark += weight * within_mark;
             }
+            return Ok((fill, mark + fill * row.mark_change_ticks));
+        };
+        let pmf = self.pmfs.get(channel).ok_or("queue service channel outside the market law")?;
+        let impacts = self.review.impact_pmfs(channel)?;
+        work.charge(kernel::QueueContinuation::work(pmf).saturating_mul(flight.weights.len()))?;
+        let lot = table.lot_after(channel, pmf, impacts, row.excitation_ticks, row.carried_ticks, x)?;
+        let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
+        for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
+            if weight == 0.0 { continue; }
+            let (within, within_mark) = table.window_after(node, channel, pmf, impacts, row.excitation_ticks, row.carried_ticks, x)?;
+            fill += weight * within;
+            mark += weight * within_mark;
         }
-        work.charge(pmf.work())?;
-        match measure {
-            0 => pmf.convolve(series, x, needed),
-            _ => self.review.impact_pmfs(live)?[measure - 1].convolve(series, x, needed),
-        }
+        Ok((fill, mark))
     }
 
     /// Queue values U(ℓ), ℓ = 0..=width, of an order after live row `row`
     /// (#407 K6), relative to the no-order value V, with `after` the
-    /// inventory its later fills start from. With `served` = the row's
-    /// channel, the row is the aggregate trade that reaches this order: the
-    /// values are its own future after the row over every quantity S of the
-    /// aggregate (the lots S fills now are valued by the row's branches),
-    /// the lots S leaves at position ⌈a⌉ + j − S. Otherwise the order keeps
-    /// its queue through the row.
+    /// inventory its later fills start from: the value of the published
+    /// continuation policy from the order's state after the row to the true
+    /// no-order state, added once at the step's end. With `served` = the
+    /// row's channel, the row is the aggregate trade that reaches this
+    /// order: the values are its own future after the row over every
+    /// quantity S of the aggregate (the lots S fills now are valued by the
+    /// row's branches), the lots S leaves at position ⌈a⌉ + j − S.
+    ///
+    /// The policy and its tables are `kernel::queue_continuation`'s. With
+    /// e = s u (M̃ − p) − f u p the edge at the cut's prediction price,
+    /// ΔV_j = V(q'+sj, t_j) − V(q'+s(j−1), t_j), Δc_j lot j's margin and N_j
+    /// the probability that the row itself filled lot j:
+    /// - Resting, own touch unchanged by the row (Keep):
+    ///     U(ℓ) = Σ_{j≤ℓ} [(W_j + R_j K_j)(e + ΔV_j) + s u (C_j + R_j K^C_j + C^R_j K_j) − ν_c Δc_j D_j]
+    ///            − ν_r (1 − N_ℓ − W_ℓ),
+    ///   (W, C, F, D, R, C_R)_j the continuation at lot j's position, (K, K^C)_j
+    ///   the Cancel flight at the front position j after a receding end, the
+    ///   last term the policy's Cancel request. t_j = t − τ_row − F_j/W_j is
+    ///   the lot's conditional mean fill time: V is read there, which is its
+    ///   expectation over the fill time up to the published time-curvature
+    ///   bound of V that the decision's winner has to clear
+    ///   (`PointValueStrip::error`).
+    /// - Resting, own touch changed by the row, or a Keep window that holds
+    ///   a Funding settlement: the policy cancels now, one request, and the
+    ///   order stays exposed through the Cancel's flight where a same-price
+    ///   aggregate still reaches it (in front of a receded touch at
+    ///   position j, else at its own position):
+    ///     U(ℓ) = Σ_{j≤ℓ} [K_j (e + ΔV_j) + s u K^C_j] − ν_r (1 − N_ℓ).
+    /// - A Cancel in flight, or the old generation of an Amend in flight:
+    ///   the same exposure through the rest of its own command's flight
+    ///   from the row's time, no request, its margin over the mean flight.
+    /// The row's own price change is carried into every later fill.
     fn remainder_values(
-        &self, row: &kernel::LivePointRow, present: &Present, after: i64, served: Option<usize>,
-        work: &mut dyn SolverWork,
-    ) -> Result<Vec<f64>> {
-        let values = match present.life.after() {
-            Life::Resting => self.resting_values(row, present, after, served, work)?,
-            _ => self.in_flight_values(row, present, after, served, work)?,
-        };
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err("Unknown: remainder queue value is not finite".into());
-        }
-        Ok(values)
-    }
-
-    /// A resting remainder (#407 K6) is worth the larger of keeping it under
-    /// the published queue continuation and cancelling it at once:
-    ///   keep(ℓ) = Σ_{j≤ℓ} [W_j (e + V(q'+sj, t_j) − V(q'+s(j−1), t_j)) + s u C_j
-    ///             − ν_c Δc_j D_j] − ν_r (1 − N_ℓ − W_ℓ),
-    ///   cancel(ℓ) = −ν_r (1 − N_ℓ),
-    /// with e = s u (M̃ − p) − f u p the edge at the cut's prediction price,
-    /// (W, C, F, D)_j the continuation at lot j's position after the row
-    /// (its expectation over S when the row serves the order), with the
-    /// row's own change added to C_j: W_j ΔM̃_row for a row that does not
-    /// serve the order, and Σ_{k<x} P(S = k) ΔM̃_row(k) W(x − k) by the
-    /// quantity k of the aggregate when it does (#407 K1/K4), N_j the
-    /// probability that the row itself fills lot j, Δc_j lot j's margin and
-    /// t_j = t − τ_row − F_j/W_j its conditional mean fill time: exact for V
-    /// affine in time over the fill times. An order behind its touch after
-    /// the row, or a decision whose continuation window is not covered, is
-    /// cancelled at once. Its holding cancels against V, so U is counted
-    /// once beside V.
-    fn resting_values(
         &self, row: &kernel::LivePointRow, present: &Present, after: i64, served: Option<usize>,
         work: &mut dyn SolverWork,
     ) -> Result<Vec<f64>> {
@@ -1271,169 +1282,87 @@ impl LiveScan<'_> {
             None => None,
         };
         let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j]);
-        let mut values = Vec::with_capacity(width + 1);
-        values.push(0.0);
+        let (own_cut, own_after) = if side > 0 {
+            (self.touch.bid_ticks, row.bid_after_ticks)
+        } else {
+            (self.touch.ask_ticks, row.ask_after_ticks)
+        };
         let reachable = Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks);
-        let Some(continuation) = self.continuation.as_deref().filter(|_| reachable) else {
-            values.extend((1..=width).map(|j| -self.request_weight * (1.0 - now(j))));
-            return Ok(values);
-        };
-        let table = &continuation.sides[usize::from(side > 0)];
-        let series = match served {
-            Some(channel) => Some((channel, table.series(channel)
-                .ok_or("Unknown: the queue continuation lacks the serving channel of this row")?)),
-            None => None,
-        };
+        let resting = present.life.after() == Life::Resting;
+        let keep = resting && reachable && own_after == own_cut && self.keep_covered;
         let ahead = Self::ahead_lots(queue)?;
+        // In front of a receded touch the other orders of the level are gone.
+        let position = |j: usize| if own_after != own_cut { j as i64 } else { ahead + j as i64 };
+        let table = &self.continuation.sides[usize::from(side > 0)];
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
         let later = self.remaining - row.elapsed_seconds;
-        let edge = s * u * (row.fill_reference_ticks - price as f64)
-            - self.maker_fee_rate * u * price as f64;
-        let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
-        let mut accumulated = 0.0;
-        for j in 1..=width {
-            let x = ahead + j as i64;
-            let (fill, mark, seconds, rest) = match &series {
-                Some((channel, series)) => {
-                    let pmf = &self.pmfs[*channel];
-                    work.charge(pmf.work().saturating_mul(6))?;
-                    let [w, c, f, d] = *series;
-                    let [jump, strength] = self.review.impact_pmfs(*channel)?;
-                    let fill = pmf.convolve(w, x, x - 1)?;
-                    // The row's change by the quantity it served, carried
-                    // into the later fill.
-                    let row_change = jump.convolve(w, x, x - 1)?
-                        + row.excitation_ticks * strength.convolve(w, x, x - 1)? + row.carried_ticks * fill;
-                    (fill, pmf.convolve(c, x, x - 1)? + row_change,
-                        pmf.convolve(f, x, x - 1)?, pmf.convolve(d, x, x - 1)?)
-                }
-                None => {
-                    let (fill, mark, seconds, rest) = table.at(x);
-                    (fill, mark + fill * row.mark_change_ticks, seconds, rest)
-                }
-            };
-            if fill > 0.0 {
-                // Binary64 guard: the conditional mean fill time lies in the
-                // continuation's duration.
-                // A lot whose mean fill time lies past the operating end
-                // takes V at the operating end, the value function's own
-                // terminal boundary.
-                let time = (later - seconds / fill)
-                    .clamp((later - continuation.duration_seconds).max(0.0).min(later), later);
-                let lots = after + i64::from(side) * j as i64;
-                accumulated += fill * (edge + self.value(lots, time)? - self.value(lots - i64::from(side), time)?);
-            }
-            accumulated += s * u * mark;
-            let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
-            accumulated -= self.capital_weight * (capital - previous_capital) * rest;
-            previous_capital = capital;
-            let keep = accumulated - self.request_weight * (1.0 - now(j) - fill).max(0.0);
-            values.push(keep.max(-self.request_weight * (1.0 - now(j))));
-        }
-        Ok(values)
-    }
-
-    /// An order whose Cancel is in flight, or the old generation of an
-    /// in-flight Amend, rests until its command takes effect: through one
-    /// more review of the published
-    /// serving rows at its command survival S, and is gone after (no
-    /// request):
-    ///   U(ℓ) = Σ_{j≤ℓ} [G_j (e + V(q'+sj) − V(q'+s(j−1))) + s u C_j − ν_c Δc_j τ̄ (1 − N_j)],
-    /// with e the edge at the cut's prediction price, G_j = Σ π' S T(x_j) and
-    /// C_j = Σ π' S E[ΔM̃'; S' ≥ x_j] over the serving rows at lot j's
-    /// position x_j after the live row, by the serving trade's quantity S'
-    /// (#407 K1/K4), plus the live row's own change carried into the fill
-    /// (each an expectation over the live quantity when the row serves the
-    /// order, the row's change by that quantity), N_j as for a resting remainder and
-    /// τ̄ the review's expected duration; V is taken τ̄ after the live row.
-    /// Its exposure after that review is not valued.
-    fn in_flight_values(
-        &self, row: &kernel::LivePointRow, present: &Present, after: i64, served: Option<usize>,
-        work: &mut dyn SolverWork,
-    ) -> Result<Vec<f64>> {
-        let width = usize::try_from(present.width).map_err(|_| "negative remainder quantity")?;
-        work.charge(width.saturating_add(1))?;
-        reserve_solver_items::<f64>(work, width.saturating_mul(3).saturating_add(3))?;
-        let ScanOrder { side, price, queue } = present.order;
-        let s = f64::from(side);
-        let u = self.money_per_lot_tick;
-        let filled_now = match served {
-            Some(channel) => Some(self.tails(channel, queue, present.width, work)?),
-            None => None,
+        let edge = s * u * (row.fill_reference_ticks - price as f64) - self.maker_fee_rate * u * price as f64;
+        let step = |lots: i64, time: f64| -> Result<f64> {
+            Ok(self.value(lots, time)? - self.value(lots - i64::from(side), time)?)
         };
-        let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j]);
-        let mut served_tails = vec![0.0; width + 1];
-        let mut markout = vec![0.0; width + 1];
-        if Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks) {
-            // (channel, Σ π' S, Σ π' S e', Σ π' S k') over the serving rows.
-            let mut channels: Vec<(usize, f64, f64, f64)> = Vec::new();
-            for serving in &self.serving[usize::from(side > 0)] {
-                let weight = serving.probability * self.survival(present.life, row.elapsed_seconds, serving.elapsed_seconds)?;
-                if weight == 0.0 { continue; }
-                match channels.iter_mut().find(|entry| entry.0 == serving.channel) {
-                    Some(entry) => {
-                        entry.1 += weight;
-                        entry.2 += weight * serving.excitation_ticks;
-                        entry.3 += weight * serving.carried_ticks;
-                    }
-                    None => channels.push((serving.channel, weight,
-                        weight * serving.excitation_ticks, weight * serving.carried_ticks)),
-                }
-            }
-            let ahead = Self::ahead_lots(queue)?;
-            for (channel, weight, excitation, carried) in channels {
-                match served {
-                    None => {
-                        let tails = self.tails(channel, queue, present.width, work)?;
-                        let marks = self.marks(channel, queue, present.width, work)?;
-                        for j in 1..=width {
-                            served_tails[j] += weight * tails[j];
-                            markout[j] += weight * marks[j][0] + excitation * marks[j][1] + carried * tails[j]
-                                + weight * tails[j] * row.mark_change_ticks;
-                        }
-                    }
-                    Some(live) => {
-                        for j in 1..=width {
-                            let x = ahead + j as i64;
-                            let tail = self.after_service(live, 0, channel, 0, x, work)?;
-                            served_tails[j] += weight * tail;
-                            // The serving trade's change by its quantity,
-                            // and the live row's by the quantity it served.
-                            markout[j] += weight * self.after_service(live, 0, channel, 1, x, work)?
-                                + excitation * self.after_service(live, 0, channel, 2, x, work)?
-                                + carried * tail
-                                + weight * (self.after_service(live, 1, channel, 0, x, work)?
-                                    + row.excitation_ticks * self.after_service(live, 2, channel, 0, x, work)?
-                                    + row.carried_ticks * tail);
-                        }
-                    }
-                }
-            }
-        }
-        let later = (self.remaining - row.elapsed_seconds - self.queue_seconds).max(0.0);
-        let edge = s * u * (row.fill_reference_ticks - price as f64)
-            - self.maker_fee_rate * u * price as f64;
-        let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut values = Vec::with_capacity(width + 1);
         values.push(0.0);
+        let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
-        let mut previous = None;
-        for j in 1..=width {
-            // G_j is nonincreasing: once zero, no later lot is served.
-            if served_tails[j] > 0.0 {
-                let here = match previous {
-                    Some(value) => value,
-                    None => self.value(after + i64::from(side) * (j as i64 - 1), later)?,
+        if keep {
+            let cancel = self.flight(Life::Cancelling, 0.0)?;
+            for j in 1..=width {
+                let x = ahead + j as i64;
+                let lot = match served {
+                    Some(channel) => {
+                        let pmf = &self.pmfs[channel];
+                        work.charge(kernel::QueueContinuation::work(pmf))?;
+                        table.lot_after(channel, pmf, self.review.impact_pmfs(channel)?, row.excitation_ticks, row.carried_ticks, x)?
+                    }
+                    None => {
+                        let lot = table.lot(x);
+                        kernel::ContinuationLot {
+                            mark: lot.mark + lot.fill * row.mark_change_ticks,
+                            recede_mark: lot.recede_mark + lot.recede * row.mark_change_ticks,
+                            ..lot
+                        }
+                    }
                 };
-                let next = self.value(after + i64::from(side) * j as i64, later)?;
-                accumulated += served_tails[j] * (edge + next - here) + s * u * markout[j];
-                previous = Some(next);
+                // The Cancel flight in front of the receded touch, from that
+                // end's own time: its changes are in `recede_mark`.
+                let (flown, flown_mark) = self.flown(side, &cancel, j as i64, &kernel::LivePointRow { mark_change_ticks: 0.0, ..*row }, None, work)?;
+                let fill = lot.fill + lot.recede * flown;
+                if fill > 0.0 {
+                    // The conditional mean fill time lies in the policy's
+                    // duration; a lot whose mean fill time lies past the
+                    // operating end takes V at the operating end, the value
+                    // function's own terminal boundary.
+                    let mean = if lot.fill > 0.0 { lot.fill_seconds / lot.fill } else { 0.0 };
+                    let time = (later - mean).clamp((later - self.continuation.duration_seconds).max(0.0).min(later), later);
+                    accumulated += fill * (edge + step(after + i64::from(side) * j as i64, time)?);
+                }
+                accumulated += s * u * (lot.mark + lot.recede * flown_mark + lot.recede_mark * flown);
+                let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
+                accumulated -= self.capital_weight * (capital - previous_capital) * lot.rest_seconds;
+                previous_capital = capital;
+                values.push(accumulated - self.request_weight * (1.0 - now(j) - lot.fill).max(0.0));
             }
-            let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
-            accumulated -= self.capital_weight * (capital - previous_capital) * self.queue_seconds * (1.0 - now(j));
-            previous_capital = capital;
-            values.push(accumulated);
+        } else {
+            // The policy's Cancel sent now, or the order's own command in
+            // flight since the cut.
+            let flight = if resting { self.flight(Life::Cancelling, 0.0)? } else { self.flight(present.life, row.elapsed_seconds)? };
+            for j in 1..=width {
+                if reachable {
+                    let (flown, flown_mark) = self.flown(side, &flight, position(j), row, served.filter(|_| own_after == own_cut), work)?;
+                    if flown > 0.0 {
+                        accumulated += flown * (edge + step(after + i64::from(side) * j as i64, later)?);
+                    }
+                    accumulated += s * u * flown_mark;
+                }
+                let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
+                accumulated -= self.capital_weight * (capital - previous_capital) * flight.seconds * (1.0 - now(j));
+                previous_capital = capital;
+                values.push(accumulated - if resting { self.request_weight * (1.0 - now(j)) } else { 0.0 });
+            }
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("Unknown: remainder queue value is not finite".into());
         }
         Ok(values)
     }
@@ -1632,11 +1561,11 @@ enum LiveCommand {
 /// `Q(a) = Σ_r π_r [R_r(a) + V(q', t − τ_r) + U(z')]` from the cut's public
 /// rows under the point law, the point command and FIFO laws, the published
 /// values V and the published queue service law for the queue value U of
-/// every remainder: a resting one by its published queue continuation
-/// (kept until it fills or the touch changes, or cancelled when that is
-/// worth more), an in-flight generation by one more review at its command
-/// survival. The winner is the argmax of `Q(a) − Q(Keep/Wait)` when
-/// that advantage is positive, among commands that can be sent now (one
+/// every remainder: the value of the published continuation policy from the
+/// order's state at the step's end to the no-order state
+/// (`LiveScan::remainder_values`), the same policy and kernel the reference
+/// values b and V with. The winner is the argmax of `Q(a) − Q(Keep/Wait)`
+/// when that advantage exceeds the published value error, among commands that can be sent now (one
 /// command per decision; the other side follows at the next decision).
 /// Keep/Wait, Cancel and the empty sides' posts are valued first, then
 /// amendments. Each price row is built once and all its legal quantities
@@ -1717,31 +1646,18 @@ fn score_live_candidates(
     // Carried in memory from the Learner; solved once here, on the decision
     // worker, for a law read back from the WAL or a checkpoint.
     let published = review.queue_continuation(law, work)?;
-    let mut serving: [Vec<kernel::QueueServiceRow>; 2] = [Vec::new(), Vec::new()];
-    for row in &law.rows {
-        serving[usize::from(-row.aggressor > 0)].push(*row);
-    }
-    let queue_seconds = law.expected_seconds;
-    // A resting remainder follows the continuation after the live review.
+    // A resting remainder follows the Keep policy after the live review.
     // Its fills take V(q', t − τ) at their conditional mean times, which lie
-    // within the review horizon of the cut in all but a vanishing mass (an
-    // order rests about 1/P(touch change) events); the continuation's
-    // duration is the bound at which that mass is below binary64 precision
-    // (1050 s on Tokyo against an operating window of 30–60 s, so
-    // requiring the whole duration inside the window disabled the
-    // continuation at every decision). Past the operating end V is its
-    // terminal boundary. The window holds no Funding settlement; otherwise
-    // the remainder is cancelled at the next decision (a realizable
-    // policy, so a lower bound on its value).
+    // within the policy's duration (the bound at which the mass still
+    // resting is below binary64 precision). Past the operating end V is its
+    // terminal boundary. When that window holds a Funding settlement the
+    // remainder is cancelled at the next decision instead.
     let window_end = (remaining - longest - published.duration_seconds).max(0.0);
-    let continuation = if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
-        && cash.earliest_remaining_seconds >= window_end)
-    {
+    let keep_covered = !boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
+        && cash.earliest_remaining_seconds >= window_end);
+    if !keep_covered {
         decision.omissions.push(("queue-continuation".into(), "queue continuation overlaps a Funding settlement".into()));
-        None
-    } else {
-        Some(std::sync::Arc::clone(&published))
-    };
+    }
     // The trade share of the queue ahead has a point only from own resting
     // generations; without one no queue position has a point (K8: the
     // missing base law is reported, not made from the [0, 1] enclosure).
@@ -1752,17 +1668,15 @@ fn score_live_candidates(
     // remainder's later fills: every order and the largest new quantity.
     let reach = model.support.maximum_order_lots.saturating_mul(2).saturating_add(resting_lots);
     let window = lots.saturating_sub(reach).max(*lattice.start())..=lots.saturating_add(reach).min(*lattice.end());
-    let after_review = continuation.as_ref().map_or(0.0, |continuation| continuation.duration_seconds).max(queue_seconds);
+    let after_review = if keep_covered { published.duration_seconds } else { 0.0 }.max(law.in_flight_seconds);
     let earliest = (remaining - longest - after_review).max(0.0);
     let strip = values.point_strip(window, earliest, remaining, constraints, work)?;
     let scan = LiveScan {
         review: &review,
         rows,
-        serving,
-        queue_seconds,
-        continuation,
+        continuation: published,
+        keep_covered,
         pmfs: review.service_pmfs(),
-        service_tails: Default::default(),
         values: strip,
         latency: model.execution.confirmation_latency.as_ref(),
         rejection: kernel::point_post_rejection(&model.execution),
@@ -1778,6 +1692,7 @@ fn score_live_candidates(
         tails: Default::default(),
         marks: Default::default(),
         capital: Default::default(),
+        flights: Default::default(),
     };
     let expected_seconds: f64 = scan.rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
     // The resting orders at their real queue positions (`queue_ahead_lots`,
@@ -1816,6 +1731,14 @@ fn score_live_candidates(
     decision.evaluated[0].command_fill_forecast = orders.first()
         .map(|(order, _)| scan.forecast(&baseline, order.remaining_lots, work)).transpose()?;
     let mut coverage = LiveScanCoverage { quantities_valued: 1, ..LiveScanCoverage::default() };
+    // The ordering error of two action values (#407 K5/K6): every read of V
+    // is off by at most the strip's published error (the unresolved part of
+    // the finite-horizon recursion and V's curvature over the fill times),
+    // and an action reads V once for its inventory and twice per lot it can
+    // fill. An advantage inside ε_a + ε_b orders nothing: it is recorded
+    // and sends no command.
+    let value_error = 2.0 * scan.values.error() * (1.0 + 2.0 * reach as f64);
+    let mut unresolved = 0usize;
     let mut positives: Vec<(f64, LiveCommand)> = Vec::new();
     let mut best_q = keep_q;
     let mut slowest = std::time::Duration::ZERO;
@@ -1838,7 +1761,9 @@ fn score_live_candidates(
                 for (q, target_lots) in values.into_iter().zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
                     *best_q = best_q.max(q);
-                    if q - keep_q > 0.0 {
+                    if q - keep_q > 0.0 && q - keep_q <= value_error {
+                        unresolved += 1;
+                    } else if q - keep_q > 0.0 {
                         reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
                         positives.push((q - keep_q, command));
                     }
@@ -2048,6 +1973,10 @@ fn score_live_candidates(
             }
             Err(reason) => decision.omissions.push((label, reason)),
         }
+    }
+    if unresolved > 0 {
+        decision.omissions.push(("value-error".into(), format!(
+            "{unresolved} positive advantages within the published value error {value_error:.3e} order nothing")));
     }
     let omitted = decision.omissions.len();
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
