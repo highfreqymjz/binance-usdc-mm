@@ -1931,6 +1931,27 @@ enum LiveCommand {
 /// because every cycle was refused, none was generated, the queue law was
 /// missing or the solve was cut short is no evidence about quotes: the live
 /// decision is Unknown on it (the protective path only).
+/// The sign of an action's advantage Â over the baseline, judged against
+/// the bounded error ε of that action difference (R3 §7, §11). Â is read
+/// directly as the difference of the two values, so whatever background
+/// both share cancels before it is judged; ε bounds the difference, not
+/// either value. Â ≤ 0 is no edge; 0 < Â ≤ ε cannot be signed
+/// (`numerical_unresolved`); Â > ε is a positive edge with its ε.
+#[derive(Debug, PartialEq)]
+enum Signed {
+    NotPositive,
+    Unresolved,
+    Positive(f64),
+}
+
+fn signed_advantage(advantage: f64, error: impl FnOnce() -> f64) -> Signed {
+    if advantage <= 0.0 {
+        return Signed::NotPositive;
+    }
+    let error = error();
+    if advantage <= error { Signed::Unresolved } else { Signed::Positive(error) }
+}
+
 fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Result<()> {
     if let super::snapshot::ContinuationApproximation::LocalReview { solve, policy, .. } = &control.active_continuation().approximation
         && policy.iter().all(Option::is_none)
@@ -2346,11 +2367,10 @@ fn score_live_candidates(
                     let reserve = scan.refusal_reserve(&action, target_lots, refusal_seconds)?;
                     let advantage = q - keep_q - reserve;
                     *best_q = best_q.max((keep_q + advantage).next_down());
-                    if advantage > 0.0 {
-                        let error = pair_error(target_lots + others, reads, spread);
-                        if advantage <= error {
-                            unresolved += 1;
-                        } else {
+                    match signed_advantage(advantage, || pair_error(target_lots + others, reads, spread)) {
+                        Signed::NotPositive => {}
+                        Signed::Unresolved => unresolved += 1,
+                        Signed::Positive(error) => {
                             reserve_solver_items::<(f64, LiveCommand, f64)>(work, 1)?;
                             positives.push((advantage, command, error));
                         }
@@ -2649,4 +2669,26 @@ fn score_live_candidates(
     });
     decision.desired_state = Some(desired);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Signed, signed_advantage};
+
+    /// R3 §17 "预算与相对误差": candidate B + 0.030 against the baseline
+    /// B + 0.010 over a common background B. The advantage is checked
+    /// directly as 0.020; with an action-difference error ≤ 0.005 it is
+    /// selectable, with 0.025 it is recorded as numerical_unresolved. The
+    /// background's own size and error never enter.
+    #[test]
+    fn a_shared_background_cancels_before_the_advantage_is_judged() {
+        for background in [0.0_f64, 49.68, 1.0e6] {
+            let advantage = (background + 0.030) - (background + 0.010);
+            assert!((advantage - 0.020).abs() < 1e-9, "{background}: {advantage}");
+            assert_eq!(signed_advantage(advantage, || 0.005), Signed::Positive(0.005));
+            assert_eq!(signed_advantage(advantage, || 0.025), Signed::Unresolved);
+        }
+        assert_eq!(signed_advantage(0.0, || unreachable!()), Signed::NotPositive);
+        assert_eq!(signed_advantage(-0.005, || unreachable!()), Signed::NotPositive);
+    }
 }
