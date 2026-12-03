@@ -1398,9 +1398,7 @@ pub struct QueueServiceLaw {
     /// Point expected duration of one event, seconds.
     pub expected_seconds: f64,
     /// Every positive-mass row of the review, as the queue continuation
-    /// reads it. Empty in snapshots published before it existed: such a
-    /// law values no resting remainder.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// reads it.
     pub events: Vec<QueueEventRow>,
     /// The longest time a Cancel or Amend stays in flight under the command
     /// answer law of the publication: the in-flight windows reach it. Zero
