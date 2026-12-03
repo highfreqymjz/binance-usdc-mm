@@ -3133,8 +3133,8 @@ impl State {
         //   times that quarter over the value error it gave;
         // - a solve that reached its request, with its queue stage complete,
         //   tightens towards that need by at most one halving; one that did
-        //   not holds at what it reached (the budget's precision, published
-        //   as reached), never asking for less than the gate needs;
+        //   not keeps its target (the target only contracts, so the node
+        //   count does not swing);
         // - without a measurement under the same market law, the variation
         //   that moves a value by one tick on one lot across the terminal
         //   disposal's range.
@@ -3155,7 +3155,9 @@ impl State {
         let cell_target = match measured {
             Some((target, reached, error, complete)) if target > 0.0 && reached >= 0.0 => {
                 let needed = if error > 0.0 && reached > 0.0 { reached * (resolution / 4.0) / error } else { target };
-                let chosen = if reached <= target && complete { needed.max(target / 2.0) } else { needed.max(reached) };
+                // Updated only to contract: a solve that missed its target
+                // (its budget or its kernel) leaves it as it was.
+                let chosen = if reached <= target && complete { needed.max(target / 2.0).min(target) } else { target };
                 chosen.clamp(f64::MIN_POSITIVE, 1.0)
             }
             _ => first_target,
@@ -3425,12 +3427,18 @@ impl State {
                         // both gains' errors over that time.
                         let compared = match (evaluated.1.far_at(inputs.inventory_lots), improved.1.far_at(inputs.inventory_lots)) {
                             (Some(evaluated_far), Some(improved_far)) => match (evaluated_far, improved_far) {
-                                (Ok((evaluated_gain, evaluated_bias, evaluated_bound, evaluated_gain_error, _)),
-                                    Ok((improved_gain, improved_bias, improved_bound, improved_gain_error, _))) => {
+                                (Ok((evaluated_gain, evaluated_bias, evaluated_bound, evaluated_gain_error, evaluated_constant)),
+                                    Ok((improved_gain, improved_bias, improved_bound, improved_gain_error, improved_constant))) => {
                                     let left = remaining.upper;
-                                    Some(((improved_gain - evaluated_gain) * left,
-                                        (improved_bias - evaluated_bias).abs() + evaluated_bound + improved_bound
-                                            + (evaluated_gain_error + improved_gain_error) * left))
+                                    let gains = (evaluated_gain_error + improved_gain_error) * left + evaluated_bound + improved_bound;
+                                    Some(match (evaluated_constant, improved_constant) {
+                                        // Both values known at the clock.
+                                        (Some(evaluated_constant), Some(improved_constant)) => (
+                                            (improved_gain - evaluated_gain) * left + (improved_bias + improved_constant)
+                                                - (evaluated_bias + evaluated_constant),
+                                            gains),
+                                        _ => ((improved_gain - evaluated_gain) * left, (improved_bias - evaluated_bias).abs() + gains),
+                                    })
                                 }
                                 _ => None,
                             },

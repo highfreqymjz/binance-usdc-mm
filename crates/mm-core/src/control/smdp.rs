@@ -523,6 +523,58 @@ pub fn stationary(laws: &[&ReviewLaw], solution: &Solution, work: &mut dyn Solve
     Ok(weights)
 }
 
+/// The function h with h = P h on the transient states that equals
+/// `closed` on every closed state (`Solution::class`): on a transient state
+/// the expected value of `closed` at the closed state its chain is absorbed
+/// into, (I − P_TT) h_T = P_TC h_C. A closed state whose value is not known
+/// (None) contributes its absorption probability to the second vector
+/// instead: the mass of h that is not known. Reuses the evaluation's
+/// factors.
+pub fn absorbed(
+    laws: &[&ReviewLaw], solution: &Solution, closed: &[Option<f64>], work: &mut dyn SolverWork,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let n = laws.len();
+    if solution.class.len() != n || closed.len() != n {
+        return Err("SMDP solution does not match the policy".into());
+    }
+    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
+    let mut value = vec![0.0; n];
+    let mut unknown = vec![0.0; n];
+    for state in 0..n {
+        if solution.class[state].is_some() {
+            match closed[state] {
+                Some(known) => value[state] = known,
+                None => unknown[state] = 1.0,
+            }
+        }
+    }
+    let transient = &solution.factors.transient;
+    work.charge(transient.members.iter().map(|&state| laws[state].successors.len()).sum::<usize>())?;
+    let mut rhs_value: Vec<f64> = Vec::with_capacity(transient.members.len());
+    let mut rhs_unknown: Vec<f64> = Vec::with_capacity(transient.members.len());
+    for &state in &transient.members {
+        let (mut known, mut missing) = (0.0, 0.0);
+        for &(target, probability) in &laws[state].successors {
+            if solution.class[target].is_some() {
+                known += probability * value[target];
+                missing += probability * unknown[target];
+            }
+        }
+        rhs_value.push(known);
+        rhs_unknown.push(missing);
+    }
+    transient.solve(&mut rhs_value, work)?;
+    transient.solve(&mut rhs_unknown, work)?;
+    for (at, &state) in transient.members.iter().enumerate() {
+        value[state] = rhs_value[at];
+        unknown[state] = rhs_unknown[at];
+    }
+    if value.iter().chain(&unknown).any(|value| !value.is_finite()) {
+        return Err("Unknown: SMDP absorbed values are not finite".into());
+    }
+    Ok((value, unknown))
+}
+
 /// Evaluate a fixed policy: `laws[i]` is the action of state i. The anchor
 /// of each closed class is its state nearest to `preferred`.
 pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork) -> std::result::Result<Solution, SmdpFailure> {

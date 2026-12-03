@@ -351,18 +351,26 @@ pub struct InventoryValues {
 /// Values published far from every boundary (#660, R3 §10): the read
 /// window lies past the transient of the nearest boundary below it, as a
 /// recursion measured it (`calendar::BoundaryWindow`), so each state's
-/// value is g t + b + its closed class's constant, within that window's
-/// bound. The constant is the limit of the transient, which for cycles that
-/// are not exponential holds renewal terms only the truncation law gives;
-/// it is not computed. The scores are g t + b: a difference of two states
-/// absorbed into one closed class is exact up to the bound (the constant
-/// cancels); one across classes, or an absolute value, is not known.
+/// value is g t + b + its limiting constant d∞, within that window's bound.
+/// A state that waits for ever (a closed class of one Wait state) has the
+/// constant exactly: its terminal disposal and the settlements it is paid
+/// before then, on its own inventory. A transient state's constant is the
+/// expectation of the constants of the closed classes it is absorbed into
+/// (`smdp::absorbed`). A closed class of quotes has a constant that holds
+/// renewal terms of its cycles (the cycle in flight at the end, not
+/// exponential) only the truncation law gives: it is not computed. The
+/// scores are g t + b + d∞ where d∞ is known (`constants`), else g t + b; a
+/// difference is known between two states with known constants, or two
+/// states of one closed class of quotes (its constant cancels).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FarValues {
-    /// The closed class each state is absorbed into with probability one
-    /// (`smdp::Solution::class`, a transient state reaching one class only);
-    /// None for a transient state that can reach several.
+    /// Each state's limiting constant d∞, where known (included in the
+    /// scores).
+    pub constants: Vec<Option<f64>>,
+    /// For a state whose constant is not known, the closed class it is
+    /// absorbed into with probability one (`smdp::Solution::class`); None
+    /// where it can reach several.
     pub classes: Vec<Option<usize>>,
     pub gain: Vec<f64>,
     pub bias: Vec<f64>,
@@ -375,10 +383,14 @@ pub struct FarValues {
 }
 
 impl FarValues {
-    /// Whether the states at `left` and `left + 1` are absorbed into one
-    /// closed class (their difference carries no unknown constant).
-    fn same_class(&self, left: usize) -> bool {
-        matches!((self.classes[left], self.classes[left + 1]), (Some(a), Some(b)) if a == b)
+    /// Whether the difference of the values of states `a` and `b` is
+    /// known: both constants known, or both unknown in one closed class.
+    pub fn comparable(&self, a: usize, b: usize) -> bool {
+        match (self.constants[a], self.constants[b]) {
+            (Some(_), Some(_)) => true,
+            (None, None) => matches!((self.classes[a], self.classes[b]), (Some(x), Some(y)) if x == y),
+            _ => false,
+        }
     }
 }
 
@@ -596,10 +608,10 @@ impl InventoryValues {
 
     /// Far from every boundary (`FarValues`): the gain, bias, the window's
     /// bound and the gain's error of the state `lots`, and its class.
-    pub fn far_at(&self, lots: i64) -> Option<Result<(f64, f64, f64, f64, Option<usize>)>> {
+    pub fn far_at(&self, lots: i64) -> Option<Result<(f64, f64, f64, f64, Option<f64>)>> {
         let far = self.far.as_ref()?;
         Some(self.covered_indices((lots, lots)).map(|(state, _)|
-            (far.gain[state], far.bias[state], far.bound, far.gain_error, far.classes[state])))
+            (far.gain[state], far.bias[state], far.bound, far.gain_error, far.constants[state])))
     }
 
     pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
@@ -698,7 +710,7 @@ impl InventoryValues {
         // Far from every boundary, a pair across closed classes carries the
         // unknown difference of their constants (`FarValues`).
         let cross = (0..width.saturating_sub(1))
-            .map(|pair| self.far.as_ref().is_some_and(|far| !far.same_class(start + pair))).collect();
+            .map(|pair| self.far.as_ref().is_some_and(|far| !far.comparable(start + pair, start + pair + 1))).collect();
         Ok(PointValueStrip {
             first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
             settlements: self.settlements[first..=last].to_vec(), steps, cross,
@@ -1329,18 +1341,45 @@ impl InventoryPolicy {
                     classes[at] = reach[at].flatten();
                 }
             }
+            // The constants (`FarValues`): a state that waits for ever is
+            // paid its terminal disposal and every settlement from the read
+            // window down to the operating end on its own inventory; the
+            // transient states take the expectation over where they are
+            // absorbed.
+            let mut members = vec![0usize; count];
+            for class in solution.class.iter().flatten() {
+                members[*class] += 1;
+            }
+            let passed = self.funding.iter().filter(|cash| cash.remaining_seconds <= low)
+                .map(|cash| cash.point_cash_per_long_lot.ok_or("Unknown: a Funding settlement's cash has no point law"))
+                .sum::<std::result::Result<f64, &str>>()?;
+            let mut closed = vec![None; count];
+            for at in 0..count {
+                if let Some(class) = solution.class[at]
+                    && members[class] == 1 && self.states[at].reference_action.is_none()
+                {
+                    let terminal = self.terminal_points[at].as_ref().and_then(|terminal| point_score(constraints, terminal))
+                        .ok_or_else(|| format!("Unknown: the terminal disposal of {} lots has no point law", self.states[at].lots))?;
+                    closed[at] = Some(terminal + passed * self.states[at].lots as f64 - solution.bias[at]);
+                }
+            }
+            let (absorbed, unknown) = super::smdp::absorbed(laws, solution, &closed, work)?;
+            let constants: Vec<Option<f64>> = (0..count).map(|at| (unknown[at] <= f64::EPSILON).then_some(absorbed[at])).collect();
             let bound = measured.bound(now - measured.boundary);
-            let score = |time: f64| -> Vec<f64> { (0..count).map(|at| solution.gain[at] * time + solution.bias[at]).collect() };
+            let score = |time: f64| -> Vec<f64> {
+                (0..count).map(|at| solution.gain[at] * time + solution.bias[at] + constants[at].unwrap_or(0.0)).collect()
+            };
             let at_now = score(now);
-            eprintln!("inventory values far from every boundary: [{low:.0}, {now:.0}] s, {:.0} s past the boundary at {:.0} s (window {:.0} s), bound {bound:.3e}, {} states without one class",
-                now - measured.boundary, measured.boundary, measured.seconds, classes.iter().filter(|class| class.is_none()).count());
+            eprintln!("inventory values far from every boundary: [{low:.0}, {now:.0}] s, {:.0} s past the boundary at {:.0} s (window {:.0} s), bound {bound:.3e}; {} states with a known constant, {} without one and without one class",
+                now - measured.boundary, measured.boundary, measured.seconds, constants.iter().filter(|constant| constant.is_some()).count(),
+                (0..count).filter(|&at| constants[at].is_none() && classes[at].is_none()).count());
             let values = InventoryValues {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
                 nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![bound],
                 value_errors: vec![vec![bound; count]; 2], settlements: vec![0.0; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count],
                 far: Some(FarValues {
-                    classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
+                    constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
                     window: measured.clone(), bound,
                 }),
             };
@@ -1882,8 +1921,8 @@ impl InventoryPolicy {
                 law.reward - at_now[at]
                     + law.successors.iter().map(|&(target, probability)| probability * (at_now[target] - slope[target] * law.seconds)).sum::<f64>()
             };
-            let within_class = |law: &ReviewLaw, at: usize| values.far.as_ref().is_none_or(|far| far.classes[at].is_some()
-                && law.successors.iter().all(|&(target, _)| far.classes[target] == far.classes[at]));
+            let within_class = |law: &ReviewLaw, at: usize| values.far.as_ref().is_none_or(|far|
+                law.successors.iter().all(|&(target, _)| far.comparable(target, at)));
             (0..count).map(|at| published_laws[at].as_ref().filter(|law| within_class(law, at))
                 .map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
