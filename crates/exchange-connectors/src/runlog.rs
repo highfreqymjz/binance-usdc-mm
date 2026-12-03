@@ -1111,7 +1111,7 @@ impl Writer {
                     self.file = None;
                 }
                 self.prune();
-                    }
+            }
         }
     }
     fn note_drops(&mut self) {

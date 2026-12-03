@@ -3403,6 +3403,11 @@ pub(super) struct ControlSolver {
     /// host has yet to apply it to the observing statistics.
     command_reconciliation: Option<CommandReconciliation>,
     reconciliation_unapplied: bool,
+    /// The last policy improvement was stopped by its own need (`deadline`)
+    /// on these inputs (`SolveJob::inputs_epoch`) with this budget left
+    /// (ns): it is not tried again until the inputs change or more budget
+    /// is left. Cleared when an improvement completes.
+    improvement_overran: Option<(u64, u64)>,
 }
 
 impl ControlSolver {
@@ -3423,7 +3428,9 @@ impl ControlSolver {
         official_mark: &super::public_learner::official_mark::Learning,
         memory_continuity_interrupted: bool,
         status_path: &Path,
+        inputs_epoch: u64,
     ) -> Result<Option<Arc<Publication>>> {
+        let mut improvement_overran = self.improvement_overran.take();
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
@@ -3931,7 +3938,7 @@ impl ControlSolver {
                                     Ok(_) => {}
                                     // The solver's own deadline, by its own budget.
                                     Err(_) => {
-                                        unit.overran(solve_started, mm_core::control::inventory::ResourceLimitedWork::budget(
+                                        let _ = unit.overran(solve_started, mm_core::control::inventory::ResourceLimitedWork::budget(
                                             now_ns, certified_until_ns,
                                         ));
                                     }
@@ -3979,14 +3986,22 @@ impl ControlSolver {
                     // inside its deadline, unless the last attempt was
                     // stopped for want of CPU and the host delivers no more
                     // now (`background::stopped_shortage`, in `try_unit`).
+                    // An improvement its own need overran (`deadline`: the CPU
+                    // it received was the whole budget) is not tried again on
+                    // the same inputs unless more budget is left now: it would
+                    // overrun again. The published policy is still evaluated.
                     let improvement_budget = mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns);
-                    let improvement_refused = if improvement_due {
-                        let left_ns = u64::try_from(improvement_budget.saturating_sub(solve_started.elapsed()).as_nanos())
-                            .unwrap_or(u64::MAX);
+                    let left_ns = u64::try_from(improvement_budget.saturating_sub(solve_started.elapsed()).as_nanos())
+                        .unwrap_or(u64::MAX);
+                    let overran_before = improvement_overran
+                        .is_some_and(|(epoch, budget_ns)| epoch == inputs_epoch && left_ns <= budget_ns);
+                    let improvement_refused = if !improvement_due {
+                        None
+                    } else if overran_before {
+                        Some(super::background::Shortage::Deadline)
+                    } else {
                         super::background::need(super::background::Kind::FullReference, left_ns)
                             .and_then(|need| super::background::shortage(Some(need)))
-                    } else {
-                        None
                     };
                     // The published policy is evaluated at this cut at most
                     // once per pass, whatever asked for it.
@@ -4000,7 +4015,7 @@ impl ControlSolver {
                         }
                     }
                     let solve_slot = match improvement_refused {
-                        Some(cause) if snapshot.is_some() => {
+                        Some(cause) if snapshot.is_some() || overran_before => {
                             super::background::note_deferred(super::background::Kind::FullReference, cause);
                             None
                         }
@@ -4015,7 +4030,11 @@ impl ControlSolver {
                         ));
                         if result.is_err() {
                             // The solver's own deadline, by its own budget.
-                            unit.overran(solve_started, improvement_budget);
+                            if unit.overran(solve_started, improvement_budget) == Some(super::background::Shortage::Deadline) {
+                                improvement_overran = Some((inputs_epoch, left_ns));
+                            }
+                        } else {
+                            improvement_overran = None;
                         }
                         if let Some(result) = residual {
                             let residual = result.as_ref().ok();
@@ -4283,6 +4302,7 @@ impl ControlSolver {
         }
         Ok(())
         })();
+        self.improvement_overran = improvement_overran;
         self.model = model;
         self.pending_memory_cut = pending_memory_cut;
         self.execution_evaluated_cut = execution_evaluated_cut;

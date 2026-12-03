@@ -437,8 +437,11 @@ fn replay_deferred(
     trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
 ) -> Result<()> {
     for operation in operations {
-        // Stand still while the event thread has a backlog.
-        super::background::yield_to_foreground();
+        // Real observations: wait only while memory is short or the host is
+        // not observed, never for CPU, so the deferred records the
+        // observation thread keeps adding for this trainer stay bounded by
+        // the time the replay itself takes.
+        super::background::wait_for_replay();
         match operation {
             DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
                 parameters, &event, ordinal, sequence, Some(learned),

@@ -781,9 +781,13 @@ enum Reference {
     /// Applicable, and half of what it covers has passed: its successor is
     /// solved now so that it installs before this one ends.
     RenewalDue,
+    /// Applicable, but the displayed touch left the price domain in which
+    /// it values own orders: the published policy evaluated on the current
+    /// domain (a transport) is what serves again, not a new policy.
+    OutOfPriceDomain,
     /// None installed, or the installed one does not apply here: outside
     /// its validity, or the current facts (Funding window or rate, funded
-    /// inventory lattice, displayed touch) left the domain it priced.
+    /// inventory lattice) left the domain it priced.
     Unserved,
 }
 
@@ -792,13 +796,14 @@ impl Reference {
         match self {
             Self::Serving => "serving",
             Self::RenewalDue => "renewal_due",
+            Self::OutOfPriceDomain => "out_of_price_domain",
             Self::Unserved => "unserved",
         }
     }
 
     fn of(control: &ControlSnapshot, state: &State) -> Self {
         if !learner::prices_touch(control, state) {
-            Self::Unserved
+            Self::OutOfPriceDomain
         } else if control.renewal_due(state.clock_ns) {
             Self::RenewalDue
         } else {
@@ -839,18 +844,18 @@ struct Solved {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceStatus {
     /// What the reference in force can serve at the last judged cut:
-    /// `serving`, `renewal_due` or `unserved`.
+    /// `serving`, `renewal_due`, `out_of_price_domain` or `unserved`.
     pub state: Option<String>,
     /// Why no installed control applies, while none does.
     pub unserved_reason: Option<String>,
     /// Confirmed cuts at which the need for a pass was judged, those at
-    /// which none was needed, and the event-thread time of judging.
+    /// which none was needed, and the observation-thread time of judging.
     pub judged_cuts: u64,
     pub passes_not_needed: u64,
     pub judge_total_ns: u64,
     pub judge_maximum_ns: u64,
     /// Passes started, by what made them due: `first`, a changed input by
-    /// its name, `unreleased_model`, `renewal`, `unserved`, `awaited_input`.
+    /// its name, `unreleased_model`, `renewal`, `price_domain`, `unserved`, `awaited_input`.
     pub passes_started: BTreeMap<String, u64>,
     /// Core time with no applicable installed control at judged cuts.
     pub unserved_episodes: u64,
@@ -875,6 +880,10 @@ pub struct ReferenceStatus {
 }
 
 struct SolveJob {
+    /// Incremented whenever a pass starts on inputs (`Dependencies`) that
+    /// differ from the previous pass's: the solver does not retry an
+    /// improvement its own need overran on the same inputs.
+    inputs_epoch: u64,
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
     official_mark: public_learner::official_mark::Learning,
@@ -889,7 +898,7 @@ enum Outcome {
         refusal: Option<String>,
         awaits: Option<Awaits>,
         /// Wall and CPU time of the pass on the learning thread, and whether
-        /// it was stopped for a resource or abandoned.
+        /// it was stopped for a resource.
         measured: background::Measured,
         /// Whether the pass ran policy improvement of the reference, and
         /// whether it evaluated the published policy at its cut.
@@ -925,30 +934,25 @@ fn work(
             Job::Fit(generation, fit) => {
                 let _slot = background::wait_for_slot(Kind::PublicFit, true);
                 let _unit = background::Unit::begin(Kind::PublicFit);
-                Outcome::Fit(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit.run()))
-                    .unwrap_or_else(|_| Err("public market fit panicked".into())))
+                Outcome::Fit(generation, fit.run())
             }
             Job::CatchUp(generation, job) => {
                 // Real observations deferred for the fitted law: their
-                // replay waits for memory only, never for the foreground.
+                // replay waits for memory and a current host reading only,
+                // never for the foreground, before and while it runs.
                 let _slot = background::wait_for_slot(Kind::PublicCatchUp, false);
                 let _unit = background::Unit::begin(Kind::PublicCatchUp);
-                Outcome::CaughtUp(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
-                    .unwrap_or_else(|_| Err("public warmup catch-up panicked".into())))
+                Outcome::CaughtUp(generation, job.run())
             }
             Job::Solve(generation, job) => {
-                let mut unit = background::Unit::begin(Kind::ControlSolve);
+                let unit = background::Unit::begin(Kind::ControlSolve);
                 let improvements = background::units(Kind::FullReference);
                 let evaluations = background::units(Kind::FixedReference);
-                let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
-                let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.solve(
+                let SolveJob { inputs_epoch, mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
+                let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
-                    memory_continuity_interrupted, &status_path,
-                ))).unwrap_or_else(|_| {
-                    solver = ControlSolver::default();
-                    unit.abandon();
-                    Err("control solve panicked".into())
-                });
+                    memory_continuity_interrupted, &status_path, inputs_epoch,
+                );
                 let measured = unit.end();
                 Outcome::Solved {
                     awaits: publication.as_ref().ok().and(solver.awaits()),
@@ -1162,6 +1166,8 @@ struct Driver {
     /// The installed control last seen (active publication cut and end).
     watched_control: Option<(u64, u64)>,
     requests: SolveRequests,
+    /// See `SolveJob::inputs_epoch`.
+    inputs_epoch: u64,
     status_written: Option<Instant>,
     decided: bool,
     status: LearningStatus,
@@ -1441,8 +1447,7 @@ impl Driver {
                 // What a useful pass needs is measured by one that ran to
                 // its end and evaluated the published policy. A pass that
                 // found the reference in force serving built nothing, and one
-                // stopped for a resource or abandoned only bounds the need
-                // from below.
+                // stopped for a resource only bounds the need from below.
                 if measured.stopped.is_none() && !improved_reference && evaluated_reference
                     && measured.cpu_ns.is_some()
                 {
@@ -1610,6 +1615,7 @@ impl Driver {
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
                         Reference::Serving => None,
                         Reference::RenewalDue => Some("renewal"),
+                        Reference::OutOfPriceDomain => Some("price_domain"),
                         Reference::Unserved => Some("unserved"),
                     }).flatten()),
             };
@@ -1630,10 +1636,14 @@ impl Driver {
                 // deadline is set from). With no applicable reference there
                 // is nothing to keep using, and the pass is judged on the
                 // host's shortages alone. A pass that must improve the
-                // reference (its renewal, or none applies) is not started
-                // while the last improvement was stopped for want of CPU and
-                // the host delivers no more than it obtained then: it would
-                // be stopped again and leave nothing.
+                // reference (its renewal, or no installed control applies)
+                // is not started while the last improvement was stopped for
+                // want of CPU and the host delivers no more than it obtained
+                // then: it would be stopped again and leave nothing. A pass
+                // for a touch that left the priced domain needs only the
+                // published policy evaluated there, and is not held back by
+                // that; whether it also improves is the solver's own
+                // admission.
                 let need = installed.as_ref().ok().zip(self.requests.pass_cpu_ns).map(|(control, cpu_ns)| Need {
                     cpu_ns,
                     budget_ns: u64::try_from(mm_core::control::inventory::ResourceLimitedWork::budget(
@@ -1641,7 +1651,7 @@ impl Driver {
                     ).as_nanos()).unwrap_or(u64::MAX),
                 });
                 if let Some(cause) = background::shortage(need).or_else(|| {
-                    matches!(trigger, "renewal" | "unserved")
+                    (trigger == "renewal" || (trigger == "unserved" && installed.is_err()))
                         .then(|| background::stopped_shortage(Kind::FullReference)).flatten()
                 }) {
                     // Nothing is copied or queued: the statistics keep observing
@@ -1671,7 +1681,11 @@ impl Driver {
                     let started = Instant::now();
                     let official_mark = self.learning.public.official_mark()
                         .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
+                    if self.solved.as_ref().is_none_or(|last| last.dependencies.changed(&dependencies).is_some()) {
+                        self.inputs_epoch += 1;
+                    }
                     let job = SolveJob {
+                        inputs_epoch: self.inputs_epoch,
                         memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),
@@ -1822,6 +1836,8 @@ impl Drop for Host {
     /// jobs only that thread sends.
     fn drop(&mut self) {
         self.flow.stopped.store(true, Ordering::Release);
+        // A learning thread standing still for a backlog stops waiting.
+        background::release_learning_thread();
         self.flow.drop_checkpoint_request();
         let _ = self.control.send(Control::Stop);
         self.flow.wake();
@@ -1902,6 +1918,7 @@ impl Host {
             renewing: false,
             watched_control: None,
             requests: SolveRequests::default(),
+            inputs_epoch: 0,
             status_written: None,
             decided: false,
             status: status.clone(),

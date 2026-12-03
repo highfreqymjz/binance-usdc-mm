@@ -1692,9 +1692,10 @@ pub(crate) fn run_stoppable(
                     // checkpoint interval of growth (`every_bytes`, the most
                     // the WAL grows before the next chance) would latch the
                     // WAL budget halt. From there it is taken at once, like
-                    // the operating-close and exhausted-headroom checkpoints,
-                    // whatever the host's CPU or the background slot.
-                    if engine.checkpoint_requires_priority() || engine.wal_reserve_at_stake() {
+                    // the operating-close checkpoint, whatever the host's CPU
+                    // or the background slot (`wal_reserve_at_stake` is part
+                    // of `checkpoint_requires_priority`).
+                    if engine.checkpoint_requires_priority() {
                         checkpoint_cut = true;
                         break;
                     }

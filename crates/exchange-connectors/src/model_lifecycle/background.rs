@@ -326,7 +326,10 @@ pub(super) fn observe_interval(behind_before_ns: u64, interval_ns: u64) -> u64 {
 /// class), and registers for the per-thread CPU reading.
 pub(crate) fn enter_learning_thread() {
     BACKGROUND_THREAD.with(|flag| flag.set(true));
-    *lock(&LEARNER) = Some(std::thread::current());
+    // A learning thread this one replaces no longer stands still.
+    if let Some(earlier) = lock(&LEARNER).replace(std::thread::current()) {
+        earlier.unpark();
+    }
     #[cfg(target_os = "linux")]
     {
         // SAFETY: both calls act on the calling thread with plain values.
@@ -342,15 +345,29 @@ pub(crate) fn enter_learning_thread() {
     resource_pressure::register_learning_thread();
 }
 
+/// The learning host is gone: its learning thread stops standing still for
+/// a backlog and finishes what it runs; no job is sent to it after that.
+pub(crate) fn release_learning_thread() {
+    if let Some(learner) = lock(&LEARNER).take() {
+        learner.unpark();
+    }
+}
+
+/// Whether the calling thread is the registered learning thread.
+fn registered_learner() -> bool {
+    lock(&LEARNER).as_ref().is_some_and(|learner| learner.id() == std::thread::current().id())
+}
+
 /// Whether the learning thread entered the idle scheduling class: 0 not
 /// attempted (off Linux, or no learning thread yet), 1 refused, 2 entered.
 static IDLE_CLASS: AtomicU64 = AtomicU64::new(0);
 
 /// Called inside background work wherever it can stand still: where a
-/// solver asks for a buffer, between the events of a fit and between the
-/// replayed observations of a catch-up. On the learning thread it stands
-/// still while the event thread has a backlog; the caller reads its own
-/// deadline again when this returns. Any other thread passes straight on.
+/// solver asks for a buffer and between the objective evaluations of a fit.
+/// On the learning thread it stands still while the event thread or the
+/// observation thread has a backlog, until its host is gone; the caller
+/// reads its own deadline again when this returns. Any other thread passes
+/// straight on.
 pub(crate) fn yield_to_foreground() {
     if !BACKGROUND_THREAD.with(Cell::get) || (backlog_age_ns().is_none() && observation_lag_ns().is_none()) {
         return;
@@ -360,7 +377,7 @@ pub(crate) fn yield_to_foreground() {
     PAUSES.fetch_add(1, SeqCst);
     loop {
         let ingress = backlog_age_ns().is_some();
-        if !ingress && observation_lag_ns().is_none() {
+        if (!ingress && observation_lag_ns().is_none()) || !registered_learner() {
             break;
         }
         let parked = Instant::now();
@@ -572,8 +589,8 @@ pub(crate) struct Measured {
     pub wall: Duration,
     pub cpu_ns: Option<u64>,
     /// The unit did not complete: a resource was refused to it or to a unit
-    /// inside it (`Some`), or its caller abandoned it (`None` inside).
-    pub stopped: Option<Option<Shortage>>,
+    /// inside it, for this cause.
+    pub stopped: Option<Shortage>,
 }
 
 /// One background unit of work on the thread that runs it: its wall time
@@ -585,7 +602,6 @@ pub(crate) struct Unit {
     stops_before: u64,
     paused_before_ns: u64,
     observation_paused_before_ns: u64,
-    abandoned: bool,
     recorded: bool,
 }
 
@@ -598,7 +614,6 @@ impl Unit {
             stops_before: STOPS.with(Cell::get),
             paused_before_ns: THREAD_PAUSED_NS.with(Cell::get),
             observation_paused_before_ns: THREAD_OBSERVATION_PAUSED_NS.with(Cell::get),
-            abandoned: false,
             recorded: false,
         }
     }
@@ -610,9 +625,9 @@ impl Unit {
     /// event thread, CPU the hypervisor withheld (the steal share read now,
     /// applied to the time it was not standing still), or the rest, which
     /// the Trader's other threads took.
-    pub(crate) fn overran(&self, started: Instant, budget: Duration) -> bool {
+    pub(crate) fn overran(&self, started: Instant, budget: Duration) -> Option<Shortage> {
         if started.elapsed() < budget {
-            return false;
+            return None;
         }
         let wall_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let paused_ns = THREAD_PAUSED_NS.with(Cell::get).saturating_sub(self.paused_before_ns).min(wall_ns);
@@ -641,12 +656,7 @@ impl Unit {
             }
         };
         note_stopped(cause);
-        true
-    }
-
-    /// The caller gives the unit up (its work panicked).
-    pub(crate) fn abandon(&mut self) {
-        self.abandoned = true;
+        Some(cause)
     }
 
     fn record(&mut self) -> Measured {
@@ -657,12 +667,8 @@ impl Unit {
         let wall_ns = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
         UNIT_WALL_NS[at].fetch_add(wall_ns, SeqCst);
         UNIT_CPU_NS[at].fetch_add(cpu_ns.unwrap_or(0), SeqCst);
-        let refused = (STOPS.with(Cell::get) != self.stops_before).then(|| LAST_STOP.with(Cell::get)).flatten();
-        let stopped = match refused {
-            Some(cause) => Some(Some(cause)),
-            None if self.abandoned => Some(None),
-            None => None,
-        };
+        let stopped = (STOPS.with(Cell::get) != self.stops_before).then(|| LAST_STOP.with(Cell::get)).flatten();
+        let refused = stopped;
         if stopped.is_some() {
             STOPPED_UNITS[at].fetch_add(1, SeqCst);
             // What the host delivered to a unit stopped for want of CPU; a
@@ -796,7 +802,7 @@ pub struct BackgroundStatus {
     pub steal_share: Option<f64>,
     /// Cores the host delivered: `cpus * (1 - steal_share)`.
     pub available_cpu_cores: Option<f64>,
-    /// From `/proc/self/stat`: CPU rate of the whole Trader process.
+    /// From `getrusage(RUSAGE_SELF)`: CPU rate of the whole Trader process.
     pub process_cpu_cores: Option<f64>,
     /// From `/proc/self/task/<tid>/stat`: CPU rate of the learning thread.
     pub background_cpu_cores: Option<f64>,
