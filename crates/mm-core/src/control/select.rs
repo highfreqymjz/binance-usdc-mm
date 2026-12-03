@@ -1700,18 +1700,24 @@ enum LiveCommand {
     Amend { order_id: u64, price: i64, total_lots: i64 },
 }
 
-/// A reference whose policy waits everywhere because a stage of its solve
-/// was stopped by its time or resources (`ReferenceSolveReport::budget_stops`)
-/// is not evidence that no quote has a positive advantage: the live decision
-/// is Unknown on it (the protective path only), told apart from a reference
-/// that waits because waiting is best.
+/// A reference whose policy waits everywhere is evidence that no quote has
+/// a positive advantage only when quotes were valued and lost: at least one
+/// quote's cycle was valued (`ReferenceSolveReport::scanned_quotes` in the
+/// scan, `materialized` at its own state, the evaluation of a source policy
+/// included) and no stage was stopped by its time or resources
+/// (`budget_stops`). Waiting
+/// because every cycle was refused, none was generated, the queue law was
+/// missing or the solve was cut short is no evidence about quotes: the live
+/// decision is Unknown on it (the protective path only).
 fn reference_not_cut_to_wait(control: &super::snapshot::ControlSnapshot) -> Result<()> {
     if let super::snapshot::ContinuationApproximation::LocalReview { solve, policy, .. } = &control.active_continuation().approximation
-        && solve.stopped_by_budget() && policy.iter().all(Option::is_none)
+        && policy.iter().all(Option::is_none)
+        && (solve.stopped_by_budget() || solve.scanned_quotes + solve.materialized == 0)
     {
         return Err(format!(
-            "Unknown: the reference waits everywhere because its solve was stopped by its budget ({}): no evidence about quotes",
-            solve.budget_stops.join(", ")));
+            "Unknown: the reference waits everywhere without having valued a quote ({} scanned, {} valued at their state, {} refused, stops [{}]{}): no evidence about quotes",
+            solve.scanned_quotes, solve.materialized, solve.refused_quotes, solve.budget_stops.join(", "),
+            solve.queue_law_unavailable.as_deref().map_or(String::new(), |reason| format!(", no queue law: {reason}"))));
     }
     Ok(())
 }
