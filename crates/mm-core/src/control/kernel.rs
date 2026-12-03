@@ -347,6 +347,43 @@ impl InventoryReview {
         Ok(bound)
     }
 
+    /// The review's step law as pieces for `keep_tail_bound`: each row's
+    /// time bucket cut at the calendar nodes, each piece its exact point
+    /// mass (normalized, `row_piece`), its upper end, the row's side of a
+    /// touch change (bid 1, ask −1) and whether it is a trade.
+    fn step_pieces(&mut self, calendar: &[f64], work: &mut dyn SolverWork) -> Result<Vec<StepPiece>> {
+        let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
+        if !(total.is_finite() && total > 0.0) {
+            return Err("Unknown: live review has no point probability mass".into());
+        }
+        let mut steps = Vec::new();
+        for index in 0..self.rows.len() {
+            let row = &self.rows[index];
+            let (event, support, whole, touch_changed) = (row.event, row.time_support_seconds, row.point, row.touch_changed);
+            let ends = |side: i8| match event {
+                EventTag::TouchShift { side: shifted, .. } => shifted == side,
+                EventTag::AggregateTrade { aggressor } => aggressor == -side && touch_changed,
+                EventTag::Horizon => false,
+            };
+            let ends = [ends(-1), ends(1)];
+            let mut points: Vec<f64> = calendar.iter().copied().filter(|&node| node > support.lower && node < support.upper).collect();
+            if event == EventTag::Horizon || points.is_empty() {
+                steps.push(StepPiece { mass: whole.probability / total, upper: support.upper, ends });
+                continue;
+            }
+            reserve_solver_items::<StepPiece>(work, points.len() + 1)?;
+            points.push(support.lower);
+            points.push(support.upper);
+            points.sort_by(f64::total_cmp);
+            points.dedup();
+            for pair in points.windows(2) {
+                let piece = self.row_piece(index, pair[0], pair[1], work)?;
+                steps.push(StepPiece { mass: piece.probability / total, upper: pair[1], ends });
+            }
+        }
+        Ok(steps)
+    }
+
     /// The conditional price of row `index` at an event `elapsed` seconds
     /// after the cut (`PointPrices::price`, with the row's touch outcome).
     fn row_price(&self, index: usize, elapsed: f64, work: &mut dyn SolverWork) -> Result<PointPrice> {
@@ -675,7 +712,7 @@ impl InventoryReview {
             position_limits,
         };
         if let Some(law) = self.queue_law.as_ref().filter(|law| law.in_flight_seconds == in_flight_seconds
-            && law.removal == removal && law.calendar.seconds() == calendar_seconds)
+            && law.removal == removal && law.calendar.requested() == calendar_seconds)
         {
             return Ok(std::sync::Arc::clone(law));
         }
@@ -709,9 +746,20 @@ impl InventoryReview {
         };
         let mut law = law;
         if !calendar_seconds.is_empty() {
-            let (pieces, resolution) = self.calendar_pieces(calendar_seconds, work)?;
+            // The nodes the finite horizon reads: up to the first at which
+            // every cycle's order has, but for ε, left its Keep phase and had
+            // its Cancel answered (`keep_tail_bound` at v − the longest
+            // flight); the cycles end there, the later nodes are not read
+            // (the finite horizon books what is left by the running mass).
+            let steps = self.step_pieces(calendar_seconds, work)?;
+            work.charge(calendar_seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+            let stop = calendar_seconds.iter().position(|&v| [-1_i8, 1]
+                .iter().all(|&side| keep_tail_bound(&steps, side, v - in_flight_seconds) <= f64::EPSILON));
+            let nodes = &calendar_seconds[..stop.map_or(calendar_seconds.len(), |at| at + 1)];
+            let (pieces, resolution) = self.calendar_pieces(nodes, work)?;
             law.calendar = QueueCalendar(Some(std::sync::Arc::new(CalendarLaw {
-                seconds: calendar_seconds.to_vec(), pieces, resolution, solved: SolvedContinuation::default(),
+                requested: calendar_seconds.to_vec(), seconds: nodes.to_vec(), pieces, resolution,
+                solved: SolvedContinuation::default(),
             })));
         }
         law.validate()?;
@@ -948,6 +996,9 @@ pub(super) struct CalendarPiece {
 pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 
 pub(super) struct CalendarLaw {
+    /// The nodes asked for, and those solved (a prefix of them, see
+    /// `InventoryReview::queue_service_law`).
+    requested: Vec<f64>,
     seconds: Vec<f64>,
     pieces: Vec<Vec<CalendarPiece>>,
     /// Per node, the mass its pieces may misplace (`calendar_pieces`).
@@ -960,6 +1011,11 @@ impl QueueCalendar {
     /// The calendar nodes, seconds after a quote's Post; empty without.
     pub fn seconds(&self) -> &[f64] {
         self.0.as_ref().map_or(&[], |law| law.seconds.as_slice())
+    }
+
+    /// The calendar nodes asked for (`seconds` is the prefix solved).
+    pub fn requested(&self) -> &[f64] {
+        self.0.as_ref().map_or(&[], |law| law.requested.as_slice())
     }
 
     pub(super) fn resolution(&self) -> &[f64] {
@@ -988,6 +1044,61 @@ impl std::fmt::Debug for QueueCalendar {
 struct CalendarNode {
     groups: Vec<CalendarGroup>,
     later: f64,
+}
+
+/// One piece of a review step's time law (`InventoryReview::step_pieces`).
+struct StepPiece {
+    mass: f64,
+    upper: f64,
+    /// Whether it ends the Keep phase of an ask (0) or a bid (1) order: a
+    /// change of its own touch, with a trade or without.
+    ends: [bool; 2],
+}
+
+/// An upper bound on the probability that a resting order of `side` has
+/// not met its first own-side touch change (with a trade or without) by
+/// `seconds`: the Keep phase of a cycle ends at that change if no fill
+/// ends it first, and the queue ahead does not enter. The time to it is a
+/// sum of review steps, a step's time at most its piece's upper end u,
+/// ending (with mass M_T) or going on (M_N); so by Chernoff
+///   P(T > v) ≤ inf_θ e^{−θv} M_T(θ)/(1 − M_N(θ)),  M(θ) = Σ w e^{θu},
+/// over 0 ≤ θ with M_N(θ) < 1, a convex exponent searched by thirds to
+/// binary64 resolution. Pieces cut at the calendar nodes (u ≤ 2t on a
+/// doubling grid) keep the bound within a factor 2 of the time's scale.
+fn keep_tail_bound(steps: &[StepPiece], side: i8, seconds: f64) -> f64 {
+    if !(seconds > 0.0) {
+        return 1.0;
+    }
+    let index = usize::from(side > 0);
+    if !steps.iter().any(|step| step.ends[index] && step.mass > 0.0) {
+        return 1.0;
+    }
+    let moment = |theta: f64, ends: bool| -> f64 {
+        steps.iter().filter(|step| step.ends[index] == ends).map(|step| step.mass * (theta * step.upper).exp()).sum()
+    };
+    let exponent = |theta: f64| -> f64 {
+        let going = moment(theta, false);
+        if !(going < 1.0) {
+            return f64::INFINITY;
+        }
+        -theta * seconds + moment(theta, true).ln() - (-going).ln_1p()
+    };
+    // An upper end of the θ with M_N(θ) < 1.
+    let longest = steps.iter().map(|step| step.upper).fold(0.0, f64::max).max(f64::MIN_POSITIVE);
+    let mut high = 1.0 / longest;
+    while high.is_finite() && exponent(high).is_finite() {
+        high *= 2.0;
+    }
+    let mut high = high.min(f64::MAX);
+    let mut low = 0.0_f64;
+    loop {
+        let (left, right) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+        if !(left > low && right < high) {
+            break;
+        }
+        if exponent(left) <= exponent(right) { high = right } else { low = left }
+    }
+    exponent(low).min(exponent(high)).min(0.0).exp()
 }
 
 /// The nodes of `calendar` (from 0) that `remaining` ∈ [0, calendar[g]]
