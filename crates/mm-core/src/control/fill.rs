@@ -1,5 +1,13 @@
-//! Conditional Maker fill moments at the shared public first-arrival boundary.
+//! The joint command and fill law of own order generations at one node of a
+//! review (final design §6 K2, §7 K3): how a command stands at the venue at
+//! the node's time, and the fill moments that follow from the shared tails
+//! of the price row it leaves live. The Live scan (`select.rs`), the
+//! reference cycle (`kernel::InventoryReview::reference_cycle`) and the
+//! in-flight continuation all read the command node from here, so a command
+//! has one law in every valuation.
 use super::interval::Interval;
+use super::model::{CommandOperation, ConfirmationLatencyLaw, ExecutionLaw};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,5 +26,228 @@ impl FillMoments {
             lots: Interval::point(0.0),
             lots_squared: Interval::point(0.0),
         }
+    }
+}
+
+/// The fill moments of own orders over the nodes of one review, from the
+/// shared tails of each node's price row (final design §8): with
+/// F = min(Q, K) and T_k = P(K ≥ k),
+///   P(F > 0) = T_1,  EF = Σ_k T_k,  EF² = Σ_k (2k − 1) T_k,
+/// each node weighted by the mass with which its order generation is live.
+///
+/// One node is one aggregate trade: it has one aggressor and one price, so
+/// it reaches the orders of one side only. The bid and ask fills of a node
+/// are never both positive, E[F_b F_a] = 0 at every node, and the moments of
+/// the two sides add: EY² = EF_b² + EF_a² − 2E[F_b F_a] with a zero cross
+/// term. Generations of the same side (the old and the amended generation
+/// of one order) are disjoint events of a node: their masses add.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct TailMoments {
+    fill: f64,
+    lots: f64,
+    squared: f64,
+}
+
+impl TailMoments {
+    /// One node of mass `weight`: `tails` gives T_k for k = 1, 2, … up to
+    /// the generation's quantity.
+    pub(super) fn add(&mut self, weight: f64, tails: impl Iterator<Item = f64>) {
+        for (index, tail) in tails.enumerate() {
+            if index == 0 {
+                self.fill += weight * tail;
+            }
+            self.lots += weight * tail;
+            self.squared += weight * (2 * index + 1) as f64 * tail;
+        }
+    }
+
+    pub(super) fn finish(self) -> FillMoments {
+        FillMoments {
+            probability: Interval::point(self.fill.clamp(0.0, 1.0)),
+            lots: Interval::point(self.lots),
+            lots_squared: Interval::point(self.squared),
+        }
+    }
+}
+
+/// The command under which an own order generation goes through a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Life {
+    /// Confirmed at the venue with no command of its own in flight.
+    Resting,
+    /// The order of a Post: absent until the venue accepts it, then resting
+    /// from the back of its level; never there when the venue rejects it.
+    Posted,
+    /// Rests while its Cancel is in flight, until the cancel is effective.
+    Cancelling,
+    /// The new generation of an Amend: rests from the back of its level
+    /// once the venue has applied the amendment.
+    Amended,
+    /// The old generation while its Amend is in flight or refused.
+    AmendInFlight,
+}
+
+impl Life {
+    /// The command of a generation that came through a node live: one the
+    /// venue has accepted or applied has no command left.
+    pub(super) fn after(self) -> Self {
+        match self {
+            Self::Resting | Self::Posted | Self::Amended => Self::Resting,
+            other => other,
+        }
+    }
+}
+
+/// How one order generation stands at a node of the review: three disjoint
+/// outcomes of the same command whose masses sum to one, so the node keeps
+/// the command, the generation's fills and the successor order state on one
+/// conditional branch each (final design §6: no product of marginals).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Standing {
+    /// The generation rests at the venue and the node's trade can fill it.
+    pub live: f64,
+    /// The generation is not in the book at the node and is still to come:
+    /// the venue has not yet applied a command it will accept. It cannot
+    /// fill at the node; its obligation stays in the successor.
+    pub pending: f64,
+    /// The generation is not in the book and never will be: a rejected
+    /// Post, an effective Cancel, the old generation of an applied Amend, or
+    /// an order the venue terminated instead of amending.
+    pub gone: f64,
+}
+
+/// The point command laws of one execution law (final design §6): the Post
+/// rejection share and the time from a command's cut to the venue's answer,
+/// for each operation. The answer bounds the effect from above (the venue
+/// applies a command before its receipt returns), and nothing observed
+/// identifies the one-way effect time, so the answered share by a time is
+/// the law of "effective by that time" this evidence gives; a command the
+/// law never answers stays in flight.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CommandClock<'a> {
+    latency: Option<&'a ConfirmationLatencyLaw>,
+    rejection: Option<f64>,
+}
+
+impl<'a> CommandClock<'a> {
+    pub(super) fn of(execution: &'a ExecutionLaw) -> Self {
+        Self {
+            latency: execution.confirmation_latency.as_ref(),
+            rejection: super::kernel::point_post_rejection(execution),
+        }
+    }
+
+    fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
+        self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
+    }
+
+    /// The share of Posts the venue accepts: one less the rejection share.
+    pub(super) fn accepted(&self) -> Result<f64> {
+        Ok(1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?)
+    }
+
+    /// The steps of the Cancel and Amend answer laws: an order whose
+    /// command is in flight stays exposed to one of them (#407 K6).
+    pub(super) fn in_flight_knots(&self) -> Result<Vec<f64>> {
+        Ok(self.law()?.in_flight_knots())
+    }
+
+    /// The last of `in_flight_knots`, seconds.
+    pub(super) fn in_flight_seconds(&self) -> Result<f64> {
+        Ok(self.law()?.in_flight_seconds())
+    }
+
+    /// The times at which a command law steps: the nodes of its integral
+    /// against a review row's time (final design §6: the nodes of the
+    /// actual conditional law, no fixed count).
+    pub(super) fn step_seconds(&self) -> Vec<f64> {
+        self.latency.map(ConfirmationLatencyLaw::step_seconds).unwrap_or_default()
+    }
+
+    /// The node `seconds` after the cut of a generation whose command was
+    /// sent `age` seconds before the cut and has no answer at the cut
+    /// (`age` = 0: the command the evaluated action sends at the cut).
+    pub(super) fn standing(&self, life: Life, age: f64, seconds: f64) -> Result<Standing> {
+        if !(age.is_finite() && age >= 0.0 && seconds.is_finite() && seconds >= 0.0) {
+            return Err("command node time is not finite".into());
+        }
+        let at = age + seconds;
+        self.standing_over(life, age, &|step| if step <= at { 1.0 } else { 0.0 })
+    }
+
+    /// The node of a generation over a random node time T: `reached(s)` is
+    /// P(age + T ≥ s), read at the steps of the command law. Every share of
+    /// the node is linear in the answer laws, so the node at a random time
+    /// is the answer laws integrated against that time: the command and the
+    /// public event that ends the row compete on the row's own time law,
+    /// the chain P(event at dτ) · P(command answered by τ), with the answer
+    /// time taken independent of the public events given the cut.
+    ///
+    /// The law is the answer law conditioned on no answer by `age`. Unknown
+    /// where the evidence holds no point for a needed share, where the law
+    /// says the command was answered by `age` with certainty, and for an
+    /// aged Post when Posts are rejected: the time of a rejection's answer
+    /// is not retained, so the share of rejections still to come at `age`
+    /// has no law.
+    pub(super) fn standing_over(&self, life: Life, age: f64, reached: &dyn Fn(f64) -> f64) -> Result<Standing> {
+        let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
+        let answered = |operation: CommandOperation| -> Result<f64> {
+            self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing)
+        };
+        let answered_by_age = |operation: CommandOperation| -> Result<f64> {
+            if age > 0.0 { self.law()?.confirmed_point(operation, age).ok_or_else(missing) } else { Ok(0.0) }
+        };
+        let open = |answered_by_age: f64| -> Result<f64> {
+            let open = 1.0 - answered_by_age;
+            if open > 0.0 { Ok(open) } else {
+                Err("Unknown: the command law leaves no mass to a command still unanswered at this age".into())
+            }
+        };
+        let standing = match life {
+            Life::Resting => Standing { live: 1.0, pending: 0.0, gone: 0.0 },
+            Life::Posted => {
+                // Each command law is the one its own matured commands
+                // identify (#407 K2); R3 names no base law for a command's
+                // outcome or latency, so before the first sample it is
+                // Unknown (K8).
+                let rejection = self.rejection
+                    .ok_or("Unknown: no point Post rejection law before the first own attempt")?;
+                if age > 0.0 && rejection > 0.0 {
+                    return Err("Unknown: the answer time of rejected Posts is not retained, so a Post \
+                        unanswered at this age has no rejection law".into());
+                }
+                let accepted = answered(CommandOperation::Post)?;
+                let before = answered_by_age(CommandOperation::Post)?;
+                let open = open(before)?;
+                let live = ((accepted - before) / open).clamp(0.0, 1.0);
+                let pending = (((1.0 - rejection) - accepted) / open).clamp(0.0, 1.0 - live);
+                Standing { live, pending, gone: 1.0 - live - pending }
+            }
+            Life::Cancelling => {
+                let effective = answered(CommandOperation::Cancel)?;
+                let live = ((1.0 - effective) / open(answered_by_age(CommandOperation::Cancel)?)?).clamp(0.0, 1.0);
+                Standing { live, pending: 0.0, gone: 1.0 - live }
+            }
+            Life::Amended | Life::AmendInFlight => {
+                let applied = answered(CommandOperation::Amend)?;
+                let terminated = self.law()?.terminated_point_over(reached).ok_or_else(missing)?;
+                let before = (
+                    answered_by_age(CommandOperation::Amend)?,
+                    if age > 0.0 { self.law()?.terminated_point(age).ok_or_else(missing)? } else { 0.0 },
+                );
+                let open = open(before.0 + before.1)?;
+                // Applied, terminated and still in flight (or refused) are
+                // disjoint answers of the same attempts.
+                let applied = ((applied - before.0) / open).clamp(0.0, 1.0);
+                let terminated = ((terminated - before.1) / open).clamp(0.0, 1.0 - applied);
+                let in_flight = 1.0 - applied - terminated;
+                if life == Life::Amended {
+                    Standing { live: applied, pending: in_flight, gone: terminated }
+                } else {
+                    Standing { live: in_flight, pending: 0.0, gone: applied + terminated }
+                }
+            }
+        };
+        Ok(standing)
     }
 }

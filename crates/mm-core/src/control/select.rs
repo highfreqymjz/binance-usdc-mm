@@ -2,12 +2,12 @@
 //! execution. Hard protection, authorization and venue
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
-use super::fill::FillMoments;
+use super::fill::{FillMoments, Life};
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, solver_resource_exhausted};
 use super::kernel::{self, KernelInput};
 use super::market::Touch;
-use super::model::{CommandOperation, Model};
+use super::model::Model;
 use super::reward::ValueVector;
 use super::snapshot::LocalContinuation;
 use crate::Result;
@@ -824,34 +824,6 @@ fn reserve_live_candidate_storage(work: &mut dyn SolverWork, count: usize) -> Re
 }
 
 
-/// How an order lives through the live review step (#407 K2/K7), by the
-/// point command law of `kernel::PointCommandCell`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Life {
-    /// Confirmed at the venue (Keep), or a remainder resting after the step.
-    Resting,
-    /// A new Post: rejected with the point rejection share, else it rests
-    /// from the back of its level.
-    Posted,
-    /// Rests while its Cancel is in flight, until the cancel is effective.
-    Cancelling,
-    /// The new generation of an Amend: rests from the back of its level
-    /// once the venue has applied the amendment.
-    Amended,
-    /// The old generation while its Amend is in flight or refused.
-    AmendInFlight,
-}
-
-impl Life {
-    /// How the order lives after the step if it still rests.
-    fn after(self) -> Self {
-        match self {
-            Self::Resting | Self::Posted | Self::Amended => Self::Resting,
-            other => other,
-        }
-    }
-}
-
 /// An own order in the live step: side, price and point queue ahead (lots),
 /// `(ρ·A).max(A_lower)` over the queue belief A as in `point_fill_law`.
 #[derive(Debug, Clone, Copy)]
@@ -876,6 +848,8 @@ struct Present {
 const TARGET: usize = 0;
 const ALTERNATE: usize = 1;
 const CONCURRENT: usize = 2;
+/// The target of a Post the venue has accepted and not yet applied.
+const PENDING: usize = 3;
 
 /// One live action as the scan values it: the target order (its lots range
 /// over the scan), the alternate generation that lives where the target
@@ -916,8 +890,11 @@ struct LiveScan<'a> {
     /// The point quantity law of each aggregate-trade channel.
     pmfs: Vec<kernel::ServicePmf>,
     values: super::inventory::PointValueStrip,
-    latency: Option<&'a super::model::ConfirmationLatencyLaw>,
-    rejection: Option<f64>,
+    /// The point command laws, and the node of every command at every row
+    /// (`kernel::InventoryReview::command_nodes`): each generation's node
+    /// comes from here.
+    clock: super::fill::CommandClock<'a>,
+    nodes: kernel::CommandNodes,
     contract: &'a crate::contracts::Contract,
     touch: Touch,
     inventory: i64,
@@ -994,28 +971,10 @@ impl LiveScan<'_> {
         Ok(money)
     }
 
-    fn latency(&self) -> Result<&super::model::ConfirmationLatencyLaw> {
-        self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
-    }
-
-    /// The point probability that an order of this life rests (and can
-    /// fill) through a row ending `seconds` after the cut.
-    fn alive(&self, life: Life, seconds: f64) -> Result<f64> {
-        let point = |value: Option<f64>| value.ok_or_else(|| -> String { "Unknown: command law lacks a point at this time".into() });
-        Ok(match life {
-            Life::Resting => 1.0,
-            // Each command law is the one its own matured commands identify
-            // (#407 K2); R3 names no base law for a command's outcome or
-            // latency, so before the first sample it is Unknown (K8).
-            Life::Posted => 1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?,
-            Life::Cancelling => 1.0 - point(self.latency()?.confirmed_point(CommandOperation::Cancel, seconds))?,
-            Life::Amended => point(self.latency()?.confirmed_point(CommandOperation::Amend, seconds))?,
-            Life::AmendInFlight => {
-                let latency = self.latency()?;
-                (1.0 - point(latency.confirmed_point(CommandOperation::Amend, seconds))?
-                    - point(latency.terminated_point(seconds))?).max(0.0)
-            }
-        }.clamp(0.0, 1.0))
+    /// The command node of a generation of this life at live row `row`,
+    /// its command sent at the cut.
+    fn standing(&self, life: Life, row: usize) -> Result<super::fill::Standing> {
+        self.nodes.standing(life, row)
     }
 
     fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
@@ -1044,8 +1003,10 @@ impl LiveScan<'_> {
         if let Some(flight) = self.flights.borrow().get(&key) {
             return Ok(std::rc::Rc::clone(flight));
         }
-        let knots = self.latency()?.in_flight_knots();
-        let flight = std::rc::Rc::new(self.continuation.in_flight(&knots, &|seconds| self.alive(life, seconds), elapsed)?);
+        let knots = self.clock.in_flight_knots()?;
+        let flight = std::rc::Rc::new(self.continuation.in_flight(
+            &knots, &|seconds| self.clock.standing(life, 0.0, seconds).map(|node| node.live), elapsed,
+        )?);
         self.flights.borrow_mut().insert(key, std::rc::Rc::clone(&flight));
         Ok(flight)
     }
@@ -1315,8 +1276,10 @@ impl LiveScan<'_> {
     ) -> Result<f64> {
         let q = self.inventory;
         let successor = self.remaining - row.elapsed_seconds;
+        // A generation still to come (`PENDING`) is not in the book: the
+        // row's trade does not reach it.
         let reached = row.aggressor.zip(row.channel).and_then(|(aggressor, channel)| present.iter().position(|order|
-            order.order.side == -aggressor && order.lots > 0
+            order.slot != PENDING && order.order.side == -aggressor && order.lots > 0
                 && Self::at_or_inside(order.order.side, order.order.price, self.touch.bid_ticks, self.touch.ask_ticks))
             .map(|index| (index, channel)));
         let Some((index, channel)) = reached else {
@@ -1378,12 +1341,22 @@ impl LiveScan<'_> {
         reserve_solver_items::<f64>(work, lots.len())?;
         let mut totals = vec![-self.request_weight * action.requests; lots.len()];
         let mut cache = RowCache::new();
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             cache.clear();
             let hold = u * q * row.price_change_ticks - self.risk_weight * u * u * q * q * row.mark_variance_ticks;
-            let alive = match action.target { Some((_, life)) => self.alive(life, row.elapsed_seconds)?, None => 0.0 };
-            let alternate_alive = if alternate.is_some() { self.alive(Life::AmendInFlight, row.elapsed_seconds)? } else { 0.0 };
-            let gone = (1.0 - alive - alternate_alive).max(0.0);
+            // The command node of the row: the target's generation is
+            // live, still to come, or gone, on disjoint branches. While an
+            // amendment is in flight the old generation is the live one, so
+            // only a Post has a branch with no generation in the book and
+            // one to come.
+            let standing = match action.target {
+                Some((_, life)) => self.standing(life, index)?,
+                None => super::fill::Standing { live: 0.0, pending: 0.0, gone: 1.0 },
+            };
+            let alive = standing.live;
+            let alternate_alive = if alternate.is_some() { self.standing(Life::AmendInFlight, index)?.live } else { 0.0 };
+            let pending = if alternate.is_some() { 0.0 } else { standing.pending };
+            let gone = (1.0 - alive - alternate_alive - pending).max(0.0);
             let mut shared = hold;
             if alternate_alive > 0.0 {
                 let present: Vec<Present> = alternate.into_iter().chain(concurrent).collect();
@@ -1402,6 +1375,21 @@ impl LiveScan<'_> {
                     let present: Vec<Present> = std::iter::once(target).chain(concurrent).collect();
                     value += alive * self.branch_value(row, &present, &mut cache, work)?;
                 }
+                if let Some((order, life)) = action.target.filter(|_| pending > 0.0) {
+                    // The Post is accepted but not yet in the book at the
+                    // row's time (final design §6: the command competes
+                    // with the public events until it takes effect). The
+                    // row's trade cannot fill it; the row plays out over
+                    // the other order, and the whole quantity then rests
+                    // from the back of its level with its queue value
+                    // after the row. Its queue is the level at the cut: a
+                    // trade of the row that consumed part of that level
+                    // leaves fewer lots ahead than this takes, so it never
+                    // adds a fill.
+                    let coming = Present { slot: PENDING, order, lots: target_lots, width: maximum, life: life.after() };
+                    let present: Vec<Present> = std::iter::once(coming).chain(concurrent).collect();
+                    value += pending * self.branch_value(row, &present, &mut cache, work)?;
+                }
                 let gross = fixed + alternate_lots.max(target_lots.unsigned_abs());
                 value -= self.capital_weight * self.capital_money(price, gross)? * row.elapsed_seconds;
                 *total += row.probability * value;
@@ -1418,8 +1406,8 @@ impl LiveScan<'_> {
     /// command laws and tails that valued it: the decision's first
     /// prediction (#407 K7/K8).
     fn forecast(&self, action: &ScanAction, target_lots: i64, work: &mut dyn SolverWork) -> Result<FillMoments> {
-        let (mut fill, mut lots, mut squared) = (0.0, 0.0, 0.0);
-        for row in &self.rows {
+        let mut moments = super::fill::TailMoments::default();
+        for (index, row) in self.rows.iter().enumerate() {
             let (Some(aggressor), Some(channel)) = (row.aggressor, row.channel) else { continue };
             let generations = action.target.map(|(order, life)| (order, life, target_lots)).into_iter()
                 .chain(action.alternate.map(|(order, lots)| (order, Life::AmendInFlight, lots)));
@@ -1429,20 +1417,12 @@ impl LiveScan<'_> {
                 {
                     continue;
                 }
-                let weight = row.probability * self.alive(life, row.elapsed_seconds)?;
+                let weight = row.probability * self.standing(life, index)?.live;
                 let tails = self.tails(channel, order.queue, quantity, work)?;
-                fill += weight * tails[1][0];
-                for k in 1..=quantity as usize {
-                    lots += weight * tails[k][0];
-                    squared += weight * (2 * k - 1) as f64 * tails[k][0];
-                }
+                moments.add(weight, (1..=quantity as usize).map(|k| tails[k][0]));
             }
         }
-        Ok(FillMoments {
-            probability: Interval::point(fill.clamp(0.0, 1.0)),
-            lots: Interval::point(lots),
-            lots_squared: Interval::point(squared),
-        })
+        Ok(moments.finish())
     }
 }
 
@@ -1552,20 +1532,32 @@ fn score_live_candidates(
         price_response: continuation.price_response(),
     };
     // The public first-arrival law of this cut, shared by every action.
-    let review = kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_ns, work)?;
-    let rows = review.live_point_rows(work)?;
+    let mut review = kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_ns, work)?;
+    // The review is cut at the first calendar boundary inside it (final
+    // design §10): the operating end, and the opening of a Funding
+    // settlement window still ahead. The kernel's truncated branch holds
+    // the state to that boundary, and V(q, t − v) there is the calendar
+    // value: the terminal one at the operating end, the one that carries
+    // the settlement before a Funding window. The rows hold no inventory
+    // inside a settlement window.
+    let mut until = probe.horizon_seconds.min(remaining);
+    for cash in boundary.funding.iter().filter(|cash| cash.remaining_seconds < remaining) {
+        let opening = remaining - cash.earliest_remaining_seconds;
+        if !(opening > 0.0) {
+            return Err("Unknown: live review starts inside a Funding settlement window".into());
+        }
+        // Strictly before the window opens, in binary64.
+        until = until.min(opening.next_down());
+    }
+    if !(until > 0.0) {
+        return Err("Unknown: no review time remains before a calendar boundary".into());
+    }
+    let rows = review.live_point_rows_until(until, work)?;
+    let clock = super::fill::CommandClock::of(&model.execution);
+    let nodes = review.command_nodes(&clock, &rows, work)?;
+    let review = &review;
     let review_ms = started.elapsed().as_secs_f64() * 1e3;
     let longest = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
-    if !(remaining - longest >= 0.0) {
-        return Err("Unknown: live review outlasts the operating horizon".into());
-    }
-    // V(q', t − τ) carries Funding settled after the review; the rows hold
-    // no inventory at a settlement inside them.
-    if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
-        && cash.earliest_remaining_seconds >= remaining - longest)
-    {
-        return Err("Unknown: live review overlaps a Funding settlement".into());
-    }
     // Without the published queue service law and its continuation no
     // order remainder has a value: never treat it as worthless.
     let law = queue_law.filter(|law| law.market_parameters_sha256 == review.market_parameters_sha256())
@@ -1608,8 +1600,8 @@ fn score_live_candidates(
         keep_covered,
         pmfs: review.service_pmfs(),
         values: strip,
-        latency: model.execution.confirmation_latency.as_ref(),
-        rejection: kernel::point_post_rejection(&model.execution),
+        clock,
+        nodes,
         contract: inputs.contract,
         touch: inputs.touch.clone(),
         inventory: lots,
