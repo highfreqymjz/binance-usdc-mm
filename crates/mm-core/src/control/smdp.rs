@@ -178,6 +178,20 @@ impl Band {
             rhs[row] = (rhs[row] - sum) / self.get(row, row);
         }
     }
+
+    /// Solve Aᵀ y = c with the same factors: Uᵀ z = c forward, Lᵀ y = z back.
+    fn solve_transposed(&self, rhs: &mut [f64]) {
+        for row in 0..self.n {
+            let first = row.saturating_sub(self.upper);
+            let sum: f64 = (first..row).map(|column| self.get(column, row) * rhs[column]).sum();
+            rhs[row] = (rhs[row] - sum) / self.get(row, row);
+        }
+        for row in (0..self.n).rev() {
+            let last = (row + self.lower).min(self.n - 1);
+            let sum: f64 = (row + 1..=last).map(|below| self.get(below, row) * rhs[below]).sum();
+            rhs[row] -= sum;
+        }
+    }
 }
 
 /// The closed recurrent classes of a policy's positive-mass graph: the
@@ -220,6 +234,11 @@ fn closed_classes(laws: &[&ReviewLaw]) -> (Vec<Option<usize>>, usize) {
 /// Solve (I − P_SS) x = rhs on the subset `members` (increasing states),
 /// for each right-hand side, in place. `rhs[k]` is indexed like `members`.
 fn solve_subset(laws: &[&ReviewLaw], members: &[usize], rhs: &mut [Vec<f64>]) -> Result<()> {
+    solve_subset_with(laws, members, rhs, false)
+}
+
+/// `solve_subset`, or with `transposed` the row-vector system x (I − P_SS) = rhs.
+fn solve_subset_with(laws: &[&ReviewLaw], members: &[usize], rhs: &mut [Vec<f64>], transposed: bool) -> Result<()> {
     if members.is_empty() {
         return Ok(());
     }
@@ -248,9 +267,49 @@ fn solve_subset(laws: &[&ReviewLaw], members: &[usize], rhs: &mut [Vec<f64>]) ->
     }
     matrix.factor()?;
     for values in rhs {
-        matrix.solve(values);
+        if transposed {
+            matrix.solve_transposed(values);
+        } else {
+            matrix.solve(values);
+        }
     }
     Ok(())
+}
+
+/// The stationary law of the embedded chain on each closed class: the
+/// share of the class's actions that start at each state (π P = π, summing
+/// to one on the class); zero on a transient state. With anchor j and
+/// I = C∖{j}, ν (I − P_II) = P_jI is the expected visits to I between two
+/// visits to j, and π ∝ (1 at j, ν).
+pub fn stationary(laws: &[&ReviewLaw], solution: &Solution) -> Result<Vec<f64>> {
+    let n = laws.len();
+    if solution.class.len() != n {
+        return Err("SMDP solution does not match the policy".into());
+    }
+    let mut weights = vec![0.0; n];
+    for (index, &anchor) in solution.anchors.iter().enumerate() {
+        let inner: Vec<usize> = (0..n).filter(|&state| solution.class[state] == Some(index) && state != anchor).collect();
+        let mut position = vec![usize::MAX; n];
+        for (at, &state) in inner.iter().enumerate() {
+            position[state] = at;
+        }
+        let mut visits = vec![vec![0.0; inner.len()]];
+        for &(target, probability) in &laws[anchor].successors {
+            if target != anchor {
+                visits[0][position[target]] += probability;
+            }
+        }
+        solve_subset_with(laws, &inner, &mut visits, true)?;
+        let total = 1.0 + visits[0].iter().sum::<f64>();
+        if !(total.is_finite() && total > 0.0) || visits[0].iter().any(|visits| !(*visits >= 0.0)) {
+            return Err("Unknown: SMDP stationary law is not finite and nonnegative".into());
+        }
+        weights[anchor] = 1.0 / total;
+        for (at, &state) in inner.iter().enumerate() {
+            weights[state] = visits[0][at] / total;
+        }
+    }
+    Ok(weights)
 }
 
 /// Evaluate a fixed policy: `laws[i]` is the action of state i. The anchor
