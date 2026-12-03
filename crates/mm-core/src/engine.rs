@@ -2229,15 +2229,6 @@ impl State {
         self.reduction_depth_for_position(action, now_ns, maximum_age_ns, self.ledger.position)
     }
 
-    /// Mark a reference inventory with the same venue order rules as protection.
-    /// The inventory reference starts with no working orders.
-    pub fn reference_exit_depth(&self, lots: i64, maximum_age_ns: u64) -> Result<TerminalDisposalDepth> {
-        let position = lots.checked_mul(self.config.contract.units().lot).ok_or("reference inventory overflow")?;
-        let (action, _) = self.reduce_for_available(self.clock_ns, -position.signum() as i8,
-            position.checked_abs().ok_or("reference inventory overflow")?).map_err(str::to_owned)?;
-        self.reduction_depth_for_position(&action, self.clock_ns, maximum_age_ns, position).map(|(depth, _)| depth)
-    }
-
     fn reduction_depth_for_position(&self, action: &Action, now_ns: u64, maximum_age_ns: u64,
         position: i64) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
         use crate::control::interval::Interval;
@@ -4188,8 +4179,12 @@ impl State {
                 prediction.rate.validate()?;
                 first_excluded = following;
                 operating_end_ns = operating_end_ns.min(following - 1);
+                if !prediction.rate.contains(prediction.point_rate) {
+                    return Err("Funding point rate outside its prediction support".into());
+                }
                 settlements.push(crate::control::snapshot::HorizonFundingSettlement {
                     earliest_ns, latest_ns, rate: prediction.rate.hull(forecast.rate_interval()?),
+                    point_rate: prediction.point_rate,
                     rate_evidence_sha256: prediction.evidence_sha256.clone(),
                 });
             } else {

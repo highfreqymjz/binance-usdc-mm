@@ -9,16 +9,18 @@ use mm_core::control::{
     },
 };
 
-/// The exit value of every inventory in the funded lattice by the
-/// structural displayed-book sweep.
+/// The exit value of every inventory in the funded lattice under the point
+/// disposal law of `ExitDepthLaw` (#407 K4/K6): one branch per number of
+/// lots the reduction at the operating end finds displayed, with its point
+/// probability, and the remainder disposed by the same law afterwards.
 pub(super) fn rows(
     state: &State,
     model: &Model,
     through: &Watermark,
     funding: &HorizonFundingEvidence,
-    mandate: &OperatingAuthorization,
-    mark_variation: Option<f64>,
+    mark_variance_point: Option<f64>,
     price_response: Option<&mm_core::joint::response::PriceResponse>,
+    depth: &ExitDepthLaw,
 ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
     let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
     let opening_mark = state.official_mark_support_money_per_lot(model)?;
@@ -58,8 +60,7 @@ pub(super) fn rows(
         }
         None => Interval::point(0.0),
     };
-    let margin_mark_atoms = state.official_mark.as_ref()
-        .ok_or("Unknown: exit valuation needs a current Official Mark")?.margin_atoms()?;
+    let disposal = DisposalLaw::at_cut(state, model, depth, mark_variance_point)?;
     let cutoff = state
         .config
         .mandate
@@ -82,7 +83,7 @@ pub(super) fn rows(
     rows.try_reserve_exact(count)
         .map_err(|_| "exit lattice allocation refused")?;
     // Publish the contiguous component around flat. Every inventory in
-    // the funded lattice is valued structurally by the displayed exit sweep.
+    // the funded lattice is valued by the point disposal law.
     let mut sizes = if covers_nonflat_disposal || covers_immediate_disposal {
         lattice.clone().collect::<std::collections::BTreeSet<_>>()
     } else {
@@ -110,13 +111,7 @@ pub(super) fn rows(
                     remainder: TerminalRemainder::SettledFlat,
                 }]));
             }
-            let depth =
-                state.reference_exit_depth(lots, model.support.maximum_market_age_ns)?;
-            structural_exit(
-                state, &depth, lots, opening_mark, mark_variation,
-                covers_nonflat_disposal.then(|| cutoff.saturating_sub(end) as f64 / 1e9),
-                mandate.request_rate_limit, margin_mark_atoms,
-            )
+            disposal.row(lots, opening_mark, covers_nonflat_disposal.then(|| cutoff.saturating_sub(end) as f64 / 1e9))
         })();
         let Ok(valuation) = valued else { continue };
         rows.push(TerminalExitRow {
@@ -151,7 +146,7 @@ pub(super) fn rows(
             disposal_cutoff_ns: cutoff,
             immediate_disposal_end_ns: (!covers_nonflat_disposal).then_some(end),
             conditional_exit_law_sha256: fingerprint(&(
-                "local-retained-inventory-exit-v2",
+                "local-retained-inventory-exit-v3", disposal.identity(),
                 through,
                 end,
                 &rows,
@@ -161,139 +156,351 @@ pub(super) fn rows(
     ))
 }
 
-/// The exit of `lots` by the authorized reduction against the displayed
-/// book, without an exit history at this inventory.
+/// Time-weighted public law of the displayed depth an authorized reduction
+/// sweeps (#407 K4/K6 terminal disposal, final design §1 "退出价由可成交盘口、
+/// 费用、深度覆盖和执行不确定性给出", §7 point law from a normalized model).
 ///
-/// The displayed sweep is the zero-latency reference: its cash, fees and
-/// filled quantity. Depth can be insufficient, or withdrawn before the
-/// request arrives, so a second branch keeps any part of that sweep unfilled
-/// and values the remainder as an outstanding obligation: it is disposed
-/// later at a price between the next displayed levels that cover the whole
-/// inventory and the Official Mark support, against a closing Mark anywhere
-/// in that support, paying the taker fee. The remainder is valued only when
-/// Funding is free through the authorized disposal cutoff. Inventory held
-/// through disposal carries Mark variation: the Official Mark QR rate times
-/// the squared exposure over the disposal time bounds the running risk.
-///
-/// Resources of the remainder, in the units the operating constraints
-/// price (`reward::RESOURCE_DIMENSIONS`). Requests: the reductions the
-/// remainder still needs. When this cut's displayed side covers the whole
-/// inventory, one further reduction completes it. Otherwise at least one,
-/// and no more than the authorization lets the policy send over the
-/// disposal window (a bound on what can be sent, not a count). Capital: the
-/// margin of the lots still held, for at most the disposal window. The
-/// immediate sweep holds nothing after the operating end.
-fn structural_exit(
-    state: &State, depth: &mm_core::engine::TerminalDisposalDepth, lots: i64, opening_mark: Interval,
-    mark_rate: Option<f64>, disposal_seconds: Option<f64>, request_rate_limit: f64, margin_mark_atoms: i64,
-) -> Result<TerminalExitValuation> {
-    let contract = &state.config.contract;
-    let units = contract.units();
-    let lot = units.lot;
-    if lot <= 0 || depth.displayed_fill_atoms % lot != 0 || depth.displayed_fill_atoms / lot > lots.abs() {
-        return Err("displayed depth does not describe the structural exit".into());
-    }
-    let filled = depth.displayed_fill_atoms / lot;
-    let complete = filled == lots.abs() && depth.remaining_position_atoms == 0 && depth.unfilled_request_atoms == 0;
-    if !complete && disposal_seconds.is_none() {
-        return Err("displayed depth does not complete the immediate structural exit".into());
-    }
-    let zero = Interval::point(0.0);
-    let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
-    let per_tick = Interval::from_integer(contract.notional(units.tick, lot)?).div_positive(scale)?;
-    let exposure = Interval::from_integer(i128::from(lots.abs())).mul(per_tick)?;
-    let seconds = disposal_seconds.unwrap_or(0.0);
-    let running_risk = match mark_rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
-        Some(rate) => Interval::new(0.0, exposure.mul(exposure)?.scale(rate)?.scale(seconds)?.upper)?,
-        None => return Err("structural exit lacks an Official Mark variation rate".into()),
-    };
-    let mark_change = opening_mark.sub(opening_mark)?;
-    let net = -lots;
-    let mut outcomes = Vec::new();
-    if complete {
-        outcomes.push(TerminalExitOutcome {
-            probability: if disposal_seconds.is_some() { Interval::new(0.0, 1.0)? } else { Interval::point(1.0) },
-            net_fill_lots: (net, net),
-            closing_mark_money_per_lot: opening_mark,
-            mark_change_money_per_lot: mark_change,
-            gross_trade_cash: depth.cash_change.add(depth.fees)?,
-            fees: depth.fees,
-            funding: zero,
-            other_trading_cash: zero,
-            operating_costs: zero,
-            maker_notional: zero,
-            running_risk,
-            requests: Interval::point(1.0),
-            capital_seconds: zero,
-            remainder: TerminalRemainder::SettledFlat,
-        });
-    }
-    if let Some(seconds) = disposal_seconds {
-        // Price of the later disposal: the deepest displayed level reached
-        // when the whole inventory sweeps the side it reduces into, hulled
-        // with the Official Mark support. An uncovered sweep reaches the
-        // covered book boundary.
-        let side = -lots.signum();
-        let coverage = state.book.coverage.as_ref().filter(|_| state.book.invalid.is_none())
-            .ok_or("structural exit remainder lacks a covered order book")?;
-        let needed = lots.unsigned_abs().saturating_mul(lot.unsigned_abs());
-        let mut swept = 0u64;
-        let mut deepest = None;
-        let levels: Box<dyn Iterator<Item = (&i64, &i64)>> = if side < 0 {
-            Box::new(state.book.bids.iter().rev())
-        } else {
-            Box::new(state.book.asks.iter())
-        };
-        for (&price, &quantity) in levels {
-            deepest = Some(price);
-            swept = swept.saturating_add(quantity.unsigned_abs());
-            if swept >= needed {
-                break;
+/// Observed on every committed record from the public book less own
+/// displayed quantity (what a reduction can take): for each reducing side,
+/// the whole lots D displayed inside the covered book (D counted up to the
+/// tracked maximum, `seconds[K]` holding D ≥ K) and the distance from the
+/// mid of each lot j ≤ D, ticks (lot j's own average price over the atoms it
+/// spans). Each standing profile is credited for the time it stood, so the
+/// sums are the time averages of the book's depth law:
+///   P(D = d)                   = seconds[d] / Σ seconds,
+///   E[Σ_{j≤m} dist_j ; D = d]  = cost[d][m−1] / Σ seconds     (m ≤ d).
+/// `changes` counts how often the side's profile changed: Σ seconds over it
+/// is the mean time a displayed profile stands, the time between two
+/// independent draws of the law (`DisposalLaw`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExitDepthLaw {
+    /// (tick atoms, lot atoms, lots tracked) of the sums.
+    basis: Option<(i64, i64, usize)>,
+    sides: [DepthSide; 2],
+    /// The profile standing since the last record (not saved: a resumed law
+    /// starts crediting at the next record).
+    #[serde(skip)]
+    standing: Option<Standing>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthSide {
+    seconds: Vec<f64>,
+    cost: Vec<Vec<f64>>,
+    changes: u64,
+}
+
+#[derive(Clone)]
+struct Standing {
+    since_ns: u64,
+    book: (u64, u64),
+    own: std::collections::BTreeMap<(i64, i64), i128>,
+    /// Per side: prefix sums Σ_{j≤m} dist_j, m = 1..=D; None while the side
+    /// is not covered.
+    profiles: [Option<Vec<f64>>; 2],
+}
+
+impl ExitDepthLaw {
+    /// Credit the profile that stood until this record, then take the one
+    /// the record leaves standing.
+    pub(super) fn observe(&mut self, after: &State) {
+        let now = after.clock_ns;
+        let units = after.config.contract.units();
+        let Some(tracked) = after.model.as_ref()
+            .and_then(|model| usize::try_from(model.support.maximum_inventory_lots).ok()) else { return };
+        let basis = (units.tick, units.lot, tracked);
+        if self.basis != Some(basis) {
+            *self = Self { basis: Some(basis), ..Self::default() };
+            for side in &mut self.sides {
+                side.seconds = vec![0.0; tracked + 1];
+                side.cost = (0..=tracked).map(|d| vec![0.0; d]).collect();
             }
         }
-        let boundary = if side < 0 { coverage.bid_floor } else { coverage.ask_ceiling };
-        let deepest = if swept >= needed { deepest.unwrap_or(boundary) } else { boundary };
-        let deepest = Interval::from_integer(contract.notional(deepest.max(1), lot)?).div_positive(scale)?;
-        let price = opening_mark.hull(deepest);
-        let fees = contract.fee_schedule.as_ref().ok_or("structural exit lacks a fee schedule")?;
-        let taker = Interval::from_integer(i128::from(fees.taker_fee_millibp))
-            .div_positive(Interval::from_integer(mm_core::contracts::FEE_RATE_DENOMINATOR))?;
-        let remaining = Interval::from_integer(i128::from(lots.abs() - filled))
-            .hull(Interval::from_integer(i128::from(lots.abs())));
-        // Relative to marking the remainder at the closing Mark.
-        let edge = price.sub(opening_mark)?.scale(f64::from(i8::try_from(lots.signum()).unwrap_or(0)))?;
-        let slippage_and_fees = remaining.mul(edge.sub(price.mul(taker)?)?)?;
-        let mut remainder = ValueVector::zero();
-        remainder.profit = slippage_and_fees;
-        remainder.resources[mm_core::control::reward::REQUESTS] = if swept >= needed {
-            Interval::point(1.0)
-        } else {
-            Interval::new(1.0, (request_rate_limit * seconds).max(1.0))?
+        if let Some(standing) = &self.standing
+            && now > standing.since_ns
+        {
+            let dt = (now - standing.since_ns) as f64 / 1e9;
+            for (side, profile) in self.sides.iter_mut().zip(&standing.profiles) {
+                let Some(prefix) = profile else { continue };
+                let d = prefix.len();
+                side.seconds[d] += dt;
+                for (sum, value) in side.cost[d].iter_mut().zip(prefix) {
+                    *sum += dt * value;
+                }
+            }
+        }
+        let book = (after.book.epoch, after.book.sequence);
+        let Ok(own) = after.own_displayed_bounds() else {
+            self.standing = None;
+            return;
         };
-        let held = |lots: i64| -> Result<f64> {
-            let quantity = lots.checked_mul(lot).ok_or("exit remainder quantity overflow")?;
-            let margin = contract.required_margin(contract.notional(margin_mark_atoms, quantity)?)?;
-            Ok(Interval::from_integer(margin).div_positive(scale)?.upper)
-        };
-        remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] =
-            Interval::new(0.0, held(lots.abs())? * seconds)?;
-        let partial = if lots > 0 { (-filled, 0) } else { (0, filled) };
-        outcomes.push(TerminalExitOutcome {
-            probability: if complete { Interval::new(0.0, 1.0)? } else { Interval::point(1.0) },
-            net_fill_lots: partial,
-            closing_mark_money_per_lot: opening_mark,
-            mark_change_money_per_lot: mark_change,
-            gross_trade_cash: zero.hull(depth.cash_change.add(depth.fees)?),
-            fees: Interval::new(0.0, depth.fees.upper.max(0.0))?,
-            funding: zero,
-            other_trading_cash: zero,
-            operating_costs: zero,
-            maker_notional: zero,
-            running_risk,
-            requests: Interval::point(1.0),
-            capital_seconds: zero,
-            remainder: TerminalRemainder::Outstanding(Some(remainder)),
-        });
+        if let Some(standing) = self.standing.as_mut()
+            && standing.book == book && &standing.own == own
+        {
+            standing.since_ns = now;
+            return;
+        }
+        let profiles = Self::profiles(after, own, tracked);
+        if let Some(standing) = &self.standing {
+            for ((side, old), new) in self.sides.iter_mut().zip(&standing.profiles).zip(&profiles) {
+                if old.is_some() && new.is_some() && old != new {
+                    side.changes = side.changes.saturating_add(1);
+                }
+            }
+        }
+        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), profiles });
     }
-    Ok(TerminalExitValuation::ConditionalBranches(outcomes))
+
+    /// Distances of the displayed lots from the external mid, ticks, as
+    /// prefix sums, for [sell into the bids, buy from the asks]. None for
+    /// both while the book is invalid, uncovered or one-sided.
+    fn profiles(
+        state: &State, own: &std::collections::BTreeMap<(i64, i64), i128>, tracked: usize,
+    ) -> [Option<Vec<f64>>; 2] {
+        let book = &state.book;
+        let units = state.config.contract.units();
+        let (Some(coverage), None) = (book.coverage.as_ref(), book.invalid.as_ref()) else { return [None, None] };
+        if units.tick <= 0 || units.lot <= 0 {
+            return [None, None];
+        }
+        let external = |owner: i64, price: i64, quantity: i64| {
+            (i128::from(quantity) - own.get(&(owner, price)).copied().unwrap_or(0)).max(0)
+        };
+        let bids = || book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor)
+            .map(|(&price, &quantity)| (price, external(1, price, quantity))).filter(|(_, quantity)| *quantity > 0);
+        let asks = || book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling)
+            .map(|(&price, &quantity)| (price, external(-1, price, quantity))).filter(|(_, quantity)| *quantity > 0);
+        let (Some((bid, _)), Some((ask, _))) = (bids().next(), asks().next()) else { return [None, None] };
+        let mid = (bid as f64 + ask as f64) / 2.0;
+        let lot = i128::from(units.lot);
+        let tick = units.tick as f64;
+        let side = |levels: &mut dyn Iterator<Item = (i64, i128)>, sign: f64| -> Vec<f64> {
+            let mut prefix = Vec::new();
+            let mut total = 0.0;
+            // Atoms still needed to complete the current lot, and its product.
+            let mut need = lot;
+            let mut product = 0.0;
+            for (price, mut quantity) in levels {
+                while quantity > 0 && prefix.len() < tracked {
+                    let take = quantity.min(need);
+                    product += price as f64 * take as f64;
+                    quantity -= take;
+                    need -= take;
+                    if need == 0 {
+                        total += sign * (product / lot as f64 - mid) / tick;
+                        prefix.push(total);
+                        need = lot;
+                        product = 0.0;
+                    }
+                }
+                if prefix.len() >= tracked {
+                    break;
+                }
+            }
+            prefix
+        };
+        [Some(side(&mut bids(), -1.0)), Some(side(&mut asks(), 1.0))]
+    }
+}
+
+/// The point disposal law of the authorized exit at the operating end
+/// (#407 K4/K6), from `ExitDepthLaw` and the cut's mid and Official Mark.
+///
+/// Approximations, declared: the book the reduction meets at the operating
+/// end is a draw of the time-averaged law, independent of the book at this
+/// cut (the operating end lies beyond the life of one displayed profile);
+/// a reduction that finds d < m lots fills those d and retries after the
+/// mean standing time τ of a profile, against an independent draw; the
+/// mid − Official Mark basis at the operating end is this cut's (the same
+/// basis the arriving potential removes, `TerminalExitRow`); the taker fee
+/// is the account's rate on the expected notional (its rounding adds at most
+/// one fee unit per fill).
+///
+/// For a side with P_d = P(D = d), the renewal of disposing m lots:
+///   F(m)(1−P_0) = E[Σ_{j≤m}dist; D≥m] + Σ_{1≤d<m}(E[Σ_{j≤d}dist; D=d] + P_d F(m−d)),
+///   H(m)(1−P_0) = P_0 τ + Σ_{1≤d<m} P_d (τ + H(m−d)),
+///   R(m)(1−P_0) = P_0 u²m²vτ + Σ_{1≤d<m} P_d (u²(m−d)²vτ + R(m−d)),
+///   C(m)(1−P_0) = P_0 c(m)τ + Σ_{1≤d<m} P_d (c(m−d)τ + C(m−d)),
+/// F the expected distance cost (ticks), H the expected time to complete,
+/// R the path risk (money², v the point Official Mark variance rate,
+/// ticks²/s), C the margin money·seconds (c(m) the margin of m lots).
+pub(super) struct DisposalLaw {
+    /// Money of one lot moving one tick.
+    tick_money: f64,
+    /// u·mid − M at this cut, money per lot (mid the external mid, M the
+    /// Official Mark).
+    basis_money: f64,
+    mid_money: f64,
+    taker_rate: f64,
+    sides: [Option<SideLaw>; 2],
+    identity: String,
+}
+
+struct SideLaw {
+    /// P(D = d), d = 0..=K (K: at least K).
+    mass: Vec<f64>,
+    /// E[Σ_{j≤m} dist; D ≥ m], m = 1..=K, ticks.
+    covered_cost: Vec<f64>,
+    /// E[Σ_{j≤d} dist; D = d], d = 1..K, ticks.
+    partial_cost: Vec<f64>,
+    /// F, H, R, C of disposing m lots, m = 1..=K; None where τ or P_0 < 1
+    /// leaves them undefined.
+    renewal: Option<Vec<[f64; 4]>>,
+}
+
+impl DisposalLaw {
+    fn at_cut(state: &State, model: &Model, law: &ExitDepthLaw, variance: Option<f64>) -> Result<Self> {
+        let contract = &state.config.contract;
+        let units = contract.units();
+        let scale = 10_f64.powi(i32::from(contract.money_decimals));
+        let tick_money = contract.notional(units.tick, units.lot)? as f64 / scale;
+        let mark = state.official_mark.as_ref().ok_or("Unknown: exit valuation needs a current Official Mark")?;
+        let mark_money = contract.notional(mark.price_atoms, units.lot)? as f64 / scale;
+        let touch = state.external_touch()?;
+        let mid_money = (touch.bid_ticks as f64 + touch.ask_ticks as f64) / 2.0 * tick_money;
+        let fees = contract.fee_schedule.as_ref().filter(|fees| fees.usable_at(state.clock_ns / 1_000_000))
+            .ok_or("Unknown: exit valuation lacks an eligible fee schedule")?;
+        let taker_rate = fees.taker_fee_millibp as f64 / mm_core::contracts::FEE_RATE_DENOMINATOR as f64;
+        let tracked = usize::try_from(model.support.maximum_inventory_lots).map_err(|_| "inventory support overflow")?;
+        let margin_atoms = mark.margin_atoms()?;
+        let margin = |lots: usize| -> Result<f64> {
+            let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(units.lot))
+                .ok_or("exit margin quantity overflow")?;
+            Ok(contract.required_margin(contract.notional(margin_atoms, quantity)?)? as f64 / scale)
+        };
+        let variance = variance.filter(|rate| rate.is_finite() && *rate >= 0.0);
+        let mut sides = [None, None];
+        if law.basis == Some((units.tick, units.lot, tracked)) {
+            for (slot, side) in sides.iter_mut().zip(&law.sides) {
+                let total: f64 = side.seconds.iter().sum();
+                if !(total > 0.0) {
+                    continue;
+                }
+                let mass: Vec<f64> = side.seconds.iter().map(|seconds| seconds / total).collect();
+                let mut covered_cost = vec![0.0; tracked + 1];
+                for (d, costs) in side.cost.iter().enumerate() {
+                    for (m, cost) in costs.iter().enumerate().take(d) {
+                        covered_cost[m + 1] += cost / total;
+                    }
+                }
+                let partial_cost: Vec<f64> = (0..=tracked)
+                    .map(|d| if d == 0 { 0.0 } else { side.cost[d][d - 1] / total }).collect();
+                let stand = (side.changes > 0).then(|| total / side.changes as f64);
+                let renewal = match (stand, variance) {
+                    (Some(tau), Some(v)) if mass[0] < 1.0 => {
+                        let keep = 1.0 - mass[0];
+                        let mut values: Vec<[f64; 4]> = vec![[0.0; 4]; tracked + 1];
+                        for m in 1..=tracked {
+                            let exposure = |lots: usize| tick_money * tick_money * (lots * lots) as f64 * v * tau;
+                            let mut f = covered_cost[m];
+                            let mut h = mass[0] * tau;
+                            let mut r = mass[0] * exposure(m);
+                            let mut c = mass[0] * margin(m)? * tau;
+                            for d in 1..m {
+                                let rest = values[m - d];
+                                f += partial_cost[d] + mass[d] * rest[0];
+                                h += mass[d] * (tau + rest[1]);
+                                r += mass[d] * (exposure(m - d) + rest[2]);
+                                c += mass[d] * (margin(m - d)? * tau + rest[3]);
+                            }
+                            values[m] = [f / keep, h / keep, r / keep, c / keep];
+                        }
+                        Some(values)
+                    }
+                    _ => None,
+                };
+                *slot = Some(SideLaw { mass, covered_cost, partial_cost, renewal });
+            }
+        }
+        let identity = fingerprint(&("exit-depth-law-v1", &law.basis, &law.sides.iter()
+            .map(|side| (&side.seconds, &side.cost, side.changes)).collect::<Vec<_>>(),
+            mark.price_atoms, touch.bid_ticks, touch.ask_ticks, fees.taker_fee_millibp, variance))?;
+        Ok(Self {
+            tick_money, basis_money: mid_money - mark_money, mid_money, taker_rate, sides, identity,
+        })
+    }
+
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// The branches of reducing `lots` at the operating end. Every branch
+    /// is a point: its probability, fills, cash and fees; the remainder of a
+    /// partial fill carries its expected disposal value relative to the
+    /// closing Mark. Unknown without depth evidence for the reducing side,
+    /// or when a remainder has positive mass but no completed disposal law
+    /// within the authorized window (`disposal_seconds` None: immediate
+    /// disposal only).
+    fn row(&self, lots: i64, opening_mark: Interval, disposal_seconds: Option<f64>) -> Result<TerminalExitValuation> {
+        let k = usize::try_from(lots.unsigned_abs()).map_err(|_| "exit inventory overflow")?;
+        let sign = lots.signum() as f64;
+        let law = self.sides[usize::from(lots < 0)].as_ref()
+            .ok_or("Unknown: no displayed depth law for the reducing side")?;
+        if k >= law.mass.len() {
+            return Err("Unknown: exit inventory beyond the tracked depth".into());
+        }
+        let u = self.tick_money;
+        let zero = Interval::point(0.0);
+        let point = Interval::point;
+        // Cash and fee of filling `filled` lots at distance cost `cost`.
+        let fill = |filled: usize, cost: f64| {
+            let notional = filled as f64 * self.mid_money - sign * u * cost;
+            (sign * notional, self.taker_rate * notional)
+        };
+        let covered: f64 = law.mass[k..].iter().sum();
+        let mut outcomes = Vec::with_capacity(k + 1);
+        if covered > 0.0 {
+            let (cash, fees) = fill(k, law.covered_cost[k] / covered);
+            outcomes.push(TerminalExitOutcome {
+                probability: point(covered),
+                net_fill_lots: (-lots, -lots),
+                closing_mark_money_per_lot: opening_mark,
+                mark_change_money_per_lot: zero,
+                gross_trade_cash: point(cash),
+                fees: point(fees),
+                funding: zero, other_trading_cash: zero, operating_costs: zero, maker_notional: zero,
+                running_risk: zero, requests: zero, capital_seconds: zero,
+                remainder: TerminalRemainder::SettledFlat,
+            });
+        }
+        for d in 0..k {
+            if law.mass[d] == 0.0 {
+                continue;
+            }
+            let window = disposal_seconds
+                .ok_or("Unknown: the immediate exit can leave a remainder")?;
+            let renewal = law.renewal.as_ref()
+                .ok_or("Unknown: no completed disposal law for the remainder")?;
+            let m = k - d;
+            let [cost, hold, risk, capital] = renewal[m];
+            if !(hold <= window) {
+                return Err("Unknown: the remainder's expected disposal outlasts the authorized window".into());
+            }
+            let (cash, fees) = fill(d, law.partial_cost[d] / law.mass[d]);
+            // Relative to marking the m remaining lots at the closing Mark.
+            let later_notional = m as f64 * self.mid_money - sign * u * cost;
+            let mut remainder = ValueVector::zero();
+            remainder.profit = point(sign * m as f64 * self.basis_money - u * cost - self.taker_rate * later_notional);
+            remainder.running_risk = point(risk);
+            remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(capital);
+            let filled = -(lots.signum()) * d as i64;
+            outcomes.push(TerminalExitOutcome {
+                probability: point(law.mass[d]),
+                net_fill_lots: (filled, filled),
+                closing_mark_money_per_lot: opening_mark,
+                mark_change_money_per_lot: zero,
+                gross_trade_cash: point(cash),
+                fees: point(fees),
+                funding: zero, other_trading_cash: zero, operating_costs: zero, maker_notional: zero,
+                running_risk: zero, requests: zero, capital_seconds: zero,
+                remainder: TerminalRemainder::Outstanding(Some(remainder)),
+            });
+        }
+        if outcomes.is_empty() {
+            return Err("Unknown: exit law has no branch".into());
+        }
+        Ok(TerminalExitValuation::ConditionalBranches(outcomes))
+    }
 }

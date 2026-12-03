@@ -2654,6 +2654,11 @@ struct FundingForecastPair {
 impl FundingForecastCalibration {
     /// Conditional one-settlement prediction. The rank interval assumes
     /// exchangeable forecast errors at the same lead and regular cadence.
+    /// The point is the conditional mean under the same exchangeability:
+    /// the current forecast plus the sample mean of the signed errors
+    /// (settled − forecast) of those matched settlements, the posterior mean
+    /// of the forecast's bias under a flat prior. The interval stays the
+    /// support (hulled with the point), never a source of the point.
     fn prediction(
         &self, state: &State, through: &Watermark, minimum: u64,
     ) -> Option<mm_core::facts::LocalFundingPrediction> {
@@ -2670,6 +2675,7 @@ impl FundingForecastCalibration {
         let cadence = following_ms - forecast.next_funding_ms;
         let lead = forecast.next_funding_ms.checked_sub(forecast.event_ms)?;
         let mut errors = Vec::new();
+        let mut signed = Vec::new();
         let mut evidence = Vec::new();
         let mut expected = last.settlement_ms;
         for pair in covered {
@@ -2679,6 +2685,9 @@ impl FundingForecastCalibration {
             let old_lead = old.next_funding_ms.checked_sub(old.event_ms)?;
             if old_lead.checked_ilog2() == lead.checked_ilog2() {
                 errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
+                // Exact difference of the two integer-scaled rates.
+                let scale = 10_f64.powi(i32::from(old.rate_scale));
+                signed.push(pair.actual.rate_atoms as f64 / 1e18 - old.rate_atoms as f64 / scale);
                 evidence.push(pair);
             }
             expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
@@ -2688,12 +2697,16 @@ impl FundingForecastCalibration {
         if errors.len() < usize::try_from(minimum).ok()? || rank > errors.len() { return None; }
         errors.sort_by(f64::total_cmp);
         let radius = errors[rank - 1];
-        let rate = forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?;
+        let current = forecast.rate_atoms as f64 / 10_f64.powi(i32::from(forecast.rate_scale));
+        let point_rate = current + signed.iter().sum::<f64>() / signed.len() as f64;
+        let rate = forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
+            .hull(Interval::point(point_rate));
+        point_rate.is_finite().then_some(())?;
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: forecast.next_funding_ms,
             following_ms,
-            rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-v2",
-                through, history, forecast, evidence, rate)).ok()?,
+            rate, point_rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-mean-v3",
+                through, history, forecast, evidence, rate, point_rate)).ok()?,
         })
     }
 
@@ -2810,6 +2823,8 @@ pub(super) struct LearnerState {
     inventory_exits: InventoryExitStatistics,
     #[serde(default)]
     funding_forecast_calibration: FundingForecastCalibration,
+    /// The public displayed-depth law of the terminal disposal (#407 K4/K6).
+    exit_depth: exit_value::ExitDepthLaw,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3058,6 +3073,7 @@ impl LearnerState {
         }
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after)?;
+        self.exit_depth.observe(after);
         TerminalDisposalObservation::observe(&mut self.terminal_disposal, sequence, hash, previous, before, after, event);
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
             self.latest_zero_time_observation = Some(observation);
@@ -3787,10 +3803,19 @@ impl ControlSolver {
                         Some(ticks_squared_per_second.upper),
                     _ => None,
                 });
+                // The point variance rate of the Official Mark: the local
+                // renewal estimate's own point (its interval encloses only
+                // the numerical evaluation); the other clocks bound it.
+                let mark_variance_point = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
+                    mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
+                        Some(ticks_squared_per_second.midpoint().max(0.0)),
+                    _ => None,
+                });
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     exit_value::rows(
-                        state, m, &through, scope, authorization, mark_variation,
+                        state, m, &through, scope, mark_variance_point,
                         official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
+                        &current.exit_depth,
                     ));
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;

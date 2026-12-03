@@ -18,7 +18,10 @@ pub struct FundingForecast {
 pub struct LocalFundingPrediction {
     pub target_ms: u64,
     pub following_ms: u64,
+    /// Support: the prediction interval hulled with the point.
     pub rate: crate::control::interval::Interval,
+    /// Conditional mean of the settled rate (the point law).
+    pub point_rate: f64,
     pub evidence_sha256: String,
 }
 
