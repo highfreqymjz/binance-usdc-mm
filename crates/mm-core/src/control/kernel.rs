@@ -157,7 +157,10 @@ pub(super) struct PointRow {
 ///   E[change · 1{S ≥ x}] = I_i(x) + `carried_ticks`·T_i(x).
 /// A position q held through the row earns u·q·change; a fill of side s at
 /// p earns u·s·(M̃_t + change − p), M̃_t = `InventoryReview::point_reference_ticks`:
-/// the transformed step reward D′ = D + Φ(s′) − Φ(s).
+/// the transformed step reward D′ = D + Φ(s′) − Φ(s) (`reward::StepReward`).
+/// The terminal value subtracts Φ(s_T) = u·q_T·(mid_T − M_T + Ψ(L; h_T))
+/// (`terminal::TerminalExitRow::arriving_potential_money`), which returns
+/// the accumulated wealth to Official Mark accounting.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PointPrice {
     pub change_ticks: f64,
@@ -540,7 +543,7 @@ impl InventoryReview {
             reward.resources[CAPITAL_SECONDS] = rate.resources[CAPITAL_SECONDS].mul(row.elapsed_seconds)?;
             rewards.push(reward);
             point_rewards.push(point_capital.and_then(|capital| PointRowReward::of_review(self, row, lots, capital))
-                .map(|point| point.reward(&[])));
+                .and_then(|point| point.reward(&[])));
         }
         if let Some(constraints) = constraints {
             reserve_solver_items::<Interval>(work, rewards.len())?;
@@ -1696,17 +1699,22 @@ pub(super) fn point_capital_money(
     Ok(margin as f64 / scale)
 }
 
-/// The point reward of one review row with the given own fills (#407 K4):
-/// fills execute at the row's event, which ends the step, so the position
-/// through the step is the origin q and the fills are marked with the rest
-/// of the position in the prediction coordinate of `PointPrice`: its value
-/// M̃ at the cut plus the row's conditional change ΔM̃:
-///   profit = u[(q + ΣsF)ΔM̃ + ΣsF(M̃ − p)] − f·uΣFp,
-///   path risk = u²q²·Var(t),
-/// requests at the cut and capital over the row's point time. The path-risk
-/// cross term 2u²E[∫Y_(s−) d[M]_s] of the fills Y is zero over the step:
-/// Y_(s−) = 0 before the event (#576's `risk_per_lot`, point). Funding is
-/// settled by the finite-horizon values at its own time, not in a row.
+/// The point reward of one review row with the given own fills (#407 K4),
+/// accumulated by `reward::StepReward` in the row's event order: the origin
+/// position q is held from the cut to the row's event (its point time t),
+/// then the row's own fills execute at that event, which ends the step:
+///   D′ = u q ΔM̃ + u Σ s F (M̃ + ΔM̃ − p) − Σ F·fee(p)
+///      = u[(q + ΣsF)ΔM̃ + ΣsF(M̃ − p)] − Σ F·fee(p),
+///   R  = u² q² Var_M(t),
+/// in the prediction coordinate of `PointPrice` (M̃ at the cut, ΔM̃ the
+/// row's conditional change), with Var_M the Official Mark variance
+/// accumulated over t, the per-lot fee of `reward::MakerFee`, the requests
+/// sent at the cut and the capital held over t. No own fill precedes the
+/// row's event, so within the row the risk is that of q alone; the Mark
+/// moves that follow a fill are charged on q + ΣsF by the successor's own
+/// rows (a row that held a fill before its end would add a `hold` after
+/// it). Funding is settled by the finite-horizon values at its own time:
+/// no review reaches a settlement (`funding_review_limit_ns`).
 pub(super) struct PointRowReward {
     origin: i64,
     /// M̃ at the cut and the row's mean change of it (`PointPrice`), ticks.
@@ -1715,7 +1723,8 @@ pub(super) struct PointRowReward {
     variance: f64,
     elapsed: f64,
     money_per_lot_tick: f64,
-    maker_fee_rate: f64,
+    /// None for a review that cannot fill.
+    fee: Option<super::reward::MakerFee>,
     requests: f64,
     capital_money: f64,
 }
@@ -1724,7 +1733,7 @@ impl PointRowReward {
     #[allow(clippy::too_many_arguments)]
     fn with(
         row: &StepRow, origin: i64, reference_ticks: Option<f64>, variation: super::mark_risk::MarkVariation,
-        money_per_lot_tick: f64, maker_fee_rate: f64, requests: f64, capital_money: f64,
+        money_per_lot_tick: f64, fee: Option<super::reward::MakerFee>, requests: f64, capital_money: f64,
     ) -> Option<Self> {
         let point = row.point?;
         let price = point.price?;
@@ -1733,50 +1742,47 @@ impl PointRowReward {
             price_change: price.change_ticks,
             variance: variation.point_variance(point.elapsed_seconds)?,
             elapsed: point.elapsed_seconds,
-            money_per_lot_tick, maker_fee_rate, requests, capital_money,
+            money_per_lot_tick, fee, requests, capital_money,
         }).filter(|reward| capital_money.is_finite() && reward.price_change.is_finite() && reward.variance.is_finite())
     }
 
-    fn new(input: &KernelInput<'_>, row: &StepRow, reference_ticks: Option<f64>, capital_money: f64) -> Option<Self> {
+    fn new(
+        input: &KernelInput<'_>, row: &StepRow, reference_ticks: Option<f64>, fee: super::reward::MakerFee,
+        capital_money: f64,
+    ) -> Option<Self> {
         Self::with(
             row, input.inventory_lots, reference_ticks, input.mark_variation,
-            input.money_per_lot_tick, input.maker_fee_rate, input.requests, capital_money,
+            input.money_per_lot_tick, Some(fee), input.requests, capital_money,
         )
     }
 
-    /// A waiting row of an inventory-only review: no request, no fees.
+    /// A waiting row of an inventory-only review: no request, no fill.
     fn of_review(review: &InventoryReview, row: &StepRow, origin: i64, capital_money: f64) -> Option<Self> {
         Self::with(
             row, origin, review.kernel.point_prices.as_ref().map(|prices| prices.reference_ticks), review.mark_variation,
-            review.money_per_lot_tick, 0.0, 0.0, capital_money,
+            review.money_per_lot_tick, None, 0.0, capital_money,
         )
     }
 
     /// `fills`: (side, lots, price ticks) of each own execution in the row,
     /// at the row's mean change.
-    fn reward(&self, fills: &[(i8, i64, i64)]) -> ValueVector {
+    fn reward(&self, fills: &[(i8, i64, i64)]) -> Option<ValueVector> {
         self.reward_given(fills, self.price_change)
     }
 
     /// The same reward in a branch whose fills fix the quantity range of the
     /// row's aggregate trade: `change` is E[ΔM̃ | that range], for the held
-    /// position and the fills alike (#407 K4).
-    fn reward_given(&self, fills: &[(i8, i64, i64)], change: f64) -> ValueVector {
-        let u = self.money_per_lot_tick;
-        let (mut net, mut edge, mut notional) = (0.0, 0.0, 0.0);
+    /// position and the fills alike (#407 K4). None (Unknown) when a fill's
+    /// fee has no exact value.
+    fn reward_given(&self, fills: &[(i8, i64, i64)], change: f64) -> Option<ValueVector> {
+        let mut step = super::reward::StepReward::at(
+            self.origin, self.reference_ticks, self.money_per_lot_tick, self.requests,
+        );
+        step.hold(change, self.variance, self.capital_money, self.elapsed);
         for &(side, lots, price) in fills {
-            let signed = f64::from(side) * lots as f64;
-            net += signed;
-            edge += signed * (self.reference_ticks - price as f64);
-            notional += lots as f64 * price as f64;
+            step.fill(side, lots, price, self.fee?.per_lot(price)?);
         }
-        let origin = self.origin as f64;
-        let mut reward = ValueVector::zero();
-        reward.maker_notional = Interval::point(u * notional);
-        reward.profit = Interval::point(u * ((origin + net) * change + edge) - self.maker_fee_rate * u * notional);
-        reward.running_risk = Interval::point(u * u * origin * origin * self.variance);
-        reward.resources = [Interval::point(self.requests), Interval::point(self.capital_money * self.elapsed)];
-        reward
+        Some(step.finish())
     }
 }
 
@@ -1965,6 +1971,7 @@ pub(super) fn command_inventory_state(
         contract, input.mark_support_ticks, quoted_price, gross_lots,
     )?)?;
     let point_capital = point_capital_money(contract, input.touch.margin_mark_atoms, quoted_price, gross_lots)?;
+    let point_fee = super::reward::MakerFee::new(contract, input.now_ns)?;
     let other_work = review.rows.len().saturating_mul(other_orders.len());
     work.charge(other_work)?;
     let mut forecast_data = forecast.as_ref().and_then(|_| {
@@ -1995,7 +2002,9 @@ pub(super) fn command_inventory_state(
             quantity_laws, row, &input.touch, command.operation, order, requested, input.execution,
             point_prices, work,
         )?;
-        let point_reward = PointRowReward::new(input, row, point_prices.map(|prices| prices.reference_ticks), point_capital);
+        let point_reward = PointRowReward::new(
+            input, row, point_prices.map(|prices| prices.reference_ticks), point_fee, point_capital,
+        );
         // Conditioning on a private outcome can change the review duration:
         // its successor time must stay inside the review law.
         let elapsed = row.time_support_seconds;
@@ -2101,7 +2110,7 @@ pub(super) fn command_inventory_state(
             };
             // One branch: this outcome fixes the target's and the reached
             // concurrent order's fills (#587 splits by the latter's lots).
-            let point_branches = point_reward.as_ref().zip(point_target).map(|(base, target)| {
+            let point_branches = point_reward.as_ref().zip(point_target).and_then(|(base, target)| {
                 let other = reached_other.map(|(quote, _)| (quote.side, other_lots, quote.price_ticks))
                     .filter(|&(_, lots, _)| lots > 0);
                 let fills: Vec<(i8, i64, i64)> = target.into_iter().chain(other).collect();
@@ -2114,15 +2123,15 @@ pub(super) fn command_inventory_state(
                     .and_then(|branches| usize::try_from(other_lots).ok().and_then(|lots| branches.get(lots)))
                     .and_then(|&(_, change)| change)
                     .or_else(|| point_cell.as_ref().and_then(|cell| cell.change(&effect)));
-                vec![InventoryPointBranch {
+                Some(vec![InventoryPointBranch {
                     probability: 1.0,
                     signed_fill_lots: fills.iter().map(|&(side, lots, _)| i64::from(side) * lots).sum(),
                     reward: match change {
                         Some(change) => base.reward_given(&fills, change),
                         None => base.reward(&fills),
-                    },
+                    }?,
                     risk_per_lot: 0.0,
-                }]
+                }])
             });
             let (minimum, maximum, price, continuation_value) = match effect {
                 CommandEffect::Applied => {

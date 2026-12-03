@@ -471,6 +471,55 @@ impl ResponseOperator {
         Ok(())
     }
 
+    /// rowᵀe^{D·seconds} into `out`: with `row` = cᵀΦ(L), the response
+    /// cᵀΦ(L)e^{Dv} that the memory h_t is expected to carry v seconds
+    /// later, E[Ψ(L; h_(t+v)) | h_t] = Ψ(v + L; h_t) − Ψ(v; h_t), under the
+    /// same closed affine law as Ψ (the baseline term omitted alike). The
+    /// potential a position is expected to hold at a later cut (design K4).
+    /// Unknown beyond the cached horizon.
+    pub fn propagated_row(&self, row: &[f64], seconds: f64, out: &mut [f64]) -> Result<()> {
+        let n = self.dimension;
+        if row.len() != n || out.len() != n || !(seconds.is_finite() && seconds >= 0.0)
+            || seconds > self.maximum_seconds * (1.0 + 4.0 * f64::EPSILON)
+        {
+            return Err("Unknown: conditional price response requested outside its cached horizon".into());
+        }
+        let largest = 1u128 << (self.nodes.len() - 1).min(120);
+        let whole = ((seconds / self.step_seconds).floor() as u128).min(largest);
+        let remainder = (seconds - whole as f64 * self.step_seconds).clamp(0.0, self.step_seconds);
+        // xᵀe^{Dr} = Σ_{m≥0} r^m xᵀD^m/m!, with ‖D‖r ≤ 1/2.
+        let mut term = row.to_vec();
+        out.copy_from_slice(row);
+        let mut next = vec![0.0; n];
+        if remainder > 0.0 {
+            for order in 1..=64u32 {
+                row_times(&term, &self.drift, n, &mut next);
+                let scale = remainder / f64::from(order);
+                let mut changed = false;
+                for index in 0..n {
+                    term[index] = next[index] * scale;
+                    let before = out[index];
+                    out[index] += term[index];
+                    changed |= before != out[index];
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        // e^{D(a+b)} = e^{Da}e^{Db} over the binary digits of `whole`.
+        for (level, node) in self.nodes.iter().enumerate() {
+            if level < 128 && whole >> level & 1 == 1 {
+                row_times(out, &node.propagator, n, &mut next);
+                out.copy_from_slice(&next);
+            }
+        }
+        if out.iter().any(|value| !value.is_finite()) {
+            return Err("conditional price response overflow".into());
+        }
+        Ok(())
+    }
+
     /// Σ_jk row_(jk) e^{−β_k elapsed} h_jk: the response of the memory `h`
     /// after `elapsed` seconds without an event.
     pub fn decayed(&self, row: &[f64], h: &[Vec<f64>], beta: &[f64], elapsed: f64) -> Result<f64> {
