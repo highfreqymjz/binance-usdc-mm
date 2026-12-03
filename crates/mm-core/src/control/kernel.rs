@@ -157,10 +157,27 @@ pub(super) struct PointRow {
 /// increment under the model, so the predicted drift is counted once. The
 /// next cut's potential is Ψ(W; h′), which differs from the Ψ(W−v; h′)
 /// credited here by cᵀe^{D(W−v)}Φ(v)h′.
+///
+/// Quantity of the aggregate trade (design K1 joint marks, K4 C_k). The
+/// trade's own jump d_i(S) and memory strength ḡ_i(S) depend on its quantity
+/// S through its mark category, so given S the change of a trade row is
+///   d_i(S) + ḡ_i(S)·`excitation_ticks` + `carried_ticks`,
+/// with `excitation_ticks` = Σ_k β_k [cᵀΦ(W−v)]_(i,k) the response to a unit
+/// of excitation strength and `carried_ticks` = Ψ(W−v; e^{−Bv}h_t) − Ψ(W; h_t)
+/// the part no quantity changes. `change_ticks` of a trade row is its mean
+/// over the quantity law. E[change · 1{S ≥ x}] is then
+///   D_i(x) + `excitation_ticks`·G_i(x) + `carried_ticks`·T_i(x),
+/// D_i(x) = E[d_i(S); S ≥ x], G_i(x) = E[ḡ_i(S); S ≥ x], T_i(x) = P(S ≥ x)
+/// (`InventoryReview::point_service_marks`, `point_service_tail`): the two
+/// row scalars and three functions of the channel that every row shares.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PointPrice {
     pub change_ticks: f64,
     pub reference_ticks: f64,
+    /// Zero for a row that is not an aggregate trade.
+    pub excitation_ticks: f64,
+    /// For a row that is not an aggregate trade: its whole change.
+    pub carried_ticks: f64,
 }
 
 impl StepRow {
@@ -610,6 +627,8 @@ impl InventoryReview {
                 channel: row.aggregate_channel.filter(|_| aggressor.is_some()),
                 mark_change_ticks: price.change_ticks,
                 fill_reference_ticks: price.reference_ticks,
+                excitation_ticks: price.excitation_ticks,
+                carried_ticks: price.carried_ticks,
                 mark_variance_ticks: variance,
                 bid_after_ticks: row.bid_after_ticks,
                 ask_after_ticks: row.ask_after_ticks,
@@ -637,6 +656,26 @@ impl InventoryReview {
         Ok(quantities.point_tail(threshold as i64))
     }
 
+    /// [D(x), G(x)] at x = ⌈threshold⌉ on `channel`: E[d(S); S ≥ x] (ticks)
+    /// and E[ḡ(S); S ≥ x] of one aggregate trade's quantity, the class marks
+    /// of the published response over the point quantity law (#407 K1/K4).
+    /// With a row's two scalars they give its E[ΔM̃ · 1{S ≥ x}].
+    pub(super) fn point_service_marks(&self, channel: usize, threshold: f64) -> Result<[f64; 2]> {
+        let [jump, strength] = self.impact_pmfs(channel)?;
+        let threshold = threshold.ceil();
+        if !(threshold.is_finite() && threshold < i64::MAX as f64) {
+            return Err("Unknown: point service threshold outside the quantity law".into());
+        }
+        Ok([jump.tail((threshold as i64).max(1)), strength.tail((threshold as i64).max(1))])
+    }
+
+    /// The quantity law of `channel` weighted by the class jump and by the
+    /// class strength, for convolutions over the trade's quantity.
+    pub(super) fn impact_pmfs(&self, channel: usize) -> Result<&[ServicePmf; 2]> {
+        self.kernel.point_prices.as_ref().and_then(|prices| prices.quantity.get(channel))
+            .ok_or_else(|| "Unknown: no conditional price response by quantity for this channel".into())
+    }
+
     pub(super) fn market_parameters_sha256(&self) -> &str {
         &self.market_parameters_sha256
     }
@@ -656,6 +695,8 @@ impl InventoryReview {
             elapsed_seconds: row.elapsed_seconds,
             support_upper_seconds: row.support_upper_seconds,
             mark_change_ticks: row.mark_change_ticks,
+            excitation_ticks: row.excitation_ticks,
+            carried_ticks: row.carried_ticks,
             trade: row.aggressor.zip(row.channel),
             touch_changed: row.bid_after_ticks != self.touch.bid_ticks || row.ask_after_ticks != self.touch.ask_ticks,
         }).collect();
@@ -668,6 +709,8 @@ impl InventoryReview {
                 aggressor: row.aggressor?,
                 channel: row.channel?,
                 mark_change_ticks: row.mark_change_ticks,
+                excitation_ticks: row.excitation_ticks,
+                carried_ticks: row.carried_ticks,
             })).collect(),
             events,
             continuation: SolvedContinuation::default(),
@@ -697,7 +740,9 @@ impl InventoryReview {
         }
         let started = std::time::Instant::now();
         let budget = work.remaining();
-        let solved = queue_continuation(&law.events, &self.kernel.quantity_laws, work)?;
+        let impacts = &self.kernel.point_prices.as_ref()
+            .ok_or("Unknown: the queue continuation has no conditional price response by quantity")?.quantity;
+        let solved = queue_continuation(&law.events, &self.kernel.quantity_laws, impacts, work)?;
         let charged = budget.saturating_sub(work.remaining());
         static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now_seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
@@ -741,7 +786,14 @@ impl InventoryReview {
 /// channel c its mass π_c, mark change m_c, time e_c, tail T_c(x) = P(S ≥ x)
 /// and convolution (p_c ∗ f)(x) = Σ_{k<x} P(S = k) f(x − k):
 ///   W(x)(1 − p₀) = Σ_c π_c [T_c(x) + (p_c ∗ W)(x)]                 fill probability
-///   C(x)(1 − p₀) = M₀ W(x) + Σ_c [m_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ C)(x)]
+///   C(x)(1 − p₀) = M₀ W(x) + Σ_c [π_c (D_c + d_c ∗ W)(x) + ε_c (G_c + g_c ∗ W)(x)
+///                                  + κ_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ C)(x)]
+/// where the change of a serving row r given its quantity S is
+/// d_c(S) + ḡ_c(S) e_r + k_r (`PointPrice`), ε_c = Σ_r π_r e_r, κ_c = Σ_r π_r k_r,
+/// d_c and g_c are the quantity law weighted by the class marks and
+/// D_c, G_c their tails: the filling event contributes E[change; S ≥ x]
+/// and an event that leaves the lot at x − S carries E[change; S = k] into
+/// the later fill, both by the trade's quantity.
 ///   F(x)(1 − p₀) = E₀ W(x) + Σ_c [e_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ F)(x)]
 ///   D(x)(1 − p₀) = Σ_r π_r τ_r + Σ_c π_c (p_c ∗ D)(x)
 /// C is E[Official Mark change from the start to the filling event; filled],
@@ -755,8 +807,12 @@ impl InventoryReview {
 /// probability (1 − P(touch change))^N ≤ ε (binary64), and no event lasts
 /// longer than its row's time support.
 fn queue_continuation(
-    rows: &[QueueEventRow], quantity_laws: &[AggregateQuantityLaw], work: &mut dyn SolverWork,
+    rows: &[QueueEventRow], quantity_laws: &[AggregateQuantityLaw], impacts: &[[ServicePmf; 2]],
+    work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
+    if impacts.len() != quantity_laws.len() {
+        return Err("queue continuation price marks do not match the market law".into());
+    }
     work.charge(rows.len().saturating_mul(3))?;
     let terminal: f64 = rows.iter().filter(|row| row.touch_changed).map(|row| row.probability).sum();
     if !(terminal.is_finite() && terminal > 0.0) {
@@ -770,8 +826,8 @@ fn queue_continuation(
     let mut longest_fill = 0.0_f64;
     let mut sides = Vec::with_capacity(2);
     for side in [-1_i8, 1] {
-        // (channel, mass, mass × mark change, mass × time) of the serving rows.
-        let mut channels: Vec<(usize, f64, f64, f64)> = Vec::new();
+        // (channel, mass, mass × e, mass × k, mass × time) of the serving rows.
+        let mut channels: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
         let (mut idle_mark, mut idle_seconds) = (0.0, 0.0);
         for row in rows.iter().filter(|row| !row.touch_changed) {
             match row.trade {
@@ -782,11 +838,12 @@ fn queue_continuation(
                     match channels.iter_mut().find(|entry| entry.0 == channel) {
                         Some(entry) => {
                             entry.1 += row.probability;
-                            entry.2 += row.probability * row.mark_change_ticks;
-                            entry.3 += row.probability * row.elapsed_seconds;
+                            entry.2 += row.probability * row.excitation_ticks;
+                            entry.3 += row.probability * row.carried_ticks;
+                            entry.4 += row.probability * row.elapsed_seconds;
                         }
-                        None => channels.push((channel, row.probability, row.probability * row.mark_change_ticks,
-                            row.probability * row.elapsed_seconds)),
+                        None => channels.push((channel, row.probability, row.probability * row.excitation_ticks,
+                            row.probability * row.carried_ticks, row.probability * row.elapsed_seconds)),
                     }
                 }
                 _ => {
@@ -802,7 +859,7 @@ fn queue_continuation(
             [Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, beyond_rest)]
         }).collect();
         let per_position = channels.iter().map(|&(channel, ..)| pmfs[channel].work()).sum::<usize>()
-            .saturating_mul(4).saturating_add(4);
+            .saturating_mul(6).saturating_add(4);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut x: i64 = 0;
         loop {
@@ -810,11 +867,14 @@ fn queue_continuation(
             work.charge(per_position)?;
             reserve_solver_items::<f64>(work, series.len().saturating_mul(12))?;
             let (mut fill, mut mark, mut seconds, mut rest) = (0.0, 0.0, 0.0, resting_seconds);
-            for (&(channel, mass, mass_mark, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
+            for (&(channel, mass, mass_excitation, mass_carried, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
                 let pmf = &pmfs[channel];
+                let [jump, strength] = &impacts[channel];
                 let reached = quantity_laws[channel].point_tail(x) + pmf.convolve(w, x, x - 1)?;
                 fill += mass * reached;
-                mark += mass_mark * reached + mass * pmf.convolve(c, x, x - 1)?;
+                mark += mass * (jump.tail(x) + jump.convolve(w, x, x - 1)?)
+                    + mass_excitation * (strength.tail(x) + strength.convolve(w, x, x - 1)?)
+                    + mass_carried * reached + mass * pmf.convolve(c, x, x - 1)?;
                 seconds += mass_seconds * reached + mass * pmf.convolve(f, x, x - 1)?;
                 rest += mass * pmf.convolve(d, x, x - 1)?;
             }
@@ -883,6 +943,33 @@ impl ServicePmf {
     /// Work of one `convolve`.
     pub(super) fn work(&self) -> usize {
         self.bins.len().saturating_add(1)
+    }
+
+    /// The same support with every lot's mass multiplied by the weight of
+    /// its mark category (`weight` of the bin's lower bound, of the tail's
+    /// start): the measure P(S = k)·w(k) of a mark w that is constant on
+    /// each category. Its tail and convolutions are E[w(S); ·].
+    fn weighted(&self, weight: impl Fn(i64) -> f64) -> Self {
+        Self {
+            bins: self.bins.iter().map(|&(lower, upper, mass)| (lower, upper, mass * weight(lower))).collect(),
+            tail: self.tail.map(|(start, mass, ratio)| (start, mass * weight(start), ratio)),
+        }
+    }
+
+    /// Σ_{k ≥ x} of the measure.
+    pub(super) fn tail(&self, x: i64) -> f64 {
+        let mut total = 0.0;
+        for &(lower, upper, mass) in &self.bins {
+            let first = x.max(lower);
+            if first <= upper {
+                total += mass * (i128::from(upper) - i128::from(first) + 1) as f64;
+            }
+        }
+        if let Some((start, mass, ratio)) = self.tail {
+            let exponent = x.saturating_sub(start).max(0);
+            total += mass * ratio.powf(exponent as f64) / (1.0 - ratio);
+        }
+        total
     }
 
     /// Σ_{k=1}^{min(x−1, last)} P(S = k) f(x − k): each bin from the prefix
@@ -1011,6 +1098,10 @@ pub(super) struct LivePointRow {
     /// The prediction price at the cut, which a fill in the row is valued
     /// from: reference + change − price (`PointPrice::reference_ticks`).
     pub fill_reference_ticks: f64,
+    /// `PointPrice::excitation_ticks` and `PointPrice::carried_ticks`: with
+    /// the channel's D, G and T, E[change · 1{S ≥ x}] of a trade row.
+    pub excitation_ticks: f64,
+    pub carried_ticks: f64,
     /// Point Official Mark variance over the row, ticks².
     pub mark_variance_ticks: f64,
     pub bid_after_ticks: i64,
@@ -1062,6 +1153,12 @@ pub struct QueueEventRow {
     /// Upper end of the row's time support, seconds.
     pub support_upper_seconds: f64,
     pub mark_change_ticks: f64,
+    /// `PointPrice::excitation_ticks` and `carried_ticks` of the row (laws
+    /// published before the quantity-conditional response read as zero).
+    #[serde(default)]
+    pub excitation_ticks: f64,
+    #[serde(default)]
+    pub carried_ticks: f64,
     /// (aggressor, channel) of a same-price aggregate trade row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trade: Option<(i8, usize)>,
@@ -1160,6 +1257,11 @@ pub struct QueueServiceRow {
     pub aggressor: i8,
     pub channel: usize,
     pub mark_change_ticks: f64,
+    /// `PointPrice::excitation_ticks` and `carried_ticks` of the row.
+    #[serde(default)]
+    pub excitation_ticks: f64,
+    #[serde(default)]
+    pub carried_ticks: f64,
 }
 
 impl QueueServiceLaw {
@@ -1172,13 +1274,15 @@ impl QueueServiceLaw {
             || self.rows.iter().any(|row| !matches!(row.aggressor, -1 | 1)
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
-                || !row.mark_change_ticks.is_finite())
+                || !row.mark_change_ticks.is_finite()
+                || !row.excitation_ticks.is_finite() || !row.carried_ticks.is_finite())
             || !(event_mass <= 1.0 + self.events.len() as f64 * f64::EPSILON)
             || self.events.iter().any(|row| row.trade.is_some_and(|(aggressor, _)| !matches!(aggressor, -1 | 1))
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
                 || !(row.support_upper_seconds.is_finite() && row.support_upper_seconds >= row.elapsed_seconds)
-                || !row.mark_change_ticks.is_finite())
+                || !row.mark_change_ticks.is_finite()
+                || !row.excitation_ticks.is_finite() || !row.carried_ticks.is_finite())
         {
             return Err("invalid queue service law".into());
         }
@@ -2231,6 +2335,9 @@ struct PointPrices {
     mid_ticks: f64,
     /// Ψ(W; h_t), ticks.
     base_ticks: f64,
+    /// Per channel, the quantity law weighted by the class jump d_i(S) and
+    /// by the class strength ḡ_i(S).
+    quantity: Vec<[ServicePmf; 2]>,
 }
 
 impl PointPrices {
@@ -2247,8 +2354,17 @@ impl PointPrices {
         operator.response_row(seconds, &mut row).ok()?;
         let base_ticks = operator.decayed(&row, input.memory_h, &beta, 0.0).ok()?;
         let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
+        let quantity = input.law.parameters.channels.iter().enumerate().map(|(channel, law)| {
+            let pmf = AggregateQuantityLaw::new(&law.marks).ok()?.point_pmf();
+            source.class_of(channel, 1)?;
+            let class = |lots: i64| source.class_of(channel, lots).copied();
+            Some([
+                pmf.weighted(|lots| class(lots).map_or(0.0, |class| class.jump_ticks)),
+                pmf.weighted(|lots| class(lots).map_or(0.0, |class| class.excitation_strength)),
+            ])
+        }).collect::<Option<Vec<_>>>()?;
         base_ticks.is_finite().then(|| Self {
-            source: source.clone(), operator, beta, seconds, mid_ticks, base_ticks,
+            source: source.clone(), operator, beta, seconds, mid_ticks, base_ticks, quantity,
         })
     }
 
@@ -2261,23 +2377,25 @@ impl PointPrices {
     ) -> Result<PointPrice> {
         scratch.resize(self.operator.dimension(), 0.0);
         self.operator.response_row((self.seconds - elapsed).max(0.0), scratch)?;
-        let carried = self.operator.decayed(scratch, memory_h, &self.beta, elapsed)?;
-        let event = match (row.event, row.aggregate_channel) {
+        let memory = self.operator.decayed(scratch, memory_h, &self.beta, elapsed)? - self.base_ticks;
+        let (excitation_ticks, carried_ticks, change_ticks) = match (row.event, row.aggregate_channel) {
             (EventTag::AggregateTrade { .. }, Some(channel)) => {
-                let impact = self.source.impacts.get(channel).ok_or("price response lacks the row's channel")?;
-                impact.jump_ticks + impact.excitation_strength * self.operator.excited(scratch, channel, &self.beta)?
+                let [jump, strength] = self.quantity.get(channel).ok_or("price response lacks the row's channel")?;
+                let excitation = self.operator.excited(scratch, channel, &self.beta)?;
+                // The mean over the quantity law: the measures at S ≥ 1.
+                (excitation, memory, jump.tail(1) + strength.tail(1) * excitation + memory)
             }
             (EventTag::AggregateTrade { .. }, None) => return Err("aggregate trade row lacks its channel".into()),
             (EventTag::TouchShift { .. }, _) => {
-                ((row.bid_after_ticks + row.ask_after_ticks) - (touch.bid_ticks + touch.ask_ticks)) as f64 / 2.0
+                let shift = ((row.bid_after_ticks + row.ask_after_ticks) - (touch.bid_ticks + touch.ask_ticks)) as f64 / 2.0;
+                (0.0, shift + memory, shift + memory)
             }
-            (EventTag::Horizon, _) => 0.0,
+            (EventTag::Horizon, _) => (0.0, memory, memory),
         };
-        let change_ticks = event + carried - self.base_ticks;
-        if !change_ticks.is_finite() {
+        if !(change_ticks.is_finite() && excitation_ticks.is_finite() && carried_ticks.is_finite()) {
             return Err("conditional price response overflow".into());
         }
-        Ok(PointPrice { change_ticks, reference_ticks: self.mid_ticks + self.base_ticks })
+        Ok(PointPrice { change_ticks, reference_ticks: self.mid_ticks + self.base_ticks, excitation_ticks, carried_ticks })
     }
 }
 

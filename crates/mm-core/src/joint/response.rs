@@ -65,6 +65,23 @@ impl EventImpact {
     }
 }
 
+/// The same sample means over the events of one channel whose quantity lies
+/// in one class: the lots from `lower_lots` up to the next class's lower
+/// bound (unbounded for the last). A class is a mark category of the law
+/// (a quantity bin or its geometric tail) or a union of adjacent categories
+/// when one of them has no observed event: the response conditions on the
+/// quantity only as finely as the observations identify it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuantityImpact {
+    pub lower_lots: i64,
+    pub events: u64,
+    /// E[g(S) | channel, S in the class].
+    pub excitation_strength: f64,
+    /// E[J | channel, S in the class], ticks.
+    pub jump_ticks: f64,
+}
+
 /// The published inputs of the response operator of one market law. The
 /// operator itself is a function of these and the law's A and β: it is
 /// built once per publication (on the Learner thread, `operator`), carried
@@ -76,6 +93,10 @@ pub struct PriceResponse {
     /// The market law whose channels `impacts` follows.
     pub market_parameters_sha256: String,
     pub impacts: Vec<EventImpact>,
+    /// Per channel, the event marks by quantity class in increasing
+    /// `lower_lots`: the joint law of an event's quantity and its price and
+    /// memory marks, from which E[response · 1{S ≥ x}] follows.
+    pub classes: Vec<Vec<QuantityImpact>>,
     /// The response horizon W, seconds: the operating horizon at
     /// publication. The cached nodes cover [0, W] and the rows of a step are
     /// valued to the common endpoint cut + W.
@@ -104,8 +125,11 @@ impl std::fmt::Debug for CachedOperator {
 }
 
 impl PriceResponse {
-    pub fn new(market_parameters_sha256: String, impacts: Vec<EventImpact>, maximum_seconds: f64) -> Result<Self> {
-        let response = Self { market_parameters_sha256, impacts, maximum_seconds, operator: CachedOperator::default() };
+    pub fn new(
+        market_parameters_sha256: String, impacts: Vec<EventImpact>, classes: Vec<Vec<QuantityImpact>>,
+        maximum_seconds: f64,
+    ) -> Result<Self> {
+        let response = Self { market_parameters_sha256, impacts, classes, maximum_seconds, operator: CachedOperator::default() };
         response.validate()?;
         Ok(response)
     }
@@ -119,10 +143,25 @@ impl PriceResponse {
                 || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
                 || !impact.jump_ticks.is_finite()
                 || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
+            || self.classes.len() != self.impacts.len()
+            || self.classes.iter().zip(&self.impacts).any(|(classes, impact)| classes.is_empty()
+                || classes.iter().map(|class| class.events).sum::<u64>() != impact.events
+                || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
+                || classes.iter().any(|class| class.lower_lots < 1 || class.events == 0
+                    || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
+                    || !class.jump_ticks.is_finite()))
         {
             return Err("invalid conditional price response inputs".into());
         }
         Ok(())
+    }
+
+    /// The class of `channel` holding quantity `lots`: the last class
+    /// starting at or below it (the first one for a quantity below every
+    /// category of the law).
+    pub fn class_of(&self, channel: usize, lots: i64) -> Option<&QuantityImpact> {
+        let classes = self.classes.get(channel)?;
+        classes.iter().rev().find(|class| class.lower_lots <= lots).or(classes.first())
     }
 
     /// The operator of these inputs under `law`, which must be the law
