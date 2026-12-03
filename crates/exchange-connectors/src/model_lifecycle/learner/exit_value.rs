@@ -21,6 +21,7 @@ pub(super) fn rows(
     mark_variance_point: Option<f64>,
     price_response: Option<&mm_core::joint::response::PriceResponse>,
     depth: &ExitDepthLaw,
+    excluded: Option<&ExcludedSettlement>,
 ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
     let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
     let opening_mark = state.official_mark_support_money_per_lot(model)?;
@@ -75,7 +76,16 @@ pub(super) fn rows(
     // exit is valued.
     let disposal_end = cutoff.min(funding.first_excluded_earliest_ns.saturating_sub(1)).max(end);
     let covers_disposal = funding.covers_funding_free_disposal(disposal_end);
-    let window_seconds = (disposal_end > end).then(|| (disposal_end - end) as f64 / 1e9);
+    let seconds = |ns: u64| ns.saturating_sub(end) as f64 / 1e9;
+    let horizon = DisposalHorizon {
+        free_seconds: seconds(disposal_end),
+        crossing: excluded.filter(|_| funding.first_excluded_earliest_ns <= cutoff).map(|settlement| Crossing {
+            gap_seconds: seconds(funding.first_excluded_earliest_ns),
+            cash_per_long_lot: settlement.cash_per_long_lot,
+            after_seconds: seconds(settlement.following_ns.map_or(cutoff, |following| cutoff.min(following.saturating_sub(1)))),
+        }),
+    };
+    let mut bounded = 0u64;
     let count = usize::try_from(lattice.end().abs_diff(*lattice.start()))
         .map_err(|_| "exit lattice exceeds address space")?.saturating_add(2);
     let bytes = count
@@ -115,7 +125,9 @@ pub(super) fn rows(
                     remainder: TerminalRemainder::SettledFlat,
                 }]));
             }
-            disposal.row(lots, opening_mark, window_seconds)
+            let (valuation, at_bound) = disposal.row(lots, opening_mark, &horizon)?;
+            bounded += u64::from(at_bound);
+            Ok(valuation)
         })();
         let Ok(valuation) = valued else { continue };
         rows.push(TerminalExitRow {
@@ -141,6 +153,9 @@ pub(super) fn rows(
     }
     rows.truncate(high + 1);
     rows.drain(..low);
+    if bounded > 0 {
+        eprintln!("terminal disposal: {bounded} inventories valued at the protective physical bound (remainder not disposable by the authorized cutoff or before an unpriced settlement)");
+    }
     Ok((
         TerminalExitScope {
             through: through.clone(),
@@ -150,7 +165,7 @@ pub(super) fn rows(
             disposal_cutoff_ns: cutoff,
             disposal_end_ns: disposal_end,
             conditional_exit_law_sha256: fingerprint(&(
-                "local-retained-inventory-exit-v3", disposal.identity(),
+                "local-retained-inventory-exit-v4", disposal.identity(), &horizon, bounded,
                 through,
                 end,
                 &rows,
@@ -158,6 +173,33 @@ pub(super) fn rows(
         },
         rows,
     ))
+}
+
+/// The next regular settlement the continuation does not value, as a
+/// remainder of the exit meets it (#407 K4/K6).
+pub(super) struct ExcludedSettlement {
+    /// Point Funding cash per lot held long at the settlement, money
+    /// (`reward::funding_cash_point`).
+    pub cash_per_long_lot: f64,
+    /// The regular settlement after it, earliest possible time, when known.
+    pub following_ns: Option<u64>,
+}
+
+/// The time an exit remainder has, from the operating end, seconds.
+#[derive(Serialize)]
+struct DisposalHorizon {
+    /// Until the cutoff or the first unvalued settlement, Funding-free.
+    free_seconds: f64,
+    crossing: Option<Crossing>,
+}
+
+#[derive(Serialize)]
+struct Crossing {
+    /// From the operating end to the earliest time of that settlement.
+    gap_seconds: f64,
+    cash_per_long_lot: f64,
+    /// From the operating end to the cutoff or the settlement after it.
+    after_seconds: f64,
 }
 
 /// Time-weighted public law of the displayed depth an authorized reduction
@@ -543,6 +585,13 @@ pub(super) struct DisposalLaw {
     mid_money: f64,
     taker_rate: f64,
     sides: [Option<SideLaw>; 2],
+    /// Margin of m lots, money, m = 0..=K.
+    margin: Vec<f64>,
+    variance: Option<f64>,
+    /// Ticks from the mid to the covered book's boundary on each reducing
+    /// side [bid floor, ask ceiling]: the worst price a displayed sweep can
+    /// reach, the protective physical bound of a forced disposal.
+    boundary_ticks: [Option<f64>; 2],
     identity: String,
 }
 
@@ -632,8 +681,15 @@ impl DisposalLaw {
                 (side.score.scored, side.score.impossible, side.score.log_score, side.score.probability, side.score.persisted)))
                 .collect::<Vec<_>>(),
             mark.price_atoms, touch.bid_ticks, touch.ask_ticks, fees.taker_fee_millibp, variance))?;
+        let mid_ticks = (touch.bid_ticks as f64 + touch.ask_ticks as f64) / 2.0;
+        let boundary_ticks = state.book.coverage.as_ref().filter(|_| state.book.invalid.is_none())
+            .map_or([None, None], |coverage| [
+                Some(mid_ticks - coverage.bid_floor as f64 / units.tick as f64),
+                Some(coverage.ask_ceiling as f64 / units.tick as f64 - mid_ticks),
+            ]);
         Ok(Self {
-            tick_money, basis_money: mid_money - mark_money, mid_money, taker_rate, sides, identity,
+            tick_money, basis_money: mid_money - mark_money, mid_money, taker_rate, sides, margin, variance,
+            boundary_ticks, identity,
         })
     }
 
@@ -641,17 +697,29 @@ impl DisposalLaw {
         &self.identity
     }
 
-    /// The branches of reducing `lots` at the operating end. Every branch
+    /// The branches of reducing `lots` at the operating end, and whether a
+    /// remainder was valued at the protective physical bound. Every branch
     /// is a point: its probability, fills, cash and fees; the remainder of a
     /// partial fill carries its expected disposal value relative to the
-    /// closing Mark. Unknown without depth evidence for the reducing side,
-    /// or when a remainder has positive mass but no completed disposal law
-    /// within the Funding-free window (`window_seconds` None: immediate
-    /// disposal only).
-    fn row(&self, lots: i64, opening_mark: Interval, window_seconds: Option<f64>) -> Result<TerminalExitValuation> {
+    /// closing Mark.
+    ///
+    /// The remainder's real course (expected completion C = first wait τ +
+    /// H(m)): it completes inside the Funding-free time when C fits there.
+    /// Otherwise, when the first unvalued settlement falls inside its first
+    /// wait (the operating end set just before it), it holds its m lots
+    /// through that settlement, paying the settlement's point Funding cash
+    /// on them (declared: held with certainty, the settlement comes before
+    /// the first redraw), and continues by the same law until the cutoff or
+    /// the settlement after. Only when C does not fit the time it has is it
+    /// valued at the protective physical bound: held to the end of that time
+    /// and swept there at the covered book's boundary price. Unknown only
+    /// without depth evidence for the reducing side, or without the renewal
+    /// law and its variance point for a remainder with positive mass.
+    fn row(&self, lots: i64, opening_mark: Interval, horizon: &DisposalHorizon) -> Result<(TerminalExitValuation, bool)> {
         let k = usize::try_from(lots.unsigned_abs()).map_err(|_| "exit inventory overflow")?;
         let sign = lots.signum() as f64;
-        let law = self.sides[usize::from(lots < 0)].as_ref()
+        let side = usize::from(lots < 0);
+        let law = self.sides[side].as_ref()
             .ok_or("Unknown: no displayed depth law for the reducing side")?;
         if k >= law.seconds.len() {
             return Err("Unknown: exit inventory beyond the tracked depth".into());
@@ -670,6 +738,7 @@ impl DisposalLaw {
         // below k.
         let covered = 1.0 - law.seconds[..k].iter().map(|seconds| seconds / law.total).sum::<f64>();
         let mut outcomes = Vec::with_capacity(k + 1);
+        let mut at_bound = false;
         if covered > 0.0 {
             let (cash, fees) = fill(k, law.covered_cost[k] / covered);
             outcomes.push(TerminalExitOutcome {
@@ -689,23 +758,45 @@ impl DisposalLaw {
                 continue;
             }
             let probability = law.seconds[d] / law.total;
-            let window = window_seconds
-                .ok_or("Unknown: the immediate exit can leave a remainder")?;
             let (renewal, wait) = law.renewal.as_ref()
                 .ok_or("Unknown: no completed disposal law for the remainder")?;
+            let v = self.variance.ok_or("Unknown: no Official Mark variance point for the remainder")?;
             let m = k - d;
             let [cost, hold, risk, capital] = renewal[m];
             let [first_wait, first_risk, first_capital] = wait[m];
-            if !(first_wait + hold <= window) {
-                return Err("Unknown: the remainder's expected disposal outlasts the Funding-free window".into());
+            let completion = first_wait + hold;
+            // Funding on the m lots held through the unvalued settlement,
+            // and the time the remainder then has.
+            let (funding, available) = match &horizon.crossing {
+                _ if completion <= horizon.free_seconds => (0.0, None),
+                Some(crossing) if crossing.gap_seconds <= first_wait =>
+                    (sign * m as f64 * crossing.cash_per_long_lot, Some(crossing.after_seconds)),
+                _ => (0.0, Some(horizon.free_seconds)),
+            };
+            let mut remainder = ValueVector::zero();
+            match available {
+                Some(time) if completion > time => {
+                    // Protective physical bound: held until `time`, swept
+                    // at the covered boundary.
+                    let worst = self.boundary_ticks[side]
+                        .ok_or("Unknown: no covered book boundary for the protective bound")?;
+                    let notional = m as f64 * (self.mid_money - sign * u * worst);
+                    remainder.profit = point(sign * m as f64 * self.basis_money - u * m as f64 * worst
+                        - self.taker_rate * notional + funding);
+                    remainder.running_risk = point(u * u * (m * m) as f64 * v * time);
+                    remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(self.margin[m] * time);
+                    at_bound = true;
+                }
+                _ => {
+                    // Relative to marking the m remaining lots at the closing Mark.
+                    let later_notional = m as f64 * self.mid_money - sign * u * cost;
+                    remainder.profit = point(sign * m as f64 * self.basis_money - u * cost
+                        - self.taker_rate * later_notional + funding);
+                    remainder.running_risk = point(first_risk + risk);
+                    remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(first_capital + capital);
+                }
             }
             let (cash, fees) = fill(d, law.partial_cost[d] / probability);
-            // Relative to marking the m remaining lots at the closing Mark.
-            let later_notional = m as f64 * self.mid_money - sign * u * cost;
-            let mut remainder = ValueVector::zero();
-            remainder.profit = point(sign * m as f64 * self.basis_money - u * cost - self.taker_rate * later_notional);
-            remainder.running_risk = point(first_risk + risk);
-            remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] = point(first_capital + capital);
             let filled = -(lots.signum()) * d as i64;
             outcomes.push(TerminalExitOutcome {
                 probability: point(probability),
@@ -722,6 +813,6 @@ impl DisposalLaw {
         if outcomes.is_empty() {
             return Err("Unknown: exit law has no branch".into());
         }
-        Ok(TerminalExitValuation::ConditionalBranches(outcomes))
+        Ok((TerminalExitValuation::ConditionalBranches(outcomes), at_bound))
     }
 }

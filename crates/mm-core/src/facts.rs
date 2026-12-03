@@ -22,6 +22,9 @@ pub struct LocalFundingPrediction {
     pub rate: crate::control::interval::Interval,
     /// Conditional mean of the settled rate (the point law).
     pub point_rate: f64,
+    /// Weight of the matched settlements in `point_rate`; 0 is the venue's
+    /// forecast alone (the prior).
+    pub point_data_weight: f64,
     pub evidence_sha256: String,
 }
 
@@ -50,6 +53,13 @@ pub struct FundingHistory {
     /// Symbol-specific adjustment published by fundingInfo at this recovery cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusted_interval_ms: Option<u64>,
+    /// The symbol's Funding rate floor and cap in `SETTLED_FUNDING_RATE_SCALE`
+    /// atoms, as fundingInfo published them at this recovery cut
+    /// (adjustedFundingRateFloor, adjustedFundingRateCap). None when the
+    /// venue published no adjustment for the symbol: no rule bound is then
+    /// known from the venue's interfaces.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub adjusted_rate_bounds: Option<(i128, i128)>,
     pub since_ms: u64,
     pub requested_end_ms: u64,
     pub complete: bool,

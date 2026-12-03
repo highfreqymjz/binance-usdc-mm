@@ -115,6 +115,9 @@ pub struct HorizonFundingSettlement {
     /// (`LocalFundingPrediction::point_rate`); inside `rate`. Consumed by
     /// `reward::funding_cash_point`.
     pub point_rate: f64,
+    /// Weight of the matched settlements in `point_rate` (0: the venue's
+    /// forecast alone, the prior; up to 1: the settlements' mean error).
+    pub point_data_weight: f64,
     pub rate_evidence_sha256: String,
 }
 

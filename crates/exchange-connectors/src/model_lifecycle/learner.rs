@@ -2663,60 +2663,142 @@ struct FundingForecastPair {
     actual_less_forecast_rate: Interval,
 }
 
+/// The point law of one settlement's rate and where it came from.
+struct FundingPoint {
+    rate: f64,
+    /// w of the shrinkage: 0 is the venue's forecast alone (the prior).
+    data_weight: f64,
+    band: u32,
+    samples: u64,
+    within: Option<f64>,
+    between: Option<f64>,
+}
+
 /// Pairs retained per lead band: the resource bound of the band's history.
 const FUNDING_PAIRS_PER_BAND: usize = 256;
 
 impl FundingForecastCalibration {
-    /// Conditional one-settlement prediction from the pairs of the current
-    /// forecast's lead band, over consecutive regular settlements ending at
-    /// the latest one. The rank interval assumes exchangeable forecast
-    /// errors at the same lead band and regular cadence, and exists once the
-    /// band holds the samples its 95% rank needs. The point is the
-    /// conditional mean under the same exchangeability: the current forecast
-    /// plus the sample mean of the signed errors (settled − forecast) of
-    /// those pairs, the posterior mean of the forecast's bias under a flat
-    /// prior. The interval stays the support (hulled with the point), never a
-    /// source of the point.
-    fn prediction(&self, state: &State, through: &Watermark) -> Option<mm_core::facts::LocalFundingPrediction> {
-        let forecast = state.funding_forecast.as_ref()?;
-        let history = state.funding_history.as_ref()?;
-        let last = history.latest_regular?;
-        let band = forecast.lead_ms()?.checked_ilog2()?;
-        let mut covered = self.scored.get(&band)?.iter().rev()
-            .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
-            .peekable();
-        if covered.peek()?.actual != last {
-            return None;
-        }
-        let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
-        let cadence = following_ms - forecast.next_funding_ms;
-        let mut errors = Vec::new();
-        let mut signed = Vec::new();
-        let mut evidence = Vec::new();
+    /// Signed and absolute errors (settled − forecast) of one lead band's
+    /// pairs over consecutive regular settlements ending at the latest one,
+    /// newest first, with the pairs themselves.
+    fn band_errors<'a>(
+        &'a self, band: u32, through: &Watermark, history: &mm_core::facts::FundingHistory, cadence: u64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<&'a FundingForecastPair>) {
+        let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
+        let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
+        let Some(pairs) = self.scored.get(&band) else { return (signed, absolute, evidence) };
         let mut expected = last.settlement_ms;
-        for pair in covered {
+        for pair in pairs.iter().rev()
+            .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
+        {
             if pair.actual.settlement_ms != expected || expected < history.since_ms
                 || expected > history.requested_end_ms { break; }
-            errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
             // Both rates rounded to binary64, then subtracted.
             signed.push(pair.actual.rate() - pair.forecast.forecast.rate());
+            absolute.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
             evidence.push(pair);
             expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
         }
-        // Absolute split-conformal score, 95% marginal prediction interval.
-        let rank = ((errors.len() + 1) * 95).div_ceil(100);
-        if errors.is_empty() || rank > errors.len() { return None; }
-        errors.sort_by(f64::total_cmp);
-        let radius = errors[rank - 1];
-        let point_rate = forecast.rate() + signed.iter().sum::<f64>() / signed.len() as f64;
-        point_rate.is_finite().then_some(())?;
-        let rate = forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
-            .hull(Interval::point(point_rate));
+        (signed, absolute, evidence)
+    }
+
+    /// The point law of the next settlement's rate (#407 K4/K6, final design
+    /// §12/§16.2: the prior keeps its information). The venue's own current
+    /// forecast is the prior center and the forecast's bias at its lead band
+    /// has prior mean 0 (declared structural assumption: the venue's
+    /// forecast is unbiased). With the band's matched signed errors e
+    /// (n of them, mean ē), within-band variance σ² pooled over every band
+    /// and the prior variance of a band's bias τ² estimated across bands
+    /// from E[ē_b²] = τ² + σ²/n_b, the posterior mean is
+    ///   forecast + w·ē,   w = n / (n + σ²/τ²),
+    /// the normal–normal shrinkage. w = 0 (the prior alone) without a
+    /// sample in the band, without a pooled σ², or when τ² is estimated at
+    /// zero.
+    fn point(
+        &self, forecast: &mm_core::facts::FundingForecast, history: &mm_core::facts::FundingHistory,
+        through: &Watermark, cadence: u64,
+    ) -> Option<FundingPoint> {
+        let band = forecast.lead_ms()?.checked_ilog2()?;
+        let bands: Vec<(u32, Vec<f64>)> = self.scored.keys()
+            .map(|&each| (each, self.band_errors(each, through, history, cadence).0))
+            .filter(|(_, errors)| !errors.is_empty()).collect();
+        let mean = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
+        let (squares, freedom) = bands.iter().fold((0.0, 0usize), |(squares, freedom), (_, errors)| {
+            let center = mean(errors);
+            (squares + errors.iter().map(|error| (error - center).powi(2)).sum::<f64>(), freedom + errors.len() - 1)
+        });
+        let within = (freedom > 0).then(|| squares / freedom as f64);
+        let between = within.map(|within| {
+            let moments = bands.iter().map(|(_, errors)| mean(errors).powi(2) - within / errors.len() as f64);
+            (moments.sum::<f64>() / bands.len() as f64).max(0.0)
+        });
+        let own = bands.iter().find(|(each, _)| *each == band).map(|(_, errors)| errors.as_slice()).unwrap_or(&[]);
+        let weight = match (within, between) {
+            (Some(within), Some(between)) if !own.is_empty() && between > 0.0 =>
+                own.len() as f64 / (own.len() as f64 + within / between),
+            _ => 0.0,
+        };
+        let bias = if own.is_empty() { 0.0 } else { mean(own) };
+        let rate = forecast.rate() + weight * bias;
+        rate.is_finite().then_some(FundingPoint { rate, data_weight: weight, band, samples: own.len() as u64, within, between })
+    }
+
+    /// The first settlement `scope` leaves unvalued, for an exit remainder
+    /// held through it: the point law of `point` (for the next settlement
+    /// the venue's forecast is its own; for the one after, declared, the
+    /// same posterior: the venue publishes no forecast that far) times the
+    /// cut's Official Mark, and the regular settlement after it.
+    fn excluded_settlement(
+        &self, state: &State, through: &Watermark, scope: &mm_core::control::snapshot::HorizonFundingEvidence,
+    ) -> Option<exit_value::ExcludedSettlement> {
+        let forecast = state.funding_forecast.as_ref()?;
+        let history = state.funding_history.as_ref()?;
+        let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
+        let cadence = following_ms - forecast.next_funding_ms;
+        let point = self.point(forecast, history, through, cadence)?;
+        let contract = &state.config.contract;
+        let mark = state.official_mark.as_ref()?;
+        let mark_money = contract.notional(mark.price_atoms, contract.units().lot).ok()? as f64
+            / 10_f64.powi(i32::from(contract.money_decimals));
+        Some(exit_value::ExcludedSettlement {
+            cash_per_long_lot: mm_core::control::reward::funding_cash_point(point.rate, mark_money)?,
+            following_ns: scope.first_excluded_earliest_ns.checked_add(cadence.checked_mul(1_000_000)?),
+        })
+    }
+
+    /// Conditional one-settlement prediction: the point law of `point` and
+    /// its support. The support is the 95% split-conformal interval of the
+    /// band's absolute errors around the current forecast (exchangeable
+    /// errors at the same lead band and regular cadence) once the band holds
+    /// the samples its rank needs, otherwise the venue's published rate
+    /// floor and cap for the symbol, each hulled with the point. Without
+    /// either there is no support and no prediction.
+    fn prediction(&self, state: &State, through: &Watermark) -> Option<mm_core::facts::LocalFundingPrediction> {
+        let forecast = state.funding_forecast.as_ref()?;
+        let history = state.funding_history.as_ref()?;
+        let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
+        let cadence = following_ms - forecast.next_funding_ms;
+        let point = self.point(forecast, history, through, cadence)?;
+        let (_, mut absolute, evidence) = self.band_errors(point.band, through, history, cadence);
+        let rank = ((absolute.len() + 1) * 95).div_ceil(100);
+        let support = if !absolute.is_empty() && rank <= absolute.len() {
+            absolute.sort_by(f64::total_cmp);
+            let radius = absolute[rank - 1];
+            forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
+        } else {
+            let (floor, cap) = history.adjusted_rate_bounds?;
+            let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
+            Interval::from_integer(floor).div_positive(scale).ok()?
+                .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
+        };
+        let rate = support.hull(Interval::point(point.rate));
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: forecast.next_funding_ms,
             following_ms,
-            rate, point_rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-mean-v4",
-                through, history, forecast, band, evidence, rate, point_rate)).ok()?,
+            rate, point_rate: point.rate, point_data_weight: point.data_weight,
+            evidence_sha256: fingerprint(&("venue-forecast-prior-shrunk-band-bias-conformal-95-v5",
+                through, history, forecast, point.band, point.samples, point.data_weight, point.within, point.between,
+                evidence, rate, point.rate)).ok()?,
         })
     }
 
@@ -3830,11 +3912,17 @@ impl ControlSolver {
                         Some(ticks_squared_per_second.midpoint().max(0.0)),
                     _ => None,
                 });
+                // The first settlement the continuation does not value, as an
+                // exit remainder meets it: its point cash and the settlement
+                // after it (#407 K4/K6).
+                let excluded = funding.as_ref().ok().and_then(|scope| {
+                    current.funding_forecast_calibration.excluded_settlement(state, &through, scope)
+                });
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     exit_value::rows(
                         state, m, &through, scope, mark_variance_point,
                         official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
-                        &current.exit_depth,
+                        &current.exit_depth, excluded.as_ref(),
                     ));
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;

@@ -4185,6 +4185,7 @@ impl State {
                 settlements.push(crate::control::snapshot::HorizonFundingSettlement {
                     earliest_ns, latest_ns, rate: prediction.rate.hull(forecast.rate_interval()?),
                     point_rate: prediction.point_rate,
+                    point_data_weight: prediction.point_data_weight,
                     rate_evidence_sha256: prediction.evidence_sha256.clone(),
                 });
             } else {
