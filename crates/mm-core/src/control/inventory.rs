@@ -1009,22 +1009,25 @@ pub struct SolvePlan {
     /// Whether each stage's weight is its own measured need.
     measured_need: Vec<bool>,
     next: usize,
-    /// The stage begun last and when.
-    open: Option<(usize, std::time::Instant)>,
-    /// Per stage: its seconds, and the share of its work it completed.
-    measured: Vec<(Option<f64>, f64)>,
+    /// The stage begun last, when, and the solver work remaining then.
+    open: Option<(usize, std::time::Instant, usize)>,
+    /// Per stage: its seconds and the solver work it charged, and the share
+    /// of its work it completed.
+    measured: Vec<(Option<(f64, f64)>, f64)>,
 }
 
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
-/// estimate, its wall seconds, and the share of its work it completed
-/// (1 unless its time or the solver's resources stopped it). The next solve
-/// weighs its stages by these (`SolvePlan::new`).
+/// estimate, its wall seconds, the solver work it charged (`SolverWork`, the
+/// unit of its estimate), and the share of its work it completed (1 unless
+/// its time or the solver's resources stopped it). The next solve weighs
+/// its stages by these (`SolvePlan::new`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageMeasure {
     pub stage: String,
     pub estimate: f64,
     pub seconds: f64,
+    pub charged: f64,
     pub completed: f64,
 }
 
@@ -1080,9 +1083,9 @@ impl SolvePlan {
         })
     }
 
-    fn close(&mut self) {
-        if let Some((at, started)) = self.open.take() {
-            self.measured[at].0 = Some(started.elapsed().as_secs_f64());
+    fn close(&mut self, work: &dyn SolverWork) {
+        if let Some((at, started, remaining)) = self.open.take() {
+            self.measured[at].0 = Some((started.elapsed().as_secs_f64(), remaining.saturating_sub(work.remaining()) as f64));
         }
     }
 
@@ -1095,20 +1098,20 @@ impl SolvePlan {
     }
 
     /// The stages that ran, as they ran (`StageMeasure`), the last closed.
-    pub fn measures(&mut self) -> Vec<StageMeasure> {
-        self.close();
-        self.stages.iter().zip(&self.estimates).zip(&self.measured).filter_map(|(((name, _), estimate), (seconds, completed))| seconds.map(|seconds| StageMeasure {
-            stage: (*name).to_owned(), estimate: *estimate, seconds, completed: *completed,
+    pub fn measures(&mut self, work: &dyn SolverWork) -> Vec<StageMeasure> {
+        self.close(work);
+        self.stages.iter().zip(&self.estimates).zip(&self.measured).filter_map(|(((name, _), estimate), (ran, completed))| ran.map(|(seconds, charged)| StageMeasure {
+            stage: (*name).to_owned(), estimate: *estimate, seconds, charged, completed: *completed,
         })).collect()
     }
 
     /// Begin `stage`, a stage at or after the next one: the time it ends.
-    pub fn begin(&mut self, stage: &str) -> Result<Option<std::time::Instant>> {
+    pub fn begin(&mut self, stage: &str, work: &dyn SolverWork) -> Result<Option<std::time::Instant>> {
         let at = self.stages[self.next..].iter().position(|(name, _)| *name == stage)
             .map(|offset| self.next + offset).ok_or("reference solve stage out of its plan's order")?;
         self.next = at + 1;
-        self.close();
-        self.open = Some((at, std::time::Instant::now()));
+        self.close(work);
+        self.open = Some((at, std::time::Instant::now(), work.remaining()));
         let total: f64 = self.stages[at..].iter().map(|(_, work)| work).sum();
         let share = if total > 0.0 { self.stages[at].1 / total } else { 1.0 / (self.stages.len() - at) as f64 };
         let now = std::time::Instant::now();
@@ -1344,7 +1347,7 @@ impl InventoryPolicy {
             // them at every state, and a chosen quote is valued again at its
             // own state. The scan stops at the end of its stage or when the
             // solve's resources stop it, with the quotes it has.
-            let scan_end = plan.begin("quote scan")?;
+            let scan_end = plan.begin("quote scan", work)?;
             let mut offset = Some(0);
             while let Some(position) = offset {
                 if scan_end.is_some_and(|end| std::time::Instant::now() >= end) {
@@ -1396,7 +1399,7 @@ impl InventoryPolicy {
             // Improvement stops at the end of its stage, checked at every
             // state of a round: a round that cannot finish is dropped and
             // the last evaluated policy is the one published (§9).
-            let solve_end = plan.begin("policy improvement")?;
+            let solve_end = plan.begin("policy improvement", work)?;
             let mut legality: Vec<Option<bool>> = Vec::new();
             let mut policy: Vec<Option<usize>> = vec![None; count];
             stopped = SolveStop::NoStateImproves;
@@ -1557,7 +1560,7 @@ impl InventoryPolicy {
             // the materialization stage. A state that is not reached, or
             // whose quote has no cycle there, waits; a runner-up not valued
             // leaves its state's ordering unchecked.
-            let materialize_end = plan.begin(stages[0])?;
+            let materialize_end = plan.begin(stages[0], work)?;
             for &at in &order {
                 if materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
                     first_failure.get_or_insert_with(|| "materialization time budget".into());
@@ -1614,7 +1617,7 @@ impl InventoryPolicy {
             // The source policy, each quote valued again at its own state
             // under this cut's laws, and its runner-ups.
             let start = start.ok_or("an evaluation of the published policy needs its source reference")?;
-            let evaluation_end = plan.begin(stages[0])?;
+            let evaluation_end = plan.begin(stages[0], work)?;
             for &at in &order {
                 if evaluation_end.is_some_and(|end| std::time::Instant::now() >= end) {
                     first_failure.get_or_insert_with(|| "evaluation time budget".into());
@@ -1707,9 +1710,38 @@ impl InventoryPolicy {
             (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
         let (mut values, at_now, slope, mut reference, mut values_stopped, completed) =
-            evaluate(&self, &published_laws, plan.begin(stages[1])?, work)?;
+            evaluate(&self, &published_laws, plan.begin(stages[1], work)?, work)?;
         plan.complete(stages[1], completed);
         let mut advantage = advantages(&published_laws, &at_now, &slope);
+        // The decomposition of the best published quote's advantage and of
+        // the Wait it is judged against, for the solve's log: reward, the
+        // successors' values now, their decline over the action's duration,
+        // the state's own value; and the terminal disposal those values end
+        // in, with the settlements inside the horizon.
+        let best = advantage.iter().enumerate().filter_map(|(at, advantage)| advantage.map(|advantage| (at, advantage)))
+            .max_by(|left, right| left.1.total_cmp(&right.1));
+        let at_zero = advantage[anchor].map(|advantage| (anchor, advantage));
+        for (at, best) in best.into_iter().chain(at_zero) {
+            let terminal_at = |state: usize| self.terminal_points[state].as_ref().and_then(|terminal| point_score(constraints, terminal));
+            let parts = |law: &ReviewLaw| {
+                let successors: f64 = law.successors.iter().map(|&(target, probability)| probability * at_now[target]).sum();
+                let decline: f64 = law.successors.iter().map(|&(target, probability)| probability * slope[target] * law.seconds).sum();
+                let terminal: Option<f64> = law.successors.iter()
+                    .map(|&(target, probability)| terminal_at(target).map(|value| probability * value)).sum();
+                format!("r {:.6e}, τ {:.3} s, Σ P V(now) {successors:.6e}, Σ P τ ∂V/∂t {decline:.6e}, Σ P G {terminal:?}",
+                    law.reward, law.seconds)
+            };
+            if let Some(quote) = published_laws[at].as_ref() {
+                let neighbour = |offset: isize| at.checked_add_signed(offset).filter(|&next| next < count)
+                    .map(|next| (at_now[next] - at_now[at], terminal_at(next).zip(terminal_at(at)).map(|(next, here)| next - here)));
+                eprintln!("inventory SMDP quote at {} lots: slope {:.6e}/s, gain {:.6e}/s, last nodes {:?}", self.states[at].lots, slope[at],
+                    reference.gain[at], &values.nodes[values.nodes.len().saturating_sub(3)..]);
+                eprintln!("inventory SMDP quote at {} lots: advantage {best:.6e}; V(now) {:.6e}, G {:?}, V−V(q) and G−G(q) at q−1 {:?} q+1 {:?}, settlements {:?}; quote {}; wait {}",
+                    self.states[at].lots, at_now[at], terminal_at(at), neighbour(-1), neighbour(1),
+                    self.funding.iter().map(|cash| (cash.remaining_seconds, cash.point_cash_per_long_lot)).collect::<Vec<_>>(),
+                    parts(quote), parts(&waits[at]));
+            }
+        }
         let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|advantage| !(advantage > 0.0))).collect();
         if !reverted.is_empty() {
             // One judgement, one re-evaluation: the quotes without a
@@ -1723,7 +1755,7 @@ impl InventoryPolicy {
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
             let (again, at_now, slope, again_reference, again_stopped, completed) =
-                evaluate(&self, &published_laws, plan.begin(stages[2])?, work)?;
+                evaluate(&self, &published_laws, plan.begin(stages[2], work)?, work)?;
             plan.complete(stages[2], completed);
             values = again;
             reference = again_reference;
@@ -1804,7 +1836,7 @@ impl InventoryPolicy {
         values.reference_error = reference_error;
         let ordering = (!improve).then(|| OrderingCheck { proven, unproven, largest_projection_error: largest_projection });
         // The opportunity law of the published policy (`OpportunityLaw`).
-        plan.begin(stages[3])?;
+        plan.begin(stages[3], work)?;
         let shares = super::smdp::stationary(&published, &reference, work)?;
         work.charge(count.saturating_mul(reference.anchors.len().max(1)))?;
         let mut opportunities = OpportunityLaw { first_lots: first, classes: Vec::new(), reach: vec![Vec::new(); count] };

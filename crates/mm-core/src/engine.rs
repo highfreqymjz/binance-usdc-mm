@@ -3052,7 +3052,7 @@ impl State {
         let buy_obligations = i128::from(account.reachable.1 / inputs.lot_atoms) - i128::from(inputs.inventory_lots);
         let sell_obligations = i128::from(inputs.inventory_lots) - i128::from(account.reachable.0 / inputs.lot_atoms);
         // One public review of this cut: every Wait law and every cycle.
-        let queue_end = plan.begin("queue continuation")?;
+        let queue_end = plan.begin("queue continuation", &work)?;
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
@@ -3069,7 +3069,7 @@ impl State {
                 (None, Some(reason))
             }
         };
-        plan.begin("waiting laws")?;
+        plan.begin("waiting laws", &work)?;
         let mut states = Vec::with_capacity(count);
         for lots in lattice.clone() {
             let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
@@ -3279,7 +3279,7 @@ impl State {
         if queue_by_budget || calendar_by_budget {
             plan.complete("queue continuation", queue_law.as_ref().map_or(1.0, |law| law.solved_share()));
         }
-        solve.stages = plan.measures();
+        solve.stages = plan.measures(&work);
         eprintln!("inventory reference: improvement done at {} ms, {} of {} states quote, {solve:?}",
             started.elapsed().as_millis(), policy.reference_quotes().flatten().count(), count);
         if !provisional_renewal {
