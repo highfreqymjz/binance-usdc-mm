@@ -1162,6 +1162,7 @@ pub(crate) struct ValueWindows<'a> {
 }
 
 /// A far-from-boundary publication's parts (`InventoryPolicy::far_test`).
+#[derive(Clone)]
 pub(crate) struct FarParts {
     bound: super::transient::TransientBound,
     constants: Vec<Option<f64>>,
@@ -1407,8 +1408,8 @@ impl InventoryPolicy {
             }
         }
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
-        eprintln!("inventory calendar values: {} times ({} extended on the affine line), step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
-            output.times, output.extended, output.nodes.len(), output.nodes[0]);
+        eprintln!("inventory calendar values: {} times, step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
+            output.times, output.nodes.len(), output.nodes[0]);
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
@@ -1419,7 +1420,7 @@ impl InventoryPolicy {
             far: None,
         };
         let _ = resolution;
-        Ok((values, output.at_now, output.slope, (output.stopped, output.completed, None)))
+        Ok((values, output.at_now, output.slope, (None, 1.0, None)))
     }
 
     /// Whether the values of the policy `laws` (evaluated as `solution`) may
@@ -2106,9 +2107,25 @@ impl InventoryPolicy {
             if parts.is_none() && near.is_none() {
                 near = Some("no far-from-boundary publication".into());
             }
-            let (values, at_now, slope, (stopped, completed, measured)) = policy.finite_horizon_values(
-                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts, far_publication, deadline, work,
-            )?;
+            let computed = policy.finite_horizon_values(
+                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts.clone(),
+                far_publication, deadline, work,
+            );
+            // A recursion stopped before the clock publishes nothing; the
+            // long-run reference within the transient bound stands instead
+            // (a ranking error), and the stop is reported.
+            let (values, at_now, slope, (stopped, completed, measured)) = match (computed, parts) {
+                (Err(reason), Some(parts)) if !far_publication && reason.starts_with("Unknown: calendar recursion stopped") => {
+                    eprintln!("inventory values: {reason}; the long-run reference within the transient bound instead");
+                    value_windows.calendar_failed.set(true);
+                    let (values, at_now, slope, (_, _, measured)) = policy.finite_horizon_values(
+                        horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution,
+                        Some(parts), true, deadline, work,
+                    )?;
+                    (values, at_now, slope, (Some(reason), 0.0, measured))
+                }
+                (computed, _) => computed?,
+            };
             Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured, near))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
