@@ -590,6 +590,18 @@ impl Session {
             }
         }
         self.decision_notes.borrow_mut().push(note);
+        // Refill (#407 K7): when the applied record no longer binds the
+        // current cut, or a fill, terminal state or other effective change
+        // arrived while it was searched, a decision is due now. Value the
+        // current cut at once instead of waiting for the next event.
+        let id = engine.state().next_command_id()?;
+        if matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }))
+            && now_ns < engine.state().risk_send_deadline_ns()?
+            && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
+            && !worker.busy
+        {
+            worker.submit(engine.shared_state(), now_ns)?;
+        }
         Ok(())
     }
     fn cancel_ttl_ns(engine: &Engine, config: &ModelConfig) -> Result<u64> {

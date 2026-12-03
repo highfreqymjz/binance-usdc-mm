@@ -336,6 +336,9 @@ pub struct Decision {
     /// Work of the event-by-event resting propagation in this evaluation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resting_propagation: Option<super::resting::RestingPropagationStats>,
+    /// Coverage of the live price × quantity scan (#407 K7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_scan: Option<LiveScanCoverage>,
 }
 impl Decision {
     pub fn candidate_count(&self) -> usize {
@@ -645,13 +648,11 @@ fn command_transition_with_depth(
             operation: CommandOperation::Post,
             previous: None,
             requested: Some(requested(key.clone(), *side, *price, *lots)?),
-            keep: false,
         },
         Action::Cancel { key } => CommandTransition {
             operation: CommandOperation::Cancel,
             previous: Some(key.clone()),
             requested: None,
-            keep: false,
         },
         Action::Amend { key, new_generation, price, total_lots } => {
             let previous = inputs.orders.iter()
@@ -664,7 +665,6 @@ fn command_transition_with_depth(
                 previous: Some(key.clone()),
                 requested: Some(KernelOrder { total_lots: *total_lots, ..requested(OrderKey { id: key.id, generation: *new_generation },
                     previous.side, *price, remaining)? }),
-                keep: false,
             }
         }
         Action::Reduce { .. } => return Err("reduce has no passive command race".into()),
@@ -885,7 +885,7 @@ pub(crate) fn optimize_live_quotes(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
-        continuation_replacement_error_per_second: None, resting_propagation: None,
+        continuation_replacement_error_per_second: None, resting_propagation: None, live_scan: None,
     };
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
@@ -908,12 +908,12 @@ pub(crate) fn optimize_live_quotes(
         if only_wait {
             return Ok(());
         }
-        // Live scoring at the current cut (#407 K7, #485): every legal
-        // candidate is valued by the same point review law and expression as
-        // the published reference, with the published values V.
-        if let super::snapshot::ContinuationApproximation::LocalReview { frozen_policy, .. } = &control.continuation.approximation {
+        // Live scoring at the current cut (#407 K7, #485): one point row
+        // law of this cut, a price × quantity scan, the published values V
+        // and the published queue service law for remainders.
+        if let super::snapshot::ContinuationApproximation::LocalReview { queue_law, .. } = &control.continuation.approximation {
             return score_live_candidates(
-                inputs, model, control, frozen_policy, review_ns, horizon, &working, &mut decision, &mut work,
+                inputs, model, control, queue_law.as_deref(), review_ns, horizon, &working, &mut decision, &mut work,
                 &check_reachable, &quote_legal,
             );
         }
@@ -943,206 +943,449 @@ fn reserve_live_candidate_storage(work: &mut dyn SolverWork, count: usize) -> Re
 }
 
 
-/// One live action at the current cut: the candidate that would be sent, the
-/// kernel command that values it, the concurrent orders of the portfolio it
-/// acts on and the requests it spends at the cut.
-struct LiveAction {
-    candidate: Candidate,
-    /// None for Wait: no order rests and nothing is sent.
-    command: Option<CommandTransition>,
-    orders: Vec<KernelOrder>,
-    requests: f64,
-    desired: DesiredState,
+/// How an order lives through the live review step (#407 K2/K7), by the
+/// point command law of `kernel::PointCommandCell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    /// Confirmed at the venue (Keep), or a remainder resting after the step.
+    Resting,
+    /// A new Post: rejected with the point rejection share, else it rests
+    /// from the back of its level.
+    Posted,
+    /// Rests while its Cancel is in flight, until the cancel is effective.
+    Cancelling,
+    /// The new generation of an Amend: rests from the back of its level
+    /// once the venue has applied the amendment.
+    Amended,
+    /// The old generation while its Amend is in flight or refused.
+    AmendInFlight,
 }
 
-/// The order queue the decision acts on, as the kernel sees it: real queue
-/// position (`queue_ahead_lots`, capped by the running same-level bound) and
-/// age, so a partially filled order is valued as it rests.
-fn live_resting_orders(inputs: &ControlInputs<'_>) -> Result<Vec<KernelOrder>> {
-    inputs.orders.iter().filter(|order| order.remaining_lots > 0).map(|order| {
-        let level = order.same_level_ahead_lots.map(|lots| lots.max(0) as f64);
-        let ahead_lots = match (order.queue_ahead_lots, level) {
-            (Some(ahead), Some(level)) => Interval::new(ahead.lower.clamp(0.0, level), ahead.upper.clamp(0.0, level))?,
-            (Some(ahead), None) => ahead,
-            (None, Some(level)) => Interval::new(0.0, level)?,
-            (None, None) => return Err("Unknown: resting order has no queue position".into()),
-        };
-        Ok(KernelOrder {
-            key: OrderKey { id: order.order_id, generation: order.generation },
-            side: order.side,
-            price_ticks: order.price_ticks,
-            remaining_lots: order.remaining_lots,
-            total_lots: order.remaining_lots.checked_add(order.filled_lots).ok_or("order total overflow")?,
-            ahead_lots,
-            resting_age: order.confirmed_resting_since_ns
-                .and_then(|since| inputs.now_ns.checked_sub(since))
-                .map_or(RestingAge::Unknown, RestingAge::Confirmed),
-        })
-    }).collect()
-}
-
-/// A new order as the kernel sees it at entry: behind the displayed level.
-fn entry_order(inputs: &ControlInputs<'_>, key: OrderKey, side: i8, price: i64, lots: i64) -> Result<KernelOrder> {
-    let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
-    let ahead = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)
-        .ok_or("Unknown: candidate price has no queue coverage")?;
-    Ok(KernelOrder {
-        key, side, price_ticks: price, remaining_lots: lots, total_lots: lots,
-        ahead_lots: Interval::new(0.0, Interval::from_integer(i128::from(ahead)).upper)?,
-        resting_age: RestingAge::Entry,
-    })
-}
-
-/// One price of a side's quote geometries: the quantities `minimum..=maximum`
-/// at that price, less the order's own geometry for an amendment.
-struct GeometryRow {
-    price: i64,
-    price_atoms: i64,
-    minimum: i64,
-    maximum: i64,
-    certified: bool,
-    unchanged: Option<i64>,
-}
-
-/// The quote geometries (price, lots) of one side in search order: nearest
-/// the published policy's quote distance from the own-side touch and size
-/// first, then nearest the touch and smallest (the reference scan's order).
-/// Prices are ordered once; quantities are generated and checked only as far
-/// as the decision deadline lets the search reach.
-struct OrderedGeometries {
-    /// Rows by (|distance − center distance|, |distance|), tick order within
-    /// ties, with the bounds of each tie group.
-    rows: Vec<GeometryRow>,
-    groups: Vec<std::ops::Range<usize>>,
-    center_lots: i64,
-    group: usize,
-    offset: i64,
-    found: Vec<(i64, i64)>,
-}
-
-impl OrderedGeometries {
-    fn new(
-        inputs: &ControlInputs<'_>, side: i8, center: Option<(i64, i64)>, mut rows: Vec<GeometryRow>,
-        work: &mut dyn SolverWork,
-    ) -> Result<Self> {
-        let away = |price: i64| if side > 0 { inputs.touch.bid_ticks - price } else { price - inputs.touch.ask_ticks };
-        let (center_away, center_lots) = center.map_or((0, 0), |(price, lots)| (away(price), lots));
-        let key = |row: &GeometryRow| {
-            let distance = away(row.price);
-            ((distance - center_away).unsigned_abs(), distance.unsigned_abs())
-        };
-        work.charge(rows.len().saturating_mul(usize::BITS as usize))?;
-        rows.sort_by_key(|row| key(row));
-        let mut groups = Vec::new();
-        let mut start = 0;
-        for index in 1..=rows.len() {
-            if index == rows.len() || key(&rows[index]) != key(&rows[start]) {
-                groups.push(start..index);
-                start = index;
-            }
+impl Life {
+    /// How the order lives after the step if it still rests.
+    fn after(self) -> Self {
+        match self {
+            Self::Resting | Self::Posted | Self::Amended => Self::Resting,
+            other => other,
         }
-        Ok(Self { rows, groups, center_lots, group: 0, offset: 0, found: Vec::new() })
+    }
+}
+
+/// An own order in the live step: side, price and point queue ahead (lots),
+/// `(ρ·A).max(A_lower)` over the queue belief A as in `point_fill_law`.
+#[derive(Debug, Clone, Copy)]
+struct ScanOrder {
+    side: i8,
+    price: i64,
+    queue: f64,
+}
+
+/// One order present in a branch of a live row, with its remaining lots and
+/// how it lives after the step. `slot` keys its cached queue values, which
+/// cover `width` lots: the largest quantity the scan gives the slot.
+#[derive(Debug, Clone, Copy)]
+struct Present {
+    slot: usize,
+    order: ScanOrder,
+    lots: i64,
+    width: i64,
+    life: Life,
+}
+
+const TARGET: usize = 0;
+const ALTERNATE: usize = 1;
+const CONCURRENT: usize = 2;
+
+/// One live action as the scan values it: the target order (its lots range
+/// over the scan), the alternate generation that lives where the target
+/// does not (the old generation of an Amend), the order on the other side,
+/// and the requests sent at the cut.
+struct ScanAction {
+    target: Option<(ScanOrder, Life)>,
+    lots: std::ops::RangeInclusive<i64>,
+    alternate: Option<(ScanOrder, i64)>,
+    concurrent: Option<(ScanOrder, i64)>,
+    requests: f64,
+}
+
+impl ScanAction {
+    fn prices(&self) -> impl Iterator<Item = i64> + '_ {
+        self.target.map(|(order, _)| order.price).into_iter()
+            .chain(self.alternate.map(|(order, _)| order.price))
+            .chain(self.concurrent.map(|(order, _)| order.price))
+    }
+}
+
+/// The shared point facts of one live decision (#407 K7): the public rows
+/// of this cut under the point conditional law, the published queue service
+/// law, the published values V on the decision's inventory and time window,
+/// the point command laws and the operating weights. Every action and every
+/// quantity is valued from these, so a price row is built once and all its
+/// quantities follow from one scan.
+struct LiveScan<'a> {
+    review: &'a kernel::InventoryReview,
+    rows: Vec<kernel::LivePointRow>,
+    /// The published queue service rows that serve a resting bid (index 1)
+    /// or ask (index 0).
+    serving: [Vec<kernel::QueueServiceRow>; 2],
+    queue_seconds: f64,
+    values: super::inventory::PointValueStrip,
+    latency: Option<&'a super::model::ConfirmationLatencyLaw>,
+    rejection: Option<f64>,
+    contract: &'a crate::contracts::Contract,
+    touch: Touch,
+    inventory: i64,
+    money_per_lot_tick: f64,
+    maker_fee_rate: f64,
+    risk_weight: f64,
+    request_weight: f64,
+    capital_weight: f64,
+    remaining: f64,
+    tails: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[f64]>>>,
+    capital: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
+}
+
+/// Queue values of one row, cached by (slot, inventory after the row, at
+/// the front of the queue): index ℓ is the value of ℓ remaining lots.
+type RowCache = std::collections::HashMap<(usize, i64, bool), Vec<f64>>;
+
+impl LiveScan<'_> {
+    fn point_queue(share: Option<f64>, ahead: Interval) -> Result<f64> {
+        let share = share.ok_or("Unknown: no point queue service share")?;
+        Ok((share * ahead.upper).max(ahead.lower))
     }
 
-    /// The geometry of search rank `rank`, or None past the last one.
-    fn get(&mut self, rank: usize, inputs: &ControlInputs<'_>, work: &mut dyn SolverWork) -> Result<Option<(i64, i64)>> {
-        while self.found.len() <= rank && self.group < self.groups.len() {
-            let rows = &self.rows[self.groups[self.group].clone()];
-            let below = self.center_lots - self.offset;
-            let above = self.center_lots + self.offset;
-            // Within a tie group the order is |lots − center|, then lots,
-            // then tick order.
-            for lots in if self.offset == 0 { [Some(below), None] } else { [Some(below), Some(above)] }.into_iter().flatten() {
-                for row in rows {
-                    if lots < row.minimum || lots > row.maximum || row.unchanged == Some(lots) { continue; }
-                    work.charge(1)?;
-                    let legal = row.certified || {
-                        let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
-                        inputs.contract.limits.check(row.price_atoms, atoms, false).is_ok()
-                    };
-                    if legal {
-                        reserve_solver_items::<(i64, i64)>(work, 1)?;
-                        self.found.push((row.price, lots));
-                    }
+    /// T_k = P(S ≥ ⌈a + k⌉) for k = 0..=lots (at least) on `channel`
+    /// (T_0 = 1), shared by every action and quantity of the decision.
+    fn tails(&self, channel: usize, queue: f64, lots: i64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<[f64]>> {
+        let lots = usize::try_from(lots).map_err(|_| "negative point service quantity")?;
+        let key = (channel, queue.to_bits());
+        if let Some(tails) = self.tails.borrow().get(&key).filter(|tails| tails.len() > lots) {
+            return Ok(std::rc::Rc::clone(tails));
+        }
+        work.charge(lots + 1)?;
+        reserve_solver_items::<f64>(work, lots + 1)?;
+        let mut tails = Vec::with_capacity(lots + 1);
+        tails.push(1.0);
+        for k in 1..=lots {
+            tails.push(self.review.point_service_tail(channel, queue + k as f64)?);
+        }
+        let tails: std::rc::Rc<[f64]> = tails.into();
+        self.tails.borrow_mut().insert(key, std::rc::Rc::clone(&tails));
+        Ok(tails)
+    }
+
+    /// Point margin money of `gross` lots quoted up to `price`.
+    fn capital_money(&self, price: i64, gross: u64) -> Result<f64> {
+        if let Some(&money) = self.capital.borrow().get(&(price, gross)) {
+            return Ok(money);
+        }
+        let money = kernel::point_capital_money(self.contract, self.touch.mark_ticks, price, gross)?;
+        self.capital.borrow_mut().insert((price, gross), money);
+        Ok(money)
+    }
+
+    fn latency(&self) -> Result<&super::model::ConfirmationLatencyLaw> {
+        self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
+    }
+
+    /// The point probability that an order of this life rests (and can
+    /// fill) through a row ending `seconds` after the cut.
+    fn alive(&self, life: Life, seconds: f64) -> Result<f64> {
+        let point = |value: Option<f64>| value.ok_or_else(|| -> String { "Unknown: command law lacks a point at this time".into() });
+        Ok(match life {
+            Life::Resting => 1.0,
+            Life::Posted => 1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?,
+            Life::Cancelling => 1.0 - point(self.latency()?.confirmed_point(CommandOperation::Cancel, seconds))?,
+            Life::Amended => point(self.latency()?.confirmed_point(CommandOperation::Amend, seconds))?,
+            Life::AmendInFlight => {
+                let latency = self.latency()?;
+                (1.0 - point(latency.confirmed_point(CommandOperation::Amend, seconds))?
+                    - point(latency.terminated_point(seconds))?).max(0.0)
+            }
+        }.clamp(0.0, 1.0))
+    }
+
+    /// The probability that a remainder resting at the end of the live row
+    /// (`start` seconds after the cut) still rests `elapsed` seconds later.
+    fn survival(&self, life: Life, start: f64, elapsed: f64) -> Result<f64> {
+        if life == Life::Resting {
+            return Ok(1.0);
+        }
+        let at_start = self.alive(life, start)?;
+        if at_start <= 0.0 {
+            return Ok(0.0);
+        }
+        Ok((self.alive(life, start + elapsed)? / at_start).clamp(0.0, 1.0))
+    }
+
+    fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
+        self.values.value(lots, remaining)
+    }
+
+    fn at_or_inside(side: i8, price: i64, bid: i64, ask: i64) -> bool {
+        if side > 0 { price >= bid } else { price <= ask }
+    }
+
+    /// Queue values U(ℓ), ℓ = 0..=lots, of an order remainder after live
+    /// row `row` at inventory `after` (#407 K6): relative to the published
+    /// no-order value V, the remainder is kept through one more review of
+    /// the published queue service law and cancelled (one request) if it
+    /// still rests:
+    ///   U(ℓ) = Σ_{j≤ℓ} G_j [s u (M + ΔM − p) − f u p + V(q'+sj) − V(q'+s(j−1))]
+    ///          + s u Σ_{j≤ℓ} C_j − ν_c Δc(ℓ) τ̄ − ν_r (1 − G_ℓ),
+    /// with G_j = Σ π' S T(⌈a + j⌉) and C_j = Σ π' S T(⌈a + j⌉) ΔM' over the
+    /// serving rows, S the remainder's command survival and τ̄ the review's
+    /// expected duration; V is taken τ̄ after the live row. An order that is
+    /// not at or inside its touch after the row is not served. Its holding
+    /// cancels against V, so U is counted once beside V.
+    fn remainder_values(
+        &self, row: &kernel::LivePointRow, present: &Present, front: bool, after: i64, work: &mut dyn SolverWork,
+    ) -> Result<Vec<f64>> {
+        let lots = usize::try_from(present.width).map_err(|_| "negative remainder quantity")?;
+        work.charge(lots.saturating_add(1))?;
+        reserve_solver_items::<f64>(work, lots.saturating_mul(3).saturating_add(3))?;
+        let ScanOrder { side, price, queue } = present.order;
+        let queue = if front { 0.0 } else { queue };
+        let s = f64::from(side);
+        let u = self.money_per_lot_tick;
+        let served = Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks);
+        let mut served_tails = vec![0.0; lots + 1];
+        let mut markout = vec![0.0; lots + 1];
+        if served {
+            for serving in &self.serving[usize::from(side > 0)] {
+                let weight = serving.probability * self.survival(present.life, row.elapsed_seconds, serving.elapsed_seconds)?;
+                if weight == 0.0 { continue; }
+                let tails = self.tails(serving.channel, queue, present.width, work)?;
+                for j in 1..=lots {
+                    served_tails[j] += weight * tails[j];
+                    markout[j] += weight * tails[j] * serving.mark_change_ticks;
                 }
             }
-            let lowest = rows.iter().map(|row| row.minimum).min().unwrap_or(0);
-            let highest = rows.iter().map(|row| row.maximum).max().unwrap_or(0);
-            if below <= lowest && above >= highest {
-                self.group += 1;
-                self.offset = 0;
-            } else {
-                self.offset += 1;
+        }
+        let later = (self.remaining - row.elapsed_seconds - self.queue_seconds).max(0.0);
+        let edge = s * u * (self.touch.mark_ticks as f64 + row.mark_change_ticks - price as f64)
+            - self.maker_fee_rate * u * price as f64;
+        let base = self.capital_money(price, after.unsigned_abs())?;
+        let request = present.life.after() == Life::Resting;
+        let mut values = Vec::with_capacity(lots + 1);
+        values.push(0.0);
+        let mut accumulated = 0.0;
+        let mut previous = if served { self.value(after, later)? } else { 0.0 };
+        for j in 1..=lots {
+            // G_j is nonincreasing: once zero, no later lot is served.
+            if served_tails[j] > 0.0 {
+                let next = self.value(after + i64::from(side) * j as i64, later)?;
+                accumulated += served_tails[j] * (edge + next - previous) + s * u * markout[j];
+                previous = next;
+            }
+            let capital = self.capital_money(price, after.unsigned_abs() + j as u64)? - base;
+            let cancel = if request { self.request_weight * (1.0 - served_tails[j]) } else { 0.0 };
+            values.push(accumulated - self.capital_weight * capital * self.queue_seconds - cancel);
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("Unknown: remainder queue value is not finite".into());
+        }
+        Ok(values)
+    }
+
+    fn cached_remainder<'c>(
+        &self, cache: &'c mut RowCache, row: &kernel::LivePointRow, present: &Present, front: bool, after: i64,
+        work: &mut dyn SolverWork,
+    ) -> Result<&'c Vec<f64>> {
+        let key = (present.slot, after, front);
+        if !cache.contains_key(&key) {
+            let values = self.remainder_values(row, present, front, after, work)?;
+            cache.insert(key, values);
+        }
+        let values = cache.get(&key).ok_or("queue value cache lost an entry")?;
+        if !(0..values.len() as i64).contains(&present.lots) {
+            return Err("queue value cache does not cover its remainder".into());
+        }
+        Ok(values)
+    }
+
+    /// Point value of one branch of a live row with these orders present:
+    /// the row's aggregate trade fills the order it reaches (at or inside
+    /// the cut touch on side −aggressor) by the same-price FIFO law,
+    /// F = min(ℓ, K) with P(K ≥ k) = T_k; every order still resting adds its
+    /// queue value, and the successor inventory takes V(q', t − τ_row).
+    /// One aggregate has one aggressor and one price: at most one order fills.
+    fn branch_value(
+        &self, row: &kernel::LivePointRow, present: &[Present], cache: &mut RowCache, work: &mut dyn SolverWork,
+    ) -> Result<f64> {
+        let q = self.inventory;
+        let successor = self.remaining - row.elapsed_seconds;
+        let reached = row.aggressor.zip(row.channel).and_then(|(aggressor, channel)| present.iter().position(|order|
+            order.order.side == -aggressor && order.lots > 0
+                && Self::at_or_inside(order.order.side, order.order.price, self.touch.bid_ticks, self.touch.ask_ticks))
+            .map(|index| (index, channel)));
+        let Some((index, channel)) = reached else {
+            let mut value = self.value(q, successor)?;
+            for order in present.iter().filter(|order| order.lots > 0) {
+                value += self.cached_remainder(cache, row, order, false, q, work)?[order.lots as usize];
+            }
+            return Ok(value);
+        };
+        let filled = present[index];
+        let side = i64::from(filled.order.side);
+        let tails = self.tails(channel, filled.order.queue, filled.lots, work)?;
+        let u = self.money_per_lot_tick;
+        let edge = f64::from(filled.order.side) * u * (self.touch.mark_ticks as f64 + row.mark_change_ticks - filled.order.price as f64)
+            - self.maker_fee_rate * u * filled.order.price as f64;
+        work.charge(filled.lots.unsigned_abs() as usize + 1)?;
+        let mut value = 0.0;
+        for k in 0..=filled.lots {
+            let mass = if k < filled.lots { tails[k as usize] - tails[k as usize + 1] } else { tails[k as usize] }.max(0.0);
+            if mass == 0.0 { continue; }
+            let after = q + side * k;
+            let mut outcome = self.value(after, successor)? + k as f64 * edge;
+            if k < filled.lots {
+                let rest = Present { lots: filled.lots - k, ..filled };
+                outcome += self.cached_remainder(cache, row, &rest, k > 0, after, work)?[rest.lots as usize];
+            }
+            for (other, order) in present.iter().enumerate() {
+                if other != index && order.lots > 0 {
+                    outcome += self.cached_remainder(cache, row, order, false, after, work)?[order.lots as usize];
+                }
+            }
+            value += mass * outcome;
+        }
+        Ok(value)
+    }
+
+    /// Q(a, L) = Σ_r π_r [λ_r V_r(target L) + λ'_r V_r(alternate) + (1 − λ_r − λ'_r) V_r(none)
+    ///   + u q ΔM_r − μ u² q² Var_r − ν_c c(L) τ_r] − ν_r·requests
+    /// for every target quantity L in the action's range, from one build of
+    /// each row's tails and queue values (#407 K3/K7). The branch values
+    /// share the row's tail vectors and queue value cache across L, so each
+    /// price row is built once and the quantities follow in one scan.
+    fn values(&self, action: &ScanAction, work: &mut dyn SolverWork) -> Result<Vec<f64>> {
+        let lots: Vec<i64> = if action.target.is_some() { action.lots.clone().collect() } else { vec![0] };
+        if lots.is_empty() || lots.iter().any(|&lots| lots < 0) {
+            return Err("live action has no target quantity".into());
+        }
+        let maximum = *lots.last().ok_or("live action has no target quantity")?;
+        let concurrent = action.concurrent.map(|(order, lots)| Present { slot: CONCURRENT, order, lots, width: lots, life: Life::Resting });
+        let alternate = action.alternate.map(|(order, lots)| Present { slot: ALTERNATE, order, lots, width: lots, life: Life::AmendInFlight });
+        let price = action.prices().fold(self.touch.mark_ticks, i64::max);
+        let fixed = self.inventory.unsigned_abs()
+            + concurrent.map_or(0, |order| order.lots.unsigned_abs());
+        let alternate_lots = alternate.map_or(0, |order| order.lots.unsigned_abs());
+        let q = self.inventory as f64;
+        let u = self.money_per_lot_tick;
+        reserve_solver_items::<f64>(work, lots.len())?;
+        let mut totals = vec![-self.request_weight * action.requests; lots.len()];
+        let mut cache = RowCache::new();
+        for row in &self.rows {
+            cache.clear();
+            let hold = u * q * row.mark_change_ticks - self.risk_weight * u * u * q * q * row.mark_variance_ticks;
+            let alive = match action.target { Some((_, life)) => self.alive(life, row.elapsed_seconds)?, None => 0.0 };
+            let alternate_alive = if alternate.is_some() { self.alive(Life::AmendInFlight, row.elapsed_seconds)? } else { 0.0 };
+            let gone = (1.0 - alive - alternate_alive).max(0.0);
+            let mut shared = hold;
+            if alternate_alive > 0.0 {
+                let present: Vec<Present> = alternate.into_iter().chain(concurrent).collect();
+                shared += alternate_alive * self.branch_value(row, &present, &mut cache, work)?;
+            }
+            if gone > 0.0 {
+                let present: Vec<Present> = concurrent.into_iter().collect();
+                shared += gone * self.branch_value(row, &present, &mut cache, work)?;
+            }
+            for (total, &target_lots) in totals.iter_mut().zip(&lots) {
+                let mut value = shared;
+                if let Some((order, life)) = action.target.filter(|_| alive > 0.0) {
+                    // The target's queue values are cached at its largest
+                    // quantity, so every L reads the same vectors.
+                    let target = Present { slot: TARGET, order, lots: target_lots, width: maximum, life: life.after() };
+                    let present: Vec<Present> = std::iter::once(target).chain(concurrent).collect();
+                    value += alive * self.branch_value(row, &present, &mut cache, work)?;
+                }
+                let gross = fixed + alternate_lots.max(target_lots.unsigned_abs());
+                value -= self.capital_weight * self.capital_money(price, gross)? * row.elapsed_seconds;
+                *total += row.probability * value;
             }
         }
-        Ok(self.found.get(rank).copied())
-    }
-}
-
-/// The Post geometries of each unoccupied side, in search order.
-fn live_post_geometries(
-    inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2], center: impl Fn(i8) -> Option<(i64, i64)>,
-    work: &mut dyn SolverWork,
-) -> Result<[OrderedGeometries; 2]> {
-    let (rows, _) = post_rows(inputs, model, occupied, work)?;
-    let mut sides: [Vec<GeometryRow>; 2] = [Vec::new(), Vec::new()];
-    for row in rows {
-        sides[usize::from(row.side > 0)].push(GeometryRow {
-            price: row.price, price_atoms: row.price_atoms, minimum: row.minimum, maximum: row.max_lots,
-            certified: row.certified, unchanged: None,
-        });
-    }
-    let [asks, bids] = sides;
-    Ok([
-        OrderedGeometries::new(inputs, -1, center(-1), asks, work)?,
-        OrderedGeometries::new(inputs, 1, center(1), bids, work)?,
-    ])
-}
-
-/// The amendments (price, total lots) of one resting order, in search order.
-fn live_amend_geometries(
-    inputs: &ControlInputs<'_>, model: &Model, order: &OrderBelief, center: Option<(i64, i64)>,
-    work: &mut dyn SolverWork,
-) -> Result<OrderedGeometries> {
-    let mut rows = Vec::new();
-    let capacity = if order.side > 0 { inputs.bid_lots } else { inputs.ask_lots };
-    let passive = passive_price_ticks(inputs, order.side);
-    if let (true, Some(_), Some(covered)) = (inputs.amend_allowed, capacity, covered_price_ticks(inputs, order.side, &passive)) {
-        let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
-        let maximum_total = model.support.maximum_order_lots.min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
-        let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
-        for price in covered {
-            work.charge(1)?;
-            let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
-            if super::execution::covered_depth_lots(inputs.book, order.side, price_atoms, inputs.lot_atoms).is_none() {
-                continue;
-            }
-            reserve_solver_items::<GeometryRow>(work, 1)?;
-            rows.push(GeometryRow {
-                price, price_atoms,
-                minimum: inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total),
-                maximum: maximum_total, certified: false,
-                unchanged: (price == order.price_ticks).then_some(total),
-            });
+        if totals.iter().any(|value| !value.is_finite()) {
+            return Err("Unknown: live action value is not finite".into());
         }
+        Ok(totals)
     }
-    OrderedGeometries::new(inputs, order.side, center, rows, work)
+
+    /// The point fill moments of the action's target order (both
+    /// generations of an Amend) through the live step, from the same rows,
+    /// command laws and tails that valued it: the decision's first
+    /// prediction (#407 K7/K8).
+    fn forecast(&self, action: &ScanAction, target_lots: i64, work: &mut dyn SolverWork) -> Result<FillMoments> {
+        let (mut fill, mut lots, mut squared, mut mark) = (0.0, 0.0, 0.0, 0.0);
+        for row in &self.rows {
+            let (Some(aggressor), Some(channel)) = (row.aggressor, row.channel) else { continue };
+            let generations = action.target.map(|(order, life)| (order, life, target_lots)).into_iter()
+                .chain(action.alternate.map(|(order, lots)| (order, Life::AmendInFlight, lots)));
+            for (order, life, quantity) in generations {
+                if order.side != -aggressor || quantity <= 0
+                    || !Self::at_or_inside(order.side, order.price, self.touch.bid_ticks, self.touch.ask_ticks)
+                {
+                    continue;
+                }
+                let weight = row.probability * self.alive(life, row.elapsed_seconds)?;
+                let tails = self.tails(channel, order.queue, quantity, work)?;
+                fill += weight * tails[1];
+                for k in 1..=quantity as usize {
+                    lots += weight * tails[k];
+                    squared += weight * (2 * k - 1) as f64 * tails[k];
+                    mark += weight * tails[k] * row.mark_change_ticks;
+                }
+            }
+        }
+        Ok(FillMoments {
+            probability: Interval::point(fill.clamp(0.0, 1.0)),
+            lots: Interval::point(lots),
+            lots_squared: Interval::point(squared),
+            lot_mark_ticks: Some(Interval::point(mark)),
+        })
+    }
 }
 
-/// Value every live candidate at the current cut and choose (#407 K7):
-/// `Q(a) = R_a + Σ P_a(q') V(q', t − τ_a)` from each candidate's point
-/// review law and the published values V; the winner is the argmax of
-/// `Q(a) − Q(Keep/Wait)` when that advantage is positive, otherwise Keep or
-/// Wait. Candidates: Keep (or Wait), Cancel, Post on each free side (valued
-/// jointly with an order resting on the other side), Amend, and two-sided
-/// pairs; posts and amendments in the published policy's distance order,
-/// within the decision deadline.
+/// Coverage of one live price × quantity scan (#407 K7): the prices whose
+/// quantities were all valued, those excluded by a proven upper bound, and
+/// those the decision deadline left unvalued.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveScanCoverage {
+    pub prices_valued: u32,
+    pub prices_bounded: u32,
+    pub prices_uncovered: u32,
+    pub quantities_valued: u64,
+    pub elapsed_ns: u64,
+}
+
+/// A valued live command, before its plan is formed.
+#[derive(Debug, Clone, Copy)]
+enum LiveCommand {
+    Cancel { order_id: u64 },
+    Post { side: i8, price: i64, lots: i64 },
+    Amend { order_id: u64, price: i64, total_lots: i64 },
+}
+
+/// Value the live actions at the current cut and choose (#407 K7):
+/// `Q(a) = Σ_r π_r [R_r(a) + V(q', t − τ_r) + U(z')]` from the cut's public
+/// rows under the point law, the point command and FIFO laws, the published
+/// values V and the published queue service law for the queue value U of
+/// every remainder. The winner is the argmax of `Q(a) − Q(Keep/Wait)` when
+/// that advantage is positive, among commands that can be sent now (one
+/// command per decision; the other side follows at the next decision).
+/// Keep/Wait, Cancel and the empty sides' posts are valued first, then
+/// amendments. Each price row is built once and all its legal quantities
+/// follow from one scan; a price outside every row's reach is excluded by
+/// its proven upper bound, and prices past the deadline are recorded as
+/// uncovered.
 #[allow(clippy::too_many_arguments)]
 fn score_live_candidates(
     inputs: &ControlInputs<'_>,
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
-    frozen_policy: &super::inventory::FrozenInventoryPolicy,
+    queue_law: Option<&kernel::QueueServiceLaw>,
     review_ns: u64,
     horizon: f64,
     working: &DesiredState,
@@ -1156,20 +1399,13 @@ fn score_live_candidates(
     let boundary = &continuation.inventory_boundary;
     let values = control.inventory_values.as_ref();
     let constraints = &control.constraints;
+    constraints.validate()?;
     let lots = inputs.inventory_lots;
     let lattice = *values.lots().first().ok_or("empty inventory lattice")?
         ..=*values.lots().last().ok_or("empty inventory lattice")?;
-    let terminal = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
-        .map_err(|_| "Unknown: live decision lacks terminal disposal evidence")?;
-    let disposal = &boundary.terminal[terminal].disposal;
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
-    let source_remaining = Interval::point(remaining);
-    let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
-        .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
-        .ok_or("Unknown: live decision lacks a current fee schedule")?.rounding_scale;
-    let resting = live_resting_orders(inputs)?;
     let mark_atoms = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("live mark overflow")?;
     let money_scale = 10_f64.powi(i32::from(inputs.contract.money_decimals));
     let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
@@ -1193,283 +1429,383 @@ fn score_live_candidates(
         capital_money: waiting_capital,
         requests: 0.0,
     };
-    // The public first-arrival law of this cut, shared by every candidate.
-    let mut review = kernel::InventoryReview::new(
+    // The public first-arrival law of this cut, shared by every action.
+    let review = kernel::InventoryReview::new(
         &probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), work,
     )?;
+    let rows = review.live_point_rows(work)?;
     let review_ms = started.elapsed().as_secs_f64() * 1e3;
-    let index = |target: i64| values.lots().binary_search(&target).ok();
-    // Q(a) and τ_a of one action, with its target order's fill law.
-    let mut evaluate = |action: &LiveAction, work: &mut dyn SolverWork|
-        -> Result<(f64, f64, Option<kernel::CommandForecast>)>
+    let longest = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
+    if !(remaining - longest >= 0.0) {
+        return Err("Unknown: live review outlasts the operating horizon".into());
+    }
+    // V(q', t − τ) carries Funding settled after the review; the rows hold
+    // no inventory at a settlement inside them.
+    if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
+        && cash.earliest_remaining_seconds >= remaining - longest)
     {
-        let mut forecast = kernel::CommandForecast::default();
-        let state = match &action.command {
-            None => review.waiting_state(lots, Interval::point(waiting_capital), disposal.clone(), Some(constraints), work)?,
-            Some(command) => {
-                let gross = action.orders.iter().chain(command.requested.iter())
-                    .try_fold(lots.unsigned_abs(), |gross, order| gross.checked_add(order.remaining_lots.unsigned_abs()))
-                    .ok_or("live capital quantity overflow")?;
-                let price = action.orders.iter().chain(command.requested.iter()).map(|order| order.price_ticks).max().unwrap_or(0);
-                let input = KernelInput {
-                    orders: action.orders.clone(),
-                    requests: action.requests,
-                    capital_money: kernel::gross_capital_money(inputs.contract, inputs.mark_domain_ticks, price, gross)?,
-                    ..probe.clone()
-                };
-                super::inventory::with_point_scan(|| kernel::command_inventory_state(
-                    &input, &mut review, command, continuation, source_remaining, None, fee_rounding_scale,
-                    &lattice, disposal.clone(), Some(constraints), work, inputs.contract, Some(values),
-                    Some(&mut forecast),
-                ))?
+        return Err("Unknown: live review overlaps a Funding settlement".into());
+    }
+    let (serving, queue_seconds) = match queue_law {
+        Some(law) if law.market_parameters_sha256 == review.market_parameters_sha256() => {
+            let mut serving: [Vec<kernel::QueueServiceRow>; 2] = [Vec::new(), Vec::new()];
+            for row in &law.rows {
+                serving[usize::from(-row.aggressor > 0)].push(*row);
             }
+            (Some(serving), law.expected_seconds)
+        }
+        _ => (None, 0.0),
+    };
+    let share = model.execution.service_fraction_point;
+    let resting: Vec<&OrderBelief> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
+    let resting_lots: i64 = resting.iter().map(|order| order.remaining_lots).sum();
+    // The inventories any action can reach through the step and the
+    // remainder's next review: every order and the largest new quantity.
+    let reach = model.support.maximum_order_lots.saturating_mul(2).saturating_add(resting_lots);
+    let window = lots.saturating_sub(reach).max(*lattice.start())..=lots.saturating_add(reach).min(*lattice.end());
+    let earliest = (remaining - longest - queue_seconds).max(0.0);
+    let strip = values.point_strip(window, earliest, remaining, constraints, work)?;
+    // Without the published queue service law no order remainder has a
+    // value: never treat it as worthless.
+    let serving = serving.ok_or("Unknown: no published queue service law values order remainders")?;
+    let scan = LiveScan {
+        review: &review,
+        rows,
+        serving,
+        queue_seconds,
+        values: strip,
+        latency: model.execution.confirmation_latency.as_ref(),
+        rejection: kernel::point_post_rejection(&model.execution),
+        contract: inputs.contract,
+        touch: inputs.touch.clone(),
+        inventory: lots,
+        money_per_lot_tick: inputs.money_per_lot_tick,
+        maker_fee_rate: inputs.maker_fee_rate,
+        risk_weight: constraints.running_risk,
+        request_weight: constraints.resources[super::reward::REQUESTS],
+        capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
+        remaining,
+        tails: Default::default(),
+        capital: Default::default(),
+    };
+    let expected_seconds: f64 = scan.rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
+    // The resting orders at their real queue positions (`queue_ahead_lots`,
+    // capped by the running same-level bound).
+    let mut orders = Vec::with_capacity(resting.len());
+    for order in &resting {
+        let level = order.same_level_ahead_lots.map(|lots| lots.max(0) as f64);
+        let ahead = match (order.queue_ahead_lots, level) {
+            (Some(ahead), Some(level)) => Interval::new(ahead.lower.clamp(0.0, level), ahead.upper.clamp(0.0, level))?,
+            (Some(ahead), None) => ahead,
+            (None, Some(level)) => Interval::new(0.0, level)?,
+            (None, None) => return Err("Unknown: resting order has no queue position".into()),
         };
-        let law = state.point_review_law(constraints, &index)?;
-        let successor_remaining = remaining - law.seconds;
-        if !(successor_remaining >= 0.0) {
-            return Err("Unknown: live review outlasts the operating horizon".into());
-        }
-        // V(q', t − τ) carries Funding settled after the review; the point
-        // law has no inventory at a settlement inside it (as for the frozen
-        // continuation's original review).
-        if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
-            && cash.earliest_remaining_seconds >= successor_remaining)
-        {
-            return Err("Unknown: live review overlaps a Funding settlement".into());
-        }
-        let mut q = law.reward;
-        for &(target, probability) in &law.successors {
-            work.charge(1)?;
-            q += probability * values.point_score(values.lots()[target], successor_remaining, constraints)?;
-        }
-        if !q.is_finite() {
-            return Err("Unknown: live action value is not finite".into());
-        }
-        Ok((q, law.seconds, action.command.as_ref().map(|_| forecast)))
+        orders.push((*order, ScanOrder { side: order.side, price: order.price_ticks, queue: LiveScan::point_queue(share, ahead)? }));
+    }
+    let other_than = |order_id: u64| orders.iter().find(|(order, _)| order.order_id != order_id)
+        .map(|(order, scan)| (*scan, order.remaining_lots));
+    let entry_queue = |side: i8, price: i64| -> Result<f64> {
+        let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
+        let ahead = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)
+            .ok_or("Unknown: candidate price has no queue coverage")?;
+        LiveScan::point_queue(share, Interval::new(0.0, Interval::from_integer(i128::from(ahead)).upper)?)
     };
 
-    // Baseline: Keep what rests (one target, the other order concurrent), or Wait.
-    let baseline = match resting.split_first() {
-        None => LiveAction {
-            candidate: Candidate { label: "wait".into(), kind: CandidateKind::Keep, plan: Plan::default(), risk_increasing: false, requests: 0 },
-            command: None, orders: Vec::new(), requests: 0.0, desired: working.clone(),
-        },
-        Some((target, others)) => LiveAction {
-            candidate: Candidate { label: "keep".into(), kind: CandidateKind::Keep, plan: Plan::default(), risk_increasing: false, requests: 0 },
-            command: Some(CommandTransition { operation: CommandOperation::Post, previous: None, requested: Some(target.clone()), keep: true }),
-            orders: others.to_vec(), requests: 0.0, desired: working.clone(),
-        },
+    // Baseline: Keep what rests, or Wait.
+    let baseline = ScanAction {
+        target: orders.first().map(|(_, order)| (*order, Life::Resting)),
+        lots: orders.first().map_or(0..=0, |(order, _)| order.remaining_lots..=order.remaining_lots),
+        alternate: None,
+        concurrent: orders.get(1).map(|(order, scan)| (*scan, order.remaining_lots)),
+        requests: 0.0,
     };
-    let (keep_q, keep_seconds, keep_forecast) = evaluate(&baseline, work)?;
-    decision.evaluated[0].candidate.label = baseline.candidate.label.clone();
-    decision.evaluated[0].elapsed_seconds = Interval::point(keep_seconds);
-    // The baseline's own first prediction: what the kept order fills.
-    decision.evaluated[0].command_fill_forecast = keep_forecast.and_then(|forecast| forecast.point_moments());
-    let mut evaluated = 1usize;
-    let mut best: Option<(f64, f64, LiveAction, Option<kernel::CommandForecast>)> = None;
+    let keep_q = *scan.values(&baseline, work)?.first().ok_or("live baseline lacks a value")?;
+    decision.evaluated[0].candidate.label = if orders.is_empty() { "wait".into() } else { "keep".into() };
+    decision.evaluated[0].elapsed_seconds = Interval::point(expected_seconds);
+    decision.evaluated[0].command_fill_forecast = orders.first()
+        .map(|(order, _)| scan.forecast(&baseline, order.remaining_lots, work)).transpose()?;
+    let mut coverage = LiveScanCoverage { quantities_valued: 1, ..LiveScanCoverage::default() };
+    let mut positives: Vec<(f64, LiveCommand)> = Vec::new();
+    let mut best_q = keep_q;
     let mut slowest = std::time::Duration::ZERO;
-    let mut stopped = false;
-    // Value one candidate within the deadline; keep the best positive one.
-    // A candidate that cannot be formed at this cut is an omission.
-    let mut consider = |label: &str, action: Result<LiveAction>, decision: &mut Decision, work: &mut dyn SolverWork| -> Result<bool> {
-        let action = match action {
-            Ok(action) => action,
+    // Value one action over its quantity range within the deadline. A
+    // false return stops the scan: the deadline or the work budget ended it.
+    let mut value_action = |action: ScanAction, command: &dyn Fn(i64) -> Option<LiveCommand>,
+                            label: &str, decision: &mut Decision, coverage: &mut LiveScanCoverage,
+                            positives: &mut Vec<(f64, LiveCommand)>, best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
+        if work.time_left().is_some_and(|left| left <= slowest) {
+            coverage.prices_uncovered += 1;
+            return Ok(false);
+        }
+        let begun = std::time::Instant::now();
+        let result = scan.values(&action, work);
+        slowest = slowest.max(begun.elapsed());
+        match result {
+            Ok(values) => {
+                coverage.prices_valued += 1;
+                coverage.quantities_valued += values.len() as u64;
+                for (q, target_lots) in values.into_iter().zip(action.lots.clone()) {
+                    let Some(command) = command(target_lots) else { continue };
+                    *best_q = best_q.max(q);
+                    if q - keep_q > 0.0 {
+                        reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
+                        positives.push((q - keep_q, command));
+                    }
+                }
+                Ok(true)
+            }
             Err(reason) if solver_resource_exhausted(&reason) => {
-                stopped = true;
+                coverage.prices_uncovered += 1;
                 decision.omissions.push((label.into(), reason));
-                return Ok(false);
+                Ok(false)
             }
             Err(reason) => {
                 decision.omissions.push((label.into(), reason));
-                return Ok(true);
+                Ok(true)
             }
-        };
-        if stopped || work.time_left().is_some_and(|left| left <= slowest) {
-            stopped = true;
-            decision.omissions.push((action.candidate.label, "decision deadline".into()));
-            return Ok(false);
         }
-        let legal = check_reachable(&action.desired).and_then(|()| quote_legal(&action.candidate.plan, review_ns));
-        if let Err(reason) = legal {
-            decision.omissions.push((action.candidate.label, reason));
-            return Ok(true);
-        }
-        let begun = std::time::Instant::now();
-        let result = evaluate(&action, work);
-        slowest = slowest.max(begun.elapsed());
-        match result {
-            Ok((q, seconds, forecast)) => {
-                evaluated += 1;
-                let advantage = q - keep_q;
-                if advantage > 0.0 && best.as_ref().is_none_or(|(incumbent, ..)| advantage > *incumbent) {
-                    best = Some((advantage, seconds, action, forecast));
-                }
-            }
-            Err(reason) if solver_resource_exhausted(&reason) => {
-                stopped = true;
-                decision.omissions.push((action.candidate.label, reason));
-                return Ok(false);
-            }
-            Err(reason) => decision.omissions.push((action.candidate.label, reason)),
-        }
-        Ok(true)
     };
 
-    let command_id = inputs.next_command_id;
+    let mut open = true;
     // Cancel each resting order: the queue it holds is lost, the cancel
-    // races fills until the venue confirms it.
-    if inputs.cancel_allowed {
-        for order in &resting {
-            let key = order.key.clone();
-            let label = format!("cancel-{}", key.id);
-            reserve_live_candidate_storage(work, 1)?;
-            let action = (|| {
-                let candidate = Candidate {
-                    label: label.clone(), kind: CandidateKind::Cancel { order_id: key.id },
-                    plan: Plan { commands: vec![Command { id: command_id, after_ack: Vec::new(), action: Action::Cancel { key: key.clone() } }] },
-                    risk_increasing: false, requests: 1,
-                };
-                let desired = working.propose(inputs, &candidate)?;
-                Ok(LiveAction {
-                    candidate,
-                    command: Some(CommandTransition { operation: CommandOperation::Cancel, previous: Some(key.clone()), requested: None, keep: false }),
-                    orders: resting.clone(), requests: 1.0, desired,
-                })
-            })();
-            if !consider(&label, action, decision, work)? { break; }
+    // races fills until the venue applies it.
+    if inputs.cancel_allowed && inputs.request_headroom > 0 {
+        for (order, scan_order) in &orders {
+            let action = ScanAction {
+                target: Some((*scan_order, Life::Cancelling)),
+                lots: order.remaining_lots..=order.remaining_lots,
+                alternate: None, concurrent: other_than(order.order_id), requests: 1.0,
+            };
+            let order_id = order.order_id;
+            open = value_action(action, &|_| Some(LiveCommand::Cancel { order_id }), &format!("cancel-{order_id}"),
+                decision, &mut coverage, &mut positives, &mut best_q, work)?;
+            if !open { break; }
         }
     }
-
-    // Quote geometries, each side in the published policy's distance order.
-    let policy_legs = frozen_policy.current_quotes(lots, [inputs.touch.bid_ticks, inputs.touch.ask_ticks])
-        .map_or_else(Vec::new, |(legs, _)| legs);
-    let center = |side: i8| policy_legs.iter().find(|leg| leg.0 == side).map(|leg| (leg.1, leg.2));
+    // The reach of each side: a price neither at or inside the cut touch
+    // nor at or inside its own side's touch after any row is never served
+    // in the step or by its remainder's review.
+    let reach_bid = scan.rows.iter().map(|row| row.bid_after_ticks).fold(inputs.touch.bid_ticks, i64::min);
+    let reach_ask = scan.rows.iter().map(|row| row.ask_after_ticks).fold(inputs.touch.ask_ticks, i64::max);
+    let reaches = |side: i8, price: i64| if side > 0 { price >= reach_bid } else { price <= reach_ask };
+    // Posts on each empty side, the side that reduces inventory first. A
+    // post out of reach fills nothing and leaves a remainder of value at
+    // most −ν_c Δc τ̄ − ν_r ≤ 0 while spending a request: Q ≤ Q(Keep/Wait).
     let mut occupied = [false; 2];
-    for order in &resting {
+    for (order, _) in &orders {
         occupied[usize::from(order.side > 0)] = true;
     }
-    let mut posts = live_post_geometries(inputs, model, occupied, &center, work)?;
-    let mut amends: Vec<(&OrderBelief, OrderedGeometries)> = Vec::new();
-    for order in inputs.orders.iter().filter(|order| order.remaining_lots > 0) {
-        let own = center(order.side).or(Some((order.price_ticks, order.filled_lots + order.remaining_lots)));
-        amends.push((order, live_amend_geometries(inputs, model, order, own, work)?));
+    let (post_rows, _) = post_rows(inputs, model, occupied, work)?;
+    let first_side: i8 = if lots > 0 { -1 } else { 1 };
+    for side in [first_side, -first_side] {
+        if !open { break; }
+        let room = if side > 0 {
+            lattice.end().saturating_sub(inputs.reachable_inventory_lots[1])
+        } else {
+            inputs.reachable_inventory_lots[0].saturating_sub(*lattice.start())
+        };
+        // Nearest the opposite side first.
+        let mut side_rows: Vec<&PostRow> = post_rows.iter().filter(|row| row.side == side).collect();
+        if side > 0 { side_rows.reverse(); }
+        for row in side_rows {
+            if !open {
+                coverage.prices_uncovered += 1;
+                continue;
+            }
+            let maximum = row.max_lots.min(room);
+            if !reaches(side, row.price) || maximum < row.minimum {
+                coverage.prices_bounded += 1;
+                continue;
+            }
+            let queue = match entry_queue(side, row.price) {
+                Ok(queue) => queue,
+                Err(reason) => {
+                    decision.omissions.push((format!("post-{side}-{}", row.price), reason));
+                    continue;
+                }
+            };
+            let action = ScanAction {
+                target: Some((ScanOrder { side, price: row.price, queue }, Life::Posted)),
+                lots: row.minimum..=maximum,
+                alternate: None,
+                concurrent: orders.first().map(|(order, scan)| (*scan, order.remaining_lots)),
+                requests: 1.0,
+            };
+            let price = row.price;
+            let legal = |target_lots: i64| (row.certified || row.legal(inputs, target_lots).unwrap_or(false))
+                .then_some(LiveCommand::Post { side, price, lots: target_lots });
+            open = value_action(action, &legal, &format!("post-{side}-{price}"),
+                decision, &mut coverage, &mut positives, &mut best_q, work)?;
+        }
     }
-    // A pair sends the leg that reduces inventory first (at flat, the
-    // policy's side when it posts one leg, else the bid); the other follows
-    // at the next decision. Single posts are searched in the same side order.
-    let first_side: i8 = if lots > 0 { -1 } else if lots < 0 { 1 } else { match policy_legs.as_slice() { [(side, ..)] => *side, _ => 1 } };
-    let new_key = |offset: u64| -> Result<OrderKey> {
-        Ok(OrderKey { id: inputs.next_order_id.checked_add(offset).ok_or("order identity overflow")?, generation: 0 })
-    };
-    let post_action = |side: i8, price: i64, quote_lots: i64, work: &mut dyn SolverWork| -> Result<LiveAction> {
-        reserve_live_candidate_storage(work, 1)?;
-        let candidate = post_candidate(side, price, quote_lots, inputs.next_order_id, command_id);
-        let desired = working.propose(inputs, &candidate)?;
-        Ok(LiveAction {
-            command: Some(CommandTransition {
-                operation: CommandOperation::Post, previous: None, keep: false,
-                requested: Some(entry_order(inputs, new_key(0)?, side, price, quote_lots)?),
-            }),
-            candidate, orders: resting.clone(), requests: 1.0, desired,
-        })
-    };
-    let pairs = !occupied[0] && !occupied[1]
-        && posts[0].get(0, inputs, work)?.is_some() && posts[1].get(0, inputs, work)?.is_some();
-    // Every rank below the last one holds a geometry (a pair at rank r + 1
-    // has one at rank r), so the search ends at the first empty rank.
-    'levels: for rank in 0.. {
-        let mut present = false;
-        // The leg that reduces inventory first, as for pairs.
-        for side in [first_side, -first_side] {
-            let index = usize::from(side > 0);
-            if let Some((price, quote_lots)) = posts[index].get(rank, inputs, work)? {
-                present = true;
-                let action = post_action(side, price, quote_lots, work);
-                if !consider(&format!("post-{side}-{price}-{quote_lots}"), action, decision, work)? { break 'levels; }
+    // Amendments of each resting order. The new generation joins the back
+    // of its level (the venue requeues every Modify). Out of reach it fills
+    // nothing and its remainder is worth at most −ν_c Δc τ̄ − ν_r ≤ 0, so its
+    // value is at most that of the in-flight old generation alone, with the
+    // same request: when that bound does not exceed the best value already
+    // found, no such amendment can win.
+    for (order, scan_order) in &orders {
+        let capacity = if order.side > 0 { inputs.bid_lots } else { inputs.ask_lots };
+        let passive = passive_price_ticks(inputs, order.side);
+        let (true, Some(_), Some(covered), true) = (inputs.amend_allowed, capacity, covered_price_ticks(inputs, order.side, &passive), inputs.request_headroom > 0)
+        else { continue };
+        let concurrent = other_than(order.order_id);
+        let bound = scan.values(&ScanAction {
+            target: None, lots: 0..=0, alternate: Some((*scan_order, order.remaining_lots)), concurrent, requests: 1.0,
+        }, work).ok().and_then(|values| values.first().copied());
+        let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
+        let maximum_total = model.support.maximum_order_lots.min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
+        let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
+        // Extra exposure the amendment may add, within the lattice.
+        let room = if order.side > 0 {
+            lattice.end().saturating_sub(inputs.reachable_inventory_lots[1])
+        } else {
+            inputs.reachable_inventory_lots[0].saturating_sub(*lattice.start())
+        };
+        let maximum_total = maximum_total.min(total.saturating_add(room));
+        let mut prices: Vec<i64> = covered.collect();
+        if order.side > 0 { prices.reverse(); }
+        for price in prices {
+            if !open {
+                coverage.prices_uncovered += 1;
+                continue;
             }
+            work.charge(1)?;
+            if !reaches(order.side, price) && bound.is_some_and(|bound| bound <= best_q) {
+                coverage.prices_bounded += 1;
+                continue;
+            }
+            let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
+            let minimum = inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total);
+            if maximum_total < minimum { continue; }
+            let queue = match entry_queue(order.side, price) {
+                Ok(queue) => queue,
+                Err(_) => continue,
+            };
+            let action = ScanAction {
+                target: Some((ScanOrder { side: order.side, price, queue }, Life::Amended)),
+                lots: minimum - order.filled_lots..=maximum_total - order.filled_lots,
+                alternate: Some((*scan_order, order.remaining_lots)),
+                concurrent,
+                requests: 1.0,
+            };
+            let (order_id, filled, unchanged) = (order.order_id, order.filled_lots, (price == order.price_ticks).then_some(total));
+            let legal = |remaining: i64| {
+                let total_lots = remaining + filled;
+                let atoms = total_lots.checked_mul(inputs.lot_atoms)?;
+                (unchanged != Some(total_lots) && inputs.contract.limits.check(price_atoms, atoms, false).is_ok())
+                    .then_some(LiveCommand::Amend { order_id, price, total_lots })
+            };
+            open = value_action(action, &legal, &format!("amend-{order_id}-{price}"),
+                decision, &mut coverage, &mut positives, &mut best_q, work)?;
         }
-        for (order, geometries) in &mut amends {
-            let Some((price, total_lots)) = geometries.get(rank, inputs, work)? else { continue };
-            present = true;
-            let key = OrderKey { id: order.order_id, generation: order.generation };
-            let label = format!("amend-{}-{price}-{total_lots}", key.id);
-            reserve_live_candidate_storage(work, 1)?;
-            let action = (|| {
+    }
+
+    // The winner: the largest positive advantage among commands that are
+    // legal to send now, in descending advantage.
+    work.charge(positives.len().saturating_mul(usize::BITS as usize))?;
+    positives.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let command_id = inputs.next_command_id;
+    let mut chosen = None;
+    for (advantage, command) in positives {
+        let candidate = match command {
+            LiveCommand::Cancel { order_id } => {
+                let key = orders.iter().find(|(order, _)| order.order_id == order_id)
+                    .map(|(order, _)| OrderKey { id: order.order_id, generation: order.generation })
+                    .ok_or("cancelled order left the cut")?;
+                Candidate {
+                    label: format!("cancel-{order_id}"), kind: CandidateKind::Cancel { order_id },
+                    plan: Plan { commands: vec![Command { id: command_id, after_ack: Vec::new(), action: Action::Cancel { key } }] },
+                    risk_increasing: false, requests: 1,
+                }
+            }
+            LiveCommand::Post { side, price, lots: quote_lots } => {
+                reserve_live_candidate_storage(work, 1)?;
+                post_candidate(side, price, quote_lots, inputs.next_order_id, command_id)
+            }
+            LiveCommand::Amend { order_id, price, total_lots } => {
+                let (order, _) = orders.iter().find(|(order, _)| order.order_id == order_id)
+                    .ok_or("amended order left the cut")?;
+                let key = OrderKey { id: order.order_id, generation: order.generation };
                 let new_generation = key.generation.checked_add(1).ok_or("order generation overflow")?;
-                let candidate = Candidate {
-                    label: label.clone(),
-                    kind: CandidateKind::Amend { order_id: key.id, price_ticks: price, total_lots },
+                Candidate {
+                    label: format!("amend-{order_id}-{price}-{total_lots}"),
+                    kind: CandidateKind::Amend { order_id, price_ticks: price, total_lots },
                     plan: Plan { commands: vec![Command { id: command_id, after_ack: Vec::new(),
-                        action: Action::Amend { key: key.clone(), new_generation, price, total_lots } }] },
+                        action: Action::Amend { key, new_generation, price, total_lots } }] },
                     risk_increasing: true, requests: 1,
-                };
-                let desired = working.propose(inputs, &candidate)?;
-                let command = command_transition_with_depth(inputs, &candidate, &mut None)?;
-                Ok(LiveAction { candidate, command: Some(command), orders: resting.clone(), requests: 1.0, desired })
-            })();
-            if !consider(&label, action, decision, work)? { break 'levels; }
-        }
-        if pairs {
-            // Two-sided pairs (bid i, ask j) with i + j = rank: both legs valued
-            // jointly, the first as the command, the second resting beside it.
-            for bid in 0..=rank {
-                let ask = rank - bid;
-                let (Some((bid_price, bid_lots)), Some((ask_price, ask_lots))) =
-                    (posts[1].get(bid, inputs, work)?, posts[0].get(ask, inputs, work)?) else { continue };
-                present = true;
-                let ((side, price, quote_lots), (other_side, other_price, other_lots)) = if first_side > 0 {
-                    ((1, bid_price, bid_lots), (-1, ask_price, ask_lots))
-                } else {
-                    ((-1, ask_price, ask_lots), (1, bid_price, bid_lots))
-                };
-                let label = format!("pair-{bid_price}x{bid_lots}-{ask_price}x{ask_lots}");
-                let action = post_action(side, price, quote_lots, work).and_then(|mut action| {
-                    let second = post_candidate(other_side, other_price, other_lots, new_key(1)?.id,
-                        command_id.checked_add(1).ok_or("command identity overflow")?);
-                    check_reachable(&action.desired.propose(inputs, &second)?)?;
-                    action.candidate.label = label.clone();
-                    action.orders.push(entry_order(inputs, new_key(1)?, other_side, other_price, other_lots)?);
-                    action.requests = 2.0;
-                    Ok(action)
-                });
-                if !consider(&label, action, decision, work)? { break 'levels; }
+                }
             }
+        };
+        let label = candidate.label.clone();
+        let legal = working.propose(inputs, &candidate).and_then(|desired| {
+            check_reachable(&desired)?;
+            quote_legal(&candidate.plan, review_ns)?;
+            if desired.plan_from(working, inputs, command_id)? != candidate.plan {
+                return Err("live command differs from its desired transition".into());
+            }
+            Ok(desired)
+        });
+        match legal {
+            Ok(desired) => {
+                chosen = Some((advantage, command, candidate, desired));
+                break;
+            }
+            Err(reason) => decision.omissions.push((label, reason)),
         }
-        if !present { break; }
     }
     let omitted = decision.omissions.len();
+    coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
-    let Some((advantage, seconds, action, forecast)) = best else {
-        decision.evaluated_count = Some(evaluated);
+    decision.evaluated_count = Some(usize::try_from(coverage.quantities_valued).unwrap_or(usize::MAX));
+    decision.live_scan = Some(coverage);
+    let Some((advantage, command, candidate, desired)) = chosen else {
         static LAST_WAIT_LOG_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if inputs.now_ns.saturating_sub(LAST_WAIT_LOG_NS.load(std::sync::atomic::Ordering::Relaxed)) < 10_000_000_000 {
-            return Ok(());
+        if inputs.now_ns.saturating_sub(LAST_WAIT_LOG_NS.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000 {
+            LAST_WAIT_LOG_NS.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("live scoring: {} Q {keep_q:.6} best, {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
+                decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
+                coverage.prices_uncovered, coverage.quantities_valued);
         }
-        LAST_WAIT_LOG_NS.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("live scoring: {} Q {keep_q:.6} tau {keep_seconds:.3}s best, {evaluated} valued, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
-            baseline.candidate.label);
         return Ok(());
     };
-    if action.desired.plan_from(working, inputs, command_id)? != action.candidate.plan {
-        return Err("live command differs from its desired transition".into());
-    }
-    eprintln!("live scoring: {} advantage {advantage:.6} over {} (Q {keep_q:.6}), tau {seconds:.3}s, {evaluated} valued, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
-        action.candidate.label, baseline.candidate.label);
+    // The winner's first prediction, from the law that valued it.
+    let forecast = match command {
+        LiveCommand::Cancel { order_id } => orders.iter().find(|(order, _)| order.order_id == order_id)
+            .map(|(order, scan_order)| scan.forecast(&ScanAction {
+                target: Some((*scan_order, Life::Cancelling)), lots: order.remaining_lots..=order.remaining_lots,
+                alternate: None, concurrent: None, requests: 1.0,
+            }, order.remaining_lots, work)).transpose()?,
+        LiveCommand::Post { side, price, lots: quote_lots } => Some(scan.forecast(&ScanAction {
+            target: Some((ScanOrder { side, price, queue: entry_queue(side, price)? }, Life::Posted)),
+            lots: quote_lots..=quote_lots, alternate: None, concurrent: None, requests: 1.0,
+        }, quote_lots, work)?),
+        LiveCommand::Amend { order_id, price, total_lots } => orders.iter().find(|(order, _)| order.order_id == order_id)
+            .map(|(order, scan_order)| -> Result<FillMoments> {
+                let remaining = total_lots - order.filled_lots;
+                scan.forecast(&ScanAction {
+                    target: Some((ScanOrder { side: order.side, price, queue: entry_queue(order.side, price)? }, Life::Amended)),
+                    lots: remaining..=remaining, alternate: Some((*scan_order, order.remaining_lots)),
+                    concurrent: None, requests: 1.0,
+                }, remaining, work)
+            }).transpose()?,
+    };
+    eprintln!("live scoring: {} advantage {advantage:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
+        candidate.label, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
+        coverage.prices_uncovered, coverage.quantities_valued);
     decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
-    decision.evaluated_count = Some(evaluated);
     decision.choice = Choice::Candidate(decision.evaluated.len());
     decision.evaluated.push(Evaluated {
-        candidate: action.candidate,
+        candidate,
         value: None,
         score: Interval::point(advantage),
-        elapsed_seconds: Interval::point(seconds),
-        rows: 0,
-        // The first prediction of the winner, from the law that valued it.
-        command_fill_forecast: forecast.and_then(|forecast| forecast.point_moments()),
+        elapsed_seconds: Interval::point(expected_seconds),
+        rows: scan.rows.len(),
+        command_fill_forecast: forecast,
         inventory_jump_advantage_per_second: None,
         decision_center_per_second: None,
         reference_fifo_value: None,
     });
-    decision.desired_state = Some(action.desired);
+    decision.desired_state = Some(desired);
     Ok(())
 }

@@ -1247,28 +1247,6 @@ impl FrozenInventoryPolicy {
         self.rows.iter().map(|row| (row.lots, row.action))
     }
 
-    /// The policy's quote legs (side, price ticks, lots) at `lots`, each
-    /// re-anchored to the current touch at the same distance from its own
-    /// side's touch as at the solve cut, with the action's SMDP advantage per
-    /// second. None for Wait or without a solve touch.
-    pub(crate) fn current_quotes(&self, lots: i64, touch_ticks: [i64; 2]) -> Option<(Vec<(i8, i64, i64)>, f64)> {
-        let solved = self.touch_ticks?;
-        let row = self.rows.iter().find(|row| row.lots == lots)?;
-        let shift = |side: i8, price_ticks: i64| if side > 0 {
-            touch_ticks[0] - (solved[0] - price_ticks)
-        } else {
-            touch_ticks[1] + (price_ticks - solved[1])
-        };
-        let legs = match row.action {
-            FrozenInventoryAction::Wait => return None,
-            FrozenInventoryAction::Post { side, price_ticks, lots } => vec![(side, shift(side, price_ticks), lots)],
-            FrozenInventoryAction::Pair { bid_price_ticks, bid_lots, ask_price_ticks, ask_lots } => vec![
-                (1, shift(1, bid_price_ticks), bid_lots), (-1, shift(-1, ask_price_ticks), ask_lots),
-            ],
-        };
-        Some((legs, row.improvement_per_second))
-    }
-
     pub(crate) fn validate(&self, lattice: &[i64]) -> Result<()> {
         if self.rows.is_empty() || self.rows.len() != lattice.len() {
             return Err("frozen policy does not cover the inventory lattice".into());
@@ -2256,35 +2234,66 @@ thread_local! {
     static POINT_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `scan` under the point scan: candidates keep only what their point
-/// review law reads. The live decision scores its candidates this way.
-pub(crate) fn with_point_scan<T>(scan: impl FnOnce() -> T) -> T {
-    let previous = POINT_SCAN.with(|flag| flag.replace(true));
-    let result = scan();
-    POINT_SCAN.with(|flag| flag.set(previous));
-    result
-}
-
 impl InventoryValues {
-    /// Point value score of inventory `lots` with `remaining` seconds left
-    /// (#407 K6/K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. The finite-horizon
-    /// publication adds a Funding node's cash before publishing that node,
-    /// so the band above it already carries it; inside a band the values are
-    /// affine in t and linear interpolation between its two ends is exact.
-    pub(crate) fn point_score(&self, lots: i64, remaining: f64, constraints: &OperatingConstraints) -> Result<f64> {
-        let (state, _) = self.covered_indices((lots, lots))?;
-        if !(remaining.is_finite() && (0.0..=self.horizon).contains(&remaining)) {
+    /// The point value scores of the inventories `lots` at the nodes that
+    /// cover remaining times in [earliest, latest], computed once per
+    /// decision (#407 K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. The
+    /// finite-horizon publication adds a Funding node's cash before
+    /// publishing that node, so the band above it already carries it.
+    pub(crate) fn point_strip(
+        &self, lots: std::ops::RangeInclusive<i64>, earliest: f64, latest: f64,
+        constraints: &OperatingConstraints, work: &mut dyn SolverWork,
+    ) -> Result<PointValueStrip> {
+        if !(earliest.is_finite() && latest.is_finite() && 0.0 <= earliest && earliest <= latest && latest <= self.horizon) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
-        let score = |node: usize| -> Result<f64> { Ok(constraints.score(&self.points[node][state])?.midpoint()) };
+        let (start, end) = self.covered_indices((*lots.start(), *lots.end()))?;
+        let first = self.nodes.partition_point(|&time| time <= earliest).saturating_sub(1);
+        let last = self.nodes.partition_point(|&time| time < latest).min(self.nodes.len() - 1);
+        let width = end - start + 1;
+        let count = (last - first + 1).saturating_mul(width);
+        work.charge(count)?;
+        reserve_solver_items::<f64>(work, count)?;
+        let mut scores = Vec::with_capacity(count);
+        for node in first..=last {
+            for state in start..=end {
+                scores.push(constraints.score(&self.points[node][state])?.midpoint());
+            }
+        }
+        Ok(PointValueStrip {
+            first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
+        })
+    }
+}
+
+/// Point value scores of a window of inventories at the nodes that cover a
+/// window of remaining times (`InventoryValues::point_strip`). Inside a band
+/// the values are affine in t, so linear interpolation between its two ends
+/// is exact.
+pub(crate) struct PointValueStrip {
+    first_lots: i64,
+    width: usize,
+    nodes: Vec<f64>,
+    scores: Vec<f64>,
+}
+
+impl PointValueStrip {
+    pub(crate) fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
+        let state = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+            .filter(|&state| state < self.width)
+            .ok_or("Unknown: inventory outside the decision's value window")?;
+        let (&low, &high) = (self.nodes.first().ok_or("empty value strip")?, self.nodes.last().ok_or("empty value strip")?);
+        if !(low <= remaining && remaining <= high) {
+            return Err("Unknown: remaining time outside the decision's value window".into());
+        }
+        let score = |node: usize| self.scores[node * self.width + state];
         let node = self.nodes.partition_point(|&time| time <= remaining);
         if self.nodes[node - 1] == remaining {
-            return score(node - 1);
+            return Ok(score(node - 1));
         }
-        let (low, high) = (self.nodes[node - 1], self.nodes[node]);
-        let left = score(node - 1)?;
-        let weight = (remaining - low) / (high - low);
-        Ok(left + weight * (score(node)? - left))
+        let (left_time, right_time) = (self.nodes[node - 1], self.nodes[node]);
+        let left = score(node - 1);
+        Ok(left + (remaining - left_time) / (right_time - left_time) * (score(node) - left))
     }
 }
 
