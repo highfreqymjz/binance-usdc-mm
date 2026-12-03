@@ -844,14 +844,18 @@ impl CommandCalibration {
     /// limit at the next kept point less the held value), plus, carried by
     /// the base law's weight 1/(1 + N), the local delay sketch's gap ε_l/2
     /// and, for R, the base law's query rounds not unrolled (their mass is
-    /// below one grid step). Empty without a base law.
-    fn clock(&self, operation: usize) -> AnswerClock {
+    /// below one grid step). Empty without a base law. Every atom buffer
+    /// (local delay × channel round trip, per pass, and the own answers) is
+    /// charged to the solver's memory before it is built
+    /// (`resource_pressure::check_solver_memory`): a law the host cannot
+    /// hold is not formed, and the model in force stays.
+    fn clock(&self, operation: usize) -> Result<AnswerClock> {
         let empty = || AnswerClock { resolved: Vec::new(), direct: Vec::new(), discretization: [0.0; 2], step: 1.0 };
         let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
-            return empty();
+            return Ok(empty());
         };
         if self.channel.is_empty() {
-            return empty();
+            return Ok(empty());
         }
         let ratio = Self::ratio(&self.hazard[operation]);
         let own = &self.own[operation];
@@ -872,6 +876,10 @@ impl CommandCalibration {
         let channel: Vec<f64> = self.channel.seconds.iter().copied().filter(|seconds| *seconds <= timeout).collect();
         let total = channel.len() as f64 + 1.0;
         let survival = |index: usize, ratio: f64| ((total - index as f64) / total).powf(ratio);
+        // One pass of local delays × channel round trips, in `direct` and
+        // `resolved` both for the first pass, in `resolved` alone after.
+        let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<(f64, f64)>());
+        crate::model_lifecycle::resource_pressure::check_solver_memory(pass.saturating_mul(2))?;
         let mut direct: Vec<(f64, f64)> = Vec::new();
         let mut resolved: Vec<(f64, f64)> = Vec::new();
         for (delay, share) in &local {
@@ -888,6 +896,7 @@ impl CommandCalibration {
         let mut remaining = survival(channel.len(), ratio);
         let mut round = 1.0;
         while remaining * base_weight > step && channel.len() > 0 {
+            crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
             for (delay, share) in &local {
                 for (index, seconds) in channel.iter().enumerate() {
                     let mass = remaining * (survival(index, 1.0) - survival(index + 1, 1.0)) * base_weight * share;
@@ -900,6 +909,9 @@ impl CommandCalibration {
         if channel.is_empty() {
             remaining = 1.0;
         }
+        crate::model_lifecycle::resource_pressure::check_solver_memory(
+            own.len().saturating_mul(2).saturating_mul(std::mem::size_of::<(f64, f64)>()),
+        )?;
         for answer in own {
             let mass = weight(answer) * base_weight;
             if let Some(seconds) = answer.direct.filter(|seconds| seconds.is_finite()) {
@@ -912,7 +924,7 @@ impl CommandCalibration {
         let local_gap = if self.local.is_empty() { 0.0 } else { ClockSketch::band(self.local.total) / 2.0 };
         let (resolved, resolved_thinning) = thin(resolved, step);
         let (direct, direct_thinning) = thin(direct, step);
-        AnswerClock {
+        Ok(AnswerClock {
             resolved,
             direct,
             discretization: [
@@ -920,11 +932,16 @@ impl CommandCalibration {
                 (direct_thinning + base_weight * local_gap).clamp(0.0, 1.0),
             ],
             step,
-        }
+        })
     }
 
-    /// The command law of these statistics.
+    /// The command law of these statistics, its buffers charged to the
+    /// solver's memory as one reservation (`clock`, `resend_law`).
     pub(super) fn law(&self) -> Result<ConfirmationLatencyLaw> {
+        crate::model_lifecycle::resource_pressure::with_solver_memory(|| self.law_reserved())
+    }
+
+    fn law_reserved(&self) -> Result<ConfirmationLatencyLaw> {
         let mut law = ConfirmationLatencyLaw {
             request_timeout_seconds: self.request_timeout_ns.map(|ns| ns as f64 / 1e9),
             ..ConfirmationLatencyLaw::default()
@@ -934,7 +951,7 @@ impl CommandCalibration {
                 .collect()
         };
         for operation in 0..3 {
-            let clock = self.clock(operation);
+            let clock = self.clock(operation)?;
             let (rejection, termination) = self.shares(operation);
             let known = rejection.zip(termination);
             if let Some((rejection, termination)) = known {
@@ -948,9 +965,8 @@ impl CommandCalibration {
             law.discretization[operation] = clock.discretization[0];
             law.direct_discretization[operation] = clock.discretization[1];
             if operation == 1 && let Some((refused, _)) = known && !clock.resolved.is_empty() {
-                let (gone, error) = crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
-                    resend_law(&clock.resolved, clock.discretization[0], 1.0 - refused, refused, clock.step)
-                });
+                let (gone, error) =
+                    resend_law(&clock.resolved, clock.discretization[0], 1.0 - refused, refused, clock.step);
                 law.cancel_gone = Some(gone);
                 law.discretization[1] = law.discretization[1].max(error);
             }

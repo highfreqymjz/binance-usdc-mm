@@ -128,7 +128,8 @@ pub enum PostRejectionBound {
     /// cut is crossed only after a public book event, so the share is at
     /// most the probability that the Post is still unanswered when the
     /// cut's row ends (its first public event, or the review horizon):
-    /// Σ_r π_r (1 − F(a_r)), a_r the lower end of row r's time support.
+    /// Σ_r min(π_r, 1 − F(a_r)), for exhaustive rows, where a_r is the
+    /// lower end of row r's time support.
     /// A structural hypothesis, not an observation of own commands, tested
     /// on every real rejection (`PostRejectionTest`); refuted, it is not
     /// used again.
@@ -172,16 +173,18 @@ pub struct PostRejectionSupport {
 /// The rejection share of a Post sent at the cut (`age` = 0) over the
 /// rows of the cut's review, each `(π_r, a_r)`: its probability and the
 /// lower end of its time support, seconds. The point law when the
-/// matured own Posts give one; otherwise [0, Σ_r π_r (1 − F(a_r))] under
+/// matured own Posts give one; otherwise [0, Σ_r min(π_r, 1 − F(a_r))]
+/// for exhaustive rows under
 /// `BookEventBeforeAnswer` while `test` has not refuted it and the Post
 /// answer law has a point at every a_r; otherwise [0, 1].
 ///
 /// Every row counts, the one without an event by the review horizon too
 /// (an event may still precede an answer later than the horizon). The
-/// row's event lies in its time support [a, b] and 1 − F is
-/// nonincreasing, so 1 − F(a) bounds the row from above whatever the law
-/// of the time inside it; the point time could understate the bound
-/// (1 − F convex). F is the Post's settlement clock whatever the outcome
+/// row's event cannot occur before its lower time a. Its joint unanswered
+/// mass is bounded by both the row mass and the marginal unanswered mass
+/// at a. This does not assume independence between the row and the
+/// command clock (#662). Omitted row mass contributes in full. F is the
+/// Post's settlement clock whatever the outcome
 /// (`ConfirmationLatencyLaw::answered_point`, #409 M4): a Post answered,
 /// accepted or rejected, before the row's event is not rejected by that
 /// event, and the clock has a point from the channel's base law before
@@ -194,10 +197,20 @@ pub fn post_rejection_support(
         return PostRejectionSupport { share: Interval { lower: share, upper: share }, bound: None };
     }
     let before_answer = execution.confirmation_latency.as_ref().filter(|_| test.refuted.is_none()).and_then(|law| {
-        rows.into_iter()
-            .map(|(probability, lower)| law.answered_point(CommandOperation::Post, lower)
-                .map(|answered| probability * (1.0 - answered)))
-            .sum::<Option<f64>>()
+        let mut row_mass = 0.0;
+        let mut upper = 0.0;
+        let mut row_count = 0;
+        for (probability, lower) in rows {
+            let answered = law.answered_point(CommandOperation::Post, lower)?;
+            if !(0.0..=1.0).contains(&probability) || !(0.0..=1.0).contains(&answered) {
+                return None;
+            }
+            row_mass += probability;
+            upper += probability.min(1.0 - answered);
+            row_count += 1;
+        }
+        (row_mass > 0.0 && row_mass <= 1.0 + row_count as f64 * f64::EPSILON)
+            .then_some(upper + (1.0 - row_mass).max(0.0))
     });
     match before_answer {
         Some(mass) if mass.is_finite() => PostRejectionSupport {
@@ -208,6 +221,88 @@ pub fn post_rejection_support(
             share: Interval { lower: 0.0, upper: 1.0 },
             bound: Some(PostRejectionBound::VenueRule),
         },
+    }
+}
+
+#[cfg(test)]
+mod rejection_support_tests {
+    use super::*;
+    use crate::control::model::{
+        CalibrationInformation, ConfirmationLatencyPoint, ExecutionEvidence, FillPriceResidualLaw, Watermark,
+    };
+
+    /// Cold start: no own Post has matured, so the outcome shares are
+    /// Unknown and `operations` is empty; only the settlement clock
+    /// `answered` (the channel's base law) has points.
+    fn cold_start_execution() -> ExecutionLaw {
+        let information = CalibrationInformation {
+            prior_information: 1.0,
+            prior_vector: 0.0,
+            information: 0.0,
+            vector: 0.0,
+            forgetting_per_second: 0.0,
+            labels: 0,
+        };
+        ExecutionLaw {
+            queue_removal: None,
+            fill_price_residual: FillPriceResidualLaw { ticks: [0.0; 2], information: [information; 2] },
+            confirmation_latency: Some(ConfirmationLatencyLaw {
+                answered: [
+                    vec![
+                        ConfirmationLatencyPoint { seconds: 0.5, point: 0.5 },
+                        ConfirmationLatencyPoint { seconds: 1.5, point: 1.0 },
+                    ],
+                    Vec::new(),
+                    Vec::new(),
+                ],
+                ..ConfirmationLatencyLaw::default()
+            }),
+            evidence: ExecutionEvidence {
+                attempts: 0,
+                fills: 0,
+                partial_fills: 0,
+                cancels: 0,
+                rejections: 0,
+                exposure_seconds: 0.0,
+                touch_shifts: [0; 2],
+                touch_shift_up: [0; 2],
+                touch_exposure_seconds: 0.0,
+                tracked_orders: 0,
+                through: Watermark { sequence: 0, chain_sha256: String::new() },
+            },
+        }
+    }
+
+    #[test]
+    fn cold_start_bounds_correlated_rows_on_the_settlement_clock() {
+        let execution = cold_start_execution();
+        let latency = execution.confirmation_latency.as_ref().unwrap();
+        assert!(latency.operations[0].is_empty());
+        assert_eq!(latency.confirmed_point(CommandOperation::Post, 1.0), None);
+        assert_eq!(latency.answered_point(CommandOperation::Post, 1.0), Some(0.5));
+        // The early row (ends no earlier than 1 s) can carry every 1.5 s
+        // answer and the late row (2 s) every 0.5 s answer: half the mass is
+        // unanswered at its row's end. The product of marginals gives 0.25.
+        let support = post_rejection_support(
+            &execution, [(0.5, 1.0), (0.5, 2.0)], &PostRejectionTest::default(),
+        );
+        assert_eq!(support.share, Interval { lower: 0.0, upper: 0.5 });
+        assert_eq!(support.bound, Some(PostRejectionBound::BookEventBeforeAnswer));
+    }
+
+    #[test]
+    fn cold_start_accounts_for_missing_or_invalid_row_mass() {
+        let execution = cold_start_execution();
+        let test = PostRejectionTest::default();
+        assert_eq!(post_rejection_support(&execution, [(0.5, 2.0)], &test).share.upper, 0.5);
+        for support in [
+            post_rejection_support(&execution, [], &test),
+            post_rejection_support(&execution, [(0.7, 2.0), (0.7, 2.0)], &test),
+            post_rejection_support(&execution, [(-0.1, 2.0), (1.0, 2.0)], &test),
+        ] {
+            assert_eq!(support.share, Interval { lower: 0.0, upper: 1.0 });
+            assert_eq!(support.bound, Some(PostRejectionBound::VenueRule));
+        }
     }
 }
 
