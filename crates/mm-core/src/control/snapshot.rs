@@ -134,6 +134,9 @@ pub enum ContinuationApproximation {
         valuation_inputs_sha256: String,
         values_sha256: String,
         queue_law: std::sync::Arc<super::kernel::QueueServiceLaw>,
+        /// The law of future economic command opportunities under the
+        /// published reference policy: λ and A of the request-quota value.
+        opportunities: std::sync::Arc<super::inventory::OpportunityLaw>,
     },
     /// Short-term evidence used by a solve or by a transport with a validated
     /// source value. This cannot qualify as the source of a publication.
@@ -209,8 +212,9 @@ impl LocalContinuation {
         match &self.approximation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
-            ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law } => {
+            ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities } => {
                 queue_law.validate()?;
+                opportunities.validate(self.inventory_boundary.terminal.len())?;
                 if *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
                     || self.maximum_gross_lots == 0 || *inputs_sha256 != self.renewal_inputs_sha256()?
                     || [cut_sha256, valuation_inputs_sha256, values_sha256].iter().any(|hash| !is_sha256(hash))

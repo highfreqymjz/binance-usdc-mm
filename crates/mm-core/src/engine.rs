@@ -2762,7 +2762,7 @@ impl State {
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
         let mut legal_quotes = Vec::with_capacity(64);
-        let (policy, values) = policy.improve_reference_smdp(
+        let (policy, values, opportunities) = policy.improve_reference_smdp(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
             |lots, selected, offset, work| {
                 if let Some(quote) = selected {
@@ -2835,6 +2835,7 @@ impl State {
             valuation_inputs_sha256: self.local_review_inputs(&execution_signature, pending_command_headroom)?,
             values_sha256: fingerprint(&values)?,
             queue_law,
+            opportunities: std::sync::Arc::new(opportunities),
         };
         certified.validate()?;
         Ok((Some(certified), values))

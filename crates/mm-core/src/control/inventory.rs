@@ -541,6 +541,76 @@ impl PointValueStrip {
     }
 }
 
+/// The law of future economic command opportunities under the published
+/// reference policy (#407 K4/K7, the request-quota continuation of final
+/// design §4 and §17 C4): what the live decision's quota value W(n, τ),
+/// ∂W/∂τ = λ E[(A − (W(n, τ) − W(n − 1, τ)))⁺], needs as λ and A.
+///
+/// A closed class of the published policy that sends requests has a
+/// long-run request rate and a law of the advantage those requests buy.
+/// With π the stationary share of the class's actions that start at each
+/// state (`smdp::stationary`), and for a quoting state its cycle's expected
+/// requests ρ_i, seconds τ_i and total advantage over waiting through the
+/// same time A_i = R_i + P_i b − b_i − h_i τ_i (h_i the Wait reward per
+/// second there):
+///   rate = Σ π_i ρ_i / Σ π_i τ_i   (Wait states count their seconds),
+///   request i's share = π_i ρ_i / Σ π ρ,  its advantage per request A_i / ρ_i.
+/// A class without quotes sends nothing and is not listed. From a state
+/// outside every listed class the law is the mixture by `reach`, the
+/// probability of being absorbed into each listed class (the requests of
+/// the transient cycles on the way are not counted).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpportunityLaw {
+    /// Inventory of the first state; states are consecutive lots.
+    pub first_lots: i64,
+    pub classes: Vec<OpportunityClass>,
+    /// Per state, the probability of absorption into each listed class.
+    pub reach: Vec<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpportunityClass {
+    /// Requests per second in the class, long run.
+    pub requests_per_second: f64,
+    /// (share of the class's requests, advantage per request in money) of
+    /// each quoting state; shares sum to one.
+    pub advantages: Vec<(f64, f64)>,
+}
+
+impl OpportunityLaw {
+    /// λ and the law of A from `inventory_lots`: the request rate and the
+    /// (probability, advantage per request) atoms of a future request.
+    /// None outside the lattice. λ = 0 with no atoms where the published
+    /// policy sends no request.
+    pub fn from_inventory(&self, inventory_lots: i64) -> Option<(f64, Vec<(f64, f64)>)> {
+        let state = usize::try_from(i128::from(inventory_lots) - i128::from(self.first_lots)).ok()?;
+        let reach = self.reach.get(state)?;
+        let rate: f64 = reach.iter().zip(&self.classes).map(|(reach, class)| reach * class.requests_per_second).sum();
+        let mut atoms = Vec::new();
+        if rate > 0.0 {
+            for (reach, class) in reach.iter().zip(&self.classes) {
+                let weight = reach * class.requests_per_second / rate;
+                atoms.extend(class.advantages.iter().map(|&(share, advantage)| (weight * share, advantage)));
+            }
+        }
+        Some((rate, atoms))
+    }
+
+    pub fn validate(&self, states: usize) -> Result<()> {
+        if self.reach.len() != states
+            || self.reach.iter().any(|reach| reach.len() != self.classes.len()
+                || reach.iter().any(|share| !(0.0..=1.0 + f64::EPSILON * states as f64).contains(share)))
+            || self.classes.iter().any(|class| !(class.requests_per_second.is_finite() && class.requests_per_second > 0.0)
+                || class.advantages.iter().any(|(share, advantage)| !(*share >= 0.0 && advantage.is_finite())))
+        {
+            return Err("invalid opportunity law".into());
+        }
+        Ok(())
+    }
+}
+
 /// One published time on the finite calendar while its value is summed
 /// over the Poisson number of uniformized steps before it.
 struct CalendarNode {
@@ -899,7 +969,7 @@ impl InventoryPolicy {
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
         mut scan: impl FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)>,
-    ) -> Result<(Self, InventoryValues)> {
+    ) -> Result<(Self, InventoryValues, OpportunityLaw)> {
         use super::kernel::ReferenceCycle;
         use super::smdp::{ReviewLaw, Solution};
         remaining.validate()?;
@@ -1129,7 +1199,8 @@ impl InventoryPolicy {
             let reference = super::smdp::evaluate(&published, anchor)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {:.6}/s), residual {:.3e}, forward error {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], solution.gain[anchor], reference.residual, reference.forward_error);
-            policy.finite_horizon_values(horizon, now, window, &published, &reference, constraints, work)
+            let (values, at_now, slope) = policy.finite_horizon_values(horizon, now, window, &published, &reference, constraints, work)?;
+            Ok::<_, String>((values, at_now, slope, reference))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
         // its own duration against the same values, less waiting's.
@@ -1140,7 +1211,7 @@ impl InventoryPolicy {
             };
             (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
-        let (mut values, at_now, slope) = evaluate(&self, &published_laws, work)?;
+        let (mut values, at_now, slope, mut reference) = evaluate(&self, &published_laws, work)?;
         let mut advantage = advantages(&published_laws, &at_now, &slope);
         let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|advantage| !(advantage > 0.0))).collect();
         if !reverted.is_empty() {
@@ -1152,8 +1223,9 @@ impl InventoryPolicy {
                 published_laws[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
-            let (again, at_now, slope) = evaluate(&self, &published_laws, work)?;
+            let (again, at_now, slope, again_reference) = evaluate(&self, &published_laws, work)?;
             values = again;
+            reference = again_reference;
             advantage = advantages(&published_laws, &at_now, &slope);
         }
         for (state, advantage) in self.states.iter_mut().zip(advantage) {
@@ -1161,6 +1233,42 @@ impl InventoryPolicy {
                 quote.advantage = advantage;
             }
         }
-        Ok((self, values))
+        // The opportunity law of the published policy (`OpportunityLaw`).
+        let published: Vec<&ReviewLaw> = (0..count)
+            .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
+        let shares = super::smdp::stationary(&published, &reference)?;
+        work.charge(count.saturating_mul(reference.anchors.len().max(1)))?;
+        let mut opportunities = OpportunityLaw { first_lots: first, classes: Vec::new(), reach: vec![Vec::new(); count] };
+        for class in 0..reference.anchors.len() {
+            let members = (0..count).filter(|&at| reference.class[at] == Some(class));
+            let (mut requests, mut seconds) = (0.0, 0.0);
+            let mut advantages = Vec::new();
+            for at in members {
+                seconds += shares[at] * published[at].seconds;
+                let (Some(law), Some(cycle)) = (&published_laws[at],
+                    self.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_ref())) else { continue };
+                // The cycle's total against waiting through the same time.
+                let advantage = law.reward + law.expected_successor(&reference.bias) - reference.bias[at] - holding[at] * law.seconds;
+                requests += shares[at] * cycle.requests;
+                advantages.push((shares[at] * cycle.requests, advantage / cycle.requests));
+            }
+            if !(requests > 0.0 && seconds > 0.0) {
+                continue;
+            }
+            for (share, _) in &mut advantages {
+                *share /= requests;
+            }
+            // Absorption into this class from every state.
+            let indicator: Vec<f64> = (0..reference.anchors.len()).map(|other| f64::from(u8::from(other == class))).collect();
+            let reach = super::smdp::harmonic(&published, &reference, &indicator)?;
+            for (at, reach) in reach.into_iter().enumerate() {
+                opportunities.reach[at].push(reach.clamp(0.0, 1.0));
+            }
+            opportunities.classes.push(OpportunityClass { requests_per_second: requests / seconds, advantages });
+        }
+        opportunities.validate(count)?;
+        eprintln!("inventory SMDP opportunity law: {} quoting classes, requests per second {:?}",
+            opportunities.classes.len(), opportunities.classes.iter().map(|class| class.requests_per_second).collect::<Vec<_>>());
+        Ok((self, values, opportunities))
     }
 }
