@@ -735,6 +735,7 @@ pub(crate) fn inventory_reference_rows(
         mark_variation: continuation.mark_variation()?,
         capital_money: waiting_capital.upper,
         requests: 0.0,
+        price_response: continuation.price_response(),
     };
     if review.is_none() {
         *review = Some(kernel::InventoryReview::new(
@@ -1240,7 +1241,7 @@ impl LiveScan<'_> {
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
         let later = self.remaining - row.elapsed_seconds;
-        let edge = s * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - price as f64)
+        let edge = s * u * (row.fill_reference_ticks + row.mark_change_ticks - price as f64)
             - self.maker_fee_rate * u * price as f64;
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
@@ -1334,7 +1335,7 @@ impl LiveScan<'_> {
             }
         }
         let later = (self.remaining - row.elapsed_seconds - self.queue_seconds).max(0.0);
-        let edge = s * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - price as f64)
+        let edge = s * u * (row.fill_reference_ticks + row.mark_change_ticks - price as f64)
             - self.maker_fee_rate * u * price as f64;
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut values = Vec::with_capacity(width + 1);
@@ -1405,7 +1406,7 @@ impl LiveScan<'_> {
         let side = i64::from(filled.order.side);
         let tails = self.tails(channel, filled.order.queue, filled.lots, work)?;
         let u = self.money_per_lot_tick;
-        let edge = f64::from(filled.order.side) * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - filled.order.price as f64)
+        let edge = f64::from(filled.order.side) * u * (row.fill_reference_ticks + row.mark_change_ticks - filled.order.price as f64)
             - self.maker_fee_rate * u * filled.order.price as f64;
         work.charge(filled.lots.unsigned_abs() as usize + 1)?;
         let mut value = 0.0;
@@ -1602,6 +1603,7 @@ fn score_live_candidates(
         mark_variation: continuation.mark_variation()?,
         capital_money: waiting_capital,
         requests: 0.0,
+        price_response: continuation.price_response(),
     };
     // The public first-arrival law of this cut, shared by every action.
     let review = kernel::InventoryReview::new(

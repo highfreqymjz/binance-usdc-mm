@@ -236,10 +236,6 @@ impl Touch {
     pub fn spread_ticks(&self) -> i64 {
         self.ask_ticks - self.bid_ticks
     }
-    /// The point Official Mark in ticks: the midpoint of its enclosure.
-    pub fn mark_point_ticks(&self) -> f64 {
-        self.mark_ticks.midpoint()
-    }
     /// The touch of a canonical book with own displayed quantity removed.
     pub fn of_book(
         book: &Book,
