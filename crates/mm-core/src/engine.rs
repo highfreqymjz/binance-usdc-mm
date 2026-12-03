@@ -3260,16 +3260,15 @@ impl State {
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
             review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
-        // Near a boundary the calendar is solved once on its first nodes (the
-        // doubling grid, or the source's): its cells and truncation are
-        // ranking errors (R3 §8), published and holding no order back. It is
-        // refined towards the gate's precision (`cell_target`) only when the
-        // source's ordering is not proven (`ReferenceSolveReport::
-        // improvement_wanted`), within the stage that needs it (after the
-        // scan and the materialization) and the memory admission; a
-        // refinement its stage stops is no failure (the last finished
-        // calendar stands).
-        let refine = source_solve.as_ref().filter(|solve| solve.improvement_wanted()).map(|_| cell_target);
+        // Near a boundary the calendar the values need is solved once on its
+        // first nodes (the doubling grid, or the source's), with no
+        // refinement: its cells and truncation are ranking errors (R3 §8),
+        // published and holding no order back. It is requested inside the
+        // evaluation, before the scan and the materialization, so a
+        // refinement there would take their time (the lead's condition: only
+        // after the scan, the materialization and the evaluation, with time
+        // and memory free).
+        let refine: Option<f64> = None;
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
             // Solved once (no refinement) the calendar runs on the solve's own
             // budget: the values near a boundary need it. A refinement keeps
