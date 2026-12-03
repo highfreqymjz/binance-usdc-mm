@@ -2850,25 +2850,19 @@ impl State {
         // published with the reason.
         let in_flight_seconds = model.execution.confirmation_latency.as_ref()
             .map_or(0.0, |latency| latency.in_flight_seconds());
-        // The first calendar nodes at which each cycle is also cut
+        // The calendar nodes at which each cycle is also cut
         // (`kernel::CycleTruncation`), read by the finite-horizon values
-        // (`InventoryPolicy::finite_horizon_values`, final design §10):
-        // from the review's expected row time e, doubling, c_h = e·2^h,
-        // until a node reaches the horizon, so every elapsed time of a
-        // cycle within the horizon lies between two nodes. The queue
-        // service law refines them where a cell moves a lot's law by more
-        // than the ranking resolves (`kernel::CalendarRequest`), and ends
-        // them where every cycle has ended.
-        let row_seconds = review.expected_row_seconds(&mut work)?;
-        let mut calendar_seconds: Vec<f64> = Vec::new();
-        let mut node = row_seconds;
-        loop {
-            calendar_seconds.push(node);
-            if node >= continuation.maximum_remaining_seconds {
-                break;
-            }
-            node *= 2.0;
-        }
+        // (`InventoryPolicy::finite_horizon_values`, final design §10), are
+        // the queue service law's: from the one cell (0, horizon], each cell
+        // halved while it moves a lot's law by more than the ranking
+        // resolves, ending where every cycle has ended
+        // (`kernel::CalendarRequest`). Before that law exists the stages are
+        // estimated on the source law's nodes (the one cell without one).
+        let horizon = continuation.maximum_remaining_seconds;
+        let first_nodes: Vec<f64> = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(law.calendar.seconds().to_vec()),
+            _ => None,
+        }).filter(|nodes| !nodes.is_empty()).unwrap_or_else(|| vec![horizon]);
         let lot = self.config.contract.units().lot;
         let own_lots = model.support.maximum_order_lots
             .min(self.config.contract.limits.max_quantity / lot)
@@ -2916,10 +2910,14 @@ impl State {
         // The stages after the queue continuation are estimated on its first
         // nodes here and again on the nodes its law chose (below); the
         // refinement is not known before it runs.
-        let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|removal| review.queue_continuation_work(
-                in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
-            )).unwrap_or(0.0);
+        // The queue stage: the tables to the displayed depth, then the
+        // calendar's to the positions the reference reads (here at most the
+        // displayed depth; again below on the posts kept).
+        let queue_stage_work = |months: usize, need: [i64; 2]| model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
+            .and_then(|removal| Some(review.queue_continuation_work(in_flight_seconds, 0, position_limits, removal, own_lots, level_lots)?
+                + review.queue_continuation_work(in_flight_seconds, months, need, removal, own_lots, level_lots)?))
+            .unwrap_or(0.0);
+        let queue_work = queue_stage_work(first_nodes.len(), position_limits);
         let segments = (settlement.funding.len() + 1) as f64;
         // A reference cycle per post (`InventoryReview::reference_cycle_work`),
         // at the largest order behind the displayed depth, and each calendar
@@ -2933,7 +2931,7 @@ impl State {
             let count = nodes.len().max(1) as f64;
             (cycle, (segments + 1.0) * count * states * count * (fills + 1.0))
         };
-        let (cycle_work, calendar) = estimates(&calendar_seconds, &review);
+        let (cycle_work, calendar) = estimates(&first_nodes, &review);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
         // its published policy and choices, on the same lattice. With it the
         // published policy is first evaluated under this cut's laws (each
@@ -3088,13 +3086,14 @@ impl State {
         let terminal_range = terminal_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - terminal_scores.iter().copied().fold(f64::INFINITY, f64::min);
         let cell_target = if terminal_range.is_finite() && terminal_range > resolution { resolution / terminal_range } else { 1.0 };
+        plan.reestimate("queue continuation", queue_stage_work(first_nodes.len(), need))?;
         // One public review of this cut: every Wait law and every cycle.
         let queue_end = plan.begin("queue continuation", &work)?;
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
                 in_flight_seconds, removal, own_lots, level_lots, position_limits,
-                Some(crate::control::kernel::CalendarRequest { seconds: &calendar_seconds, need, cell_target }),
+                Some(crate::control::kernel::CalendarRequest { horizon, need, cell_target }),
                 &model.execution, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
@@ -3102,8 +3101,8 @@ impl State {
         // The later stages again on the nodes the law chose.
         if let Ok(law) = queue_law.as_ref() {
             let (cycle_work, calendar) = estimates(law.calendar.seconds(), &review);
-            eprintln!("inventory reference: queue service law chose {} calendar nodes (first {}, cell target {cell_target:.3e}, cells reached {:.3e}), cycle work {cycle_work:.3e}",
-                law.calendar.seconds().len(), calendar_seconds.len(), law.calendar.cells().iter().copied().fold(0.0_f64, f64::max));
+            eprintln!("inventory reference: queue service law chose {} calendar nodes (estimated on {}, cell target {cell_target:.3e}, cells reached {:.3e}), cycle work {cycle_work:.3e}",
+                law.calendar.seconds().len(), first_nodes.len(), law.calendar.cells().iter().copied().fold(0.0_f64, f64::max));
             for (stage, estimate) in [
                 ("quote scan", kept * (rows + fills + cycle_work)),
                 ("materialization", 2.0 * states * (rows + fills + cycle_work)),
