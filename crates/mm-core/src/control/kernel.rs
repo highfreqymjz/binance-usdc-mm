@@ -375,22 +375,40 @@ impl InventoryReview {
     /// `true` (the cycles carry their truncation only up to the last of
     /// them, and the calendar values count every later end at the largest
     /// value range, `calendar::calendar_values`).
+    ///
+    /// A row's pieces are taken in time order; once what is left of the row
+    /// before v_g is below the resolution of its mass (ε times it, or
+    /// MIN_POSITIVE/ε), the rest is one piece at its own mean time, and its
+    /// mass, which the reading of that piece may misplace, is the node's
+    /// resolution (the second vector, normalized; with the mass the
+    /// quadratures left out, `InventoryReviewKernel::omitted`).
     fn calendar_pieces(
         &mut self, calendar: &[f64], deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
-    ) -> Result<(Vec<Vec<CalendarPiece>>, bool)> {
+    ) -> Result<(Vec<Vec<CalendarPiece>>, Vec<f64>, bool)> {
         let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
         if !(total.is_finite() && total > 0.0) {
             return Err("Unknown: live review has no point probability mass".into());
         }
         let mut nodes = Vec::with_capacity(calendar.len());
         let out_of_time = || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        let mut resolution = vec![0.0_f64; calendar.len()];
+        // The nodes computed, their resolutions with the quadratures'
+        // omitted mass, and whether the deadline or the resources ended them.
+        let finish = |nodes: Vec<Vec<CalendarPiece>>, mut resolution: Vec<f64>, omitted: f64, ended: bool| {
+            resolution.truncate(nodes.len());
+            for value in &mut resolution {
+                *value += omitted;
+            }
+            (nodes, resolution, ended)
+        };
         for (g, &v) in calendar.iter().enumerate() {
             if out_of_time() {
-                return Ok((nodes, true));
+                return Ok(finish(nodes, resolution, self.kernel.omitted / total, true));
             }
             match work.charge(self.rows.len() + calendar.len()) {
                 Ok(()) => {}
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok((nodes, true)),
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) =>
+                    return Ok(finish(nodes, resolution, self.kernel.omitted / total, true)),
                 Err(reason) => return Err(reason),
             }
             let cuts: Vec<f64> = std::iter::once(0.0).chain(calendar[..=g].iter().copied()).map(|node| v - node).collect();
@@ -398,7 +416,7 @@ impl InventoryReview {
             let mut pieces = Vec::new();
             for index in 0..self.rows.len() {
                 if out_of_time() {
-                    return Ok((nodes, true));
+                    return Ok(finish(nodes, resolution, self.kernel.omitted / total, true));
                 }
                 let (event, support, whole) = (self.rows[index].event, self.rows[index].time_support_seconds, self.rows[index].point);
                 if event == EventTag::Horizon {
@@ -431,13 +449,41 @@ impl InventoryReview {
                 points.push(end);
                 points.sort_by(f64::total_cmp);
                 points.dedup();
-                for pair in points.windows(2) {
+                // The row before v: its mass and first moment, to tell what
+                // the pieces taken so far leave of it.
+                let span = match self.row_piece(index, support.lower, end, work) {
+                    Ok(span) => span,
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) =>
+                        return Ok(finish(nodes, resolution, self.kernel.omitted / total, true)),
+                    Err(reason) => return Err(reason),
+                };
+                let (span_mass, span_moment) = (span.probability, span.probability * span.elapsed_seconds);
+                let floor = (f64::EPSILON * span_mass).max(f64::MIN_POSITIVE / f64::EPSILON);
+                let (mut taken, mut taken_moment) = (0.0_f64, 0.0_f64);
+                for (at, pair) in points.windows(2).enumerate() {
+                    let left = span_mass - taken;
+                    if at > 0 && left <= floor {
+                        // The rest of the row, below its resolution: one piece.
+                        if left > 0.0 {
+                            let seconds = ((span_moment - taken_moment) / left).clamp(pair[0], end);
+                            let price = self.row_price(index, seconds, work)?;
+                            pieces.push(CalendarPiece {
+                                row: index, mass: left / total, seconds,
+                                change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
+                            });
+                        }
+                        resolution[g] += floor / total;
+                        break;
+                    }
                     let piece = match self.row_piece(index, pair[0], pair[1], work) {
                         Ok(piece) => piece,
-                        Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok((nodes, true)),
+                        Err(reason) if super::inventory::solver_resource_exhausted(&reason) =>
+                            return Ok(finish(nodes, resolution, self.kernel.omitted / total, true)),
                         Err(reason) => return Err(reason),
                     };
                     if piece.probability > 0.0 {
+                        taken += piece.probability;
+                        taken_moment += piece.probability * piece.elapsed_seconds;
                         let price = self.row_price(index, piece.elapsed_seconds, work)?;
                         pieces.push(CalendarPiece {
                             row: index, mass: piece.probability / total, seconds: piece.elapsed_seconds,
@@ -448,7 +494,9 @@ impl InventoryReview {
             }
             nodes.push(pieces);
         }
-        Ok((nodes, false))
+        // Every row mass and piece is within what the quadratures left out.
+        let omitted = self.kernel.omitted / total;
+        Ok(finish(nodes, resolution, omitted, false))
     }
 
     /// The command nodes of `rows` (those of `live_point_rows` or
@@ -696,9 +744,9 @@ impl InventoryReview {
         };
         let mut law = law;
         if !calendar_seconds.is_empty() {
-            let (pieces, ended_by_budget) = self.calendar_pieces(calendar_seconds, deadline, work)?;
+            let (pieces, resolution, ended_by_budget) = self.calendar_pieces(calendar_seconds, deadline, work)?;
             law.calendar = QueueCalendar(Some(std::sync::Arc::new(CalendarLaw {
-                seconds: calendar_seconds[..pieces.len()].to_vec(), pieces, solved: SolvedContinuation::default(),
+                seconds: calendar_seconds[..pieces.len()].to_vec(), pieces, resolution, solved: SolvedContinuation::default(),
                 ended_by_budget,
             })));
         }
@@ -779,9 +827,13 @@ impl InventoryReview {
             .ok_or("Unknown: the queue continuation has no joint law of the service quantity and its marks")?;
         // The rows carry the live measures (channel and touch outcome).
         slot.attempt(removal.position_limits);
-        let (seconds, pieces) = if calendar { (law.calendar.seconds(), law.calendar.pieces()) } else { (&[][..], &[][..]) };
+        let (seconds, pieces, resolution) = if calendar {
+            (law.calendar.seconds(), law.calendar.pieces(), law.calendar.resolution())
+        } else {
+            (&[][..], &[][..], &[][..])
+        };
         let solved = queue_continuation(
-            &law.events, law.in_flight_seconds, seconds, pieces, &prices.branch_service, &prices.branch_impact, &prices.branch_abs_impact,
+            &law.events, law.in_flight_seconds, seconds, pieces, resolution, &prices.branch_service, &prices.branch_impact, &prices.branch_abs_impact,
             &removal, deadline, work,
         )?;
         let charged = budget.saturating_sub(work.remaining());
@@ -944,6 +996,8 @@ pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 pub(super) struct CalendarLaw {
     seconds: Vec<f64>,
     pieces: Vec<Vec<CalendarPiece>>,
+    /// Per node, the mass its pieces may misplace (`calendar_pieces`).
+    resolution: Vec<f64>,
     /// The nodes stopped at the queue stage's time or the solver's
     /// resources: `seconds` holds only the nodes computed before.
     ended_by_budget: bool,
@@ -955,6 +1009,10 @@ impl QueueCalendar {
     /// The calendar nodes, seconds after a quote's Post; empty without.
     pub fn seconds(&self) -> &[f64] {
         self.0.as_ref().map_or(&[], |law| law.seconds.as_slice())
+    }
+
+    pub(super) fn resolution(&self) -> &[f64] {
+        self.0.as_ref().map_or(&[], |law| law.resolution.as_slice())
     }
 
     pub(super) fn pieces(&self) -> &[Vec<CalendarPiece>] {
@@ -1161,12 +1219,13 @@ fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 
 /// deterministic step of 1 s has no mass by any v < 1 s, an Exp(1) step has
 /// 1 − e^{−v} by v.
 fn queue_continuation(
-    rows: &[QueueEventRow], in_flight_seconds: f64, calendar: &[f64], pieces: &[Vec<CalendarPiece>], pmfs: &[ServicePmf],
+    rows: &[QueueEventRow], in_flight_seconds: f64, calendar: &[f64], pieces: &[Vec<CalendarPiece>], resolution: &[f64],
+    pmfs: &[ServicePmf],
     impacts: &[ServicePmf], abs_impacts: &[ServicePmf], removal: &QueueContinuationRemoval,
     deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
     if calendar.iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
-        || calendar.windows(2).any(|pair| pair[0] >= pair[1]) || pieces.len() != calendar.len()
+        || calendar.windows(2).any(|pair| pair[0] >= pair[1]) || pieces.len() != calendar.len() || resolution.len() != calendar.len()
         || pieces.iter().flatten().any(|piece| piece.row >= rows.len())
     {
         return Err("invalid queue continuation calendar".into());
@@ -2019,6 +2078,9 @@ fn queue_continuation(
             ends: [improve, recede + ended],
             calendar_base: base,
             removal_bound: removal_tails / least_own,
+            // A node's misplaced mass, read at every position through the
+            // same equations.
+            resolution_bound: resolution.iter().map(|mass| mass / least_own).collect(),
         });
     }
     let [ask, bid]: [QueueContinuation; 2] = sides.try_into().map_err(|_| "queue continuation lost a side")?;
@@ -2746,6 +2808,7 @@ impl QueueContinuationLaw {
             ends: side.ends,
             calendar_base: side.calendar_base,
             removal_bound: side.removal_bound,
+            resolution_bound: Vec::new(),
         };
         Self {
             sides: [strip(&self.sides[0]), strip(&self.sides[1])],
@@ -2834,6 +2897,9 @@ pub(super) struct QueueContinuation {
     /// The error of a table read through the removal law's left-out tails,
     /// per unit of the table's magnitude (`queue_continuation`).
     pub(super) removal_bound: f64,
+    /// Per calendar node, the error per unit of a table's magnitude from the
+    /// mass its pieces may misplace (`InventoryReview::calendar_pieces`).
+    pub(super) resolution_bound: Vec<f64>,
 }
 
 /// One lot's Keep law truncated at a calendar node (`queue_continuation`):
@@ -3653,7 +3719,7 @@ fn truncated_cycle(
             for (h, &mass) in cells.iter().enumerate() {
                 sum += mass * (increment(h) + reading[h][kind] + if h + 1 < g { reading[h + 1][kind] } else { 0.0 });
             }
-            tails * magnitude[kind] + sum / own
+            (tails + table.resolution_bound.get(g - 1).copied().unwrap_or(0.0)) * magnitude[kind] + sum / own
         };
         for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE, CAL_ABS_MARK, CAL_ABS_RECEDE_MARK] {
             reading[g][kind] = recursion(&reading, kind, &|h| increments[h][kind]);
@@ -4033,6 +4099,9 @@ pub(super) struct InventoryReviewKernel {
     /// Unknown, and then the review has no rows.
     point: Option<PointHazards>,
     point_cache: std::collections::HashMap<(u64, u64), PointIntegrals>,
+    /// Σ of the mass the quadratures of this cut left out of any one source
+    /// (`PointIntegrals::omitted`): a bound on the error of a row's mass.
+    omitted: f64,
     /// Conditional price response at this cut's memory (K1), and the
     /// published response it was read from (None: none was supplied).
     point_prices: Option<PointPrices>,
@@ -4218,6 +4287,7 @@ impl InventoryReviewKernel {
             quantity_laws,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
+            omitted: 0.0,
         })
     }
     /// Whether `input` shares this kernel's market state and laws.
@@ -4248,6 +4318,7 @@ impl InventoryReviewKernel {
         reserve_solver_items::<((u64, u64), PointIntegrals)>(work, 1)?;
         reserve_solver_items::<(f64, f64)>(work, self.channels.saturating_add(2))?;
         let integrals = point.integrals(a, b, work)?;
+        self.omitted += integrals.omitted;
         self.point_cache.insert(key, integrals.clone());
         Ok(Some(integrals))
     }
@@ -4432,6 +4503,9 @@ struct PointHazards {
 struct PointIntegrals {
     channels: Vec<(f64, f64)>,
     shifts: [(f64, f64); 2],
+    /// A bound on the mass the quadrature left out of any one source
+    /// (`gauss_kronrod`).
+    omitted: f64,
 }
 
 impl PointIntegrals {
@@ -4440,6 +4514,7 @@ impl PointIntegrals {
         Self {
             channels: self.channels.iter().zip(&other.channels).map(|(a, b)| (a.0 + b.0, a.1 + b.1)).collect(),
             shifts: [0, 1].map(|side| (self.shifts[side].0 + other.shifts[side].0, self.shifts[side].1 + other.shifts[side].1)),
+            omitted: self.omitted + other.omitted,
         }
     }
 
@@ -4501,7 +4576,7 @@ impl PointHazards {
         let start = self.survival(a);
         let mut scales = vec![start; decays + 1];
         scales.extend(std::iter::repeat_n(start * b, decays + 1));
-        let basis = gauss_kronrod(a, b, &scales, work, &mut |time, values: &mut [f64]| {
+        let (basis, left_out) = gauss_kronrod(a, b, &scales, work, &mut |time, values: &mut [f64]| {
             let survival = self.survival(time);
             values[0] = survival;
             values[decays + 1] = time * survival;
@@ -4521,10 +4596,16 @@ impl PointHazards {
             (mass.max(0.0), moment.max(0.0))
         };
         let none = vec![0.0; decays];
+        // The mass left out of a source: its rates times the basis bounds.
+        let omitted_of = |baseline: f64, coefficients: &[f64]| baseline * left_out[0]
+            + coefficients.iter().enumerate().map(|(k, &coefficient)| coefficient.abs() * left_out[k + 1]).sum::<f64>();
+        let omitted = self.baseline.iter().zip(&self.coefficients).map(|(&baseline, row)| omitted_of(baseline, row))
+            .chain(self.shift.iter().map(|&rate| omitted_of(rate, &none))).fold(0.0, f64::max);
         Ok(PointIntegrals {
             channels: self.baseline.iter().zip(&self.coefficients)
                 .map(|(&baseline, row)| source(baseline, row)).collect(),
             shifts: [source(self.shift[0], &none), source(self.shift[1], &none)],
+            omitted,
         })
     }
 }
@@ -4549,31 +4630,48 @@ const GAUSS_WEIGHTS: [f64; 4] = [
 ];
 
 /// Adaptive Gauss–Kronrod integration of a nonnegative vector integrand
-/// whose component c never exceeds scales[c] on [a, b]. A panel is accepted
-/// when the Kronrod–Gauss difference of every component is within the
+/// whose component c never exceeds scales[c] on [a, b], with a bound on
+/// what it leaves out (the second vector). A panel is accepted when the
+/// Kronrod–Gauss difference of every component is within the
 /// floating-point rounding bound of a 15-term sum of values of that size
-/// (15·2ε times the larger of Σ w|f| and the component's scale), or the panel
-/// can no longer be halved; otherwise it is split. Work is charged per
-/// evaluation, so the solver budget bounds the effort.
+/// (15·2ε times the larger of Σ w|f| and the component's scale), or within
+/// the resolution binary64 has at all for the result: the larger of
+/// MIN_POSITIVE/ε (below it the rounding of the test itself falls into the
+/// subnormal range, where a relative test never holds) and ε times the
+/// result so far; a panel accepted on that floor leaves its difference in
+/// the bound. A panel whose whole integral, at most its width times the
+/// scale, is below that resolution is not split: it contributes 0 and its
+/// bound. Otherwise it is split, until it can no longer be halved. Work is
+/// charged per evaluation, so the solver budget bounds the effort.
 fn gauss_kronrod(
     a: f64, b: f64, scales: &[f64], work: &mut dyn SolverWork,
     integrand: &mut dyn FnMut(f64, &mut [f64]),
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, Vec<f64>)> {
     let dimension = scales.len();
     if !(a.is_finite() && b.is_finite() && a <= b) {
         return Err("invalid point quadrature segment".into());
     }
     let mut total = vec![0.0; dimension];
+    let mut omitted = vec![0.0; dimension];
     if a == b {
-        return Ok(total);
+        return Ok((total, omitted));
     }
     let rounding = KRONROD_NODES.len() as f64 * 2.0 * f64::EPSILON;
+    let floor = f64::MIN_POSITIVE / f64::EPSILON;
+    let resolution = |total: f64| floor.max(f64::EPSILON * total.abs());
     let mut panels = vec![(a, b)];
     let mut values = vec![0.0; dimension];
     let mut kronrod = vec![0.0; dimension];
     let mut gauss = vec![0.0; dimension];
     let mut magnitude = vec![0.0; dimension];
     while let Some((left, right)) = panels.pop() {
+        // The whole panel below the result's resolution: nothing to split.
+        if (0..dimension).all(|component| (right - left) * scales[component] <= resolution(total[component])) {
+            for component in 0..dimension {
+                omitted[component] += (right - left) * scales[component];
+            }
+            continue;
+        }
         work.charge(2 * KRONROD_NODES.len() - 1)?;
         let center = left.midpoint(right);
         let half = (right - left) / 2.0;
@@ -4598,20 +4696,25 @@ fn gauss_kronrod(
                 }
             }
         }
-        let converged = (0..dimension).all(|component| {
-            (kronrod[component] - gauss[component]).abs()
-                <= rounding * magnitude[component].max(scales[component])
+        let relative = (0..dimension).all(|component| {
+            (kronrod[component] - gauss[component]).abs() <= rounding * magnitude[component].max(scales[component])
         });
-        if converged || center <= left || center >= right {
+        let resolved = (0..dimension).all(|component| {
+            half * (kronrod[component] - gauss[component]).abs() <= resolution(total[component])
+        });
+        if relative || resolved || center <= left || center >= right {
             for component in 0..dimension {
                 total[component] += half * kronrod[component];
+                if !relative {
+                    omitted[component] += half * (kronrod[component] - gauss[component]).abs();
+                }
             }
         } else {
             panels.push((center, right));
             panels.push((left, center));
         }
     }
-    Ok(total)
+    Ok((total, omitted))
 }
 
 /// A public aggregate channel describes one notification with a positive
