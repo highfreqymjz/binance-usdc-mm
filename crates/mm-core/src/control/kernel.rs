@@ -3001,6 +3001,20 @@ pub(crate) struct CycleTruncation {
     pub terminal_requests: f64,
     pub terminal_capital_seconds: f64,
     pub terminal_holding: Vec<f64>,
+    /// E[lots filled by min(σ, v)] = Σ_k k (running_k + ended_k).
+    pub filled_lots: f64,
+    /// E[Σ over the lots filled by min(σ, v) of the |price changes| along
+    /// the path to each fill], money (ticks × the money of a lot-tick): the
+    /// fills' part of profit moves by at most this between two times.
+    pub price_moves: f64,
+    /// E[Σ over the lots of the |price changes| along the path to a receding
+    /// end by min(σ, v)], money (`recede_moves` bounds how far the price
+    /// change carried into the fills after a receding end can move).
+    pub recede_moves: f64,
+    /// The same as `filled_lots` and `price_moves` for the terminal flight:
+    /// E[lots filled in it] and the |price changes| to those fills.
+    pub terminal_filled_lots: f64,
+    pub terminal_price_moves: f64,
     /// Upper bounds on this node's errors, each over the node's entries
     /// together, the terminal ones included (`TruncationError`).
     pub error: TruncationError,
@@ -3255,24 +3269,30 @@ fn truncated_cycle(
     let knots = clock.in_flight_knots()?;
     let windows = &solved.windows;
     let last = windows.len() - 1;
-    // (K, K^C) of the front position i at flight time θ: linear between the
-    // published windows, the last one past them; position 0 is filled.
-    let window = |i: usize, theta: f64| -> Result<(f64, f64)> {
+    // (K, K^C, |K^C|⁺) of the front position i at flight time θ: linear
+    // between the published windows, the last one past them; position 0 is
+    // filled.
+    let read = |node: usize, i: usize| -> Result<(f64, f64, f64)> {
+        let (k, k_mark) = table.window(node, i as i64)?;
+        Ok((k, k_mark, table.window_abs(node, i as i64)?))
+    };
+    let window3 = |i: usize, theta: f64| -> Result<(f64, f64, f64)> {
         if i == 0 {
-            return Ok((1.0, 0.0));
+            return Ok((1.0, 0.0, 0.0));
         }
         if last == 0 || theta <= 0.0 {
-            return Ok((0.0, 0.0));
+            return Ok((0.0, 0.0, 0.0));
         }
         if theta >= windows[last] {
-            return table.window(last, i as i64);
+            return read(last, i);
         }
         let at = windows.partition_point(|&window| window <= theta) - 1;
-        let low = if at == 0 { (0.0, 0.0) } else { table.window(at, i as i64)? };
-        let high = table.window(at + 1, i as i64)?;
+        let low = if at == 0 { (0.0, 0.0, 0.0) } else { read(at, i)? };
+        let high = read(at + 1, i)?;
         let share = (theta - windows[at]) / (windows[at + 1] - windows[at]);
-        Ok((low.0 + share * (high.0 - low.0), low.1 + share * (high.1 - low.1)))
+        Ok((low.0 + share * (high.0 - low.0), low.1 + share * (high.1 - low.1), low.2 + share * (high.2 - low.2)))
     };
+    let window = |i: usize, theta: f64| -> Result<(f64, f64)> { window3(i, theta).map(|(k, k_mark, _)| (k, k_mark)) };
     // The flight of θ seconds since the change, per front position i =
     // 0..=L (+1 a zero): answered K and K^C mixed over the answers by θ,
     // the same at θ for the unanswered mass, and ∫_0^θ alive(s) K_s(i) ds.
@@ -3282,6 +3302,8 @@ fn truncated_cycle(
     struct Flight {
         answered: Vec<f64>, answered_mark: Vec<f64>, open: Vec<f64>, open_mark: Vec<f64>, occupied: Vec<f64>, alive: f64,
         later: Vec<f64>, later_mark: Vec<f64>, remaining: Vec<f64>,
+        /// |K^C|⁺ mixed as `answered_mark`, `open_mark`, `later_mark`.
+        answered_abs: Vec<f64>, open_abs: Vec<f64>, later_abs: Vec<f64>,
     }
     let flight = |theta: f64| -> Result<Flight> {
         let mut flight = Flight {
@@ -3289,6 +3311,7 @@ fn truncated_cycle(
             open: vec![0.0; count + 2], open_mark: vec![0.0; count + 2], occupied: vec![0.0; count + 2],
             alive: alive(theta)?,
             later: vec![0.0; count + 2], later_mark: vec![0.0; count + 2], remaining: vec![0.0; count + 2],
+            answered_abs: vec![0.0; count + 2], open_abs: vec![0.0; count + 2], later_abs: vec![0.0; count + 2],
         };
         let mut previous = 1.0;
         for &knot in knots.iter().filter(|&&knot| knot >= 0.0 && knot <= theta) {
@@ -3297,16 +3320,18 @@ fn truncated_cycle(
             previous = now;
             if mass > 0.0 {
                 for i in 0..=count {
-                    let (k, k_mark) = window(i, knot)?;
+                    let (k, k_mark, k_abs) = window3(i, knot)?;
                     flight.answered[i] += mass * k;
                     flight.answered_mark[i] += mass * k_mark;
+                    flight.answered_abs[i] += mass * k_abs;
                 }
             }
         }
         for i in 0..=count {
-            let (k, k_mark) = window(i, theta)?;
+            let (k, k_mark, k_abs) = window3(i, theta)?;
             flight.open[i] = flight.alive * k;
             flight.open_mark[i] = flight.alive * k_mark;
+            flight.open_abs[i] = flight.alive * k_abs;
         }
         let mut previous = flight.alive;
         for &knot in knots.iter().filter(|&&knot| knot > theta) {
@@ -3315,16 +3340,18 @@ fn truncated_cycle(
             previous = now;
             if mass > 0.0 {
                 for i in 0..=count {
-                    let (k, k_mark) = window(i, knot)?;
+                    let (k, k_mark, k_abs) = window3(i, knot)?;
                     flight.later[i] += mass * k;
                     flight.later_mark[i] += mass * k_mark;
+                    flight.later_abs[i] += mass * k_abs;
                 }
             }
         }
         for i in 0..=count {
-            let (k, k_mark) = window(i, f64::INFINITY)?;
+            let (k, k_mark, k_abs) = window3(i, f64::INFINITY)?;
             flight.later[i] += previous * k;
             flight.later_mark[i] += previous * k_mark;
+            flight.later_abs[i] += previous * k_abs;
         }
         let end = knots.last().copied().unwrap_or(theta).max(theta);
         let mut tail: Vec<f64> = windows.iter().chain(&knots).copied().filter(|&point| point > theta && point < end).collect();
@@ -3499,6 +3526,9 @@ fn truncated_cycle(
     // their fills after it are left out of the flights.
     let unanswered_at_last = if last == 0 { 1.0 } else { alive(windows[last])? };
     let whole_rest = whole.iter().map(|lot| lot.rest_seconds.abs()).fold(0.0, f64::max);
+    // Each lot's |C|⁺ of the whole Keep law, for the never-answered share.
+    let whole_abs: Vec<f64> = (0..=count)
+        .map(|k| if k == 0 { Ok(0.0) } else { table.lot_abs(queue + k as i64).map(|(fill, _)| fill) }).collect::<Result<_>>()?;
     let mut truncated = Vec::with_capacity(months);
     for g in 1..=months {
         let v = solved.calendar[g];
@@ -3507,6 +3537,7 @@ fn truncated_cycle(
             profit: 0.0, requests: 1.0, capital_seconds: 0.0, holding: vec![0.0; count + 1],
             terminal: vec![0.0; count + 1], terminal_profit: 0.0, terminal_requests: 0.0,
             terminal_capital_seconds: 0.0, terminal_holding: vec![0.0; count + 1],
+            filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0, terminal_filled_lots: 0.0, terminal_price_moves: 0.0,
             error: TruncationError::default(),
         };
         cut.ended[0] += 1.0 - live;
@@ -3519,6 +3550,8 @@ fn truncated_cycle(
         cut.ended[count] += live * at[count].fill;
         for k in 1..=count {
             cut.profit += live * (at[k].fill * edge + money_per_tick * at[k].mark);
+            cut.price_moves += live * money_per_tick.abs() * at[k].abs_mark;
+            cut.recede_moves += live * money_per_tick.abs() * at[k].abs_recede_mark;
             cut.capital_seconds += live * margins[k] * at[k].rest_seconds;
         }
         cut.requests += live * (at[count].improve + at[count].recede);
@@ -3535,7 +3568,7 @@ fn truncated_cycle(
         // nodes errs by the reading at its cell.
         let (mut terminal_mass, mut terminal_seconds) = (0.0_f64, 0.0_f64);
         {
-            let mut extra = vec![[0.0_f64; 3]; count + 1];
+            let mut extra = vec![[0.0_f64; 4]; count + 1];
             for &(step, mass) in &answers {
                 let t = v + step;
                 let later = keep_at(t);
@@ -3543,6 +3576,7 @@ fn truncated_cycle(
                     extra[j][0] += mass * (later[j].fill - at[j].fill);
                     extra[j][1] += mass * (later[j].mark - at[j].mark);
                     extra[j][2] += mass * (later[j].rest_seconds - at[j].rest_seconds);
+                    extra[j][3] += mass * (later[j].abs_mark - at[j].abs_mark).max(0.0);
                 }
                 terminal_mass += mass * (later[count].recede - at[count].recede).max(0.0) * count as f64;
                 if t >= solved.calendar[months] {
@@ -3564,6 +3598,7 @@ fn truncated_cycle(
                 extra[j][0] += never * (whole[j].fill - at[j].fill).max(0.0);
                 extra[j][1] += never * (whole[j].mark - at[j].mark);
                 extra[j][2] += never * (whole[j].rest_seconds - at[j].rest_seconds).max(0.0);
+                extra[j][3] += never * (whole_abs[j] - at[j].abs_mark).max(0.0);
             }
             let open = resting(&at[count], count);
             let filled_after = |j: usize| -> f64 {
@@ -3575,6 +3610,7 @@ fn truncated_cycle(
             cut.terminal_requests += live * open;
             for j in 1..=count {
                 cut.terminal_profit += live * (extra[j][0] * edge + money_per_tick * extra[j][1]);
+                cut.terminal_price_moves += live * money_per_tick.abs() * extra[j][3];
                 cut.terminal_capital_seconds += live * margins[j] * extra[j][2];
             }
             for k in 0..count {
@@ -3594,6 +3630,7 @@ fn truncated_cycle(
                 let improved = live * step(|lot| lot.improve);
                 let receded = live * step(|lot| lot.recede);
                 let receded_mark = live * step(|lot| lot.recede_mark);
+                let receded_abs = live * step(|lot| lot.abs_recede_mark);
                 let unfilled_margin: f64 = margins[j + 1..].iter().sum();
                 if improved != 0.0 {
                     target.ended[j] += improved * (1.0 - flown.alive);
@@ -3639,18 +3676,24 @@ fn truncated_cycle(
                         let gained = flown.later[i] - flown.open[i];
                         target.terminal_profit += receded * gained * edge
                             + money_per_tick * (receded_mark * gained + receded * (flown.later_mark[i] - flown.open_mark[i]));
+                        target.terminal_price_moves += money_per_tick.abs()
+                            * (receded_abs * gained + receded * (flown.later_abs[i] - flown.open_abs[i]));
                         target.terminal_capital_seconds += receded * margins[j + i] * (flown.remaining[0] - flown.remaining[i]);
                     }
                     for i in 1..=remaining {
                         let filled = flown.answered[i] + flown.open[i];
                         let filled_mark = flown.answered_mark[i] + flown.open_mark[i];
                         target.profit += receded * filled * edge + money_per_tick * (receded_mark * filled + receded * filled_mark);
+                        target.price_moves += money_per_tick.abs()
+                            * (receded_abs * filled + receded * (flown.answered_abs[i] + flown.open_abs[i]));
                         target.capital_seconds += receded * margins[j + i] * (flown.occupied[0] - flown.occupied[i]);
                     }
                 }
             }
         }
         }
+        cut.filled_lots = cut.running.iter().chain(&cut.ended).enumerate().map(|(index, mass)| (index % (count + 1)) as f64 * mass).sum();
+        cut.terminal_filled_lots = cut.terminal.iter().enumerate().map(|(k, mass)| k as f64 * mass).sum();
         // The masses telescope to one (and the terminal law to the running
         // mass) exactly; in binary64 each added term, a difference of table
         // reads times a mass (each ≤ 1), carries at most four roundings
