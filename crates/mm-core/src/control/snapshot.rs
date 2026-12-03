@@ -10,7 +10,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 55;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 56;
 
 /// Signed rate bound for one settlement on the committed decision clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

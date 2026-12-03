@@ -650,6 +650,7 @@ pub(crate) fn reference_quotes(
     review: &mut kernel::InventoryReview,
     lots: i64,
     candidates: &[&Candidate],
+    calendar_seconds: &[f64],
     work: &mut dyn SolverWork,
 ) -> Result<Vec<super::inventory::ReferenceQuote>> {
     reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
@@ -676,7 +677,7 @@ pub(crate) fn reference_quotes(
             }
         };
         match review.reference_cycle(
-            &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, &fee, work,
+            &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, &fee, calendar_seconds, work,
         ) {
             Ok(cycle) => quotes.push(super::inventory::ReferenceQuote {
                 inventory_lots: lots, side, price_ticks, lots: quote_lots,

@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 153;
+pub const STATE_VERSION: u32 = 154;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2721,6 +2721,11 @@ impl State {
         let sell_obligations = i128::from(inputs.inventory_lots) - i128::from(account.reachable.0 / inputs.lot_atoms);
         // One public review of this cut: every Wait law and every cycle.
         let mut review = reference_review(&inputs, model, continuation, review_end_ns, &mut work)?;
+        // The calendar nodes at which each cycle is also cut
+        // (`kernel::CycleTruncation`): the nodes of the finite-horizon
+        // values that read the truncated law. None until that solver
+        // passes its nodes here; the cycles then carry no truncation.
+        let calendar_seconds: Vec<f64> = Vec::new();
         let mut states = Vec::with_capacity(count);
         for lots in lattice.clone() {
             work.reserve(0)?;
@@ -2757,7 +2762,7 @@ impl State {
                     )? {
                         return Ok((Vec::new(), None));
                     }
-                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], work)
+                    return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], &calendar_seconds, work)
                         .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
@@ -2788,7 +2793,7 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let choices = reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, work)?;
+                let choices = reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, &calendar_seconds, work)?;
                 Ok((choices, (end < reference_posts.len()).then_some(end)))
             },
         )?;
@@ -2802,7 +2807,7 @@ impl State {
         // on it (#407 K6/K7): the same law that valued the reference cycles.
         let in_flight_seconds = model.execution.confirmation_latency.as_ref()
             .map_or(0.0, |latency| latency.in_flight_seconds());
-        let queue_law = review.queue_service_law(in_flight_seconds, &mut work)?;
+        let queue_law = review.queue_service_law(in_flight_seconds, &calendar_seconds, &mut work)?;
         let execution_signature = self.execution_signature()?;
         let pending_command_headroom = self.pending_command_headroom()?;
         let mut certified = continuation.clone();

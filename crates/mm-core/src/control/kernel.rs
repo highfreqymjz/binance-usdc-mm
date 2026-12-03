@@ -423,9 +423,11 @@ impl InventoryReview {
     /// (on the Learner thread) and carried in memory only. Built once per
     /// review: the reference cycles and the publication share it.
     pub(crate) fn queue_service_law(
-        &mut self, in_flight_seconds: f64, work: &mut dyn SolverWork,
+        &mut self, in_flight_seconds: f64, calendar_seconds: &[f64], work: &mut dyn SolverWork,
     ) -> Result<std::sync::Arc<QueueServiceLaw>> {
-        if let Some(law) = self.queue_law.as_ref().filter(|law| law.in_flight_seconds == in_flight_seconds) {
+        if let Some(law) = self.queue_law.as_ref()
+            .filter(|law| law.in_flight_seconds == in_flight_seconds && law.calendar_seconds == calendar_seconds)
+        {
             return Ok(std::sync::Arc::clone(law));
         }
         let rows = self.live_point_rows(work)?;
@@ -433,6 +435,7 @@ impl InventoryReview {
         let events = rows.iter().map(|row| QueueEventRow {
             probability: row.probability,
             elapsed_seconds: row.elapsed_seconds,
+            support_lower_seconds: row.support_lower_seconds,
             support_upper_seconds: row.support_upper_seconds,
             price_change_ticks: row.price_change_ticks,
             carried_ticks: row.carried_ticks,
@@ -450,6 +453,7 @@ impl InventoryReview {
             expected_seconds,
             events,
             in_flight_seconds,
+            calendar_seconds: calendar_seconds.to_vec(),
             continuation: SolvedContinuation::default(),
         };
         law.validate()?;
@@ -481,16 +485,18 @@ impl InventoryReview {
         let budget = work.remaining();
         let impacts = &self.kernel.point_prices.as_ref()
             .ok_or("Unknown: the queue continuation has no conditional price response by quantity")?.impact;
-        let solved = queue_continuation(&law.events, law.in_flight_seconds, &self.kernel.quantity_laws, impacts, work)?;
+        let solved = queue_continuation(
+            &law.events, law.in_flight_seconds, &law.calendar_seconds, &self.kernel.quantity_laws, impacts, work,
+        )?;
         let charged = budget.saturating_sub(work.remaining());
         static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now_seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
         if now_seconds.saturating_sub(LAST_LOG_SECONDS.load(std::sync::atomic::Ordering::Relaxed)) >= 60 {
             LAST_LOG_SECONDS.store(now_seconds, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("queue continuation: positions ask {} bid {}, duration {:.3} s, own-touch change per event ask {:?} bid {:?} (improve, recede), {} in-flight windows to {:.4} s, solve {:.2} ms, work {charged}",
+            eprintln!("queue continuation: positions ask {} bid {}, duration {:.3} s, own-touch change per event ask {:?} bid {:?} (improve, recede), {} in-flight windows to {:.4} s, {} calendar nodes, solve {:.2} ms, work {charged}",
                 solved.sides[0].positions, solved.sides[1].positions, solved.duration_seconds,
                 solved.sides[0].ends, solved.sides[1].ends, solved.windows.len() - 1, law.in_flight_seconds,
-                started.elapsed().as_secs_f64() * 1e3);
+                law.calendar_seconds.len(), started.elapsed().as_secs_f64() * 1e3);
         }
         Ok(law.continuation.install(std::sync::Arc::new(solved)))
     }
@@ -510,6 +516,36 @@ pub(super) const FILL_SECONDS: usize = 2;
 pub(super) const REST_SECONDS: usize = 3;
 pub(super) const RECEDE_MARK: usize = 4;
 pub(super) const WINDOWS: usize = 5;
+/// The tables of each calendar node, after the in-flight windows: the
+/// lot's Keep law truncated at the node (`queue_continuation`).
+const CAL_FILL: usize = 0;
+const CAL_MARK: usize = 1;
+const CAL_REST: usize = 2;
+const CAL_IMPROVE: usize = 3;
+const CAL_RECEDE: usize = 4;
+const CAL_RECEDE_MARK: usize = 5;
+const CALENDAR: usize = 6;
+
+/// One calendar node v of `queue_continuation`: the rows whose event falls
+/// by v, by the node their remaining time v − t falls to (linear between
+/// adjacent nodes), as the truncated recursion reads them.
+struct CalendarNode {
+    /// Mass of the own-side changes by v: improving, receding, and the
+    /// receding ones times their price change.
+    improve: f64,
+    recede: f64,
+    recede_mark: f64,
+    /// Σ w·t over the events by v and Σ w·v over the later ones: the lot's
+    /// resting time to min(event, v) of the first event.
+    seconds: f64,
+    /// (mass, mass × change) of the rows that leave the lot where it is, by
+    /// node of the remaining time.
+    leave: Vec<(f64, f64)>,
+    /// Per serving channel: (mass, mass × carried) of its rows by v, and by
+    /// node of the remaining time.
+    serve_direct: Vec<[f64; 2]>,
+    serve: Vec<Vec<[f64; 2]>>,
+}
 
 /// The queue continuation of a resting order on each side (#407 K6, final
 /// design §6/§10), solved once per published reference on the rows of its
@@ -594,10 +630,48 @@ pub(super) const WINDOWS: usize = 5;
 /// duration bounds the Keep policy: after N events the order still rests
 /// with probability (1 − ω)^N ≤ ε (binary64), and no event lasts longer
 /// than its row's time support.
+///
+/// Truncated at calendar nodes (final design §7/§10: K3 gives the joint law
+/// at a boundary v, not only the whole step). For each node v_g of
+/// `calendar` and position x, the Keep policy of the lot is cut at v_g:
+///   A_g(x)  P(the lot fills by v_g before an own-side change),
+///   C_g(x)  E[price change from the start to that fill; it],
+///   D_g(x)  E[min(time the lot rests, v_g)],
+///   E^I_g(x), E^R_g(x)  P(an improving / receding own-side change by v_g
+///           finds the lot unfilled),
+///   C^R_g(x) E[price change from the start through that receding change; it].
+/// The lot is still resting at v_g with 1 − A − E^I − E^R. The event times
+/// form the renewal process of the same rows: each row's time is the law
+/// on its support [a, b] with the row's mass and conditional mean, as two
+/// atoms at a and b (an atom at a counts by v when a < v, one at b when
+/// b ≤ v: the bucket's open and closed ends), and a value at the remaining
+/// time v − t is read linearly between adjacent nodes (v_0 = 0, where every
+/// table is 0). With, for node g, the counted atoms (t, w) by row class and
+/// by the node their remaining time falls to:
+///   A_g(x) = Σ_serving w [T(x) + (p ∗ A_{v−t})(x)] + Σ_leaving w A_{v−t}(x),
+///   E^I_g(x) = Σ_improving w + Σ_serving w (p ∗ E^I_{v−t})(x) + Σ_leaving w E^I_{v−t}(x),
+///   D_g(x) = Σ_counted w t + Σ_later w v_g + Σ_serving w (p ∗ D_{v−t})(x) + Σ_leaving w D_{v−t}(x),
+/// E^R like E^I, and C, C^R carry the row's change as C and C_R do above.
+/// A row whose remaining time falls in (v_{g−1}, v_g] enters its own node's
+/// equation, solved as p₀ is. As x → ∞ (a lot no trade reaches) A and C
+/// are 0 and E, D, C^R are the limits of the same recursion with every
+/// trade leaving the lot where it is; each node's tables end where A and C
+/// are below precision and E, D, C^R within it of those limits. Declared
+/// approximation: the two-atom law of an event inside its time bucket and
+/// the linear reading between nodes; at a node that is a bucket boundary,
+/// the first event's law is exact (a deterministic step of 1 s has no mass
+/// by 0.5 s; an Exp(1) step has 1 − e^{−0.5} by the boundary 0.5 s).
 fn queue_continuation(
-    rows: &[QueueEventRow], in_flight_seconds: f64, quantity_laws: &[AggregateQuantityLaw],
+    rows: &[QueueEventRow], in_flight_seconds: f64, calendar: &[f64], quantity_laws: &[AggregateQuantityLaw],
     impacts: &[ServicePmf], work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
+    if calendar.iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
+        || calendar.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("invalid queue continuation calendar".into());
+    }
+    let months = calendar.len();
+    let cal: Vec<f64> = std::iter::once(0.0).chain(calendar.iter().copied()).collect();
     if impacts.len() != quantity_laws.len() {
         return Err("queue continuation price marks do not match the market law".into());
     }
@@ -613,8 +687,28 @@ fn queue_continuation(
         windows.push(in_flight_seconds);
     }
     let nodes = windows.len() - 1;
-    let tables = WINDOWS + 2 * nodes;
-    work.charge(rows.len().saturating_mul(2 * nodes))?;
+    let base = WINDOWS + 2 * nodes;
+    let tables = base + CALENDAR * months;
+    // What each table's stopping rule waits for: a probability or a time
+    // that falls to zero, a price change that settles at its limit, or a
+    // table that is within a probability of its limit (`Limit`).
+    #[derive(PartialEq)]
+    enum Precision { Probability, Seconds, Mark, Limit }
+    let precision = |table: usize| -> Precision {
+        match table {
+            FILL => Precision::Probability,
+            FILL_SECONDS => Precision::Seconds,
+            REST_SECONDS | RECEDE_MARK => Precision::Limit,
+            MARK => Precision::Mark,
+            table if table < base => if (table - WINDOWS) % 2 == 0 { Precision::Probability } else { Precision::Mark },
+            table => match (table - base) % CALENDAR {
+                CAL_FILL => Precision::Probability,
+                CAL_MARK => Precision::Mark,
+                _ => Precision::Limit,
+            },
+        }
+    };
+    work.charge(rows.len().saturating_mul(2 * nodes + 2 * months))?;
     let pmfs: Vec<ServicePmf> = quantity_laws.iter().map(AggregateQuantityLaw::point_pmf).collect();
     let (mut longest_fill, mut duration_seconds) = (0.0_f64, 0.0_f64);
     let mut sides = Vec::with_capacity(2);
@@ -717,12 +811,114 @@ fn queue_continuation(
                 return Err("Unknown: a queue in-flight window has no event that moves it".into());
             }
         }
+        // Calendar nodes: the counted atoms of every row, by class and by
+        // the node their remaining time falls to.
+        let mut calendar_nodes = Vec::with_capacity(months);
+        for g in 1..=months {
+            let v = cal[g];
+            let mut node = CalendarNode {
+                improve: 0.0, recede: 0.0, recede_mark: 0.0, seconds: 0.0,
+                leave: vec![(0.0, 0.0); g + 1],
+                serve_direct: vec![[0.0; 2]; channels.len()],
+                serve: vec![vec![[0.0; 2]; g + 1]; channels.len()],
+            };
+            for row in rows {
+                let (low, high) = (row.support_lower_seconds, row.support_upper_seconds);
+                // (time, weight, counted by v) of the row's two atoms.
+                let atoms = if high > low {
+                    let upper = row.probability * (row.elapsed_seconds - low) / (high - low);
+                    [(low, row.probability - upper, low < v), (high, upper, high <= v)]
+                } else {
+                    [(high, row.probability, high <= v), (high, 0.0, false)]
+                };
+                for (time, weight, counted) in atoms {
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    if !counted {
+                        node.seconds += weight * v;
+                        continue;
+                    }
+                    node.seconds += weight * time;
+                    let remaining = v - time;
+                    let at = cal[..=g].partition_point(|&node| node <= remaining) - 1;
+                    let split = if at == g {
+                        [(g, 1.0), (g, 0.0)]
+                    } else {
+                        let upper = (remaining - cal[at]) / (cal[at + 1] - cal[at]);
+                        [(at, 1.0 - upper), (at + 1, upper)]
+                    };
+                    if let Some(receding) = ends(row) {
+                        if receding {
+                            node.recede += weight;
+                            node.recede_mark += weight * row.price_change_ticks;
+                        } else {
+                            node.improve += weight;
+                        }
+                    } else if let Some(channel) = serves(row) {
+                        let index = channels.iter().position(|entry| entry.0 == channel)
+                            .ok_or("queue calendar lost its serving channel")?;
+                        node.serve_direct[index][0] += weight;
+                        node.serve_direct[index][1] += weight * row.carried_ticks;
+                        for (h, share) in split {
+                            node.serve[index][h][0] += share * weight;
+                            node.serve[index][h][1] += share * weight * row.carried_ticks;
+                        }
+                    } else {
+                        for (h, share) in split {
+                            node.leave[h].0 += share * weight;
+                            node.leave[h].1 += share * weight * row.price_change_ticks;
+                        }
+                    }
+                }
+            }
+            if !(node.leave[g].0 < 1.0) {
+                return Err("Unknown: a queue calendar node has no event that moves it".into());
+            }
+            calendar_nodes.push(node);
+        }
+        // The limits as x → ∞: every trade leaves the lot where it is.
+        let mut limits = vec![[0.0_f64; CALENDAR]; months + 1];
+        for g in 1..=months {
+            let node = &calendar_nodes[g - 1];
+            let passing = |h: usize| -> (f64, f64) {
+                let mut mass = node.leave[h].0;
+                let mut change = node.leave[h].1;
+                for (at, serve) in node.serve.iter().enumerate() {
+                    mass += serve[h][0];
+                    change += serve[h][0] * totals[at] + serve[h][1];
+                }
+                (mass, change)
+            };
+            let (mut improve, mut recede, mut rest) = (node.improve, node.recede, node.seconds);
+            let mut recede_mark = node.recede_mark;
+            for h in 1..g {
+                let (mass, change) = passing(h);
+                improve += mass * limits[h][CAL_IMPROVE];
+                recede += mass * limits[h][CAL_RECEDE];
+                rest += mass * limits[h][CAL_REST];
+                recede_mark += mass * limits[h][CAL_RECEDE_MARK] + change * limits[h][CAL_RECEDE];
+            }
+            let (mass, change) = passing(g);
+            let own = 1.0 - mass;
+            if !(own > 0.0) {
+                return Err("Unknown: a queue calendar node has no event that moves it".into());
+            }
+            limits[g][CAL_IMPROVE] = (improve / own).clamp(0.0, 1.0);
+            limits[g][CAL_RECEDE] = (recede / own).clamp(0.0, 1.0);
+            limits[g][CAL_REST] = rest / own;
+            limits[g][CAL_RECEDE_MARK] = (recede_mark + change * limits[g][CAL_RECEDE]) / own;
+            for kind in 0..CALENDAR {
+                beyond[base + CALENDAR * (g - 1) + kind] = limits[g][kind];
+            }
+        }
+        let mut calendar_closed = vec![false; months + 1];
         let mut series: Vec<Vec<Series>> = channels.iter().map(|&(channel, ..)| {
             let ratio = pmfs[channel].ratio();
             beyond.iter().map(|&value| Series::new(ratio, value)).collect()
         }).collect();
         let per_position = channels.iter().map(|&(channel, ..)| pmfs[channel].work()).sum::<usize>()
-            .saturating_mul(8 + 2 * nodes * (nodes + 1)).saturating_add(tables);
+            .saturating_mul(8 + 2 * nodes * (nodes + 1) + 9 * months * (months + 1)).saturating_add(tables);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut values = vec![0.0; tables];
         // An in-flight window whose tables have fallen below precision: it
@@ -792,17 +988,80 @@ fn queue_continuation(
                 values[WINDOWS + 2 * (g - 1)] = within;
                 values[WINDOWS + 2 * (g - 1) + 1] = (within_mark + leave[g][g].1 * within) / own;
             }
+            for g in 1..=months {
+                let index = |kind: usize| base + CALENDAR * (g - 1) + kind;
+                if calendar_closed[g] {
+                    for kind in 0..CALENDAR {
+                        values[index(kind)] = beyond[index(kind)];
+                    }
+                    continue;
+                }
+                let node = &calendar_nodes[g - 1];
+                let (mut fill, mut mark, mut rest) = (0.0, 0.0, node.seconds);
+                let (mut improve, mut recede, mut recede_mark) = (node.improve, node.recede, node.recede_mark);
+                for (at, (&(channel, ..), held)) in channels.iter().zip(&series).enumerate() {
+                    let pmf = &pmfs[channel];
+                    let impact = &impacts[channel];
+                    let direct = node.serve_direct[at];
+                    fill += direct[0] * tails[at][0];
+                    mark += direct[0] * tails[at][1] + direct[1] * tails[at][0];
+                    for h in 1..=g {
+                        let [mass, carried] = node.serve[at][h];
+                        if mass == 0.0 && carried == 0.0 {
+                            continue;
+                        }
+                        let table = |kind: usize| &held[base + CALENDAR * (h - 1) + kind];
+                        let reached = pmf.convolve(table(CAL_FILL), x, x - 1)?;
+                        fill += mass * reached;
+                        mark += mass * (impact.convolve(table(CAL_FILL), x, x - 1)? + pmf.convolve(table(CAL_MARK), x, x - 1)?)
+                            + carried * reached;
+                        rest += mass * pmf.convolve(table(CAL_REST), x, x - 1)?;
+                        improve += mass * pmf.convolve(table(CAL_IMPROVE), x, x - 1)?;
+                        let receded = pmf.convolve(table(CAL_RECEDE), x, x - 1)?;
+                        recede += mass * receded;
+                        recede_mark += mass * (impact.convolve(table(CAL_RECEDE), x, x - 1)?
+                            + pmf.convolve(table(CAL_RECEDE_MARK), x, x - 1)?) + carried * receded;
+                    }
+                }
+                for h in 1..g {
+                    let (mass, change) = node.leave[h];
+                    let earlier = |kind: usize| values[base + CALENDAR * (h - 1) + kind];
+                    fill += mass * earlier(CAL_FILL);
+                    mark += mass * earlier(CAL_MARK) + change * earlier(CAL_FILL);
+                    rest += mass * earlier(CAL_REST);
+                    improve += mass * earlier(CAL_IMPROVE);
+                    recede += mass * earlier(CAL_RECEDE);
+                    recede_mark += mass * earlier(CAL_RECEDE_MARK) + change * earlier(CAL_RECEDE);
+                }
+                let (mass, change) = node.leave[g];
+                let own = 1.0 - mass;
+                let fill = (fill / own).clamp(0.0, 1.0);
+                let recede = (recede / own).clamp(0.0, 1.0);
+                values[index(CAL_FILL)] = fill;
+                values[index(CAL_MARK)] = (mark + change * fill) / own;
+                values[index(CAL_REST)] = rest / own;
+                values[index(CAL_IMPROVE)] = (improve / own).clamp(0.0, 1.0);
+                values[index(CAL_RECEDE)] = recede;
+                values[index(CAL_RECEDE_MARK)] = (recede_mark + change * recede) / own;
+            }
             if values.iter().any(|value| !value.is_finite()) {
                 return Err("Unknown: queue continuation is not finite".into());
             }
             for tables in &mut series {
                 for (index, (table, &value)) in tables.iter_mut().zip(&values).enumerate() {
-                    if index < WINDOWS || !closed[(index - WINDOWS) / 2 + 1] {
+                    let open = if index < WINDOWS {
+                        true
+                    } else if index < base {
+                        !closed[(index - WINDOWS) / 2 + 1]
+                    } else {
+                        !calendar_closed[(index - base) / CALENDAR + 1]
+                    };
+                    if open {
                         table.push(value);
                     }
                 }
             }
-            mark_scale = (0..tables).filter(|table| ![FILL, FILL_SECONDS, REST_SECONDS].contains(table) && (*table < WINDOWS || (*table - WINDOWS) % 2 == 1))
+            mark_scale = (0..tables).filter(|&table| precision(table) == Precision::Mark)
                 .map(|table| (values[table] - beyond[table]).abs()).fold(mark_scale, f64::max);
             time_scale = time_scale.max(values[FILL_SECONDS]);
             if fill > 0.0 {
@@ -811,12 +1070,11 @@ fn queue_continuation(
             // D(∞) − D(x) = W(x) D(∞) and C_R(∞) − C_R(x) is of the order of
             // W(x) times the mark scale: once every probability is below
             // precision, every table is its limit to the same precision.
-            let settled = (0..tables).all(|table| match table {
-                REST_SECONDS | RECEDE_MARK => true,
-                FILL => fill <= f64::EPSILON,
-                FILL_SECONDS => values[table] <= f64::EPSILON * time_scale,
-                table if table >= WINDOWS && (table - WINDOWS) % 2 == 0 => values[table] <= f64::EPSILON,
-                table => (values[table] - beyond[table]).abs() <= f64::EPSILON * mark_scale.max(beyond[table].abs()),
+            let settled = (0..tables).all(|table| match precision(table) {
+                Precision::Limit => true,
+                Precision::Probability => values[table] <= f64::EPSILON,
+                Precision::Seconds => values[table] <= f64::EPSILON * time_scale,
+                Precision::Mark => (values[table] - beyond[table]).abs() <= f64::EPSILON * mark_scale.max(beyond[table].abs()),
             });
             if settled || channels.is_empty() {
                 break;
@@ -825,6 +1083,17 @@ fn queue_continuation(
                 closed[g] = closed[g] || (values[WINDOWS + 2 * (g - 1)] <= f64::EPSILON
                     && values[WINDOWS + 2 * (g - 1) + 1].abs() <= f64::EPSILON * mark_scale);
             }
+            // A calendar node whose lot law is its limit to precision: no
+            // trade reaches the lot by v_g any more.
+            for g in 1..=months {
+                let index = |kind: usize| base + CALENDAR * (g - 1) + kind;
+                let near = |kind: usize, scale: f64| (values[index(kind)] - beyond[index(kind)]).abs() <= f64::EPSILON * scale;
+                calendar_closed[g] = calendar_closed[g] || (values[index(CAL_FILL)] <= f64::EPSILON
+                    && values[index(CAL_MARK)].abs() <= f64::EPSILON * mark_scale
+                    && near(CAL_IMPROVE, 1.0) && near(CAL_RECEDE, 1.0)
+                    && near(CAL_RECEDE_MARK, mark_scale.max(beyond[index(CAL_RECEDE_MARK)].abs()))
+                    && near(CAL_REST, time_scale.max(beyond[index(CAL_REST)])));
+            }
             // The stopping rule is reachable only while a bin sum resolves
             // finer than what it waits for (`Series::resolution`). Past that
             // the table cannot be completed in binary64: reported, not run
@@ -832,12 +1101,11 @@ fn queue_continuation(
             // A rounding r of the bin sums holds a table at about
             // r (1 − p₀)/ω, the equation's own amplification.
             let unresolved = series.first().is_some_and(|tables| (0..tables.len()).any(|table| {
-                let waits_for = match table {
-                    REST_SECONDS | RECEDE_MARK => return false,
-                    FILL_SECONDS => f64::EPSILON * time_scale,
-                    FILL => f64::EPSILON,
-                    table if (table - WINDOWS) % 2 == 0 => f64::EPSILON,
-                    _ => f64::EPSILON * mark_scale,
+                let waits_for = match precision(table) {
+                    Precision::Limit => return false,
+                    Precision::Seconds => f64::EPSILON * time_scale,
+                    Precision::Probability => f64::EPSILON,
+                    Precision::Mark => f64::EPSILON * mark_scale,
                 };
                 waits_for > 0.0 && !(tables[table].resolution() * stay / terminal < waits_for)
             }));
@@ -855,6 +1123,7 @@ fn queue_continuation(
             positions,
             beyond,
             ends: [improve, recede],
+            calendar_base: base,
         });
     }
     let [ask, bid]: [QueueContinuation; 2] = sides.try_into().map_err(|_| "queue continuation lost a side")?;
@@ -862,7 +1131,7 @@ fn queue_continuation(
     if !(duration_seconds.is_finite() && duration_seconds > 0.0) {
         return Err("Unknown: queue continuation duration is not finite".into());
     }
-    Ok(QueueContinuationLaw { sides: [ask, bid], duration_seconds, windows })
+    Ok(QueueContinuationLaw { sides: [ask, bid], duration_seconds, windows, calendar: cal })
 }
 
 /// ⌈queue + lots⌉: the served volume at which lot `lots` of an order with
@@ -1181,6 +1450,12 @@ pub struct QueueServiceLaw {
     /// without retained Cancel or Amend evidence: such a law values no
     /// order in flight.
     pub in_flight_seconds: f64,
+    /// The calendar nodes of the reference's finite-horizon values, seconds
+    /// after a quote's Post, increasing and positive: the continuation also
+    /// holds each lot's law truncated at every one of them
+    /// (`queue_continuation`, `ReferenceCycle::truncated`). Empty: no
+    /// truncated law.
+    pub calendar_seconds: Vec<f64>,
     #[serde(skip)]
     pub continuation: SolvedContinuation,
 }
@@ -1192,7 +1467,9 @@ pub struct QueueEventRow {
     /// Point probability, normalized over the review's rows.
     pub probability: f64,
     pub elapsed_seconds: f64,
-    /// Upper end of the row's time support, seconds.
+    /// The row's time support [lower, upper), seconds: its time bucket (the
+    /// horizon itself for the row on which nothing happened).
+    pub support_lower_seconds: f64,
     pub support_upper_seconds: f64,
     /// `PointPrice::change_ticks` and `carried_ticks` of the row.
     pub price_change_ticks: f64,
@@ -1256,6 +1533,8 @@ pub struct QueueContinuationLaw {
     pub duration_seconds: f64,
     /// The in-flight windows, seconds, increasing from 0 (no window).
     pub(super) windows: Vec<f64>,
+    /// The calendar nodes, seconds, increasing from 0 (no node).
+    pub(super) calendar: Vec<f64>,
 }
 
 /// The exposure of an order whose command is in flight, as a mixture of the
@@ -1336,6 +1615,20 @@ pub(super) struct QueueContinuation {
     beyond: Vec<f64>,
     /// Mass per event of an own-side touch change: [improving, receding].
     pub(super) ends: [f64; 2],
+    /// Index of the first calendar table.
+    calendar_base: usize,
+}
+
+/// One lot's Keep law truncated at a calendar node (`queue_continuation`):
+/// A, C, D, E^I, E^R, C^R.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CalendarLot {
+    pub fill: f64,
+    pub mark: f64,
+    pub rest_seconds: f64,
+    pub improve: f64,
+    pub recede: f64,
+    pub recede_mark: f64,
 }
 
 impl QueueContinuation {
@@ -1361,6 +1654,23 @@ impl QueueContinuation {
             rest_seconds: self.value(REST_SECONDS, x),
             recede: self.recede_share() * (1.0 - fill),
             recede_mark: self.value(RECEDE_MARK, x),
+        }
+    }
+
+    /// The lot at position x ≥ 1 truncated at calendar node `node` (node 0,
+    /// the start, and position 0, a lot already filled, are all zero).
+    pub(super) fn calendar(&self, node: usize, x: i64) -> CalendarLot {
+        if node == 0 || x <= 0 {
+            return CalendarLot::default();
+        }
+        let at = |kind: usize| self.value(self.calendar_base + CALENDAR * (node - 1) + kind, x);
+        CalendarLot {
+            fill: at(CAL_FILL),
+            mark: at(CAL_MARK),
+            rest_seconds: at(CAL_REST),
+            improve: at(CAL_IMPROVE),
+            recede: at(CAL_RECEDE),
+            recede_mark: at(CAL_RECEDE_MARK),
         }
     }
 
@@ -1423,11 +1733,15 @@ impl QueueServiceLaw {
         if !super::model::is_sha256(&self.market_parameters_sha256)
             || !(self.expected_seconds.is_finite() && self.expected_seconds > 0.0)
             || !(self.in_flight_seconds.is_finite() && self.in_flight_seconds >= 0.0)
+            || self.calendar_seconds.iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
+            || self.calendar_seconds.windows(2).any(|pair| pair[0] >= pair[1])
             || !(event_mass <= 1.0 + self.events.len() as f64 * f64::EPSILON)
             || self.events.iter().any(|row| row.trade.is_some_and(|(aggressor, _)| !matches!(aggressor, -1 | 1))
                 || row.shift.is_some_and(|(side, _)| !matches!(side, -1 | 1))
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
+                || !(row.support_lower_seconds.is_finite() && row.support_lower_seconds >= 0.0
+                    && row.support_lower_seconds <= row.elapsed_seconds)
                 || !(row.support_upper_seconds.is_finite() && row.support_upper_seconds >= row.elapsed_seconds)
                 || !row.price_change_ticks.is_finite() || !row.carried_ticks.is_finite())
         {
@@ -1500,6 +1814,40 @@ pub(crate) struct ReferenceCycle {
     pub seconds: f64,
     /// Bound on the time from the Post to any fill the cycle values.
     pub window_seconds: f64,
+    /// The cycle truncated at each calendar node of its queue service law
+    /// (`QueueServiceLaw::calendar_seconds`), in node order.
+    pub truncated: Vec<CycleTruncation>,
+}
+
+/// The cycle of a `ReferenceCycle` cut at a calendar node v seconds after
+/// the Post, σ the time the cycle ends (the order filled, or its Cancel or
+/// a rejection answered: the true no-order state), F the lots filled (final
+/// design §7/§10). Every entry is a mass of the one normalized cycle law:
+/// Σ `running` + Σ `ended` = 1. The finite-horizon values read it as
+///   V(v, q) = E[r_{0, min(σ, v)} + 1{σ ≤ v} V(v − σ, q + sF) + 1{σ > v} G(z_v)],
+/// with the reward to min(σ, v) = `profit` − ν_r `requests` − ν_c
+/// `capital_seconds` + Σ_k h(q + s k) `holding[k]` (h the holding reward
+/// rate of each inventory, from its Wait law), and the law of σ over
+/// (v_{h−1}, v_h] from `ended` at adjacent nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CycleTruncation {
+    /// v, seconds after the Post.
+    pub seconds: f64,
+    /// P(σ > v, F_v = k), k = 0..=L: the order rests, or its Cancel is in
+    /// flight, at v with k lots filled.
+    pub running: Vec<f64>,
+    /// P(σ ≤ v, F = k), k = 0..=L.
+    pub ended: Vec<f64>,
+    /// E[the fills by min(σ, v): edge at the cut's prediction price less
+    /// the fee, plus the price change to each fill], money.
+    pub profit: f64,
+    /// E[requests by min(σ, v)]: the Post and the policy's Cancel.
+    pub requests: f64,
+    /// E[margin of each unfilled lot × its time unfilled within min(σ, v)],
+    /// money × seconds.
+    pub capital_seconds: f64,
+    /// E[seconds within [0, min(σ, v)] at inventory origin + s·k], k = 0..=L.
+    pub holding: Vec<f64>,
 }
 
 impl InventoryReview {
@@ -1511,7 +1859,7 @@ impl InventoryReview {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_cycle(
         &mut self, execution: &ExecutionLaw, contract: &crate::contracts::Contract, side: i8, price: i64, lots: i64,
-        ahead: Interval, origin: i64, fee: &super::reward::MakerFee, work: &mut dyn SolverWork,
+        ahead: Interval, origin: i64, fee: &super::reward::MakerFee, calendar_seconds: &[f64], work: &mut dyn SolverWork,
     ) -> Result<ReferenceCycle> {
         let count = usize::try_from(lots).ok().filter(|&count| count > 0).ok_or("reference cycle has no quantity")?;
         if if side > 0 { price < self.touch.bid_ticks } else { price > self.touch.ask_ticks } {
@@ -1530,7 +1878,7 @@ impl InventoryReview {
         if !(queue.is_finite() && queue >= 0.0 && queue < (i64::MAX / 4) as f64) {
             return Err("Unknown: queue position outside the queue service law".into());
         }
-        let law = self.queue_service_law(clock.in_flight_seconds()?, work)?;
+        let law = self.queue_service_law(clock.in_flight_seconds()?, calendar_seconds, work)?;
         let solved = self.queue_continuation(&law, work)?;
         let table = &solved.sides[usize::from(side > 0)];
         let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
@@ -1548,6 +1896,7 @@ impl InventoryReview {
             side, reach: Vec::with_capacity(count), rest: Vec::with_capacity(count),
             profit: 0.0, requests: 1.0, capital_seconds: 0.0, seconds: 0.0,
             window_seconds: solved.duration_seconds + law.in_flight_seconds,
+            truncated: Vec::new(),
         };
         let mut previous_capital = point_capital_money(contract, self.touch.margin_mark_atoms, price, origin.unsigned_abs())?;
         let mut unfilled = 1.0;
@@ -1574,12 +1923,212 @@ impl InventoryReview {
         // The policy's Cancel: an own-side change finds the order unfilled.
         cycle.requests += live * unfilled;
         cycle.seconds = *cycle.rest.last().ok_or("reference cycle has no quantity")?;
+        // The margin each lot adds over the one before it.
+        let mut margins = Vec::with_capacity(count + 1);
+        margins.push(0.0);
+        let mut below = point_capital_money(contract, self.touch.margin_mark_atoms, price, origin.unsigned_abs())?;
+        for j in 1..=lots {
+            let capital = point_capital_money(contract, self.touch.margin_mark_atoms, price, origin.unsigned_abs() + j as u64)?;
+            margins.push(capital - below);
+            below = capital;
+        }
+        cycle.truncated = truncated_cycle(
+            &solved, table, &clock, queue as i64, lots, live, edge, s * u, &margins, work,
+        )?;
         if !(cycle.seconds.is_finite() && cycle.seconds > 0.0 && cycle.profit.is_finite() && cycle.capital_seconds.is_finite()) {
             return Err("Unknown: reference cycle is not finite or has no duration".into());
         }
         Ok(cycle)
     }
 }
+
+/// The cycle of `reference_cycle` cut at every calendar node of `solved`
+/// (`CycleTruncation`). The cycle is the Keep phase of the continuation
+/// tables, then, on an own-side change, the policy's Cancel in flight:
+/// - Keep: the calendar tables at x_k = `queue` + k give, at node g, the
+///   order resting with k filled, B(x_{k+1}) − B(x_k) with
+///   B = 1 − A − E^I − E^R (B(x_0) = 0), the order filled in full by A(x_L),
+///   its fills, prices and resting times.
+/// - A change in (v_{h−1}, v_h] with k filled has mass ΔE(x_{k+1}) −
+///   ΔE(x_k), ΔE the increment of E over the cell; it is taken at v_h
+///   (declared: at most one cell late). The Cancel flight then lasts until
+///   the Cancel answer law answers (`alive`, its unanswered share for good).
+///   After an improving change the order rests behind the touch and fills
+///   nothing; after a receding change it is the best quote, its remaining
+///   lots at the front positions 1, 2, … filled within θ seconds of the
+///   change by the in-flight window law K_θ, K^C_θ (linear between the
+///   published windows, held at the last one past it: declared, it leaves
+///   out fills of a never-answered Cancel past the last window), and the
+///   price change to such a fill is C^R through the change plus K^C after.
+/// - Rejected Posts end the cycle at once with nothing filled; the Post's
+///   own answer time is not carried (as in `reference_cycle`).
+/// The integrals over the flight are exact for K linear between windows and
+/// the answer law constant between its steps.
+#[allow(clippy::too_many_arguments)]
+fn truncated_cycle(
+    solved: &QueueContinuationLaw, table: &QueueContinuation, clock: &super::fill::CommandClock<'_>,
+    queue: i64, lots: i64, live: f64, edge: f64, money_per_tick: f64, margins: &[f64],
+    work: &mut dyn SolverWork,
+) -> Result<Vec<CycleTruncation>> {
+    let months = solved.calendar.len() - 1;
+    if months == 0 {
+        return Ok(Vec::new());
+    }
+    let count = usize::try_from(lots).map_err(|_| "reference cycle quantity overflow")?;
+    work.charge(months.saturating_mul(months).saturating_mul(count + 2).saturating_mul(4))?;
+    reserve_solver_items::<f64>(work, (months + 1).saturating_mul(count + 1).saturating_mul(8))?;
+    let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
+    let knots = clock.in_flight_knots()?;
+    let windows = &solved.windows;
+    let last = windows.len() - 1;
+    // (K, K^C) of the front position i at flight time θ: linear between the
+    // published windows, the last one past them; position 0 is filled.
+    let window = |i: usize, theta: f64| -> (f64, f64) {
+        if i == 0 {
+            return (1.0, 0.0);
+        }
+        if last == 0 || theta <= 0.0 {
+            return (0.0, 0.0);
+        }
+        if theta >= windows[last] {
+            return table.window(last, i as i64);
+        }
+        let at = windows.partition_point(|&window| window <= theta) - 1;
+        let low = if at == 0 { (0.0, 0.0) } else { table.window(at, i as i64) };
+        let high = table.window(at + 1, i as i64);
+        let share = (theta - windows[at]) / (windows[at + 1] - windows[at]);
+        (low.0 + share * (high.0 - low.0), low.1 + share * (high.1 - low.1))
+    };
+    // The flight of θ seconds since the change, per front position i =
+    // 0..=L (+1 a zero): answered K and K^C mixed over the answers by θ,
+    // the same at θ for the unanswered mass, and ∫_0^θ alive(s) K_s(i) ds.
+    struct Flight { answered: Vec<f64>, answered_mark: Vec<f64>, open: Vec<f64>, open_mark: Vec<f64>, occupied: Vec<f64>, alive: f64 }
+    let flight = |theta: f64| -> Result<Flight> {
+        let mut flight = Flight {
+            answered: vec![0.0; count + 2], answered_mark: vec![0.0; count + 2],
+            open: vec![0.0; count + 2], open_mark: vec![0.0; count + 2], occupied: vec![0.0; count + 2],
+            alive: alive(theta)?,
+        };
+        let mut previous = 1.0;
+        for &knot in knots.iter().filter(|&&knot| knot >= 0.0 && knot <= theta) {
+            let now = alive(knot)?.min(previous);
+            let mass = previous - now;
+            previous = now;
+            if mass > 0.0 {
+                for i in 0..=count {
+                    let (k, k_mark) = window(i, knot);
+                    flight.answered[i] += mass * k;
+                    flight.answered_mark[i] += mass * k_mark;
+                }
+            }
+        }
+        for i in 0..=count {
+            let (k, k_mark) = window(i, theta);
+            flight.open[i] = flight.alive * k;
+            flight.open_mark[i] = flight.alive * k_mark;
+        }
+        // Breakpoints of the integrand on [0, θ].
+        let mut points: Vec<f64> = windows.iter().chain(&knots).copied().filter(|&point| point > 0.0 && point < theta).collect();
+        points.push(0.0);
+        points.push(theta);
+        points.sort_by(f64::total_cmp);
+        points.dedup();
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let weight = alive(a)? * (b - a) / 2.0;
+            for i in 0..=count {
+                flight.occupied[i] += weight * (window(i, a).0 + window(i, b).0);
+            }
+        }
+        Ok(flight)
+    };
+    let mut flights: std::collections::HashMap<u64, std::rc::Rc<Flight>> = std::collections::HashMap::new();
+    let mut flight_at = |theta: f64| -> Result<std::rc::Rc<Flight>> {
+        if let Some(found) = flights.get(&theta.to_bits()) {
+            return Ok(std::rc::Rc::clone(found));
+        }
+        let made = std::rc::Rc::new(flight(theta)?);
+        flights.insert(theta.to_bits(), std::rc::Rc::clone(&made));
+        Ok(made)
+    };
+    // The Keep tables at every node and lot, lot 0 filled.
+    let lots_at = |node: usize| -> Vec<CalendarLot> {
+        (0..=count).map(|k| table.calendar(node, queue + k as i64)).collect()
+    };
+    let keep: Vec<Vec<CalendarLot>> = (0..=months).map(lots_at).collect();
+    let mut truncated = Vec::with_capacity(months);
+    for g in 1..=months {
+        let v = solved.calendar[g];
+        let mut cut = CycleTruncation {
+            seconds: v, running: vec![0.0; count + 1], ended: vec![0.0; count + 1],
+            profit: 0.0, requests: 1.0, capital_seconds: 0.0, holding: vec![0.0; count + 1],
+        };
+        cut.ended[0] += 1.0 - live;
+        let at = &keep[g];
+        let resting = |lot: &CalendarLot, k: usize| if k == 0 { 0.0 } else { 1.0 - lot.fill - lot.improve - lot.recede };
+        for k in 0..count {
+            cut.running[k] += live * (resting(&at[k + 1], k + 1) - resting(&at[k], k));
+            cut.holding[k] += live * (at[k + 1].rest_seconds - at[k].rest_seconds);
+        }
+        cut.ended[count] += live * at[count].fill;
+        for k in 1..=count {
+            cut.profit += live * (at[k].fill * edge + money_per_tick * at[k].mark);
+            cut.capital_seconds += live * margins[k] * at[k].rest_seconds;
+        }
+        cut.requests += live * (at[count].improve + at[count].recede);
+        // Changes by cell, each followed by its Cancel flight.
+        for h in 1..=g {
+            let (now, before) = (&keep[h], &keep[h - 1]);
+            let flown = flight_at(v - solved.calendar[h])?;
+            for j in 0..count {
+                let step = |lot: fn(&CalendarLot) -> f64| (lot(&now[j + 1]) - lot(&now[j])) - (lot(&before[j + 1]) - lot(&before[j]));
+                let improved = live * step(|lot| lot.improve);
+                let receded = live * step(|lot| lot.recede);
+                let receded_mark = live * step(|lot| lot.recede_mark);
+                let unfilled_margin: f64 = margins[j + 1..].iter().sum();
+                if improved != 0.0 {
+                    cut.ended[j] += improved * (1.0 - flown.alive);
+                    cut.running[j] += improved * flown.alive;
+                    cut.holding[j] += improved * flown.occupied[0];
+                    cut.capital_seconds += improved * unfilled_margin * flown.occupied[0];
+                }
+                if receded != 0.0 {
+                    let remaining = count - j;
+                    let k_at = |i: usize, table: &[f64]| if i > remaining { 0.0 } else { table[i] };
+                    for i in 0..=remaining {
+                        // Exactly i filled in the flight: answered by θ
+                        // (ended), or still in flight at θ (running, unless
+                        // every lot filled).
+                        let answered = k_at(i, &flown.answered) - k_at(i + 1, &flown.answered);
+                        let open = k_at(i, &flown.open) - k_at(i + 1, &flown.open);
+                        cut.ended[j + i] += receded * answered;
+                        if i == remaining {
+                            cut.ended[j + i] += receded * open;
+                        } else {
+                            cut.running[j + i] += receded * open;
+                            cut.holding[j + i] += receded * (flown.occupied[i] - flown.occupied[i + 1]);
+                        }
+                    }
+                    for i in 1..=remaining {
+                        let filled = flown.answered[i] + flown.open[i];
+                        let filled_mark = flown.answered_mark[i] + flown.open_mark[i];
+                        cut.profit += receded * filled * edge + money_per_tick * (receded_mark * filled + receded * filled_mark);
+                        cut.capital_seconds += receded * margins[j + i] * (flown.occupied[0] - flown.occupied[i]);
+                    }
+                }
+            }
+        }
+        let total: f64 = cut.running.iter().chain(&cut.ended).sum();
+        if !(total.is_finite() && (total - 1.0).abs() <= 1e-9 && cut.profit.is_finite() && cut.capital_seconds.is_finite()
+            && cut.running.iter().chain(&cut.ended).chain(&cut.holding).all(|value| value.is_finite()))
+        {
+            return Err(format!("Unknown: truncated reference cycle at {v} s is not one law (mass {total})"));
+        }
+        truncated.push(cut);
+    }
+    Ok(truncated)
+}
+
 
 /// The point reward of one review row with the given own fills (#407 K4):
 /// fills execute at the row's event, which ends the step, so the position
