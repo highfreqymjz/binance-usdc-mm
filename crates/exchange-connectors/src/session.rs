@@ -15,7 +15,7 @@ use mm_core::{
     orders::Pending,
 };
 use serde::Serialize;
-use std::{cell::RefCell, collections::BTreeMap};
+use std::cell::RefCell;
 #[derive(Clone)]
 pub struct Session {
     pub binding: Binding,
@@ -691,45 +691,40 @@ impl Session {
         self.refresh_health(engine, apply_ns)?;
         Ok(sequence)
     }
-    /// Validity is supplied by the actual request/freshness contract. An
-    /// unbounded or unknown expiry is recorded as unknown, never permission
-    /// to quote. The two endpoints keep separate canonical source identities.
-    #[allow(clippy::too_many_arguments)]
-    pub fn official_at_with_validity(
+    /// The official rules and limits of one exchangeInfo reply become the
+    /// canonical authority observation. `rules` and `evidence_hash` (the
+    /// reply body's) were derived from the reply by the worker that read it;
+    /// here they are compared with the kernel's order bound and the clock,
+    /// and committed. Validity is supplied by the actual request/freshness
+    /// contract: an unbounded or unknown expiry is recorded as unknown,
+    /// never permission to quote.
+    pub fn official_rules_at(
         &mut self,
         engine: &mut Engine,
-        endpoint: &str,
-        raw: &[u8],
+        rules: &crate::instrument::OfficialRules,
+        evidence_hash: String,
         receive_ns: u64,
-        wall_time_ns: Option<u64>,
-        clock_offset_ms: Option<(i64, i64)>,
         valid_until_ns: Option<u64>,
     ) -> Result<u64> {
-        let rate_limits = if endpoint == "/fapi/v1/exchangeInfo" {
-            let validated = (|| {
-                crate::instrument::validate_orders(
-                    &self.binding,
-                    raw,
-                    engine.state().config.maximum_orders,
-                )?;
-                if valid_until_ns.is_some_and(|until| until <= receive_ns) {
-                    return Err("official rules validity already expired at receipt".into());
-                }
-                crate::binance_request_load::parse_limits(raw)
-            })();
-            match validated {
-                Ok(limits) => limits,
-                Err(reason) => {
-                    engine.apply(Event::Trip {
-                        reason: "exchange_rules_changed".into(),
-                    })?;
-                    return Err(reason);
-                }
+        let endpoint = "/fapi/v1/exchangeInfo";
+        let validated = (|| {
+            crate::instrument::check_orders(
+                rules.max_num_orders.clone()?,
+                engine.state().config.maximum_orders,
+            )?;
+            if valid_until_ns.is_some_and(|until| until <= receive_ns) {
+                return Err("official rules validity already expired at receipt".into());
             }
-        } else if endpoint == "/fapi/v1/time" && clock_offset_ms.is_some() {
-            BTreeMap::new()
-        } else {
-            return Err("unsupported or unmeasured official response".into());
+            rules.limits.clone()
+        })();
+        let rate_limits = match validated {
+            Ok(limits) => limits,
+            Err(reason) => {
+                engine.apply(Event::Trip {
+                    reason: "exchange_rules_changed".into(),
+                })?;
+                return Err(reason);
+            }
         };
         let source = format!("official{endpoint}");
         let sequence = engine
@@ -739,15 +734,14 @@ impl Session {
             .map_or(Ok(1), |(s, _)| {
                 s.checked_add(1).ok_or("official source sequence overflow")
             })?;
-        let evidence_hash = crate::hash(raw);
         let observation = mm_core::input::AuthorityObservation {
             endpoint: endpoint.into(),
             evidence_hash: evidence_hash.clone(),
             contract_sha256: mm_core::joint::controller::fingerprint(&self.binding.contract)?,
             receive_ns,
-            wall_time_ns,
+            wall_time_ns: None,
             valid_until_ns,
-            clock_offset_ms,
+            clock_offset_ms: None,
             accounting_time_policy: None,
             rate_limits,
         };
@@ -760,7 +754,7 @@ impl Session {
                 source,
                 sequence,
                 receive_ns,
-                wall_time_ns: wall_time_ns.unwrap_or(0),
+                wall_time_ns: 0,
                 exchange_time_ns: None,
                 evidence_hash,
                 facts: vec![mm_core::input::Fact::AuthorityObservation(observation)],

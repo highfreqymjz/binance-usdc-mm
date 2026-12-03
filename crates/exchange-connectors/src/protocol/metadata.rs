@@ -49,8 +49,9 @@ fn scale(raw: &str) -> Result<u8> {
     }
     Ok(n)
 }
-pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
-    let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+/// `root` is the parsed exchangeInfo reply; one parse serves every symbol
+/// and the rate limits.
+pub fn compile(root: &Value, symbol: &str, version: u64) -> Result<Instrument> {
     let symbols = root
         .get("symbols")
         .and_then(Value::as_array)

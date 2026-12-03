@@ -23,6 +23,24 @@ pub struct Response {
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info>
     #[serde(default)]
     pub counters: BTreeMap<String, u64>,
+    /// What the read worker derived from this reply (`Response::derive`).
+    /// Not part of the evidence envelope.
+    #[serde(skip)]
+    pub derived: Option<Arc<Derived>>,
+}
+/// Everything a reply's consumers need from a whole pass over its body,
+/// computed once, off the event thread, by the worker that read it
+/// (`service::AsyncReads`). The event thread compares these with kernel
+/// state; it does not parse or hash the body again.
+#[derive(Debug)]
+pub struct Derived {
+    /// `crate::hash` of the body.
+    pub body_sha256: String,
+    /// Complete, 2xx, and a JSON body that is not an error object.
+    pub accepted: bool,
+    pub throttle: Option<Throttle>,
+    /// Of a `/fapi/v1/exchangeInfo` reply read for a binding.
+    pub rules: Option<crate::instrument::OfficialRules>,
 }
 mod body_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -60,25 +78,53 @@ impl Response {
     /// (limit) or 418 (IP ban after ignoring 429s), or a Binance rate-limit
     /// error code. Every request path then applies one cooldown before anything
     /// else may be sent.
-    pub fn rate_limited(&self) -> bool {
-        if matches!(self.status, 418 | 429) {
-            return true;
-        }
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.body) else {
-            return false;
-        };
-        v["code"]
-            .as_i64()
-            .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
+    fn rate_limited(&self, parsed: Option<&serde_json::Value>) -> bool {
+        matches!(self.status, 418 | 429)
+            || parsed.is_some_and(|v| {
+                v["code"]
+                    .as_i64()
+                    .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
+            })
+    }
+    fn throttle_of(&self, parsed: Option<&serde_json::Value>) -> Option<Throttle> {
+        self.rate_limited(parsed).then(|| Throttle {
+            retry_after_ms: self.retry_after_seconds.map(|s| s.saturating_mul(1000)),
+            ban: self.status == 418,
+        })
     }
     /// What a rate-limited response asks for: its `Retry-After` in ms, and
     /// whether it is an IP ban (HTTP 418). The cooldown itself is the
     /// kernel's (`Event::RequestThrottled`, `request_budget::ThrottlePolicy`).
     pub fn throttle(&self) -> Option<Throttle> {
-        self.rate_limited().then(|| Throttle {
-            retry_after_ms: self.retry_after_seconds.map(|s| s.saturating_mul(1000)),
-            ban: self.status == 418,
-        })
+        match &self.derived {
+            Some(derived) => derived.throttle,
+            None => self.throttle_of(serde_json::from_slice(&self.body).ok().as_ref()),
+        }
+    }
+    /// `crate::hash` of the body: the worker's when it derived one.
+    pub fn body_sha256(&self) -> String {
+        match &self.derived {
+            Some(derived) => derived.body_sha256.clone(),
+            None => crate::hash(&self.body),
+        }
+    }
+    /// One parse and one hash of the body, for every later consumer. Run by
+    /// the worker that read the reply; `rules` is the binding an
+    /// exchangeInfo reply is checked against.
+    pub fn derive(&mut self, rules: Option<&crate::execution::Binding>) {
+        let parsed =
+            serde_json::from_slice::<serde_json::Value>(&self.body).map_err(|e| e.to_string());
+        let derived = Derived {
+            body_sha256: crate::hash(&self.body),
+            accepted: self.complete
+                && (200..300).contains(&self.status)
+                && parsed
+                    .as_ref()
+                    .is_ok_and(|v| v["result"] != "error" && v.get("error").is_none()),
+            throttle: self.throttle_of(parsed.as_ref().ok()),
+            rules: rules.map(|binding| crate::instrument::official_rules(binding, &parsed)),
+        };
+        self.derived = Some(Arc::new(derived));
     }
 }
 /// `recvWindow` sent with every signed Binance request: the documented
@@ -678,6 +724,7 @@ impl Client {
             body: body.unwrap_or_default(),
             retry_after_seconds,
             counters,
+            derived: None,
         })
     }
 }

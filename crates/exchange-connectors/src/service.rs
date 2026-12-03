@@ -3,7 +3,6 @@ use crate::{
     Result,
     auth::Credentials,
     execution::{Binding, DispatchOptions, WireRequest},
-    hash,
     rest::{Client, Response},
 };
 use mm_core::{
@@ -19,25 +18,46 @@ pub const QUERY_REJECTED: &str = "query incomplete/rejected; recovery remains bl
 /// A query response that arrived after its completion deadline.
 pub const QUERY_LATE: &str = "query response exceeded its bounded completion deadline";
 
+/// A worker's reply, with everything that takes a whole pass over it done
+/// on the worker: the evidence envelope and its journal payload, the body's
+/// parse and hash, and what the reply's consumers take from the parse
+/// (`Response::derive`). The event thread commits the record and compares.
+pub(crate) struct Answer {
+    response: Response,
+    record: Result<mm_core::engine::Encoded>,
+}
+impl Answer {
+    /// Status, headers and partial bytes are evidence too. A JSON envelope
+    /// retains arbitrary body bytes without requiring a complete UTF-8 body.
+    fn prepare(
+        id: u64,
+        mut response: Response,
+        maximum: usize,
+        rules: Option<&Binding>,
+    ) -> Self {
+        let record = serde_json::to_string(&response)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| {
+                if raw.len() > maximum {
+                    return Err("service response outside bounded evidence contract".into());
+                }
+                mm_core::engine::Encoded::service_response(id, raw)
+            });
+        response.derive(rules);
+        Self { response, record }
+    }
+}
 fn persist_response(
     engine: &mut Engine,
     kind: Kind,
-    id: u64,
-    response: &Response,
-    maximum: usize,
+    record: Result<mm_core::engine::Encoded>,
 ) -> Result<()> {
+    let record = record?;
     let started = std::time::Instant::now();
-    let raw = serde_json::to_string(response).map_err(|e| e.to_string())?;
-    if raw.len() > maximum {
-        return Err("service response outside bounded evidence contract".into());
-    }
-    let bytes = raw.len();
-    let encoded_ms = started.elapsed().as_millis();
-    // Status, headers and partial bytes are evidence too. A JSON envelope
-    // retains arbitrary body bytes without requiring a complete UTF-8 body.
-    engine.apply(Event::ServiceResponse { id, raw })?;
+    let bytes = record.payload_bytes();
+    engine.apply_encoded(record)?;
     if started.elapsed().as_millis() >= 100 {
-        eprintln!("service response {kind:?}: {bytes} bytes, encoded at {encoded_ms} ms, journaled at {} ms",
+        eprintln!("service response {kind:?}: {bytes} payload bytes journaled in {} ms",
             started.elapsed().as_millis());
     }
     // A read's response is group-committed (`Engine::deferrable`): every
@@ -126,8 +146,9 @@ pub fn validate_sweep_response(response: &Response) -> Result<()> {
 }
 /// Up to `capacity` reads can be in flight (one by default: the protection
 /// writer; recovery reads use `with_capacity`). Workers own only transport
-/// inputs; every
-/// budget debit, raw response and completion remains on the engine writer.
+/// inputs and what is derived from the reply alone (`Answer`); every budget
+/// debit, the commit of the raw response and completion remain on the
+/// engine writer.
 pub(crate) struct WriteAuthority {
     pub kind: Kind,
     pub path: std::path::PathBuf,
@@ -143,11 +164,10 @@ pub(crate) struct PendingRead {
     id: u64,
     request_hash: String,
     accounting_time: mm_core::request_budget::TimeRange,
-    maximum_response_bytes: usize,
     completion_deadline: std::time::Instant,
     /// The worker's result and the instant it was produced: lateness is
     /// judged on arrival, not on when the event thread next looked.
-    receiver: std::sync::mpsc::Receiver<(Result<Response>, std::time::Instant)>,
+    receiver: std::sync::mpsc::Receiver<(Result<Answer>, std::time::Instant)>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 pub(crate) struct AsyncReads {
@@ -240,13 +260,7 @@ impl AsyncReads {
                     index += 1;
                     continue;
                 }
-                Ok((Ok(response), _)) => persist_response(
-                    engine,
-                    pending.kind,
-                    pending.id,
-                    &response,
-                    pending.maximum_response_bytes,
-                )?,
+                Ok((Ok(answer), _)) => persist_response(engine, pending.kind, answer.record)?,
                 Ok((Err(_), _)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
             self.pending.remove(index);
@@ -304,14 +318,8 @@ impl AsyncReads {
             let pending = self.pending.remove(slot);
             self.completed_id = Some(pending.id);
             match result {
-                Ok(response) => {
-                    persist_response(
-                        engine,
-                        pending.kind,
-                        pending.id,
-                        &response,
-                        pending.maximum_response_bytes,
-                    )?;
+                Ok(Answer { response, record }) => {
+                    persist_response(engine, pending.kind, record)?;
                     if !engine.state().services.contains_key(&pending.id) {
                         return Err("service response arrived after its reservation retired".into());
                     }
@@ -345,14 +353,11 @@ impl AsyncReads {
                         pending.accounting_time,
                         Some(format!("service/{}", pending.id)),
                     )?;
-                    let complete = response.complete
-                        && (200..300).contains(&response.status)
-                        && serde_json::from_slice::<serde_json::Value>(&response.body)
-                            .is_ok_and(|v| v["result"] != "error" && v.get("error").is_none());
+                    let complete = response.derived.as_ref().is_some_and(|d| d.accepted);
                     if pending.kind.is_query() || !complete {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
-                            evidence_hash: complete.then(|| hash(&response.body)),
+                            evidence_hash: complete.then(|| response.body_sha256()),
                         })?;
                     }
                     if !complete {
@@ -445,6 +450,10 @@ impl AsyncReads {
             } else {
                 None
             };
+            // The whole market's rules are checked against the binding by
+            // the worker that reads them (`instrument::OfficialRules`).
+            let rules = (wire.path == "/fapi/v1/exchangeInfo").then(|| binding.clone());
+            let maximum_response_bytes = options.maximum_response_bytes;
             let wire = wire.clone();
             let timestamp = options.timestamp_ms;
             let deadline = admitted_at
@@ -524,7 +533,12 @@ impl AsyncReads {
                         )
                     }
                 })();
-                let _ = sender.send((result, std::time::Instant::now()));
+                // Lateness is the reply's, not the preparation's.
+                let arrived = std::time::Instant::now();
+                let answer = result.map(|response: Response| {
+                    Answer::prepare(id, response, maximum_response_bytes, rules.as_ref())
+                });
+                let _ = sender.send((answer, arrived));
             };
             // A read leaves at once; its attempt is group-committed. A read
             // cannot change venue state, and a crash that loses its attempt
@@ -548,7 +562,6 @@ impl AsyncReads {
                 id,
                 request_hash,
                 accounting_time: options.accounting_time,
-                maximum_response_bytes: options.maximum_response_bytes,
                 completion_deadline: deadline
                     .checked_add(std::time::Duration::from_nanos(timeout_ns))
                     .ok_or("service completion deadline overflow")?,

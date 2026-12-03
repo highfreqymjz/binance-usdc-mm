@@ -55,7 +55,8 @@ const fn binance(endpoint: &'static str, cost: u64) -> Read {
 
 /// Parse authoritative limits, retaining the same dimensions as Binance's
 /// response counters. Unknown types/intervals cannot silently escape tracking.
-pub fn parse_limits(raw: &[u8]) -> Result<BTreeMap<String, Limit>> {
+/// `root` is the parsed exchangeInfo reply.
+pub fn parse_limits(root: &serde_json::Value) -> Result<BTreeMap<String, Limit>> {
     #[derive(Deserialize)]
     struct Response {
         #[serde(rename = "rateLimits")]
@@ -69,8 +70,8 @@ pub fn parse_limits(raw: &[u8]) -> Result<BTreeMap<String, Limit>> {
         interval_num: u64,
         limit: u64,
     }
-    let response: Response =
-        serde_json::from_slice(raw).map_err(|e| format!("invalid exchangeInfo rateLimits: {e}"))?;
+    let response = Response::deserialize(root)
+        .map_err(|e| format!("invalid exchangeInfo rateLimits: {e}"))?;
     if response.rate_limits.is_empty() || response.rate_limits.len() > 64 {
         return Err("exchangeInfo rateLimits absent or excessive".into());
     }
