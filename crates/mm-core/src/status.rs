@@ -212,6 +212,8 @@ pub struct Status {
     #[serde(deserialize_with = "Option::deserialize")]
     pub model_unavailable: Option<String>,
     pub model_outages: u64,
+    /// The test of the Post rejection bound on every real rejection (#407 K7).
+    pub post_rejection_test: crate::control::fill::PostRejectionTest,
     pub market_degraded: Option<String>,
     pub market_trades: Option<u64>,
     pub control_sha256: Option<String>,
@@ -314,6 +316,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .clone()
             .or_else(|| state.model.is_none().then(|| "model_missing".into())),
         model_outages: state.model_outages,
+        post_rejection_test: state.post_rejection_test,
         market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
         market_trades: state.market.as_ref().map(|market| market.trades),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
