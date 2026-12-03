@@ -16,11 +16,12 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin]
 //!
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
-//! sent 29 ms before the cut and unanswered. Peak RSS is reported after the
+//! sent 29 ms before the cut and unanswered; `thin`: the disposal depth law
+//! learns from thin books (5–400 lots a side). Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
 //!
 //! Run it only under a wall-clock alarm and an RSS watchdog: the reference
@@ -170,7 +171,7 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
     for (index, channel) in channels.iter().enumerate() {
         let sign = if index == 0 { 1.0 } else { -1.0 };
         let categories = ClassKey::categories(&channel.marks);
-        let mut sums: Vec<(u64, f64, f64, f64)> = vec![(0, 0.0, 0.0, 0.0); categories.len()];
+        let mut sums: Vec<(u64, f64, f64, f64, f64)> = vec![(0, 0.0, 0.0, 0.0, 0.0); categories.len()];
         for &(_, c, lots) in tape.iter().filter(|event| event.1 == index) {
             let _ = c;
             let g = channel.excitation_strength(lots)?;
@@ -181,18 +182,24 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
             entry.1 += g;
             entry.2 += jump;
             entry.3 += jump * jump + 0.04;
+            entry.4 += lots as f64;
         }
         let mut channel_classes = Vec::new();
-        let (mut events, mut g, mut jump, mut jump2) = (0u64, 0.0, 0.0, 0.0);
-        for ((lower, _), (n, sg, sj, sj2)) in categories.iter().zip(&sums) {
+        let (mut events, mut g, mut jump, mut jump2, mut touched) = (0u64, 0.0, 0.0, 0.0, 0u64);
+        for ((lower, _), (n, sg, sj, sj2, sl)) in categories.iter().zip(&sums) {
             if *n == 0 {
                 continue;
             }
             let count = *n as f64;
+            // The touch changes with a trade that takes about the touch's
+            // 1500 lots, plus a floor of other quote changes in its node.
+            let touch_changed = ((sl / count / 1_500.0 + 0.05).min(0.9) * count).round() as u64;
+            touched += touch_changed;
             channel_classes.push(QuantityImpact {
-                lower_lots: *lower, events: *n, excitation_strength: sg / count, jump_ticks: sj / count,
-                jump_ticks_squared: sj2 / count, forecast_events: *n, forecast_error_ticks: 0.0,
-                forecast_error_ticks_squared: 0.04,
+                lower_lots: *lower, events: *n, mean_lots: sl / count, excitation_strength: sg / count,
+                jump_events: *n, jump_ticks: sj / count, jump_ticks_squared: sj2 / count,
+                touch_events: *n, touch_changed_events: touch_changed,
+                forecast_events: *n, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.04,
             });
             events += n;
             g += sg;
@@ -204,7 +211,13 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
             first.lower_lots = 1;
         }
         let count = events as f64;
-        impacts.push(EventImpact { events, excitation_strength: g / count, jump_ticks: jump / count, jump_ticks_squared: jump2 / count });
+        impacts.push(EventImpact {
+            events, excitation_strength: g / count, jump_events: events, jump_ticks: jump / count,
+            jump_ticks_squared: jump2 / count, shared_node_events: 0,
+            // Quote changes received about 2 ms after the trade of their node.
+            quote_offset_events: touched, quote_offset_seconds: 0.002, quote_offset_seconds_squared: 0.000_005,
+            quote_offset_max_seconds: 0.02,
+        });
         classes.push(channel_classes);
     }
     mm_core::joint::response::PriceResponse::new(model.market.parameters_sha256.clone(), impacts, classes, horizon)
@@ -214,7 +227,7 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
 /// Mark risk, the production structural exit and order evidence, the
 /// Funding horizon, `local_continuation_from_facts`, then the reference
 /// solve `solve_inventory_reference`.
-fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)])
+fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool)
     -> Result<mm_core::control::snapshot::ControlSnapshot>
 {
     use mm_core::control::{interval::Interval, mark_risk::*, snapshot::*};
@@ -243,7 +256,42 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         },
         price_response: Some(response.clone()),
     };
-    let terminal = learner::exit_rows(state, model, &through, &funding, authorization, Some(rate.upper), Some(&response))?;
+    // The disposal depth law learns record by record from the public book:
+    // one record a second for the last hour.
+    let units = state.config.contract.units().clone();
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mark_ticks = state.official_mark.as_ref().ok_or("no mark")?.price_atoms / units.tick;
+    let observations: Vec<mm_core::engine::State> = (0..3600u64).rev().map(|ago| -> Result<mm_core::engine::State> {
+        let mut observed = state.clone();
+        observed.clock_ns = now_ns - ago * 1_000_000_000;
+        if thin {
+            let mut side = |sign: i64| -> Vec<mm_core::facts::Level> {
+                let total = (5.0 + 395.0 * rng.next() * rng.next()) as i64;
+                let levels = 1 + (rng.next() * 20.0) as i64;
+                (0..levels).map(|k| mm_core::facts::Level {
+                    price: (if sign > 0 { mark_ticks - k } else { mark_ticks + 1 + k }) * units.tick,
+                    quantity: (total / levels).max(1) * units.lot,
+                }).collect()
+            };
+            let mut book = mm_core::facts::Book::new(units.clone(), observed.config.maximum_book_levels)?;
+            book.snapshot(&mm_core::facts::Snapshot {
+                epoch: 1, sequence: 10_000 - ago, receive_ns: observed.clock_ns,
+                bids: side(1), asks: side(-1),
+                coverage: mm_core::facts::Coverage { bid_floor: mark_ticks - 19, ask_ceiling: mark_ticks + 20 },
+            })?;
+            observed.book = book;
+        } else {
+            // The cut's book, as a new update each record.
+            observed.book.sequence = 10_000 - ago;
+        }
+        Ok(observed)
+    }).collect::<Result<_>>()?;
+    let solver_settings = ContinuationSolverSettings::for_review(authorization, &state.config.contract, 256 << 20)?;
+    let rss_before = peak_rss_mib();
+    let (terminal, rows_seconds) = learner::exit_rows(&observations, state, model, &through, &funding, Some(rate.midpoint()),
+        Some(&response), solver_settings.maximum_solver_work, resource_pressure::check_solver_memory)?;
+    eprintln!("exit_value::rows: {:.3} ms, {} rows, peak RSS {:.1} MiB (before {:.1} MiB)",
+        rows_seconds * 1e3, terminal.1.len(), peak_rss_mib(), rss_before);
     let orders = learner::order_evidence(state, model, &through, &funding, &terminal.1, authorization, Some(rate.upper))?;
     let inputs = ContinuationInputs {
         official_mark: Ok(mark),
@@ -444,9 +492,12 @@ fn run() -> Result<()> {
     // an ask of 60 lots one tick behind its touch, as the Trader keeps them.
     // `inflight`: the same, with a Cancel of the ask sent 29 ms before the
     // cut and not yet answered.
-    let scenario = std::env::args().nth(3).unwrap_or_default();
-    let resting = matches!(scenario.as_str(), "resting" | "inflight");
-    let inflight = scenario == "inflight";
+    // `thin`: the disposal depth law learns from thin books (5–400 lots a
+    // side in 1–20 levels, a new book each record) instead of this cut's.
+    let words: Vec<String> = std::env::args().skip(3).collect();
+    let resting = words.iter().any(|word| word == "resting" || word == "inflight");
+    let inflight = words.iter().any(|word| word == "inflight");
+    let thin = words.iter().any(|word| word == "thin");
     let expires_ns = now_ns + 7 * 86_400 * 1_000_000_000;
     let config = config(expires_ns)?;
     let mut state = mm_core::engine::State::new(config)?;
@@ -509,8 +560,17 @@ fn run() -> Result<()> {
         }).collect()
     };
     let execution = mm_core::control::model::ExecutionLaw {
-        service_fraction: mm_core::control::interval::Interval { lower: 0.3, upper: 0.8 },
-        service_fraction_point: Some(0.55),
+        // Lots ahead leaving without a trade: 0.02 per displayed lot and
+        // second, uniform allocation ahead of own orders.
+        queue_removal: Some(mm_core::control::model::QueueRemovalLaw {
+            per_lot_second: [0.02, 0.02],
+            ahead_odds: 1.0,
+            evidence: mm_core::control::model::QueueRemovalEvidence {
+                removed_lots: [6_000_000.0, 6_000_000.0], lot_seconds: [300_000_000.0, 300_000_000.0],
+                reached_generations: 300, unreached_generations: 100,
+                ahead_removed_lots: 50_000.0, uniform_ahead_removed_lots: 50_000.0,
+            },
+        }),
         touch_shift_rates: [mm_core::control::interval::Interval { lower: 0.3, upper: 0.5 }; 2],
         touch_shift_up_fraction: [mm_core::control::interval::Interval { lower: 0.4, upper: 0.6 }; 2],
         post_rejection: Some(mm_core::control::interval::Interval { lower: 0.01, upper: 0.04 }),
@@ -523,9 +583,6 @@ fn run() -> Result<()> {
             attempts: 2000, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
             exposure_seconds: 20_000.0, touch_shifts: [6000, 6000], touch_shift_up: [3000, 3000],
             touch_exposure_seconds: 15_000.0, tracked_orders: 2000, through: watermark(1),
-            queue_service: Some(mm_core::control::model::QueueServiceEvidence {
-                generations: 400, traded_lots: 30_000, depleted_lots: 16_500,
-            }),
         },
     };
     let units = state.config.contract.units().clone();
@@ -627,7 +684,14 @@ fn run() -> Result<()> {
             beliefs.insert(mm_core::joint::control::OrderKey { id, generation: 1 }, mm_core::control::execution::OrderBelief {
                 order_id: id, generation: 1, side, price_ticks, remaining_lots: 60,
                 queue_ahead_lots: Some(mm_core::control::interval::Interval { lower: 0.4 * level_lots as f64, upper: level_lots as f64 }),
-                same_level_ahead_lots: Some(level_lots), filled_lots: 0, resting: true,
+                same_level_ahead_lots: Some(level_lots),
+                // A belief spread uniformly over 0.4–1 of the level ahead.
+                queue_ahead: Some(de(json!({ "atoms": (0..20).map(|k| {
+                    let lots = (level_lots as f64 * (0.4 + 0.6 * f64::from(k) / 19.0)).round() as i64;
+                    (lots, 1.0 / 20.0)
+                }).collect::<Vec<_>>() }))?),
+                queue_track: None, queue_entry: None, amend_entry: None, queue_entering: false,
+                filled_lots: 0, resting: true,
                 confirmed_resting_since_ns: Some(now_ns - 20_000_000_000), command_pending: inflight && side < 0, reduce_only: false,
             });
         }
@@ -657,7 +721,7 @@ fn run() -> Result<()> {
         event_ms: now_ms - 1_000, receive_ns: now_ns - 1_000_000_000,
     });
     state.funding_history = Some(mm_core::facts::FundingHistory {
-        adjusted_interval_ms: None, since_ms: now_ms - 30 * 86_400_000, requested_end_ms: now_ms,
+        adjusted_interval_ms: None, adjusted_rate_bounds: None, since_ms: now_ms - 30 * 86_400_000, requested_end_ms: now_ms,
         complete: true,
         regular: Some(mm_core::facts::FundingRateRange { settlements: 90, minimum_rate_atoms: -100_000_000_000_000, maximum_rate_atoms: 300_000_000_000_000 }),
         special: None,
@@ -691,7 +755,7 @@ fn run() -> Result<()> {
     // The control snapshot, by the production Learner path at this cut.
     let state = verified(&state)?;
     let mut state = state;
-    let snapshot = control_snapshot(&state, now_ns, &tail)?;
+    let snapshot = control_snapshot(&state, now_ns, &tail, thin)?;
     state.control = Some(std::sync::Arc::new(snapshot));
     let state = verified(&state)?;
     let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
