@@ -2,12 +2,12 @@
 //! execution. Hard protection, authorization and venue
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
-use super::fill::FillMoments;
+use super::fill::{FillMoments, Life};
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, solver_resource_exhausted};
 use super::kernel::{self, KernelInput};
 use super::market::Touch;
-use super::model::{CommandOperation, Model};
+use super::model::Model;
 use super::reward::ValueVector;
 use super::snapshot::LocalContinuation;
 use crate::Result;
@@ -30,7 +30,6 @@ pub struct ControlInputs<'a> {
     pub tick_atoms: i64,
     pub lot_atoms: i64,
     pub memory_h: Vec<Vec<f64>>,
-    pub memory_error_by_decay: Vec<f64>,
     pub features: Vec<f64>,
     pub orders: Vec<OrderBelief>,
     /// Every command identity that still owns an order, including waiting commands.
@@ -701,21 +700,15 @@ pub(crate) fn reference_review(
         .ok_or("reference review deadline precedes its source")? as f64 / 1e9;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
-        mark_support_ticks: inputs.mark_domain_ticks,
         law: &model.market,
         execution: &model.execution,
         memory_h: &inputs.memory_h,
-        memory_error_by_decay: &inputs.memory_error_by_decay,
         features: &inputs.features,
-        inventory_lots: inputs.inventory_lots,
         touch: inputs.touch.clone(),
         // The reference state has no working order and no pending command.
-        orders: Vec::new(),
         horizon_seconds,
         money_per_lot_tick: inputs.money_per_lot_tick,
         mark_variation: continuation.mark_variation()?,
-        capital_money: 0.0,
-        requests: 0.0,
         price_response: continuation.price_response(),
     };
     kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_end_ns, work)
@@ -899,34 +892,6 @@ fn reserve_live_candidate_storage(work: &mut dyn SolverWork, count: usize) -> Re
 }
 
 
-/// How an order lives through the live review step (#407 K2/K7), by the
-/// point command law of `kernel::PointCommandCell`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Life {
-    /// Confirmed at the venue (Keep), or a remainder resting after the step.
-    Resting,
-    /// A new Post: rejected with the point rejection share, else it rests
-    /// from the back of its level.
-    Posted,
-    /// Rests while its Cancel is in flight, until the cancel is effective.
-    Cancelling,
-    /// The new generation of an Amend: rests from the back of its level
-    /// once the venue has applied the amendment.
-    Amended,
-    /// The old generation while its Amend is in flight or refused.
-    AmendInFlight,
-}
-
-impl Life {
-    /// How the order lives after the step if it still rests.
-    fn after(self) -> Self {
-        match self {
-            Self::Resting | Self::Posted | Self::Amended => Self::Resting,
-            other => other,
-        }
-    }
-}
-
 /// An own order in the live step: side, price and the law of the external
 /// lots ahead of it at the cut (final design §6).
 #[derive(Debug, Clone, Copy)]
@@ -960,6 +925,8 @@ struct Present {
 const TARGET: usize = 0;
 const ALTERNATE: usize = 1;
 const CONCURRENT: usize = 2;
+/// The target of a Post the venue has accepted and not yet applied.
+const PENDING: usize = 3;
 
 /// One live action as the scan values it: the target order (its lots range
 /// over the scan), the alternate generation that lives where the target
@@ -999,8 +966,11 @@ struct LiveScan<'a> {
     /// The point quantity law of each aggregate-trade channel.
     pmfs: Vec<kernel::ServicePmf>,
     values: super::inventory::PointValueStrip,
-    latency: Option<&'a super::model::ConfirmationLatencyLaw>,
-    rejection: Option<f64>,
+    /// The point command laws, and the node of every command at every row
+    /// (`kernel::InventoryReview::command_nodes`): each generation's node
+    /// comes from here.
+    clock: super::fill::CommandClock<'a>,
+    nodes: kernel::CommandNodes,
     contract: &'a crate::contracts::Contract,
     touch: Touch,
     inventory: i64,
@@ -1119,28 +1089,10 @@ impl LiveScan<'_> {
         Ok(money)
     }
 
-    fn latency(&self) -> Result<&super::model::ConfirmationLatencyLaw> {
-        self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
-    }
-
-    /// The point probability that an order of this life rests (and can
-    /// fill) through a row ending `seconds` after the cut.
-    fn alive(&self, life: Life, seconds: f64) -> Result<f64> {
-        let point = |value: Option<f64>| value.ok_or_else(|| -> String { "Unknown: command law lacks a point at this time".into() });
-        Ok(match life {
-            Life::Resting => 1.0,
-            // Each command law is the one its own matured commands identify
-            // (#407 K2); R3 names no base law for a command's outcome or
-            // latency, so before the first sample it is Unknown (K8).
-            Life::Posted => 1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?,
-            Life::Cancelling => 1.0 - point(self.latency()?.confirmed_point(CommandOperation::Cancel, seconds))?,
-            Life::Amended => point(self.latency()?.confirmed_point(CommandOperation::Amend, seconds))?,
-            Life::AmendInFlight => {
-                let latency = self.latency()?;
-                (1.0 - point(latency.confirmed_point(CommandOperation::Amend, seconds))?
-                    - point(latency.terminated_point(seconds))?).max(0.0)
-            }
-        }.clamp(0.0, 1.0))
+    /// The command node of a generation of this life at live row `row`,
+    /// its command sent at the cut.
+    fn standing(&self, life: Life, row: usize) -> Result<super::fill::Standing> {
+        self.nodes.standing(life, row)
     }
 
     fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
@@ -1156,13 +1108,18 @@ impl LiveScan<'_> {
     /// The exposure of an order of this life that is still live `elapsed`
     /// seconds after its command, as a mixture of the published in-flight
     /// windows (`QueueContinuationLaw::in_flight`).
-    fn flight(&self, life: Life, elapsed: f64) -> Result<std::rc::Rc<kernel::InFlight>> {
+    fn flight(&self, life: Life, elapsed: f64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<kernel::InFlight>> {
         let key = (life as u8, elapsed.to_bits());
         if let Some(flight) = self.flights.borrow().get(&key) {
             return Ok(std::rc::Rc::clone(flight));
         }
-        let knots = self.latency()?.in_flight_knots();
-        let flight = std::rc::Rc::new(self.continuation.in_flight(&knots, &|seconds| self.alive(life, seconds), elapsed)?);
+        let knots = self.clock.in_flight_knots()?;
+        // One binary-searched node per knot (`CommandClock::standing`).
+        let search = (usize::BITS - self.clock.points().leading_zeros()) as usize + 1;
+        work.charge(knots.len().saturating_mul(search.saturating_mul(3)))?;
+        let flight = std::rc::Rc::new(self.continuation.in_flight(
+            &knots, &|seconds| self.clock.standing(life, 0.0, seconds).map(|node| node.live), elapsed,
+        )?);
         self.flights.borrow_mut().insert(key, std::rc::Rc::clone(&flight));
         Ok(flight)
     }
@@ -1278,7 +1235,7 @@ impl LiveScan<'_> {
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
         if keep {
-            let cancel = self.flight(Life::Cancelling, 0.0)?;
+            let cancel = self.flight(Life::Cancelling, 0.0, work)?;
             for j in 1..=width {
                 // The lot over the atoms a of the queue, at x = a + j.
                 let mut lot = kernel::ContinuationLot::default();
@@ -1324,7 +1281,7 @@ impl LiveScan<'_> {
         } else {
             // The policy's Cancel sent now, or the order's own command in
             // flight since the cut.
-            let flight = if resting { self.flight(Life::Cancelling, 0.0)? } else { self.flight(present.life, row.elapsed_seconds)? };
+            let flight = if resting { self.flight(Life::Cancelling, 0.0, work)? } else { self.flight(present.life, row.elapsed_seconds, work)? };
             for j in 1..=width {
                 reach.push(0.0);
                 if reachable {
@@ -1450,8 +1407,10 @@ impl LiveScan<'_> {
     ) -> Result<f64> {
         let q = self.inventory;
         let successor = self.remaining - row.elapsed_seconds;
+        // A generation still to come (`PENDING`) is not in the book: the
+        // row's trade does not reach it.
         let reached = row.aggressor.zip(row.measure).and_then(|(aggressor, channel)| present.iter().position(|order|
-            order.order.side == -aggressor && order.lots > 0
+            order.slot != PENDING && order.order.side == -aggressor && order.lots > 0
                 && Self::at_or_inside(order.order.side, order.order.price, self.touch.bid_ticks, self.touch.ask_ticks))
             .map(|index| (index, channel)));
         let Some((index, channel)) = reached else {
@@ -1555,8 +1514,10 @@ impl LiveScan<'_> {
     /// share the row's tail vectors and queue value cache across L, so each
     /// price row is built once and the quantities follow in one scan.
     /// With each quantity's value, the weight in adjacent value differences
-    /// of its reads of V (`branch_lots`).
-    fn values(&self, action: &ScanAction, work: &mut dyn SolverWork) -> Result<(Vec<f64>, Vec<f64>)> {
+    /// of its reads of V (`branch_lots`), and Σ_rows P(row) times the spread
+    /// (largest less smallest) of the row's command branch values: the value
+    /// moves by at most twice that times an error of the command shares.
+    fn values(&self, action: &ScanAction, work: &mut dyn SolverWork) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
         let lots: Vec<i64> = if action.target.is_some() { action.lots.clone().collect() } else { vec![0] };
         if lots.is_empty() || lots.iter().any(|&lots| lots < 0) {
             return Err("live action has no target quantity".into());
@@ -1573,44 +1534,91 @@ impl LiveScan<'_> {
         reserve_solver_items::<f64>(work, lots.len())?;
         let mut totals = vec![-self.request_weight * action.requests; lots.len()];
         let mut read = vec![0.0; lots.len()];
+        let mut spread = vec![0.0; lots.len()];
         let mut cache = RowCache::new();
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             cache.clear();
             let hold = u * q * row.price_change_ticks - self.risk_weight * u * u * q * q * row.mark_variance_ticks;
-            let alive = match action.target { Some((_, life)) => self.alive(life, row.elapsed_seconds)?, None => 0.0 };
-            let alternate_alive = if alternate.is_some() { self.alive(Life::AmendInFlight, row.elapsed_seconds)? } else { 0.0 };
-            let gone = (1.0 - alive - alternate_alive).max(0.0);
+            // The command node of the row: the target's generation is
+            // live, still to come, or gone, on disjoint branches. While an
+            // amendment is in flight the old generation is the live one, so
+            // only a Post has a branch with no generation in the book and
+            // one to come.
+            let standing = match action.target {
+                Some((_, life)) => self.standing(life, index)?,
+                None => super::fill::Standing { live: 0.0, pending: 0.0, gone: 1.0 },
+            };
+            let alive = standing.live;
+            let alternate_alive = if alternate.is_some() { self.standing(Life::AmendInFlight, index)?.live } else { 0.0 };
+            let pending = if alternate.is_some() { 0.0 } else { standing.pending };
+            let gone = (1.0 - alive - alternate_alive - pending).max(0.0);
             let (mut shared, mut shared_read) = (hold, 0.0);
+            // The branch values present at the row (each unweighted).
+            let mut branches: Vec<f64> = Vec::with_capacity(4);
             if alternate_alive > 0.0 {
                 let present: Vec<Present> = alternate.into_iter().chain(concurrent).collect();
-                shared += alternate_alive * self.branch_value(row, &present, &mut cache, work)?;
+                let branch = self.branch_value(row, &present, &mut cache, work)?;
+                branches.push(branch);
+                shared += alternate_alive * branch;
                 shared_read += alternate_alive * self.branch_lots(row, &present, &mut cache, work)?;
             }
-            if gone > 0.0 {
+            if gone > 0.0 || action.target.is_some() {
                 let present: Vec<Present> = concurrent.into_iter().collect();
-                shared += gone * self.branch_value(row, &present, &mut cache, work)?;
+                let branch = self.branch_value(row, &present, &mut cache, work)?;
+                branches.push(branch);
+                shared += gone * branch;
                 shared_read += gone * self.branch_lots(row, &present, &mut cache, work)?;
             }
-            for ((total, read), &target_lots) in totals.iter_mut().zip(read.iter_mut()).zip(&lots) {
+            for (((total, read), spread), &target_lots) in totals.iter_mut().zip(read.iter_mut()).zip(spread.iter_mut()).zip(&lots) {
                 let (mut value, mut lots_read) = (shared, shared_read);
+                let mut here = branches.clone();
                 if let Some((order, life)) = action.target.filter(|_| alive > 0.0) {
                     // The target's queue values are cached at its largest
                     // quantity, so every L reads the same vectors.
                     let target = Present { slot: TARGET, order, lots: target_lots, width: maximum, life: life.after() };
                     let present: Vec<Present> = std::iter::once(target).chain(concurrent).collect();
-                    value += alive * self.branch_value(row, &present, &mut cache, work)?;
+                    let branch = self.branch_value(row, &present, &mut cache, work)?;
+                    here.push(branch);
+                    value += alive * branch;
                     lots_read += alive * self.branch_lots(row, &present, &mut cache, work)?;
+                }
+                if let Some((order, life)) = action.target.filter(|_| pending > 0.0) {
+                    // The Post is accepted but not yet in the book at the
+                    // row's time (final design §6: the command competes
+                    // with the public events until it takes effect). The
+                    // row's trade cannot fill it; the row plays out over
+                    // the other order, and the whole quantity then rests
+                    // from the back of its level with its queue value
+                    // after the row. Its queue is the level at the cut: a
+                    // trade of the row that consumed part of that level
+                    // leaves fewer lots ahead than this takes, so it never
+                    // adds a fill.
+                    let coming = Present { slot: PENDING, order, lots: target_lots, width: maximum, life: life.after() };
+                    let present: Vec<Present> = std::iter::once(coming).chain(concurrent).collect();
+                    let branch = self.branch_value(row, &present, &mut cache, work)?;
+                    here.push(branch);
+                    value += pending * branch;
+                    lots_read += pending * self.branch_lots(row, &present, &mut cache, work)?;
                 }
                 let gross = fixed + alternate_lots.max(target_lots.unsigned_abs());
                 value -= self.capital_weight * self.capital_money(price, gross)? * row.elapsed_seconds;
                 *total += row.probability * value;
                 *read += row.probability * lots_read;
+                if action.target.is_some_and(|(_, life)| life != Life::Resting) {
+                    let (low, high) = here.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| (low.min(value), high.max(value)));
+                    if high > low {
+                        *spread += row.probability * (high - low);
+                    }
+                }
             }
         }
         if totals.iter().chain(&read).any(|value| !value.is_finite()) {
             return Err("Unknown: live action value is not finite".into());
         }
-        Ok((totals, read))
+        if spread.iter().any(|value| !value.is_finite()) {
+            return Err("Unknown: live action value is not finite".into());
+        }
+        Ok((totals, read, spread))
     }
 
     /// The point fill moments of the action's target order (both
@@ -1618,8 +1626,8 @@ impl LiveScan<'_> {
     /// command laws and tails that valued it: the decision's first
     /// prediction (#407 K7/K8).
     fn forecast(&self, action: &ScanAction, target_lots: i64, work: &mut dyn SolverWork) -> Result<FillMoments> {
-        let (mut fill, mut lots, mut squared) = (0.0, 0.0, 0.0);
-        for row in &self.rows {
+        let mut moments = super::fill::TailMoments::default();
+        for (index, row) in self.rows.iter().enumerate() {
             let (Some(aggressor), Some(channel)) = (row.aggressor, row.measure) else { continue };
             let generations = action.target.map(|(order, life)| (order, life, target_lots)).into_iter()
                 .chain(action.alternate.map(|(order, lots)| (order, Life::AmendInFlight, lots)));
@@ -1629,20 +1637,12 @@ impl LiveScan<'_> {
                 {
                     continue;
                 }
-                let weight = row.probability * self.alive(life, row.elapsed_seconds)?;
+                let weight = row.probability * self.standing(life, index)?.live;
                 let tails = self.tails(channel, &order, row.elapsed_seconds, quantity, work)?;
-                fill += weight * tails[1][0];
-                for k in 1..=quantity as usize {
-                    lots += weight * tails[k][0];
-                    squared += weight * (2 * k - 1) as f64 * tails[k][0];
-                }
+                moments.add(weight, (1..=quantity as usize).map(|k| tails[k][0]));
             }
         }
-        Ok(FillMoments {
-            probability: Interval::point(fill.clamp(0.0, 1.0)),
-            lots: Interval::point(lots),
-            lots_squared: Interval::point(squared),
-        })
+        Ok(moments.finish())
     }
 }
 
@@ -1728,44 +1728,45 @@ fn score_live_candidates(
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
-    let mark_atoms = inputs.touch.margin_mark_atoms;
-    let money_scale = 10_f64.powi(i32::from(inputs.contract.money_decimals));
-    let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
-        .map_err(|_| "live waiting exposure overflow")?;
-    let waiting_capital = inputs.contract.required_margin(inputs.contract.notional(mark_atoms, quantity)?)? as f64 / money_scale;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
-        mark_support_ticks: inputs.mark_domain_ticks,
         law: &model.market,
         execution: &model.execution,
         memory_h: &inputs.memory_h,
-        memory_error_by_decay: &inputs.memory_error_by_decay,
         features: &inputs.features,
-        inventory_lots: lots,
         touch: inputs.touch.clone(),
-        orders: Vec::new(),
         horizon_seconds: horizon,
         money_per_lot_tick: inputs.money_per_lot_tick,
         mark_variation: continuation.mark_variation()?,
-        capital_money: waiting_capital,
-        requests: 0.0,
         price_response: continuation.price_response(),
     };
     // The public first-arrival law of this cut, shared by every action.
-    let review = kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_ns, work)?;
-    let rows = review.live_point_rows(work)?;
+    let mut review = kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_ns, work)?;
+    // The review is cut at the first calendar boundary inside it (final
+    // design §10): the operating end, and the opening of a Funding
+    // settlement window still ahead. The kernel's truncated branch holds
+    // the state to that boundary, and V(q, t − v) there is the calendar
+    // value: the terminal one at the operating end, the one that carries
+    // the settlement before a Funding window. The rows hold no inventory
+    // inside a settlement window.
+    let mut until = probe.horizon_seconds.min(remaining);
+    for cash in boundary.funding.iter().filter(|cash| cash.remaining_seconds < remaining) {
+        let opening = remaining - cash.earliest_remaining_seconds;
+        if !(opening > 0.0) {
+            return Err("Unknown: live review starts inside a Funding settlement window".into());
+        }
+        // Strictly before the window opens, in binary64.
+        until = until.min(opening.next_down());
+    }
+    if !(until > 0.0) {
+        return Err("Unknown: no review time remains before a calendar boundary".into());
+    }
+    let rows = review.live_point_rows_until(until, work)?;
+    let clock = super::fill::CommandClock::of(&model.execution);
+    let nodes = review.command_nodes(&clock, &rows, work)?;
+    let review = &review;
     let review_ms = started.elapsed().as_secs_f64() * 1e3;
     let longest = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
-    if !(remaining - longest >= 0.0) {
-        return Err("Unknown: live review outlasts the operating horizon".into());
-    }
-    // V(q', t − τ) carries Funding settled after the review; the rows hold
-    // no inventory at a settlement inside them.
-    if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
-        && cash.earliest_remaining_seconds >= remaining - longest)
-    {
-        return Err("Unknown: live review overlaps a Funding settlement".into());
-    }
     // Without the published queue service law and its continuation no
     // order remainder has a value: never treat it as worthless.
     let law = queue_law.filter(|law| law.market_parameters_sha256 == review.market_parameters_sha256())
@@ -1880,8 +1881,8 @@ fn score_live_candidates(
                 .or(order.queue_track.as_ref().and_then(|track| track.others_level_lots))))).collect(),
         queues: Default::default(),
         values: strip,
-        latency: model.execution.confirmation_latency.as_ref(),
-        rejection: kernel::point_post_rejection(&model.execution),
+        clock,
+        nodes,
         contract: inputs.contract,
         touch: inputs.touch.clone(),
         inventory: lots,
@@ -1922,9 +1923,10 @@ fn score_live_candidates(
         concurrent: orders.get(1).map(|(order, scan)| (*scan, order.remaining_lots)),
         requests: 0.0,
     };
-    let (keep_values, keep_reads) = scan.values(&baseline, work)?;
+    let (keep_values, keep_reads, keep_spread) = scan.values(&baseline, work)?;
     let keep_q = *keep_values.first().ok_or("live baseline lacks a value")?;
     let keep_read = *keep_reads.first().ok_or("live baseline lacks a value")?;
+    let keep_spread = *keep_spread.first().ok_or("live baseline lacks a value")?;
     decision.evaluated[0].candidate.label = if orders.is_empty() { "wait".into() } else { "keep".into() };
     decision.evaluated[0].elapsed_seconds = Interval::point(expected_seconds);
     decision.evaluated[0].command_fill_forecast = orders.first()
@@ -1940,11 +1942,17 @@ fn score_live_candidates(
     // of one difference over the inventories either can reach
     // (`PointValueStrip::step_error`). An advantage inside
     //   D · (reads of the action + reads of the baseline)
-    // orders nothing: it is recorded and sends no command.
-    let pair_error = |lots: i64, reads: f64| {
+    // orders nothing: it is recorded and sends no command. To it adds,
+    // once, the error of the command laws' published steps: each command
+    // share a row reads is within the largest discretization d of the
+    // answer laws (`ConfirmationLatencyLaw::discretization`), so an action
+    // value moves by at most 2d times its branch spread (`LiveScan::values`).
+    let discretization = scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max));
+    let pair_error = |lots: i64, reads: f64, spread: f64| {
         let reach = lots.saturating_add(resting_lots);
         scan.values.step_error(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach))
             * (reads + keep_read)
+            + 2.0 * discretization * (spread + keep_spread)
     };
     let mut unresolved = 0usize;
     let mut positives: Vec<(f64, LiveCommand)> = Vec::new();
@@ -1963,14 +1971,14 @@ fn score_live_candidates(
         let result = scan.values(&action, work);
         slowest = slowest.max(begun.elapsed());
         match result {
-            Ok((values, reads)) => {
+            Ok((values, reads, spreads)) => {
                 coverage.prices_valued += 1;
                 coverage.quantities_valued += values.len() as u64;
                 let others = action.alternate.map_or(0, |(_, lots)| lots) + action.concurrent.map_or(0, |(_, lots)| lots);
-                for ((q, reads), target_lots) in values.into_iter().zip(reads).zip(action.lots.clone()) {
+                for (((q, reads), spread), target_lots) in values.into_iter().zip(reads).zip(spreads).zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
                     *best_q = best_q.max(q);
-                    if q - keep_q > 0.0 && q - keep_q <= pair_error(target_lots + others, reads) {
+                    if q - keep_q > 0.0 && q - keep_q <= pair_error(target_lots + others, reads, spread) {
                         unresolved += 1;
                     } else if q - keep_q > 0.0 {
                         reserve_solver_items::<(f64, LiveCommand)>(work, 1)?;
@@ -2090,7 +2098,7 @@ fn score_live_candidates(
         let concurrent = other_than(order.order_id);
         let bound = scan.values(&ScanAction {
             target: None, lots: 0..=0, alternate: Some((*scan_order, order.remaining_lots)), concurrent, requests: 1.0,
-        }, work).ok().and_then(|(values, _)| values.first().copied());
+        }, work).ok().and_then(|(values, _, _)| values.first().copied());
         let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
         let maximum_total = own_lots;
         let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
