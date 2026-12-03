@@ -14,10 +14,11 @@ pub struct FundingForecast {
     pub receive_ns: u64,
 }
 
-/// A Learner prediction under the observed regular calendar. Never booked.
+/// A Learner prediction of one regular settlement under the observed
+/// calendar: the venue's next settlement or one of the regular ones after
+/// it (`target_ms`). Never booked.
 pub struct LocalFundingPrediction {
     pub target_ms: u64,
-    pub following_ms: u64,
     /// Support: the prediction interval hulled with the point.
     pub rate: crate::control::interval::Interval,
     /// Conditional mean of the settled rate (the point law).

@@ -2463,7 +2463,7 @@ impl State {
             model.expires_ns
         } else {
             let end = inputs.funding.as_ref().map_err(Clone::clone)?.operating_end_ns;
-            if end <= now_ns || end > self.conditional_review_end(model, now_ns)? {
+            if end <= now_ns || end > self.valuation_end(model, now_ns)? {
                 return Err("Unknown: Funding horizon exceeds current local coverage".into());
             }
             end
@@ -2547,7 +2547,7 @@ impl State {
             // most half of it, so the published control is usable for at
             // least as long as it took to solve.
             let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns))?;
-            let funding = if end < earliest_ns && clock.valid_until_ns.is_some_and(|until| end < until) {
+            let funding = if end < earliest_ns {
                 let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
                 if !funding_scope.settlements.is_empty() || funding_scope.first_excluded_earliest_ns != earliest_ns
                     || funding_scope.schedule_sha256 != expected
@@ -2556,9 +2556,6 @@ impl State {
                 }
                 Vec::new()
             } else {
-                if clock.valid_until_ns.is_none_or(|until| end >= until) {
-                    return Err("Unknown: inventory propagation lacks a certified Funding clock over the operating horizon".into());
-                }
                 let next = funding_scope.settlements.last()
                     .filter(|next| next.earliest_ns > now_ns && next.earliest_ns <= earliest_ns && next.latest_ns >= latest_ns)
                     .ok_or("Unknown: horizon Funding evidence lacks the next official settlement")?;
@@ -4237,78 +4234,110 @@ impl State {
         ))
     }
 
-    /// Common structural review horizon. Optional execution cells retain
-    /// their own validity when a candidate uses them.
-    ///
-    /// Only facts that change the economics bound it: the authorized review
-    /// horizon, the model and mandate ends, and the official clock proof that
-    /// maps the Funding calendar. The account and the Funding forecast must be
-    /// valid at this cut, but their refresh deadlines are input freshness, not
-    /// an end of the valuation: every use rechecks the then-current facts
-    /// against the snapshot's applicability domain.
-    pub fn conditional_review_end(&self, model: &Model, now: u64) -> Result<u64> {
-        let authorized = self.config.mandate.operating.as_ref()
-            .map(|scope| (scope.review_seconds * 1e9).ceil() as u64)
-            .filter(|ns| *ns > 0)
-            .ok_or("Unknown: no authorized operating review horizon")?;
+    /// The end of the valuation (final design §10: "生产决策的目标是现行授权
+    /// 期限的净价值"; §4: Funding and the authorization end are real
+    /// calendar boundaries, no pseudo TTL): the authorized operating end T
+    /// and the model's own economic end, which is that same mandate end
+    /// (the model expires with the authorization). Neither the clock
+    /// proof's validity nor the authorized review step ends the valuation:
+    /// the proof only gates sending and the freshness of the decision cut
+    /// (the continuation's `valid_until_ns`), and the review step is the
+    /// length of one decision's review, not the horizon of the value. The
+    /// account and the Funding forecast must be valid at this cut; their
+    /// refresh deadlines are input freshness, rechecked at every use.
+    pub fn valuation_end(&self, model: &Model, now: u64) -> Result<u64> {
         self.reconciled(now)?;
-        let (_, clock, _) = self.current_inventory_funding(model, now)?;
+        self.current_inventory_funding(model, now)?;
         let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
-        let end = now.saturating_add(authorized).min(model_end)
-            .min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?)
-            .min(clock.valid_until_ns.unwrap_or(now).saturating_sub(1));
+        let end = model_end.min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?);
         if end <= now { return Err("Unknown: no positive local evaluation horizon".into()); }
         Ok(end)
     }
 
-    /// Covers one scored regular settlement, or stops before the next official window.
+    /// The Funding calendar of the valuation (final design §10, §4): every
+    /// regular settlement before the valuation end with a point law and a
+    /// support (`predictions`, in settlement order, the first the venue's
+    /// next settlement), mapped to the local clock by the current official
+    /// clock proof. The valued horizon stops just before the first
+    /// settlement without such a law; past the valuation end the next
+    /// settlement is the first excluded one. The clock proof maps the
+    /// calendar but does not end it: its validity bounds the published
+    /// control's applicability (`valid_until_ns`), not the valuation.
     pub fn funding_horizon_from_facts(
         &self, model: &Model, through: &crate::control::model::Watermark,
-        prediction: Option<&crate::facts::LocalFundingPrediction>,
+        predictions: &[crate::facts::LocalFundingPrediction],
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
-        let mut operating_end_ns = self.conditional_review_end(model, now_ns)?;
+        let mut operating_end_ns = self.valuation_end(model, now_ns)?;
         if operating_end_ns <= now_ns || !model.evidence_covered_by(through) {
             return Err("Funding valuation on a live horizon at a committed model evidence cut".into());
         }
-        if self.funding_history.as_ref().is_none_or(|history| !history.complete) {
-            return Err("complete Funding settlement history".into());
-        }
+        let history = self.funding_history.as_ref().filter(|history| history.complete)
+            .ok_or("complete Funding settlement history")?;
         let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)
             .map_err(|reason| reason.strip_prefix("Unknown: ").unwrap_or(&reason).to_owned())?;
+        // The regular cadence; without one (a Special settlement or an
+        // irregular history) only the time before the next settlement is
+        // valued.
+        let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
+            .map(|following| following - forecast.next_funding_ms);
         let mut settlements = Vec::new();
         let mut first_excluded = earliest_ns;
-        if earliest_ns <= operating_end_ns {
-            if let Some(prediction) = prediction.filter(|p| p.target_ms == forecast.next_funding_ms
-                && crate::control::model::is_sha256(&p.evidence_sha256)
-                && self.funding_history.as_ref()
-                    .and_then(|history| history.following_regular_settlement_ms(p.target_ms))
-                    == Some(p.following_ms))
-                && let Some((following, _)) = clock.exchange_clock_bounds_ns(prediction.following_ms)
-                && latest_ns < following && latest_ns <= operating_end_ns
-            {
-                prediction.rate.validate()?;
-                first_excluded = following;
-                operating_end_ns = operating_end_ns.min(following - 1);
-                if !prediction.rate.contains(prediction.point_rate) {
-                    return Err("Funding point rate outside its prediction support".into());
-                }
-                settlements.push(crate::control::snapshot::HorizonFundingSettlement {
-                    earliest_ns, latest_ns, rate: prediction.rate.hull(forecast.rate_interval()?),
-                    point_rate: prediction.point_rate,
-                    point_data_weight: prediction.point_data_weight,
-                    rate_evidence_sha256: prediction.evidence_sha256.clone(),
-                });
-            } else {
-                operating_end_ns = earliest_ns.checked_sub(1).ok_or("Funding clock underflow")?;
+        let mut window = (earliest_ns, latest_ns);
+        for steps in 0u64.. {
+            if window.0 > operating_end_ns {
+                break;
             }
+            // Without a regular calendar the settlement after the next is
+            // unknown, and so is the time a valued next settlement leaves
+            // Funding-free: value only the time before the next one.
+            let Some(cadence) = cadence else {
+                operating_end_ns = earliest_ns.checked_sub(1).ok_or("Funding clock underflow")?;
+                break;
+            };
+            let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
+                .ok_or("Funding calendar overflow")?;
+            if steps > 0 {
+                window = clock.exchange_clock_bounds_ns(target_ms).ok_or("Funding settlement clock is unbounded")?;
+                if window.0 > operating_end_ns {
+                    first_excluded = window.0;
+                    break;
+                }
+            }
+            first_excluded = window.0;
+            let Some(prediction) = predictions.get(steps as usize).filter(|prediction| prediction.target_ms == target_ms
+                && crate::control::model::is_sha256(&prediction.evidence_sha256))
+                .filter(|_| window.1 <= operating_end_ns)
+            else {
+                operating_end_ns = window.0.checked_sub(1).ok_or("Funding clock underflow")?;
+                break;
+            };
+            prediction.rate.validate()?;
+            if !prediction.rate.contains(prediction.point_rate) {
+                return Err("Funding point rate outside its prediction support".into());
+            }
+            // The next settlement's support also holds the venue's current
+            // forecast, which each use checks against it.
+            let rate = if steps == 0 { prediction.rate.hull(forecast.rate_interval()?) } else { prediction.rate };
+            settlements.push(crate::control::snapshot::HorizonFundingSettlement {
+                earliest_ns: window.0, latest_ns: window.1, rate,
+                point_rate: prediction.point_rate,
+                point_data_weight: prediction.point_data_weight,
+                rate_evidence_sha256: prediction.evidence_sha256.clone(),
+            });
+            // The settlement after the last valued one is the first excluded.
+            let following = target_ms.checked_add(cadence).ok_or("Funding calendar overflow")?;
+            first_excluded = clock.exchange_clock_bounds_ns(following)
+                .filter(|&(earliest, _)| earliest > window.1)
+                .ok_or("following Funding settlement clock is unbounded or overlapping")?.0;
         }
-        if clock.valid_until_ns.is_none_or(|until| operating_end_ns >= until) {
-            return Err("official clock proof covering Funding through the operating end".into());
+        if first_excluded <= operating_end_ns {
+            operating_end_ns = first_excluded.checked_sub(1).ok_or("Funding clock underflow")?;
         }
+        // Settlements are published latest first.
+        settlements.reverse();
         // The forecast is fresh here and is checked again at every use
-        // against the priced settlement window and rate. Its age does not end
-        // the valuation of the settlements this calendar prices.
+        // against the priced settlement window and rate.
         let valid_until_ns = operating_end_ns;
         if valid_until_ns <= now_ns {
             return Err("Funding horizon with positive remaining validity".into());
@@ -4320,7 +4349,7 @@ impl State {
             schedule_sha256: if settlements.is_empty() {
                 Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), operating_end_ns)?
             } else {
-                crate::joint::controller::fingerprint(&("local-regular-funding-calendar-v1", through,
+                crate::joint::controller::fingerprint(&("local-regular-funding-calendar-v2", through,
                     &self.funding_history, forecast, clock, &settlements, first_excluded, operating_end_ns))?
             },
             first_excluded_earliest_ns: first_excluded,
@@ -4498,9 +4527,6 @@ impl State {
             return Err("Unknown: Funding history evidence is incomplete".into());
         }
         let (forecast, clock, window) = self.current_inventory_funding(model, now_ns)?;
-        if clock.valid_until_ns.is_none_or(|until| continuation.operating_end_ns >= until) {
-            return Err("Unknown: Funding clock proof does not cover the operating horizon".into());
-        }
         let scope = continuation.funding_evidence.as_ref()
             .ok_or("Unknown: inventory continuation lacks horizon Funding evidence")?;
         if !crate::control::model::is_sha256(&scope.schedule_sha256) {
@@ -4509,23 +4535,39 @@ impl State {
         // The priced calendar is the applicability domain. A newer forecast
         // or clock proof applies while the next official window lies inside
         // the priced window and its rate inside the priced signed rate.
-        let first_excluded = match scope.settlements.as_slice() {
-            [] => window.0,
-            [priced] => {
-                if window.0 < priced.earliest_ns || window.1 > priced.latest_ns {
+        // Settlements are priced latest first; the last one is the next.
+        let first_excluded = match scope.settlements.split_last() {
+            None => window.0,
+            Some((next, later)) => {
+                if window.0 < next.earliest_ns || window.1 > next.latest_ns {
                     return Err("Unknown: the next official Funding window left the priced settlement window".into());
                 }
                 let rate = forecast.rate_interval()?;
-                if rate.lower < priced.rate.lower || rate.upper > priced.rate.upper {
+                if rate.lower < next.rate.lower || rate.upper > next.rate.upper {
                     return Err("Unknown: the current Funding forecast left the priced settlement rate".into());
                 }
                 let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)
                     .ok_or("Unknown: regular Funding calendar lacks a positive settlement interval")?;
-                clock.exchange_clock_bounds_ns(following_ms)
-                    .filter(|&(earliest, _)| earliest > window.1)
+                let cadence = following_ms - forecast.next_funding_ms;
+                // Each later priced settlement is the regular one its place
+                // in the calendar names, on the current clock.
+                for (steps, priced) in later.iter().rev().enumerate() {
+                    let at = (steps as u64 + 1).checked_mul(cadence)
+                        .and_then(|offset| forecast.next_funding_ms.checked_add(offset))
+                        .ok_or("Unknown: Funding calendar overflow")?;
+                    let (earliest, latest) = clock.exchange_clock_bounds_ns(at)
+                        .ok_or("Unknown: a priced Funding settlement clock is unbounded")?;
+                    if earliest < priced.earliest_ns || latest > priced.latest_ns {
+                        return Err("Unknown: a later official Funding window left its priced settlement window".into());
+                    }
+                }
+                let after = (scope.settlements.len() as u64).checked_mul(cadence)
+                    .and_then(|offset| forecast.next_funding_ms.checked_add(offset))
+                    .ok_or("Unknown: Funding calendar overflow")?;
+                clock.exchange_clock_bounds_ns(after)
+                    .filter(|&(earliest, _)| earliest > scope.settlements[0].latest_ns)
                     .ok_or("Unknown: following Funding settlement clock is unbounded or overlapping")?.0
             }
-            _ => return Err("Unknown: Funding calendar exceeds the supported settlement schedule".into()),
         };
         // Exit and clearance paths were priced Funding-free through the
         // earlier of the disposal cutoff and the first excluded settlement,
