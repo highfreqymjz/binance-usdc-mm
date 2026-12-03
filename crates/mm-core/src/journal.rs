@@ -1406,20 +1406,20 @@ impl Journal {
     /// effect: whoever sends after it commits first.
     pub fn append_deferred<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         let sequence = self.stage(event, class)?;
-        if self.commit_due() {
-            // A bound reached by age or record count is served by the flush
-            // worker: synced here, every public record arriving while a
-            // flush ran joined that flush and then paid its own fsync on
-            // the event thread (the 5 ms age bound is reached on every
-            // record during a 70–150 ms Tokyo fsync). While a flush is in
-            // flight the records keep accumulating and leave with the next
-            // one; only the byte bound, which limits what a crash can lose
-            // and the memory held, still waits for storage.
-            if self.pending.len() >= self.group.maximum_bytes {
-                self.commit()?;
-            } else {
-                self.flush_pending_async()?;
-            }
+        // The age and record bounds are served by the owner's flush of each
+        // turn (`flush_pending_async`; the daemon calls it once per loop
+        // turn). Synced here, every public record arriving while a flush
+        // ran joined that flush and then paid its own fsync on the event
+        // thread (the 5 ms age bound is reached on every record during a
+        // 70–150 ms Tokyo fsync). A flush is not started here either: one
+        // started mid-turn was in flight at nearly every turn's start, and
+        // the daemon skips its model tick, decision and checkpoint while a
+        // flush is in flight (Tokyo 01:38 UTC: 10 decisions in 3 minutes,
+        // the public stream resubscribed 6 times at startup). Only the
+        // byte bound, which limits what a crash can lose and the memory
+        // held, waits for storage.
+        if self.pending_records > 0 && self.pending.len() >= self.group.maximum_bytes {
+            self.commit()?;
         }
         Ok(sequence)
     }
@@ -1492,16 +1492,15 @@ impl Journal {
     }
 
     /// Stage a record that precedes no external effect of its own (a
-    /// decision, a control install) and leave its write and fsync to the
-    /// durability worker, without waiting for a flush already in flight:
-    /// the record then leaves with the next one. Unlike `append_async` no
-    /// caller waits on this record's durability against a deadline; a send
-    /// that follows it stages its own attempt with `append_async`, which
-    /// waits for the flush in flight and covers every record before it.
+    /// decision, a control install). It leaves with the owner's next flush
+    /// (`flush_pending_async`, once per daemon loop turn) or the next
+    /// durable append; nothing waits for storage here and no flush is
+    /// started mid-turn. Unlike `append_async` no caller waits on this
+    /// record's durability against a deadline; a send that follows it
+    /// stages its own attempt with `append_async`, which waits for the
+    /// flush in flight and covers every record before it.
     pub(crate) fn append_background<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
-        let sequence = self.stage(event, class)?;
-        self.flush_pending_async()?;
-        Ok(sequence)
+        self.stage(event, class)
     }
 
     pub(crate) fn flush_pending_async(&mut self) -> Result<()> {

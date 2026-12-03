@@ -1106,7 +1106,12 @@ impl LiveScan<'_> {
         let point = |value: Option<f64>| value.ok_or_else(|| -> String { "Unknown: command law lacks a point at this time".into() });
         Ok(match life {
             Life::Resting => 1.0,
-            Life::Posted => 1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?,
+            // Before the first own attempt the rejection share has no
+            // evidence and no public prior. Among the Posts of an empty
+            // side (the only place a Post is ranked) the order of values is
+            // the same for every share below one, so the first attempt is
+            // ranked as if it rests; from then on the share is the real one.
+            Life::Posted => 1.0 - self.rejection.unwrap_or(0.0),
             Life::Amended => point(self.latency()?.confirmed_point(CommandOperation::Amend, seconds))?,
             Life::AmendInFlight => {
                 let latency = self.latency()?;
