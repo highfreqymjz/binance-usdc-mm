@@ -1167,6 +1167,13 @@ pub(crate) struct FarParts {
     bound: super::transient::TransientBound,
     constants: Vec<Option<f64>>,
     classes: Vec<Option<usize>>,
+    /// Near a boundary, where the calendar recursion may start: the
+    /// settlement below the read window, each state's value there (the
+    /// previous segment's long-run line and the settlement's cash on its
+    /// inventory) and its error (that segment's transient bound carried
+    /// there). None when that boundary is the operating end, or a state's
+    /// constant there is not known.
+    start: Option<(f64, Vec<f64>, Vec<f64>)>,
 }
 
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
@@ -1333,7 +1340,7 @@ impl InventoryPolicy {
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
             // window starts past the transient of the boundary below it.
-            let FarParts { bound, constants, classes } = parts;
+            let FarParts { bound, constants, classes, .. } = parts;
             let error = bound.bound;
             let score = |time: f64| -> Vec<f64> {
                 (0..count).map(|at| solution.gain[at] * time + solution.bias[at] + constants[at].unwrap_or(0.0)).collect()
@@ -1378,6 +1385,12 @@ impl InventoryPolicy {
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
             gain: &solution.gain, bias: &solution.bias, step_seconds,
+            // Near a boundary the recursion starts at the settlement below
+            // the read window (the segment's transient bound carried as its
+            // error), not at the operating end.
+            start: clamp.as_ref().and_then(|parts| parts.start.as_ref())
+                .filter(|(time, _, _)| *time <= low)
+                .map(|(time, values, errors)| super::calendar::CalendarStart { time: *time, values: values.clone(), errors: errors.clone() }),
         };
         let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
         // Each error within its trivial bound (`transient`): the transient
@@ -1561,9 +1574,16 @@ impl InventoryPolicy {
             let mut span = (0..count).filter_map(|at| constants[at].map(|constant| (deviation(at) - constant).abs()))
                 .chain(class_range.values().map(|&(low, high)| high - low))
                 .fold(0.0_f64, f64::max) + in_flight(0.0);
+            let mut start = None;
             for pair in boundaries.windows(2) {
                 let ((from, _), (to, cash)) = (pair[0], pair[1]);
                 let carried = contraction.bound(from, to - from, span, &mut **running, work)?.bound;
+                // The values at this settlement, paid: the previous segment's
+                // line, within its transient carried here.
+                start = constants.iter().all(Option::is_some).then(|| (to,
+                    (0..count).map(|at| solution.gain[at] * to + solution.bias[at] + constants[at].unwrap_or(0.0)
+                        + cash * self.states[at].lots as f64).collect::<Vec<f64>>(),
+                    vec![carried; count]));
                 passed += cash;
                 constants = constants_after(passed, work)?;
                 // The settlement pays cash on the inventory held; the far
@@ -1578,7 +1598,7 @@ impl InventoryPolicy {
             let near = (!(bound.bound <= windows.resolution)).then(|| format!(
                 "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}), above the ranking precision {:.3e}; window {:?}",
                 bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
-            Ok(Ok((FarParts { bound, constants, classes }, near)))
+            Ok(Ok((FarParts { bound, constants, classes, start }, near)))
     }
 
     /// The reference policy and its published values (#407 K5/K6).

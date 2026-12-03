@@ -67,6 +67,18 @@ pub(crate) struct CalendarInputs<'a> {
     /// Each state's mean time between inventory changes: the step of the
     /// calendar times is the shortest.
     pub step_seconds: f64,
+    /// Where the recursion starts: the operating end (None), or a
+    /// settlement below the read window with each state's value there (the
+    /// settlement paid) and its error (`transient`: the previous segment's
+    /// transient bound carried to it). A read below the start is within
+    /// the range of the values computed (`History::read`).
+    pub start: Option<CalendarStart>,
+}
+
+pub(crate) struct CalendarStart {
+    pub time: f64,
+    pub values: Vec<f64>,
+    pub errors: Vec<f64>,
 }
 
 pub(crate) struct CalendarOutput {
@@ -276,15 +288,22 @@ pub(crate) fn calendar_values(
         .chain([horizon]).filter(|&time| 0.0 < time && time <= horizon).collect();
     boundaries.sort_unstable_by(f64::total_cmp);
     boundaries.dedup();
-    let mut times: Vec<f64> = vec![0.0];
-    let mut start = 0.0;
+    let origin = inputs.start.as_ref().map_or(0.0, |start| start.time);
+    if inputs.start.as_ref().is_some_and(|start| !(0.0 < start.time && start.time <= low)
+        || start.values.len() != count || start.errors.len() != count)
+    {
+        return Err("invalid calendar start".into());
+    }
+    boundaries.retain(|&time| time > origin);
+    let mut times: Vec<f64> = vec![origin];
+    let mut start = origin;
     for &end in &boundaries {
         let steps = ((end - start) / inputs.step_seconds).ceil().max(1.0);
         let step = (end - start) / steps;
         let mut segment: Vec<f64> = (1..steps as u64).map(|k| start + k as f64 * step).collect();
         segment.push(end);
-        if start == 0.0 {
-            segment.extend(nodes.iter().copied().filter(|&node| node < end));
+        if start == origin {
+            segment.extend(nodes.iter().map(|&node| origin + node).filter(|&node| node < end));
         }
         segment.extend([now, low].into_iter().filter(|&time| start < time && time <= end));
         segment.sort_unstable_by(f64::total_cmp);
@@ -331,11 +350,13 @@ pub(crate) fn calendar_values(
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
     // t = 0: the terminal disposal, with a settlement at the operating end.
     let end_cash = inputs.funding.iter().filter(|&&(at, _)| at <= 0.0).map(|&(_, cash)| cash).sum::<f64>();
-    let mut values: Vec<f64> = (0..count).map(|at| inputs.terminal[at] + end_cash * inputs.lots[at] as f64).collect();
-    let mut errors = vec![0.0; count];
+    let (mut values, mut errors): (Vec<f64>, Vec<f64>) = match &inputs.start {
+        None => ((0..count).map(|at| inputs.terminal[at] + end_cash * inputs.lots[at] as f64).collect(), vec![0.0; count]),
+        Some(start) => (start.values.clone(), start.errors.clone()),
+    };
     // The node index of each cycle cell below an elapsed time.
     let node_below = |elapsed: f64| nodes.partition_point(|&node| node <= elapsed);
-    let mut previous_time = 0.0;
+    let mut previous_time = origin;
     // The range of every value computed so far: a read before the kept
     // history is within it.
     let (mut floor, mut ceiling) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| (low.min(value), high.max(value)));
@@ -603,7 +624,7 @@ mod tests {
     fn a_stopped_recursion_publishes_nothing() {
         let inputs = CalendarInputs {
             lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
-            request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0], step_seconds: 0.25,
+            request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0], step_seconds: 0.25, start: None,
         };
         let mut work: usize = 1 << 30;
         let stopped = calendar_values(&inputs, 1.0, 0.5, 0.5, Some(std::time::Instant::now()), &mut work);
