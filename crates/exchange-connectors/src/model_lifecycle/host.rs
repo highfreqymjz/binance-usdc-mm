@@ -279,14 +279,6 @@ enum Control {
     Stop,
 }
 
-/// The Core head for statistics that are formed again: its cut and state,
-/// and whether the saved statistics' cut is a cut this writer retains.
-struct Anchor {
-    cut: (u64, [u8; 32]),
-    state: Arc<State>,
-    saved_authenticated: bool,
-}
-
 /// What the event thread and the observation thread share besides the
 /// record queue. The event thread only stores and loads here; the locks
 /// guard single slots that either side holds for a move.
@@ -319,10 +311,10 @@ struct Flow {
     /// latest one was not.
     written: AtomicU64,
     checkpoint_refusal: Mutex<Option<String>>,
-    /// Statistics are being formed again from the saved cut `.0` (None: no
-    /// usable checkpoint) and need the Core head; the event thread answers.
-    anchor_wanted: Mutex<Option<Option<(u64, [u8; 32])>>>,
-    anchor: Mutex<Option<Anchor>>,
+    /// Statistics are being formed again and need a durable Core cut to
+    /// form them through; the event thread answers with its durable head.
+    anchor_wanted: AtomicBool,
+    anchor: Mutex<Option<(u64, [u8; 32])>>,
     report: Mutex<Arc<Report>>,
 }
 
@@ -461,13 +453,17 @@ fn continue_saved(
     Ok((learning, recovery))
 }
 
-/// Form the statistics through the Core's committed head, in this order:
-/// the statistics checkpoint and every record after it; the statistics
-/// checkpoint continued at the oldest later Core checkpoint, when the ledger
-/// cannot give the records between; a rebuild from the retained WAL when no
-/// statistics checkpoint can be continued. Returns the statistics and how
-/// they were formed.
-fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed)> {
+/// Form the statistics through the durable Core cut `head` from what is on
+/// disk, in this order: the statistics checkpoint and every record after
+/// it; the statistics checkpoint continued at the oldest later Core
+/// checkpoint, when the records between cannot be read or observed; the
+/// statistics checkpoint continued at `head` itself, with none of the
+/// records between; a rebuild from the retained WAL when no statistics
+/// checkpoint can be continued. The one way statistics are authenticated
+/// and continued, at a start and after an observation failure alike.
+/// Returns the statistics, how they were formed and the Core state at
+/// `head`.
+fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed, State)> {
     let mut refusals = Vec::new();
     // The record before the first retained one, and whether the retained WAL
     // is the whole ledger from its first record.
@@ -551,7 +547,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
                 },
             );
             let refusal = match (replayed, restored.into_inner()) {
-                (Ok((_, actual)), Some((mut learning, recovery))) if actual == head.1 => {
+                (Ok((state, actual)), Some((mut learning, recovery))) if actual == head.1 => {
                     learning.recovery = recovery;
                     let unobserved = (anchor != cut.0).then(|| Unobserved {
                         after: cut.0,
@@ -569,13 +565,50 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
                             cut.0, head.0, cut.0 + 1, gap.reason,
                         ),
                     };
-                    return Ok((learning, Formed { note, continued_from: Some(cut.0), unobserved, history_lost: None }));
+                    let formed = Formed { note, continued_from: Some(cut.0), unobserved, history_lost: None };
+                    return Ok((learning, formed, state));
                 }
                 (Ok(_), _) => "learning replay ended on another Core chain".to_string(),
                 (Err(reason), _) => reason,
             };
             refusals.push(format!("from Core checkpoint {anchor}: {refusal}"));
             disproved |= other_chain;
+        }
+        // No Core checkpoint after the saved cut gives a replay the
+        // statistics accept (a record between cannot be read, or cannot be
+        // observed): they continue at the head itself.
+        if !disproved && cut.0 < head.0 {
+            if saved.is_none() {
+                saved = read_saved(config).ok().flatten()
+                    .filter(|again| (again.sequence, &again.chain_hash) == (cut.0, &cut.1));
+            }
+            if let Some(saved) = saved.take() {
+                let continued = Engine::inspect_history_through_bookmarks(
+                    &config.core_wal, config.maximum_record_bytes, head.0, Some(head.1), &mut None,
+                    Some(&DECODED_EVENTS), |_| false, |_, _, _, _, _, _| Ok(()),
+                ).and_then(|state| {
+                    let state = Arc::new(state);
+                    let (learning, recovery) = continue_saved(config, saved, Some(head), authenticated, &state)?;
+                    Ok((learning, recovery, state))
+                });
+                match continued {
+                    Ok((mut learning, recovery, state)) => {
+                        learning.recovery = recovery;
+                        let reason = refusals.join("; ");
+                        let note = format!(
+                            "statistics restored at WAL record {} and continued at {}; records {}..={} were not \
+                             observed: {reason}",
+                            cut.0, head.0, cut.0 + 1, head.0,
+                        );
+                        let unobserved = Some(Unobserved {
+                            after: cut.0, through: head.0, saved_cut_authenticated: authenticated, reason,
+                        });
+                        let formed = Formed { note, continued_from: Some(cut.0), unobserved, history_lost: None };
+                        return Ok((learning, formed, Arc::unwrap_or_clone(state)));
+                    }
+                    Err(reason) => refusals.push(format!("at the Core cut {}: {reason}", head.0)),
+                }
+            }
         }
     }
     let lost = refusals.join("; ");
@@ -587,16 +620,16 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         |sequence, hash, _, before, event, after| learning.observe_record(sequence, hash, before, event, after),
     );
     match rebuilt {
-        Ok(_) => {
+        Ok(state) => {
             learning.recovery.wal_sequence = Some(head.0);
             let note = format!("{lost}; statistics rebuilt from the retained WAL through {}", head.0);
             if reclaimed {
                 // Records before the first retained one were never observed.
                 learning.control.begin_without_history(&lost);
-                Ok((learning, Formed::lost(note, lost)))
+                Ok((learning, Formed::lost(note, lost), state))
             } else {
                 // The whole ledger from its first record: nothing is missing.
-                Ok((learning, Formed { note, continued_from: None, unobserved: None, history_lost: None }))
+                Ok((learning, Formed { note, continued_from: None, unobserved: None, history_lost: None }, state))
             }
         }
         Err(reason) => Err(format!("{lost}; WAL rebuild: {reason}")),
@@ -813,9 +846,9 @@ struct Driver {
     /// A queued record that waits for the records before it to be durable.
     held: Option<Record>,
     /// The statistics an observation failure stopped are being formed
-    /// again: why they stopped and the saved statistics, until the event
-    /// thread supplies the Core head. `Some(None)`: forming was refused.
-    forming: Option<Option<(String, Result<Saved>)>>,
+    /// again: the durable cut was asked for (`Some(false)`), or forming
+    /// them was refused (`Some(true)`).
+    forming: Option<bool>,
     /// Incremented when the statistics are formed again; work started on
     /// earlier statistics is dropped.
     generation: u64,
@@ -1044,61 +1077,26 @@ impl Driver {
 
     /// An observation failed: the statistics since their last complete cut
     /// are not a learning cut, and none of them is published or
-    /// checkpointed. Their checkpoint is read again here and continues at
-    /// the Core head the event thread supplies; the records between (the
-    /// failed one among them) are reported as unobserved and contribute
-    /// nothing. Only without a checkpoint this writer can authenticate do
-    /// they restart empty at the head. The installed model, control and
-    /// protection stay as they are. Returns whether statistics were formed.
+    /// checkpointed. They are formed again here, through the durable cut
+    /// the event thread names, the way a start forms them (`restore`): from
+    /// their checkpoint and the records after it where those can be
+    /// observed, and across a reported gap where they cannot. The installed
+    /// model, control and protection stay as they are. Returns whether
+    /// statistics were formed.
     fn form_again(&mut self) -> bool {
         let Some(reason) = self.learning.failure.clone() else { return false };
-        let Some(forming) = self.forming.take() else {
-            let saved = read_saved(&self.config).and_then(|saved| saved.ok_or_else(|| "no learning checkpoint".into()));
-            let saved_cut = saved.as_ref().ok()
-                .and_then(|saved| Some((saved.sequence, mm_core::journal::parse_hex(&saved.chain_hash)?)));
-            *Flow::slot(&self.flow.anchor_wanted) = Some(saved_cut);
-            self.forming = Some(Some((reason, saved)));
-            return false;
-        };
-        let Some((reason, saved)) = forming else {
-            self.forming = Some(None);
-            return false;
-        };
-        let Some(Anchor { cut, state, saved_authenticated }) = Flow::slot(&self.flow.anchor).take() else {
-            self.forming = Some(Some((reason, saved)));
-            return false;
-        };
-        let sequence = cut.0;
-        let continued = saved.and_then(|saved| {
-            let saved_hash = mm_core::journal::parse_hex(&saved.chain_hash)
-                .ok_or("invalid learning checkpoint hash")?;
-            // The Core checkpoint of the same cut, written or resumed by
-            // this writer, or a recent cut of its chain.
-            if !saved_authenticated {
-                return Err(format!("learning checkpoint at {} is not a cut this writer retains", saved.sequence));
+        match self.forming {
+            None => {
+                self.flow.anchor_wanted.store(true, Ordering::Release);
+                self.forming = Some(false);
+                return false;
             }
-            let after = saved.sequence;
-            let gap = (cut != (after, saved_hash)).then_some(cut);
-            let (mut fresh, recovery) = continue_saved(&self.config, saved, gap, true, &state)?;
-            fresh.recovery = recovery;
-            Ok((fresh, after, gap.is_some()))
-        });
-        let formed = match continued {
-            Ok((fresh, after, gap)) => {
-                let unobserved = gap.then(|| Unobserved {
-                    after, through: sequence, saved_cut_authenticated: true, reason: reason.clone(),
-                });
-                let note = format!("{reason}; statistics restored at WAL record {after} and continued at {sequence}");
-                Ok((fresh, Formed { note, continued_from: Some(after), unobserved, history_lost: None }))
-            }
-            Err(lost) => start_at(&self.config, cut, &state).map(|mut fresh| {
-                let lost = format!("{reason}; {lost}");
-                fresh.control.begin_without_history(&lost);
-                let note = format!("{lost}; statistics restarted at WAL record {sequence}");
-                (fresh, Formed::lost(note, lost))
-            }),
-        };
-        let formed = formed.and_then(|(fresh, formed)| Ok((fresh, formed, Follower::at(Arc::clone(&state), cut)?)));
+            Some(true) => return false,
+            Some(false) => {}
+        }
+        let Some(cut) = Flow::slot(&self.flow.anchor).take() else { return false };
+        let formed = restore(&self.config, cut)
+            .and_then(|(fresh, formed, state)| Ok((fresh, formed, Follower::at(Arc::new(state), cut)?)));
         match formed {
             Ok((mut fresh, formed, follower)) => {
                 fresh.cost = self.learning.cost;
@@ -1112,20 +1110,23 @@ impl Driver {
                 self.awaiting = None;
                 self.forming = None;
                 self.status.resynchronizations += 1;
-                self.status.formed = formed.note;
+                self.status.formed = format!("{reason}; {}", formed.note);
                 self.status.continued_from = formed.continued_from;
                 self.status.unobserved = formed.unobserved;
                 self.status.history_lost = formed.history_lost;
                 self.status.commands = None;
                 self.status.last_resynchronized_failure = Some(reason);
                 self.decided = true;
-                observed(&mut self.learning, &self.flow, cut, &state);
+                let (learning, flow) = (&mut self.learning, &*self.flow);
+                if let Ok(state) = self.follower.state() {
+                    observed(learning, flow, cut, state);
+                }
                 true
             }
             Err(refused) => {
                 self.status.history_lost =
-                    Some(format!("{reason}; restart at WAL record {sequence} refused: {refused}"));
-                self.forming = Some(None);
+                    Some(format!("{reason}; forming at WAL record {} refused: {refused}", cut.0));
+                self.forming = Some(true);
                 false
             }
         }
@@ -1308,7 +1309,8 @@ impl Host {
         let contract = public_learner::identity(policy, &config.binding)?;
         let forming = Instant::now();
         let (learning, formed) = match restore(&config, (sequence, hash)) {
-            Ok(restored) => restored,
+            // The Core state the replay ended at is the engine's own.
+            Ok((learning, formed, _)) => (learning, formed),
             // Statistics that cannot be formed from history start at the
             // head; the Trader still recovers, reconciles and protects.
             Err(reason) => {
@@ -1417,7 +1419,7 @@ impl Host {
     }
 
     /// Tell the observation thread what is durable, answer its request for
-    /// the Core head, read its report and return the latest release for the
+    /// a durable cut, read its report and return the latest release for the
     /// lifecycle to install. Nothing here waits for that thread.
     pub(crate) fn tick(&mut self, engine: &mut Engine) -> Result<Option<Arc<Publication>>> {
         let flow = &self.flow;
@@ -1428,19 +1430,13 @@ impl Host {
         if flow.durable.swap(durable, Ordering::AcqRel) != durable {
             flow.wake();
         }
-        let head = engine.chain_head();
-        if let Some(sequence) = head.0.checked_sub(1)
-            && let Some(saved) = Flow::slot(&flow.anchor_wanted).take()
-        {
-            // The Core checkpoint of the saved cut, written or resumed by
-            // this writer, or a recent cut of its chain.
-            let saved_authenticated = saved.is_some_and(|(saved, hash)| {
-                engine.retained_checkpoint_hash(saved) == Some(hash) || engine.state_sequence_at(saved, &hash).is_some()
-            });
+        if flow.anchor_wanted.swap(false, Ordering::AcqRel) {
+            let (sequence, hash) = engine.committed_watermark();
             *Flow::slot(&flow.anchor) =
-                Some(Anchor { cut: (sequence, head.1), state: engine.shared_state(), saved_authenticated });
+                Some((sequence, mm_core::journal::parse_hex(&hash).ok_or("invalid Core head hash")?));
             flow.wake();
         }
+        let head = engine.chain_head();
         // A report being replaced is read on the next turn.
         let report = match flow.report.try_lock() {
             Ok(report) => Some(Arc::clone(&report)),
