@@ -549,24 +549,6 @@ fn quote_value(
             let to = target(k)?;
             terminal_value += cut.terminal[k] * inputs.terminal[to] + inputs.holding[to] * cut.terminal_holding[k];
         }
-        // Funding settled while the cycle runs: on the inventory held at the
-        // settlement (the ends before it carry it in their own values).
-        for &(settlement, cash) in &inputs.funding {
-            if !(0.0 < settlement && settlement <= time) {
-                continue;
-            }
-            let elapsed = time - settlement;
-            let held = nodes.partition_point(|&node| node <= elapsed).checked_sub(1).map(|h| &cycle.truncated[h]);
-            let running: &[f64] = held.map_or(&[][..], |held| &held.running);
-            let base: f64 = if held.is_none() { q as f64 } else { 0.0 };
-            value += cash * (base + running.iter().enumerate().map(|(k, mass)| mass * (q + side * k as i64) as f64).sum::<f64>());
-            if let Some(h) = held.and(nodes.partition_point(|&node| node <= elapsed).checked_sub(1)) {
-                if let Some(next) = cycle.truncated.get(h + 1) {
-                    let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
-                    error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
-                }
-            }
-        }
         value += terminal_value;
         // The cell from the node below to `time`.
         if let (Some(h), Some(next)) = (below, cycle.truncated.get(node)) {
@@ -588,6 +570,33 @@ fn quote_value(
         let bound = cell_bound(&start, first, inputs.request_weight, inputs.capital_weight, holding_bound);
         value += inputs.terminal[at];
         error += bound.reward + bound.terminal + (bound.ended + bound.running + 1.0) * value_range;
+    }
+    // Funding settled while the cycle runs: on the inventory held at the
+    // settlement (the ends before it carry it in their own values).
+    for &(settlement, cash) in &inputs.funding {
+        if !(0.0 < settlement && settlement <= time) {
+            continue;
+        }
+        let elapsed = time - settlement;
+        let held = nodes.partition_point(|&node| node <= elapsed).checked_sub(1).map(|h| &cycle.truncated[h]);
+        let running: &[f64] = held.map_or(&[][..], |held| &held.running);
+        let base: f64 = if held.is_none() { q as f64 } else { 0.0 };
+        value += cash * (base + running.iter().enumerate().map(|(k, mass)| mass * (q + side * k as i64) as f64).sum::<f64>());
+        if held.is_none() && elapsed > 0.0
+            && let Some(first) = cycle.truncated.first()
+        {
+            // Before the first cut, book the initial inventory and bound
+            // the exposure that could have filled or moved into continuation.
+            let span = inputs.lots.last().unwrap().abs_diff(inputs.lots[0]) as f64;
+            let ended = first.ended.iter().sum::<f64>();
+            error += cash.abs() * (first.filled_lots + span * (ended + 2.0 * first.error.mass));
+        }
+        if let Some(h) = held.and(nodes.partition_point(|&node| node <= elapsed).checked_sub(1)) {
+            if let Some(next) = cycle.truncated.get(h + 1) {
+                let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
+                error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
+            }
+        }
     }
     Ok((value, error))
 }
@@ -622,6 +631,14 @@ mod tests {
         let mut work = 1000;
         let exact = calendar_values(&inputs, 1.0, 0.5, 0.0, None, &mut work).unwrap();
         assert_eq!(exact.at_now, [0.0]);
+        let funding = CalendarInputs {
+            lots: vec![1], funding: vec![(0.25, 1.0)],
+            actions: vec![CalendarAction::Quote(&cycle)], holding: &[0.0], terminal: &[0.0],
+            request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0], step_seconds: 0.5,
+        };
+        let exact = calendar_values(&funding, 1.0, 0.25, 0.0, None, &mut work).unwrap();
+        assert_eq!(exact.at_now, [1.0]);
+
         let expired = std::time::Instant::now();
         let result = calendar_values(&inputs, 1.0, 0.5, 0.0, Some(expired), &mut work);
         assert!(matches!(result, Err(reason) if solver_resource_exhausted(&reason)));
