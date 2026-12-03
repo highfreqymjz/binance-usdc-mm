@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 171;
+pub const STATE_VERSION: u32 = 172;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3244,15 +3244,10 @@ impl State {
         // transient bound reads, and the calendar request near a boundary.
         let review = std::cell::RefCell::new(review);
         let calendar_law: std::cell::RefCell<Option<std::sync::Arc<crate::control::kernel::QueueServiceLaw>>> = std::cell::RefCell::new(None);
-        // The real order's tail (`cycle_running_bound`: the model cycle's,
-        // and the Post's answer against the first touch, `TruncationError`
-        // (5)) at the deepest position a reference quote can take.
+        // The real order's tail (`cycle_running_bound`: the model cycle's
+        // from the Post's settlement, `TruncationError` (5)).
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            let removal = model.execution.queue_removal.as_ref()
-                .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
-            review.borrow_mut().cycle_running_bound(
-                &model.execution, in_flight_seconds, removal, own_lots, level_lots, position_limits, seconds, work,
-            )
+            review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
         // Near a boundary the calendar the values need is solved once on its
         // first nodes (the doubling grid, or the source's), with no

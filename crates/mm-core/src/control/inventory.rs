@@ -317,7 +317,7 @@ pub struct InventoryValues {
     /// beyond the hull of its two node scores inside it: the numerical error
     /// of the recursion (chord, affine extension, carried from earlier
     /// segments).
-    errors: Vec<f64>,
+    errors: Vec<Vec<f64>>,
     /// Per node and state, the bound on the error of that state's value
     /// there (`calendar::calendar_values`): its cycle read between truncation
     /// nodes, its ends booked at their cells' right ends, the values it reads
@@ -545,7 +545,8 @@ impl InventoryValues {
             || self.settlements.len() != self.nodes.len()
             || self.scores.iter().chain(&self.value_errors).any(|node| node.len() != width || node.iter().any(|value| !value.is_finite()))
             || self.value_errors.iter().flatten().any(|error| *error < 0.0)
-            || self.errors.iter().any(|error| !(error.is_finite() && *error >= 0.0))
+            || self.errors.iter().any(|segment| segment.len() != width
+                || segment.iter().any(|error| !(error.is_finite() && *error >= 0.0)))
             || self.reference_error.len() != width
             || self.reference_error.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
@@ -639,7 +640,7 @@ impl InventoryValues {
         let segment = at.checked_sub(1).filter(|&segment| segment < self.errors.len())
             .ok_or("Unknown: same-time inventory jump lacks value coverage")?;
         let (left, right) = (difference(segment), difference(segment + 1));
-        let error = 2.0 * self.errors[segment];
+        let error = self.errors[segment][origin] + self.errors[segment][target];
         Interval::new(left.min(right) - error, left.max(right) + error)
     }
 
@@ -676,10 +677,10 @@ impl InventoryValues {
         for node in first..=last {
             scores.extend_from_slice(&self.scores[node][start..=end]);
         }
-        // Per state: the band's reach beyond its two points over the window
-        // (the numerical bound between nodes, no structure across states).
-        let segment = self.errors[first..last].iter().copied().fold(0.0, f64::max);
-        let segments = vec![segment; width];
+        // Per state: the band's reach beyond its two points over the window,
+        // its own largest over the window's segments.
+        let segments: Vec<f64> = (start..=end)
+            .map(|at| self.errors[first..last].iter().map(|segment| segment[at]).fold(0.0, f64::max)).collect();
         // Per adjacent pair (n, n + 1): the bound D_n on the error of the
         // difference V(n + 1) − V(n) read at the mean of a random time in
         // the window (`PointValueStrip::step_error`).
@@ -1350,7 +1351,7 @@ impl InventoryPolicy {
                 (0..count).filter(|&at| constants[at].is_none() && classes[at].is_none()).count());
             let values = InventoryValues {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
-                nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![error],
+                nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![vec![error; count]],
                 value_errors: vec![vec![error; count]; 2], settlements: vec![0.0; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count],
                 far: Some(FarValues {
@@ -1398,24 +1399,24 @@ impl InventoryPolicy {
         // within its distance from A plus S.
         if let Some(parts) = &clamp {
             let span = parts.bound.span;
-            let mut segment = 0.0_f64;
+            let mut segment = vec![f64::INFINITY; count];
             for (node, (&time, scores)) in output.nodes.iter().zip(&output.scores).enumerate() {
-                let mut largest = 0.0_f64;
+                let mut trivial = vec![f64::INFINITY; count];
                 for at in 0..count {
                     if let Some(constant) = parts.constants[at] {
                         let line = solution.gain[at] * time + solution.bias[at] + constant;
-                        let trivial = (scores[at] - line).abs() + span;
+                        trivial[at] = (scores[at] - line).abs() + span;
                         let error = &mut output.value_errors[node][at];
-                        *error = error.min(trivial);
-                        largest = largest.max(trivial);
-                    } else {
-                        largest = f64::INFINITY;
+                        *error = error.min(trivial[at]);
                     }
                 }
                 if node > 0 {
-                    output.errors[node - 1] = output.errors[node - 1].min(segment.max(largest));
+                    for at in 0..count {
+                        let error = &mut output.errors[node - 1][at];
+                        *error = error.min(segment[at].max(trivial[at]));
+                    }
                 }
-                segment = largest;
+                segment = trivial;
             }
         }
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
