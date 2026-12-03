@@ -383,6 +383,21 @@ impl<'a> CommandClock<'a> {
             .ok_or_else(|| "Unknown: the Post settlement clock has no bound past its last point".into())
     }
 
+    /// The Post settlement clock R, whatever the outcome (accepted or
+    /// rejected), and the bound on E[settlement | past its last point]
+    /// (`ConfirmationLatencyLaw::answered`, `answered_tail_seconds`): the
+    /// rejections' receipts are a part of it of the rejected mass. Each
+    /// retained point is the clock at a received time, so the mass between
+    /// two points lies between their times.
+    pub(super) fn post_answer_clock(&self) -> Result<(&'a [super::model::ConfirmationLatencyPoint], Option<f64>)> {
+        let law = self.law()?;
+        let points = &law.answered[0];
+        if points.is_empty() {
+            return Err("Unknown: no Post settlement clock".into());
+        }
+        Ok((points, law.answered_tail_seconds[0]))
+    }
+
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
         self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
     }

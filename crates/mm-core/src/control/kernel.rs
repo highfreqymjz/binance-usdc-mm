@@ -1278,6 +1278,24 @@ impl InventoryReview {
         };
         let count = usize::try_from(lots.max(0)).map_err(|_| "reference cycle quantity overflow")?;
         let mut total = knots.len().saturating_mul(search * 3).saturating_add(count.saturating_mul(windows + 4)) as f64;
+        // The cycle per first row of the review (`reference_cycle`): each
+        // lot through the row (`QueueContinuation::row_step`) over the
+        // removal ahead until the row's time, at the deepest lot and the
+        // faster side, a serving row's reads of its quantity law; the
+        // branch itself.
+        if let Some(law) = &self.queue_law {
+            let removable = (ahead + lots - law.removal.own_lots).max(0);
+            let rate = (0..2).map(|side| law.removal.per_lot_rate(side, removable)).fold(0.0_f64, f64::max);
+            let n = u64::try_from(removable).unwrap_or(0);
+            let service = self.kernel.point_prices.as_ref()
+                .map_or(1, |prices| prices.branch_service.iter().map(QueueContinuation::work).max().unwrap_or(1));
+            for row in law.events.iter().filter(|row| row.probability > 0.0) {
+                let removed = -(-rate * row.elapsed_seconds).exp_m1();
+                let (weights, _, steps) = binomial_window(n, removed, f64::EPSILON / row.probability.max(f64::EPSILON));
+                let reads = if row.trade.is_some() { service } else { 1 };
+                total += (count * (weights.len() * reads + steps + 2) + 4 * (count + 1)) as f64;
+            }
+        }
         let months = calendar.len();
         if months == 0 {
             return Ok(total);
@@ -3971,6 +3989,93 @@ impl QueueContinuation {
     pub(super) fn work(pmf: &ServicePmf) -> usize {
         pmf.work().saturating_mul(10)
     }
+
+    /// The lot at position x ≥ 1 through one row of the review (side
+    /// `side`'s table): the removal ahead until the row's own time, the
+    /// row's event there, then these tables from where it leaves the lot,
+    /// with the terms `queue_continuation` sums for its whole tables, so
+    /// Σ_r π_r `row_step`(r, x) = `lot`(x) (a lot the row leaves at x reads
+    /// `lot`(x) itself). An own-side change ends the lot: receding (the
+    /// trades that move the touch unfilled included) in R with its price
+    /// change in C_R, improving in neither.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn row_step(
+        &self, row: &QueueEventRow, side: i8, x: i64, removal: &QueueContinuationRemoval,
+        pmfs: &[ServicePmf], impacts: &[ServicePmf], work: &mut dyn SolverWork,
+    ) -> Result<ContinuationLot> {
+        let t = row.elapsed_seconds;
+        let mut lot = ContinuationLot { rest_seconds: t, ..ContinuationLot::default() };
+        let serves = match row.trade {
+            Some((aggressor, measure)) if aggressor == -side => Some((measure, row.touch_changed)),
+            _ => None,
+        };
+        match row.shift {
+            Some((shifted, up)) if shifted == side && row.trade.is_none() => {
+                if !up {
+                    lot.recede = 1.0;
+                    lot.recede_mark = row.price_change_ticks;
+                }
+                return Ok(lot);
+            }
+            _ => {}
+        }
+        let side_index = usize::from(side > 0);
+        let ahead = (x - removal.own_lots).max(0);
+        let per_lot = if ahead > 0 { removal.per_lot_rate(side_index, ahead) } else { 0.0 };
+        let tolerance = if row.probability > f64::EPSILON { f64::EPSILON / row.probability } else { 1.0 };
+        let (mix, _) = removal_mixture(ahead.unsigned_abs(), -(-per_lot * t).exp_m1(), tolerance, work)?;
+        let carried = row.carried_ticks;
+        let service = match serves {
+            Some((measure, ends)) => {
+                let pmf = pmfs.get(measure).ok_or("queue service measure outside the market law")?;
+                let impact = impacts.get(measure).ok_or("queue service measure outside the market law")?;
+                work.charge(mix.len().saturating_mul(Self::work(pmf)))?;
+                Some((measure, ends, pmf, impact))
+            }
+            None => {
+                work.charge(mix.len())?;
+                None
+            }
+        };
+        for (removed, weight) in mix {
+            let y = x - removed as i64;
+            match service {
+                // Filled by the trade, or ended unfilled by its touch change.
+                Some((_, true, pmf, impact)) => {
+                    let (tail, tail_mark) = (pmf.tail(y), impact.tail(y));
+                    lot.fill += weight * tail;
+                    lot.mark += weight * (tail_mark + carried * tail);
+                    lot.fill_seconds += weight * t * tail;
+                    lot.recede += weight * (1.0 - tail);
+                    lot.recede_mark += weight * (impact.tail(0) - tail_mark + carried * (1.0 - tail));
+                }
+                // Filled by the trade, or on from x − S (x for S = 0).
+                Some((measure, false, pmf, impact)) => {
+                    let (tail, tail_mark) = (pmf.tail(y), impact.tail(y));
+                    let after = self.lot_after(measure, pmf, impact, carried, y)?;
+                    let reached = tail + after.fill;
+                    lot.fill += weight * reached;
+                    lot.mark += weight * (tail_mark + carried * tail + after.mark);
+                    lot.fill_seconds += weight * (t * reached + after.fill_seconds);
+                    lot.rest_seconds += weight * after.rest_seconds;
+                    lot.recede += weight * after.recede;
+                    lot.recede_mark += weight * after.recede_mark;
+                }
+                // The lot left where it is, with the row's price change.
+                None => {
+                    let after = self.lot(y)?;
+                    let change = row.price_change_ticks;
+                    lot.fill += weight * after.fill;
+                    lot.mark += weight * (after.mark + change * after.fill);
+                    lot.fill_seconds += weight * (after.fill_seconds + t * after.fill);
+                    lot.rest_seconds += weight * after.rest_seconds;
+                    lot.recede += weight * after.recede;
+                    lot.recede_mark += weight * (after.recede_mark + change * after.recede);
+                }
+            }
+        }
+        Ok(lot)
+    }
 }
 
 impl QueueServiceLaw {
@@ -4066,42 +4171,279 @@ pub(super) fn point_capital_money(
 /// own-side touch change, the Cancel's flight included) until the order is
 /// gone and no command is pending. Every quantity is from the one kernel
 /// that also gives the live queue value U: the rows of the reference
-/// review, the point Post rejection share ρ and the Cancel answer law.
+/// review, the Post rejection support and the Cancel answer law.
 ///
-/// Lot j of the order enters at position x_j = ⌈a⌉ + j. With (W, C, D, R,
-/// C_R) the continuation at x_j and (K, K_C) the Cancel flight's fill law at
-/// the front position j (the mixture of in-flight windows, and W, C at j
-/// for the share of Cancels the law never answers):
-///   `reach[j−1]` = (1 − ρ)[W + R K]          P(lot j fills in the cycle),
-///   price change to the fill, filled: C + R K_C + C_R K,
-///   `rest[j−1]`  = (1 − ρ)[D + (1 − W) m]     seconds lot j is unfilled while
-///                                             the cycle lasts, m the mean
-///                                             answered Cancel flight.
-/// The cycle lasts `rest` of its last lot. The inventory is the origin plus
-/// the lots filled so far, so the time at origin + s·k is rest[k] − rest[k−1]
-/// (`InventoryPolicy` adds the holding reward of each from the Wait law of
-/// that inventory: the same rows, by Wald's identity on the stopped sum).
-/// `profit` is the fills' edge at the cut's prediction price, less fees,
-/// plus the price change to each fill; `requests` the Post and the policy's
-/// Cancel when an own-side change finds the order unfilled; `capital_seconds`
-/// the margin of each unfilled lot over its `rest`.
+/// The venue's acceptance of the Post and the cycle's events are not
+/// independent (final design §6: no product of acceptance and service
+/// marginals). The cycle is kept per first row r of the cut's review, its
+/// Post accepted (`rows`), and a rejection as its own branch: back at the
+/// origin inventory with nothing filled, one request, its margin held until
+/// the rejection's receipt (`rejection`). A law of the cycle is an
+/// allocation (`CycleAllocation`): accepted mass α_r ∈ [0, π_r] per row with
+/// Σ π_r − α_r = ρ in the rejection support, and the rejections' receipt
+/// times a part of mass ρ of `rejection.clock` (Fréchet: any such pair of
+/// parts can be coupled). The reference ranks a quote at the allocation
+/// that is worst under its own values (`ReferenceCycle::worst`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReferenceCycle {
     pub side: i8,
+    /// The cycle given each first row of the cut's review, the Post
+    /// accepted.
+    pub rows: Vec<CycleRow>,
+    pub rejection: RejectionLaw,
+    /// The live decision's reads of V below its clock (review, then a remainder's mean fill time or a command's flight), seconds.
+    pub window_seconds: f64,
+    /// The cycle truncated at each calendar node of its queue service law
+    /// (`QueueServiceLaw::calendar_seconds`), in node order. Solved only
+    /// for a point rejection share, with acceptance and service multiplied
+    /// (`truncated_cycle`): not yet the joint law of `rows`.
+    pub truncated: Vec<CycleTruncation>,
+}
+
+/// The cycle of an accepted Post whose cut's review begins with row r
+/// (`LivePointRow`), conditional on that row. Lot j enters at x_j = a_τ +
+/// j, a_τ the queue ahead thinned by the removals to the row's time τ; a
+/// trade of the row that reaches the order fills lot j with T_j =
+/// P(S ≥ a_τ + j). After the row, with (W, C, D, R, C_R) the continuation at
+/// lot j's position (`lot`, or `lot_after` the trade) and (K, K_C) the
+/// Cancel flight's fill law:
+///   Keep (own touch unchanged, the price still at or inside it):
+///     `reach[j−1]` = T_j + W + R K,
+///     `rest[j−1]`  = τ + D + (1 − T_j − W) m,
+///   Cancel now (the own touch changed): the order stays exposed through the
+///     flight, at the front position j of a receded touch, else at x_j:
+///     `reach[j−1]` = T_j + K,  `rest[j−1]` = τ + (1 − T_j) m,
+/// m the mean answered Cancel flight. `profit` is the fills' edge at the
+/// cut's prediction price, less fees, plus the price change to each fill;
+/// `requests` the Post and the Cancel that finds the order unfilled;
+/// `capital_seconds` each lot's margin over its `rest`. The time at origin
+/// + s·k is rest[k] − rest[k−1] (`InventoryPolicy` adds the holding reward
+/// of each inventory from its Wait law).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CycleRow {
+    pub probability: f64,
     pub reach: Vec<f64>,
     pub rest: Vec<f64>,
-    /// Unconditional time spent at the original inventory waiting for
-    /// the rejected Post's receipt.
-    pub rejection_seconds: f64,
+    pub profit: f64,
+    pub requests: f64,
+    pub capital_seconds: f64,
+}
+
+/// One branch of a reference cycle of probability `probability` from its
+/// lots' laws `steps` (lot j at j − 1: `QueueContinuation::row_step` of
+/// the branch's first row, or `lot` for the whole cycle), the Cancel
+/// flight's (K, K_C) at the front positions j (`flown`), its mean seconds,
+/// and the margin each lot adds (`margins`, from index 1): lot j reached
+/// with W + R K, resting D + (1 − W) for the flight, its profit edge per
+/// fill and the price change C + R K_C + C_R K; the Cancel when the last
+/// lot is unfilled. Linear in `steps`: the rows' branches mix into the
+/// whole cycle's.
+fn cycle_branch(
+    probability: f64, steps: &[ContinuationLot], flown: &[(f64, f64)], flight_seconds: f64, edge: f64,
+    money_per_tick: f64, margins: &[f64],
+) -> CycleRow {
+    let mut row = CycleRow {
+        probability, reach: Vec::with_capacity(steps.len()), rest: Vec::with_capacity(steps.len()),
+        profit: 0.0, requests: 1.0, capital_seconds: 0.0,
+    };
+    for (index, (lot, &(k, k_mark))) in steps.iter().zip(flown).enumerate() {
+        let reach = (lot.fill + lot.recede * k).clamp(0.0, row.reach.last().copied().unwrap_or(1.0));
+        let rest = lot.rest_seconds + (1.0 - lot.fill) * flight_seconds;
+        row.profit += reach * edge + money_per_tick * (lot.mark + lot.recede * k_mark + lot.recede_mark * k);
+        row.capital_seconds += margins[index + 1] * rest;
+        row.reach.push(reach);
+        row.rest.push(rest.max(row.rest.last().copied().unwrap_or(0.0)));
+    }
+    // The policy's Cancel: an own-side change finds the order unfilled.
+    row.requests += steps.last().map_or(0.0, |lot| 1.0 - lot.fill);
+    row
+}
+
+/// The rejection branch of a reference cycle: the support of its share
+/// and the clock its receipts lie on. Each atom (lo, hi, mass) holds mass
+/// of receipts in (lo, hi]; `tail` is (mass, from, mean) of the receipts
+/// past the clock's last point `from`, `mean` a bound on their
+/// conditional mean time (None: no bound). With a point share the clock is
+/// the rejections' own receipts, of total mass ρ (`fixed`); otherwise it is
+/// the settlement clock of every Post, and the rejections' receipts are
+/// any part of it of mass ρ. `margin` is the quote's whole margin, held while a rejected Post
+/// is unanswered.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RejectionLaw {
+    pub share: Interval,
+    pub clock: Vec<(f64, f64, f64)>,
+    pub tail: (f64, f64, Option<f64>),
+    pub fixed: bool,
+    pub margin: f64,
+}
+
+/// One law of a `ReferenceCycle`: the accepted mass of each row, the
+/// rejected mass, and E[receipt time; rejected], seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CycleAllocation {
+    pub accepted: Vec<f64>,
+    pub rejected: f64,
+    pub rejected_seconds: f64,
+}
+
+/// The cycle under one allocation: `CycleRow`'s fields, unconditional,
+/// with the rejected branch's request, holding time at the origin
+/// (`rejected_seconds`) and margin over it included.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CycleLaw {
+    pub reach: Vec<f64>,
+    pub rest: Vec<f64>,
+    pub rejected_seconds: f64,
     pub profit: f64,
     pub requests: f64,
     pub capital_seconds: f64,
     pub seconds: f64,
-    /// The live decision's reads of V below its clock (review, then a remainder's mean fill time or a command's flight), seconds.
-    pub window_seconds: f64,
-    /// The cycle truncated at each calendar node of its queue service law
-    /// (`QueueServiceLaw::calendar_seconds`), in node order.
-    pub truncated: Vec<CycleTruncation>,
+}
+
+/// (gain, score) of a law at a state, compared gain first (`smdp`'s
+/// improvement order), gain differences within `tolerance` equal.
+fn lexicographic_negative((gain, score): (f64, f64), tolerance: f64) -> bool {
+    gain < -tolerance || (gain.abs() <= tolerance && score < 0.0)
+}
+
+impl ReferenceCycle {
+    /// The cycle under `allocation`.
+    pub(crate) fn law(&self, allocation: &CycleAllocation) -> Result<CycleLaw> {
+        let lots = self.rows.first().map_or(0, |row| row.reach.len());
+        if allocation.accepted.len() != self.rows.len() || lots == 0 {
+            return Err("reference cycle allocation does not match its rows".into());
+        }
+        let mut law = CycleLaw {
+            reach: vec![0.0; lots], rest: vec![0.0; lots], rejected_seconds: allocation.rejected_seconds,
+            profit: 0.0, requests: allocation.rejected,
+            capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0,
+        };
+        for (row, &mass) in self.rows.iter().zip(&allocation.accepted) {
+            if mass == 0.0 {
+                continue;
+            }
+            for j in 0..lots {
+                law.reach[j] += mass * row.reach[j];
+                law.rest[j] += mass * row.rest[j];
+            }
+            law.profit += mass * row.profit;
+            law.requests += mass * row.requests;
+            law.capital_seconds += mass * row.capital_seconds;
+        }
+        law.seconds = law.rest[lots - 1] + allocation.rejected_seconds;
+        if !(law.seconds.is_finite() && law.seconds > 0.0 && law.profit.is_finite() && law.capital_seconds.is_finite()) {
+            return Err("Unknown: reference cycle law is not finite or has no duration".into());
+        }
+        Ok(law)
+    }
+
+    /// The allocation that is least by (gain, score) at a state: `accepted`
+    /// the (gain, score) per unit of each row's accepted law there,
+    /// `rejected` that of a rejection answered at once (one request, back
+    /// at the state), `per_second` the score of each second a rejection
+    /// waits for its receipt (its holding reward and margin less the
+    /// state's gain; the gain part is the state's own). The objective is
+    /// linear in the allocation: Σ_r α_r accepted_r + Σ_r (π_r − α_r)
+    /// rejected + per_second · E[receipt; rejected]. Rejecting row r's
+    /// mass and placing it at a receipt time t changes it by
+    /// (rejected − accepted_r) + per_second·t; both parts are greedy over
+    /// costs sorted ascending, the support's lower end taken in full and
+    /// the rest only while the sum of the next costs is negative (each
+    /// part's total is convex in the mass, so is their sum). A receipt
+    /// inside a clock atom (lo, hi] is at its worst end. A part of the
+    /// tail past the clock's last point waits at most the whole tail's
+    /// mass × its mean bound in expectation: with waiting costly the
+    /// rejections are charged that much on top of the timed atoms they take
+    /// (no mass of theirs consumed, a superset of the true parts), without
+    /// a bound Unknown; with waiting not costly the tail is an atom at the
+    /// last point.
+    pub(crate) fn worst(
+        &self, accepted: &[(f64, f64)], rejected: (f64, f64), per_second: f64, tolerance: f64, work: &mut dyn SolverWork,
+    ) -> Result<CycleAllocation> {
+        if accepted.len() != self.rows.len() || !per_second.is_finite() {
+            return Err("reference cycle allocation needs one value per row".into());
+        }
+        let rejection = &self.rejection;
+        work.charge(self.rows.len().saturating_add(rejection.clock.len()).saturating_mul(2 + self.rows.len().max(rejection.clock.len()).ilog2() as usize))?;
+        reserve_solver_items::<(f64, f64, f64, usize)>(work, self.rows.len().saturating_add(rejection.clock.len()))?;
+        // Per row: (cost of rejecting a unit, capacity, row).
+        let mut rows: Vec<((f64, f64), f64, usize)> = self.rows.iter().zip(accepted).enumerate()
+            .map(|(at, (row, value))| ((rejected.0 - value.0, rejected.1 - value.1), row.probability, at)).collect();
+        rows.sort_by(|left, right| left.0.0.total_cmp(&right.0.0).then(left.0.1.total_cmp(&right.0.1)));
+        // Per receipt atom: (seconds at its worst end, capacity).
+        let (tail_mass, tail_from, tail_mean) = rejection.tail;
+        let mut times: Vec<(f64, f64)> = rejection.clock.iter()
+            .map(|&(lo, hi, mass)| (if per_second < 0.0 { hi } else { lo }, mass)).collect();
+        // The tail's whole expected wait, charged once (waiting costly).
+        let mut tail_seconds = 0.0;
+        if tail_mass > 0.0 && rejection.share.upper > 0.0 {
+            if per_second < 0.0 {
+                tail_seconds = tail_mass * tail_mean.ok_or("Unknown: a rejected Post's receipt has no bound past the settlement clock")?;
+            } else {
+                times.push((tail_from, tail_mass));
+            }
+        }
+        times.sort_by(|left, right| (per_second * left.0).total_cmp(&(per_second * right.0)));
+        let (least, most) = (rejection.share.lower, rejection.share.upper);
+        let mut allocation = CycleAllocation {
+            accepted: self.rows.iter().map(|row| row.probability).collect(), rejected: 0.0, rejected_seconds: 0.0,
+        };
+        if rejection.fixed {
+            // The receipts are the rejections' own: their time is known.
+            allocation.rejected_seconds = times.iter().map(|&(seconds, mass)| seconds * mass).sum::<f64>() + tail_seconds;
+        }
+        let (mut row, mut row_left) = (0usize, rows.first().map_or(0.0, |row| row.1));
+        let (mut time, mut time_left) = (0usize, times.first().map_or(0.0, |time| time.1));
+        while allocation.rejected < most {
+            while row < rows.len() && row_left <= 0.0 {
+                row += 1;
+                row_left = rows.get(row).map_or(0.0, |row| row.1);
+            }
+            if row == rows.len() {
+                break;
+            }
+            let mut take = row_left.min(most - allocation.rejected);
+            let mut cost = rows[row].0;
+            let mut seconds = None;
+            if !rejection.fixed {
+                while time < times.len() && time_left <= 0.0 {
+                    time += 1;
+                    time_left = times.get(time).map_or(0.0, |time| time.1);
+                }
+                if time == times.len() {
+                    return Err("Unknown: the rejection support exceeds the Post settlement clock".into());
+                }
+                take = take.min(time_left);
+                cost.1 += per_second * times[time].0;
+                seconds = Some(times[time].0);
+            }
+            if !(allocation.rejected < least || lexicographic_negative(cost, tolerance)) {
+                break;
+            }
+            // The support's lower end is taken in full; past it only while
+            // the next unit lowers the total.
+            if allocation.rejected < least {
+                take = take.min(least - allocation.rejected);
+            }
+            allocation.accepted[rows[row].2] -= take;
+            allocation.rejected += take;
+            row_left -= take;
+            if let Some(seconds) = seconds {
+                allocation.rejected_seconds += take * seconds;
+                time_left -= take;
+            }
+        }
+        if !rejection.fixed && allocation.rejected > 0.0 {
+            allocation.rejected_seconds += tail_seconds;
+        }
+        if allocation.rejected < least * (1.0 - f64::EPSILON) - f64::EPSILON {
+            return Err("Unknown: the rows cannot hold the least rejection share".into());
+        }
+        for mass in &mut allocation.accepted {
+            *mass = mass.max(0.0);
+        }
+        Ok(allocation)
+    }
 }
 
 /// The cycle of a `ReferenceCycle` cut at a calendar node v seconds after
@@ -4244,9 +4586,11 @@ pub(crate) struct TruncationError {
 impl InventoryReview {
     /// The cycle of a quote of `lots` at `price` posted at this review's cut
     /// behind `ahead` lots, from `origin` lots of inventory (which sets the
-    /// margin of each added lot). Unknown without a point Post rejection
-    /// share, a point queue share, the Cancel answer law, or for a price
-    /// behind its own touch (the published policy rests no order there).
+    /// margin of each added lot): its rows and rejection branch
+    /// (`ReferenceCycle`). Unknown without a Post answer clock for its
+    /// rejections, a point queue share, the Cancel answer law, or for a
+    /// price behind its own touch (the published policy rests no order
+    /// there).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_cycle(
         &mut self, execution: &ExecutionLaw, contract: &crate::contracts::Contract, side: i8, price: i64, lots: i64,
@@ -4264,8 +4608,6 @@ impl InventoryReview {
         // One source for every command law (`fill::CommandClock`), the
         // same the live scan reads.
         let clock = super::fill::CommandClock::of(execution);
-        // ReferenceCycle publishes a single transition, reward and duration.
-        // The reference SMDP cannot rank this cycle on a rejection interval.
         let support = match self.post_rejection {
             Some(support) => support,
             None => {
@@ -4279,20 +4621,25 @@ impl InventoryReview {
         if !(0.0 <= support.share.lower && support.share.lower <= support.share.upper && support.share.upper <= 1.0) {
             return Err("Unknown: the Post rejection support is not a share".into());
         }
-        if support.share.lower != support.share.upper {
-            return Err("Unknown: reference cycle requires bounded ranking for Post rejection support".into());
+        // The rejections' receipt clock: their own receipts for a point
+        // share (all of it timed), else the clock of every Post answer.
+        let fixed = support.share.lower == support.share.upper;
+        let (receipts, tail_mean, total) = if fixed {
+            (clock.closed_post_refusals()?, clock.post_answer_tail_seconds().ok(), support.share.lower)
+        } else {
+            let (points, mean) = clock.post_answer_clock()?;
+            (points, mean, 1.0)
+        };
+        work.charge(receipts.len())?;
+        let mut rejection_clock = Vec::with_capacity(receipts.len());
+        let (mut from, mut below) = (0.0, 0.0);
+        for point in receipts {
+            if point.point > below {
+                rejection_clock.push((from, point.seconds, point.point - below));
+            }
+            (from, below) = (point.seconds, point.point);
         }
-        let accepted = 1.0 - support.share.lower;
-        let rejected = clock.closed_post_refusals()?;
-        work.charge(rejected.len())?;
-        let rejection = support.share.lower;
-        let mut answered = 0.0;
-        let mut rejection_seconds = 0.0;
-        for point in rejected {
-            let next = point.point.min(rejection);
-            rejection_seconds += (next - answered) * point.seconds;
-            answered = next;
-        }
+        let (last_receipt, below_receipts) = (from, below);
         // A new Post joins the back of its level: the lots ahead are the
         // others' displayed lots there, a point (final design §6); the
         // continuation's removal moves it up from there.
@@ -4305,58 +4652,18 @@ impl InventoryReview {
         let mut need = [0, 0];
         need[usize::from(side > 0)] = queue.saturating_add(lots);
         let solved = self.queue_continuation_calendar(&law, need, work)?;
-        let table = &solved.sides[usize::from(side > 0)];
+        let side_index = usize::from(side > 0);
+        let table = &solved.sides[side_index];
         let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
         let knots = clock.in_flight_knots()?;
         // One binary-searched node per knot (`CommandClock::standing`).
         let search = (usize::BITS - clock.points().leading_zeros()) as usize + 1;
         work.charge(knots.len().saturating_mul(search.saturating_mul(3)))?;
         let flight = solved.in_flight(&knots, &alive, 0.0)?;
-        work.charge(count.saturating_mul(flight.weights.len() + 4))?;
-        reserve_solver_items::<f64>(work, count.saturating_mul(2))?;
         let u = self.money_per_lot_tick;
         let s = f64::from(side);
         let fee_per_lot = fee.per_lot(price).ok_or("Unknown: the maker fee of the reference quote has no exact value")?;
         let edge = s * u * (self.point_reference_ticks()? - price as f64) - fee_per_lot;
-        // Over the whole cycle an accepted Post rests: its answer time only
-        // delays the cycle's start, which the cycle does not carry.
-        let live = accepted;
-        let mut cycle = ReferenceCycle {
-            side, reach: Vec::with_capacity(count), rest: Vec::with_capacity(count),
-            rejection_seconds,
-            profit: 0.0, requests: 1.0, capital_seconds: 0.0, seconds: 0.0,
-            // The live decision's reads below its clock: its review's
-            // longest row, then a remainder's mean fill time or a command's
-            // flight (`select::score_live_candidates`).
-            window_seconds: law.events.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max)
-                + solved.fill_seconds.max(law.in_flight_seconds),
-            truncated: Vec::new(),
-        };
-        let mut previous_capital = point_capital_money(contract, self.touch.margin_mark_atoms, price, origin.unsigned_abs())?;
-        let mut unfilled = 1.0;
-        for j in 1..=lots {
-            let lot = table.lot(queue + j)?;
-            // The Cancel flight at the front position j.
-            let front = table.lot(j)?;
-            let (mut flown, mut flown_mark) = (flight.unanswered * front.fill, flight.unanswered * front.mark);
-            for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
-                let (fill, mark) = table.window(node, j)?;
-                flown += weight * fill;
-                flown_mark += weight * mark;
-            }
-            let reach = (live * (lot.fill + lot.recede * flown)).clamp(0.0, cycle.reach.last().copied().unwrap_or(1.0));
-            let rest = live * (lot.rest_seconds + (1.0 - lot.fill) * flight.seconds);
-            cycle.profit += reach * edge + live * s * u * (lot.mark + lot.recede * flown_mark + lot.recede_mark * flown);
-            let capital = point_capital_money(contract, self.touch.margin_mark_atoms, price, origin.unsigned_abs() + j as u64)?;
-            cycle.capital_seconds += (capital - previous_capital) * rest;
-            previous_capital = capital;
-            cycle.reach.push(reach);
-            cycle.rest.push(rest.max(cycle.rest.last().copied().unwrap_or(0.0)));
-            unfilled = 1.0 - lot.fill;
-        }
-        // The policy's Cancel: an own-side change finds the order unfilled.
-        cycle.requests += live * unfilled;
-        cycle.seconds = *cycle.rest.last().ok_or("reference cycle has no quantity")? + rejection_seconds;
         // The margin each lot adds over the one before it.
         let mut margins = Vec::with_capacity(count + 1);
         margins.push(0.0);
@@ -4366,7 +4673,63 @@ impl InventoryReview {
             margins.push(capital - below);
             below = capital;
         }
-        cycle.capital_seconds += margins.iter().sum::<f64>() * rejection_seconds;
+        // The Cancel flight at the front position j, (K, K_C) of its windows
+        // (W, C at j for the Cancels never answered).
+        let flown_at = |x: i64| -> Result<(f64, f64)> {
+            let lot = table.lot(x)?;
+            let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
+            for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
+                let (within, within_mark) = table.window(node, x)?;
+                fill += weight * within;
+                mark += weight * within_mark;
+            }
+            Ok((fill, mark))
+        };
+        // Per first row of the review (the rows the continuation solved,
+        // `law.events`): the lots' first steps through the row, then the
+        // tables, so the rows' mixture is the whole cycle (`row_step`).
+        let pmfs = &self.kernel.point_prices.as_ref()
+            .ok_or("Unknown: the queue continuation has no joint law of the service quantity and its marks")?;
+        let (pmfs, impacts) = (&pmfs.branch_service, &pmfs.branch_impact);
+        let flown: Vec<(f64, f64)> = (1..=lots).map(|j| flown_at(j)).collect::<Result<_>>()?;
+        reserve_solver_items::<CycleRow>(work, law.events.len())?;
+        reserve_solver_items::<ContinuationLot>(work, count)?;
+        reserve_solver_items::<f64>(work, law.events.len().saturating_mul(count).saturating_mul(2))?;
+        let mut rows = Vec::with_capacity(law.events.len());
+        let mut steps = Vec::with_capacity(count);
+        for row in law.events.iter().filter(|row| row.probability > 0.0) {
+            steps.clear();
+            for j in 1..=lots {
+                steps.push(table.row_step(row, side, queue + j, &law.removal, pmfs, impacts, work)?);
+            }
+            let row = cycle_branch(row.probability, &steps, &flown, flight.seconds, edge, s * u, &margins);
+            if row.reach.iter().chain(&row.rest).any(|value| !value.is_finite())
+                || !(row.profit.is_finite() && row.capital_seconds.is_finite())
+            {
+                return Err("Unknown: reference cycle row is not finite".into());
+            }
+            rows.push(row);
+        }
+        let mut cycle = ReferenceCycle {
+            side, rows,
+            rejection: RejectionLaw {
+                share: support.share, clock: rejection_clock,
+                tail: ((total - below_receipts).max(0.0), last_receipt, tail_mean), fixed, margin: margins.iter().sum(),
+            },
+            // The live decision's reads below its clock: its review's
+            // longest row, then a remainder's mean fill time or a command's
+            // flight (`select::score_live_candidates`).
+            window_seconds: law.events.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max)
+                + solved.fill_seconds.max(law.in_flight_seconds),
+            truncated: Vec::new(),
+        };
+        // The truncation (#660's finite-horizon values) at the support's
+        // lower share ρ_c with acceptance and service multiplied, and every
+        // joint law of `rows` within its error (`truncated_cycle` (8)): the
+        // rejections' receipts only for a point share.
+        let live = 1.0 - support.share.lower;
+        let rejected = if fixed { clock.closed_post_refusals()? } else { &[] };
+        let joint = support.share.upper + support.share.lower;
         let months = solved.calendar.len() - 1;
         if months > 0 {
             // The touch bound of the order at its deepest lot (`first_touch`):
@@ -4390,11 +4753,8 @@ impl InventoryReview {
             }
             let post_touch = PostTouch { steps, never, calendar: solved.calendar.clone(), nodes };
             cycle.truncated = truncated_cycle(
-                &solved, table, &clock, queue, lots, live, edge, s * u, &margins, &post_touch, rejected, work,
+                &solved, table, &clock, queue, lots, live, joint, edge, s * u, &margins, &post_touch, rejected, work,
             )?;
-        }
-        if !(cycle.seconds.is_finite() && cycle.seconds > 0.0 && cycle.profit.is_finite() && cycle.capital_seconds.is_finite()) {
-            return Err("Unknown: reference cycle is not finite or has no duration".into());
         }
         Ok(cycle)
     }
@@ -4492,7 +4852,7 @@ mod post_touch_tests {
 #[allow(clippy::too_many_arguments)]
 fn truncated_cycle(
     solved: &QueueContinuationLaw, table: &QueueContinuation, clock: &super::fill::CommandClock<'_>,
-    queue: i64, lots: i64, live: f64, edge: f64, money_per_tick: f64, margins: &[f64],
+    queue: i64, lots: i64, live: f64, joint: f64, edge: f64, money_per_tick: f64, margins: &[f64],
     post_touch: &PostTouch, rejected: &[super::model::ConfirmationLatencyPoint], work: &mut dyn SolverWork,
 ) -> Result<Vec<CycleTruncation>> {
     let months = solved.calendar.len() - 1;
@@ -5085,6 +5445,15 @@ fn truncated_cycle(
         let touched = post_touch.coupling(g)? + discretization[0];
         add(2.0 * touched, 2.0 * v * touched);
         add(2.0 * rejected_discretization, rejection_last * rejected_discretization);
+        // (8) Acceptance and service are not independent (final design §6):
+        // the true law is Σ_r α_r P_r(v) + Rej(v), α_r ∈ [0, π_r] with
+        // Σ_r π_r − α_r = ρ in the support, Rej the rejected branch of mass ρ
+        // (`ReferenceCycle`). Against the computed (1 − ρ_c) Σ_r π_r P_r(v) +
+        // ρ_c R_c(v): |α_r − (1 − ρ_c) π_r| ≤ (π_r − α_r) + ρ_c π_r, so the
+        // accepted parts differ by at most ρ + ρ_c in total, the rejected
+        // ones by at most ρ + ρ_c: `joint` = ρ̄ + ρ_c, twice, and the time
+        // each moved mass may hold to v.
+        add(2.0 * joint, 2.0 * v * joint);
         // (6) The law read at v (the ends by v, then the terminal flight's
         // ends) and the computed one both have mass one, so a value V read
         // over them errs by at most (max V − min V) times their total
@@ -5835,5 +6204,163 @@ impl AggregateQuantityLaw {
             return Err("Unknown: aggregate quantity law lacks positive total weight".into());
         }
         Ok(Self { marks: marks.clone() })
+    }
+}
+
+#[cfg(test)]
+mod cycle_row_tests {
+    use super::{
+        ContinuationLot, QueueContinuationRemoval, QueueEventRow, ServicePmf, cycle_branch, queue_continuation,
+    };
+
+    fn row(probability: f64, elapsed: f64, change: f64, carried: f64, trade: Option<(i8, usize)>, touch_changed: bool,
+        shift: Option<(i8, bool)>) -> QueueEventRow {
+        QueueEventRow {
+            probability, elapsed_seconds: elapsed, support_upper_seconds: 2.0 * elapsed, price_change_ticks: change,
+            carried_ticks: carried, trade, touch_changed, shift,
+        }
+    }
+
+    /// Every class of first row against the whole tables: the rows'
+    /// branches mix into the cycle the tables give (`row_step`,
+    /// `cycle_branch`), on both sides and over positions with removal.
+    #[test]
+    fn rows_mix_into_the_whole_cycle() {
+        let rows = [
+            row(0.08, 0.30, -1.0, 0.0, None, true, Some((1, false))),
+            row(0.07, 0.25, 1.0, 0.0, None, true, Some((-1, true))),
+            row(0.06, 0.20, 0.5, 0.0, None, true, Some((1, true))),
+            row(0.05, 0.35, -0.5, 0.0, None, true, Some((-1, false))),
+            row(0.12, 0.15, 0.0, 0.4, Some((-1, 0)), true, Some((1, false))),
+            row(0.10, 0.40, 0.0, -0.3, Some((1, 1)), true, Some((-1, true))),
+            row(0.20, 0.10, 0.0, 0.2, Some((-1, 1)), false, None),
+            row(0.17, 0.05, 0.0, -0.1, Some((1, 0)), false, None),
+            row(0.15, 0.50, 0.25, 0.0, None, false, None),
+        ];
+        assert!((rows.iter().map(|row| row.probability).sum::<f64>() - 1.0).abs() < 1e-12);
+        let pmfs = vec![
+            ServicePmf { zero: 0.2, bins: vec![(1, 2, 0.15), (3, 5, 0.1)], tail: Some((6, 0.1, 0.5)) },
+            ServicePmf { zero: 0.1, bins: vec![(1, 1, 0.3), (2, 4, 0.1)], tail: Some((5, 0.15, 0.6)) },
+        ];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { -1.5 })).collect();
+        let abs: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { 1.5 })).collect();
+        let removal = QueueContinuationRemoval {
+            per_lot_rates: [0.3, 0.4], ahead_odds: 1.5, level_lots: [8, 10], own_lots: 3, position_limits: [24, 24],
+        };
+        let mut work = usize::MAX / 4;
+        let solved = queue_continuation(
+            &rows, 0.0, &[], &[], &[], &[], [&[], &[]], &pmfs, &impacts, &abs, &removal, None, &mut work,
+        ).unwrap();
+        let (queue, lots) = (5_i64, 3_usize);
+        let flown: Vec<(f64, f64)> = (1..=lots).map(|j| (0.4 - 0.05 * j as f64, 0.03 * j as f64)).collect();
+        let margins = [0.0, 1.0, 1.1, 1.25];
+        for side in [-1_i8, 1] {
+            let table = &solved.sides[usize::from(side > 0)];
+            for x in 1..=20 {
+                let whole = table.lot(x).unwrap();
+                assert!(whole.fill > 0.0 && whole.fill < 1.0 && whole.recede > 0.0 && whole.mark != 0.0);
+                let mut mixed = ContinuationLot::default();
+                for row in &rows {
+                    mixed.add(&table.row_step(row, side, x, &removal, &pmfs, &impacts, &mut work).unwrap(), row.probability);
+                }
+                for (name, ours, theirs) in [
+                    ("W", mixed.fill, whole.fill), ("C", mixed.mark, whole.mark), ("F", mixed.fill_seconds, whole.fill_seconds),
+                    ("D", mixed.rest_seconds, whole.rest_seconds), ("R", mixed.recede, whole.recede),
+                    ("C_R", mixed.recede_mark, whole.recede_mark),
+                ] {
+                    assert!((ours - theirs).abs() <= 1e-12 * theirs.abs().max(1.0), "side {side} x {x} {name}: {ours} vs {theirs}");
+                }
+            }
+            let steps = |row: Option<&QueueEventRow>| -> Vec<ContinuationLot> {
+                (1..=lots as i64).map(|j| match row {
+                    Some(row) => table.row_step(row, side, queue + j, &removal, &pmfs, &impacts, &mut usize::MAX.clone()).unwrap(),
+                    None => table.lot(queue + j).unwrap(),
+                }).collect()
+            };
+            let whole = cycle_branch(1.0, &steps(None), &flown, 0.02, 0.7, 1.3, &margins);
+            let branches: Vec<_> = rows.iter()
+                .map(|row| cycle_branch(row.probability, &steps(Some(row)), &flown, 0.02, 0.7, 1.3, &margins)).collect();
+            let mix = |field: &dyn Fn(&super::CycleRow) -> f64| branches.iter().map(|row| row.probability * field(row)).sum::<f64>();
+            let close = |ours: f64, theirs: f64| (ours - theirs).abs() <= 1e-12 * theirs.abs().max(1.0);
+            assert!(close(mix(&|row| row.profit), whole.profit), "side {side} profit");
+            assert!(close(mix(&|row| row.requests), whole.requests), "side {side} requests");
+            assert!(close(mix(&|row| row.capital_seconds), whole.capital_seconds), "side {side} capital");
+            for j in 0..lots {
+                assert!(close(mix(&|row| row.reach[j]), whole.reach[j]), "side {side} reach {j}");
+                assert!(close(mix(&|row| row.rest[j]), whole.rest[j]), "side {side} rest {j}");
+            }
+        }
+    }
+
+    /// The greedy allocation is the least total over every joint law of
+    /// the support (`ReferenceCycle::worst`), against random feasible ones:
+    /// rows' accepted masses, the rejected share inside its support and its
+    /// receipts any part of the settlement clock of that mass.
+    #[test]
+    fn the_greedy_allocation_is_the_least() {
+        use super::{CycleRow, ReferenceCycle, RejectionLaw};
+        let branch = |probability: f64| CycleRow {
+            probability, reach: vec![0.5], rest: vec![1.0], profit: 0.0, requests: 1.0, capital_seconds: 0.0,
+        };
+        let cycle = ReferenceCycle {
+            side: 1, rows: vec![branch(0.2), branch(0.3), branch(0.5)],
+            rejection: RejectionLaw {
+                share: super::Interval::new(0.1, 0.45).unwrap(),
+                clock: vec![(0.0, 0.1, 0.3), (0.1, 0.4, 0.3), (0.4, 1.5, 0.4)], tail: (0.0, 1.5, None), fixed: false, margin: 1.0,
+            },
+            window_seconds: 1.0, truncated: Vec::new(),
+        };
+        let accepted = [(0.0, 2.0), (0.0, -1.0), (0.0, 0.5)];
+        let rejected = (0.0, 0.25);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for per_second in [-0.8, 0.0, 0.6] {
+            let mut work = usize::MAX / 4;
+            let greedy = cycle.worst(&accepted, rejected, per_second, 0.0, &mut work).unwrap();
+            let total = |accepted_mass: &[f64], rejected_mass: f64, seconds: f64| -> f64 {
+                accepted_mass.iter().zip(&accepted).map(|(mass, value)| mass * value.1).sum::<f64>()
+                    + rejected_mass * rejected.1 + per_second * seconds
+            };
+            let least = total(&greedy.accepted, greedy.rejected, greedy.rejected_seconds);
+            let rejected_mass: f64 = cycle.rows.iter().zip(&greedy.accepted).map(|(row, mass)| row.probability - mass).sum();
+            assert!((rejected_mass - greedy.rejected).abs() < 1e-12);
+            assert!((0.1 - 1e-12..=0.45 + 1e-12).contains(&greedy.rejected), "{per_second}: {greedy:?}");
+            for _ in 0..20_000 {
+                let share = 0.1 + 0.35 * uniform();
+                // Rows: rejected masses in their capacities summing to `share`.
+                let mut left = share;
+                let mut masses: Vec<f64> = cycle.rows.iter().map(|row| row.probability).collect();
+                let mut order = [0usize, 1, 2];
+                order.sort_by(|_, _| if uniform() < 0.5 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+                for (index, &row) in order.iter().enumerate() {
+                    let take = if index == 2 { left.min(masses[row]) } else { (uniform() * masses[row]).min(left) };
+                    masses[row] -= take;
+                    left -= take;
+                }
+                if left > 1e-12 {
+                    continue;
+                }
+                // Receipts: any part of the clock of mass `share`, anywhere inside each atom.
+                let clock = &cycle.rejection.clock;
+                let mut used: Vec<f64> = clock.iter().map(|&(_, _, mass)| uniform() * mass).collect();
+                let mut placed: f64 = used.iter().sum();
+                if placed > share {
+                    used.iter_mut().for_each(|part| *part *= share / placed);
+                    placed = share;
+                }
+                for (part, &(_, _, mass)) in used.iter_mut().zip(clock) {
+                    let take = (mass - *part).min(share - placed);
+                    *part += take;
+                    placed += take;
+                }
+                let seconds: f64 = used.iter().zip(clock).map(|(part, &(lo, hi, _))| part * (lo + (hi - lo) * uniform())).sum();
+                assert!(total(&masses, placed, seconds) >= least - 1e-12, "{per_second}: {masses:?} {placed} {seconds} below {least}");
+            }
+        }
     }
 }
