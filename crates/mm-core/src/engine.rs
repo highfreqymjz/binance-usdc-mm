@@ -2961,12 +2961,6 @@ impl State {
             (cycle, (segments + 1.0) * count * states * count * (fills + 1.0))
         };
         let (cycle_work, calendar) = estimates(&first_nodes, &review);
-        // The calendar's part of a stage that needs it, against the
-        // recursion on it (`ValueWindows::calendar`).
-        let calendar_tables = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|removal| review.queue_continuation_work(in_flight_seconds, first_nodes.len(), position_limits, removal, own_lots, level_lots))
-            .unwrap_or(0.0);
-        let calendar_share = if calendar_tables + calendar > 0.0 { calendar_tables / (calendar_tables + calendar) } else { 1.0 };
         // The source reference this solve starts from (#407 K5, 后台最小估值):
         // its published policy and choices, on the same lattice. With it the
         // published policy is first evaluated under this cut's laws (each
@@ -3227,10 +3221,11 @@ impl State {
             review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
-            // The stage's time is shared between the calendar and the
-            // recursion on it in proportion to their estimates.
-            let now = std::time::Instant::now();
-            let deadline = deadline.map(|end| now + end.saturating_duration_since(now).mul_f64(calendar_share));
+            // The calendar is solved by the stage's deadline (the kernel keeps
+            // its last finished calendar and stops refining when the next
+            // solve would not fit, `kernel::CalendarRequest`); the recursion
+            // on it takes what is left, and past it extends on the affine
+            // line within its published error (a ranking error, R3 §8).
             let removal = model.execution.queue_removal.as_ref()
                 .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
             let law = review.borrow_mut().queue_service_law(
