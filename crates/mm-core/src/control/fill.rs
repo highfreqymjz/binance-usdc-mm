@@ -285,6 +285,23 @@ impl<'a> CommandClock<'a> {
         Ok((integral, last, unanswered))
     }
 
+    /// The accepted Posts' answer law: (time, mass) of each step of the
+    /// share answered (over all attempts), and the accepted share never
+    /// answered.
+    pub(super) fn post_answers(&self) -> Result<(Vec<(f64, f64)>, f64)> {
+        let law = self.law()?;
+        let accepted = self.accepted()?;
+        let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
+        for point in &law.operations[0] {
+            let now = point.point.min(accepted);
+            if now > answered {
+                steps.push((point.seconds, now - answered));
+                answered = now;
+            }
+        }
+        Ok((steps, (accepted - answered).max(0.0)))
+    }
+
     /// The published discretization of the Post (0), Cancel (1) and Amend
     /// (2) answer laws and of the terminated amendments (3)
     /// (`ConfirmationLatencyLaw::discretization`).
