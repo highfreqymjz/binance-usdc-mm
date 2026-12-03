@@ -109,6 +109,12 @@ pub struct AuthorityObservation {
     pub evidence_hash: String,
     pub contract_sha256: String,
     pub receive_ns: u64,
+    /// The local monotonic time just before the request of this response
+    /// was handed to the transport, when the producer measured it: with
+    /// `receive_ns`, one observed round trip of a real request on the
+    /// order-entry channel (final design §6). None where it was not
+    /// measured.
+    pub request_started_ns: Option<u64>,
     pub wall_time_ns: Option<u64>,
     pub valid_until_ns: Option<u64>,
     pub clock_offset_ms: Option<(i64, i64)>,

@@ -78,6 +78,27 @@ const BINANCE_THROTTLED: i64 = -1008;
 /// position: the venue's inventory is not the ledger's. Binance -2022 ReduceOnly rejected, -2024 position
 /// not sufficient, -4118 reduce-only margin check failed.
 const NOT_REDUCING: &[&str] = &["binance:-2022", "binance:-2024", "binance:-4118"];
+/// Binance codes that say the account itself is restricted, whatever the
+/// write: -2017 API keys locked, -4109 inactive account, -4192 cooling-off
+/// period, -4402 regional compliance restriction. Every write fails while
+/// they hold, so the account's trading health is gone, not only this
+/// command's outcome (final design §2: as a locked apiTradingStatus).
+const BINANCE_ACCOUNT_RESTRICTED: &[i64] = &[-2017, -4109, -4192, -4402];
+
+/// The halt an account-restricted write answer sets
+/// (`execution::settle`); a complete reconciliation, whose account refresh
+/// refuses a locked apiTradingStatus, clears it.
+pub const ACCOUNT_RESTRICTED_HALT: &str = "account_restricted";
+
+/// The account-restriction code a complete write response carries, if any.
+pub fn account_restriction(response: &Response) -> Option<i64> {
+    if !response.complete {
+        return None;
+    }
+    let body = serde_json::from_slice::<Value>(&response.body).ok()?;
+    body.get("code")?.as_i64().filter(|code| BINANCE_ACCOUNT_RESTRICTED.contains(code))
+}
+
 /// Whether a `Verdict::NotExecuted` rule disputes the position.
 pub fn disputes_position(rule: &str) -> bool {
     NOT_REDUCING.contains(&rule)

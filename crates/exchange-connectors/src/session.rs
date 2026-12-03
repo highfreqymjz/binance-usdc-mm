@@ -784,6 +784,7 @@ impl Session {
             evidence_hash: evidence_hash.clone(),
             contract_sha256: mm_core::joint::controller::fingerprint(&self.binding.contract)?,
             receive_ns,
+            request_started_ns: None,
             wall_time_ns: None,
             valid_until_ns,
             clock_offset_ms: None,
@@ -1690,6 +1691,11 @@ impl Session {
             // concerns no account fact, so a complete reconciliation of the
             // restarted service clears it.
             crate::daemon::PUBLIC_OVERLOAD_HALT,
+            // An account-restricted write answer (-2017/-4109/-4192/-4402):
+            // the recovery's account refresh refuses a locked
+            // apiTradingStatus before it commits, so a complete
+            // reconciliation is the account's proof of trading again.
+            crate::outcome::ACCOUNT_RESTRICTED_HALT,
         ];
         if self.clear_shutdown_on_reconcile {
             halts.push(mm_core::engine::SHUTDOWN_HALT);
