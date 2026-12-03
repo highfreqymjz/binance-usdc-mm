@@ -52,9 +52,48 @@
 use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items};
 use crate::Result;
 
+/// Why a policy has no evaluation, by kind (`SolveStop` reads it).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SmdpFailure {
+    /// κ₁ u ≥ 1 for a reduced matrix: no digit of the solution is
+    /// determined by the data.
+    IllConditioned { condition: f64 },
+    /// The solver's time, work or memory budget stopped the evaluation.
+    Resources(String),
+    /// Anything else: a singular or non-finite system, an invalid law.
+    Invalid(String),
+}
+
+impl From<String> for SmdpFailure {
+    fn from(reason: String) -> Self {
+        if super::inventory::solver_resource_exhausted(&reason) {
+            Self::Resources(reason)
+        } else {
+            Self::Invalid(reason)
+        }
+    }
+}
+
+impl From<SmdpFailure> for String {
+    fn from(failure: SmdpFailure) -> Self {
+        failure.to_string()
+    }
+}
+
+impl std::fmt::Display for SmdpFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IllConditioned { condition } => write!(formatter,
+                "Unknown: reduced SMDP system is ill-conditioned (κ₁ ≈ {condition:.3e}: κ₁·u ≥ 1, no digit of the solution is determined)"),
+            Self::Resources(reason) | Self::Invalid(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
 /// The point law of one action from a no-order inventory state back to a
 /// no-order inventory state.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewLaw {
     /// Expected reward over the review (money, constraints-weighted).
     pub reward: f64,
@@ -398,7 +437,7 @@ fn closed_classes(laws: &[&ReviewLaw], work: &mut dyn SolverWork) -> Result<(Vec
 impl Factored {
     /// Factor I − P_SS on the subset `members` (increasing states) and
     /// estimate its condition.
-    fn new(laws: &[&ReviewLaw], members: Vec<usize>, local: &mut [usize], work: &mut dyn SolverWork) -> Result<Self> {
+    fn new(laws: &[&ReviewLaw], members: Vec<usize>, local: &mut [usize], work: &mut dyn SolverWork) -> std::result::Result<Self, SmdpFailure> {
         if members.is_empty() {
             return Ok(Self { members, matrix: None, condition: 1.0 });
         }
@@ -431,9 +470,7 @@ impl Factored {
         matrix.factor(work)?;
         let condition = norm * matrix.inverse_norm_one(work)?;
         if !(condition.is_finite() && condition * (f64::EPSILON / 2.0) < 1.0) {
-            return Err(format!(
-                "Unknown: reduced SMDP system is ill-conditioned (κ₁ ≈ {condition:.3e}: κ₁·u ≥ 1, no digit of the solution is determined)"
-            ));
+            return Err(SmdpFailure::IllConditioned { condition });
         }
         Ok(Self { members, matrix: Some(matrix), condition })
     }
@@ -488,10 +525,10 @@ pub fn stationary(laws: &[&ReviewLaw], solution: &Solution, work: &mut dyn Solve
 
 /// Evaluate a fixed policy: `laws[i]` is the action of state i. The anchor
 /// of each closed class is its state nearest to `preferred`.
-pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork) -> Result<Solution> {
+pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork) -> std::result::Result<Solution, SmdpFailure> {
     let n = laws.len();
     if preferred >= n {
-        return Err("SMDP anchor outside the lattice".into());
+        return Err(SmdpFailure::Invalid("SMDP anchor outside the lattice".into()));
     }
     work.charge(n)?;
     for law in laws {
@@ -514,7 +551,7 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     let mut position = vec![usize::MAX; n];
     for members in members_of {
         let anchor = *members.iter().min_by_key(|&&state| state.abs_diff(preferred))
-            .ok_or("SMDP closed class is empty")?;
+            .ok_or_else(|| SmdpFailure::Invalid("SMDP closed class is empty".into()))?;
         anchors.push(anchor);
         let inner: Vec<usize> = members.into_iter().filter(|&state| state != anchor).collect();
         let factored = Factored::new(laws, inner, &mut local, work)?;
@@ -534,7 +571,7 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
             }
         }
         if !(denominator.is_finite() && denominator > 0.0) {
-            return Err("Unknown: SMDP mean return time to a class anchor is not positive".into());
+            return Err(SmdpFailure::Invalid("Unknown: SMDP mean return time to a class anchor is not positive".into()));
         }
         let class_gain = numerator / denominator;
         gain[anchor] = class_gain;
@@ -598,7 +635,7 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     if !(residual.is_finite() && gain_residual.is_finite() && forward_error.is_finite()
         && gain.iter().chain(&bias).all(|value| value.is_finite()))
     {
-        return Err("Unknown: SMDP solution is not finite".into());
+        return Err(SmdpFailure::Invalid("Unknown: SMDP solution is not finite".into()));
     }
     Ok(Solution { gain, bias, residual, gain_residual, forward_error, condition, class, anchors, factors })
 }
