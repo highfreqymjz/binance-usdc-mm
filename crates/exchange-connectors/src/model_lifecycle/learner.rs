@@ -111,6 +111,16 @@ struct MarketStatistics {
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],
     touch_exposure_seconds: f64,
+    /// Touch changes waiting for the trade stream to pass their exchange
+    /// millisecond: (ms, [bid, ask] changed and whether it improved). A
+    /// change in a trade's own millisecond is that trade's price mark
+    /// (`TradeImpacts`), not a touch shift (final design §5: one node).
+    /// Transient: a restart starts afresh.
+    #[serde(skip)]
+    pending_shifts: VecDeque<(u64, [Option<bool>; 2])>,
+    /// Exchange milliseconds of the trades not yet behind the quote stream.
+    #[serde(skip)]
+    trade_ms: VecDeque<u64>,
     /// Identifiable removals of displayed lots at the best levels.
     level_removal: LevelRemovalStatistics,
 }
@@ -319,6 +329,8 @@ impl MarketStatistics {
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
             self.last_ticker = None;
+            self.pending_shifts.clear();
+            self.trade_ms.clear();
             self.level_removal.observe(before, after, event);
             return;
         }
@@ -328,6 +340,33 @@ impl MarketStatistics {
         };
         if frame.source.starts_with("private/") || frame.source.ends_with("/transport") {
             return;
+        }
+        // The frame's exchange transaction time.
+        let frame_ms = frame.facts.iter().find_map(|fact| match fact {
+            mm_core::input::Fact::PublicObservation(observation) => Some(observation.transaction_ms),
+            _ => None,
+        }).flatten();
+        if frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::PublicTrade(_))) {
+            match frame_ms {
+                Some(ms) => {
+                    // The trade stream is at `ms`: earlier touch changes
+                    // belong to no trade, those in it to this one.
+                    while let Some((shift_ms, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= ms) {
+                        self.pending_shifts.pop_front();
+                        if shift_ms < ms {
+                            self.count_shift(sides);
+                        }
+                    }
+                    if self.trade_ms.back() != Some(&ms) {
+                        self.trade_ms.push_back(ms);
+                    }
+                }
+                // A trade without its exchange time attributes nothing.
+                None => {
+                    self.pending_shifts.clear();
+                    self.trade_ms.clear();
+                }
+            }
         }
         let Some(ticker) = after.last_ticker.as_ref().filter(|ticker| {
             before.last_ticker.as_ref().is_none_or(|previous| previous.receive_ns < ticker.receive_ns)
@@ -340,16 +379,42 @@ impl MarketStatistics {
             && ticker.receive_ns > last.receive_ns
         {
             self.touch_exposure_seconds += (ticker.receive_ns - last.receive_ns) as f64 / 1e9;
-            if ticker.bid != last.bid {
-                self.touch_shifts[0] += 1;
-                self.touch_shift_up[0] += u64::from(ticker.bid > last.bid);
-            }
-            if ticker.ask != last.ask {
-                self.touch_shifts[1] += 1;
-                self.touch_shift_up[1] += u64::from(ticker.ask < last.ask);
+            let sides = [
+                (ticker.bid != last.bid).then_some(ticker.bid > last.bid),
+                (ticker.ask != last.ask).then_some(ticker.ask < last.ask),
+            ];
+            if sides.iter().any(Option::is_some) {
+                // The quote stream is at its own exchange time: trades
+                // before it can no longer share a later change.
+                match frame_ms {
+                    Some(ms) => {
+                        while self.trade_ms.front().is_some_and(|trade| *trade < ms) {
+                            self.trade_ms.pop_front();
+                        }
+                        if self.trade_ms.front() == Some(&ms) {
+                            // The change of a trade's millisecond: its mark.
+                        } else if self.trade_ms.front().is_some_and(|trade| *trade > ms) {
+                            self.count_shift(sides);
+                        } else {
+                            self.pending_shifts.push_back((ms, sides));
+                        }
+                    }
+                    // Without its exchange time the change cannot be told
+                    // from a trade's: it is not counted.
+                    None => {}
+                }
             }
         }
         self.last_ticker = Some(ticker.clone());
+    }
+
+    fn count_shift(&mut self, sides: [Option<bool>; 2]) {
+        for (side, improved) in sides.into_iter().enumerate() {
+            if let Some(improved) = improved {
+                self.touch_shifts[side] += 1;
+                self.touch_shift_up[side] += u64::from(improved);
+            }
+        }
     }
 }
 
