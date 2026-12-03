@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 35;
+pub const MODEL_SCHEMA_VERSION: u32 = 36;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -616,15 +616,6 @@ pub struct ExecutionLaw {
     /// (Unknown) until the public depth has covered exposure.
     #[serde(deserialize_with = "Option::deserialize")]
     pub queue_removal: Option<QueueRemovalLaw>,
-    /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
-    pub touch_shift_rates: [Interval; 2],
-    /// Share of those shifts that improve the touch (a better-priced
-    /// arrival) rather than remove it.
-    pub touch_shift_up_fraction: [Interval; 2],
-    /// Enclosure of the share of own Maker attempts the venue rejected,
-    /// pooled over geometries: the structural command law's rejection mass.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_rejection: Option<Interval>,
     /// Measured decision-to-confirmation latency of accepted commands. A
     /// command takes effect at the venue before its receipt returns, so this
     /// bounds the probability that it is effective by a review row from
@@ -640,8 +631,6 @@ pub struct ExecutionLaw {
 pub struct ConfirmationLatencyPoint {
     /// Seconds from the decision cut to the received venue confirmation.
     pub seconds: f64,
-    /// Enclosure of P(accepted and confirmed within `seconds`).
-    pub confirmed: Interval,
     /// The empirical CDF itself at `seconds`: the share of all attempts of
     /// the operation answered within it (#407 K2 point command law). None in
     /// a law learned before the point was retained.
@@ -662,12 +651,6 @@ pub struct ConfirmationLatencyPoint {
 pub struct ConfirmationLatencyLaw {
     /// Post, Cancel and Amend, each sorted by strictly increasing time.
     pub operations: [Vec<ConfirmationLatencyPoint>; 3],
-    /// Share of attempted decision amendments that the venue answered by
-    /// terminating the order (amend_cancelled) instead of amending it. The
-    /// time of termination is not retained, so this bounds only the
-    /// probability that it has happened by a given time from above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub amend_termination: Option<Interval>,
     /// Time from the decision cut to the received answer of the amendments
     /// the venue terminated instead of amending: the empirical CDF over all
     /// attempted decision amendments, built like `operations`. A termination
@@ -686,23 +669,8 @@ impl ConfirmationLatencyLaw {
         }
     }
 
-    /// Enclosure of P(accepted and confirmed within `seconds` of the cut),
-    /// monotone in time: the CDF at an earlier point bounds it below and at
-    /// a later point above. Without a point on a side the bound is trivial.
-    pub fn confirmed_by(&self, operation: CommandOperation, seconds: f64) -> Interval {
-        let points = &self.operations[Self::index(operation)];
-        let before = points.partition_point(|point| point.seconds <= seconds);
-        let after = points.partition_point(|point| point.seconds < seconds);
-        Interval {
-            lower: before.checked_sub(1).map_or(0.0, |index| points[index].confirmed.lower),
-            upper: points.get(after).map_or(1.0, |point| point.confirmed.upper),
-        }
-    }
-
     /// The point CDF of `points` at `seconds`: the empirical CDF at the
-    /// latest retained order statistic at or before it, zero before the
-    /// first. The Learner keeps only statistics resolved by its uniform band,
-    /// so this is the empirical law on that grid. None when the operation has
+    /// latest answered time at or before it, zero before the first. None when the operation has
     /// no retained evidence or a retained point lacks its CDF value.
     fn point_cdf(points: &[ConfirmationLatencyPoint], seconds: f64) -> Option<f64> {
         if points.is_empty() || !(seconds.is_finite() && seconds >= 0.0) {
@@ -732,6 +700,50 @@ impl ConfirmationLatencyLaw {
         self.in_flight_knots().last().copied().unwrap_or(0.0)
     }
 
+    /// E[F(T)] of the point CDF F behind `points` at a random time T with
+    /// P(T ≥ s) = `reached(s)`: F steps by ΔF_i at its retained times s_i, so
+    /// E[F(T)] = Σ_i ΔF_i P(T ≥ s_i). `reached` is read at those times only.
+    /// None when the operation has no retained evidence or a point lacks
+    /// its CDF value.
+    fn point_cdf_over(points: &[ConfirmationLatencyPoint], reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        if points.is_empty() {
+            return None;
+        }
+        let (mut total, mut before) = (0.0, 0.0);
+        for point in points {
+            let cdf = point.point?;
+            total += (cdf - before) * reached(point.seconds);
+            before = cdf;
+        }
+        Some(total)
+    }
+
+    /// E[P(accepted and confirmed within T of the cut)] over a random time
+    /// T with P(T ≥ s) = `reached(s)` (#407 K2): the command's answer time
+    /// integrated against the time of a review node on the law's own steps.
+    pub fn confirmed_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        Self::point_cdf_over(&self.operations[Self::index(operation)], reached)
+    }
+
+    /// `terminated_point` over a random time, as `confirmed_point_over`.
+    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        let points = self.amend_terminated.as_ref()?;
+        if points.is_empty() {
+            return Some(0.0);
+        }
+        Self::point_cdf_over(points, reached)
+    }
+
+    /// Every time at which a point CDF of this law steps, increasing: the
+    /// nodes of an integral against it.
+    pub fn step_seconds(&self) -> Vec<f64> {
+        let mut seconds: Vec<f64> = self.operations.iter().chain(self.amend_terminated.as_ref())
+            .flatten().map(|point| point.seconds).filter(|seconds| seconds.is_finite()).collect();
+        seconds.sort_by(f64::total_cmp);
+        seconds.dedup();
+        seconds
+    }
+
     /// Point P(accepted and confirmed within `seconds` of the cut) (#407 K2).
     pub fn confirmed_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
         Self::point_cdf(&self.operations[Self::index(operation)], seconds)
@@ -749,25 +761,15 @@ impl ConfirmationLatencyLaw {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if let Some(share) = self.amend_termination {
-            share.validate()?;
-            if share.lower < 0.0 || share.upper > 1.0 {
-                return Err("amend termination share outside the unit interval".into());
-            }
-        }
         for points in self.operations.iter().chain(self.amend_terminated.as_ref()) {
             for point in points {
-                point.confirmed.validate()?;
                 if !point.seconds.is_finite() || point.seconds < 0.0
-                    || point.confirmed.lower < 0.0 || point.confirmed.upper > 1.0
-                    || point.point.is_some_and(|cdf| !(point.confirmed.lower..=point.confirmed.upper).contains(&cdf))
+                    || point.point.is_some_and(|cdf| !(0.0..=1.0).contains(&cdf))
                 {
                     return Err("confirmation latency point outside its support".into());
                 }
             }
             if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds
-                || pair[0].confirmed.lower > pair[1].confirmed.lower
-                || pair[0].confirmed.upper > pair[1].confirmed.upper
                 || pair[0].point.zip(pair[1].point).is_some_and(|(left, right)| left > right))
             {
                 return Err("confirmation latency law is unsorted or not monotone".into());
@@ -783,9 +785,17 @@ impl ExecutionLaw {
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
         self.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
             == other.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
-            && self.touch_shift_rates == other.touch_shift_rates
-            && self.touch_shift_up_fraction == other.touch_shift_up_fraction
-            && self.post_rejection == other.post_rejection
+            && self.same_command_parameters(other)
+            && self.evidence.touch_shifts == other.evidence.touch_shifts
+            && self.evidence.touch_shift_up == other.evidence.touch_shift_up
+            && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
+    }
+
+    /// The laws that change only with own orders: the Post rejection share
+    /// (its counts) and the command answer laws.
+    pub fn same_command_parameters(&self, other: &Self) -> bool {
+        self.evidence.attempts == other.evidence.attempts
+            && self.evidence.rejections == other.evidence.rejections
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -793,24 +803,8 @@ impl ExecutionLaw {
         if let Some(removal) = &self.queue_removal {
             removal.validate()?;
         }
-        if let Some(rejection) = self.post_rejection {
-            rejection.validate()?;
-            if rejection.lower < 0.0 || rejection.upper > 1.0 {
-                return Err("post rejection outside the unit interval".into());
-            }
-        }
         if let Some(latency) = &self.confirmation_latency {
             latency.validate()?;
-        }
-        for side in 0..2 {
-            self.touch_shift_rates[side].validate()?;
-            self.touch_shift_up_fraction[side].validate()?;
-            if self.touch_shift_rates[side].lower < 0.0
-                || self.touch_shift_up_fraction[side].lower < 0.0
-                || self.touch_shift_up_fraction[side].upper > 1.0
-            {
-                return Err("touch shift law outside its support".into());
-            }
         }
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0
