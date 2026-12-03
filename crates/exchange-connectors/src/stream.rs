@@ -663,17 +663,19 @@ pub fn run_with_clock(
                             // The one decode of a frame: from its bytes to the
                             // typed frame the service commits.
                             tungstenite::Message::Text(raw) if private => {
-                                let evidence = match protocol::private::Event::parse(raw.as_str()) {
-                                    Ok(event) => {
-                                        if event.subscription_ended() {
-                                            return Err("subscription expired".into());
-                                        }
-                                        private::decode(
-                                            &options.binding,
-                                            &event,
-                                            hash(raw.as_bytes()),
-                                        )
+                                use protocol::private::{Event, event_text};
+                                let evidence = match event_text(raw.as_str())
+                                    .and_then(|text| Ok((Event::parse(text)?, text)))
+                                {
+                                    Ok((Event::ListenKeyExpired, _)) => {
+                                        return Err("subscription expired".into());
                                     }
+                                    Ok((event, text)) => private::decode(
+                                        &options.binding,
+                                        &event,
+                                        text,
+                                        hash(raw.as_bytes()),
+                                    ),
                                     // JSON, but not a user data event: the
                                     // parser's text names what it refused.
                                     Err(e) if e.is_data() => {

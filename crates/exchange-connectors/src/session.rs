@@ -6,7 +6,7 @@ use crate::{
     market::MarketAdapter,
     model_lifecycle::Policy as LifecyclePolicy,
     private,
-    protocol::market::{Content, Event as PublicEvent, PublicFrame, Reject},
+    protocol::market::{Content, Event as PublicEvent, PublicFrame},
 };
 use mm_core::{
     engine::{DecisionRecord, Engine, Event, Receipt, ReceiptOutcome, Work},
@@ -809,21 +809,18 @@ impl Session {
             evidence_sha256,
             event,
         } = frame;
-        let (observation, content) = match event {
-            Ok(PublicEvent { source, content }) => (
-                Some(self.market.observation(
-                    &source,
-                    &evidence_sha256,
-                    connection,
-                    sampled_receive_ns,
-                    connection.map(|_| self.binding.environment.as_str().into()),
-                )),
-                Ok(content),
-            ),
-            Err(reject) => (None, Err(reject)),
-        };
+        let event = event.map(|event| {
+            let observation = self.market.observation(
+                &event,
+                &evidence_sha256,
+                connection,
+                sampled_receive_ns,
+                connection.map(|_| self.binding.environment.as_str().into()),
+            );
+            (event, observation)
+        });
         let mut late_trade = false;
-        if let Some(observation) = &observation {
+        if let Ok((_, observation)) = &event {
             let cursor = engine
                 .state()
                 .public_sources
@@ -846,16 +843,20 @@ impl Session {
                     .zip(observation.native_sequence)
                     .is_some_and(|(high, id)| id < high);
         }
-        if late_trade && let Some(mut observation) = observation {
+        if late_trade
+            && let Ok((
+                PublicEvent {
+                    content: Content::Trade(trade),
+                    ..
+                },
+                mut observation,
+            )) = event
+        {
             // Late missing public evidence is not replayed into today's BBO,
             // trade or past policy. Preserve the complete observed trade so a
             // verified conditional reconstruction has price/quantity/side,
             // not only an identity hash.
-            let historical_trade = match content {
-                Ok(Content::Trade(trade)) => mm_core::input::Fact::HistoricalPublicTrade(trade),
-                Ok(_) => return Err("aggregate trade source without its trade".into()),
-                Err(Reject::Book(reason) | Reject::Frame(reason)) => return Err(reason),
-            };
+            let historical_trade = mm_core::input::Fact::HistoricalPublicTrade(trade);
             observation.historical = true;
             let source = observation.stream.source().to_owned();
             let sequence = engine
@@ -917,9 +918,8 @@ impl Session {
         let committed = (|| {
             let (frame, awaiting) = self.market.canonical_frame(
                 engine.state(),
-                content,
+                event,
                 evidence_sha256,
-                observation,
                 receive_ns,
             )?;
             awaiting_bridge = Some(awaiting);
@@ -1225,7 +1225,13 @@ impl Session {
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
         let evidence = evidence?;
-        let source = format!("private/{}", evidence.event.trim_end_matches("_snapshot"));
+        // The name of an unknown event is the venue's own text: it is
+        // logged, never a key of the journal's source table.
+        let source = if evidence.unknown {
+            "private/unknown".to_owned()
+        } else {
+            format!("private/{}", evidence.event.trim_end_matches("_snapshot"))
+        };
         let private::FillBatch {
             facts,
             external,
@@ -1280,7 +1286,7 @@ impl Session {
                 .is_none_or(|id| !engine.state().orders.contains_key(&id))
         });
         let requires_account_refresh = terminal_generation_unknown
-            || foreign_contract_event || external > 0 || unknown_order
+            || foreign_contract_event || evidence.unknown || external > 0 || unknown_order
             || matches!(
                 event,
                 Some("MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")

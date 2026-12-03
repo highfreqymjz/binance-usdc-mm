@@ -6,8 +6,7 @@
 //! documents and the kernel consumes: decimals are borrowed from the frame
 //! and go straight to atoms, sequences are `u64`, levels are borrowed
 //! `(price, quantity)` pairs. A field the structure does not name is
-//! ignored; a missing or mistyped field refuses the frame and names the
-//! field. What depends on the book or on the ingress epoch (snapshot bridge,
+//! ignored; a missing or mistyped field refuses the frame. What depends on the book or on the ingress epoch (snapshot bridge,
 //! parent sequence, duplicates) is decided by `market::MarketAdapter` on the
 //! event thread, from the typed frame alone.
 use crate::{Result, wide_atoms};
@@ -19,6 +18,7 @@ use mm_core::{
 };
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, fmt, marker::PhantomData};
 
@@ -84,137 +84,109 @@ fn field<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
     map.next_value()
         .map_err(|e| de::Error::custom(format_args!("field `{key}`: {e}")))
 }
-/// A wire structure read from a JSON object by its documented keys. The
-/// first list is required, the second may be absent.
-macro_rules! wire_event {
-    (
-        $(#[$meta:meta])*
-        $name:ident {
-            $( $key:literal => $field:ident : $ty:ty, )*
-        }
-        optional {
-            $( $okey:literal => $ofield:ident : $oty:ty, )*
-        }
-    ) => {
-        $(#[$meta])*
-        struct $name<'a> {
-            $( $field: $ty, )*
-            $( $ofield: Option<$oty>, )*
-        }
-        impl<'de: 'a, 'a> Deserialize<'de> for $name<'a> {
-            fn deserialize<D: Deserializer<'de>>(
-                deserializer: D,
-            ) -> std::result::Result<Self, D::Error> {
-                struct Fields<'a>(PhantomData<&'a ()>);
-                impl<'de: 'a, 'a> Visitor<'de> for Fields<'a> {
-                    type Value = $name<'a>;
-                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                        formatter.write_str(concat!("a ", stringify!($name), " object"))
-                    }
-                    fn visit_map<A: MapAccess<'de>>(
-                        self,
-                        mut map: A,
-                    ) -> std::result::Result<$name<'a>, A::Error> {
-                        $( let mut $field: Option<$ty> = None; )*
-                        $( let mut $ofield: Option<$oty> = None; )*
-                        while let Some(key) =
-                            map.next_key_seed(Key(&[$( $key, )* $( $okey, )*]))?
-                        {
-                            match key {
-                                $( Some($key) => $field = Some(field(&mut map, $key)?), )*
-                                $( Some($okey) => $ofield = Some(field(&mut map, $okey)?), )*
-                                _ => {
-                                    map.next_value::<IgnoredAny>()?;
-                                }
-                            }
-                        }
-                        Ok($name {
-                            $( $field: $field.ok_or_else(|| {
-                                de::Error::custom(concat!("field `", $key, "` is missing"))
-                            })?, )*
-                            $( $ofield, )*
-                        })
-                    }
-                }
-                deserializer.deserialize_map(Fields(PhantomData))
-            }
-        }
-    };
-}
 type Levels<'a> = Vec<(&'a str, &'a str)>;
-wire_event! {
-    /// `<symbol>@bookTicker`: the best bid and ask.
-    BookTicker {
-        "e" => event: &'a str,
-        "u" => update_id: u64,
-        "s" => symbol: &'a str,
-        "b" => bid: &'a str,
-        "B" => bid_quantity: &'a str,
-        "a" => ask: &'a str,
-        "A" => ask_quantity: &'a str,
-        "T" => transaction_ms: u64,
-        "E" => event_ms: u64,
-    }
-    optional {}
+/// `<symbol>@bookTicker`: the best bid and ask.
+#[derive(Deserialize)]
+struct BookTicker<'a> {
+    #[serde(rename = "e")]
+    event: &'a str,
+    #[serde(rename = "u")]
+    update_id: u64,
+    #[serde(rename = "s")]
+    symbol: &'a str,
+    #[serde(rename = "b")]
+    bid: &'a str,
+    #[serde(rename = "B")]
+    bid_quantity: &'a str,
+    #[serde(rename = "a")]
+    ask: &'a str,
+    #[serde(rename = "A")]
+    ask_quantity: &'a str,
+    #[serde(rename = "T")]
+    transaction_ms: u64,
+    #[serde(rename = "E")]
+    event_ms: u64,
 }
-wire_event! {
-    /// `<symbol>@depth@100ms`: absolute quantities of the changed levels.
-    DepthUpdate {
-        "e" => event: &'a str,
-        "E" => event_ms: u64,
-        "T" => transaction_ms: u64,
-        "s" => symbol: &'a str,
-        "U" => first: u64,
-        "u" => last: u64,
-        "pu" => parent: u64,
-        "b" => bids: Levels<'a>,
-        "a" => asks: Levels<'a>,
-    }
-    optional {}
+/// `<symbol>@depth@100ms`: absolute quantities of the changed levels.
+#[derive(Deserialize)]
+struct DepthUpdate<'a> {
+    #[serde(rename = "e")]
+    event: &'a str,
+    #[serde(rename = "E")]
+    event_ms: u64,
+    #[serde(rename = "T")]
+    transaction_ms: u64,
+    #[serde(rename = "s")]
+    symbol: &'a str,
+    #[serde(rename = "U")]
+    first: u64,
+    #[serde(rename = "u")]
+    last: u64,
+    #[serde(rename = "pu")]
+    parent: u64,
+    #[serde(borrow, rename = "b")]
+    bids: Levels<'a>,
+    #[serde(borrow, rename = "a")]
+    asks: Levels<'a>,
 }
-wire_event! {
-    /// `<symbol>@aggTrade`. `nq` is the quantity excluding RPI orders.
-    AggTrade {
-        "e" => event: &'a str,
-        "E" => event_ms: u64,
-        "a" => id: u64,
-        "s" => symbol: &'a str,
-        "p" => price: &'a str,
-        "q" => quantity: &'a str,
-        "f" => first_trade_id: u64,
-        "l" => last_trade_id: u64,
-        "T" => transaction_ms: u64,
-        "m" => buyer_is_maker: bool,
-    }
-    optional {
-        "nq" => normal_quantity: &'a str,
-    }
+/// `<symbol>@aggTrade`. `nq` is the quantity excluding RPI orders.
+#[derive(Deserialize)]
+struct AggTrade<'a> {
+    #[serde(rename = "e")]
+    event: &'a str,
+    #[serde(rename = "E")]
+    event_ms: u64,
+    #[serde(rename = "a")]
+    id: u64,
+    #[serde(rename = "s")]
+    symbol: &'a str,
+    #[serde(rename = "p")]
+    price: &'a str,
+    #[serde(rename = "q")]
+    quantity: &'a str,
+    #[serde(borrow, default, rename = "nq")]
+    normal_quantity: Option<&'a str>,
+    #[serde(rename = "f")]
+    first_trade_id: u64,
+    #[serde(rename = "l")]
+    last_trade_id: u64,
+    #[serde(rename = "T")]
+    transaction_ms: u64,
+    #[serde(rename = "m")]
+    buyer_is_maker: bool,
 }
-wire_event! {
-    /// `<symbol>@markPrice@1s`. `T` is the next funding time, not a
-    /// transaction time.
-    MarkPrice {
-        "e" => event: &'a str,
-        "E" => event_ms: u64,
-        "s" => symbol: &'a str,
-        "p" => price: &'a str,
-        "i" => index: &'a str,
-        "r" => funding_rate: &'a str,
-        "T" => next_funding_ms: u64,
-    }
-    optional {}
+/// `<symbol>@markPrice@1s`. `T` is the next funding time, not a
+/// transaction time.
+#[derive(Deserialize)]
+struct MarkPrice<'a> {
+    #[serde(rename = "e")]
+    event: &'a str,
+    #[serde(rename = "E")]
+    event_ms: u64,
+    #[serde(rename = "s")]
+    symbol: &'a str,
+    #[serde(rename = "p")]
+    price: &'a str,
+    #[serde(rename = "i")]
+    index: &'a str,
+    #[serde(rename = "r")]
+    funding_rate: &'a str,
+    #[serde(rename = "T")]
+    next_funding_ms: u64,
 }
-wire_event! {
-    /// `GET /fapi/v1/depth`.
-    DepthSnapshot {
-        "lastUpdateId" => last_update_id: u64,
-        "bids" => bids: Levels<'a>,
-        "asks" => asks: Levels<'a>,
-    }
-    optional {
-        "E" => event_ms: u64,
-        "T" => transaction_ms: u64,
-    }
+/// `GET /fapi/v1/depth`.
+#[derive(Deserialize)]
+struct DepthSnapshot<'a> {
+    #[serde(rename = "lastUpdateId")]
+    last_update_id: u64,
+    #[serde(borrow)]
+    bids: Levels<'a>,
+    #[serde(borrow)]
+    asks: Levels<'a>,
+    #[serde(default, rename = "E")]
+    event_ms: Option<u64>,
+    #[serde(default, rename = "T")]
+    transaction_ms: Option<u64>,
 }
 /// The stream a combined-stream frame names (`<symbol>@<stream>...`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,7 +203,9 @@ enum Wire<'a> {
     Mark(MarkPrice<'a>),
 }
 /// `{"stream": name, "data": event}`: the stream name selects the event's
-/// structure, so the event is read once, into that structure.
+/// structure. With the name first, as the venue sends it, the event is read
+/// straight into that structure; an event that precedes its name is kept as
+/// its text and read once the name is known.
 struct Combined<'k, 'a> {
     /// The named stream, kept for the caller when the event is refused.
     kind: &'k Cell<Option<Kind>>,
@@ -245,6 +219,7 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Wire<'a>, A::Error> {
         let mut named = false;
         let mut wire = None;
+        let mut unread: Option<&'de RawValue> = None;
         while let Some(key) = map.next_key_seed(Key(&["stream", "data"]))? {
             match key {
                 Some("stream") => {
@@ -258,24 +233,35 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
                         _ => None,
                     });
                 }
-                Some("data") => {
-                    wire = Some(match self.kind.get() {
-                        Some(Kind::BookTicker) => Wire::Ticker(field(&mut map, "data")?),
-                        Some(Kind::Depth) => Wire::Depth(field(&mut map, "data")?),
-                        Some(Kind::AggTrade) => Wire::Trade(field(&mut map, "data")?),
-                        Some(Kind::MarkPrice) => Wire::Mark(field(&mut map, "data")?),
-                        None if named => {
-                            return Err(de::Error::custom("field `stream`: not a subscribed stream"));
-                        }
-                        None => {
-                            return Err(de::Error::custom("field `stream` must precede `data`"));
-                        }
-                    });
-                }
+                Some("data") => match self.kind.get() {
+                    Some(Kind::BookTicker) => wire = Some(Wire::Ticker(field(&mut map, "data")?)),
+                    Some(Kind::Depth) => wire = Some(Wire::Depth(field(&mut map, "data")?)),
+                    Some(Kind::AggTrade) => wire = Some(Wire::Trade(field(&mut map, "data")?)),
+                    Some(Kind::MarkPrice) => wire = Some(Wire::Mark(field(&mut map, "data")?)),
+                    None => unread = Some(map.next_value()?),
+                },
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
+        }
+        if !named {
+            return Err(de::Error::custom("field `stream` is missing"));
+        }
+        if let Some(unread) = unread {
+            fn event<'de, T: Deserialize<'de>, E: de::Error>(
+                unread: &'de RawValue,
+            ) -> std::result::Result<T, E> {
+                serde_json::from_str(unread.get())
+                    .map_err(|e| de::Error::custom(format_args!("field `data`: {e}")))
+            }
+            wire = Some(match self.kind.get() {
+                Some(Kind::BookTicker) => Wire::Ticker(event(unread)?),
+                Some(Kind::Depth) => Wire::Depth(event(unread)?),
+                Some(Kind::AggTrade) => Wire::Trade(event(unread)?),
+                Some(Kind::MarkPrice) => Wire::Mark(event(unread)?),
+                None => return Err(de::Error::custom("field `stream`: not a subscribed stream")),
+            });
         }
         wire.ok_or_else(|| de::Error::custom("field `data` is missing"))
     }
@@ -292,9 +278,9 @@ pub enum Reject {
 #[derive(Debug, Clone)]
 pub struct Source {
     pub stream: PublicStream,
+    /// The event's own sequence: `u` of a depth update, `lastUpdateId` of
+    /// a snapshot, the trade, ticker or mark identity otherwise.
     pub native_sequence: u64,
-    pub native_parent: Option<u64>,
-    pub first_sequence: Option<u64>,
     pub event_ms: Option<u64>,
     pub transaction_ms: Option<u64>,
 }
@@ -302,13 +288,13 @@ pub struct Source {
 #[derive(Debug, Clone)]
 pub enum Content {
     Snapshot {
-        sequence: u64,
         bids: Vec<Level>,
         asks: Vec<Level>,
     },
     Depth {
+        /// `U`: the first update the event covers.
         first: u64,
-        last: u64,
+        /// `pu`: the last update of the previous event.
         parent: u64,
         bids: Vec<Level>,
         asks: Vec<Level>,
@@ -370,12 +356,21 @@ fn identity(event: &Event) -> String {
         PublicStream::Mark => 6,
     }]);
     hash.u64(source.native_sequence);
-    hash.option(source.native_parent);
-    hash.option(source.first_sequence);
     hash.option(source.event_ms);
     hash.option(source.transaction_ms);
     match &event.content {
-        Content::Snapshot { bids, asks, .. } | Content::Depth { bids, asks, .. } => {
+        Content::Snapshot { bids, asks } => {
+            hash.levels(bids);
+            hash.levels(asks);
+        }
+        Content::Depth {
+            first,
+            parent,
+            bids,
+            asks,
+        } => {
+            hash.u64(*first);
+            hash.u64(*parent);
             hash.levels(bids);
             hash.levels(asks);
         }
@@ -468,13 +463,10 @@ impl Scope {
                     source: Source {
                         stream: PublicStream::DepthSnapshot,
                         native_sequence: snapshot.last_update_id,
-                        native_parent: None,
-                        first_sequence: None,
                         event_ms: snapshot.event_ms,
                         transaction_ms: snapshot.transaction_ms,
                     },
                     content: Content::Snapshot {
-                        sequence: snapshot.last_update_id,
                         bids: self.levels("bids", &snapshot.bids)?,
                         asks: self.levels("asks", &snapshot.asks)?,
                     },
@@ -520,14 +512,11 @@ impl Scope {
             source: Source {
                 stream: PublicStream::DepthDelta,
                 native_sequence: depth.last,
-                native_parent: Some(depth.parent),
-                first_sequence: Some(depth.first),
                 event_ms: Some(depth.event_ms),
                 transaction_ms: Some(depth.transaction_ms),
             },
             content: Content::Depth {
                 first: depth.first,
-                last: depth.last,
                 parent: depth.parent,
                 bids: self.levels("b", &depth.bids)?,
                 asks: self.levels("a", &depth.asks)?,
@@ -563,8 +552,6 @@ impl Scope {
             source: Source {
                 stream: PublicStream::AggregateTrade,
                 native_sequence: trade.id,
-                native_parent: None,
-                first_sequence: None,
                 event_ms: Some(trade.event_ms),
                 transaction_ms: Some(trade.transaction_ms),
             },
@@ -604,8 +591,6 @@ impl Scope {
             source: Source {
                 stream: PublicStream::Mark,
                 native_sequence: mark.event_ms,
-                native_parent: None,
-                first_sequence: None,
                 event_ms: Some(mark.event_ms),
                 transaction_ms: None,
             },
@@ -652,8 +637,6 @@ impl Scope {
             source: Source {
                 stream,
                 native_sequence: ticker.update_id,
-                native_parent: None,
-                first_sequence: None,
                 event_ms: Some(ticker.event_ms),
                 transaction_ms: Some(ticker.transaction_ms),
             },

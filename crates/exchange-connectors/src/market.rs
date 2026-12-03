@@ -3,7 +3,7 @@
 //! The adapter holds no book. The snapshot bridge and the depth sequence are
 //! judged against the kernel's book by sequence alone; the book itself is
 //! updated once per event, by the kernel, when the frame is committed.
-use crate::protocol::market::{Content, Reject, Source};
+use crate::protocol::market::{Content, Event, Reject};
 use crate::{Result, Venue};
 use mm_core::{
     engine::State,
@@ -69,13 +69,18 @@ impl MarketAdapter {
     /// The source identity of a decoded event under this ingress epoch.
     pub(crate) fn observation(
         &self,
-        source: &Source,
+        event: &Event,
         evidence_sha256: &str,
         connection: Option<u32>,
         sampled_receive_ns: Option<u64>,
         environment: Option<String>,
     ) -> PublicObservation {
+        let source = &event.source;
         let id = source.native_sequence;
+        let (native_parent, first_sequence) = match &event.content {
+            Content::Depth { first, parent, .. } => (Some(*parent), Some(*first)),
+            _ => (None, None),
+        };
         PublicObservation {
             stream: source.stream,
             epoch: self.ingress_epoch,
@@ -93,36 +98,39 @@ impl MarketAdapter {
                 }
             },
             native_sequence: Some(id),
-            native_parent: source.native_parent,
-            first_sequence: source.first_sequence,
+            native_parent,
+            first_sequence,
             event_ms: source.event_ms,
             transaction_ms: source.transaction_ms,
             payload_sha256: evidence_sha256.to_owned(),
         }
     }
     /// The frame the kernel commits for one decoded public frame, and
-    /// whether a snapshot bridge is awaited once it is committed.
-    /// `observation` is the event's (`MarketAdapter::observation`), absent
-    /// for a refused frame. `Ok((None, _))`: nothing to commit. `Err`: a
-    /// malformed non-book frame. Book protocol violations become
+    /// whether a snapshot bridge is awaited once it is committed. `event` is
+    /// the decoded event with its source identity
+    /// (`MarketAdapter::observation`). `Ok((None, _))`: nothing to commit.
+    /// `Err`: a malformed non-book frame. Book protocol violations become
     /// `BookInvalid` facts.
     pub(crate) fn canonical_frame(
         &self,
         state: &State,
-        content: std::result::Result<Content, Reject>,
+        event: std::result::Result<(Event, PublicObservation), Reject>,
         evidence_sha256: String,
-        observation: Option<PublicObservation>,
         receive_ns: u64,
     ) -> Result<(Option<Frame>, bool)> {
-        // Reject an unrepresentable exchange clock before anything else.
+        let (facts, observation) = match event {
+            Ok((event, observation)) => (
+                self.facts(&state.book, event, receive_ns),
+                Some(observation),
+            ),
+            Err(reject) => (Err(reject), None),
+        };
         let exchange_time_ns = observation
             .as_ref()
             .map(exchange_time_ns)
             .transpose()?
             .flatten();
-        let (mut facts, awaiting_bridge) = match content
-            .and_then(|content| self.facts(&state.book, content, receive_ns))
-        {
+        let (mut facts, awaiting_bridge) = match facts {
             Ok(facts) => facts,
             Err(Reject::Frame(e)) => return Err(e),
             Err(Reject::Book(e)) => (vec![Fact::BookInvalid(e)], self.awaiting_bridge),
@@ -164,20 +172,17 @@ impl MarketAdapter {
             awaiting_bridge,
         ))
     }
-    /// The facts of `content` given the kernel's book, and whether a
-    /// snapshot bridge is awaited after them.
+    /// The facts of `event` given the kernel's book, and whether a snapshot
+    /// bridge is awaited after them.
     fn facts(
         &self,
         book: &Book,
-        content: Content,
+        event: Event,
         receive_ns: u64,
     ) -> std::result::Result<(Vec<Fact>, bool), Reject> {
-        match content {
-            Content::Snapshot {
-                sequence,
-                bids,
-                asks,
-            } => {
+        let sequence = event.source.native_sequence;
+        match event.content {
+            Content::Snapshot { bids, asks } => {
                 // The snapshot is known depth down to its deepest bid and up
                 // to its deepest ask, as the book recomputes after every
                 // delta. Its best prices are not the bound: a first delta
@@ -207,7 +212,6 @@ impl MarketAdapter {
             }
             Content::Depth {
                 first,
-                last,
                 parent,
                 bids,
                 asks,
@@ -215,14 +219,16 @@ impl MarketAdapter {
                 if book.invalid.is_some() {
                     return Err(Reject::Book("Binance snapshot required".into()));
                 }
-                if last < book.sequence || (!self.awaiting_bridge && last == book.sequence) {
+                if sequence < book.sequence
+                    || (!self.awaiting_bridge && sequence == book.sequence)
+                {
                     return Ok((vec![], self.awaiting_bridge));
                 }
                 if self.awaiting_bridge {
                     if first > book.sequence {
                         return Err(Reject::Book("Binance snapshot bridge missing".into()));
                     }
-                    if last == book.sequence {
+                    if sequence == book.sequence {
                         return Ok((vec![], false));
                     }
                 } else if parent != book.sequence {
@@ -232,7 +238,7 @@ impl MarketAdapter {
                     vec![Fact::BookDelta(Delta {
                         epoch: book.epoch,
                         parent_sequence: book.sequence,
-                        sequence: last,
+                        sequence,
                         receive_ns,
                         bids,
                         asks,
