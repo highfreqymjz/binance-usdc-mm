@@ -1688,6 +1688,10 @@ pub struct LiveScanCoverage {
     pub prices_bounded: u32,
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
+    /// Candidate quantities left out because their reads cross closed
+    /// classes far from every boundary (`inventory::FarValues`), among the
+    /// `quantities_valued`: their share is this over that.
+    pub cross_class_skipped: u64,
     pub elapsed_ns: u64,
     /// The post prices of each side without an order (0 the ask, 1 the bid).
     /// Counts only: nothing reads them to value or choose.
@@ -2005,6 +2009,12 @@ fn score_live_candidates(
         concurrent: orders.get(1).map(|(order, scan)| (*scan, order.remaining_lots)),
         requests: 0.0,
     };
+    // Far from every boundary a difference across closed classes is not
+    // known (`inventory::FarValues`): a baseline that reads one leaves the
+    // decision Unknown; a candidate that reads one is left out alone.
+    if scan.values.crosses_class(inputs.inventory_lots.saturating_sub(resting_lots)..=inputs.inventory_lots.saturating_add(resting_lots)) {
+        return Err("Unknown: the baseline reads a value difference across closed classes far from every boundary (no finite-horizon constant)".into());
+    }
     let (keep_values, keep_reads, keep_spread) = scan.values(&baseline, work)?;
     let keep_q = *keep_values.first().ok_or("live baseline lacks a value")?;
     let keep_read = *keep_reads.first().ok_or("live baseline lacks a value")?;
@@ -2059,6 +2069,13 @@ fn score_live_candidates(
                 let others = action.alternate.map_or(0, |(_, lots)| lots) + action.concurrent.map_or(0, |(_, lots)| lots);
                 for (((q, reads), spread), target_lots) in values.into_iter().zip(reads).zip(spreads).zip(action.lots.clone()) {
                     let Some(command) = command(target_lots) else { continue };
+                    let reach = (target_lots + others).saturating_add(resting_lots);
+                    if scan.values.crosses_class(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach)) {
+                        coverage.cross_class_skipped += 1;
+                        decision.omissions.push((format!("{label}-{target_lots}"),
+                            "across closed classes far from every boundary: no finite-horizon constant".into()));
+                        continue;
+                    }
                     *best_q = best_q.max(q);
                     if q - keep_q > 0.0 && q - keep_q <= pair_error(target_lots + others, reads, spread) {
                         unresolved += 1;
@@ -2283,6 +2300,12 @@ fn score_live_candidates(
             }
             Err(reason) => decision.omissions.push((label, reason)),
         }
+    }
+    if coverage.cross_class_skipped > 0 {
+        let share = coverage.cross_class_skipped as f64 / coverage.quantities_valued.max(1) as f64;
+        decision.omissions.push(("cross-class".into(), format!(
+            "{} of {} candidate quantities ({:.1} %) read a value difference across closed classes far from every boundary and were left out",
+            coverage.cross_class_skipped, coverage.quantities_valued, share * 100.0)));
     }
     if unresolved > 0 {
         decision.omissions.push(("value-error".into(), format!(

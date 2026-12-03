@@ -3088,16 +3088,52 @@ impl State {
         let cell_target = if terminal_range.is_finite() && terminal_range > resolution { resolution / terminal_range } else { 1.0 };
         plan.reestimate("queue continuation", queue_stage_work(first_nodes.len(), need))?;
         // One public review of this cut: every Wait law and every cycle.
+        // First without a calendar (the continuation to the displayed depth
+        // and the read window). The values are published far from every
+        // boundary when the source measured the transient of the nearest
+        // boundary below the clock under the same market law, and the read
+        // window starts past it (R3 §10: V = g t + b + a transient that
+        // contracts at the policy's mixing speed); no calendar is solved
+        // then. Otherwise the calendar is solved and the recursion measures
+        // each boundary's window again (a cold start always does).
         let queue_end = plan.begin("queue continuation", &work)?;
-        let queue_law = match model.execution.queue_removal.as_ref() {
+        let boundary_below = std::iter::once(0.0)
+            .chain(settlement.funding.iter().map(|cash| cash.remaining_seconds))
+            .filter(|&boundary| 0.0 <= boundary && boundary <= remaining.upper).fold(0.0_f64, f64::max);
+        let source_solve = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { solve, .. } => Some(std::sync::Arc::clone(solve)),
+            _ => None,
+        });
+        let plain = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
-                in_flight_seconds, removal, own_lots, level_lots, position_limits,
-                Some(crate::control::kernel::CalendarRequest { horizon, need, cell_target }),
-                &model.execution, queue_end, &mut work,
+                in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
+        let far_window = match (&plain, &source_solve) {
+            (Ok(law), Some(solve)) if solve.windows_market_parameters_sha256.as_deref() == Some(law.market_parameters_sha256.as_str()) => {
+                let read = law.read_window_seconds(review_seconds).unwrap_or(review_seconds);
+                let low = (remaining.lower - read).max(0.0);
+                solve.boundary_windows.iter().find(|window| window.boundary == boundary_below)
+                    .filter(|window| window.boundary + window.seconds <= low).cloned()
+            }
+            _ => None,
+        };
+        let queue_law = match (&far_window, plain, model.execution.queue_removal.as_ref()) {
+            (None, Ok(_), Some(removal)) => review.queue_service_law(
+                in_flight_seconds, removal, own_lots, level_lots, position_limits,
+                Some(crate::control::kernel::CalendarRequest { horizon: remaining.upper, need, cell_target }),
+                &model.execution, queue_end, &mut work,
+            ),
+            (_, plain, _) => plain,
+        };
+        let value_windows = crate::control::inventory::ValueWindows { resolution, far: far_window.clone() };
+        match &far_window {
+            Some(window) => eprintln!("inventory reference: far from every boundary, window {:.0} s after the boundary at {:.0} s (measured at {:?}); no calendar solved",
+                window.seconds, window.boundary, source_solve.as_ref().and_then(|solve| solve.windows_measured_at_ns)),
+            None => eprintln!("inventory reference: calendar solved; boundary windows measured by this solve"),
+        }
         // The later stages again on the nodes the law chose.
         if let Ok(law) = queue_law.as_ref() {
             let (cycle_work, calendar) = estimates(law.calendar.seconds(), &review);
@@ -3253,7 +3289,7 @@ impl State {
         let evaluated = match &warm {
             Some((policy_geometry, choices)) => match policy.clone().improve_reference_smdp(
                 horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal,
-                Some(&WarmStart { policy: policy_geometry, choices }), false,
+                Some(&WarmStart { policy: policy_geometry, choices }), false, &value_windows,
             ) {
                 Ok(evaluated) => Ok(evaluated),
                 Err(reason) if improve => Err(reason),
@@ -3275,6 +3311,7 @@ impl State {
                 };
                 let improved = policy.improve_reference_smdp(
                     horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
+                    &value_windows,
                 );
                 drop(start);
                 let mut chosen = match (evaluated, improved) {
@@ -3293,31 +3330,62 @@ impl State {
                     // a higher value at the current inventory than both
                     // values' errors there (USDC totals). Without a value
                     // there to compare, the improved policy stands.
-                    (Some(evaluated), Ok(improved)) => match (
-                        evaluated.1.at_clock(inputs.inventory_lots), improved.1.at_clock(inputs.inventory_lots),
-                    ) {
-                        (Ok((evaluated_value, evaluated_error)), Ok((improved_value, improved_error))) => {
-                            let lead = improved_value - evaluated_value;
-                            eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (errors {evaluated_error:.3e} + {improved_error:.3e})",
-                                inputs.inventory_lots);
-                            if lead > evaluated_error + improved_error {
-                                improved
-                            } else {
-                                // The evaluated policy stands, with the
-                                // improvement's scan as its evidence (#660 C7).
-                                let mut evaluated = evaluated;
-                                evaluated.3.keep_improvement_coverage(&improved.3);
-                                evaluated
+                    (Some(evaluated), Ok(improved)) => {
+                        // Far from every boundary (`inventory::FarValues`) a
+                        // value at the clock is g t + b + its class's
+                        // constant, not computed: the two policies are
+                        // compared by their gains over the time left, within
+                        // their biases' difference, both windows' bounds and
+                        // both gains' errors over that time.
+                        let compared = match (evaluated.1.far_at(inputs.inventory_lots), improved.1.far_at(inputs.inventory_lots)) {
+                            (Some(evaluated_far), Some(improved_far)) => match (evaluated_far, improved_far) {
+                                (Ok((evaluated_gain, evaluated_bias, evaluated_bound, evaluated_gain_error, _)),
+                                    Ok((improved_gain, improved_bias, improved_bound, improved_gain_error, _))) => {
+                                    let left = remaining.upper;
+                                    Some(((improved_gain - evaluated_gain) * left,
+                                        (improved_bias - evaluated_bias).abs() + evaluated_bound + improved_bound
+                                            + (evaluated_gain_error + improved_gain_error) * left))
+                                }
+                                _ => None,
+                            },
+                            _ => match (evaluated.1.at_clock(inputs.inventory_lots), improved.1.at_clock(inputs.inventory_lots)) {
+                                (Ok((evaluated_value, evaluated_error)), Ok((improved_value, improved_error))) =>
+                                    Some((improved_value - evaluated_value, evaluated_error + improved_error)),
+                                _ => None,
+                            },
+                        };
+                        match compared {
+                            Some((lead, error)) => {
+                                eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (error {error:.3e})",
+                                    inputs.inventory_lots);
+                                if lead > error {
+                                    improved
+                                } else {
+                                    // The evaluated policy stands, with the
+                                    // improvement's scan as its evidence (#660 C7).
+                                    let mut evaluated = evaluated;
+                                    evaluated.3.keep_improvement_coverage(&improved.3);
+                                    evaluated
+                                }
                             }
+                            None => improved,
                         }
-                        _ => improved,
-                    },
+                    }
                 };
                 chosen.3.evaluation_failed = evaluation_failed;
                 chosen
             }
         };
         solve.queue_law_unavailable = queue_law_unavailable;
+        // Which measurement the boundary windows are: carried from the source
+        // far from every boundary, or this solve's own.
+        if solve.far_from_boundary {
+            solve.windows_measured_at_ns = source_solve.as_ref().and_then(|source| source.windows_measured_at_ns);
+            solve.windows_market_parameters_sha256 = source_solve.as_ref().and_then(|source| source.windows_market_parameters_sha256.clone());
+        } else {
+            solve.windows_measured_at_ns = Some(now_ns);
+            solve.windows_market_parameters_sha256 = queue_law.as_ref().map(|law| law.market_parameters_sha256.clone());
+        }
         if queue_by_budget {
             solve.budget_stops.insert(0, "queue continuation".into());
         }

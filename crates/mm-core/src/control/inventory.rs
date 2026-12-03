@@ -342,6 +342,44 @@ pub struct InventoryValues {
     /// not an error of these values (they are computed under this cut's
     /// laws) and is not here (`OrderingCheck`).
     reference_error: Vec<f64>,
+    /// Set when the values were published far from every boundary
+    /// (`FarValues`): without each closed class's finite-horizon constant.
+    #[serde(deserialize_with = "Option::deserialize")]
+    far: Option<FarValues>,
+}
+
+/// Values published far from every boundary (#660, R3 §10): the read
+/// window lies past the transient of the nearest boundary below it, as a
+/// recursion measured it (`calendar::BoundaryWindow`), so each state's
+/// value is g t + b + its closed class's constant, within that window's
+/// bound. The constant is the limit of the transient, which for cycles that
+/// are not exponential holds renewal terms only the truncation law gives;
+/// it is not computed. The scores are g t + b: a difference of two states
+/// absorbed into one closed class is exact up to the bound (the constant
+/// cancels); one across classes, or an absolute value, is not known.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FarValues {
+    /// The closed class each state is absorbed into with probability one
+    /// (`smdp::Solution::class`, a transient state reaching one class only);
+    /// None for a transient state that can reach several.
+    pub classes: Vec<Option<usize>>,
+    pub gain: Vec<f64>,
+    pub bias: Vec<f64>,
+    /// The gain's own numerical error (`smdp::Solution::gain_residual`).
+    pub gain_error: f64,
+    /// The boundary window the values rest on, and the bound it gives at
+    /// the clock.
+    pub window: super::calendar::BoundaryWindow,
+    pub bound: f64,
+}
+
+impl FarValues {
+    /// Whether the states at `left` and `left + 1` are absorbed into one
+    /// closed class (their difference carries no unknown constant).
+    fn same_class(&self, left: usize) -> bool {
+        matches!((self.classes[left], self.classes[left + 1]), (Some(a), Some(b)) if a == b)
+    }
 }
 
 impl InventoryBoundary {
@@ -548,9 +586,20 @@ impl InventoryValues {
     /// last node), with the bound on its error there: its reference error
     /// and its own value error at that node (`value_errors`).
     pub fn at_clock(&self, lots: i64) -> Result<(f64, f64)> {
+        if self.far.is_some() {
+            return Err("Unknown: far from every boundary a value carries its closed class's finite-horizon constant, not computed".into());
+        }
         let (state, _) = self.covered_indices((lots, lots))?;
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
         Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state]))
+    }
+
+    /// Far from every boundary (`FarValues`): the gain, bias, the window's
+    /// bound and the gain's error of the state `lots`, and its class.
+    pub fn far_at(&self, lots: i64) -> Option<Result<(f64, f64, f64, f64, Option<usize>)>> {
+        let far = self.far.as_ref()?;
+        Some(self.covered_indices((lots, lots)).map(|(state, _)|
+            (far.gain[state], far.bias[state], far.bound, far.gain_error, far.classes[state])))
     }
 
     pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
@@ -646,9 +695,13 @@ impl InventoryValues {
         if steps.iter().any(|step| !step.is_finite()) {
             return Err("Unknown: inventory value error is not finite".into());
         }
+        // Far from every boundary, a pair across closed classes carries the
+        // unknown difference of their constants (`FarValues`).
+        let cross = (0..width.saturating_sub(1))
+            .map(|pair| self.far.as_ref().is_some_and(|far| !far.same_class(start + pair))).collect();
         Ok(PointValueStrip {
             first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
-            settlements: self.settlements[first..=last].to_vec(), steps,
+            settlements: self.settlements[first..=last].to_vec(), steps, cross,
         })
     }
 }
@@ -666,6 +719,9 @@ pub(crate) struct PointValueStrip {
     /// Per adjacent pair of states of the strip, the bound on the error of
     /// their value difference (`step_error`).
     steps: Vec<f64>,
+    /// Per adjacent pair, whether its difference crosses closed classes far
+    /// from every boundary (`FarValues`): not known.
+    cross: Vec<bool>,
 }
 
 impl PointValueStrip {
@@ -687,6 +743,15 @@ impl PointValueStrip {
         let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
         // Pairs (n, n + 1) with both inside [first, last].
         self.steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max)
+    }
+
+    /// Whether a difference between adjacent inventories of `lots` (clipped
+    /// to the strip) crosses closed classes far from every boundary: its
+    /// value is not known (`FarValues`).
+    pub(crate) fn crosses_class(&self, lots: std::ops::RangeInclusive<i64>) -> bool {
+        let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
+        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
+        self.cross.get(first..last).unwrap_or(&[]).iter().any(|&cross| cross)
     }
 
     pub(crate) fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
@@ -933,6 +998,18 @@ pub struct ReferenceSolveReport {
     /// reference cycle is valued and every state waits.
     #[serde(deserialize_with = "Option::deserialize")]
     pub queue_law_unavailable: Option<String>,
+    /// Whether the values were published far from every boundary
+    /// (`FarValues`: no calendar solved, differences only within a class).
+    pub far_from_boundary: bool,
+    /// The boundary windows the values rest on (`calendar::BoundaryWindow`):
+    /// measured by this solve's recursion, or, far from every boundary,
+    /// the one carried from the solve that measured it, with when that was
+    /// (`windows_measured_at_ns`) and under which market law.
+    pub boundary_windows: Vec<super::calendar::BoundaryWindow>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub windows_measured_at_ns: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub windows_market_parameters_sha256: Option<String>,
     /// The stages that ended at their time or at the solver's resources
     /// rather than at their own end (`SolvePlan`): the queue continuation
     /// (deeper positions incomplete), the scan, the improvement, the
@@ -1014,6 +1091,18 @@ pub struct SolvePlan {
     /// Per stage: its seconds and the solver work it charged, and the share
     /// of its work it completed.
     measured: Vec<(Option<(f64, f64)>, f64)>,
+}
+
+/// How the finite-horizon values of a solve treat the boundaries (#660,
+/// R3 §10): the ranking precision a boundary's transient must contract to,
+/// and, when the read window lies past the transient of the nearest
+/// boundary below it as a recursion measured it, that measurement: the
+/// values are then published far from every boundary (`FarValues`) and no
+/// calendar is solved.
+#[derive(Debug, Clone)]
+pub(crate) struct ValueWindows {
+    pub resolution: f64,
+    pub far: Option<super::calendar::BoundaryWindow>,
 }
 
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
@@ -1165,8 +1254,8 @@ impl InventoryPolicy {
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution,
-        constraints: &OperatingConstraints, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
-    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, (Option<String>, f64))> {
+        constraints: &OperatingConstraints, windows: &ValueWindows, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, (Option<String>, f64, Vec<super::calendar::BoundaryWindow>))> {
         use super::calendar::{CalendarAction, CalendarInputs, calendar_values};
         let count = self.states.len();
         if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count
@@ -1174,6 +1263,76 @@ impl InventoryPolicy {
             || !(window.is_finite() && window > 0.0)
         {
             return Err("invalid finite-horizon publication".into());
+        }
+        let low = (earliest_clock - window).max(0.0);
+        if let Some(measured) = &windows.far {
+            // Far from every boundary (`FarValues`): the read window starts
+            // past the transient of the nearest boundary below it.
+            if !(measured.boundary + measured.seconds <= low && low < now)
+                || self.funding.iter().any(|cash| measured.boundary < cash.remaining_seconds && cash.remaining_seconds <= now)
+            {
+                return Err("far-from-boundary values requested inside a boundary's window".into());
+            }
+            work.charge(count.saturating_mul(laws.iter().map(|law| law.successors.len()).max().unwrap_or(1).max(1)).saturating_mul(4))?;
+            reserve_solver_items::<f64>(work, count.saturating_mul(8))?;
+            // The closed class each state is absorbed into: its own, or for a
+            // transient state the one class every path from it reaches.
+            let mut classes: Vec<Option<usize>> = solution.class.clone();
+            let mut reach: Vec<Option<Option<usize>>> = solution.class.iter().map(|class| class.map(Some)).collect();
+            // Transient states, by the classes their successors reach, to a
+            // fixed point (each pass settles at least the states one step
+            // closer to a class; a cycle among transient states leaves them
+            // without a single class).
+            for _ in 0..count {
+                let mut changed = false;
+                for at in 0..count {
+                    if solution.class[at].is_some() {
+                        continue;
+                    }
+                    let mut target: Option<Option<usize>> = None;
+                    let mut known = true;
+                    for &(next, probability) in &laws[at].successors {
+                        if probability <= 0.0 || next == at {
+                            continue;
+                        }
+                        match (reach[next], target) {
+                            (None, _) => known = false,
+                            (Some(class), None) => target = Some(class),
+                            (Some(class), Some(seen)) if class != seen => target = Some(None),
+                            _ => {}
+                        }
+                    }
+                    let settled = if known { target.or(Some(None)) } else { None };
+                    if settled.is_some() && reach[at] != settled {
+                        reach[at] = settled;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for at in 0..count {
+                if solution.class[at].is_none() {
+                    classes[at] = reach[at].flatten();
+                }
+            }
+            let bound = measured.bound(now - measured.boundary);
+            let score = |time: f64| -> Vec<f64> { (0..count).map(|at| solution.gain[at] * time + solution.bias[at]).collect() };
+            let at_now = score(now);
+            eprintln!("inventory values far from every boundary: [{low:.0}, {now:.0}] s, {:.0} s past the boundary at {:.0} s (window {:.0} s), bound {bound:.3e}, {} states without one class",
+                now - measured.boundary, measured.boundary, measured.seconds, classes.iter().filter(|class| class.is_none()).count());
+            let values = InventoryValues {
+                horizon, lots: self.states.iter().map(|state| state.lots).collect(),
+                nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![bound],
+                value_errors: vec![vec![bound; count]; 2], settlements: vec![0.0; 2],
+                clock_floor: earliest_clock, reference_error: vec![0.0; count],
+                far: Some(FarValues {
+                    classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
+                    window: measured.clone(), bound,
+                }),
+            };
+            return Ok((values, at_now, solution.gain.clone(), (None, 1.0, vec![measured.clone()])));
         }
         let terminal = self.states.iter().zip(&self.terminal_points).map(|(state, terminal)| terminal.as_ref()
             .and_then(|terminal| point_score(constraints, terminal))
@@ -1197,9 +1356,8 @@ impl InventoryPolicy {
             lots: self.states.iter().map(|state| state.lots).collect(), actions, holding: &holding, terminal: &terminal, funding,
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-            gain: &solution.gain, bias: &solution.bias, step_seconds,
+            gain: &solution.gain, bias: &solution.bias, step_seconds, resolution: windows.resolution,
         };
-        let low = (earliest_clock - window).max(0.0);
         let output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
         eprintln!("inventory calendar values: {} times ({} extended on the affine line), step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
@@ -1211,8 +1369,9 @@ impl InventoryPolicy {
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count],
+            far: None,
         };
-        Ok((values, output.at_now, output.slope, (output.stopped, output.completed)))
+        Ok((values, output.at_now, output.slope, (output.stopped, output.completed, output.windows)))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
@@ -1259,6 +1418,7 @@ impl InventoryPolicy {
         mut legal: impl FnMut(i64, &ReferenceQuote, &mut dyn SolverWork) -> Result<bool>,
         start: Option<&WarmStart<'_>>,
         improve: bool,
+        value_windows: &ValueWindows,
     ) -> Result<(Self, InventoryValues, OpportunityLaw, ReferenceSolveReport, Vec<ReferenceChoice>)> {
         use super::kernel::ReferenceCycle;
         use super::smdp::{ReviewLaw, SmdpFailure, Solution};
@@ -1695,24 +1855,30 @@ impl InventoryPolicy {
             let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
-            let (values, at_now, slope, (stopped, completed)) = policy.finite_horizon_values(
-                horizon, now, remaining.lower, window, &published, &reference, constraints, deadline, work,
+            let (values, at_now, slope, (stopped, completed, measured)) = policy.finite_horizon_values(
+                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows, deadline, work,
             )?;
-            Ok::<_, String>((values, at_now, slope, reference, stopped, completed))
+            Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
-        // its own duration against the same values, less waiting's.
-        let advantages = |published_laws: &[Option<ReviewLaw>], at_now: &[f64], slope: &[f64]| -> Vec<Option<f64>> {
+        // its own duration against the same values, less waiting's. Far from
+        // every boundary (`FarValues`) a quote whose successors leave its
+        // closed class reads the unknown difference of class constants: it
+        // has no advantage here, and keeps its place.
+        let advantages = |published_laws: &[Option<ReviewLaw>], values: &InventoryValues, at_now: &[f64], slope: &[f64]| -> Vec<Option<f64>> {
             let total = |law: &ReviewLaw, at: usize| -> f64 {
                 law.reward - at_now[at]
                     + law.successors.iter().map(|&(target, probability)| probability * (at_now[target] - slope[target] * law.seconds)).sum::<f64>()
             };
-            (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
+            let within_class = |law: &ReviewLaw, at: usize| values.far.as_ref().is_none_or(|far| far.classes[at].is_some()
+                && law.successors.iter().all(|&(target, _)| far.classes[target] == far.classes[at]));
+            (0..count).map(|at| published_laws[at].as_ref().filter(|law| within_class(law, at))
+                .map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
-        let (mut values, at_now, slope, mut reference, mut values_stopped, completed) =
+        let (mut values, at_now, slope, mut reference, mut values_stopped, completed, mut measured_windows) =
             evaluate(&self, &published_laws, plan.begin(stages[1], work)?, work)?;
         plan.complete(stages[1], completed);
-        let mut advantage = advantages(&published_laws, &at_now, &slope);
+        let mut advantage = advantages(&published_laws, &values, &at_now, &slope);
         // The decomposition of the best published quote's advantage and of
         // the Wait it is judged against, for the solve's log: reward, the
         // successors' values now, their decline over the action's duration,
@@ -1754,13 +1920,14 @@ impl InventoryPolicy {
                 runner_laws[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
-            let (again, at_now, slope, again_reference, again_stopped, completed) =
+            let (again, at_now, slope, again_reference, again_stopped, completed, again_windows) =
                 evaluate(&self, &published_laws, plan.begin(stages[2], work)?, work)?;
             plan.complete(stages[2], completed);
             values = again;
             reference = again_reference;
             values_stopped = again_stopped;
-            advantage = advantages(&published_laws, &at_now, &slope);
+            measured_windows = again_windows;
+            advantage = advantages(&published_laws, &values, &at_now, &slope);
         }
         for (state, advantage) in self.states.iter_mut().zip(advantage) {
             if let (Some(quote), Some(advantage)) = (&mut state.reference_action, advantage) {
@@ -1891,6 +2058,10 @@ impl InventoryPolicy {
             materialization_stopped: first_failure,
             values_stopped,
             queue_law_unavailable: None,
+            far_from_boundary: values.far.is_some(),
+            boundary_windows: measured_windows,
+            windows_measured_at_ns: None,
+            windows_market_parameters_sha256: None,
         };
         Ok((self, values, opportunities, report, choices))
     }
