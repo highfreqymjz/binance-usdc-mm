@@ -1673,6 +1673,8 @@ impl Session {
     }
     /// Halts a complete reconciliation clears.
     pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
+        // Account restrictions can persist after a successful reconcile and
+        // are released through the explicit operator halt-clear path.
         let mut halts = vec![
             "private_evidence_invalid",
             "private_stream_gap",

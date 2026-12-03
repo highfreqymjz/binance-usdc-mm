@@ -320,7 +320,15 @@ pub(crate) fn settle(
     evidence_hash: &str,
     receive_ns: Option<u64>,
 ) -> Option<String> {
-    use crate::outcome::{Operation, Verdict, classify, disputes_position};
+    use crate::outcome::{Operation, Verdict, account_restriction, classify, disputes_position};
+    // The account itself is restricted: no write can succeed, so the
+    // account's trading health ends here, beside the command's own
+    // (unknown) outcome; only a complete reconciliation clears it.
+    if let Some(code) = account_restriction(response) {
+        if let Err(reason) = engine.apply(Event::Trip { reason: crate::outcome::ACCOUNT_RESTRICTED_HALT.into() }) {
+            return Some(format!("binance account restricted ({code}); halt not recorded: {reason}"));
+        }
+    }
     let state = engine.state();
     let action = &state.commands.get(&id)?.command.action;
     let mut disputed = false;

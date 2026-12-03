@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 36;
+pub const MODEL_SCHEMA_VERSION: u32 = 37;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -521,11 +521,73 @@ pub struct QueueRemovalEvidence {
     pub reached_generations: u64,
     pub unreached_generations: u64,
     /// Generations with removal information (a positive expected count and
-    /// slope), and the weighted least-squares sums of θ = ln ω over them:
-    /// Σ s·y/μ and Σ s²/μ (`QueueRemovalCalibration` in the Learner).
+    /// slope), and the weighted least-squares sums of θ = ln ω over them,
+    /// undiscounted: Σ h_obs and Σ J, which are Σ s·y/μ and Σ s²/μ where K is
+    /// exact (`QueueRemovalCalibration` in the Learner).
     pub informative_generations: u64,
     pub odds_score: f64,
     pub odds_information: f64,
+    /// The private information behind `ahead_odds` (final design §12,
+    /// I′ = I₀ + ρ(I − I₀) + J): the prior exposure, the discounted exposure
+    /// and removals of the matured labels, and the forgetting rate η (1/s)
+    /// their own forward error gave.
+    pub information: CalibrationInformation,
+}
+
+/// One private calibration's information state as published with the law
+/// (final design §12): θ̂ = (h₀ + h)/(I₀ + I), the data part discounted by
+/// ρ = exp(−η Δt) between labels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationInformation {
+    pub prior_information: f64,
+    pub prior_vector: f64,
+    pub information: f64,
+    pub vector: f64,
+    /// η, 1/s: zero keeps every matured label.
+    pub forgetting_per_second: f64,
+    /// Matured labels consumed (each once).
+    pub labels: u64,
+}
+
+impl CalibrationInformation {
+    pub fn validate(&self) -> Result<()> {
+        if [self.prior_information, self.information, self.forgetting_per_second].iter()
+            .any(|value| !(value.is_finite() && *value >= 0.0))
+            || !(self.prior_vector.is_finite() && self.vector.is_finite())
+        {
+            return Err("invalid calibration information".into());
+        }
+        Ok(())
+    }
+}
+
+/// The necessary fill-conditional price residual (final design §6, §12):
+/// what the reference price does by the decision's common endpoint beyond
+/// the public conditional response, given that an own order was filled.
+/// Base law: zero residual (the public conditional response itself).
+/// Private calibration: the mean residual per filled lot of own bids (0)
+/// and own asks (1), in price ticks, from own fills whose endpoints
+/// matured, overlapping labels counted as one dependent block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillPriceResidualLaw {
+    pub ticks: [f64; 2],
+    pub information: [CalibrationInformation; 2],
+}
+
+impl FillPriceResidualLaw {
+    /// The residual of a fill of an order on `side` (+1 a bid, −1 an ask).
+    pub fn of_side(&self, side: i8) -> f64 {
+        self.ticks[usize::from(side < 0)]
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.ticks.iter().any(|value| !value.is_finite()) {
+            return Err("invalid fill price residual".into());
+        }
+        self.information.iter().try_for_each(CalibrationInformation::validate)
+    }
 }
 
 impl QueueRemovalLaw {
@@ -558,7 +620,7 @@ impl QueueRemovalLaw {
         {
             return Err("invalid queue removal law".into());
         }
-        Ok(())
+        evidence.information.validate()
     }
 }
 
@@ -616,11 +678,14 @@ pub struct ExecutionLaw {
     /// (Unknown) until the public depth has covered exposure.
     #[serde(deserialize_with = "Option::deserialize")]
     pub queue_removal: Option<QueueRemovalLaw>,
-    /// Measured decision-to-confirmation latency of accepted commands. A
-    /// command takes effect at the venue before its receipt returns, so this
-    /// bounds the probability that it is effective by a review row from
-    /// below only; it gives no upper bound on the effect time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Private residual of the fill-conditional price change; zero without
+    /// matured labels: the public conditional response alone (the base law).
+    pub fill_price_residual: FillPriceResidualLaw,
+    /// The command law (final design §6): for Post, Cancel and Amend, the
+    /// time from a decision cut to the venue's answer that proves the
+    /// effect, and the share of each answer. None only before the Learner
+    /// formed any law; an operation with no base law has no points.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub confirmation_latency: Option<ConfirmationLatencyLaw>,
     pub evidence: ExecutionEvidence,
 }
@@ -629,72 +694,161 @@ pub struct ExecutionLaw {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyPoint {
-    /// Seconds from the decision cut to the received venue answer.
+    /// Seconds from the decision cut.
     pub seconds: f64,
-    /// The empirical CDF at `seconds`: the share of all attempts of the
-    /// operation answered within it (#407 K2 point command law).
+    /// The cumulative incidence at `seconds`: the probability that a
+    /// command of the operation has been answered with this outcome within
+    /// it (#407 K2 point command law).
     pub point: f64,
 }
 
-/// The time from a decision cut to the received answer of a command, for
-/// Post, Cancel and Amend, and of the amendments the venue terminated: each
-/// the empirical CDF over every attempted decision command (rejected,
-/// abandoned or untimed attempts count as never answered), published as a
-/// step law on its own sampling resolution. With n attempts the empirical
-/// CDF resolves no finer than its sampling error, of order 1/√n, so the
-/// Learner keeps the answered times at the CDF levels i/⌈√n⌉ (and the last
-/// answered time): about √n points. The published law is the empirical CDF
-/// at those times held to the next one; `discretization` is, per law, the
-/// largest share of attempts answered strictly between two retained times
-/// (or before the first), so sup |published − empirical| ≤ that value.
-/// The retained points describe receipt times. For a confirmed command the
-/// receipt bounds when the venue applied it, but does not identify that time.
+/// Where the answer law of one command operation comes from (final design
+/// §6, cold start).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandLawSource {
+    /// No observed response clock of the order-entry channel: the base law
+    /// is missing and the operation has no points.
+    #[default]
+    Missing,
+    /// No matured command of the operation yet. The law is the observed
+    /// response clock of other real requests on the same order-entry
+    /// channel: a labelled structural hypothesis, not an observation of
+    /// this operation. It gives the answer clock only; the outcome shares
+    /// keep the support the venue's rules give them.
+    ChannelResponseClock,
+    /// That base law calibrated by proportional hazards on the operation's
+    /// own matured commands.
+    CalibratedChannelResponseClock,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandLawBasis {
+    pub source: CommandLawSource,
+    /// Observed round trips of other real requests behind the base law.
+    pub channel_samples: u64,
+    /// Matured decision commands of the operation behind the law.
+    pub own_samples: u64,
+    /// The hazard ratio of the operation's answer clock, from its durable
+    /// send attempt, against the base law; 1 without own commands.
+    pub hazard_ratio: f64,
+    /// Sent decision commands whose local delay from the cut to the durable
+    /// attempt was measured and shifts the law. Zero: none has been sent,
+    /// and the law is measured from the attempt, not from the cut.
+    pub local_samples: u64,
+    /// Whether the outcome shares are known (the operation has an answer
+    /// of its own). False: only the answer clock (`answered`) is published
+    /// and the outcome keeps the support the venue's rules give it.
+    pub outcome_share_known: bool,
+    /// The share of answers that were rejections (discounted rejections
+    /// over discounted answers, final design §12), and for an amendment the
+    /// share that terminated the order. None before the first answer.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rejection_share: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub termination_share: Option<f64>,
+    /// Where `rejection_share` comes from.
+    pub rejection_source: ShareSource,
+}
+
+/// The source of a command's rejection share (final design §6, §12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareSource {
+    /// No answer yet and no structural statement: Unknown.
+    #[default]
+    Unknown,
+    /// Estimated from the operation's own answers.
+    OwnAnswers,
+    /// A Cancel of a healthy channel with its request admitted, before its
+    /// first answer: the structural hypothesis that the venue refuses it
+    /// with share zero, from the construction of this system (a refusal
+    /// that leaves the order in the book is only a rate limit, excluded by
+    /// the request budget's admission, or a defect of the request itself,
+    /// which stops the service; every other error leaves the command
+    /// unknown and blocks every decision until a query settles it) and the
+    /// venue's published error codes. It ends with the first refused Cancel
+    /// observed.
+    StructuralNoCancelRefusal,
+}
+
+/// The time from a decision cut to a command's settlement, for Post,
+/// Cancel and Amend, by outcome (final design §6, §12): applied
+/// (`operations`), terminated instead of amended (`amend_terminated`) and
+/// rejected (`rejected`), each a cumulative incidence F_c(t) = p_c·R(t), R the
+/// resolution clock (`answered`) and p_c the outcome's share.
+///
+/// A command is settled by the venue's answer within the request timeout
+/// or, past it, by a query of the order by its identity (§11, §16.3), so R
+/// tends to one. Its base law is the observed response clock of real
+/// requests on the same order-entry channel on [0, timeout], calibrated by
+/// proportional hazards on the operation's own matured commands (`basis`),
+/// with the query rounds after it; the operation's own settled commands
+/// replace it step by step; it is shifted by the measured local delays
+/// from the cut to the durable send attempt. A venue applies a command
+/// before its answer is received and the one-way effect time is not
+/// observed, so the law is the law of "proven effective by that time".
+///
+/// The Learner publishes each law thinned to the resolution of its m + n
+/// samples (about √(m + n) points); `discretization` is, per law,
+/// sup |published − the law of the full samples|.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
     /// Post, Cancel and Amend, each sorted by strictly increasing time;
-    /// empty without attempts of the operation.
+    /// empty without a base law or before the operation's first answer
+    /// (`CommandLawBasis::outcome_share_known`).
     pub operations: [Vec<ConfirmationLatencyPoint>; 3],
-    /// Amendments the venue terminated instead of amending: the empirical
-    /// CDF of their answer times over all attempted decision amendments.
-    /// Empty when none was terminated (its CDF is zero).
-    pub amend_terminated: Vec<ConfirmationLatencyPoint>,
-    /// sup |published − empirical CDF| of Post, Cancel, Amend and the
+    /// The bare resolution clock R of Post, Cancel and Amend, whatever the
+    /// outcome: the probability that the command is settled within s of the
+    /// cut, by a direct answer within the request timeout or, past it, by a
+    /// query of the order by its identity (final design §6, §11). It tends
+    /// to one: no command stays unanswered for ever. Empty without a base
+    /// law. Each outcome's incidence is its share times R.
+    pub answered: [Vec<ConfirmationLatencyPoint>; 3],
+    /// The direct-answer part of `answered`: settled by the venue's answer
+    /// within the request timeout. `answered` less this is the query branch.
+    pub direct_answered: [Vec<ConfirmationLatencyPoint>; 3],
+    /// sup |published − full-sample law| of `direct_answered`.
+    pub direct_discretization: [f64; 3],
+    /// The time law, from the first Cancel's cut, of a resting order
+    /// leaving the book under the policy that sends a Cancel again whenever
+    /// the venue refuses it (the reference cycle's policy): applied by a
+    /// direct answer or found gone by the query, after any number of
+    /// resends. It tends to one; `discretization[1]` bounds its published
+    /// error, the unrolled remainder included. None before the first
+    /// answered Cancel (the shares are Unknown).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub cancel_gone: Option<Vec<ConfirmationLatencyPoint>>,
+    /// The order-entry client's request timeout, seconds: the direct
+    /// answers end there and the query branch starts.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub request_timeout_seconds: Option<f64>,
+    pub basis: [CommandLawBasis; 3],
+    /// Amendments the venue terminated instead of amending, built like
+    /// `operations`. None (Unknown) before the first answered amendment:
+    /// the venue's rules give that outcome a support, not a probability.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub amend_terminated: Option<Vec<ConfirmationLatencyPoint>>,
+    /// Post, Cancel and Amend: the cumulative incidence of a rejection,
+    /// built like `operations`. None (Unknown) before the operation's first
+    /// answer: the rejection share has no base law. With it, a command sent
+    /// `a` seconds before the cut and still unanswered is rejected with
+    /// P = (F_rej(∞) − F_rej(a))/(1 − F_app(a) − F_term(a) − F_rej(a)).
+    pub rejected: [Option<Vec<ConfirmationLatencyPoint>>; 3],
+    /// sup |published − full-sample law| of Post, Cancel, Amend and the
     /// terminated amendments.
     pub discretization: [f64; 4],
-    /// Received definitive Post answers, including rejections. A missing
-    /// timestamp contributes to unresolved mass in this projection.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_answers: Vec<ConfirmationLatencyPoint>,
-    /// Largest share of Post answers omitted between retained clock points.
-    #[serde(default, skip_serializing_if = "zero_latency_error")]
-    pub post_answer_discretization: f64,
-    /// Received rejected Post answers, over the same cohort as
-    /// `post_answers`. None identifies an older release without this split.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_rejected_answers: Option<Vec<ConfirmationLatencyPoint>>,
-    #[serde(default, skip_serializing_if = "zero_latency_error")]
-    pub post_rejected_answer_discretization: f64,
-    /// Accepted, rejected, and abandoned without a definitive outcome,
-    /// using the same retained decision attempts as the Post receipt CDFs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_outcomes: Option<[u64; 3]>,
-    /// Rejected Post answers by rule class in the same retained cohort.
-    /// Order is GTX-crossing (-5022), other classified rule, and missing
-    /// rule. Only the first class may use the GTX/book-event structural
-    /// bound. Missing rules retain the venue-wide support.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_rejection_rules: Option<[u64; 3]>,
-    /// Empirical RTT on the write driver's clock-check channel. Used as a
-    /// structural answer-clock proxy before own Post evidence exists.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub order_channel_answers: Vec<ConfirmationLatencyPoint>,
-    #[serde(default, skip_serializing_if = "zero_latency_error")]
-    pub order_channel_answer_discretization: f64,
-}
-
-fn zero_latency_error(error: &f64) -> bool {
-    *error == 0.0
+    /// Post, Cancel and Amend: an upper bound, seconds from the cut, on
+    /// E[settlement time | settled after the last published point of
+    /// `answered`]. The mass past that point is the query rounds not
+    /// unrolled (within `discretization`); each further round adds one
+    /// request timeout with the channel's probability of no answer, so the
+    /// bound is the local delay's largest atom plus the expected round of
+    /// the remainder plus one timeout. None without a base law, or when no
+    /// round trip of the channel came within the timeout (no bound).
+    pub answered_tail_seconds: [Option<f64>; 3],
 }
 
 impl ConfirmationLatencyLaw {
@@ -717,12 +871,19 @@ impl ConfirmationLatencyLaw {
         Some(before.checked_sub(1).map_or(0.0, |index| points[index].point))
     }
 
+    fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
+        self.operations.iter().chain(&self.answered).chain(&self.direct_answered).chain(self.amend_terminated.as_ref())
+            .chain(self.cancel_gone.as_ref())
+            .chain(self.rejected.iter().flatten())
+    }
+
     /// The times at which the point answer laws of a Cancel and an Amend
     /// step, increasing: an order whose command is in flight stays exposed
     /// to one of them (#407 K6).
     pub fn in_flight_knots(&self) -> Vec<f64> {
-        let mut knots: Vec<f64> = self.operations[1].iter().chain(&self.operations[2])
-            .chain(&self.amend_terminated).map(|point| point.seconds).collect();
+        let mut knots: Vec<f64> = self.cancel_gone.iter().flatten().chain(&self.operations[2])
+            .chain(self.amend_terminated.iter().flatten()).chain(self.rejected[2].iter().flatten())
+            .map(|point| point.seconds).collect();
         knots.sort_unstable_by(f64::total_cmp);
         knots.dedup();
         knots
@@ -746,33 +907,51 @@ impl ConfirmationLatencyLaw {
         total
     }
 
-    /// E[P(accepted and confirmed within T of the cut)] over a random time
+    /// The rejection share of a new Post from the matured own Posts, a
+    /// point: the Core never gives up a sent command (it stays Unknown until
+    /// a query settles it, final design §11, §16.3), so every sent Post is
+    /// answered and ρ, the discounted share of rejections among them, is the
+    /// share of a new Post. None before the first answered Post.
+    pub fn post_rejection_interval(&self) -> Option<Interval> {
+        self.basis[0].rejection_share.filter(|share| (0.0..=1.0).contains(share)).map(Interval::point)
+    }
+
+    /// `rejected_point` over a random time, as `confirmed_point_over`.
+    pub fn rejected_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        self.rejected[Self::index(operation)].as_ref().map(|points| Self::point_cdf_over(points, reached))
+    }
+
+    /// What the point law of `operation` rests on.
+    pub fn basis(&self, operation: CommandOperation) -> &CommandLawBasis {
+        &self.basis[Self::index(operation)]
+    }
+
+    /// E[P(applied and answered within T of the cut)] over a random time
     /// T with P(T ≥ s) = `reached(s)` (#407 K2): the command's answer time
     /// integrated against the time of a review node on the law's own steps.
-    /// None when the operation has no retained evidence.
+    /// None when the operation has no base law.
     pub fn confirmed_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
         let points = &self.operations[Self::index(operation)];
         (!points.is_empty()).then(|| Self::point_cdf_over(points, reached))
     }
 
     /// `terminated_point` over a random time, as `confirmed_point_over`.
-    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> f64 {
-        Self::point_cdf_over(&self.amend_terminated, reached)
+    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        self.amend_terminated.as_ref().map(|points| Self::point_cdf_over(points, reached))
     }
 
     /// Every time at which a point CDF of this law steps, increasing: the
     /// nodes of an integral against it.
     pub fn step_seconds(&self) -> Vec<f64> {
-        let mut seconds: Vec<f64> = self.operations.iter().chain(std::iter::once(&self.amend_terminated))
-            .chain(&self.post_rejected_answers)
-            .flatten().map(|point| point.seconds).filter(|seconds| seconds.is_finite()).collect();
+        let mut seconds: Vec<f64> = self.laws().flatten().map(|point| point.seconds)
+            .filter(|seconds| seconds.is_finite()).collect();
         seconds.sort_by(f64::total_cmp);
         seconds.dedup();
         seconds
     }
 
-    /// Point P(accepted and confirmed within `seconds` of the cut) (#407
-    /// K2), O(log points). None without retained evidence of the operation.
+    /// Point P(applied and answered within `seconds` of the cut) (#407 K2),
+    /// O(log points). None without a base law of the operation.
     pub fn confirmed_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
         let points = &self.operations[Self::index(operation)];
         if points.is_empty() {
@@ -781,76 +960,63 @@ impl ConfirmationLatencyLaw {
         Self::point_cdf(points, seconds)
     }
 
-    /// Lower empirical CDF of definitive Post answers, including refusals.
-    /// Before own timed data, the same-channel RTT is a structural proxy.
-    pub fn post_answered_point(&self, seconds: f64) -> Option<f64> {
-        if let Some(rejected) = &self.post_rejected_answers {
-            // Both projections only lose mass between their own retained
-            // times, so either lower empirical CDF is valid.
-            let all = Self::point_cdf(&self.post_answers, seconds)?;
-            let split = Self::point_cdf(&self.operations[0], seconds)?
-                + Self::point_cdf(rejected, seconds)?;
-            return Some(all.max(split.min(1.0)));
-        }
-        if !self.post_answers.is_empty() {
-            return Self::point_cdf(&self.post_answers, seconds);
-        }
-        if !self.operations[0].is_empty() {
-            return self.confirmed_point(CommandOperation::Post, seconds);
-        }
-        if self.order_channel_answers.is_empty() {
+    /// Point P(the venue rejected the command and answered within
+    /// `seconds` of the cut) (#409 M4). None before the operation's first
+    /// answer; zero everywhere when no answer of it was a rejection.
+    pub fn rejected_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
+        Self::point_cdf(self.rejected[Self::index(operation)].as_ref()?, seconds)
+    }
+
+    /// Point P(the command is settled, whatever its outcome, within
+    /// `seconds` of the cut) (`answered`, #409 M4): published from the base
+    /// law before the operation's first answer. None without a base law.
+    pub fn answered_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
+        let points = &self.answered[Self::index(operation)];
+        if points.is_empty() {
             return None;
         }
-        Self::point_cdf(&self.order_channel_answers, seconds)
+        Self::point_cdf(points, seconds)
     }
 
-    /// Rejection frequency support in the retained decision cohort. Untimed
-    /// definitive outcomes count here, but abandoned commands can lie on
-    /// either side of the interval.
-    pub(super) fn post_rejection_interval(&self) -> Option<Interval> {
-        let [accepted, rejected, unresolved] = self.post_outcomes?;
-        let total = accepted.checked_add(rejected)?.checked_add(unresolved)?;
-        let rejected_or_unresolved = rejected.checked_add(unresolved)?;
-        (total > 0).then(|| Interval {
-            lower: rejected as f64 / total as f64,
-            upper: rejected_or_unresolved as f64 / total as f64,
-        })
+    /// Point P(a resting order has left the book within `seconds` of its
+    /// first Cancel's cut, refused Cancels sent again) (`cancel_gone`).
+    /// None before the first answered Cancel.
+    pub fn cancel_gone_point(&self, seconds: f64) -> Option<f64> {
+        Self::point_cdf(self.cancel_gone.as_ref()?, seconds)
     }
 
-    pub(super) fn post_rejected_point(&self, seconds: f64) -> Option<f64> {
-        Self::point_cdf(self.post_rejected_answers.as_deref()?, seconds)
-    }
-
-    pub(super) fn post_rejected_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        Some(Self::point_cdf_over(self.post_rejected_answers.as_deref()?, reached))
+    /// `cancel_gone_point` over a random time, as `confirmed_point_over`.
+    pub fn cancel_gone_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        self.cancel_gone.as_ref().map(|points| Self::point_cdf_over(points, reached))
     }
 
     /// Point P(the venue terminated an amendment and answered within
-    /// `seconds` of the cut) (#407 K2), zero when none was terminated.
+    /// `seconds` of the cut) (#407 K2). None before the first answered
+    /// amendment; zero everywhere when none was terminated.
     pub fn terminated_point(&self, seconds: f64) -> Option<f64> {
-        Self::point_cdf(&self.amend_terminated, seconds)
+        Self::point_cdf(self.amend_terminated.as_ref()?, seconds)
     }
 
     /// The largest number of retained points of one law: the work of a
     /// pass over a law.
     pub fn points(&self) -> usize {
-        self.operations.iter().chain(std::iter::once(&self.amend_terminated))
-            .chain(&self.post_rejected_answers).map(Vec::len).max().unwrap_or(0)
+        self.laws().map(Vec::len).max().unwrap_or(0)
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.post_outcomes.is_some() && (self.post_rejected_answers.is_none() || self.post_rejection_interval().is_none()) {
-            return Err("Post outcome cohort lacks its rejection clock or valid counts".into());
+        let share = |share: Option<f64>| share.is_none_or(|share| (0.0..=1.0).contains(&share));
+        if self.basis.iter().any(|basis| !(basis.hazard_ratio.is_finite() && basis.hazard_ratio > 0.0)
+            || !share(basis.rejection_share) || !share(basis.termination_share)
+            || basis.rejection_share.unwrap_or(0.0) + basis.termination_share.unwrap_or(0.0) > 1.0)
+        {
+            return Err("invalid command law basis".into());
         }
-        match (self.post_outcomes, self.post_rejection_rules) {
-            (Some([_, rejected, _]), Some([gtx, other, unclassified]))
-                if gtx.checked_add(other).and_then(|sum| sum.checked_add(unclassified)) == Some(rejected) => {}
-            (None, None) => {}
-            _ => return Err("Post rejection rule classes disagree with the outcome cohort".into()),
+        if (0..3).any(|operation| !self.basis[operation].outcome_share_known
+            && (!self.operations[operation].is_empty() || self.rejected[operation].is_some()))
+        {
+            return Err("command outcome law published without its shares".into());
         }
-        for points in self.operations.iter().chain([
-            &self.amend_terminated, &self.post_answers, &self.order_channel_answers,
-        ]).chain(&self.post_rejected_answers) {
+        for points in self.laws() {
             for point in points {
                 if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
                     return Err("confirmation latency point outside its support".into());
@@ -860,27 +1026,24 @@ impl ConfirmationLatencyLaw {
                 return Err("confirmation latency law is unsorted or not monotone".into());
             }
         }
-        if let Some([accepted, rejected, unresolved]) = self.post_outcomes {
-            let total = (accepted as u128 + rejected as u128 + unresolved as u128) as f64;
-            let last = |points: &[ConfirmationLatencyPoint]| points.last().map_or(0.0, |point| point.point);
-            let accepted_receipts = last(&self.operations[0]);
-            let rejected_receipts = last(self.post_rejected_answers.as_deref().unwrap_or_default());
-            let all_receipts = last(&self.post_answers);
-            let tolerance = super::reward::branch_mass_tolerance(2);
-            if accepted_receipts > accepted as f64 / total + tolerance
-                || rejected_receipts > rejected as f64 / total + tolerance
-                || (all_receipts - accepted_receipts - rejected_receipts).abs() > tolerance
-            {
-                return Err("Post receipt clocks disagree with the outcome cohort".into());
+        // The outcomes of one operation are disjoint answers of the same
+        // commands: their incidences sum to at most one at every time.
+        for operation in 0..3 {
+            let terminated = if operation == 2 { self.amend_terminated.as_deref() } else { None };
+            let laws = [Some(self.operations[operation].as_slice()), terminated, self.rejected[operation].as_deref()];
+            let ends: f64 = laws.iter().flatten().map(|points| points.last().map_or(0.0, |point| point.point)).sum();
+            if ends > 1.0 + f64::EPSILON * 4.0 {
+                return Err("command outcome incidences exceed one".into());
             }
         }
-        if self.discretization.iter().any(|error| !(0.0..=1.0).contains(error)) {
+        if self.request_timeout_seconds.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
+            return Err("command request timeout is not a positive time".into());
+        }
+        if self.discretization.iter().chain(&self.direct_discretization).any(|error| !(0.0..=1.0).contains(error)) {
             return Err("confirmation latency discretization outside the unit interval".into());
         }
-        if [self.post_answer_discretization, self.post_rejected_answer_discretization, self.order_channel_answer_discretization]
-            .iter().any(|error| !(0.0..=1.0).contains(error))
-        {
-            return Err("Post answer discretization outside the unit interval".into());
+        if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
+            return Err("command settlement tail is not a time".into());
         }
         Ok(())
     }
@@ -898,11 +1061,11 @@ impl ExecutionLaw {
             && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
     }
 
-    /// The laws that change only with own orders: the Post rejection share
-    /// (its counts) and the command answer laws.
+    /// The laws that change only with own orders: the command laws (their
+    /// shares are in `ConfirmationLatencyLaw::basis`) and the
+    /// fill-conditional price residual.
     pub fn same_command_parameters(&self, other: &Self) -> bool {
-        self.evidence.attempts == other.evidence.attempts
-            && self.evidence.rejections == other.evidence.rejections
+        self.fill_price_residual.ticks == other.fill_price_residual.ticks
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -913,6 +1076,7 @@ impl ExecutionLaw {
         if let Some(latency) = &self.confirmation_latency {
             latency.validate()?;
         }
+        self.fill_price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0
             || !self.evidence.touch_exposure_seconds.is_finite()

@@ -525,6 +525,10 @@ impl InventoryReview {
     /// at most min(P(rejected, receipt > t), P(review <= t)) mass. The row
     /// lower endpoints bound the latter CDF from above. Integrate the
     /// envelope over the merged knots without multiplying the marginals.
+    /// Past the last published receipt the outstanding rejections are the
+    /// settlement clock's unrolled remainder (#409 M4): their receipts come
+    /// at most `post_answer_tail_seconds` after the cut on average, so they
+    /// add at most their mass times that less the last receipt.
     pub(super) fn post_refusal_tail_seconds(
         clock: &super::fill::CommandClock<'_>, rows: &[LivePointRow], work: &mut dyn SolverWork,
     ) -> Result<f64> {
@@ -552,6 +556,11 @@ impl InventoryReview {
             bound = (bound + (duration * outstanding.min(review_mass)).next_up()).next_up();
             from = receipt.seconds;
             answered = receipt.point;
+        }
+        let outstanding = (rejection - answered).max(0.0);
+        if outstanding > 0.0 {
+            let tail = (clock.post_answer_tail_seconds()? - from).max(0.0);
+            bound = (bound + (outstanding * tail).next_up()).next_up();
         }
         if !bound.is_finite() {
             return Err("Unknown: Post rejection reservation tail is not finite".into());
@@ -4773,7 +4782,13 @@ fn truncated_cycle(
     let whole_rest = whole.iter().map(|lot| lot.rest_seconds.abs()).fold(0.0, f64::max);
     // A terminal flight's seconds, at most: to the Cancel law's last answer
     // step, and for a never-answered Cancel the Keep law's whole holding.
-    let rejection_last = rejected.last().map_or(0.0, |point| point.seconds);
+    // Past the last published receipt the settlement clock's unrolled
+    // remainder (within `rejected_discretization`) is received by the
+    // clock's tail bound on average (#409 M4): the horizon of that error.
+    let rejection_last = match rejected.last() {
+        Some(point) => point.seconds.max(clock.post_answer_tail_seconds()?),
+        None => 0.0,
+    };
     let order_seconds = (knots.last().copied().unwrap_or(0.0) + never * whole_rest)
         .max(rejection_last);
     // Each lot's |C|⁺ of the whole Keep law, for the never-answered share.

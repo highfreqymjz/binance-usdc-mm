@@ -126,6 +126,55 @@ pub struct Candidate {
     pub requests: u32,
 }
 
+/// The frozen side of one decision's fill forecast (final design §12): the
+/// order the forecast is about, the same forecast under the base law (the
+/// public laws without the private calibration: removal odds 1 and no
+/// fill-conditional price residual; the command laws have no other base
+/// law and are the same in both), the expected price change carried by the
+/// filled lots under each, and the scalars the label is measured against.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForecastLabel {
+    /// The resting order the forecast is about; None for a new Post, whose
+    /// identity is in the decision's plan.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub order_id: Option<u64>,
+    pub side: i8,
+    pub price_ticks: i64,
+    /// Q: the lots the forecast's order can fill.
+    pub lots: i64,
+    pub base: FillMoments,
+    /// E[Σ_k ΔM̃ · 1{lot k filled}] over the step, ticks × lots: under the
+    /// released law (with the private residual) and under the base law.
+    pub lot_change_ticks: f64,
+    pub base_lot_change_ticks: f64,
+    /// M̃ at the cut (`InventoryReview::point_reference_ticks`), ticks: the
+    /// coordinate of the price changes above.
+    pub reference_ticks: f64,
+    /// The signed Maker fee per filled lot the valuation charged, money.
+    pub fee_money_per_lot: f64,
+    /// The other side's order resting through the same step, when there is
+    /// one (final design §12: both sides' fills share one probability mass).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub other_side: Option<OtherSideForecast>,
+}
+
+/// The opposite side of a two-sided step: its point fill probability and
+/// fill lots, and the joint P(F_b > 0, F_a > 0) and E[F_bF_a]. A live row
+/// is one aggregate trade with one aggressor, which reaches at most one
+/// side, so both are zero on every row and in the step: the joint the
+/// valuation uses, frozen so its Fréchet bounds can be checked against the
+/// marginals and the realized fills.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherSideForecast {
+    pub order_id: u64,
+    pub probability: f64,
+    pub lots: f64,
+    pub joint_probability: f64,
+    pub joint_lots: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evaluated {
@@ -140,6 +189,10 @@ pub struct Evaluated {
     /// Fill forecast from the same command branches used to compute value.
     #[serde(deserialize_with = "Option::deserialize")]
     pub command_fill_forecast: Option<FillMoments>,
+    /// What the decision froze beside that forecast for its matured label
+    /// (final design §12, #409 M4).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub forecast_label: Option<ForecastLabel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -341,6 +394,11 @@ pub struct Decision {
     /// computation error (`AdvantageBound`); None without a command.
     #[serde(deserialize_with = "Option::deserialize")]
     pub advantage: Option<AdvantageBound>,
+    /// Set only by a revaluation of a frozen decision
+    /// (`State::revalue_decision`, #409 M4): [Q(baseline), Q(action)] at
+    /// its cut, money. Never recorded.
+    #[serde(skip)]
+    pub revaluation: Option<[f64; 2]>,
 }
 
 /// A live winner's action difference (R3 §11): its point advantage Â over
@@ -847,6 +905,7 @@ pub(crate) fn optimize_live_quotes(
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
     quote_legal: impl Fn(&Plan, u64) -> Result<()>,
+    revalue: Option<&CandidateKind>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns.checked_sub(inputs.now_ns).filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")?;
@@ -876,12 +935,14 @@ pub(crate) fn optimize_live_quotes(
             },
             value: None, score: Interval::point(0.0), elapsed_seconds, rows: 0,
             command_fill_forecast: None,
+            forecast_label: None,
         }],
         baseline: 0, choice: Choice::Baseline, desired_state: Some(working.clone()),
         review_ns, omissions: Vec::new(), horizon_seconds: horizon,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
         continuation_replacement_error_per_second: None, live_scan: None, advantage: None,
+        revaluation: None,
     };
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
@@ -910,7 +971,7 @@ pub(crate) fn optimize_live_quotes(
         if let super::snapshot::ContinuationApproximation::LocalReview { queue_law, .. } = &control.continuation.approximation {
             return score_live_candidates(
                 inputs, model, control, queue_law.as_deref(), review_ns, horizon, &working, &mut decision, &mut work,
-                &check_reachable, &quote_legal,
+                &check_reachable, &quote_legal, revalue,
             );
         }
         // Only a published SMDP policy values actions (#485). An exact settled
@@ -1036,8 +1097,11 @@ struct LiveScan<'a> {
     beliefs: Vec<(super::execution::QueueBelief, Option<i64>)>,
     /// The exact queue law of an order at a time after the cut, by (queue,
     /// side, seconds).
-    queues: std::cell::RefCell<std::collections::HashMap<(QueueRef, i8, u64), std::rc::Rc<kernel::QueueLaw>>>,
-    tails: std::cell::RefCell<std::collections::HashMap<(usize, QueueRef, i8, u64), std::rc::Rc<[[f64; 2]]>>>,
+    /// The key's last element: under the base law (`queue_under`).
+    queues: std::cell::RefCell<std::collections::HashMap<(QueueRef, i8, u64, bool), std::rc::Rc<kernel::QueueLaw>>>,
+    tails: std::cell::RefCell<std::collections::HashMap<(usize, QueueRef, i8, u64, bool), std::rc::Rc<[[f64; 2]]>>>,
+    /// The released private residual of the fill-conditional price change.
+    fill_residual: &'a super::model::FillPriceResidualLaw,
     /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
     reference_ticks: f64,
     capital: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
@@ -1063,7 +1127,15 @@ impl LiveScan<'_> {
     /// service of the event). A new order joins the back: its level is
     /// what is ahead of it.
     fn queue_at(&self, order: &ScanOrder, seconds: f64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<kernel::QueueLaw>> {
-        let key = (order.queue, order.side, seconds.to_bits());
+        self.queue_under(order, seconds, false, work)
+    }
+
+    /// `queue_at` under the released law, or under its base law (`base`):
+    /// the public removal rate at the uniform allocation, odds 1.
+    fn queue_under(
+        &self, order: &ScanOrder, seconds: f64, base: bool, work: &mut dyn SolverWork,
+    ) -> Result<std::rc::Rc<kernel::QueueLaw>> {
+        let key = (order.queue, order.side, seconds.to_bits(), base);
         if let Some(law) = self.queues.borrow().get(&key) {
             return Ok(std::rc::Rc::clone(law));
         }
@@ -1078,7 +1150,12 @@ impl LiveScan<'_> {
                 (belief.clone(), level.ok_or("Unknown: the level of a resting order is not covered")?)
             }
         };
-        let thinned = belief.thinned(|ahead| (-removal.ahead_rate(order.side, ahead, level) * seconds).exp());
+        let rate = |ahead: i64| if base {
+            removal.per_lot_second[usize::from(order.side < 0)]
+        } else {
+            removal.ahead_rate(order.side, ahead, level)
+        };
+        let thinned = belief.thinned(|ahead| (-rate(ahead) * seconds).exp());
         work.charge(thinned.atoms().len().saturating_mul(2).saturating_add(belief.atoms().len()))?;
         reserve_solver_items::<f64>(work, thinned.atoms().len().saturating_mul(4))?;
         let law = std::rc::Rc::new(kernel::QueueLaw::new(&thinned));
@@ -1094,12 +1171,19 @@ impl LiveScan<'_> {
     /// atoms of A_t (`kernel::ServicePmf::expected_tails`, #407 K1/K2).
     /// Shared by every action and quantity of the decision.
     fn tails(&self, measure: usize, order: &ScanOrder, seconds: f64, lots: i64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<[[f64; 2]]>> {
+        self.tails_under(measure, order, seconds, lots, false, work)
+    }
+
+    /// `tails` under the released law, or under its base law (`base`).
+    fn tails_under(
+        &self, measure: usize, order: &ScanOrder, seconds: f64, lots: i64, base: bool, work: &mut dyn SolverWork,
+    ) -> Result<std::rc::Rc<[[f64; 2]]>> {
         let lots = usize::try_from(lots).map_err(|_| "negative point service quantity")?;
-        let key = (measure, order.queue, order.side, seconds.to_bits());
+        let key = (measure, order.queue, order.side, seconds.to_bits(), base);
         if let Some(tails) = self.tails.borrow().get(&key).filter(|tails| tails.len() > lots) {
             return Ok(std::rc::Rc::clone(tails));
         }
-        let queue = self.queue_at(order, seconds, work)?;
+        let queue = self.queue_under(order, seconds, base, work)?;
         let (service, marks) = (self.review.service_pmf(measure)?, self.review.impact_pmf(measure)?);
         work.charge(lots.saturating_add(1).saturating_mul(service.work().saturating_mul(2))
             .saturating_add(queue.len().saturating_mul(2)))?;
@@ -1113,6 +1197,13 @@ impl LiveScan<'_> {
         let tails: std::rc::Rc<[[f64; 2]]> = tails.into();
         self.tails.borrow_mut().insert(key, std::rc::Rc::clone(&tails));
         Ok(tails)
+    }
+
+    /// The private residual of the price change given a fill of an order on
+    /// `side` (`model::FillPriceResidualLaw`), ticks; zero without matured
+    /// labels.
+    fn fill_residual_ticks(&self, side: i8) -> f64 {
+        self.fill_residual.of_side(side)
     }
 
     /// C_k = E[ΔM̃ · 1{S ≥ A_t + k}] of a trade row (#407 K4): I_k + k_row·T_k,
@@ -1296,7 +1387,8 @@ impl LiveScan<'_> {
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
         let later = self.remaining - row.elapsed_seconds;
-        let edge = s * u * (self.reference_ticks - price as f64) - self.fee_per_lot(price)?;
+        let edge = s * u * (self.reference_ticks + self.fill_residual_ticks(side) - price as f64)
+            - self.fee_per_lot(price)?;
         let step = |lots: i64, time: f64| -> Result<f64> {
             Ok(self.value(lots, time)? - self.value(lots - i64::from(side), time)?)
         };
@@ -1494,7 +1586,8 @@ impl LiveScan<'_> {
         let side = i64::from(filled.order.side);
         let tails = self.tails(channel, &filled.order, row.elapsed_seconds, filled.lots, work)?;
         let u = self.money_per_lot_tick;
-        let edge = f64::from(filled.order.side) * u * (self.reference_ticks - filled.order.price as f64)
+        let edge = f64::from(filled.order.side) * u * (self.reference_ticks
+            + self.fill_residual_ticks(filled.order.side) - filled.order.price as f64)
             - self.fee_per_lot(filled.order.price)?;
         work.charge((filled.lots.unsigned_abs() as usize + 1).saturating_mul(2))?;
         // Σ_k k P(K = k) E[ΔM̃ | K = k] = Σ_{k≥1} C_k.
@@ -1700,12 +1793,68 @@ impl LiveScan<'_> {
         Ok((totals, read, spread))
     }
 
+    /// The decision's first prediction (#407 K7/K8) and what its label is
+    /// measured against (final design §12): the same moments under the base
+    /// law, the price change the filled lots carry under each, M̃ at the
+    /// cut and the fee per lot the valuation charged. The label serves the
+    /// Learner only: where it cannot be formed (a law, the work budget or
+    /// the deadline) the decision stands and the reason is returned beside
+    /// the prediction.
+    fn forecast_with_label(
+        &self, order_id: Option<u64>, other: Option<(u64, ScanOrder, i64)>, action: &ScanAction, target_lots: i64,
+        work: &mut dyn SolverWork,
+    ) -> Result<(FillMoments, std::result::Result<Option<ForecastLabel>, String>)> {
+        let (forecast, lot_change_ticks) = self.forecast_under(action, target_lots, false, work)?;
+        let label = self.forecast_label(order_id, other, action, target_lots, lot_change_ticks, work);
+        Ok((forecast, label.map_err(|reason| reason.to_string())))
+    }
+
+    fn forecast_label(
+        &self, order_id: Option<u64>, other: Option<(u64, ScanOrder, i64)>, action: &ScanAction, target_lots: i64,
+        lot_change_ticks: f64, work: &mut dyn SolverWork,
+    ) -> Result<Option<ForecastLabel>> {
+        let Some((order, _)) = action.target else { return Ok(None) };
+        let (base, base_lot_change_ticks) = self.forecast_under(action, target_lots, true, work)?;
+        let other_side = match other.filter(|(_, other, _)| other.side == -order.side) {
+            Some((other_id, other, lots)) => {
+                let (moments, _) = self.forecast_under(&ScanAction {
+                    target: Some((other, Life::Resting)), lots: lots..=lots, alternate: None, concurrent: None,
+                    requests: 0.0,
+                }, lots, false, work)?;
+                // One aggressor per row reaches one side only: the step's
+                // joint is zero.
+                Some(OtherSideForecast {
+                    order_id: other_id, probability: moments.probability.lower, lots: moments.lots.lower,
+                    joint_probability: 0.0, joint_lots: 0.0,
+                })
+            }
+            None => None,
+        };
+        Ok(Some(ForecastLabel {
+            order_id,
+            side: order.side,
+            price_ticks: order.price,
+            lots: target_lots,
+            base,
+            lot_change_ticks,
+            base_lot_change_ticks,
+            reference_ticks: self.reference_ticks,
+            fee_money_per_lot: self.fee_per_lot(order.price)?,
+            other_side,
+        }))
+    }
+
     /// The point fill moments of the action's target order (both
     /// generations of an Amend) through the live step, from the same rows,
-    /// command laws and tails that valued it: the decision's first
-    /// prediction (#407 K7/K8).
-    fn forecast(&self, action: &ScanAction, target_lots: i64, work: &mut dyn SolverWork) -> Result<FillMoments> {
+    /// command laws and tails that valued it, under the released law or
+    /// under its base law (`base`: removal odds 1 and no private
+    /// fill-conditional price residual), with E[Σ_k ΔM̃·1{lot k filled}]:
+    /// Σ_k C_k (`reached_change`) plus the residual per filled lot.
+    fn forecast_under(
+        &self, action: &ScanAction, target_lots: i64, base: bool, work: &mut dyn SolverWork,
+    ) -> Result<(FillMoments, f64)> {
         let mut moments = super::fill::TailMoments::default();
+        let mut change = 0.0;
         for (index, row) in self.rows.iter().enumerate() {
             let (Some(aggressor), Some(channel)) = (row.aggressor, row.measure) else { continue };
             let generations = action.target.map(|(order, life)| (order, life, target_lots)).into_iter()
@@ -1717,11 +1866,14 @@ impl LiveScan<'_> {
                     continue;
                 }
                 let weight = row.probability * self.standing(life, index)?.live;
-                let tails = self.tails(channel, &order, row.elapsed_seconds, quantity, work)?;
+                let tails = self.tails_under(channel, &order, row.elapsed_seconds, quantity, base, work)?;
+                let residual = if base { 0.0 } else { self.fill_residual_ticks(order.side) };
                 moments.add(weight, (1..=quantity as usize).map(|k| tails[k][0]));
+                change += weight * (1..=quantity as usize)
+                    .map(|k| Self::reached_change(row.carried_ticks, tails[k]) + residual * tails[k][0]).sum::<f64>();
             }
         }
-        Ok(moments.finish())
+        Ok((moments.finish(), change))
     }
 }
 
@@ -1847,6 +1999,7 @@ fn score_live_candidates(
     work: &mut dyn SolverWork,
     check_reachable: &dyn Fn(&DesiredState) -> Result<()>,
     quote_legal: &dyn Fn(&Plan, u64) -> Result<()>,
+    revalue: Option<&CandidateKind>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let continuation = control.active_continuation();
@@ -1982,6 +2135,7 @@ fn score_live_candidates(
         decision.evaluated.push(Evaluated {
             candidate, value: None, score: Interval::point(0.0), elapsed_seconds: Interval::point(horizon), rows: 0,
             command_fill_forecast: None,
+            forecast_label: None,
         });
         decision.desired_state = Some(desired);
         return Ok(());
@@ -2017,6 +2171,7 @@ fn score_live_candidates(
         values: strip,
         clock,
         nodes,
+        fill_residual: &model.execution.fill_price_residual,
         refusal_tail: Default::default(),
         contract: inputs.contract,
         touch: inputs.touch.clone(),
@@ -2070,8 +2225,56 @@ fn score_live_candidates(
     let keep_spread = *keep_spread.first().ok_or("live baseline lacks a value")?;
     decision.evaluated[0].candidate.label = if orders.is_empty() { "wait".into() } else { "keep".into() };
     decision.evaluated[0].elapsed_seconds = Interval::point(expected_seconds);
-    decision.evaluated[0].command_fill_forecast = orders.first()
-        .map(|(order, _)| scan.forecast(&baseline, order.remaining_lots, work)).transpose()?;
+    if let Some((order, _)) = orders.first() {
+        let other = orders.get(1).map(|(other, scan)| (other.order_id, *scan, other.remaining_lots));
+        let other = other.filter(|(_, other, _)| other.side == -order.side);
+        let (forecast, label) = scan.forecast_with_label(Some(order.order_id), other, &baseline, order.remaining_lots, work)?;
+        decision.evaluated[0].command_fill_forecast = Some(forecast);
+        decision.evaluated[0].forecast_label = label.unwrap_or_else(|reason| {
+            decision.omissions.push(("forecast-label".into(), reason));
+            None
+        });
+    }
+    // A revaluation (#409 M4, final design §12/§17): the baseline and the
+    // one action a frozen decision chose, on the same rows and laws as
+    // above, built exactly as the scan below builds that action.
+    if let Some(kind) = revalue {
+        let held = |order_id: u64| orders.iter().find(|(order, _)| order.order_id == order_id)
+            .ok_or_else(|| -> String { "Unknown: the revalued order does not rest at the cut".into() });
+        let action = match *kind {
+            CandidateKind::Keep => None,
+            CandidateKind::Cancel { order_id } => {
+                let (order, scan_order) = held(order_id)?;
+                Some(ScanAction {
+                    target: Some((*scan_order, Life::Cancelling)), lots: order.remaining_lots..=order.remaining_lots,
+                    alternate: None, concurrent: other_than(order_id), requests: 1.0,
+                })
+            }
+            CandidateKind::Post { side, price_ticks, lots } => Some(ScanAction {
+                target: Some((ScanOrder { side, price: price_ticks, queue: entry_queue(side, price_ticks)? }, Life::Posted)),
+                lots: lots..=lots, alternate: None,
+                concurrent: orders.first().map(|(order, scan)| (*scan, order.remaining_lots)), requests: 1.0,
+            }),
+            CandidateKind::Amend { order_id, price_ticks, total_lots } => {
+                let (order, scan_order) = held(order_id)?;
+                let remaining = total_lots - order.filled_lots;
+                Some(ScanAction {
+                    target: Some((
+                        ScanOrder { side: order.side, price: price_ticks, queue: entry_queue(order.side, price_ticks)? },
+                        Life::Amended,
+                    )),
+                    lots: remaining..=remaining, alternate: Some((*scan_order, order.remaining_lots)),
+                    concurrent: other_than(order_id), requests: 1.0,
+                })
+            }
+        };
+        let chosen = match action {
+            Some(action) => *scan.values(&action, work)?.0.first().ok_or("revalued action lacks a value")?,
+            None => keep_q,
+        };
+        decision.revaluation = Some([keep_q, chosen]);
+        return Ok(());
+    }
     let mut coverage = LiveScanCoverage { quantities_valued: 1, ..LiveScanCoverage::default() };
     // The ordering error of two action values (#407 K5/K6). Both read V
     // with weight one at the same row and successor time, so the error of
@@ -2397,26 +2600,38 @@ fn score_live_candidates(
         }
         return Ok(());
     };
-    // The winner's first prediction, from the law that valued it.
+    // The winner's first prediction, from the law that valued it, with
+    // the resting order on the other side of the step.
+    let other_order = |order_id: u64, side: i8| orders.iter()
+        .find(|(order, _)| order.order_id != order_id && order.side == -side)
+        .map(|(order, scan)| (order.order_id, *scan, order.remaining_lots));
+    let side_of = |order_id: u64| orders.iter().find(|(order, _)| order.order_id == order_id).map_or(0, |(order, _)| order.side);
     let forecast = match command {
         LiveCommand::Cancel { order_id } => orders.iter().find(|(order, _)| order.order_id == order_id)
-            .map(|(order, scan_order)| scan.forecast(&ScanAction {
+            .map(|(order, scan_order)| scan.forecast_with_label(Some(order_id), other_order(order_id, side_of(order_id)), &ScanAction {
                 target: Some((*scan_order, Life::Cancelling)), lots: order.remaining_lots..=order.remaining_lots,
                 alternate: None, concurrent: None, requests: 1.0,
             }, order.remaining_lots, work)).transpose()?,
-        LiveCommand::Post { side, price, lots: quote_lots } => Some(scan.forecast(&ScanAction {
+        LiveCommand::Post { side, price, lots: quote_lots } => Some(scan.forecast_with_label(None, other_order(0, side), &ScanAction {
             target: Some((ScanOrder { side, price, queue: entry_queue(side, price)? }, Life::Posted)),
             lots: quote_lots..=quote_lots, alternate: None, concurrent: None, requests: 1.0,
         }, quote_lots, work)?),
         LiveCommand::Amend { order_id, price, total_lots } => orders.iter().find(|(order, _)| order.order_id == order_id)
-            .map(|(order, scan_order)| -> Result<FillMoments> {
+            .map(|(order, scan_order)| -> Result<(FillMoments, std::result::Result<Option<ForecastLabel>, String>)> {
                 let remaining = total_lots - order.filled_lots;
-                scan.forecast(&ScanAction {
+                scan.forecast_with_label(Some(order_id), other_order(order_id, side_of(order_id)), &ScanAction {
                     target: Some((ScanOrder { side: order.side, price, queue: entry_queue(order.side, price)? }, Life::Amended)),
                     lots: remaining..=remaining, alternate: Some((*scan_order, order.remaining_lots)),
                     concurrent: None, requests: 1.0,
                 }, remaining, work)
             }).transpose()?,
+    };
+    let (forecast, forecast_label) = match forecast {
+        Some((forecast, label)) => (Some(forecast), label.unwrap_or_else(|reason| {
+            decision.omissions.push(("forecast-label".into(), reason));
+            None
+        })),
+        None => (None, None),
     };
     eprintln!("live scoring: {} advantage {:.6} over {} (Q {keep_q:.6}), {} prices valued, {} bounded, {} uncovered, {} quantities, {omitted} omitted, review {review_ms:.2} ms, total {elapsed_ms:.2} ms",
         candidate.label, advantage, decision.evaluated[0].candidate.label, coverage.prices_valued, coverage.prices_bounded,
@@ -2430,6 +2645,7 @@ fn score_live_candidates(
         elapsed_seconds: Interval::point(expected_seconds),
         rows: scan.rows.len(),
         command_fill_forecast: forecast,
+        forecast_label,
     });
     decision.desired_state = Some(desired);
     Ok(())
