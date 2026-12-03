@@ -43,7 +43,7 @@
 //!   retained WAL, or started empty at the head.
 use super::{
     background::{self, BackgroundStatus, Kind, Need, Shortage},
-    learner::{self, Awaits, CommandReconciliation, ControlSolver, ExecutionInputs, LearnerState, Publication},
+    learner::{Awaits, CommandReconciliation, ControlSolver, ExecutionInputs, LearnerState, Publication},
     public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
@@ -781,10 +781,6 @@ enum Reference {
     /// Applicable, and half of what it covers has passed: its successor is
     /// solved now so that it installs before this one ends.
     RenewalDue,
-    /// Applicable, but the displayed touch left the price domain in which
-    /// it values own orders: the published policy evaluated on the current
-    /// domain (a transport) is what serves again, not a new policy.
-    OutOfPriceDomain,
     /// None installed, or the installed one does not apply here: outside
     /// its validity, or the current facts (Funding window or rate, funded
     /// inventory lattice) left the domain it priced.
@@ -796,15 +792,12 @@ impl Reference {
         match self {
             Self::Serving => "serving",
             Self::RenewalDue => "renewal_due",
-            Self::OutOfPriceDomain => "out_of_price_domain",
             Self::Unserved => "unserved",
         }
     }
 
     fn of(control: &ControlSnapshot, state: &State) -> Self {
-        if !learner::prices_touch(control, state) {
-            Self::OutOfPriceDomain
-        } else if control.renewal_due(state.clock_ns) {
+        if control.renewal_due(state.clock_ns) {
             Self::RenewalDue
         } else {
             Self::Serving
@@ -844,7 +837,7 @@ struct Solved {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceStatus {
     /// What the reference in force can serve at the last judged cut:
-    /// `serving`, `renewal_due`, `out_of_price_domain` or `unserved`.
+    /// `serving`, `renewal_due` or `unserved`.
     pub state: Option<String>,
     /// Why no installed control applies, while none does.
     pub unserved_reason: Option<String>,
@@ -1615,7 +1608,6 @@ impl Driver {
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
                         Reference::Serving => None,
                         Reference::RenewalDue => Some("renewal"),
-                        Reference::OutOfPriceDomain => Some("price_domain"),
                         Reference::Unserved => Some("unserved"),
                     }).flatten()),
             };
