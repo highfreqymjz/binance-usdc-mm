@@ -37,19 +37,21 @@ impl Restart {
     }
 
     /// Requests a restart of `connection`; true only for the first request.
+    /// Everything the requester did before the request (a stream worker's
+    /// queued records) is visible to whoever then sees it (`latest`).
     pub fn request(&self, connection: u32) -> bool {
         let wanted = u64::from(connection) + 1;
-        self.0.fetch_max(wanted, Ordering::Relaxed) < wanted
+        self.0.fetch_max(wanted, Ordering::AcqRel) < wanted
     }
     /// Whether a restart of `connection` has been requested. Requests for
     /// earlier connections never match a later one.
     pub fn requested(&self, connection: u32) -> bool {
-        self.0.load(Ordering::Relaxed) > u64::from(connection)
+        self.0.load(Ordering::Acquire) > u64::from(connection)
     }
     /// The latest connection named by any request.
     pub fn latest(&self) -> Option<u32> {
         self.0
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
             .checked_sub(1)
             .and_then(|c| u32::try_from(c).ok())
     }
