@@ -8368,6 +8368,27 @@ fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
     }
     Ok(payload)
 }
+/// An event together with its journal payload as JSON text, both formed off
+/// the event thread. Only events whose wire form does not depend on the
+/// state they are applied to can be encoded ahead: the payload is then
+/// exactly what `wire` would form at the commit.
+pub struct Encoded {
+    event: Event,
+    payload: Box<serde_json::value::RawValue>,
+}
+impl Encoded {
+    /// `Event::ServiceResponse { id, raw }`. `wire` leaves this event as
+    /// serde writes it (it only rewrites evidence frames).
+    pub fn service_response(id: u64, raw: String) -> Result<Self> {
+        let event = Event::ServiceResponse { id, raw };
+        let payload = serde_json::value::to_raw_value(&event).map_err(|e| e.to_string())?;
+        Ok(Self { event, payload })
+    }
+    /// Bytes of the payload inside its journal record.
+    pub fn payload_bytes(&self) -> usize {
+        self.payload.get().len()
+    }
+}
 /// Inverse of `wire`, given the state the event was applied to.
 fn unwire(state: Option<&State>, mut payload: serde_json::Value) -> Result<Event> {
     if frame_ref(&payload).is_some() {
@@ -9482,6 +9503,13 @@ impl Engine {
     pub fn apply(&mut self, event: Event) -> Result<u64> {
         self.apply_from(event, None)
     }
+    /// `apply` of an event whose journal payload was encoded off the event
+    /// thread (`Encoded`). The same checks, state transition, journal class
+    /// and durability as `apply`; the record holds the same payload.
+    pub fn apply_encoded(&mut self, encoded: Encoded) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        self.commit_payload(encoded.event, None, CommitMode::Standard, Some(encoded.payload))
+    }
     fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         self.check_wal_risk_headroom()?;
         self.commit_from(event, assessed, CommitMode::Standard)
@@ -9586,7 +9614,18 @@ impl Engine {
         self.verify_publication_cuts((next - 1, durable_hash), missing)
     }
 
-    fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+        self.commit_payload(event, assessed, mode, None)
+    }
+    /// `encoded` is the event's wire payload as JSON text when it was
+    /// produced off the event thread (`Encoded`); otherwise it is formed here.
+    fn commit_payload(
+        &mut self,
+        mut event: Event,
+        assessed: Option<&Arc<State>>,
+        mode: CommitMode,
+        encoded: Option<Box<serde_json::value::RawValue>>,
+    ) -> Result<u64> {
         // Phase times of a slow commit (event thread budget diagnostics).
         let started = std::time::Instant::now();
         let mut phases = [std::time::Duration::ZERO; 6];
@@ -9630,6 +9669,18 @@ impl Engine {
         next.apply_inner(&event)?;
         lap(2);
         let class = self.journal_class(&event);
+        if let Some(payload) = encoded {
+            if !matches!(mode, CommitMode::Standard) {
+                return Err("encoded payload outside the standard commit".into());
+            }
+            lap(3);
+            let sequence = if self.deferrable(&event) {
+                self.journal.append_deferred(&payload, class)?
+            } else {
+                self.journal.append_class(&payload, class)?
+            };
+            return self.committed(event, next, sequence, started, phases, mark, &["encoded"]);
+        }
         let payload = wire(Some(&self.state), &event)?;
         lap(3);
         let sequence = match mode {
@@ -9651,6 +9702,27 @@ impl Engine {
                 self.journal.append_deferred(&payload, class)?
             }
             CommitMode::Standard => self.journal.append_class(&payload, class)?,
+        };
+        let head: Vec<&str> = payload.as_object().map(|map| map.keys().take(3).map(String::as_str).collect()).unwrap_or_default();
+        self.committed(event, next, sequence, started, phases, mark, &head)
+    }
+    /// The record joined the chain at `sequence`: the state it produced
+    /// becomes current and the observer sees the commit.
+    #[allow(clippy::too_many_arguments)]
+    fn committed(
+        &mut self,
+        event: Event,
+        mut next: State,
+        sequence: u64,
+        started: std::time::Instant,
+        mut phases: [std::time::Duration; 6],
+        mut mark: std::time::Instant,
+        head: &[&str],
+    ) -> Result<u64> {
+        let mut lap = |slot: usize| {
+            let now = std::time::Instant::now();
+            phases[slot] = now - mark;
+            mark = now;
         };
         if matches!(&event, Event::Reconciliation(_)) {
             next.bind_operating_boundary(sequence, self.journal.head().1);
@@ -9677,7 +9749,6 @@ impl Engine {
         lap(5);
         if started.elapsed() >= std::time::Duration::from_millis(200) {
             let ms = |slot: usize| phases[slot].as_secs_f64() * 1e3;
-            let head: Vec<&String> = payload.as_object().map(|map| map.keys().take(3).collect()).unwrap_or_default();
             eprintln!("slow commit {:.0} ms ({head:?}): checks {:.0} clone {:.0} apply {:.0} wire {:.0} append {:.0} swap {:.0}",
                 started.elapsed().as_secs_f64() * 1e3, ms(0), ms(1), ms(2), ms(3), ms(4), ms(5));
         }

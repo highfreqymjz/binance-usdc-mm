@@ -182,7 +182,7 @@ impl FundingPager {
         }
 
         next.pages += 1;
-        next.evidence_hashes.push(hash(&response.body));
+        next.evidence_hashes.push(response.body_sha256());
         if rows.len() < 1000 || last_time.is_some_and(|time| time >= self.before_ms) {
             next.complete = true;
         } else {
@@ -439,7 +439,7 @@ impl Pager {
             return Err("history pagination made no progress".into());
         }
         next.pages += 1;
-        next.evidence_hashes.push(hash(&response.body));
+        next.evidence_hashes.push(response.body_sha256());
         *self = next;
         Ok(out)
     }
@@ -458,6 +458,7 @@ mod funding_tests {
             body: body.as_bytes().to_vec(),
             retry_after_seconds: None,
             counters: BTreeMap::new(),
+            derived: None,
         }
     }
 

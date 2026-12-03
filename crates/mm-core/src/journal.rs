@@ -1597,16 +1597,24 @@ impl Journal {
 
     fn stage_record<T: Serialize + 'static>(&mut self, event: &T, class: Class, allow_rotation: bool) -> Result<u64> {
         // The record is the JSON value of the event. A payload that already
-        // is one (the Core's wire form) is encoded as it is, not copied.
-        let converted;
-        let payload = match (event as &dyn std::any::Any).downcast_ref::<serde_json::Value>() {
-            Some(value) => value,
-            None => {
-                converted = serde_json::to_value(event).map_err(err)?;
-                &converted
-            }
+        // is one (the Core's wire form) is encoded as it is, not copied. One
+        // already encoded as JSON text (`engine::Encoded`, produced off the
+        // event thread) is placed in the record as it is: only the chain
+        // position is encoded here.
+        let any = event as &dyn std::any::Any;
+        let bytes = if let Some(encoded) = any.downcast_ref::<Box<serde_json::value::RawValue>>() {
+            encode(self.next, self.hash, encoded)?
+        } else {
+            let converted;
+            let payload = match any.downcast_ref::<serde_json::Value>() {
+                Some(value) => value,
+                None => {
+                    converted = serde_json::to_value(event).map_err(err)?;
+                    &converted
+                }
+            };
+            encode(self.next, self.hash, payload)?
         };
-        let bytes = encode(self.next, self.hash, payload)?;
         let hash = Sha256::digest(&bytes).into();
         self.stage_frame(&bytes, hash, class, allow_rotation)
     }

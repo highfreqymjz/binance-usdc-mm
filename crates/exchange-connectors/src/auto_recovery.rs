@@ -903,21 +903,29 @@ impl Recovery {
                         .and_then(|hours| hours.checked_mul(3_600_000)).ok_or("invalid adjusted Funding interval")
                 }).transpose()?;
                 if matching.next().is_some() { return Err("duplicate Funding adjustment for bound symbol".into()); }
-                self.hashes.push(crate::hash(&info.body));
+                self.hashes.push(info.body_sha256());
                 let mut at = 0;
                 if self.read_rules {
                     let r = answered(&self.proof, at)?;
                     let now = io.now_ns()?.max(engine.state().clock_ns);
-                    let rules_started = std::time::Instant::now();
-                    let mut rules_parsed_ms = 0u128;
+                    // The reply (the whole market's rules, 1–2 MB) was
+                    // parsed, checked against the binding and hashed by the
+                    // worker that read it (Tokyo: done here, this step held
+                    // the event thread 1.2–1.5 s). Here: the comparisons
+                    // with the budget, the scheduler, the order bound and
+                    // the clock, and the commit of the observation.
                     let validated: Result<()> = (|| {
-                        let limits = crate::binance_request_load::parse_limits(&r.body)?;
-                        rules_parsed_ms = rules_started.elapsed().as_millis();
+                        let rules = r
+                            .derived
+                            .as_ref()
+                            .and_then(|derived| derived.rules.as_ref())
+                            .ok_or("exchangeInfo reply without its derived rules")?;
+                        let limits = rules.limits.as_ref().map_err(Clone::clone)?;
                         crate::binance_request_load::validate_budget(
-                            &limits,
+                            limits,
                             &engine.state().requests,
                         )?;
-                        let pools = crate::binance_request_load::pools_from_limits(&limits)?;
+                        let pools = crate::binance_request_load::pools_from_limits(limits)?;
                         let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
                         crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
@@ -938,23 +946,15 @@ impl Recovery {
                         if valid_until <= now {
                             return Err("exchangeInfo expired during recovery reads".into());
                         }
-                        session.official_at_with_validity(
+                        session.official_rules_at(
                             engine,
-                            "/fapi/v1/exchangeInfo",
-                            &r.body,
+                            rules,
+                            r.body_sha256(),
                             now,
-                            None,
-                            None,
                             Some(valid_until),
                         )?;
                         Ok(())
                     })();
-                    // The whole-market rules reply is handled on the event
-                    // thread (Tokyo: this step took 1.2–1.5 s); say where.
-                    if rules_started.elapsed().as_millis() >= 100 {
-                        eprintln!("exchangeInfo step: {} bytes, limits parsed at {} ms, applied at {} ms",
-                            r.body.len(), rules_parsed_ms, rules_started.elapsed().as_millis());
-                    }
                     if let Err(reason) = validated {
                         engine.apply(Event::AuthorityUnavailable {
                             endpoint: "/fapi/v1/exchangeInfo".into(),
@@ -963,7 +963,7 @@ impl Recovery {
                         })?;
                         return Err(EXCHANGE_FACTS_UNAVAILABLE.into());
                     }
-                    self.hashes.push(crate::hash(&r.body));
+                    self.hashes.push(r.body_sha256());
                     at += 1;
                 }
                 let account = answered(&self.proof, at)?;
@@ -986,7 +986,7 @@ impl Recovery {
                         schedule,
                         crate::fees::binance_commission(binding, &r.body)?,
                     )?;
-                    self.hashes.push(crate::hash(&r.body));
+                    self.hashes.push(r.body_sha256());
                 }
                 self.stage = Stage::AccountBefore;
             }
@@ -1019,7 +1019,7 @@ impl Recovery {
                         Ok(response) => {
                             self.active_orders =
                                 crate::reconcile::open_orders(binding, &response.body)?;
-                            self.hashes.push(crate::hash(&response.body));
+                            self.hashes.push(response.body_sha256());
                             self.open_orders_read = true;
                         }
                         Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
@@ -1044,11 +1044,11 @@ impl Recovery {
                     match io.query(engine, binding, Query::OpenAlgoOrders, None) {
                         Ok(response) => {
                             let open = crate::reconcile::open_algo_orders(binding, &response.body)?;
-                            self.hashes.push(crate::hash(&response.body));
+                            self.hashes.push(response.body_sha256());
                             engine.apply(Event::AlgoOrdersObserved {
                                 open,
                                 now_ns: io.now_ns()?,
-                                evidence_hash: crate::hash(&response.body),
+                                evidence_hash: response.body_sha256(),
                             })?;
                             self.algo_orders_read = true;
                         }
@@ -1072,7 +1072,7 @@ impl Recovery {
                                         .into(),
                                 );
                             }
-                            self.hashes.push(crate::hash(&response.body));
+                            self.hashes.push(response.body_sha256());
                             self.brackets_read = true;
                         }
                         Err(reason) if reason == crate::service::READ_PENDING => return Ok(()),
@@ -1268,7 +1268,7 @@ impl Recovery {
                 self.account_after = Some(answered(&self.after, 0)?.clone());
                 self.positions_after = Some(answered(&self.after, 1)?.clone());
                 let mark = answered(&self.after, 2)?;
-                self.hashes.push(crate::hash(&mark.body));
+                self.hashes.push(mark.body_sha256());
                 self.mark = Some(decode_mark(binding, &mark.body)?);
                 self.stage = Stage::Commit;
             }
@@ -1700,17 +1700,17 @@ impl Refresh {
                 self.positions = Some(answered(&self.answers, 1)?.clone());
                 let response = answered(&self.answers, 2)?;
                 self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
-                self.hashes.push(crate::hash(&response.body));
+                self.hashes.push(response.body_sha256());
                 let r = answered(&self.answers, 3)?;
-                self.hashes.push(crate::hash(&r.body));
+                self.hashes.push(r.body_sha256());
                 self.mark = Some(decode_mark(binding, &r.body)?);
                 let r = answered(&self.answers, 4)?;
                 let open = crate::reconcile::open_algo_orders(binding, &r.body)?;
-                self.hashes.push(crate::hash(&r.body));
+                self.hashes.push(r.body_sha256());
                 engine.apply(Event::AlgoOrdersObserved {
                     open,
                     now_ns: now,
-                    evidence_hash: crate::hash(&r.body),
+                    evidence_hash: r.body_sha256(),
                 })?;
                 self.stage = RefreshStage::Commit;
             }

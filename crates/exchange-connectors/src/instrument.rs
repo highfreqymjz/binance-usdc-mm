@@ -1,15 +1,38 @@
 //! Discovery verifies supplied exact contract rules; account margin/fee rules
 //! are deliberately not inferred from public instrument metadata.
 use crate::{Result, execution::Binding};
-/// `validate`, and the kernel's `maximum_orders` (concurrent nonterminal
-/// orders) within the venue's per-symbol open-order limit (Binance
-/// MAX_NUM_ORDERS is none). Recovery runs this at every start.
-pub fn validate_orders(binding: &Binding, raw: &[u8], maximum_orders: usize) -> Result<()> {
-    validate(binding, raw)?;
-    let c = &binding.contract;
-    let spec =
-        crate::protocol::metadata::compile(raw, &c.identity.instrument, c.identity.rules_version)?;
-    if let Some(limit) = spec.max_num_orders
+use mm_core::request_budget::Limit;
+use serde_json::Value;
+use std::collections::BTreeMap;
+/// What the request budget and the bound contract take from one
+/// `/fapi/v1/exchangeInfo` reply (the whole market's rules, 1–2 MB): formed
+/// from one parse by the worker that read it (`rest::Response::derive`).
+/// Nothing here depends on kernel state; the event thread compares these
+/// with the budget, the order bound and the clock.
+#[derive(Debug, Clone)]
+pub struct OfficialRules {
+    /// `rateLimits` (`binance_request_load::parse_limits`).
+    pub limits: Result<BTreeMap<String, Limit>>,
+    /// `validate` against the binding: the symbol's MAX_NUM_ORDERS.
+    pub max_num_orders: Result<Option<u64>>,
+}
+pub fn official_rules(binding: &Binding, parsed: &Result<Value>) -> OfficialRules {
+    match parsed {
+        Ok(root) => OfficialRules {
+            limits: crate::binance_request_load::parse_limits(root),
+            max_num_orders: validate(binding, root),
+        },
+        Err(reason) => OfficialRules {
+            limits: Err(format!("invalid exchangeInfo rateLimits: {reason}")),
+            max_num_orders: Err(reason.clone()),
+        },
+    }
+}
+/// The kernel's `maximum_orders` (concurrent nonterminal orders) within the
+/// venue's per-symbol open-order limit (Binance MAX_NUM_ORDERS; none when
+/// the filter is absent). Recovery checks this at every rules read.
+pub fn check_orders(max_num_orders: Option<u64>, maximum_orders: usize) -> Result<()> {
+    if let Some(limit) = max_num_orders
         && u64::try_from(maximum_orders).map_or(true, |n| n > limit)
     {
         return Err(format!(
@@ -18,7 +41,9 @@ pub fn validate_orders(binding: &Binding, raw: &[u8], maximum_orders: usize) -> 
     }
     Ok(())
 }
-pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
+/// The parsed exchangeInfo reply against the bound contract; the symbol's
+/// MAX_NUM_ORDERS when they agree.
+pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {
     binding.validate()?;
     let c = &binding.contract;
     let spec =
@@ -65,5 +90,5 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
     if spec.percent_price != c.price_band {
         return Err("Binance PERCENT_PRICE differs from the bound price band".into());
     }
-    Ok(())
+    Ok(spec.max_num_orders)
 }
