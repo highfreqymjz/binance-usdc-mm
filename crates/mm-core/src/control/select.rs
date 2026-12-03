@@ -337,25 +337,21 @@ pub struct Decision {
     /// Coverage of the live price × quantity scan (#407 K7).
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_scan: Option<LiveScanCoverage>,
-    /// The winner's advantage and the errors of its ordering
-    /// (`RankingEvidence`); None without a command.
+    /// The winner's advantage over the baseline and the bound on its
+    /// computation error (`AdvantageBound`); None without a command.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub ranking: Option<RankingEvidence>,
+    pub advantage: Option<AdvantageBound>,
 }
 
-/// The ordering evidence of a live winner (R3 §8): its advantage over the
-/// baseline, the numerical error of that difference (computing the declared
-/// model: it exceeds it, or the winner would not be one) and its ranking
-/// error (the model's compression and approximations). A winner whose
-/// advantage is within the two together is traded on its point estimate
-/// with its ranking not proven.
+/// A live winner's action difference (R3 §11): its point advantage Â over
+/// the baseline and ε, the bound on every computation error of that
+/// difference (R3 §7: integration, tail truncation, interpolation, the
+/// solve and the model's representation). It was chosen because Â − ε > 0.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RankingEvidence {
+pub struct AdvantageBound {
     pub advantage: f64,
-    pub numerical_error: f64,
-    pub ranking_error: f64,
-    pub ranking_unproven: bool,
+    pub error: f64,
 }
 impl Decision {
     pub fn candidate_count(&self) -> usize {
@@ -885,7 +881,7 @@ pub(crate) fn optimize_live_quotes(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
-        continuation_replacement_error_per_second: None, live_scan: None, ranking: None,
+        continuation_replacement_error_per_second: None, live_scan: None, advantage: None,
     };
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
@@ -2085,35 +2081,32 @@ fn score_live_candidates(
     // expected count, the action's expected fills (now and later, and two
     // per joint fill of a two-sided pair), times D, the bound on the error
     // of one difference over the inventories either can reach
-    // (`PointValueStrip::step_error`), split as R3 §8 asks (the error of
-    // computing the declared model apart from the model's compression):
-    // - numerical: D_num · (reads of the action + reads of the baseline),
-    //   the long-run solve's forward error and the rounding of the scores.
-    //   An advantage inside it is numerically indistinguishable from the
-    //   baseline: it orders nothing and is recorded;
-    // - ranking: D_rank · (the same reads), the calendar's cells and
-    //   truncation, the transient after a boundary, the band and the
-    //   chord, plus once the command laws' discretization d: each command
-    //   share a row reads is within it (`ConfirmationLatencyLaw::
-    //   discretization`), so an action value moves by at most 2d times its
-    //   branch spread (`LiveScan::values`). It does not hold an order back:
-    //   the winner is traded on its point estimate, and one inside it is
-    //   published as `ranking_unproven` (`Decision::ranking`).
+    // (`PointValueStrip::step_error`: every bounded computation error of
+    // one difference, the calendar's cells and truncation, the transient
+    // after a boundary, the band, the chord, the long-run solve's forward
+    // error and the rounding), plus once the command laws' discretization
+    // d: each command share a row reads is within it (`ConfirmationLatency
+    // Law::discretization`), so an action value moves by at most 2d times
+    // its branch spread (`LiveScan::values`). Together they are ε, the
+    // action difference's budget (R3 §7, §11): an advantage Â with
+    // Â − ε ≤ 0 cannot be signed. It orders nothing and is recorded as
+    // `numerical_unresolved`, not as no positive edge.
     let discretization = scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max));
-    let pair_error = |lots: i64, reads: f64, spread: f64| -> (f64, f64) {
+    let pair_error = |lots: i64, reads: f64, spread: f64| -> f64 {
         let reach = lots.saturating_add(resting_lots);
-        let (numerical, ranking) = scan.values.step_error(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach));
-        (numerical * (reads + keep_read), ranking * (reads + keep_read) + 2.0 * discretization * (spread + keep_spread))
+        scan.values.step_error(inputs.inventory_lots.saturating_sub(reach)..=inputs.inventory_lots.saturating_add(reach))
+            * (reads + keep_read)
+            + 2.0 * discretization * (spread + keep_spread)
     };
     let mut unresolved = 0usize;
-    let mut positives: Vec<(f64, LiveCommand, f64, f64)> = Vec::new();
+    let mut positives: Vec<(f64, LiveCommand, f64)> = Vec::new();
     let mut best_q = keep_q;
     let mut slowest = std::time::Duration::ZERO;
     // Value one action over its quantity range within the deadline. A
     // false return stops the scan: the deadline or the work budget ended it.
     let mut value_action = |action: ScanAction, command: &dyn Fn(i64) -> Option<LiveCommand>,
                             label: &str, decision: &mut Decision, coverage: &mut LiveScanCoverage,
-                            positives: &mut Vec<(f64, LiveCommand, f64, f64)>, best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
+                            positives: &mut Vec<(f64, LiveCommand, f64)>, best_q: &mut f64, work: &mut dyn SolverWork| -> Result<bool> {
         if work.time_left().is_some_and(|left| left <= slowest) {
             coverage.prices_uncovered += 1;
             return Ok(false);
@@ -2146,17 +2139,17 @@ fn score_live_candidates(
                     // The advantage at the least favourable end of the
                     // unresolved refusals' support (its reservation cost,
                     // the infimum over the support), then judged against
-                    // the numerical error only (R3 §8).
+                    // the action difference's error ε (R3 §11).
                     let reserve = scan.refusal_reserve(&action, target_lots, refusal_seconds)?;
                     let advantage = q - keep_q - reserve;
                     *best_q = best_q.max((keep_q + advantage).next_down());
                     if advantage > 0.0 {
-                        let (numerical, ranking) = pair_error(target_lots + others, reads, spread);
-                        if advantage <= numerical {
+                        let error = pair_error(target_lots + others, reads, spread);
+                        if advantage <= error {
                             unresolved += 1;
                         } else {
-                            reserve_solver_items::<(f64, LiveCommand, f64, f64)>(work, 1)?;
-                            positives.push((advantage, command, numerical, ranking));
+                            reserve_solver_items::<(f64, LiveCommand, f64)>(work, 1)?;
+                            positives.push((advantage, command, error));
                         }
                     }
                 }
@@ -2330,7 +2323,7 @@ fn score_live_candidates(
     positives.sort_by(|a, b| b.0.total_cmp(&a.0));
     let command_id = inputs.next_command_id;
     let mut chosen = None;
-    for (advantage, command, numerical, ranking) in positives {
+    for (advantage, command, error) in positives {
         let candidate = match command {
             LiveCommand::Cancel { order_id } => {
                 let key = orders.iter().find(|(order, _)| order.order_id == order_id)
@@ -2372,10 +2365,7 @@ fn score_live_candidates(
         match legal {
             Ok(desired) => {
                 chosen = Some((advantage, command, candidate, desired));
-                decision.ranking = Some(RankingEvidence {
-                    advantage, numerical_error: numerical, ranking_error: ranking,
-                    ranking_unproven: advantage <= numerical + ranking,
-                });
+                decision.advantage = Some(AdvantageBound { advantage, error });
                 break;
             }
             Err(reason) => decision.omissions.push((label, reason)),
@@ -2388,22 +2378,9 @@ fn score_live_candidates(
             coverage.cross_class_skipped, coverage.quantities_valued, share * 100.0)));
     }
     if unresolved > 0 {
-        let (numerical, ranking) = scan.values.step_error(inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1));
-        decision.omissions.push(("value-error".into(), format!(
-            "{unresolved} positive advantages (less unresolved reservation costs) within the numerical error (D_num {numerical:.3e}, D_rank {ranking:.3e} per adjacent value difference next to the inventory, {keep_read:.3e} differences read by the baseline): numerically indistinguishable, order nothing")));
-    }
-    // How often the winner's ordering is not proven by the ranking error
-    // (it is traded on its point estimate), for the solve's log; the
-    // background solve reads the same evidence to renew or improve.
-    static WINNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static UNPROVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(evidence) = &decision.ranking {
-        let winners = WINNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let unproven = UNPROVEN.fetch_add(u64::from(evidence.ranking_unproven), std::sync::atomic::Ordering::Relaxed)
-            + u64::from(evidence.ranking_unproven);
-        eprintln!("live ranking: advantage {:.3e}, numerical error {:.3e}, ranking error {:.3e}{}; {unproven} of {winners} winners traded with the ranking unproven",
-            evidence.advantage, evidence.numerical_error, evidence.ranking_error,
-            if evidence.ranking_unproven { ", ranking_unproven" } else { "" });
+        let error = scan.values.step_error(inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1));
+        decision.omissions.push(("numerical_unresolved".into(), format!(
+            "{unresolved} positive advantages (less unresolved reservation costs) within their computation error ε (D {error:.3e} per adjacent value difference next to the inventory, {keep_read:.3e} differences read by the baseline, the command laws' discretization {discretization:.3e}): Â − ε ≤ 0, order nothing")));
     }
     let omitted = decision.omissions.len();
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);

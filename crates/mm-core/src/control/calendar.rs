@@ -508,7 +508,8 @@ fn quote_value(
         for k in 0..width {
             value += inputs.holding[target(k)?] * cut.holding[k];
         }
-        error += cut.error.money + inputs.capital_weight.abs() * cut.error.capital_seconds
+        error += cut.error.money + inputs.request_weight.abs() * cut.error.requests
+            + inputs.capital_weight.abs() * cut.error.capital_seconds
             + holding_bound * cut.error.seconds + value_range * cut.error.mass;
     } else {
         // Before the first node only the Post has happened.

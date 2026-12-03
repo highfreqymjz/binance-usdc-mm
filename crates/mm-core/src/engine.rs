@@ -3262,8 +3262,9 @@ impl State {
         };
         // Near a boundary the calendar the values need is solved once on its
         // first nodes (the doubling grid, or the source's), with no
-        // refinement: its cells and truncation are ranking errors (R3 §8),
-        // published and holding no order back. It is requested inside the
+        // refinement: its cells and truncation are published in the values'
+        // errors, inside the action difference's budget (R3 §7, §11), so
+        // an advantage within them orders nothing. It is requested inside the
         // evaluation, before the scan and the materialization, so a
         // refinement there would take their time (the lead's condition: only
         // after the scan, the materialization and the evaluation, with time
