@@ -1129,7 +1129,9 @@ pub struct SolvePlan {
 pub(crate) struct ValueWindows<'a> {
     pub resolution: f64,
     pub running: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
-    pub calendar: std::cell::RefCell<&'a mut dyn FnMut(&mut dyn SolverWork) -> Result<()>>,
+    /// Requests the calendar by the deadline of the stage it is needed in
+    /// (the stage's values are computed after it).
+    pub calendar: std::cell::RefCell<&'a mut dyn FnMut(Option<std::time::Instant>, &mut dyn SolverWork) -> Result<()>>,
     pub calendar_ready: std::cell::Cell<bool>,
 }
 
@@ -2016,7 +2018,7 @@ impl InventoryPolicy {
             };
             if let Some(reason) = &near && !value_windows.calendar_ready.get() {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
-                (value_windows.calendar.borrow_mut())(work)?;
+                (value_windows.calendar.borrow_mut())(deadline, work)?;
                 value_windows.calendar_ready.set(true);
                 for at in 0..count {
                     let Some(quote) = policy.states[at].reference_action.clone() else { continue };
