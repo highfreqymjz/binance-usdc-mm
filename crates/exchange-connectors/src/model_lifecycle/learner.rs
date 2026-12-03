@@ -2098,6 +2098,11 @@ struct OperatingWindows {
     maker_notional_atoms: i128,
     quadratic_variation: f64,
     last_mark: Option<i64>,
+    /// Some event of the current window saw the Official Mark older than
+    /// the price-band gate's maximum Mark age: the window's quadratic
+    /// variation may miss Mark changes and does not estimate its risk rate.
+    #[serde(default)]
+    mark_uncovered: bool,
     capital_seconds: f64,
     last_clock_ns: Option<u64>,
     completed: Vec<CompletedWindow>,
@@ -2120,9 +2125,13 @@ struct CompletedWindow {
     risk_rate: f64,
     request_rate: f64,
     capital_mean: f64,
+    /// The window booked the authorization's minimum Maker fills: its
+    /// profit and Maker rates, which need fill samples, stand as evidence.
     sufficient: bool,
     /// The normalising signal scale √(v + ε) and the saturation of each
-    /// multiplier after this window, in `CONSTRAINTS` order.
+    /// multiplier after this window, in `CONSTRAINTS` order. A zero scale
+    /// marks a multiplier this window did not update: its violation was not
+    /// observed.
     signal_scale: [f64; 3],
     saturated: [bool; 3],
 }
@@ -2143,6 +2152,10 @@ impl OperatingWindows {
         let decimals = after.config.contract.money_decimals;
         let wealth = after.ledger.trading_wealth(mark.price_atoms, decimals)?;
         let now_ns = after.clock_ns;
+        // The Mark's age at this event, judged by the price-band gate.
+        let stale = after.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
+            .zip(now_ns.checked_sub(mark.receive_ns))
+            .is_none_or(|(maximum, age)| age > maximum);
         if let Some(last) = self.last_clock_ns
             && now_ns > last
         {
@@ -2196,6 +2209,7 @@ impl OperatingWindows {
             Event::Fill { trade, .. } => count_maker(trade.id)?,
             _ => {}
         }
+        self.mark_uncovered |= stale;
         let Some(start) = self.window_start_ns else {
             self.window_start_ns = Some(now_ns);
             self.start_wealth = Some(wealth);
@@ -2203,6 +2217,7 @@ impl OperatingWindows {
             self.attempted_requests = 0;
             self.maker_notional_atoms = 0;
             self.quadratic_variation = 0.0;
+            self.mark_uncovered = stale;
             self.capital_seconds = 0.0;
             return Ok(());
         };
@@ -2217,56 +2232,60 @@ impl OperatingWindows {
         let risk_rate = self.quadratic_variation / seconds;
         let request_rate = self.attempted_requests as f64 / seconds;
         let capital_mean = self.capital_seconds / seconds;
+        // Profit and Maker rates need fill samples; the constraint
+        // violations do not.
         let sufficient = fills >= authorization.minimum_window_fills;
+        // Each multiplier moves on every completed window that observes its
+        // own violation: the request count and the margin held are exact in
+        // every window; the quadratic variation estimates the risk rate
+        // when the Official Mark stayed fresh through the window.
+        let observed = [!self.mark_uncovered, true, true];
+        // Violations e (positive: the constraint is violated).
+        let violations = [
+            risk_rate - authorization.running_risk_rate_limit,
+            request_rate - authorization.request_rate_limit,
+            capital_mean - authorization.capital_limit,
+        ];
+        let steps = [
+            authorization.risk_multiplier_step,
+            authorization.request_multiplier_step,
+            authorization.capital_multiplier_step,
+        ];
+        let caps = [
+            authorization.risk_multiplier_cap,
+            authorization.request_multiplier_cap,
+            authorization.capital_multiplier_cap,
+        ];
+        let mut values = [
+            constraints.running_risk,
+            constraints.resources[REQUESTS],
+            constraints.resources[CAPITAL_SECONDS],
+        ];
         let mut signal_scale = [0.0f64; 3];
-        let mut saturated = [false; 3];
-        if sufficient {
-            // Violations e (positive: the constraint is violated).
-            let violations = [
-                risk_rate - authorization.running_risk_rate_limit,
-                request_rate - authorization.request_rate_limit,
-                capital_mean - authorization.capital_limit,
-            ];
-            let steps = [
-                authorization.risk_multiplier_step,
-                authorization.request_multiplier_step,
-                authorization.capital_multiplier_step,
-            ];
-            let caps = [
-                authorization.risk_multiplier_cap,
-                authorization.request_multiplier_cap,
-                authorization.capital_multiplier_cap,
-            ];
-            let previous = self.completed.iter().rfind(|window| window.sufficient);
+        for k in (0..3).filter(|&k| observed[k]) {
+            // The signal variance decays over the time since this
+            // multiplier's previous update.
+            let previous = self.completed.iter().rfind(|window| window.signal_scale[k] > 0.0);
             let weight = previous.map_or(1.0, |window| {
                 let elapsed_seconds = now_ns.saturating_sub(window.end_ns) as f64 / 1e9;
                 -(-elapsed_seconds / authorization.evidence_window_seconds).exp_m1()
             });
-            for (second_moment, violation) in self.signal_variance.iter_mut().zip(violations) {
-                *second_moment = (1.0 - weight) * *second_moment + weight * violation.powi(2);
+            self.signal_variance[k] = (1.0 - weight) * self.signal_variance[k] + weight * violations[k].powi(2);
+            let scale = (self.signal_variance[k] + authorization.signal_noise_floor).sqrt();
+            signal_scale[k] = scale;
+            let step = (steps[k] * violations[k] / scale)
+                .clamp(-authorization.maximum_multiplier_step, authorization.maximum_multiplier_step);
+            values[k] = (values[k] + step).clamp(0.0, caps[k]);
+            if values[k] >= caps[k] && violations[k] > 0.0 {
+                self.saturated_violations[k] = self.saturated_violations[k].saturating_add(1);
+            } else {
+                self.saturated_violations[k] = 0;
             }
-            let mut values = [
-                constraints.running_risk,
-                constraints.resources[REQUESTS],
-                constraints.resources[CAPITAL_SECONDS],
-            ];
-            for k in 0..3 {
-                let scale = (self.signal_variance[k] + authorization.signal_noise_floor).sqrt();
-                signal_scale[k] = scale;
-                let step = (steps[k] * violations[k] / scale)
-                    .clamp(-authorization.maximum_multiplier_step, authorization.maximum_multiplier_step);
-                values[k] = (values[k] + step).clamp(0.0, caps[k]);
-                saturated[k] = values[k] >= caps[k];
-                if saturated[k] && violations[k] > 0.0 {
-                    self.saturated_violations[k] = self.saturated_violations[k].saturating_add(1);
-                } else {
-                    self.saturated_violations[k] = 0;
-                }
-            }
-            constraints.running_risk = values[0];
-            constraints.resources[REQUESTS] = values[1];
-            constraints.resources[CAPITAL_SECONDS] = values[2];
         }
+        let saturated: [bool; 3] = std::array::from_fn(|k| values[k] >= caps[k]);
+        constraints.running_risk = values[0];
+        constraints.resources[REQUESTS] = values[1];
+        constraints.resources[CAPITAL_SECONDS] = values[2];
         self.completed.push(CompletedWindow {
             start_ns: start,
             end_ns: now_ns,
@@ -2289,6 +2308,7 @@ impl OperatingWindows {
         self.attempted_requests = 0;
         self.maker_notional_atoms = 0;
         self.quadratic_variation = 0.0;
+        self.mark_uncovered = stale;
         self.capital_seconds = 0.0;
         Ok(())
     }
