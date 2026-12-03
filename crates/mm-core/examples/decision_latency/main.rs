@@ -16,7 +16,7 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=N]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=2]
 //!
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
@@ -28,8 +28,9 @@
 //! forecast as the cold-start prior; `paired`: instead, every settlement
 //! up to T has a local prediction of ±0.01 % around the forecast from 30
 //! paired samples (an assumption: no live source yet); `renewals=N`: N
-//! more solves after the first, each from the reference the last one
-//! published, as the Learner renews it. The clock proof
+//! more solves after the cold start, each from the reference the last one
+//! published, as the Learner renews it (default 2: the standard scenario is
+//! a cold start and two renewals; the decisions read the last). The clock proof
 //! lasts the Trader's 300 s check
 //! interval plus admission and timeout. Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
@@ -381,7 +382,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     // `renewals=N`: the Learner's renewals, each solve from the reference the
     // last one published (its policy, choices and stage measures), at the
     // same cut.
-    let renewals: usize = std::env::args().find_map(|word| word.strip_prefix("renewals=").and_then(|n| n.parse().ok())).unwrap_or(0);
+    let renewals: usize = std::env::args().find_map(|word| word.strip_prefix("renewals=").and_then(|n| n.parse().ok())).unwrap_or(2);
     for renewal in 1..=renewals {
         let solve_started = std::time::Instant::now();
         let (next, next_values) = state.solve_inventory_reference(
