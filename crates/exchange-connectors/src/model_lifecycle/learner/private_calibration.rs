@@ -267,32 +267,61 @@ impl OutcomeShares {
 
 // ---------------------------------------------------------------- clocks
 
-/// The local delays from a decision cut to its durable send attempt, kept
-/// at the resolution their own sample size can resolve, not as a list.
+/// A delay law kept at the resolution its own sample can resolve, not as a
+/// list: the local delays from a decision cut to its durable send attempt,
+/// the order-entry channel's round trips, and each operation's own settled
+/// commands (#409 M4: sufficient statistics, no unbounded sample store).
 ///
-/// With ε(n) = sqrt(ln(2/f64::EPSILON)/(2n)) (the uniform
-/// Dvoretzky–Kiefer–Wolfowitz band whose miss probability is below binary64
-/// precision), adjacent atoms are merged while each merged atom holds at
-/// most ε(n)/2 of the mass, so the CDF is within ε(n)/2 of the empirical
-/// one (a deterministic gap, published in the command law's
-/// discretization) and the store holds O(√n) atoms. It enters the command
-/// law only through the base law, whose weight falls as own commands
-/// mature (`CommandCalibration`), so its gap does too.
+/// With n the effective sample size (Σw)²/Σw² (n for equal weights) and
+/// ε(n) = sqrt(ln(2/f64::EPSILON)/(2n)) (the uniform Dvoretzky–Kiefer–Wolfowitz
+/// band whose miss probability is below binary64 precision), adjacent atoms
+/// are merged while each merged atom holds at most ε(n)/2 of the weight, so
+/// the CDF is within ε(n)/2 of the empirical one (a deterministic gap,
+/// published in the command law's discretization, `gap`) and the store
+/// holds O(√n) atoms. A forgetting rate discounts every weight by
+/// ρ = exp(−η Δt) between insertions, as `Information` does (final design
+/// §12): the current η on the elapsed time, not recomputed over history.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClockSketch {
     /// (seconds, weight) in increasing seconds; a merged atom sits at its
     /// weighted mean.
     atoms: Vec<(f64, f64)>,
+    /// Σw and Σw² of the inserted samples, discounted.
     total: f64,
+    square: f64,
+    /// Samples inserted, undiscounted.
+    count: u64,
 }
 
 impl ClockSketch {
-    fn band(total: f64) -> f64 {
-        if !(total >= 1.0) {
+    fn band(effective: f64) -> f64 {
+        if !(effective >= 1.0) {
             return 1.0;
         }
-        ((2.0 / f64::EPSILON).ln() / (2.0 * total)).sqrt().min(1.0)
+        ((2.0 / f64::EPSILON).ln() / (2.0 * effective)).sqrt().min(1.0)
+    }
+
+    fn effective(&self) -> f64 {
+        if self.square > 0.0 { self.total * self.total / self.square } else { 0.0 }
+    }
+
+    /// sup |CDF of the atoms − empirical CDF of the samples|, as a share of
+    /// the total weight; zero when nothing was merged away.
+    fn gap(&self) -> f64 {
+        if self.is_empty() { 0.0 } else { Self::band(self.effective()) / 2.0 }
+    }
+
+    /// Every weight times `rho` (∈ (0, 1]).
+    fn discount(&mut self, rho: f64) {
+        if !(rho > 0.0 && rho < 1.0) {
+            return;
+        }
+        for atom in &mut self.atoms {
+            atom.1 *= rho;
+        }
+        self.total *= rho;
+        self.square *= rho * rho;
     }
 
     fn insert(&mut self, seconds: f64) {
@@ -302,7 +331,9 @@ impl ClockSketch {
         let at = self.atoms.partition_point(|atom| atom.0 <= seconds);
         self.atoms.insert(at, (seconds, 1.0));
         self.total += 1.0;
-        let limit = Self::band(self.total) * self.total / 2.0;
+        self.square += 1.0;
+        self.count = self.count.saturating_add(1);
+        let limit = Self::band(self.effective()) * self.total / 2.0;
         // One merge pass: each neighbour pair whose mass stays within the
         // resolution becomes one atom.
         let mut merged: Vec<(f64, f64)> = Vec::with_capacity(self.atoms.len());
@@ -322,54 +353,52 @@ impl ClockSketch {
     fn is_empty(&self) -> bool {
         self.atoms.is_empty()
     }
-}
-
-/// The observed round trips of the order-entry channel, every sample kept
-/// in increasing order (one per clock check: a few hundred a day).
-#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChannelClock {
-    seconds: Vec<f64>,
-}
-
-impl ChannelClock {
-    fn insert(&mut self, seconds: f64) {
-        if seconds.is_finite() && seconds >= 0.0 {
-            let at = self.seconds.partition_point(|sample| *sample <= seconds);
-            self.seconds.insert(at, seconds);
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.seconds.is_empty()
-    }
-
-    fn len(&self) -> u64 {
-        self.seconds.len() as u64
-    }
 
     /// The predictive survival of the next draw, S₀(t) = (1 + #{x > t})/(m + 1):
     /// for exchangeable draws the next exceeds the j-th smallest of m with
     /// probability (m − j + 1)/(m + 1) exactly, whatever their law (the mass
     /// 1/(m + 1) beyond every sample is that rule, not a smoothing term).
+    /// Read on the atoms, within `gap` of the count over the samples.
     fn survival(&self, seconds: f64) -> f64 {
-        let beyond = self.seconds.len() - self.seconds.partition_point(|sample| *sample <= seconds);
-        (1.0 + beyond as f64) / (self.seconds.len() as f64 + 1.0)
+        let beyond: f64 = self.atoms[self.atoms.partition_point(|atom| atom.0 <= seconds)..]
+            .iter().map(|atom| atom.1).sum();
+        (1.0 + beyond) / (self.total + 1.0)
     }
 }
 
-/// One matured decision command of an operation: when it matured, the
-/// Seconds from its decision cut to the observed end of follow-up, and
-/// whether an answer proved the outcome by then. A direct answer has its
-/// own time within the request timeout.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// An operation's matured decision commands: the settlement times of the
+/// answered ones, the direct-answer times, and the weight of all matured
+/// ones (an unanswered one, which the Core's construction does not produce
+/// for a sent command, would leave its weight unresolved in R), each
+/// discounted at the operation's answer-clock η.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OwnAnswer {
-    at_ns: u64,
-    resolved: f64,
-    answered: bool,
-    #[serde(deserialize_with = "Option::deserialize")]
-    direct: Option<f64>,
+struct OwnClock {
+    resolved: ClockSketch,
+    direct: ClockSketch,
+    matured: f64,
+    count: u64,
+    timed: u64,
+    latest_ns: u64,
+}
+
+impl OwnClock {
+    fn insert(&mut self, at_ns: u64, forgetting_per_second: f64, resolved: Option<f64>, direct: Option<f64>) {
+        let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
+        let rho = if self.count == 0 { 1.0 } else { (-forgetting_per_second * elapsed).exp() };
+        self.resolved.discount(rho);
+        self.direct.discount(rho);
+        self.matured = self.matured * rho + 1.0;
+        self.latest_ns = self.latest_ns.max(at_ns);
+        self.count = self.count.saturating_add(1);
+        if let Some(seconds) = resolved {
+            self.resolved.insert(seconds);
+        }
+        if let Some(seconds) = direct {
+            self.direct.insert(seconds);
+            self.timed = self.timed.saturating_add(1);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- commands
@@ -450,11 +479,13 @@ pub(super) struct CommandCalibration {
     /// one categorical law over amended, terminated the order (0) and
     /// rejected (1).
     post_rejection: Information,
-    /// Matured Posts the Core gave up without a definitive answer
-    /// (Abandoned) over all matured Posts: their outcome is not observed, so
-    /// the rejection share of a new Post is an interval while it is
-    /// positive (`ConfirmationLatencyLaw::post_rejection_interval`).
-    post_unresolved: Information,
+    /// Sent Posts the Core gave up without a definitive answer. The Core
+    /// gives up only commands never sent (Waiting, Prepared): a sent one is
+    /// carried as Unknown until a query settles it (final design §11,
+    /// §16.3), so the answered Posts are every sent Post and their share is
+    /// the share of a new Post. One such record would break that, and the
+    /// rejection share is then Unknown (its outcome is not observed).
+    posts_unanswered_after_attempt: u64,
     cancel_rejection: Information,
     amend_outcomes: OutcomeShares,
     /// The answered Posts and amendments the shares have consumed, each
@@ -463,7 +494,9 @@ pub(super) struct CommandCalibration {
     /// statistics' `CommandOutcomes` are recounted from the Core at each
     /// formation and so cannot tell what the shares already hold.
     consumed: CommandOutcomes,
-    channel: ChannelClock,
+    /// The observed round trips of the order-entry channel (one per clock
+    /// check), undiscounted.
+    channel: ClockSketch,
     /// The request timeout of the order-entry client (the clock checks run
     /// on the same client and state it with each round trip,
     /// `AccountingTimePolicy::timeout_ms`): an answer comes within it or not
@@ -471,8 +504,8 @@ pub(super) struct CommandCalibration {
     #[serde(deserialize_with = "Option::deserialize")]
     request_timeout_ns: Option<u64>,
     local: ClockSketch,
-    /// Post, Cancel, Amend: every matured decision command.
-    own: [Vec<OwnAnswer>; 3],
+    /// Post, Cancel, Amend: the matured decision commands.
+    own: [OwnClock; 3],
     /// Cancels the venue refused with the order left in the book (status
     /// Rejected), and Cancels the Core gave up (Abandoned): the evidence
     /// against `ShareSource::StructuralNoCancelRefusal`.
@@ -667,11 +700,11 @@ impl CommandCalibration {
     }
 
     pub(super) fn timed(&self, operation: usize) -> u64 {
-        self.own[operation].iter().filter(|answer| answer.direct.is_some()).count() as u64
+        self.own[operation].timed
     }
 
     fn source(&self, operation: usize) -> CommandLawSource {
-        match (self.channel.is_empty() || self.request_timeout_ns.is_none(), self.own[operation].is_empty()) {
+        match (self.channel.is_empty() || self.request_timeout_ns.is_none(), self.own[operation].count == 0) {
             (true, _) => CommandLawSource::Missing,
             (false, true) => CommandLawSource::ChannelResponseClock,
             (false, false) => CommandLawSource::CalibratedChannelResponseClock,
@@ -740,8 +773,8 @@ impl CommandCalibration {
             .filter(|_| answer)
             .unwrap_or(at_ns);
         let Some(follow_up) = follow_up_ns.checked_sub(attempted).map(seconds) else { return };
-        if operation == 0 {
-            bernoulli(&mut self.post_unresolved, at_ns, !answer);
+        if operation == 0 && !answer {
+            self.posts_unanswered_after_attempt = self.posts_unanswered_after_attempt.saturating_add(1);
         }
         if operation == 1 && answer {
             bernoulli(&mut self.cancel_rejection, at_ns, record["status"].as_str() == Some("Rejected"));
@@ -763,12 +796,10 @@ impl CommandCalibration {
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
         let local_seconds = seconds(local_ns);
-        self.own[operation].push(OwnAnswer {
-            at_ns,
-            resolved: local_seconds + follow_up,
-            answered: answer,
-            direct: direct.map(|delay| local_seconds + delay),
-        });
+        let forgetting = self.hazard[operation].forgetting_per_second();
+        self.own[operation].insert(
+            at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.map(|delay| local_seconds + delay),
+        );
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
         if self.channel.is_empty() {
             self.hazard_forward[operation].without_base = self.hazard_forward[operation].without_base.saturating_add(1);
@@ -790,13 +821,13 @@ impl CommandCalibration {
     /// with `CommandOutcomes`, which the caller holds.
     pub(super) fn inputs(&self) -> [u64; 5] {
         [
-            self.own[0].len() as u64, self.own[1].len() as u64, self.own[2].len() as u64,
-            self.channel.len(), self.local.total as u64,
+            self.own[0].count, self.own[1].count, self.own[2].count,
+            self.channel.count, self.local.count,
         ]
     }
 
     pub(super) fn own_samples(&self, operation: usize) -> u64 {
-        self.own[operation].len() as u64
+        self.own[operation].count
     }
 
     /// The rejection share and, for an amendment, the termination share
@@ -806,7 +837,7 @@ impl CommandCalibration {
     fn shares(&self, operation: usize) -> (Option<f64>, Option<f64>) {
         let known = |share: &Information| share.estimate((0.0, 0.0)).map(|value| value.clamp(0.0, 1.0));
         let (rejection, termination) = match operation {
-            0 => (known(&self.post_rejection), Some(0.0)),
+            0 => (known(&self.post_rejection).filter(|_| self.posts_unanswered_after_attempt == 0), Some(0.0)),
             1 => (known(&self.cancel_rejection).or(self.structural_no_cancel_refusal().then_some(0.0)), Some(0.0)),
             _ => match self.amend_outcomes.shares() {
                 Some([termination, rejection]) => (Some(rejection), Some(termination)),
@@ -861,12 +892,8 @@ impl CommandCalibration {
         }
         let ratio = Self::ratio(&self.hazard[operation]);
         let own = &self.own[operation];
-        let forgetting = self.hazard[operation].forgetting_per_second();
-        let latest = own.iter().map(|answer| answer.at_ns).max().unwrap_or(0);
-        let weight = |answer: &OwnAnswer| (-forgetting * latest.saturating_sub(answer.at_ns) as f64 / 1e9).exp();
-        let own_weight: f64 = own.iter().map(weight).sum();
-        let base_weight = 1.0 / (1.0 + own_weight);
-        let levels = ((self.channel.seconds.len() + own.len()) as f64).sqrt().ceil().max(1.0);
+        let base_weight = 1.0 / (1.0 + own.matured);
+        let levels = (self.channel.count.saturating_add(own.count) as f64).sqrt().ceil().max(1.0);
         let step = 1.0 / levels;
         let local: Vec<(f64, f64)> = if self.local.is_empty() {
             vec![(0.0, 1.0)]
@@ -875,9 +902,11 @@ impl CommandCalibration {
         };
         // The channel's round trips within the timeout (a longer one would
         // have timed out) and the predictive mass left at the timeout.
-        let channel: Vec<f64> = self.channel.seconds.iter().copied().filter(|seconds| *seconds <= timeout).collect();
-        let total = channel.len() as f64 + 1.0;
-        let survival = |index: usize, ratio: f64| ((total - index as f64) / total).powf(ratio);
+        // Each (seconds, weight) atom of the channel sketch; `survival(w, r)`
+        // is the predictive survival after the first atoms of weight w.
+        let channel: Vec<(f64, f64)> = self.channel.atoms.iter().copied().filter(|atom| atom.0 <= timeout).collect();
+        let total = channel.iter().map(|atom| atom.1).sum::<f64>() + 1.0;
+        let survival = |weight: f64, ratio: f64| ((total - weight).max(1.0) / total).powf(ratio);
         // One pass of local delays × channel round trips, in `direct` and
         // `resolved` both for the first pass, in `resolved` alone after.
         let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<(f64, f64)>());
@@ -885,27 +914,32 @@ impl CommandCalibration {
         let mut direct: Vec<(f64, f64)> = Vec::new();
         let mut resolved: Vec<(f64, f64)> = Vec::new();
         for (delay, share) in &local {
-            for (index, seconds) in channel.iter().enumerate() {
-                let mass = (survival(index, ratio) - survival(index + 1, ratio)) * base_weight * share;
+            let mut before = 0.0;
+            for (seconds, weight) in &channel {
+                let mass = (survival(before, ratio) - survival(before + weight, ratio)) * base_weight * share;
+                before += weight;
                 direct.push((delay + seconds, mass));
                 resolved.push((delay + seconds, mass));
             }
         }
+        let within = total - 1.0;
         // Not answered by the timeout: the order is queried at the timeout
         // by its identity, the query answered on the channel clock (ratio
         // one: a read on the same client), and queried again at each
         // further timeout.
-        let mut remaining = survival(channel.len(), ratio);
+        let mut remaining = survival(within, ratio);
         let mut round = 1.0;
         while remaining * base_weight > step && channel.len() > 0 {
             crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
             for (delay, share) in &local {
-                for (index, seconds) in channel.iter().enumerate() {
-                    let mass = remaining * (survival(index, 1.0) - survival(index + 1, 1.0)) * base_weight * share;
+                let mut before = 0.0;
+                for (seconds, weight) in &channel {
+                    let mass = remaining * (survival(before, 1.0) - survival(before + weight, 1.0)) * base_weight * share;
+                    before += weight;
                     resolved.push((delay + round * timeout + seconds, mass));
                 }
             }
-            remaining *= survival(channel.len(), 1.0);
+            remaining *= survival(within, 1.0);
             round += 1.0;
         }
         // Past the unrolled rounds the remainder is answered in round j ≥ K
@@ -913,7 +947,7 @@ impl CommandCalibration {
         // past the timeout: E[j] = K + q/(1 − q), each within one timeout
         // of its round's start, after the largest local delay.
         let tail_seconds = (!channel.is_empty()).then(|| {
-            let q = survival(channel.len(), 1.0);
+            let q = survival(within, 1.0);
             let largest_local = local.iter().map(|(delay, _)| *delay).fold(0.0, f64::max);
             largest_local + (round + q / (1.0 - q) + 1.0) * timeout
         });
@@ -921,18 +955,14 @@ impl CommandCalibration {
             remaining = 1.0;
         }
         crate::model_lifecycle::resource_pressure::check_solver_memory(
-            own.len().saturating_mul(2).saturating_mul(std::mem::size_of::<(f64, f64)>()),
+            (own.resolved.atoms.len() + own.direct.atoms.len()).saturating_mul(std::mem::size_of::<(f64, f64)>()),
         )?;
-        for answer in own {
-            let mass = weight(answer) * base_weight;
-            if let Some(seconds) = answer.direct.filter(|seconds| seconds.is_finite()) {
-                direct.push((seconds, mass));
-            }
-            if answer.answered && answer.resolved.is_finite() {
-                resolved.push((answer.resolved, mass));
-            }
-        }
-        let local_gap = if self.local.is_empty() { 0.0 } else { ClockSketch::band(self.local.total) / 2.0 };
+        direct.extend(own.direct.atoms.iter().map(|(seconds, weight)| (*seconds, weight * base_weight)));
+        resolved.extend(own.resolved.atoms.iter().map(|(seconds, weight)| (*seconds, weight * base_weight)));
+        // The sketches' gaps: the local delays and the channel's round trips
+        // within the base law's weight, the own clocks within their own.
+        let base_gap = base_weight * (self.local.gap() + self.channel.gap());
+        let own_gap = |sketch: &ClockSketch| base_weight * sketch.total * sketch.gap();
         let (resolved, resolved_thinning) = thin(resolved, step);
         let (direct, direct_thinning) = thin(direct, step);
         let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
@@ -941,8 +971,8 @@ impl CommandCalibration {
             tail_seconds,
             direct,
             discretization: [
-                (resolved_thinning + base_weight * (local_gap + remaining)).clamp(0.0, 1.0),
-                (direct_thinning + base_weight * local_gap).clamp(0.0, 1.0),
+                (resolved_thinning + base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0),
+                (direct_thinning + base_gap + own_gap(&own.direct)).clamp(0.0, 1.0),
             ],
             step,
         })
@@ -985,19 +1015,14 @@ impl CommandCalibration {
             }
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
-                channel_samples: self.channel.len(),
+                channel_samples: self.channel.count,
                 own_samples: self.own_samples(operation),
                 hazard_ratio: Self::ratio(&self.hazard[operation]),
-                local_samples: self.local.total as u64,
+                local_samples: self.local.count,
                 outcome_share_known: known.is_some(),
                 rejection_share: rejection,
                 termination_share: if operation == 2 { termination } else { None },
                 rejection_source: self.rejection_source(operation, rejection),
-                unresolved_share: if operation == 0 {
-                    self.post_unresolved.estimate((0.0, 0.0)).map(|share| share.clamp(0.0, 1.0))
-                } else {
-                    None
-                },
             };
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
@@ -1029,13 +1054,13 @@ impl CommandCalibration {
                 },
                 local_samples: self.local.total,
                 local_atoms: self.local.atoms.len(),
-                channel_samples: self.channel.len(),
+                channel_samples: self.channel.count,
                 hazard_ratio: Self::ratio(&self.hazard[operation]),
                 hazard: self.hazard[operation].published(HAZARD_PRIOR),
                 forward: self.hazard_forward[operation],
             }),
             post_rejection: self.post_rejection.published((0.0, 0.0)),
-            post_unresolved: self.post_unresolved.published((0.0, 0.0)),
+            posts_unanswered_after_attempt: self.posts_unanswered_after_attempt,
             cancel_rejection: self.cancel_rejection.published((0.0, 0.0)),
             amend_outcomes: self.amend_outcomes.status(),
         }
@@ -1059,7 +1084,7 @@ pub(super) struct CommandCalibrationStatus {
     /// operation's own matured commands (final design §6).
     delay_law: [CommandDelayLawStatus; 3],
     post_rejection: CalibrationInformation,
-    post_unresolved: CalibrationInformation,
+    posts_unanswered_after_attempt: u64,
     cancel_rejection: CalibrationInformation,
     /// Amended, terminated (`outcomes[0]`), rejected (`outcomes[1]`).
     amend_outcomes: OutcomeSharesStatus,
@@ -2235,5 +2260,37 @@ impl Revaluations {
                 self.last_failure = Some("the frozen decision lacks its chosen candidate".into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_sketch_tests {
+    use super::*;
+
+    /// Adjacent atoms are merged while their sum stays within ε(n)/2 of the
+    /// weight, so any two neighbours hold more than that: at most
+    /// 2·total/limit + 1 = 4/ε(n) + 1 atoms, whatever the number of samples.
+    #[test]
+    fn the_store_stays_within_its_resolution() {
+        let mut sketch = ClockSketch::default();
+        for index in 0..200_000_u64 {
+            sketch.insert((index.wrapping_mul(2_654_435_761) % 1_000_003) as f64 * 1e-6);
+        }
+        assert_eq!(sketch.count, 200_000);
+        let bound = 4.0 / ClockSketch::band(sketch.effective()) + 1.0;
+        assert!((sketch.atoms.len() as f64) <= bound, "{} atoms, bound {bound}", sketch.atoms.len());
+        assert!((sketch.atoms.iter().map(|atom| atom.1).sum::<f64>() - sketch.total).abs() < 1e-6);
+    }
+
+    #[test]
+    fn own_clock_discounts_by_the_elapsed_time() {
+        let mut own = OwnClock::default();
+        own.insert(0, 1.0, Some(0.1), Some(0.1));
+        own.insert(1_000_000_000, 1.0, Some(0.2), None);
+        let rho = (-1.0_f64).exp();
+        assert!((own.matured - (1.0 + rho)).abs() < 1e-12);
+        assert!((own.resolved.total - (1.0 + rho)).abs() < 1e-12);
+        assert!((own.direct.total - rho).abs() < 1e-12);
+        assert_eq!((own.count, own.timed), (2, 1));
     }
 }
