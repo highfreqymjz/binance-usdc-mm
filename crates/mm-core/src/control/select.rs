@@ -654,10 +654,13 @@ pub struct Decision {
 }
 /// The ordering evidence of a live winner (R3 §8): its advantage lower bound over
 /// the baseline, the numerical error of that difference (computing the
-/// declared model: it exceeds it, or the winner would not be one) and its
-/// ranking error (the model's compression and approximations: the value
-/// steps' ranking part and command laws' discretization). The ordering can
-/// also remain unproven when search coverage is incomplete.
+/// declared model) and its ranking error (the model's compression and
+/// approximations: the value steps' ranking part, the command laws'
+/// discretization, ε_a). A winner's advantage exceeds the sum of both
+/// without the joint and lag widths (its advantage is already taken at
+/// their worst end); `ranking_unproven` marks a winner whose global
+/// ordering is not proven: search coverage incomplete, or within the
+/// ranking error with those widths.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RankingEvidence {
@@ -3104,10 +3107,13 @@ struct Search<'s, 'a> {
     /// the answer laws.
     step_error: (f64, f64),
     discretization: f64,
+    /// ε_a of the published reference, where measured.
+    projection_error: Option<f64>,
     results: Vec<RowResult>,
     ranked: std::collections::BinaryHeap<RankedCommand>,
     coverage: LiveScanCoverage,
-    /// Positive advantages within the numerical error: they order nothing.
+    /// Positive advantages within the action-difference error (numerical
+    /// plus ranking): they order nothing.
     unresolved: usize,
     /// The support of the cut's inventory and the lots every order
     /// generation already obliges: with a candidate's quantities, the
@@ -3127,12 +3133,12 @@ impl Search<'_, '_> {
     /// what is left is each plan's reads away from it, which telescope into
     /// adjacent differences. (numerical, ranking):
     /// - numerical, D_num × those reads: the error of computing the declared
-    ///   model. An advantage inside it is numerically indistinguishable from
-    ///   the baseline and orders nothing;
+    ///   model;
     /// - ranking, D_rank × the same reads plus the command laws'
     ///   discretization d times twice their branch spreads: the model's
-    ///   compression. It holds no order back; a winner inside it is traded
-    ///   on its point estimate and published as such (`RankingEvidence`).
+    ///   compression.
+    /// An advantage inside their sum does not prove the ordering (R3 §8:
+    /// beyond ε_a + ε_b only) and orders nothing.
     fn errors(&self, reads: f64, spread: f64, baseline: &Baseline) -> (f64, f64) {
         let reads = reads + baseline.reads;
         (self.step_error.0 * reads, self.step_error.1 * reads + 2.0 * self.discretization * (spread + baseline.spread))
@@ -3194,7 +3200,15 @@ impl Search<'_, '_> {
                 let infinite = |value: f64| vec![value; count];
                 let (mut low, mut least_all, mut high, mut increment) =
                     (infinite(f64::INFINITY), infinite(f64::INFINITY), infinite(f64::NEG_INFINITY), infinite(f64::INFINITY));
-                let (mut numerical, mut ranking, mut increment_numerical) = (infinite(0.0), infinite(0.0), infinite(0.0));
+                let (mut numerical, mut ranking) = (infinite(0.0), infinite(0.0));
+                // The action-difference error budget each quantity must beat
+                // (R3 §8: an ordering is proven only beyond ε_a + ε_b, and a
+                // numerical residual does not stand for the model's
+                // compression): numerical plus ranking error, at the worst
+                // end. The joint and lag widths are not in it: the least
+                // advantage already takes the action at its least and the
+                // baseline at its greatest over them.
+                let (mut budget, mut increment_budget) = (infinite(0.0), infinite(0.0));
                 // The point end is used only for price bounds and the
                 // follower warm start. Selection requires the lower bound
                 // over the declared support, including each inventory.
@@ -3229,7 +3243,10 @@ impl Search<'_, '_> {
                         let (value_error, rank_error) = self.errors(reads, spread, &keep);
                         let width = (valued.upper[offset] - valued.values[offset]) + (keep.value[1] - keep.value[0]);
                         numerical[offset] = numerical[offset].max(value_error);
-                        increment_numerical[offset] = increment_numerical[offset].max(self.errors(reads, spread, &without).0);
+                        let projection = 2.0 * self.projection_error.unwrap_or(0.0);
+                        budget[offset] = budget[offset].max(value_error + rank_error + projection);
+                        let (increment_value, increment_rank) = self.errors(reads, spread, &without);
+                        increment_budget[offset] = increment_budget[offset].max(increment_value + increment_rank + projection);
                         low[offset] = low[offset].min(least);
                         ranking[offset] = ranking[offset].max(rank_error + width);
                     }
@@ -3256,8 +3273,8 @@ impl Search<'_, '_> {
                         continue;
                     }
                     let advantage = least_all[offset];
-                    if advantage.is_finite() && advantage > numerical[offset]
-                        && increment[offset] > increment_numerical[offset]
+                    if advantage.is_finite() && advantage > budget[offset]
+                        && increment[offset] > increment_budget[offset]
                     {
                         self.ranked.push((advantage.to_bits(), std::cmp::Reverse(self.results.len()), std::cmp::Reverse(offset)));
                     } else if high[offset] > 0.0 {
@@ -3794,8 +3811,17 @@ fn score_live_candidates(
         decision.revaluation = Some(pair);
         return Ok(());
     }
+    // ε_a, the representative-market projection error of the published
+    // reference (`OrderingCheck::largest_projection_error`): an error on a
+    // whole action total, once for the action and once for the baseline,
+    // not per read. None where the publisher measured none.
+    let projection_error = match &control.active_continuation().approximation {
+        super::snapshot::ContinuationApproximation::LocalReview { solve, .. } =>
+            solve.ordering.as_ref().map(|ordering| ordering.largest_projection_error),
+        _ => None,
+    };
     let mut search = Search {
-        scan: &scan, starting_inventories, keep: keep.clone(),
+        scan: &scan, starting_inventories, keep: keep.clone(), projection_error,
         step_error: scan.values.step_error(window.clone()),
         discretization: scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max)),
         results: Vec::new(), ranked: Default::default(),
@@ -4085,7 +4111,7 @@ fn score_live_candidates(
     // read where the scan left them; a command the Core refuses is set
     // aside and the next best is tried. Without one the baseline stays
     // (#407 K7): no command is sent for an advantage that is not positive.
-    let Search { results, mut ranked, mut coverage, unresolved, step_error, .. } = search;
+    let Search { results, mut ranked, mut coverage, unresolved, step_error, projection_error, .. } = search;
     let command_id = inputs.next_command_id;
     let mut chosen = None;
     while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
@@ -4137,13 +4163,6 @@ fn score_live_candidates(
         match legal {
             Ok(desired) => {
                 chosen = Some((advantage, index, offset, candidate, desired));
-                // ε_a is an error on a whole action total: added once for
-                // the action and once for the baseline, not per read.
-                let projection_error = match &control.active_continuation().approximation {
-                    super::snapshot::ContinuationApproximation::LocalReview { solve, .. } =>
-                        solve.ordering.as_ref().map(|ordering| ordering.largest_projection_error),
-                    _ => None,
-                };
                 let ranking_error = result.ranking[offset] + 2.0 * projection_error.unwrap_or(0.0);
                 decision.ranking = Some(RankingEvidence {
                     advantage, numerical_error: result.numerical[offset], ranking_error, projection_error,
@@ -4165,18 +4184,18 @@ fn score_live_candidates(
     }
     if unresolved > 0 {
         decision.omissions.push(("value-error".into(), format!(
-            "{unresolved} candidates with possible positive advantage lack a positive lower bound after numerical error (D_num {:.3e}, D_rank {:.3e} per adjacent value difference over the decision's value window)",
+            "{unresolved} candidates with possible positive advantage lack a positive lower bound after numerical plus ranking error (D_num {:.3e}, D_rank {:.3e} per adjacent value difference over the decision's value window)",
             step_error.0, step_error.1)));
     }
-    // How often the winner's ordering is not proven by the ranking error
-    // (it is traded on its point estimate), for the solve's log.
+    // How often a winner's global ordering is not proven (coverage, or the
+    // joint and lag widths beyond its error budget), for the solve's log.
     static WINNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static UNPROVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(evidence) = &decision.ranking {
         let winners = WINNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let unproven = UNPROVEN.fetch_add(u64::from(evidence.ranking_unproven), std::sync::atomic::Ordering::Relaxed)
             + u64::from(evidence.ranking_unproven);
-        eprintln!("live ranking: advantage {:.3e}, numerical error {:.3e}, ranking error {:.3e}{}; {unproven} of {winners} winners traded with the ranking unproven",
+        eprintln!("live ranking: advantage {:.3e}, numerical error {:.3e}, ranking error {:.3e}{}; {unproven} of {winners} winners with the global ranking unproven",
             evidence.advantage, evidence.numerical_error, evidence.ranking_error,
             if evidence.ranking_unproven { ", ranking_unproven" } else { "" });
     }

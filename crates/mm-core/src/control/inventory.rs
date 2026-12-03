@@ -770,7 +770,7 @@ impl PointValueStrip {
     /// forward error and the rounding of the scores); the ranking part the
     /// model's compression and approximations (the calendar's cells and
     /// truncation, the transient after a boundary, the band and the chord).
-    /// Only the numerical part can make two actions indistinguishable.
+    /// Both parts enter the action-difference error budget (R3 §8).
     pub(crate) fn step_error(&self, lots: std::ops::RangeInclusive<i64>) -> (f64, f64) {
         let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
         let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
