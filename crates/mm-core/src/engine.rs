@@ -3257,8 +3257,15 @@ impl State {
         // transient bound reads, and the calendar request near a boundary.
         let review = std::cell::RefCell::new(review);
         let calendar_law: std::cell::RefCell<Option<std::sync::Arc<crate::control::kernel::QueueServiceLaw>>> = std::cell::RefCell::new(None);
+        // The real order's tail (`cycle_running_bound`: the model cycle's,
+        // and the Post's answer against the first touch, `TruncationError`
+        // (5)) at the deepest position a reference quote can take.
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
+            let removal = model.execution.queue_removal.as_ref()
+                .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
+            review.borrow_mut().cycle_running_bound(
+                &model.execution, in_flight_seconds, removal, own_lots, level_lots, position_limits, seconds, work,
+            )
         };
         // Near a boundary the calendar the values need is solved once on its
         // first nodes (the doubling grid, or the source's), with no
