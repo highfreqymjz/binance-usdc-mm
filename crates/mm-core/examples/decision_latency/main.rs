@@ -159,8 +159,9 @@ fn verified(state: &mm_core::engine::State) -> Result<mm_core::engine::State> {
 }
 
 /// The conditional price response the public learner publishes, as sample
-/// means over `tape` by the law's quantity classes: each aggressor event
-/// moves the mid in its direction by an amount growing with g(q).
+/// means over `tape` by the law's quantity classes: an aggressor trade
+/// moves the mid half a tick its way when it changes the touch, and not at
+/// all otherwise (the mid is the touch's).
 fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i64)], horizon: f64)
     -> Result<mm_core::joint::response::PriceResponse>
 {
@@ -175,13 +176,16 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
         for &(_, c, lots) in tape.iter().filter(|event| event.1 == index) {
             let _ = c;
             let g = channel.excitation_strength(lots)?;
-            let jump = sign * 0.6 * g;
+            // Book-consistent mark: the mid moves only with the touch, half a
+            // tick in the aggressor's direction, with the touch-change share
+            // of this size (the same share `touch_changed` publishes).
+            let changes = (lots as f64 / 1_500.0 + 0.05).min(0.9);
             let class = categories.iter().rposition(|(lower, _)| *lower <= lots).unwrap_or(0);
             let entry = &mut sums[class];
             entry.0 += 1;
             entry.1 += g;
-            entry.2 += jump;
-            entry.3 += jump * jump + 0.04;
+            entry.2 += sign * 0.5 * changes;
+            entry.3 += 0.25 * changes;
             entry.4 += lots as f64;
         }
         let mut channel_classes = Vec::new();
