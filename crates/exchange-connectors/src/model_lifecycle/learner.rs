@@ -2368,13 +2368,10 @@ impl OperatingWindows {
             && now_ns > last
         {
             let dt = (now_ns - last) as f64 / 1e9;
-            let position = before.ledger.position.checked_abs().ok_or("operating inventory overflow")?;
-            let margin = after
-                .config
-                .contract
-                .required_margin(after.config.contract.notional(mark.price_atoms, position)?)?
-                as f64
-                / money_scale;
+            // The capital the constraint prices (`RESOURCE_DIMENSIONS`): the
+            // margin of the position and of every own order resting or in
+            // flight over the interval, at the margin Mark.
+            let margin = before.occupied_margin_at(mark.margin_atoms()?)? as f64 / money_scale;
             self.capital_seconds += margin * dt;
         }
         if let Some(last_mark) = self.last_mark
@@ -2387,7 +2384,11 @@ impl OperatingWindows {
         }
         self.last_clock_ns = Some(now_ns);
         self.last_mark = Some(mark.price_atoms);
-        if matches!(event, Event::Attempt { .. }) {
+        // The requests the constraint prices: economic commands as they are
+        // sent. A protective reduction is outside the request authorization.
+        if let Event::Attempt { command_id, .. } = event
+            && before.is_economic_command(*command_id)?
+        {
             self.attempted_requests = self.attempted_requests.saturating_add(1);
         }
         let mut counted = std::collections::BTreeSet::new();
@@ -2444,9 +2445,10 @@ impl OperatingWindows {
         // violations do not.
         let sufficient = fills >= authorization.minimum_window_fills;
         // Each multiplier moves on every completed window that observes its
-        // own violation: the request count and the margin held are exact in
-        // every window; the quadratic variation estimates the risk rate
-        // when the Official Mark stayed fresh through the window.
+        // own violation: the economic request count and the margin held by
+        // the position and the own orders are exact in every window; the
+        // quadratic variation estimates the risk rate when the Official
+        // Mark stayed fresh through the window.
         let observed = [!self.mark_uncovered, true, true];
         // Violations e (positive: the constraint is violated).
         let violations = [
@@ -3698,7 +3700,10 @@ impl ControlSolver {
                     _ => None,
                 });
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    exit_value::rows(state, m, &through, scope, authorization, mark_variation));
+                    exit_value::rows(
+                        state, m, &through, scope, authorization, mark_variation,
+                        official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
+                    ));
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;
                     order_value::structural_evidence(state, m, &through, funding, rows, authorization, mark_variation)

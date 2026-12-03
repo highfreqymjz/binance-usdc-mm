@@ -126,6 +126,14 @@ pub struct TerminalExitRow {
     /// Inventory at the beginning of the conditional path.
     pub inventory_lots: i64,
     pub opening_mark_money_per_lot: Interval,
+    /// Φ(s_T) = u·q_T·α(s_T), money: what the step rewards have credited
+    /// this arriving inventory above its Official Mark value, in the
+    /// prediction coordinate M̃ = M + α they are valued in (design K4;
+    /// `kernel::PointPrice`: α(s_T) = mid_T − M_T + Ψ(L; h_T)).
+    /// The terminal value is G(s_T) − Φ(s_T): subtracting it returns the
+    /// accumulated wealth to Official Mark accounting, where every branch
+    /// below is priced. Zero for a flat arrival.
+    pub arriving_potential_money: Interval,
     pub valuation: TerminalExitValuation,
 }
 
@@ -142,13 +150,25 @@ impl TerminalExitRow {
         Ok(())
     }
 
+    /// One branch's value less the arriving inventory's potential.
+    fn transformed_branch(&self, outcome: &TerminalExitOutcome, opening_mark_domain: Interval) -> Result<Option<ValueVector>> {
+        self.arriving_potential_money.validate()?;
+        if self.inventory_lots == 0 && self.arriving_potential_money != Interval::point(0.0) {
+            return Err("flat terminal arrival carries a potential".into());
+        }
+        outcome.valued_branch(self.inventory_lots, opening_mark_domain)?.map(|mut value| {
+            value.profit = value.profit.sub(self.arriving_potential_money)?;
+            Ok(value)
+        }).transpose()
+    }
+
     /// Enclose exit values over every branch with positive probability.
     pub fn clearance_value_envelope(&self, opening_mark_domain: Interval) -> Result<ValueVector> {
         self.check_opening_mark(opening_mark_domain)?;
         let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
         let mut envelope: Option<ValueVector> = None;
         for outcome in outcomes {
-            if let Some(value) = outcome.valued_branch(self.inventory_lots, opening_mark_domain)? {
+            if let Some(value) = self.transformed_branch(outcome, opening_mark_domain)? {
                 envelope = Some(match envelope {
                     Some(prior) => prior.hull(&value)?,
                     None => value,
@@ -172,7 +192,7 @@ impl TerminalExitRow {
             outcome.probability.upper == 0.0 || matches!(outcome.remainder, TerminalRemainder::SettledFlat)
         });
         let outcomes = outcomes.iter().map(|outcome| {
-            let value = outcome.valued_branch(self.inventory_lots, opening_mark_domain)?
+            let value = self.transformed_branch(outcome, opening_mark_domain)?
                 .unwrap_or_else(ValueVector::zero);
             Ok((outcome.probability, value))
         }).collect::<Result<Vec<_>>>()?;

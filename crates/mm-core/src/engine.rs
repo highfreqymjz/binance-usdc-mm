@@ -3836,6 +3836,21 @@ impl State {
         Ok(Some((margin.free().max(0) / per_lot).min(i64::MAX as i128) as i64))
     }
     /// Margin the position and the resting orders occupy at `price`, money atoms.
+    /// Margin, in money atoms at `price`, of the gross quantity the account
+    /// can be made to hold at this cut: |position| plus the remaining
+    /// quantity of every own order that rests or is in flight. The capital
+    /// resource of `control::reward::RESOURCE_DIMENSIONS`, as the control
+    /// inputs price it and the operating windows measure it.
+    pub fn occupied_margin_at(&self, price: i64) -> Result<i128> {
+        self.occupied_margin(price, self.reachable_inventory_from(&self.execution_obligations()?)?)
+    }
+    /// Whether the command spends the authorization's request rate: an
+    /// economic Post, Amend or Cancel. A protective Reduce is sent under the
+    /// independent protection authority and is not a priced request.
+    pub fn is_economic_command(&self, command_id: u64) -> Result<bool> {
+        let intent = self.commands.get(&command_id).ok_or("unknown command")?;
+        Ok(!matches!(intent.command.action, Action::Reduce { .. }))
+    }
     fn occupied_margin(&self, price: i64, (low, high): (i64, i64)) -> Result<i128> {
         let contract = &self.config.contract;
         let position = self

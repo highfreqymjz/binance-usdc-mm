@@ -1053,7 +1053,7 @@ struct LiveScan<'a> {
     touch: Touch,
     inventory: i64,
     money_per_lot_tick: f64,
-    maker_fee_rate: f64,
+    fee: super::reward::MakerFee,
     risk_weight: f64,
     request_weight: f64,
     capital_weight: f64,
@@ -1101,6 +1101,12 @@ impl LiveScan<'_> {
     /// ticks, from the row's `carried_ticks` and the channel's [T_k, I_k].
     fn reached_change(carried_ticks: f64, tail: [f64; 2]) -> f64 {
         tail[1] + carried_ticks * tail[0]
+    }
+
+    /// Signed Maker fee of one lot filled at `price` (`reward::MakerFee`:
+    /// the same per-lot fee as the reference rows, #407 K4).
+    fn fee_per_lot(&self, price: i64) -> Result<f64> {
+        self.fee.per_lot(price).ok_or_else(|| "Unknown: Maker fee has no exact value at this price".into())
     }
 
     /// Point margin money of `gross` lots quoted up to `price`.
@@ -1225,7 +1231,7 @@ impl LiveScan<'_> {
     ///   keep(ℓ) = Σ_{j≤ℓ} [W_j (e + V(q'+sj, t_j) − V(q'+s(j−1), t_j)) + s u C_j
     ///             − ν_c Δc_j D_j] − ν_r (1 − N_ℓ − W_ℓ),
     ///   cancel(ℓ) = −ν_r (1 − N_ℓ),
-    /// with e = s u (M̃ − p) − f u p the edge at the cut's prediction price,
+    /// with e = s u (M̃ − p) − fee(p) the edge at the cut's prediction price,
     /// (W, C, F, D)_j the continuation at lot j's position after the row
     /// (its expectation over S when the row serves the order), with the
     /// row's own change added to C_j: W_j ΔM̃_row for a row that does not
@@ -1268,7 +1274,7 @@ impl LiveScan<'_> {
         let u = self.money_per_lot_tick;
         let later = self.remaining - row.elapsed_seconds;
         let edge = s * u * (self.reference_ticks - price as f64)
-            - self.maker_fee_rate * u * price as f64;
+            - self.fee_per_lot(price)?;
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
         for j in 1..=width {
@@ -1385,7 +1391,7 @@ impl LiveScan<'_> {
         }
         let later = (self.remaining - row.elapsed_seconds - self.queue_seconds).max(0.0);
         let edge = s * u * (self.reference_ticks - price as f64)
-            - self.maker_fee_rate * u * price as f64;
+            - self.fee_per_lot(price)?;
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut values = Vec::with_capacity(width + 1);
         values.push(0.0);
@@ -1432,7 +1438,7 @@ impl LiveScan<'_> {
     /// F = min(ℓ, K) with P(K ≥ k) = T_k, and the successor inventory takes
     /// V(q', t − τ_row). Lot k fills only when the aggregate's quantity S
     /// reaches it, and the row's price change depends on S, so the fills are
-    /// worth Σ_k [T_k e + s u C_k] with e = s u (M̃ − p) − f u p the edge at
+    /// worth Σ_k [T_k e + s u C_k] with e = s u (M̃ − p) − fee(p) the edge at
     /// the cut's prediction price and C_k = E[ΔM̃ · 1{S ≥ ⌈a⌉ + k}]
     /// (`reached_change`, #407 K4): the marginal lot k adds
     /// T_k (e + ΔV_k) + s u C_k, whose price part s·E[ΔM̃ | S ≥ ⌈a⌉ + k] is the
@@ -1463,7 +1469,7 @@ impl LiveScan<'_> {
         let tails = self.tails(channel, filled.order.queue, filled.lots, work)?;
         let u = self.money_per_lot_tick;
         let edge = f64::from(filled.order.side) * u * (self.reference_ticks - filled.order.price as f64)
-            - self.maker_fee_rate * u * filled.order.price as f64;
+            - self.fee_per_lot(filled.order.price)?;
         work.charge((filled.lots.unsigned_abs() as usize + 1).saturating_mul(2))?;
         // Σ_k k P(K = k) E[ΔM̃ | K = k] = Σ_{k≥1} C_k.
         let mut value = f64::from(filled.order.side) * u * (1..=filled.lots as usize)
@@ -1758,7 +1764,7 @@ fn score_live_candidates(
         touch: inputs.touch.clone(),
         inventory: lots,
         money_per_lot_tick: inputs.money_per_lot_tick,
-        maker_fee_rate: inputs.maker_fee_rate,
+        fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)?,
         risk_weight: constraints.running_risk,
         request_weight: constraints.resources[super::reward::REQUESTS],
         capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
