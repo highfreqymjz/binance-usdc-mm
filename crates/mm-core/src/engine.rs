@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 169;
+pub const STATE_VERSION: u32 = 170;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
