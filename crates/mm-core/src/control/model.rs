@@ -750,13 +750,6 @@ pub struct CommandLawBasis {
     pub termination_share: Option<f64>,
     /// Where `rejection_share` comes from.
     pub rejection_source: ShareSource,
-    /// Post only: the discounted share of matured Posts the Core gave up
-    /// without a definitive answer (Abandoned). Their outcome is not
-    /// observed, so the rejection share over all matured Posts lies in
-    /// [ρ(1 − u), ρ(1 − u) + u] (`ConfirmationLatencyLaw::post_rejection_interval`).
-    /// None before the first matured Post; None for Cancel and Amend.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub unresolved_share: Option<f64>,
 }
 
 /// The source of a command's rejection share (final design §6, §12).
@@ -914,17 +907,13 @@ impl ConfirmationLatencyLaw {
         total
     }
 
-    /// The rejection share of a new Post from the matured own Posts: with ρ
-    /// the share of rejections among the answered ones and u the share
-    /// given up without an answer, [ρ(1 − u), ρ(1 − u) + u], the unresolved
-    /// ones on either side; a point when u = 0. None before the first
-    /// matured Post.
+    /// The rejection share of a new Post from the matured own Posts, a
+    /// point: the Core never gives up a sent command (it stays Unknown until
+    /// a query settles it, final design §11, §16.3), so every sent Post is
+    /// answered and ρ, the discounted share of rejections among them, is the
+    /// share of a new Post. None before the first answered Post.
     pub fn post_rejection_interval(&self) -> Option<Interval> {
-        let basis = &self.basis[0];
-        let rejection = basis.rejection_share.filter(|share| (0.0..=1.0).contains(share))?;
-        let unresolved = basis.unresolved_share.filter(|share| (0.0..=1.0).contains(share))?;
-        let lower = rejection * (1.0 - unresolved);
-        Some(Interval { lower, upper: (lower + unresolved).min(1.0) })
+        self.basis[0].rejection_share.filter(|share| (0.0..=1.0).contains(share)).map(Interval::point)
     }
 
     /// `rejected_point` over a random time, as `confirmed_point_over`.
@@ -1023,7 +1012,7 @@ impl ConfirmationLatencyLaw {
     pub fn validate(&self) -> Result<()> {
         let share = |share: Option<f64>| share.is_none_or(|share| (0.0..=1.0).contains(&share));
         if self.basis.iter().any(|basis| !(basis.hazard_ratio.is_finite() && basis.hazard_ratio > 0.0)
-            || !share(basis.rejection_share) || !share(basis.termination_share) || !share(basis.unresolved_share)
+            || !share(basis.rejection_share) || !share(basis.termination_share)
             || basis.rejection_share.unwrap_or(0.0) + basis.termination_share.unwrap_or(0.0) > 1.0)
         {
             return Err("invalid command law basis".into());

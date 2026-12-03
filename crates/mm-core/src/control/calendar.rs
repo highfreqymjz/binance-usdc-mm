@@ -36,7 +36,7 @@
 //! reference within the embedded chain's transient bound instead
 //! (`control::transient`).
 
-use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
+use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items, solver_resource_exhausted};
 use super::kernel::{CycleTruncation, ReferenceCycle};
 use crate::Result;
 
@@ -300,6 +300,11 @@ pub(crate) fn calendar_values(
     for &end in &boundaries {
         let steps = ((end - start) / inputs.step_seconds).ceil().max(1.0);
         let step = (end - start) / steps;
+        // Each segment's times are charged and admitted before they are
+        // built (#663 ffb88ef6: a long horizon at a short step).
+        let added = (steps as usize).saturating_add(nodes.len()).saturating_add(2);
+        work.charge(added)?;
+        reserve_solver_items::<f64>(work, times.len().saturating_add(added))?;
         let mut segment: Vec<f64> = (1..steps as u64).map(|k| start + k as f64 * step).collect();
         segment.push(end);
         if start == origin {
@@ -309,10 +314,12 @@ pub(crate) fn calendar_values(
         segment.sort_unstable_by(f64::total_cmp);
         segment.dedup();
         times.extend(segment);
+        // No time past the clock is computed.
+        if end >= now {
+            break;
+        }
         start = end;
     }
-    work.charge(times.len())?;
-    reserve_solver_items::<f64>(work, times.len())?;
     // The longest elapsed time a cycle is read at with a kept value: past
     // the node where every cycle's running mass is gone, nothing ends.
     let running_after = |h: usize| inputs.actions.iter().map(|action| match action {
@@ -343,8 +350,17 @@ pub(crate) fn calendar_values(
     // The published part: from the last time at or below `low`.
     let from = times.partition_point(|&time| time <= low).saturating_sub(1);
     let at_now = times.iter().position(|&time| time == now).ok_or("calendar lacks the current time")?;
+    // The published buffers are admitted before they grow (#663 ffb88ef6).
+    let published = at_now.saturating_sub(from) + 1;
+    reserve_solver_buffers(work, &[
+        (published, std::mem::size_of::<[f64; 3]>()),
+        (published, std::mem::size_of::<[Vec<f64>; 2]>()),
+        (published.saturating_mul(count), std::mem::size_of::<[f64; 2]>()),
+    ])?;
     let mut output = CalendarOutput {
-        nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
+        nodes: Vec::with_capacity(published), scores: Vec::with_capacity(published),
+        errors: Vec::with_capacity(published.saturating_sub(1)), settlements: Vec::with_capacity(published),
+        value_errors: Vec::with_capacity(published),
         at_now: Vec::new(), slope: Vec::new(), times: 0,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
@@ -568,24 +584,6 @@ fn quote_value(
             let to = target(k)?;
             terminal_value += cut.terminal[k] * inputs.terminal[to] + inputs.holding[to] * cut.terminal_holding[k];
         }
-        // Funding settled while the cycle runs: on the inventory held at the
-        // settlement (the ends before it carry it in their own values).
-        for &(settlement, cash) in &inputs.funding {
-            if !(0.0 < settlement && settlement <= time) {
-                continue;
-            }
-            let elapsed = time - settlement;
-            let held = nodes.partition_point(|&node| node <= elapsed).checked_sub(1).map(|h| &cycle.truncated[h]);
-            let running: &[f64] = held.map_or(&[][..], |held| &held.running);
-            let base: f64 = if held.is_none() { q as f64 } else { 0.0 };
-            value += cash * (base + running.iter().enumerate().map(|(k, mass)| mass * (q + side * k as i64) as f64).sum::<f64>());
-            if let Some(h) = held.and(nodes.partition_point(|&node| node <= elapsed).checked_sub(1)) {
-                if let Some(next) = cycle.truncated.get(h + 1) {
-                    let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
-                    error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
-                }
-            }
-        }
         value += terminal_value;
         // The cell from the node below to `time`.
         if let (Some(h), Some(next)) = (below, cycle.truncated.get(node)) {
@@ -607,6 +605,37 @@ fn quote_value(
         let bound = cell_bound(&start, first, inputs.request_weight, inputs.capital_weight, holding_bound);
         value += inputs.terminal[at];
         error += bound.reward + bound.terminal + (bound.ended + bound.running + 1.0) * value_range;
+    }
+    // Funding settled while the cycle runs, whether or not `time` has
+    // reached the first node (#663 012cc792: a settlement before the first
+    // node was not booked): on the inventory held at the settlement (the
+    // ends before it carry it in their own values).
+    let span = inputs.lots.first().zip(inputs.lots.last()).map_or(0.0, |(low, high)| high.abs_diff(*low) as f64);
+    for &(settlement, cash) in &inputs.funding {
+        if !(0.0 < settlement && settlement <= time) {
+            continue;
+        }
+        let elapsed = time - settlement;
+        let held_at = nodes.partition_point(|&node| node <= elapsed).checked_sub(1);
+        let held = held_at.map(|h| &cycle.truncated[h]);
+        let running: &[f64] = held.map_or(&[][..], |held| &held.running);
+        let base: f64 = if held.is_none() { q as f64 } else { 0.0 };
+        value += cash * (base + running.iter().enumerate().map(|(k, mass)| mass * (q + side * k as i64) as f64).sum::<f64>());
+        if held.is_none() && elapsed > 0.0
+            && let Some(first) = cycle.truncated.first()
+        {
+            // Before the first node the initial inventory is booked; the
+            // inventory may have moved by the lots filled by the first node,
+            // or left the cycle with its ended mass and the law's own error.
+            let ended = first.ended.iter().sum::<f64>();
+            error += cash.abs() * (first.filled_lots + span * (ended + 2.0 * first.error.mass));
+        }
+        if let Some(h) = held_at
+            && let Some(next) = cycle.truncated.get(h + 1)
+        {
+            let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
+            error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
+        }
     }
     Ok((value, error))
 }
@@ -630,5 +659,77 @@ mod tests {
         let mut work: usize = 1 << 30;
         let stopped = calendar_values(&inputs, 1.0, 0.5, 0.5, Some(std::time::Instant::now()), &mut work);
         assert!(stopped.is_err_and(|reason| reason.starts_with("Unknown: calendar recursion stopped")));
+    }
+
+    /// A cycle that rests 0.5 s (no fill) and then ends at its start
+    /// inventory, paying 1 at its end (#663 fixtures).
+    fn cycle() -> ReferenceCycle {
+        let node = |seconds: f64, running: f64, ended: f64, profit: f64| CycleTruncation {
+            seconds, running: vec![running], unanswered_rejection: 0.0, ended: vec![ended], profit, requests: 0.0,
+            capital_seconds: 0.0, holding: vec![seconds], terminal: vec![running],
+            terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
+            terminal_holding: vec![0.0], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
+            terminal_filled_lots: 0.0, terminal_price_moves: 0.0, terminal_order_money: 0.0,
+            terminal_order_seconds: 0.0, terminal_order_capital_seconds: 0.0,
+            error: super::super::kernel::TruncationError::default(),
+        };
+        ReferenceCycle {
+            side: 1,
+            rows: vec![super::super::kernel::CycleRow {
+                probability: 1.0, reach: vec![1.0], rest: vec![1.0], profit: 1.0, requests: 0.0, capital_seconds: 0.0,
+            }],
+            rejection: super::super::kernel::RejectionLaw {
+                share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),
+                fixed: true, margin: 0.0,
+            },
+            window_seconds: 1.0,
+            truncated: vec![node(0.5, 1.0, 0.0, 0.0), node(1.0, 0.0, 1.0, 1.0)],
+        }
+    }
+
+    /// #663 012cc792: a settlement before the cycle's first node is paid
+    /// on the inventory held (one lot, cash 1).
+    #[test]
+    fn funding_before_the_first_node_is_booked() {
+        let cycle = cycle();
+        let inputs = CalendarInputs {
+            lots: vec![1], actions: vec![CalendarAction::Quote(&cycle)], holding: &[0.0], terminal: &[0.0],
+            funding: vec![(0.25, 1.0)], request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0],
+            step_seconds: 0.5, start: None,
+        };
+        let mut work: usize = 1 << 20;
+        let values = calendar_values(&inputs, 1.0, 0.25, 0.0, None, &mut work).unwrap();
+        assert_eq!(values.at_now, [1.0]);
+    }
+
+    /// #659 106ce6d1 / #663 27c19db5: the truncation's request error is
+    /// priced at the request weight.
+    #[test]
+    fn the_truncations_request_error_is_priced() {
+        let cycle = cycle();
+        let mut uncertain = cycle.clone();
+        uncertain.truncated[0].error.requests = 1.0;
+        let inputs = |cycle| CalendarInputs {
+            lots: vec![0], actions: vec![CalendarAction::Quote(cycle)], holding: &[0.0], terminal: &[0.0],
+            funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0],
+            step_seconds: 0.5, start: None,
+        };
+        let mut work: usize = 1 << 20;
+        let baseline = calendar_values(&inputs(&cycle), 1.0, 0.5, 0.0, None, &mut work).unwrap();
+        let bounded = calendar_values(&inputs(&uncertain), 1.0, 0.5, 0.0, None, &mut work).unwrap();
+        let last = |output: &CalendarOutput| output.value_errors.last().unwrap()[0];
+        assert_eq!(last(&bounded) - last(&baseline), 3.0);
+    }
+
+    /// #663 ffb88ef6: the calendar times are charged before they are built.
+    #[test]
+    fn the_grid_is_charged_before_it_is_built() {
+        let inputs = CalendarInputs {
+            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
+            request_weight: 0.0, capital_weight: 0.0, gain: &[0.0], bias: &[0.0], step_seconds: 0.5, start: None,
+        };
+        let mut work: usize = 10;
+        let result = calendar_values(&inputs, 1e12, 1e12, 0.0, None, &mut work);
+        assert!(matches!(result, Err(reason) if solver_resource_exhausted(&reason)));
     }
 }

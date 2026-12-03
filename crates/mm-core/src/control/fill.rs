@@ -134,10 +134,9 @@ pub struct PostRejectionSupport {
 /// The rejection share of a Post sent at the cut (`age` = 0) over the
 /// rows of the cut's review, each `(π_r, a_r)`: its probability and the
 /// lower end of its time support, seconds. With matured own Posts, the
-/// support the Learner published from them
-/// (`ConfirmationLatencyLaw::post_rejection_interval`): a point when no
-/// matured Post is unresolved, otherwise the interval that puts the
-/// unresolved ones on either side. Without them, an interval from the row masses
+/// point the Learner published from them
+/// (`ConfirmationLatencyLaw::post_rejection_interval`). Without them, an
+/// interval from the row masses
 /// and the shared answer clock under
 /// `BookEventBeforeAnswer` only with an affirmative qualification. The
 /// caller must establish that the rejection causes in scope imply the
@@ -217,8 +216,7 @@ pub fn post_rejection_support(
 mod rejection_support_tests {
     use super::*;
     use crate::control::model::{
-        CalibrationInformation, CommandLawBasis, ConfirmationLatencyPoint, ExecutionEvidence, FillPriceResidualLaw,
-        Watermark,
+        CalibrationInformation, ConfirmationLatencyPoint, ExecutionEvidence, FillPriceResidualLaw, Watermark,
     };
 
     /// Cold start: no own Post has matured, so the outcome shares are
@@ -296,24 +294,6 @@ mod rejection_support_tests {
             assert_eq!(support.bound, Some(PostRejectionBound::VenueRule));
         }
     }
-
-    #[test]
-    fn unresolved_posts_widen_the_own_share() {
-        let mut execution = cold_start_execution();
-        let latency = execution.confirmation_latency.as_mut().unwrap();
-        latency.basis[0] = CommandLawBasis {
-            hazard_ratio: 1.0,
-            outcome_share_known: true,
-            rejection_share: Some(0.5),
-            unresolved_share: Some(0.2),
-            ..CommandLawBasis::default()
-        };
-        let support = post_rejection_support(&execution, [], None);
-        assert_eq!(support.bound, None);
-        assert!((support.share.lower - 0.4).abs() < 1e-12 && (support.share.upper - 0.6).abs() < 1e-12);
-        execution.confirmation_latency.as_mut().unwrap().basis[0].unresolved_share = Some(0.0);
-        assert_eq!(post_rejection_support(&execution, [], None).share, Interval { lower: 0.5, upper: 0.5 });
-    }
 }
 
 /// The point command laws of one execution law (final design §6): the Post
@@ -360,6 +340,21 @@ impl<'a> CommandClock<'a> {
     pub(super) fn post_answer_tail_seconds(&self) -> Result<f64> {
         self.law()?.answered_tail_seconds[0]
             .ok_or_else(|| "Unknown: the Post settlement clock has no bound past its last point".into())
+    }
+
+    /// The Post settlement clock R, whatever the outcome (accepted or
+    /// rejected), and the bound on E[settlement | past its last point]
+    /// (`ConfirmationLatencyLaw::answered`, `answered_tail_seconds`): the
+    /// rejections' receipts are a part of it of the rejected mass. Each
+    /// retained point is the clock at a received time, so the mass between
+    /// two points lies between their times.
+    pub(super) fn post_answer_clock(&self) -> Result<(&'a [super::model::ConfirmationLatencyPoint], Option<f64>)> {
+        let law = self.law()?;
+        let points = &law.answered[0];
+        if points.is_empty() {
+            return Err("Unknown: no Post settlement clock".into());
+        }
+        Ok((points, law.answered_tail_seconds[0]))
     }
 
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
