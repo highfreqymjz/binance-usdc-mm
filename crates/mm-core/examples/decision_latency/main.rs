@@ -558,6 +558,11 @@ fn watermark(sequence: u64) -> mm_core::control::model::Watermark {
 }
 
 fn run() -> Result<()> {
+    let decisions = match std::env::args().nth(1) {
+        Some(count) => count.parse::<std::num::NonZeroUsize>()
+            .map_err(|_| "decisions must be a positive count")?.get(),
+        None => 200,
+    };
     let words: Vec<String> = std::env::args().skip(3).collect();
     // The cut: 188.5 minutes before a Funding settlement, or 30 minutes
     // with `f30`.
@@ -854,7 +859,6 @@ fn run() -> Result<()> {
     drop(encoded);
     let snapshot = std::sync::Arc::unwrap_or_clone(snapshot);
     let state = verified(&state, Some(snapshot))?;
-    let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
     let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
     for (_, reason) in &first.decision.omissions {
