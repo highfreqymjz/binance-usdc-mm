@@ -3068,6 +3068,9 @@ impl State {
         //   moves a value by at most its variation times that range. A
         //   variation is at most 1.
         let mut need = [0_i64; 2];
+        // And per side, the positions each kept post's cycle reads: from the
+        // first lot behind the others' displayed lots to its last.
+        let mut reads: [Vec<(i64, i64)>; 2] = [Vec::new(), Vec::new()];
         for candidate in &reference_posts {
             let crate::control::select::CandidateKind::Post { side, price_ticks, lots } = candidate.kind else { continue };
             if if side > 0 { price_ticks < inputs.touch.bid_ticks } else { price_ticks > inputs.touch.ask_ticks } {
@@ -3075,7 +3078,11 @@ impl State {
             }
             if let Some(ahead) = crate::control::select::others_depth_lots(&inputs, side, price_ticks) {
                 let at = usize::from(side > 0);
-                need[at] = need[at].max(ahead.saturating_add(lots).min(position_limits[at]));
+                let last = ahead.saturating_add(lots).min(position_limits[at]);
+                need[at] = need[at].max(last);
+                if ahead < last {
+                    reads[at].push((ahead.saturating_add(1), last));
+                }
             }
         }
         let resolution = contract.notional(inputs.tick_atoms, inputs.lot_atoms)? as f64 / money_scale;
@@ -3169,6 +3176,7 @@ impl State {
                 in_flight_seconds, removal, own_lots, level_lots, position_limits,
                 Some(crate::control::kernel::CalendarRequest {
                     horizon: remaining.upper, need, cell_target, previous: source_law.as_deref().map(|law| &law.calendar),
+                    reads: [&reads[0], &reads[1]],
                 }),
                 &model.execution, queue_end, &mut work,
             ),
@@ -3183,8 +3191,8 @@ impl State {
         // The later stages again on the nodes the law chose.
         if let Ok(law) = queue_law.as_ref() {
             let (cycle_work, calendar) = estimates(law.calendar.seconds(), &review);
-            eprintln!("inventory reference: queue service law chose {} calendar nodes (estimated on {}, cell target {cell_target:.3e}, cells reached {:.3e}), cycle work {cycle_work:.3e}",
-                law.calendar.seconds().len(), first_nodes.len(), law.calendar.cells().iter().copied().fold(0.0_f64, f64::max));
+            eprintln!("inventory reference: queue service law chose {} calendar nodes (estimated on {}, cell target {cell_target:.3e}, reached {:?}, jumps excluded), cycle work {cycle_work:.3e}",
+                law.calendar.seconds().len(), first_nodes.len(), law.calendar.reached());
             for (stage, estimate) in [
                 ("quote scan", kept * (rows + fills + cycle_work)),
                 ("materialization", 2.0 * states * (rows + fills + cycle_work)),
@@ -3200,7 +3208,7 @@ impl State {
             }
         }
         let calendar_precision = queue_law.as_ref().ok().filter(|_| far_window.is_none())
-            .map(|law| (cell_target, law.calendar.cells().iter().copied().fold(0.0_f64, f64::max)));
+            .map(|law| (cell_target, law.calendar.reached()));
         let queue_by_budget = queue_law.as_ref().is_ok_and(|law| law.continuation_ended_by_budget());
         let calendar_by_budget = queue_law.as_ref().is_ok_and(|law| law.calendar_ended_by_budget());
         let (queue_law, queue_law_unavailable) = match queue_law {
@@ -3432,7 +3440,7 @@ impl State {
         match calendar_precision {
             Some((target, reached)) => {
                 solve.calendar_cell_target = Some(target);
-                solve.calendar_cells_reached = Some(reached);
+                solve.calendar_cells_reached = reached;
                 solve.calendar_value_error = (inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1))
                     .filter_map(|lots| values.at_clock(lots).ok().map(|(_, error)| error))
                     .reduce(f64::max);

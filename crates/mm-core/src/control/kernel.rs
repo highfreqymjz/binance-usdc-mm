@@ -3788,18 +3788,6 @@ impl QueueServiceLaw {
         }).fold(1.0, f64::min))
     }
 
-    /// Whether the calendar was left short of its request: no calendar solve
-    /// finished within the queue stage's time or the solver's resources, or
-    /// the refinement stopped with a cell above the requested change
-    /// (`InventoryReview::queue_service_law`). Its errors are published
-    /// either way; a reference that waits everywhere on it is not evidence.
-    pub fn calendar_ended_by_budget(&self) -> bool {
-        self.calendar.0.as_ref().is_some_and(|calendar| match calendar.cells.get() {
-            None => true,
-            Some(cells) => cells.iter().any(|&change| change > calendar.cell_target),
-        })
-    }
-
     /// Whether the calendar stopped short of its request: no calendar solve
     /// finished, or the precision reached (`QueueCalendar::reached`, the
     /// jumps left out) is above the cell target. False without a calendar.
