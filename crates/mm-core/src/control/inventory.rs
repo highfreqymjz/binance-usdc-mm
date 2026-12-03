@@ -2255,19 +2255,52 @@ impl InventoryPolicy {
             Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured, near))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
-        // its own duration against the same values, less waiting's. Far from
+        // its own duration against the same values, less waiting's. A quote
+        // is its cycle at the joint law of its acceptance and its rows that
+        // is worst under these finite-horizon values (final design §6/§7,
+        // `ReferenceCycle::worst`): each row's accepted law totals with its
+        // own successors and duration, a rejection is one request back at
+        // the state, each second it waits for its receipt its holding reward
+        // and margin less the state's own ∂V/∂t; the total is linear in the
+        // allocation, so the greedy allocation is the infimum. Far from
         // every boundary (`FarValues`) a quote whose successors leave its
         // closed class reads the unknown difference of class constants: it
         // has no advantage here, and keeps its place.
-        let advantages = |published_laws: &[Option<ReviewLaw>], values: &InventoryValues, at_now: &[f64], slope: &[f64]| -> Vec<Option<f64>> {
+        let advantages = |policy: &Self, values: &InventoryValues, at_now: &[f64], slope: &[f64], work: &mut dyn SolverWork|
+            -> Result<Vec<Option<f64>>>
+        {
             let total = |law: &ReviewLaw, at: usize| -> f64 {
                 law.reward - at_now[at]
                     + law.successors.iter().map(|&(target, probability)| probability * (at_now[target] - slope[target] * law.seconds)).sum::<f64>()
             };
             let within_class = |law: &ReviewLaw, at: usize| values.far.as_ref().is_none_or(|far|
                 law.successors.iter().all(|&(target, _)| far.comparable(target, at)));
-            (0..count).map(|at| published_laws[at].as_ref().filter(|law| within_class(law, at))
-                .map(|law| total(law, at) - total(&waits[at], at))).collect()
+            let mut advantage = vec![None; count];
+            for at in 0..count {
+                let Some(cycle) = policy.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()) else { continue };
+                let rows = cycle.rows.len();
+                work.charge(rows.saturating_mul(cycle.rows.first().map_or(0, |row| row.reach.len()) + 4))?;
+                let mut accepted = Vec::with_capacity(rows);
+                let mut comparable = true;
+                for row in 0..rows {
+                    let mut unit = vec![0.0; rows];
+                    unit[row] = 1.0;
+                    let one = CycleAllocation { accepted: unit, rejected: 0.0, rejected_seconds: 0.0 };
+                    let (law, _) = cycle_law(cycle, &one, at).ok_or("SMDP policy quote left the lattice")?;
+                    comparable &= within_class(&law, at);
+                    accepted.push((0.0, total(&law, at)));
+                }
+                if !comparable {
+                    continue;
+                }
+                let rejected = (0.0, -request_weight);
+                let per_second = holding[at] - capital_weight * cycle.rejection.margin - slope[at];
+                let allocation = cycle.worst(&accepted, rejected, per_second, 0.0, work)?;
+                let worst = allocation.accepted.iter().zip(&accepted).map(|(mass, value)| mass * value.1).sum::<f64>()
+                    + allocation.rejected * rejected.1 + per_second * allocation.rejected_seconds;
+                advantage[at] = Some(worst - total(&waits[at], at));
+            }
+            Ok(advantage)
         };
         // The published quotes at their worst joint laws under the published
         // policy's own values (`robust`), with their expected requests.
@@ -2282,7 +2315,7 @@ impl InventoryPolicy {
         let (mut values, at_now, slope, mut reference, mut values_stopped, completed, mut measured_windows, mut near_boundary) =
             evaluate(&mut self, &published_laws, plan.begin(stages[1], work)?, &mut scan, work)?;
         plan.complete(stages[1], completed);
-        let mut advantage = advantages(&published_laws, &values, &at_now, &slope);
+        let mut advantage = advantages(&self, &values, &at_now, &slope, work)?;
         // The decomposition of the best published quote's advantage and of
         // the Wait it is judged against, for the solve's log: reward, the
         // successors' values now, their decline over the action's duration,
@@ -2332,7 +2365,7 @@ impl InventoryPolicy {
             reference = again_reference;
             values_stopped = again_stopped;
             measured_windows = again_windows;
-            advantage = advantages(&published_laws, &values, &at_now, &slope);
+            advantage = advantages(&self, &values, &at_now, &slope, work)?;
         }
         for (state, advantage) in self.states.iter_mut().zip(advantage) {
             if let (Some(quote), Some(advantage)) = (&mut state.reference_action, advantage) {

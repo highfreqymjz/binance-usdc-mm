@@ -6291,4 +6291,76 @@ mod cycle_row_tests {
             }
         }
     }
+
+    /// The greedy allocation is the least total over every joint law of
+    /// the support (`ReferenceCycle::worst`), against random feasible ones:
+    /// rows' accepted masses, the rejected share inside its support and its
+    /// receipts any part of the settlement clock of that mass.
+    #[test]
+    fn the_greedy_allocation_is_the_least() {
+        use super::{CycleRow, ReferenceCycle, RejectionLaw};
+        let branch = |probability: f64| CycleRow {
+            probability, reach: vec![0.5], rest: vec![1.0], profit: 0.0, requests: 1.0, capital_seconds: 0.0,
+        };
+        let cycle = ReferenceCycle {
+            side: 1, rows: vec![branch(0.2), branch(0.3), branch(0.5)],
+            rejection: RejectionLaw {
+                share: super::Interval::new(0.1, 0.45).unwrap(),
+                clock: vec![(0.0, 0.1, 0.3), (0.1, 0.4, 0.3), (0.4, 1.5, 0.4)], tail: (0.0, 1.5, None), fixed: false, margin: 1.0,
+            },
+            window_seconds: 1.0, truncated: Vec::new(),
+        };
+        let accepted = [(0.0, 2.0), (0.0, -1.0), (0.0, 0.5)];
+        let rejected = (0.0, 0.25);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for per_second in [-0.8, 0.0, 0.6] {
+            let mut work = usize::MAX / 4;
+            let greedy = cycle.worst(&accepted, rejected, per_second, 0.0, &mut work).unwrap();
+            let total = |accepted_mass: &[f64], rejected_mass: f64, seconds: f64| -> f64 {
+                accepted_mass.iter().zip(&accepted).map(|(mass, value)| mass * value.1).sum::<f64>()
+                    + rejected_mass * rejected.1 + per_second * seconds
+            };
+            let least = total(&greedy.accepted, greedy.rejected, greedy.rejected_seconds);
+            let rejected_mass: f64 = cycle.rows.iter().zip(&greedy.accepted).map(|(row, mass)| row.probability - mass).sum();
+            assert!((rejected_mass - greedy.rejected).abs() < 1e-12);
+            assert!((0.1 - 1e-12..=0.45 + 1e-12).contains(&greedy.rejected), "{per_second}: {greedy:?}");
+            for _ in 0..20_000 {
+                let share = 0.1 + 0.35 * uniform();
+                // Rows: rejected masses in their capacities summing to `share`.
+                let mut left = share;
+                let mut masses: Vec<f64> = cycle.rows.iter().map(|row| row.probability).collect();
+                let mut order = [0usize, 1, 2];
+                order.sort_by(|_, _| if uniform() < 0.5 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+                for (index, &row) in order.iter().enumerate() {
+                    let take = if index == 2 { left.min(masses[row]) } else { (uniform() * masses[row]).min(left) };
+                    masses[row] -= take;
+                    left -= take;
+                }
+                if left > 1e-12 {
+                    continue;
+                }
+                // Receipts: any part of the clock of mass `share`, anywhere inside each atom.
+                let clock = &cycle.rejection.clock;
+                let mut used: Vec<f64> = clock.iter().map(|&(_, _, mass)| uniform() * mass).collect();
+                let mut placed: f64 = used.iter().sum();
+                if placed > share {
+                    used.iter_mut().for_each(|part| *part *= share / placed);
+                    placed = share;
+                }
+                for (part, &(_, _, mass)) in used.iter_mut().zip(clock) {
+                    let take = (mass - *part).min(share - placed);
+                    *part += take;
+                    placed += take;
+                }
+                let seconds: f64 = used.iter().zip(clock).map(|(part, &(lo, hi, _))| part * (lo + (hi - lo) * uniform())).sum();
+                assert!(total(&masses, placed, seconds) >= least - 1e-12, "{per_second}: {masses:?} {placed} {seconds} below {least}");
+            }
+        }
+    }
 }
