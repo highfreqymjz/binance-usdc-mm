@@ -83,6 +83,30 @@ impl FundingHistory {
     }
 }
 
+/// The venue's standard Funding rate floor and cap for a contract without
+/// an adjustment published by fundingInfo, as Binance's USDⓈ-M rules state
+/// them ("Introduction to Binance Futures Funding Rates", §7 Step 5,
+/// https://www.binance.com/en/support/faq/introduction-to-binance-futures-funding-rates-360033525031,
+/// updated 2026-03-06): for the listed major symbols the cap is
+/// 0.75 × the maintenance margin ratio at the maximum leverage level and the
+/// floor its negative; for every other USDⓈ-M perpetual the cap and floor
+/// are ±2%. Which list a symbol is on is not a fact this system reads, so
+/// the support is the wider of the two rules, ±max(0.75·MMR, 2%), which
+/// holds the settled rate under either. MMR at the maximum leverage level
+/// is the ratio of the first leverage bracket (notional from zero: the
+/// venue's brackets lower the leverage as the notional grows). Adjusted
+/// bounds, when published, replace these (`FundingHistory::adjusted_rate_bounds`).
+pub fn standard_funding_rate_bounds(contract: &crate::contracts::Contract) -> Option<crate::control::interval::Interval> {
+    use crate::control::interval::Interval;
+    let first = contract.maintenance.first().filter(|bracket| bracket.floor == 0 && bracket.rate_denominator > 0)?;
+    let listed = Interval::from_integer(first.rate_numerator)
+        .div_positive(Interval::from_integer(first.rate_denominator)).ok()?
+        .mul(Interval::from_integer(3)).ok()?.div_positive(Interval::from_integer(4)).ok()?;
+    let other = Interval::from_integer(2).div_positive(Interval::from_integer(100)).ok()?;
+    let bound = listed.upper.max(other.upper);
+    Interval::new(-bound, bound).ok()
+}
+
 /// Decimal places of `FundingSettlementObservation::rate_atoms`.
 pub const SETTLED_FUNDING_RATE_SCALE: u8 = 18;
 

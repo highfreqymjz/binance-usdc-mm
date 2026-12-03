@@ -3186,12 +3186,13 @@ struct FundingPoint<'a> {
 }
 
 /// The venue's current forecast and the regular calendar the points of a
-/// solve stand on.
+/// solve stand on, with the venue's standard rate bounds for the contract.
 struct FundingCalendar<'a> {
     forecast: &'a mm_core::facts::FundingForecast,
     history: &'a mm_core::facts::FundingHistory,
     cadence: u64,
     band: u32,
+    standard_bounds: Option<Interval>,
 }
 
 impl FundingForecastCalibration {
@@ -3226,6 +3227,7 @@ impl FundingForecastCalibration {
         Some(FundingCalendar {
             forecast, history, cadence: following_ms - forecast.next_funding_ms,
             band: forecast.lead_ms()?.checked_ilog2()?,
+            standard_bounds: mm_core::facts::standard_funding_rate_bounds(&state.config.contract),
         })
     }
 
@@ -3316,13 +3318,15 @@ impl FundingForecastCalibration {
     /// support is the 95% split-conformal interval of the (step, band)
     /// group's absolute errors around the current forecast (exchangeable
     /// errors at the same step, lead band and regular cadence) once the
-    /// group holds the samples its rank needs, otherwise the venue's
-    /// published rate floor and cap for the symbol, each hulled with the
-    /// point. Without either there is no support and no prediction.
+    /// group holds the samples its rank needs, otherwise the venue's rate
+    /// floor and cap: the adjusted ones fundingInfo published for the
+    /// symbol, or else the standard ones of the venue's rules
+    /// (`facts::standard_funding_rate_bounds`), each hulled with the point.
     fn prediction(
         calendar: &FundingCalendar<'_>, through: &Watermark, point: &FundingPoint<'_>,
     ) -> Option<mm_core::facts::LocalFundingPrediction> {
-        let (forecast, history) = (calendar.forecast, calendar.history);
+        let history = calendar.history;
+        let forecast = calendar.forecast;
         let mut absolute = point.absolute.clone();
         let rank = ((absolute.len() + 1) * 95).div_ceil(100);
         let support = if !absolute.is_empty() && rank <= absolute.len() {
@@ -3330,10 +3334,14 @@ impl FundingForecastCalibration {
             let radius = absolute[rank - 1];
             forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
         } else {
-            let (floor, cap) = history.adjusted_rate_bounds?;
-            let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
-            Interval::from_integer(floor).div_positive(scale).ok()?
-                .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
+            match history.adjusted_rate_bounds {
+                Some((floor, cap)) => {
+                    let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
+                    Interval::from_integer(floor).div_positive(scale).ok()?
+                        .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
+                }
+                None => calendar.standard_bounds?,
+            }
         };
         let rate = support.hull(Interval::point(point.rate));
         Some(mm_core::facts::LocalFundingPrediction {
@@ -3357,14 +3365,25 @@ impl FundingForecastCalibration {
             self.pending.entry(forecast.next_funding_ms).or_default()
                 .insert(band, CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
         }
+        // A settlement pairs once, when its history and a forecast of the
+        // settlement after it are both committed: the history refresh and
+        // the forecast stream's advance can come in either order.
         let Some(history) = after.funding_history.as_ref().filter(|history| {
-            history.complete && before.funding_history.as_ref() != Some(*history)
+            history.complete && (before.funding_history.as_ref() != Some(*history)
+                || before.funding_forecast != after.funding_forecast)
         }) else { return Ok(()) };
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
-        let Some(cadence) = history.following_regular_settlement_ms(actual.settlement_ms)
-            .and_then(|following| following.checked_sub(actual.settlement_ms)).filter(|cadence| *cadence > 0)
+        // The regular cadence from the venue's current calendar: its next
+        // settlement less the latest settled one (the same source as
+        // `calendar` and `group_errors`). Asking the calendar for the
+        // settlement after the latest settled one measures that one against
+        // itself and gives no interval.
+        let Some(cadence) = after.funding_forecast.as_ref()
+            .and_then(|forecast| history.following_regular_settlement_ms(forecast.next_funding_ms)
+                .and_then(|following| following.checked_sub(forecast.next_funding_ms)))
+            .filter(|cadence| *cadence > 0)
         else { return Ok(()) };
         // Steps the authorized horizon can use: the settlements from one
         // target to the authorized end, plus one past it.
@@ -3396,9 +3415,12 @@ impl FundingForecastCalibration {
                 paired = true;
             }
         }
-        if paired {
-            self.matched = self.matched.saturating_add(1);
+        if !paired {
+            // Nothing committed for this settlement yet: keep every group
+            // as it is and try again at the next forecast or history.
+            return Ok(());
         }
+        self.matched = self.matched.saturating_add(1);
         // A target can pair with the settlements of the horizon after it;
         // older targets (and any target that is not a regular settlement)
         // can pair no more.
