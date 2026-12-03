@@ -2656,20 +2656,7 @@ impl ZeroTimeObservation {
         {
             return None;
         }
-        let wealth = |state: &State| -> Option<i128> {
-            if !state.position_confirmed || state.ledger.missing_fees() != 0 {
-                return None;
-            }
-            if state.ledger.position == 0 {
-                return cash(state);
-            }
-            let mark = state.official_mark.as_ref()?;
-            let maximum = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
-            if clock_ns.checked_sub(mark.receive_ns)? > maximum {
-                return None;
-            }
-            state.ledger.exact_trading_wealth(mark.price_atoms, state.config.contract.money_decimals).ok()
-        };
+        let wealth = |state: &State| state.marked_trading_wealth(clock_ns).and_then(|wealth| wealth.trading_wealth_18());
         let marked_wealth = wealth(before).zip(wealth(after)).and_then(|(start, end)| end.checked_sub(start));
         let reference = (|| {
             let snapshot = before.control.as_ref()?;

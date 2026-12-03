@@ -21,6 +21,101 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// What a stream worker hands to the service: a record, or the reason the
+/// worker ended (`private`, reason) after its last record.
+type Handed = std::result::Result<stream::Record, (bool, String)>;
+
+/// The two streams' ingress queues, taken in receive order (R3 §1: the
+/// local receive sequence defines the processing order). Each queue is
+/// bounded on its own, so a full public queue never refuses a private
+/// record; each keeps its stream's order (one worker per queue). The record
+/// taken next is the earlier received of the two queue heads, the private
+/// one on a tie. A worker's end comes after all its records and is taken
+/// once the other head, if any, has been taken.
+struct Ingress {
+    /// [public, private].
+    queues: [mpsc::Receiver<Handed>; 2],
+    /// Each queue's head, taken off the queue but not yet handed out.
+    heads: [Option<Handed>; 2],
+    /// Queues whose worker is gone and which are empty.
+    closed: [bool; 2],
+}
+
+impl Ingress {
+    fn new(public: mpsc::Receiver<Handed>, private: mpsc::Receiver<Handed>) -> Self {
+        Self {
+            queues: [public, private],
+            heads: [None, None],
+            closed: [false, false],
+        }
+    }
+
+    /// Takes the head of queue `side` off it if none is held.
+    fn fill(&mut self, side: usize) {
+        if self.heads[side].is_none() && !self.closed[side] {
+            match self.queues[side].try_recv() {
+                Ok(handed) => self.heads[side] = Some(handed),
+                Err(mpsc::TryRecvError::Disconnected) => self.closed[side] = true,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// The receive order of a held head; a worker's end is after anything.
+    fn order(head: &Option<Handed>) -> Option<u64> {
+        head.as_ref()
+            .map(|handed| handed.as_ref().map_or(u64::MAX, |record| record.receive_ns))
+    }
+
+    /// The side whose held head is taken next, with private winning a tie.
+    fn first(&self) -> Option<usize> {
+        match (Self::order(&self.heads[0]), Self::order(&self.heads[1])) {
+            (Some(public), Some(private)) => Some(if public < private { 0 } else { 1 }),
+            (Some(_), None) => Some(0),
+            (None, Some(_)) => Some(1),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether anything is queued: Disconnected once both workers are gone
+    /// and nothing of theirs is left.
+    fn poll(&mut self) -> std::result::Result<(), mpsc::TryRecvError> {
+        self.fill(0);
+        self.fill(1);
+        if self.first().is_some() {
+            Ok(())
+        } else if self.closed == [true, true] {
+            Err(mpsc::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+
+    /// The next record in receive order.
+    fn next(&mut self) -> std::result::Result<Handed, mpsc::TryRecvError> {
+        self.poll()?;
+        let side = self.first().ok_or(mpsc::TryRecvError::Empty)?;
+        self.heads[side].take().ok_or(mpsc::TryRecvError::Empty)
+    }
+
+    /// Whether anything of the public stream is still queued.
+    fn public_queued(&mut self) -> bool {
+        self.fill(0);
+        self.heads[0].is_some()
+    }
+
+    /// Receipt time of the record taken next among the heads already held,
+    /// without taking anything off the queues; a worker's end counts as
+    /// received now.
+    fn held_receive_ns(&self) -> Option<Option<u64>> {
+        self.first().map(|side| {
+            self.heads[side]
+                .as_ref()
+                .and_then(|handed| handed.as_ref().ok().map(|record| record.receive_ns))
+        })
+    }
+}
+
 /// Decision notes of this turn into the run log: every record and every
 /// refusal, with the chosen candidate's score and the review it is held to.
 fn emit_decision_notes(
@@ -300,17 +395,22 @@ impl CheckpointConfig {
         })
     }
 }
-/// A public connection whose records cannot be queued, or wait longer than
-/// the backlog bound, is overloaded: its queued backlog is dropped unjournaled,
-/// the book is invalid (the gate admits no new risk on it, the model is
-/// unavailable and resting quotes fall to its cancel policy), the account
-/// recovery starts over as after any public disconnect (account health is
-/// bound to the book epoch), and the worker subscribes afresh from a
-/// snapshot, whose request the broker admits against the request budget.
-/// Decisions resume only on the fresh book. An overload is a degraded
-/// market view, not a fault of the account: it never stops the service.
-/// This is the book-invalid reason it records. Private evidence cannot be
-/// shed: a private overload always stops the service.
+/// A public connection whose next record cannot be queued is overloaded: that
+/// record and whatever the connection delivers after it are not observed.
+/// The records it queued before are facts and are applied and journaled
+/// like any other (a burst merges the economic reviews between them, never
+/// the facts). Where they end, the gap is declared: the book is invalid
+/// (the gate admits no new risk on it, the model is unavailable and resting
+/// quotes fall to its cancel policy), the account recovery starts over as
+/// after any public disconnect (account health is bound to the book epoch),
+/// and the worker subscribes afresh from a snapshot, whose request the
+/// broker admits against the request budget. Decisions resume only on the
+/// fresh book. How long a queued record waited is reported, not a reason to
+/// discard it: the Core's own market-age bounds decide what a decision may
+/// use. An overload is a degraded market view, not a fault of the account:
+/// it never stops the service. This is the book-invalid reason it records.
+/// Private evidence cannot be lost: a private overload always stops the
+/// service.
 pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
@@ -318,9 +418,10 @@ pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 fn default_wal_bytes() -> u64 {
     1 << 30
 }
-/// About 16x the largest burst in the recorded Binance throughput profile.
-/// Memory: 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about
-/// 10 MiB), plus each queued record's raw frame, about 26 MiB when full.
+/// Capacity of each ingress queue (public, private). About 16x the largest
+/// burst in the recorded Binance throughput profile. Memory per queue:
+/// 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about 10 MiB), plus
+/// each queued record's raw frame, about 26 MiB when full.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
 /// Upper bound of one preallocated ingress queue slot.
 pub const INGRESS_SLOT_BYTES: usize = 152;
@@ -349,11 +450,11 @@ const REFERENCE_PERIODS_PER_TTL: u64 = 3;
 /// connection alive and may be far longer.
 pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
     REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL * 1_000_000;
-/// With execution, the longest ingress delivery deadline and account health
-/// lifetime (`execution.recovery.health_ttl_ms`).
+/// With execution, the longest account health lifetime
+/// (`execution.recovery.health_ttl_ms`).
 pub const MAXIMUM_EXECUTION_DELIVERY_MS: u64 = 5_000;
-/// Market freshness of a service that can hold orders: the delivery deadline
-/// is bounded, and a released model's market age is bounded.
+/// Market freshness of a service that can hold orders: account health's
+/// lifetime is bounded, and a released model's market age is bounded.
 /// Deadman renewals, one per `renewal_interval_ms` whether confirmed or
 /// lost, may take at most half of every budget dimension they are charged
 /// to (`command_costs.deadman`): a window of `window_ms` holds up to
@@ -395,8 +496,8 @@ pub fn validate_execution_freshness(
     if delivery > MAXIMUM_EXECUTION_DELIVERY_MS {
         return Err(format!(
             "execution.recovery.health_ttl_ms ({delivery}) exceeds \
-             {MAXIMUM_EXECUTION_DELIVERY_MS} ms: it bounds how late market and account \
-             evidence may be applied"
+             {MAXIMUM_EXECUTION_DELIVERY_MS} ms: it bounds how long account health \
+             stays valid"
         ));
     }
     match maximum_market_age_ns {
@@ -670,9 +771,9 @@ pub struct Report {
     pub peak_rss_bytes: Option<u64>,
     pub records: u64,
     pub failures: u64,
-    /// Public records dropped unjournaled: queued backlog of overloaded
-    /// connections, and every public record once the core WAL reached its
-    /// safety reserve.
+    /// Public records not journaled: the queued backlog read across a clock
+    /// jump (its receive stamps are not arrival times), and every public
+    /// record once the core WAL reached its safety reserve.
     pub shed_records: u64,
     /// Clock jumps seen (`ClockJumpConfig`).
     pub clock_jumps: u64,
@@ -1285,7 +1386,11 @@ pub(crate) fn run_stoppable(
         &engine.state().requests,
     );
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    // One bounded queue per stream, so a full public queue never refuses a
+    // private record; the two are taken in receive order (`Ingress`).
+    let (tx_public, rx_public) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    let (tx_private, rx_private) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    let mut ingress = Ingress::new(rx_public, rx_private);
     // What ends this thread's idle park (#409 K0): a queued stream record,
     // a finished decision, a durable order attempt, a venue response.
     let service_waker = crate::wake::Waker::current();
@@ -1300,10 +1405,13 @@ pub(crate) fn run_stoppable(
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
-    // Connections whose records could not be queued (or, public, waited past
-    // the backlog bound): set by the workers and the service.
+    // Connections whose next record could not be queued: set by the workers.
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
+    // Overloaded connections whose gap the service has declared: a worker
+    // reconnects after an overload only once its gap is declared.
+    let declared_public = stream::Restart::default();
+    let declared_private = stream::Restart::default();
     // Immediate private pings requested by the account recovery.
     let private_ping = stream::PingNow::new();
     session.bind_private_ping(private_ping.clone());
@@ -1320,7 +1428,7 @@ pub(crate) fn run_stoppable(
         if startup_interrupted {
             continue;
         }
-        let tx = tx.clone();
+        let tx = if private { tx_private.clone() } else { tx_public.clone() };
         let waker = service_waker.clone();
         let options = stream::Options {
             binding: stream_binding.clone(),
@@ -1342,6 +1450,11 @@ pub(crate) fn run_stoppable(
                 overload_private.clone()
             } else {
                 overload_public.clone()
+            },
+            declared: if private {
+                declared_private.clone()
+            } else {
+                declared_public.clone()
             },
             stop: stop.clone(),
             tuning: config.stream_tuning(),
@@ -1387,7 +1500,8 @@ pub(crate) fn run_stoppable(
             waker.unpark();
         }));
     }
-    drop(tx);
+    drop(tx_public);
+    drop(tx_private);
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
     let mut last_ingress_lag_ns = None;
@@ -1395,27 +1509,44 @@ pub(crate) fn run_stoppable(
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
     let mut shutdown_started_ns = None;
-    let mut buffered = None;
-    // Latest public connection whose backlog is being dropped.
+    // Latest public connection whose backlog is dropped across a clock jump.
     let mut shed_public: Option<u32> = None;
     let mut dropped = 0u64;
-    // Records dropped from overloaded backlogs, and the overload event whose
-    // backlog is still being dropped: (connection, total before it). Logged
-    // once its backlog is gone, so it carries what that overload dropped.
-    let mut overload_dropped = 0u64;
-    let mut overload_pending: Option<(u32, u64)> = None;
-    let note_overload =
-        |runlog: &crate::runlog::RunLog, pending: &mut Option<(u32, u64)>, total: u64| {
-            if let Some((connection, before)) = pending.take() {
+    // Latest public connection that overloaded, and the overload whose gap
+    // is not declared yet: (connection, journaled). `journaled` counts that
+    // connection's public records applied and journaled after the service
+    // saw the overload, not those it had already applied before. The gap is
+    // declared where that connection's queued records end: at its end
+    // record or once nothing public is queued. The worker reconnects only
+    // after that (`declared_public`), so no successor's record and no later
+    // overload precedes the declaration.
+    let mut overloaded_public: Option<u32> = None;
+    let mut overload_open: Option<(u32, u64)> = None;
+    // Declare the gap of the open overload: what follows its last queued
+    // record was not observed. The worker may then resubscribe.
+    macro_rules! declare_overload_gap {
+        () => {
+            if let Some((connection, journaled)) = overload_open.take() {
+                declared_public.request(connection);
+                session.disconnect_public(&mut engine, PUBLIC_OVERLOAD_HALT)?;
+                if let Some(driver) = &mut driver {
+                    driver.reset_recovery(&mut engine)?;
+                }
+                report_input_fault(&runlog, engine.state(), false, format!(
+                    "public ingress overload: connection {connection} not observed after its last queued record"
+                ));
                 runlog.emit(
                     Log::new(Category::Connection, Reason::ReconnectIngressOverload)
                         .stream(false)
                         .epoch(connection.into())
-                        .value("dropped", total.saturating_sub(before))
-                        .value("dropped_total", total),
+                        .wal_seq(engine.wal_sequence())
+                        .value("backlog_journaled", journaled)
+                        .detail(PUBLIC_OVERLOAD_HALT),
                 );
+                failures += 1;
             }
         };
+    }
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
     let mut clock = ClockWatch::new(ClockJumpConfig::default());
@@ -1431,9 +1562,6 @@ pub(crate) fn run_stoppable(
     // Latest connections a record came from.
     let mut public_connection: Option<u32> = None;
     let mut private_connection: Option<u32> = None;
-    let backlog_ns = execution.recovery.health_ttl_ms
-        .checked_mul(1_000_000)
-        .ok_or("backlog bound overflow")?;
     // A fatal stop first sends what the kernel's emergency plan allows,
     // within one request timeout, then stops; the deadman covers the rest.
     let exit_timeout = Duration::from_millis(config.timeout_ms);
@@ -1568,6 +1696,19 @@ pub(crate) fn run_stoppable(
                 if let Some(connection) = public_connection {
                     shed_public = Some(shed_public.map_or(connection, |s| s.max(connection)));
                     restart_public.request(connection);
+                }
+                // An overload whose gap is not declared yet is covered by
+                // this break: its remaining backlog is shed with the rest.
+                if let Some((connection, journaled)) = overload_open.take() {
+                    declared_public.request(connection);
+                    runlog.emit(
+                        Log::new(Category::Connection, Reason::ReconnectIngressOverload)
+                            .stream(false)
+                            .epoch(connection.into())
+                            .wal_seq(engine.wal_sequence())
+                            .value("backlog_journaled", journaled)
+                            .detail(CLOCK_JUMP),
+                    );
                 }
                 session.disconnect_public(&mut engine, CLOCK_JUMP)?;
                 engine.apply(Event::ClockDiscontinuity {
@@ -1733,29 +1874,23 @@ pub(crate) fn run_stoppable(
                             .into(),
                     );
                 }
+                // A public overload: the worker queued everything it read
+                // before the record it could not queue, and raised this flag
+                // after (`stream::Restart` orders the two). Its queued
+                // records are applied below; the gap follows the last one.
                 if let Some(connection) = overload_public.latest()
-                    && shed_public.is_none_or(|shed| connection > shed)
+                    && overloaded_public.is_none_or(|seen| connection > seen)
                 {
-                    shed_public = Some(connection);
-                    note_overload(&runlog, &mut overload_pending, overload_dropped);
-                    overload_pending = Some((connection, overload_dropped));
-                    session.disconnect_public(&mut engine, PUBLIC_OVERLOAD_HALT)?;
-                    if let Some(driver) = &mut driver {
-                        driver.reset_recovery(&mut engine)?;
-                    }
-                    restart_public.request(connection);
-                    report_input_fault(&runlog, engine.state(), false, format!(
-                                "public ingress overload: backlog of connection {connection} dropped"
-                            ));
-                    failures += 1;
+                    overloaded_public = Some(connection);
+                    overload_open = Some((connection, 0));
                 }
-                let received = match buffered.take().map_or_else(|| rx.try_recv(), Ok) {
-                    Ok(record) => record,
-                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
-                        // Nothing of the shed backlog is left queued.
-                        note_overload(&runlog, &mut overload_pending, overload_dropped);
-                        break;
-                    }
+                // Nothing public left queued: the overloaded connection's
+                // records all came before.
+                if overload_open.is_some() && !ingress.public_queued() {
+                    declare_overload_gap!();
+                }
+                let Ok(received) = ingress.next() else {
+                    break;
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
                 if let Ok(record) = &received {
@@ -1766,21 +1901,36 @@ pub(crate) fn run_stoppable(
                     };
                     *latest = Some(latest.map_or(record.connection, |c| c.max(record.connection)));
                 }
-                // The shed connection's queued records are dropped unjournaled:
-                // they never entered the service. Private records are kept.
+                // A public record read before a clock jump was seen carries a
+                // receive stamp that is not its arrival time: it is not an
+                // observation on this clock and is not journaled. Private
+                // records are kept.
                 if let Ok(record) = &received
                     && !record.body.private()
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
-                    overload_dropped = overload_dropped.saturating_add(1);
                     continue;
                 }
-                // A successor's record: the shed backlog is behind it.
+                // The end of an overloaded connection is its gap, declared
+                // once: it is not applied as a disconnect of its own, and
+                // after the gap was declared it adds nothing. The end of an
+                // earlier connection is its own disconnect.
+                if let Ok(record) = &received
+                    && matches!(record.body, stream::Body::Ended { private: false, .. })
+                    && overloaded_public == Some(record.connection)
+                {
+                    declare_overload_gap!();
+                    continue;
+                }
+                // A public record of the overloaded connection is one of its
+                // queued facts.
                 if let Ok(record) = &received
                     && !record.body.private()
+                    && let Some((connection, journaled)) = &mut overload_open
+                    && record.connection == *connection
                 {
-                    note_overload(&runlog, &mut overload_pending, overload_dropped);
+                    *journaled = journaled.saturating_add(1);
                 }
                 // A core WAL at its safety reserve can no longer record public
                 // observations: stop them for this run, before one is refused.
@@ -1822,45 +1972,6 @@ pub(crate) fn run_stoppable(
                         last_ingress_lag_ns = Some(ingress_lag);
                         latency.record(Stage::IngressLag, ingress_lag);
                         crate::stage_marks::begin_if_idle(ingress_lag);
-                        // A public backlog past the bound is an overload: shed
-                        // on the next record, as a full queue would be.
-                        if !record.body.private()
-                            && now.saturating_sub(record.receive_ns) > backlog_ns
-                        {
-                            overload_public.request(record.connection);
-                            runlog.emit(
-                                Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
-                                    .stream(false)
-                                    .epoch(record.connection.into())
-                                    .value("lag_ns", now.saturating_sub(record.receive_ns)),
-                            );
-                            continue;
-                        }
-                        if record.body.private()
-                            && now.saturating_sub(record.receive_ns)
-                                > execution
-                                    .recovery
-                                    .health_ttl_ms
-                                    .checked_mul(1_000_000)
-                                    .ok_or("delivery bound overflow")?
-                        {
-                            // Private evidence is never shed: the connection is
-                            // replaced and the account reconciled afresh.
-                            session.disconnect(&mut engine, true)?;
-                            if let Some(driver) = &mut driver {
-                                driver.reset_recovery(&mut engine)?;
-                            }
-                            restart_private.request(record.connection);
-                            report_input_fault(&runlog, engine.state(), true, "input delivery deadline exceeded".into());
-                            runlog.emit(
-                                Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
-                                    .stream(true)
-                                    .epoch(record.connection.into())
-                                    .value("lag_ns", now.saturating_sub(record.receive_ns)),
-                            );
-                            failures += 1;
-                            continue;
-                        }
                         if let stream::Body::Ended { reason, .. } = &record.body {
                             // The worker's reason is not otherwise retained.
                             eprintln!(
@@ -2006,19 +2117,16 @@ pub(crate) fn run_stoppable(
             }
             // Background work yields while a record is still queued at the
             // end of this turn. A drain that ended on its own bound (count,
-            // time or a checkpoint cut) did not see the queue empty: the
-            // record at its head, if there is one, is taken now and applied
-            // first by the next turn, and its age is the backlog's. Reported
+            // time or a checkpoint cut) did not see the queues empty: their
+            // heads, if any, are taken off now, the earlier received is
+            // applied first by the next turn, and its age is the backlog's. Reported
             // on every turn, before anything below can end the turn early.
-            if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut)
-                && buffered.is_none()
-                && let Ok(record) = rx.try_recv()
-            {
-                buffered = Some(record);
+            if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut) {
+                let _ = ingress.poll();
             }
-            crate::model_lifecycle::background::event_turn(buffered.as_ref().map(|queued| {
+            crate::model_lifecycle::background::event_turn(ingress.held_receive_ns().map(|queued| {
                 let now = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                queued.as_ref().map_or(0, |record| now.saturating_sub(record.receive_ns))
+                queued.map_or(0, |receive_ns| now.saturating_sub(receive_ns))
             }));
             // Only what takes or replaces the journal's files waits for a
             // turn without a flush in flight: beginning a checkpoint (its
@@ -2237,12 +2345,7 @@ pub(crate) fn run_stoppable(
                 // in flight but not yet seen: its stamp can precede `now`.
                 // The stamps were read first, so a frame is either still in
                 // flight there or already in the queue here.
-                if buffered.is_none()
-                    && let Ok(record) = rx.try_recv()
-                {
-                    buffered = Some(record);
-                }
-                if buffered.is_none() && ceiling >= engine.state().clock_ns {
+                if ingress.poll().is_err() && ceiling >= engine.state().clock_ns {
                     quiet = Some(ceiling);
                 }
             }
@@ -2400,7 +2503,7 @@ pub(crate) fn run_stoppable(
             if let Some(driver) = &mut driver {
                 driver.finish_mutation_turn();
             }
-            if drained == 0 && buffered.is_none() {
+            if drained == 0 && ingress.held_receive_ns().is_none() {
                 // A bounded park avoids an idle spin while preserving
                 // deadline turns. A stream record, a finished decision, a
                 // durable attempt or a venue response ends it at once
@@ -2411,11 +2514,8 @@ pub(crate) fn run_stoppable(
                 // Every deadline the loop serves (health and lease TTLs in
                 // seconds) is far coarser than IDLE_PARK.
                 let mut disconnected = false;
-                service_waker.park(IDLE_PARK, || match rx.try_recv() {
-                    Ok(record) => {
-                        buffered = Some(record);
-                        true
-                    }
+                service_waker.park(IDLE_PARK, || match ingress.poll() {
+                    Ok(()) => true,
                     Err(mpsc::TryRecvError::Empty) => false,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
@@ -2434,11 +2534,23 @@ pub(crate) fn run_stoppable(
         driver.invalidate_pending();
         driver.finish_mutation_turn();
     }
-    note_overload(&runlog, &mut overload_pending, overload_dropped);
+    if let Some((connection, journaled)) = overload_open.take() {
+        declared_public.request(connection);
+        // Stopping: what the connection did not deliver is not observed by
+        // this run either; the next run's subscription starts afresh.
+        runlog.emit(
+            Log::new(Category::Connection, Reason::ReconnectIngressOverload)
+                .stream(false)
+                .epoch(connection.into())
+                .wal_seq(engine.wal_sequence())
+                .value("backlog_journaled", journaled)
+                .detail("service stopping"),
+        );
+    }
     stop.store(true, Ordering::Relaxed);
     status_stop.store(true, Ordering::Relaxed);
     drop(budget_rx);
-    drop(rx);
+    drop(ingress);
     let shutdown_teardown_started = Instant::now();
     let report = (|| -> Result<Report> {
         eprintln!("shutdown: joining {} stream workers", workers.len());
@@ -2665,8 +2777,10 @@ fn report_input_fault(
 /// Judged at the record's receive time, not at apply time. A record applied
 /// late is a processing backlog: the connection carried it in time and a new
 /// subscription cannot make the service faster. The book is still stale at
-/// apply time, so the gate admits no risk on it; the backlog itself is bounded
-/// by the execution delivery deadline and the bounded ingress queue.
+/// apply time, so the gate admits no risk on it. The backlog is bounded by the
+/// public ingress queue alone: when it is full the connection overloads and
+/// its gap is declared after its queued records; private facts are taken
+/// ahead of it from their own queue.
 pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u64) -> bool {
     // Snapshot delivery and its first buffered delta are separate records.
     // Neither quoting nor declaring a broken connection is justified in between.

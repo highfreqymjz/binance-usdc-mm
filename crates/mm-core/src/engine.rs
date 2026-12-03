@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 159;
+pub const STATE_VERSION: u32 = 161;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1323,10 +1323,114 @@ pub struct ServiceStop {
 pub struct OperatingOpening {
     pub reconciliation_sha256: String,
     pub completed_ns: u64,
+    /// The ledger's trading wealth at the cut (`State::marked_trading_wealth`):
+    /// capital-neutral exact cash, and the position valued at the Official
+    /// Mark. A flat cut has no Mark and no position value.
     pub trading_cash_18: i128,
+    pub position: i64,
+    pub mark: Option<OperatingMark>,
+    pub marked_position_18: i128,
+    /// The venue's account at the same reconciliation, item by item.
+    pub venue: VenueReconciliation,
     /// Assigned from the committed reconciliation frame, including on replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_anchor: Option<OperatingWalAnchor>,
+}
+
+impl OperatingOpening {
+    /// Capital-neutral trading wealth at the cut, 10^-18 settlement units.
+    pub fn trading_wealth_18(&self) -> Result<i128> {
+        self.trading_cash_18.checked_add(self.marked_position_18)
+            .ok_or_else(|| "operating cut wealth overflow".into())
+    }
+
+    /// The position value is that of `position` at `mark`, and a flat cut
+    /// carries no Mark.
+    pub fn validate(&self, contract: &crate::contracts::Contract) -> Result<()> {
+        let expected = match (&self.mark, self.position) {
+            (None, 0) => Some(0),
+            (Some(mark), position) if position != 0 && mark.price_atoms > 0 => {
+                let factor = 10i128.pow(u32::from(
+                    crate::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
+                        .ok_or("money unit finer than the residual unit")?,
+                ));
+                i128::from(position).checked_mul(i128::from(mark.price_atoms))
+                    .and_then(|value| value.checked_mul(contract.notional_multiplier().ok()?))
+                    .and_then(|value| value.checked_mul(factor))
+            }
+            _ => None,
+        };
+        if expected != Some(self.marked_position_18) || self.completed_ns < self.mark.as_ref().map_or(0, |mark| mark.receive_ns) {
+            return Err("operating cut position value differs from its position and Mark".into());
+        }
+        Ok(())
+    }
+}
+
+/// The Official Mark an operating cut values its position at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatingMark {
+    pub price_atoms: i64,
+    pub receive_ns: u64,
+}
+
+/// Ledger trading wealth at a Core cut (`State::marked_trading_wealth`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkedWealth {
+    pub position: i64,
+    pub mark: Option<OperatingMark>,
+    pub trading_cash_18: i128,
+    pub marked_position_18: i128,
+}
+
+impl MarkedWealth {
+    pub fn trading_wealth_18(&self) -> Option<i128> {
+        self.trading_cash_18.checked_add(self.marked_position_18)
+    }
+}
+
+/// An operating cut's ledger against the venue account read in the same
+/// reconciliation, 10^-18 settlement units, item by item. The ledger cash
+/// here includes capital flows, as the venue wallet does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueReconciliation {
+    /// Cash: the ledger's exact cash and the venue's wallet less the
+    /// position at its average entry price (`recovery::Snapshot::
+    /// equivalent_cash`). The reconciliation accepted the cut only with
+    /// their difference within `cash_tolerance_18` (rounded venue amounts,
+    /// one money atom per own trade).
+    pub ledger_cash_18: i128,
+    pub venue_cash_18: i128,
+    pub cash_tolerance_18: i128,
+    /// Equity: from the account health granted on the same account read.
+    /// None until that grant is committed.
+    pub equity: Option<VenueEquity>,
+}
+
+impl VenueReconciliation {
+    pub fn cash_residual_18(&self) -> Option<i128> {
+        self.venue_cash_18.checked_sub(self.ledger_cash_18)
+    }
+}
+
+/// The venue's margin balance (wallet plus unrealized PnL, rounded down to a
+/// money atom) at an operating cut, the Mark it values the position at, and
+/// what remains of it once each ledger item is taken off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueEquity {
+    pub observed_ns: u64,
+    pub margin_balance_18: i128,
+    pub venue_mark_price: i64,
+    /// The venue's position value (margin balance less its cash item) less
+    /// the ledger's position at the Official Mark: the two Marks' difference
+    /// on the position and the venue's rounding.
+    pub position_value_residual_18: i128,
+    /// The margin balance less the ledger's cash and position value: the
+    /// cash and position residuals together.
+    pub equity_residual_18: i128,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1770,6 +1874,10 @@ impl State {
         if frame.identity != self.config.contract.identity {
             return Err("input belongs to another account/product".into());
         }
+        self.public_seen(frame)
+    }
+    /// `public_duplicate` of a frame already validated for this instrument.
+    fn public_seen(&self, frame: &crate::input::Frame) -> Result<bool> {
         if let Some(epoch) = self.source_epochs.get(&frame.source) {
             if frame.epoch < *epoch {
                 return Err("canonical source epoch regression".into());
@@ -1921,16 +2029,20 @@ impl State {
     /// neither widen nor use up the mandate. Before the first account
     /// reconciliation the ledger is empty and nothing is consumed.
     fn loss_wealth(&self, trading_wealth: i128) -> Result<i128> {
-        let opening_cash = if let Some(opening) = &self.operating_opening {
+        // The anchor is the opening cut's trading wealth: its cash plus its
+        // position at the Official Mark, so a cut with a position neither
+        // consumes nor widens the loss budget.
+        let opening_wealth = if let Some(opening) = &self.operating_opening {
             let (_, factor) = self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?;
+            let wealth = opening.trading_wealth_18()?;
             // Round the opening wealth upward, preserving a conservative loss bound.
-            opening.trading_cash_18.div_euclid(factor)
-                .checked_add(i128::from(opening.trading_cash_18.rem_euclid(factor) != 0))
+            wealth.div_euclid(factor)
+                .checked_add(i128::from(wealth.rem_euclid(factor) != 0))
                 .ok_or("authorization opening wealth overflow")?
         } else {
             0
         };
-        let trading_wealth = trading_wealth.checked_sub(opening_cash).ok_or("authorization wealth delta overflow")?;
+        let trading_wealth = trading_wealth.checked_sub(opening_wealth).ok_or("authorization wealth delta overflow")?;
         self.config
             .mandate
             .loss_reference_equity_product_atoms
@@ -3608,7 +3720,7 @@ impl State {
     }
     /// `ExecutionBelief::condition` on the authoritative order and command
     /// facts (final design §5).
-    fn refresh_execution(&mut self, now_ns: u64) -> Result<()> {
+    fn refresh_execution(&mut self) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
             inputs.orders.ptr_eq(&self.orders)
@@ -3616,7 +3728,6 @@ impl State {
                 && inputs.tick == units.tick
                 && inputs.lot == units.lot
         }) {
-            self.execution.updated_ns = now_ns;
             return Ok(());
         }
         let mut facts = Vec::with_capacity(self.active_order_ids().len());
@@ -3658,7 +3769,7 @@ impl State {
         let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
             .map_or(1.0, |law| law.ahead_odds);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, now_ns, removal_odds)?;
+            .condition(facts, &self.book, units.tick, units.lot, removal_odds)?;
         self.execution_inputs = Some(ExecutionInputs {
             orders: self.orders.clone(),
             book: self.book.clone(),
@@ -4592,7 +4703,7 @@ impl State {
                 self.prepare(&record.plan, now_ns, deadline)?;
                 if working_transition_cut.is_some() {
                     // Bind the order belief after incorporating this command's own preparation.
-                    self.refresh_execution(now_ns)?;
+                    self.refresh_execution()?;
                 }
                 for command in &record.plan.commands {
                     if let Action::Cancel { key } = &command.action {
@@ -5552,10 +5663,43 @@ impl State {
     }
 
     pub fn session_settled(&self) -> bool {
-        self.ledger.position == 0
-            && self.active_order_ids().is_empty()
+        self.ledger.position == 0 && self.execution_settled()
+    }
+
+    /// No resting order, unsettled terminal report or pending command.
+    pub fn execution_settled(&self) -> bool {
+        self.active_order_ids().is_empty()
             && !self.has_unsettled_terminal_reports()
             && self.pending_command_index().ids.is_empty()
+    }
+
+    /// Capital-neutral trading wealth of the ledger at `at_ns`: the exact
+    /// trading cash, and the position valued at an Official Mark received no
+    /// later than `at_ns` and no older than the price-band gate allows. A
+    /// flat ledger needs no Mark. None without a confirmed position, with a
+    /// fee still unknown, or without a qualified Mark for an open position.
+    pub fn marked_trading_wealth(&self, at_ns: u64) -> Option<MarkedWealth> {
+        if !self.position_confirmed || self.ledger.missing_fees() != 0 {
+            return None;
+        }
+        let (trading_cash_18, factor) = self.ledger
+            .exact_trading_cash_ratio(self.config.contract.money_decimals).ok()?;
+        let position = self.ledger.position;
+        let mark = if position == 0 {
+            None
+        } else {
+            let mark = self.official_mark.as_ref()?;
+            let maximum_age_ns = self.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+            if at_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
+                return None;
+            }
+            Some(OperatingMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
+        };
+        let marked_position_18 = match &mark {
+            None => 0,
+            Some(mark) => self.ledger.marked_position(mark.price_atoms).ok()?.checked_mul(factor)?,
+        };
+        Some(MarkedWealth { position, mark, trading_cash_18, marked_position_18 })
     }
     fn capture_operating_boundary(
         &mut self,
@@ -5573,11 +5717,16 @@ impl State {
             || !snapshot.complete_fills
             || !snapshot.complete_cash
             || !report.issues.is_empty()
-            || snapshot.position != 0
+            || snapshot.position != self.ledger.position
+            // The closing cut waits for the disposal: before the disposal
+            // cutoff the period closes flat, so every exit fill, fee and
+            // Funding falls inside it. Only inventory still held at the
+            // cutoff is closed at the Official Mark (#408). The opening
+            // may carry a position.
+            || (!opening && snapshot.position != 0
+                && mandate.disposal_cutoff_ns.is_none_or(|cutoff| snapshot.started_ns < cutoff))
             || snapshot.orders.iter().any(|order| !order.terminal)
-            || !self.position_confirmed
-            || self.ledger.missing_fees() != 0
-            || !self.session_settled()
+            || !self.execution_settled()
             || self.venue_sweep.open_algo_orders != Some(0)
             || self
                 .venue_sweep
@@ -5586,21 +5735,66 @@ impl State {
         {
             return;
         }
-        if let Ok((trading_cash_18, _)) = self
-            .ledger
-            .exact_trading_cash_ratio(snapshot.money_decimals)
-        {
-            let boundary = Some(OperatingOpening {
-                reconciliation_sha256: report.snapshot_hash.clone(),
-                completed_ns: snapshot.completed_ns,
-                trading_cash_18,
-                wal_anchor: None,
-            });
-            if opening {
-                self.operating_ledger.start_observed_drawdown(trading_cash_18);
-                self.operating_opening = boundary;
-            } else {
-                self.operating_ledger.closing = boundary;
+        // A cut with a position is valued at the Official Mark (§17
+        // 信息与账务); a flat cut is the case without a position value.
+        let Some(wealth) = self.marked_trading_wealth(snapshot.completed_ns) else { return };
+        let Some(cut_wealth) = wealth.trading_wealth_18() else { return };
+        let Ok((ledger_cash_18, factor)) = self.ledger.exact_cash_ratio(snapshot.money_decimals) else { return };
+        let (Some(venue_cash_18), Some(cash_tolerance_18)) = (
+            snapshot.equivalent_cash.checked_mul(factor),
+            crate::recovery::equivalent_cash_allowance_18(self, factor, snapshot.equivalent_cash_tolerance),
+        ) else { return };
+        let boundary = Some(OperatingOpening {
+            reconciliation_sha256: report.snapshot_hash.clone(),
+            completed_ns: snapshot.completed_ns,
+            trading_cash_18: wealth.trading_cash_18,
+            position: wealth.position,
+            mark: wealth.mark,
+            marked_position_18: wealth.marked_position_18,
+            venue: VenueReconciliation { ledger_cash_18, venue_cash_18, cash_tolerance_18, equity: None },
+            wal_anchor: None,
+        });
+        if opening {
+            self.operating_ledger.start_observed_drawdown(cut_wealth);
+            self.operating_opening = boundary;
+        } else {
+            self.operating_ledger.closing = boundary;
+        }
+    }
+
+    /// The venue equity of an operating cut, from the account health
+    /// granted on the cut's own account read: the same completion time and
+    /// the reconciliation report it was cut at.
+    fn record_operating_venue_equity(&mut self, health: &AccountHealth) {
+        let Some(report) = self.recovery.as_ref() else { return };
+        let Ok(scale) = crate::RESIDUAL_DECIMALS.checked_sub(self.config.contract.money_decimals)
+            .ok_or(()) else { return };
+        let factor = 10i128.pow(u32::from(scale));
+        for boundary in [&mut self.operating_opening, &mut self.operating_ledger.closing].into_iter().flatten() {
+            if boundary.venue.equity.is_some() || boundary.completed_ns != health.observed_ns
+                || boundary.reconciliation_sha256 != report.snapshot_hash
+                || health.reconciled_position != boundary.position
+            {
+                continue;
+            }
+            let venue = &boundary.venue;
+            let margin_balance_18 = health.equity.checked_mul(factor);
+            let position_value_residual_18 = margin_balance_18
+                .and_then(|equity| equity.checked_sub(venue.venue_cash_18))
+                .and_then(|value| value.checked_sub(boundary.marked_position_18));
+            let equity_residual_18 = margin_balance_18
+                .and_then(|equity| equity.checked_sub(venue.ledger_cash_18))
+                .and_then(|value| value.checked_sub(boundary.marked_position_18));
+            if let (Some(margin_balance_18), Some(position_value_residual_18), Some(equity_residual_18)) =
+                (margin_balance_18, position_value_residual_18, equity_residual_18)
+            {
+                boundary.venue.equity = Some(VenueEquity {
+                    observed_ns: health.observed_ns,
+                    margin_balance_18,
+                    venue_mark_price: health.mark_price,
+                    position_value_residual_18,
+                    equity_residual_18,
+                });
             }
         }
     }
@@ -6061,8 +6255,26 @@ impl State {
     /// state derived from the committed facts, once (final design §4 K0,
     /// §16.3: each real event updates the state once).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
+        // A public frame that this record applies (not a duplicate or a
+        // repetition): its source sequence advances.
+        let public_frame = match event {
+            Event::EvidenceApplied { frame, applied_ns, public_transport: true } => Some((
+                frame, *applied_ns, self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence),
+            )),
+            _ => None,
+        };
         self.apply_inner(event)?;
-        self.derive_committed()
+        self.derive_committed()?;
+        // Replaces the per-frame HealthSystem record: a pure function of this
+        // event and the committed state after its derivation (it reads the
+        // covariates' coverage), so replay derives it.
+        if let Some((frame, applied_ns, before)) = public_frame
+            && self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != before
+            && let Some(health) = crate::health::after_public_frame(self, frame.receive_ns, applied_ns)
+        {
+            self.system_health = Some(health);
+        }
+        Ok(())
     }
     /// One event's transitions, with the frames of its ledger rows. Nested
     /// events of the same record enter here or at `apply_scoped`; neither
@@ -6171,7 +6383,7 @@ impl State {
         // The execution belief follows the authoritative order and command
         // facts within the same transaction (final design §5).
         if self.model.is_some() {
-            self.refresh_execution(self.clock_ns)?;
+            self.refresh_execution()?;
         } else {
             self.execution_inputs = None;
         }
@@ -6183,6 +6395,201 @@ impl State {
         self.working_transition_cut_cache.take();
     }
 
+    /// The facts of one evidence frame already validated for this
+    /// instrument and not yet seen (`public_seen`): one entry for
+    /// `EvidenceFrame` and `EvidenceApplied`, so each frame is validated once.
+    fn apply_frame(&mut self, frame: &crate::input::Frame, joint_frame: bool) -> Result<()> {
+        if self
+            .source_epochs
+            .get(&frame.source)
+            .is_some_and(|epoch| *epoch > frame.epoch)
+        {
+            return Err("canonical source epoch regression".into());
+        }
+        if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
+            if frame.sequence == *sequence && frame.evidence_hash == *hash {
+                return Ok(());
+            }
+            if frame.sequence <= *sequence {
+                return Err("duplicate/conflicting or backward input source".into());
+            }
+        } else if self.source_sequences.len() >= self.config.maximum_sources {
+            return Err("input-source capacity exceeded".into());
+        }
+        self.source_epochs.insert(frame.source.clone(), frame.epoch);
+        self.clock(frame.receive_ns)?;
+        for fact in &frame.facts {
+            use crate::input::Fact;
+            let event = match fact {
+                Fact::PublicObservation(observation) => {
+                    self.public_sources
+                        .entry(frame.source.clone())
+                        .or_default()
+                        .observe(observation, frame.receive_ns)?;
+                    // The exchange time of a depth or trade frame
+                    // orders its facts for the queue beliefs (final
+                    // design §6); receive order across streams does not.
+                    match observation.stream {
+                        crate::input::PublicStream::DepthDelta => self.execution.depth_ms = observation.transaction_ms,
+                        crate::input::PublicStream::DepthSnapshot => {
+                            self.execution.depth_ms = observation.transaction_ms;
+                            self.execution.depth_rebased = true;
+                        }
+                        crate::input::PublicStream::AggregateTrade if !observation.historical =>
+                            self.execution.print_ms = observation.transaction_ms,
+                        _ => {}
+                    }
+                    continue;
+                }
+                Fact::AuthorityObservation(value) => {
+                    Event::AuthorityObservation(value.clone())
+                }
+                Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
+                Fact::FundingHistory(value) => {
+                    if frame.source != "recovery/history"
+                        || frame.facts.len() != 1
+                        || value.requested_end_ms != frame.sequence
+                        || value.since_ms > value.requested_end_ms
+                        || [&value.regular, &value.special].into_iter().flatten().any(|range| {
+                            range.settlements == 0 || range.minimum_rate_atoms > range.maximum_rate_atoms
+                        })
+                        || value.latest_regular.is_some_and(|settlement| {
+                            !(value.since_ms..=value.requested_end_ms).contains(&settlement.settlement_ms)
+                                || value.regular.as_ref().is_none_or(|range| {
+                                    !(range.minimum_rate_atoms..=range.maximum_rate_atoms).contains(&settlement.rate_atoms)
+                                })
+                        })
+                    {
+                        return Err("invalid funding history recovery evidence".into());
+                    }
+                    self.funding_history = Some(value.clone());
+                    continue;
+                }
+                Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
+                Fact::OfficialMark(mark) => {
+                    if mark.receive_ns != frame.receive_ns {
+                        return Err("official mark frame clock mismatch".into());
+                    }
+                    Event::OfficialMark(mark.clone())
+                }
+                Fact::PublicTrade(trade) => {
+                    if trade.receive_ns != frame.receive_ns {
+                        return Err("public trade frame clock mismatch".into());
+                    }
+                    Event::PublicTrade(trade.clone())
+                }
+                Fact::HistoricalPublicTrade(trade) => {
+                    if trade.receive_ns != frame.receive_ns {
+                        return Err("historical public trade frame clock mismatch".into());
+                    }
+                    Event::HistoricalPublicTrade(trade.clone())
+                }
+                Fact::Ticker(ticker) => {
+                    if ticker.receive_ns != frame.receive_ns {
+                        return Err("ticker frame clock mismatch".into());
+                    }
+                    Event::Ticker(ticker.clone())
+                }
+                Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
+                Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
+                Fact::BookDelta(d) => Event::BookDelta(d.clone()),
+                Fact::BookInvalid(reason) => Event::BookInvalid {
+                    reason: reason.clone(),
+                },
+                Fact::Fill { order_id, generation, trade } => Event::Fill {
+                    order_id: *order_id,
+                    generation: *generation,
+                    trade: trade.clone(),
+                },
+                Fact::Receipt(r) => Event::Receipt(r.clone()),
+                Fact::OrderTerminal {
+                    order,
+                    total,
+                    filled,
+                    status,
+                    receipt,
+                } => {
+                    if let Err(reason) = self.record_terminal_report(
+                        TerminalReport {
+                            order: order.clone(),
+                            total: *total,
+                            filled: *filled,
+                            status: status.clone(),
+                            receipt: receipt.clone(),
+                            evidence: frame.evidence_hash.clone(),
+                        },
+                        joint_frame,
+                    ) {
+                        // Individual executions in this same batch
+                        // remain authoritative even if its cumulative
+                        // claim conflicts with an earlier report. The
+                        // WAL retains both reports for reconciliation.
+                        self.position_confirmed = false;
+                        self.health = None;
+                        self.safety.health = None;
+                        self.halted.insert("account_refresh_required".into());
+                        self.apply_inner(&Event::ModelFault {
+                            reason: format!("terminal evidence conflict: {reason}"),
+                        })?;
+                    }
+                    continue;
+                }
+                Fact::Cash {
+                    id,
+                    delta,
+                    residual,
+                    capital,
+                    ..
+                } => Event::Cash {
+                    id: id.clone(),
+                    delta: *delta,
+                    residual: *residual,
+                    capital: *capital,
+                },
+                Fact::Health(h) => {
+                    if h.observed_ns != frame.receive_ns {
+                        return Err("health frame clock mismatch".into());
+                    }
+                    Event::Health(h.clone())
+                }
+                Fact::SystemHealth(h) => Event::HealthSystem {
+                    health: h.clone(),
+                    receive_ns: frame.receive_ns,
+                },
+                Fact::RequestCounters { time, counters } => Event::RequestCounters {
+                    time: *time,
+                    counters: counters.clone(),
+                },
+                Fact::Deadman {
+                    generation,
+                    countdown_ms,
+                } => Event::DeadmanConfirmed {
+                    now_ns: frame.receive_ns,
+                    generation: *generation,
+                    countdown_ms: *countdown_ms,
+                },
+            };
+            self.apply_scoped(&event, joint_frame)?;
+        }
+        if self.market.is_some()
+            && self.model_unavailable.is_none()
+            && self.has_model_input_gap()
+        {
+            self.apply_inner(&Event::ModelUnavailable {
+                reason:
+                    "identified public history gap; the market memory is re-formed on recovery"
+                        .into(),
+                now_ns: frame.receive_ns,
+            })?;
+        }
+        self.source_receive_ns
+            .insert(frame.source.clone(), frame.receive_ns);
+        self.source_sequences.insert(
+            frame.source.clone(),
+            (frame.sequence, frame.evidence_hash.clone()),
+        );
+        Ok(())
+    }
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::Restart | Event::AuthorizeHandback { .. }) {
@@ -6609,11 +7016,7 @@ impl State {
                     .ok_or("model outage counter overflow")?;
                 self.model_unavailable = Some(reason.clone());
             }
-            Event::EvidenceApplied {
-                frame,
-                applied_ns,
-                public_transport,
-            } => {
+            Event::EvidenceApplied { frame, applied_ns, .. } => {
                 if self.public_duplicate(frame)? {
                     return Ok(());
                 }
@@ -6630,227 +7033,21 @@ impl State {
                 {
                     return Err("backward source receive timestamp".into());
                 }
-                let repeated = self
-                    .source_sequences
-                    .get(&frame.source)
-                    .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
                 self.clock_ns = frame.receive_ns;
-                self.apply_scoped(&Event::EvidenceFrame(Arc::clone(frame)), false)?;
-                // The public market state follows the committed facts of this
-                // frame: trades excite the memory, depth refreshes the
-                // covariates, and lost coverage degrades it (final design §2).
-                // The health below reads the covariates' coverage.
-                if !repeated {
-                    self.refresh_market()?;
-                }
+                self.apply_frame(frame, false)?;
+                // The market covariates and the public health follow the
+                // committed facts at `applied_ns`, once (`apply_committed`).
                 self.clock_ns = *applied_ns;
-                // Replaces the per-frame HealthSystem record: a pure function
-                // of this event and the committed state, so replay derives it.
-                if *public_transport
-                    && !repeated
-                    && let Some(health) =
-                        crate::health::after_public_frame(self, frame.receive_ns, *applied_ns)
-                {
-                    self.system_health = Some(health);
-                }
             }
             Event::EvidenceFrame(frame) => {
                 frame.validate(self.config.maximum_frame_facts)?;
                 if frame.identity != self.config.contract.identity {
                     return Err("input belongs to another account/product".into());
                 }
-                if self.public_duplicate(frame)? {
+                if self.public_seen(frame)? {
                     return Ok(());
                 }
-                if self
-                    .source_epochs
-                    .get(&frame.source)
-                    .is_some_and(|epoch| *epoch > frame.epoch)
-                {
-                    return Err("canonical source epoch regression".into());
-                }
-                if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
-                    if frame.sequence == *sequence && frame.evidence_hash == *hash {
-                        return Ok(());
-                    }
-                    if frame.sequence <= *sequence {
-                        return Err("duplicate/conflicting or backward input source".into());
-                    }
-                } else if self.source_sequences.len() >= self.config.maximum_sources {
-                    return Err("input-source capacity exceeded".into());
-                }
-                self.source_epochs.insert(frame.source.clone(), frame.epoch);
-                self.clock(frame.receive_ns)?;
-                for fact in &frame.facts {
-                    use crate::input::Fact;
-                    let event = match fact {
-                        Fact::PublicObservation(observation) => {
-                            self.public_sources
-                                .entry(frame.source.clone())
-                                .or_default()
-                                .observe(observation, frame.receive_ns)?;
-                            // The exchange time of a depth or trade frame
-                            // orders its facts for the queue beliefs (final
-                            // design §6); receive order across streams does not.
-                            match observation.stream {
-                                crate::input::PublicStream::DepthDelta => self.execution.depth_ms = observation.transaction_ms,
-                                crate::input::PublicStream::DepthSnapshot => {
-                                    self.execution.depth_ms = observation.transaction_ms;
-                                    self.execution.depth_rebased = true;
-                                }
-                                crate::input::PublicStream::AggregateTrade if !observation.historical =>
-                                    self.execution.print_ms = observation.transaction_ms,
-                                _ => {}
-                            }
-                            continue;
-                        }
-                        Fact::AuthorityObservation(value) => {
-                            Event::AuthorityObservation(value.clone())
-                        }
-                        Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
-                        Fact::FundingHistory(value) => {
-                            if frame.source != "recovery/history"
-                                || frame.facts.len() != 1
-                                || value.requested_end_ms != frame.sequence
-                                || value.since_ms > value.requested_end_ms
-                                || [&value.regular, &value.special].into_iter().flatten().any(|range| {
-                                    range.settlements == 0 || range.minimum_rate_atoms > range.maximum_rate_atoms
-                                })
-                                || value.latest_regular.is_some_and(|settlement| {
-                                    !(value.since_ms..=value.requested_end_ms).contains(&settlement.settlement_ms)
-                                        || value.regular.as_ref().is_none_or(|range| {
-                                            !(range.minimum_rate_atoms..=range.maximum_rate_atoms).contains(&settlement.rate_atoms)
-                                        })
-                                })
-                            {
-                                return Err("invalid funding history recovery evidence".into());
-                            }
-                            self.funding_history = Some(value.clone());
-                            continue;
-                        }
-                        Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
-                        Fact::OfficialMark(mark) => {
-                            if mark.receive_ns != frame.receive_ns {
-                                return Err("official mark frame clock mismatch".into());
-                            }
-                            Event::OfficialMark(mark.clone())
-                        }
-                        Fact::PublicTrade(trade) => {
-                            if trade.receive_ns != frame.receive_ns {
-                                return Err("public trade frame clock mismatch".into());
-                            }
-                            Event::PublicTrade(trade.clone())
-                        }
-                        Fact::HistoricalPublicTrade(trade) => {
-                            if trade.receive_ns != frame.receive_ns {
-                                return Err("historical public trade frame clock mismatch".into());
-                            }
-                            Event::HistoricalPublicTrade(trade.clone())
-                        }
-                        Fact::Ticker(ticker) => {
-                            if ticker.receive_ns != frame.receive_ns {
-                                return Err("ticker frame clock mismatch".into());
-                            }
-                            Event::Ticker(ticker.clone())
-                        }
-                        Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
-                        Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
-                        Fact::BookDelta(d) => Event::BookDelta(d.clone()),
-                        Fact::BookInvalid(reason) => Event::BookInvalid {
-                            reason: reason.clone(),
-                        },
-                        Fact::Fill { order_id, generation, trade } => Event::Fill {
-                            order_id: *order_id,
-                            generation: *generation,
-                            trade: trade.clone(),
-                        },
-                        Fact::Receipt(r) => Event::Receipt(r.clone()),
-                        Fact::OrderTerminal {
-                            order,
-                            total,
-                            filled,
-                            status,
-                            receipt,
-                        } => {
-                            if let Err(reason) = self.record_terminal_report(
-                                TerminalReport {
-                                    order: order.clone(),
-                                    total: *total,
-                                    filled: *filled,
-                                    status: status.clone(),
-                                    receipt: receipt.clone(),
-                                    evidence: frame.evidence_hash.clone(),
-                                },
-                                joint_frame,
-                            ) {
-                                // Individual executions in this same batch
-                                // remain authoritative even if its cumulative
-                                // claim conflicts with an earlier report. The
-                                // WAL retains both reports for reconciliation.
-                                self.position_confirmed = false;
-                                self.health = None;
-                                self.safety.health = None;
-                                self.halted.insert("account_refresh_required".into());
-                                self.apply_inner(&Event::ModelFault {
-                                    reason: format!("terminal evidence conflict: {reason}"),
-                                })?;
-                            }
-                            continue;
-                        }
-                        Fact::Cash {
-                            id,
-                            delta,
-                            residual,
-                            capital,
-                            ..
-                        } => Event::Cash {
-                            id: id.clone(),
-                            delta: *delta,
-                            residual: *residual,
-                            capital: *capital,
-                        },
-                        Fact::Health(h) => {
-                            if h.observed_ns != frame.receive_ns {
-                                return Err("health frame clock mismatch".into());
-                            }
-                            Event::Health(h.clone())
-                        }
-                        Fact::SystemHealth(h) => Event::HealthSystem {
-                            health: h.clone(),
-                            receive_ns: frame.receive_ns,
-                        },
-                        Fact::RequestCounters { time, counters } => Event::RequestCounters {
-                            time: *time,
-                            counters: counters.clone(),
-                        },
-                        Fact::Deadman {
-                            generation,
-                            countdown_ms,
-                        } => Event::DeadmanConfirmed {
-                            now_ns: frame.receive_ns,
-                            generation: *generation,
-                            countdown_ms: *countdown_ms,
-                        },
-                    };
-                    self.apply_scoped(&event, joint_frame)?;
-                }
-                if self.market.is_some()
-                    && self.model_unavailable.is_none()
-                    && self.has_model_input_gap()
-                {
-                    self.apply_inner(&Event::ModelUnavailable {
-                        reason:
-                            "identified public history gap; the market memory is re-formed on recovery"
-                                .into(),
-                        now_ns: frame.receive_ns,
-                    })?;
-                }
-                self.source_receive_ns
-                    .insert(frame.source.clone(), frame.receive_ns);
-                self.source_sequences.insert(
-                    frame.source.clone(),
-                    (frame.sequence, frame.evidence_hash.clone()),
-                );
+                self.apply_frame(frame, joint_frame)?;
             }
             Event::ReferencePrice(price) => {
                 if !price.valid()
@@ -7292,12 +7489,19 @@ impl State {
                         if market.degraded.is_none() && self.model_unavailable.is_none() =>
                     {
                         let p = &model.market.parameters;
+                        // The state's memory sits at its last excitation;
+                        // it is carried decayed to the retirement.
+                        let mut memory = market.memory.clone();
+                        let time = model.model_time(*now_ns)?;
+                        if time > memory.time {
+                            memory.advance(p, time)?;
+                        }
                         Some(CarriedMemory {
                             beta: p.beta.clone(),
                             channels: p.channels.iter().map(|c| (c.kind, c.mark_scale)).collect(),
                             time_origin_ns: model.market.time_origin_ns,
-                            h: market.memory.h.clone(),
-                            at_ns: model.deadline_ns(market.memory.time)?,
+                            at_ns: *now_ns,
+                            h: memory.h,
                             formed_ns,
                             trades: market.trades,
                             last_trade_receive_ns: market.last_trade_receive_ns,
@@ -7445,6 +7649,7 @@ impl State {
                 if self.recovery.as_ref().is_none_or(|r| !r.issues.is_empty()) {
                     return Err("health cannot bypass complete account reconciliation".into());
                 }
+                self.record_operating_venue_equity(h);
                 self.activate_ready(h.observed_ns)?;
             }
             Event::HealthSystem { health, receive_ns } => {
@@ -9630,8 +9835,14 @@ impl Engine {
                 || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
         })
     }
+    /// The closing cut's checkpoint is written once the account health of
+    /// the cut's own account read has been applied, so the checkpoint
+    /// carries the venue equity item; a health read at or after the cut
+    /// that did not supply it leaves the item Unknown.
     fn operating_close_checkpoint_due(&self) -> bool {
         self.state.operating_ledger.closing.as_ref()
+            .filter(|close| close.venue.equity.is_some()
+                || self.state.health.as_ref().is_some_and(|health| health.observed_ns >= close.completed_ns))
             .and_then(|close| close.wal_anchor.as_ref())
             .is_some_and(|anchor| anchor.sequence >= self.since.0)
     }

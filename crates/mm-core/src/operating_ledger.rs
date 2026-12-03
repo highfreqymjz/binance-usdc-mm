@@ -62,6 +62,16 @@ pub struct ObservedDrawdown {
     pub skipped_cuts: u64,
 }
 
+/// A closed operating period, 10^-18 settlement units
+/// (`OperatingLedger::reconcile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodReconciliation {
+    pub exact_cash_change_18: i128,
+    pub recomputed_cash_change_18: i128,
+    pub marked_position_change_18: i128,
+    pub trading_wealth_change_18: i128,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingLedger {
@@ -159,8 +169,12 @@ impl OperatingLedger {
         Ok(())
     }
 
-    /// Reconcile a closed period using only the retained bookings and boundaries.
-    pub fn reconcile(&self, opening: &crate::engine::OperatingOpening) -> Result<(i128, i128)> {
+    /// Reconcile a closed period using only the retained bookings and
+    /// boundaries: the exact trading cash change against its recomputation
+    /// from the bookings (the synthetic cash ledger), and the trading wealth
+    /// change, that cash change plus the change of the position value at the
+    /// two cuts' Official Marks.
+    pub fn reconcile(&self, opening: &crate::engine::OperatingOpening) -> Result<PeriodReconciliation> {
         let closing = self.closing.as_ref().ok_or("operating close is missing")?;
         if self.first_unprojected_sequence.is_some() {
             return Err("operating ledger has a projection gap".into());
@@ -180,7 +194,16 @@ impl OperatingLedger {
             }
             Ok(())
         })?;
-        Ok((exact, recomputed))
+        let marked_position_change_18 = closing.marked_position_18
+            .checked_sub(opening.marked_position_18)
+            .ok_or("operating position value change overflow")?;
+        Ok(PeriodReconciliation {
+            exact_cash_change_18: exact,
+            recomputed_cash_change_18: recomputed,
+            marked_position_change_18,
+            trading_wealth_change_18: exact.checked_add(marked_position_change_18)
+                .ok_or("operating wealth change overflow")?,
+        })
     }
 
     pub(crate) fn record(&mut self, sequence: u64, before: &State, event: &Event, after: &State) {
@@ -211,9 +234,9 @@ impl OperatingLedger {
         }
     }
 
-    pub(crate) fn start_observed_drawdown(&mut self, opening_cash_18: i128) {
+    pub(crate) fn start_observed_drawdown(&mut self, opening_wealth_18: i128) {
         self.observed_drawdown = Some(ObservedDrawdown {
-            peak_wealth_18: opening_cash_18,
+            peak_wealth_18: opening_wealth_18,
             maximum_drawdown_18: 0,
             skipped_cuts: 0,
         });
@@ -233,22 +256,9 @@ impl OperatingLedger {
         {
             return;
         }
-        let wealth = |state: &State| {
-            if !state.position_confirmed || state.ledger.missing_fees() != 0 {
-                return None;
-            }
-            let decimals = state.config.contract.money_decimals;
-            if state.ledger.position == 0 {
-                return state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
-            }
-            let mark = state.official_mark.as_ref()?;
-            let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
-            if state.clock_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
-                return None;
-            }
-            state.ledger.exact_trading_wealth(mark.price_atoms, decimals).ok()
-        };
-        let Some(value) = wealth(after) else {
+        let Some(value) = after.marked_trading_wealth(after.clock_ns)
+            .and_then(|wealth| wealth.trading_wealth_18())
+        else {
             drawdown.skipped_cuts = drawdown.skipped_cuts.saturating_add(1);
             return;
         };
@@ -419,7 +429,7 @@ impl<'a> FrameBookings<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{OperatingOpening, OperatingWalAnchor};
+    use crate::engine::{OperatingOpening, OperatingWalAnchor, VenueReconciliation};
 
     #[test]
     fn retained_bookings_reconcile_without_market_history() -> Result<()> {
@@ -427,6 +437,10 @@ mod tests {
             reconciliation_sha256: "reconciliation".into(),
             completed_ns: sequence,
             trading_cash_18: cash,
+            position: 0,
+            mark: None,
+            marked_position_18: 0,
+            venue: VenueReconciliation { ledger_cash_18: cash, venue_cash_18: cash, cash_tolerance_18: 0, equity: None },
             wal_anchor: Some(OperatingWalAnchor {
                 sequence,
                 chain_sha256: "00".repeat(32),
@@ -470,7 +484,9 @@ mod tests {
         let encoded = serde_json::to_vec(&projection).map_err(|error| error.to_string())?;
         let mut restored: OperatingLedger =
             serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
-        assert_eq!(restored.reconcile(&opening)?, (12, 12));
+        let period = restored.reconcile(&opening)?;
+        assert_eq!((period.exact_cash_change_18, period.recomputed_cash_change_18), (12, 12));
+        assert_eq!(period.trading_wealth_change_18, 12);
         restored.first_unprojected_sequence = Some(4);
         assert!(restored.reconcile(&opening).is_err());
         Ok(())

@@ -433,7 +433,7 @@ impl Ledger {
         self.cash_events.insert(id, delta);
         Ok(())
     }
-    fn marked_position(&self, price: i64) -> Result<i128> {
+    pub(crate) fn marked_position(&self, price: i64) -> Result<i128> {
         if price <= 0 {
             return Err("invalid mark".into());
         }

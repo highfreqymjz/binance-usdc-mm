@@ -400,6 +400,9 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
             && parse_hex(&anchor.chain_sha256).is_some()
             && (anchor.sequence != header.sequence || anchor.chain_sha256 == header.chain_hash)
     };
+    for cut in state.operating_opening.iter().chain(state.operating_ledger.closing.iter()) {
+        cut.validate(&state.config.contract).map_err(|reason| invalid(&reason))?;
+    }
     let opening_anchor = state.operating_opening.as_ref()
         .and_then(|opening| opening.wal_anchor.as_ref());
     if state.operating_opening.is_some() && opening_anchor.is_none_or(|anchor| !valid_operating_anchor(anchor)) {
