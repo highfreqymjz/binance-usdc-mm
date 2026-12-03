@@ -196,6 +196,9 @@ struct History {
     times: std::collections::VecDeque<f64>,
     values: std::collections::VecDeque<Vec<f64>>,
     errors: std::collections::VecDeque<Vec<f64>>,
+    /// Per kept time, the least and largest deviation d = V − g t − b over
+    /// the states (`deviation_range`).
+    deviations: std::collections::VecDeque<(f64, f64)>,
 }
 
 impl History {
@@ -222,17 +225,30 @@ impl History {
             self.errors[low][at].max(self.errors[high][at]) + (right - left).abs() + amplitude(at, step)))
     }
 
+    /// Keep `time` with its values and errors, and its deviations' bounds;
+    /// past `kept` times the oldest leaves.
+    fn push(&mut self, inputs: &CalendarInputs<'_>, time: f64, values: &[f64], errors: &[f64], kept: usize) {
+        let bounds = values.iter().enumerate().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (at, value)| {
+            let deviation = value - inputs.gain[at] * time - inputs.bias[at];
+            (low.min(deviation), high.max(deviation))
+        });
+        self.times.push_back(time);
+        self.values.push_back(values.to_vec());
+        self.errors.push_back(errors.to_vec());
+        self.deviations.push_back(bounds);
+        while self.times.len() > kept {
+            self.times.pop_front();
+            self.values.pop_front();
+            self.errors.pop_front();
+            self.deviations.pop_front();
+        }
+    }
+
     /// The range of every state's deviation d = V − g t − b over the kept
     /// times: the window a cycle started now reads.
-    fn deviation_range(&self, inputs: &CalendarInputs<'_>) -> f64 {
-        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (time, values) in self.times.iter().zip(&self.values) {
-            for (at, value) in values.iter().enumerate() {
-                let deviation = value - inputs.gain[at] * time - inputs.bias[at];
-                low = low.min(deviation);
-                high = high.max(deviation);
-            }
-        }
+    fn deviation_range(&self) -> f64 {
+        let (low, high) = self.deviations.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+            |(low, high), &(least, largest)| (low.min(least), high.max(largest)));
         if low <= high { high - low } else { 0.0 }
     }
 }
@@ -402,7 +418,9 @@ pub(crate) fn calendar_values(
             Err(reason) => return Err(reason),
         }
     }
-    let mut history = History { times: Default::default(), values: Default::default(), errors: Default::default() };
+    let mut history = History {
+        times: Default::default(), values: Default::default(), errors: Default::default(), deviations: Default::default(),
+    };
     // The published part: from the last time at or below `low`.
     let from = times.partition_point(|&time| time <= low).saturating_sub(1);
     let at_now = times.iter().position(|&time| time == now).ok_or("calendar lacks the current time")?;
@@ -504,8 +522,8 @@ pub(crate) fn calendar_values(
                 }
             } else {
                 // The read window's deviation range (`amplitude`).
-                work.charge(history.times.len().saturating_mul(count))?;
-                let deviation_range = history.deviation_range(inputs);
+                work.charge(history.times.len())?;
+                let deviation_range = history.deviation_range();
                 let mut next = vec![0.0; count];
                 let mut next_errors = vec![0.0; count];
                 for at in 0..count {
@@ -567,14 +585,8 @@ pub(crate) fn calendar_values(
             output.times += 1;
         }
         // Keep this time for later reads, within the longest lag.
-        history.times.push_back(time);
-        history.values.push_back(values.clone());
-        history.errors.push_back(errors.clone());
-        while history.times.len() > kept {
-            history.times.pop_front();
-            history.values.pop_front();
-            history.errors.pop_front();
-        }
+        work.charge(count)?;
+        history.push(inputs, time, &values, &errors, kept);
         if index >= from && index <= at_now {
             if let (Some(prior), Some(prior_scores), Some(&previous)) = (output.value_errors.last(), output.scores.last(), output.nodes.last()) {
                 // Inside the segment V stays within its chord (exact for the
@@ -583,7 +595,7 @@ pub(crate) fn calendar_values(
                 // their errors, and the step's amplitude (`amplitude`).
                 let step = time - previous;
                 let settled = settled_at(time);
-                let deviation_range = history.deviation_range(inputs);
+                let deviation_range = history.deviation_range();
                 let segment = (0..count).map(|at| {
                     let left = prior_scores[at] - inputs.gain[at] * previous;
                     let right = values[at] - settled * inputs.lots[at] as f64 - inputs.gain[at] * time;
