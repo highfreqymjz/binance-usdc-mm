@@ -1063,10 +1063,10 @@ impl LiveScan<'_> {
         let table = &self.continuation.sides[usize::from(side > 0)];
         work.charge(flight.weights.len())?;
         let Some(channel) = served else {
-            let lot = table.lot(x);
+            let lot = table.lot(x)?;
             let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
             for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
-                let (within, within_mark) = table.window(node, x);
+                let (within, within_mark) = table.window(node, x)?;
                 fill += weight * within;
                 mark += weight * within_mark;
             }
@@ -1169,7 +1169,7 @@ impl LiveScan<'_> {
                         table.lot_after(channel, pmf, self.review.impact_pmf(channel)?, row.carried_ticks, x)?
                     }
                     None => {
-                        let lot = table.lot(x);
+                        let lot = table.lot(x)?;
                         kernel::ContinuationLot {
                             mark: lot.mark + lot.fill * row.price_change_ticks,
                             recede_mark: lot.recede_mark + lot.recede * row.price_change_ticks,

@@ -662,6 +662,7 @@ fn queue_continuation(
             .saturating_mul(8 + 2 * nodes * (nodes + 1)).saturating_add(tables);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut values = vec![0.0; tables];
+        let mut complete = true;
         // An in-flight window whose tables have fallen below precision: it
         // is zero from there on and holds no further position.
         let mut closed = vec![false; nodes + 1];
@@ -748,19 +749,29 @@ fn queue_continuation(
             // D(∞) − D(x) = W(x) D(∞) and C_R(∞) − C_R(x) is of the order of
             // W(x) times the mark scale: once every probability is below
             // precision, every table is its limit to the same precision.
+            // A probability table (W, a window's K) is settled when all it
+            // can still add, at most its value times the equation's own
+            // amplification (1 − p₀)/ω (the geometric bound of its tail),
+            // is below the rounding of its own sum, ε·Σ: past that no read
+            // of the table can change. The other tables are settled at the
+            // rounding of their own scale.
+            let amplification = stay / terminal;
+            let totals: Option<&Vec<Series>> = series.first();
+            let settled_probability = |table: usize| totals.is_none_or(|tables|
+                values[table] * amplification <= f64::EPSILON * tables[table].total());
             let settled = (0..tables).all(|table| match table {
                 REST_SECONDS | RECEDE_MARK => true,
-                FILL => fill <= f64::EPSILON,
-                FILL_SECONDS => values[table] <= f64::EPSILON * time_scale,
-                table if table >= WINDOWS && (table - WINDOWS) % 2 == 0 => values[table] <= f64::EPSILON,
-                table => (values[table] - beyond[table]).abs() <= f64::EPSILON * mark_scale.max(beyond[table].abs()),
+                FILL => settled_probability(FILL),
+                FILL_SECONDS => values[table] * amplification <= f64::EPSILON * time_scale,
+                table if table >= WINDOWS && (table - WINDOWS) % 2 == 0 => settled_probability(table),
+                table => (values[table] - beyond[table]).abs() * amplification <= f64::EPSILON * mark_scale.max(beyond[table].abs()),
             });
             if settled || channels.is_empty() {
                 break;
             }
             for g in 1..=nodes {
-                closed[g] = closed[g] || (values[WINDOWS + 2 * (g - 1)] <= f64::EPSILON
-                    && values[WINDOWS + 2 * (g - 1) + 1].abs() <= f64::EPSILON * mark_scale);
+                closed[g] = closed[g] || (settled_probability(WINDOWS + 2 * (g - 1))
+                    && values[WINDOWS + 2 * (g - 1) + 1].abs() * amplification <= f64::EPSILON * mark_scale);
             }
             // The stopping rule is reachable only while a bin sum resolves
             // finer than what it waits for (`Series::resolution`). Past that
@@ -772,14 +783,18 @@ fn queue_continuation(
                 let waits_for = match table {
                     REST_SECONDS | RECEDE_MARK => return false,
                     FILL_SECONDS => f64::EPSILON * time_scale,
-                    FILL => f64::EPSILON,
-                    table if (table - WINDOWS) % 2 == 0 => f64::EPSILON,
+                    table if table == FILL || (table - WINDOWS) % 2 == 0 => f64::EPSILON * tables[table].total(),
                     _ => f64::EPSILON * mark_scale,
                 };
-                waits_for > 0.0 && !(tables[table].resolution() * stay / terminal < waits_for)
+                waits_for > 0.0 && !(tables[table].resolution() * amplification < waits_for)
             }));
             if unresolved {
-                return Err("Unknown: queue continuation sums no longer resolve its stopping precision".into());
+                // The positions solved so far are exact to their rounding;
+                // the deeper ones are not resolved. Only an order that
+                // needs one of them lacks its continuation
+                // (`QueueContinuation::lot`), not the side.
+                complete = false;
+                break;
             }
         }
         let positions = usize::try_from(x).map_err(|_| "queue continuation position overflow")?;
@@ -790,6 +805,7 @@ fn queue_continuation(
         sides.push(QueueContinuation {
             channels: channels.iter().map(|entry| entry.0).zip(series).collect(),
             positions,
+            complete,
             beyond,
             ends: [improve, recede],
         });
@@ -933,6 +949,11 @@ impl Series {
         self.prefix_low.push(low - (renormalized - sum));
         self.geometric.push(self.ratio * self.geometric[last] + value);
         self.values.push(value);
+    }
+
+    /// Σf over the held entries (the prefix's high word).
+    pub(super) fn total(&self) -> f64 {
+        self.prefix[self.values.len()]
     }
 
     /// Bound on the rounding of a bin sum of this series (`range`): the
@@ -1209,17 +1230,32 @@ pub(super) struct ContinuationLot {
 pub(super) struct QueueContinuation {
     channels: Vec<(usize, Vec<Series>)>,
     pub(super) positions: usize,
+    /// The tables reached their settled limit. Otherwise their sums stopped
+    /// resolving the precision the stopping rule waits for at `positions`,
+    /// and no position past it has a value.
+    complete: bool,
     beyond: Vec<f64>,
     /// Mass per event of an own-side touch change: [improving, receding].
     pub(super) ends: [f64; 2],
 }
 
 impl QueueContinuation {
-    fn value(&self, table: usize, x: i64) -> f64 {
-        match self.channels.first() {
+    fn value(&self, table: usize, x: i64) -> Result<f64> {
+        self.covers(x)?;
+        Ok(match self.channels.first() {
             Some((_, tables)) => tables[table].value(x),
             None if x >= 1 => self.beyond[table],
             None => 0.0,
+        })
+    }
+
+    /// Position x (and every convolution that reads up to it) has a value:
+    /// the table is complete, or x lies within its resolved positions.
+    fn covers(&self, x: i64) -> Result<()> {
+        if self.complete || usize::try_from(x).is_ok_and(|x| x <= self.positions) {
+            Ok(())
+        } else {
+            Err("Unknown: queue position past the resolved continuation (its sums stopped resolving the stopping precision)".into())
         }
     }
 
@@ -1228,21 +1264,21 @@ impl QueueContinuation {
     }
 
     /// The lot at position x ≥ 1 from now.
-    pub(super) fn lot(&self, x: i64) -> ContinuationLot {
-        let fill = self.value(FILL, x);
-        ContinuationLot {
+    pub(super) fn lot(&self, x: i64) -> Result<ContinuationLot> {
+        let fill = self.value(FILL, x)?;
+        Ok(ContinuationLot {
             fill,
-            mark: self.value(MARK, x),
-            fill_seconds: self.value(FILL_SECONDS, x),
-            rest_seconds: self.value(REST_SECONDS, x),
+            mark: self.value(MARK, x)?,
+            fill_seconds: self.value(FILL_SECONDS, x)?,
+            rest_seconds: self.value(REST_SECONDS, x)?,
             recede: self.recede_share() * (1.0 - fill),
-            recede_mark: self.value(RECEDE_MARK, x),
-        }
+            recede_mark: self.value(RECEDE_MARK, x)?,
+        })
     }
 
     /// (K, K_C) of in-flight window `node` ≥ 1 for the lot at position x.
-    pub(super) fn window(&self, node: usize, x: i64) -> (f64, f64) {
-        (self.value(WINDOWS + 2 * (node - 1), x), self.value(WINDOWS + 2 * (node - 1) + 1, x))
+    pub(super) fn window(&self, node: usize, x: i64) -> Result<(f64, f64)> {
+        Ok((self.value(WINDOWS + 2 * (node - 1), x)?, self.value(WINDOWS + 2 * (node - 1) + 1, x)?))
     }
 
     fn tables(&self, channel: usize) -> Result<&[Series]> {
@@ -1259,6 +1295,7 @@ impl QueueContinuation {
     pub(super) fn lot_after(
         &self, channel: usize, pmf: &ServicePmf, impact: &ServicePmf, carried: f64, x: i64,
     ) -> Result<ContinuationLot> {
+        self.covers(x)?;
         let tables = self.tables(channel)?;
         let w = &tables[FILL];
         let passed = [pmf.convolve(w, x, x - 1)?, impact.convolve(w, x, x - 1)?];
@@ -1281,6 +1318,7 @@ impl QueueContinuation {
     pub(super) fn window_after(
         &self, node: usize, channel: usize, pmf: &ServicePmf, impact: &ServicePmf, carried: f64, x: i64,
     ) -> Result<(f64, f64)> {
+        self.covers(x)?;
         let tables = self.tables(channel)?;
         let (k, k_mark) = (&tables[WINDOWS + 2 * (node - 1)], &tables[WINDOWS + 2 * (node - 1) + 1]);
         let passed = pmf.convolve(k, x, x - 1)?;
@@ -1428,12 +1466,12 @@ impl InventoryReview {
         let mut previous_capital = point_capital_money(contract, self.touch.margin_mark_atoms, price, origin.unsigned_abs())?;
         let mut unfilled = 1.0;
         for j in 1..=lots {
-            let lot = table.lot(queue as i64 + j);
+            let lot = table.lot(queue as i64 + j)?;
             // The Cancel flight at the front position j.
-            let front = table.lot(j);
+            let front = table.lot(j)?;
             let (mut flown, mut flown_mark) = (flight.unanswered * front.fill, flight.unanswered * front.mark);
             for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
-                let (fill, mark) = table.window(node, j);
+                let (fill, mark) = table.window(node, j)?;
                 flown += weight * fill;
                 flown_mark += weight * mark;
             }

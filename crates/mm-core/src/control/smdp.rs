@@ -48,15 +48,19 @@ impl ReviewLaw {
         if !self.reward.is_finite() || !(self.seconds.is_finite() && self.seconds > 0.0) {
             return Err("SMDP review law needs a finite reward and a positive duration".into());
         }
+        // One rounding bound for the masses and their sum: a law of n
+        // masses, each formed by at most one rounded operation on values in
+        // [0, 1], and summed in n − 1 rounded additions, is within n·ε of a
+        // law that sums to one, mass by mass and in total.
+        let tolerance = self.successors.len().max(1) as f64 * f64::EPSILON;
         let mut total = 0.0;
         for &(target, probability) in &self.successors {
-            if target >= states || !(0.0..=1.0).contains(&probability) {
+            if target >= states || !(probability >= 0.0 && probability <= 1.0 + tolerance) {
                 return Err("SMDP successor outside the lattice or probability outside [0, 1]".into());
             }
             total += probability;
         }
-        // Probabilities are sums of rounded binary64 terms.
-        if (total - 1.0).abs() > 1e-9 * (self.successors.len().max(1) as f64) {
+        if !((total - 1.0).abs() <= tolerance) {
             return Err(format!("SMDP successor law is not normalized: total {total}"));
         }
         Ok(())
