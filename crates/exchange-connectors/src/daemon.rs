@@ -2370,18 +2370,6 @@ pub(crate) fn run_stoppable(
             }
             if let Some(driver) = &mut driver {
                 driver.finish_mutation_turn();
-                // A fact that arrives is never held back for the handoff.
-                driver.hand_off(|| {
-                    if buffered.is_none() {
-                        match rx.try_recv() {
-                            Ok(record) => buffered = Some(record),
-                            Err(mpsc::TryRecvError::Empty) => return false,
-                            // The park below sees the closed queue.
-                            Err(mpsc::TryRecvError::Disconnected) => return true,
-                        }
-                    }
-                    true
-                });
             }
             if drained == 0 && buffered.is_none() {
                 // A bounded park avoids an idle spin while preserving

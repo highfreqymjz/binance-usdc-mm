@@ -444,6 +444,33 @@ pub struct SendTrace {
     /// The response read; None without a response.
     pub response_ns: Option<u64>,
 }
+
+/// Holds back the order write its driver has released, if it has not yet
+/// been handed to its socket: called before a hard fact is applied
+/// (`Engine::set_before_fact`), so the write is checked against that fact
+/// before it leaves (`Driver::revalidate_pending`) and resumed or revoked.
+/// Observations (public market data, derived health) never call it: a
+/// released write is not interrupted for them, only checked at the end of
+/// the turn that applied them.
+#[derive(Clone, Default)]
+pub(crate) struct Hold(std::sync::Arc<std::sync::Mutex<Option<HoldHandle>>>);
+type HoldHandle = (std::sync::Arc<std::sync::atomic::AtomicU8>, std::sync::Arc<std::sync::Mutex<u64>>);
+impl Hold {
+    /// `task` is the write a later `hold` holds back.
+    pub(crate) fn bind(&self, task: &AsyncDispatch) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((task.handoff.clone(), task.deadline.clone()));
+    }
+    pub(crate) fn hold(&self) {
+        use std::sync::atomic::Ordering;
+        if let Some((handoff, gate)) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            // Serialized with the worker's final check and handoff, which
+            // hold the same gate: the write has either started or waits.
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = handoff.compare_exchange(WRITE_PERMITTED, WRITE_PAUSED, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
 pub struct AsyncDispatch {
     id: u64,
     binding: Binding,
@@ -451,8 +478,11 @@ pub struct AsyncDispatch {
     maximum_response_bytes: usize,
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     worker: std::thread::Thread,
-    /// The worker has delivered its result (a response or a refusal).
-    worker_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The writer's clock when it handed the write to its socket; zero
+    /// until then. Committed to the Core once (`record_sent`) and read by
+    /// the latency trace (`trace`).
+    sent_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sent_recorded: bool,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     receiver: std::sync::mpsc::Receiver<Result<(Response, Option<u64>)>>,
     finished: bool,
@@ -463,8 +493,6 @@ pub struct AsyncDispatch {
     attempt_ns: u64,
     attempted: std::time::Instant,
     durable_wait_ns: Option<u64>,
-    /// Written once by the worker at the socket handoff; 0 before it.
-    send_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     response_ns: Option<u64>,
 }
 impl AsyncDispatch {
@@ -640,12 +668,10 @@ impl AsyncDispatch {
         let worker_handoff = handoff.clone();
         let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
         let worker_deadline = live_deadline.clone();
-        let send_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_send_ns = send_ns.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let worker_waker = waker.clone();
-        let worker_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = worker_done.clone();
+        let sent_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_sent = sent_ns.clone();
         let spawned = std::thread::Builder::new()
             .name("order-write".into())
             .spawn(move || {
@@ -707,11 +733,14 @@ impl AsyncDispatch {
                     match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
                         Ok(_) => {
                             drop(limit);
-                            // The time of the handoff first, then the wake:
-                            // the handoff is decided and the service thread
-                            // need not hold its next turn for it.
-                            worker_send_ns.store(final_now, Ordering::Release);
-                            if let Some(waker) = &waker { waker.unpark(); }
+                            // The moment the write leaves for its socket is
+                            // a fact of the command (`Event::Sent`) and the
+                            // send time of its latency trace: stored first,
+                            // then the wake, so the service thread commits
+                            // it on its next turn without waiting for the
+                            // response.
+                            worker_sent.store(final_now, Ordering::Release);
+                            if let Some(waker) = &waker { waker.wake(); }
                             return client.request(
                                 &wire.method,
                                 &wire.path,
@@ -726,7 +755,6 @@ impl AsyncDispatch {
                 })();
                 let result = result.map(|response| (response, worker_clock.now_ns().ok()));
                 let _ = sender.send(result);
-                done.store(true, std::sync::atomic::Ordering::Release);
                 // The response (or the refusal) is applied on the service
                 // thread's next turn: start that turn now.
                 if let Some(waker) = &worker_waker { waker.wake(); }
@@ -748,7 +776,8 @@ impl AsyncDispatch {
             maximum_response_bytes,
             handoff,
             worker: worker.thread().clone(),
-            worker_done,
+            sent_ns,
+            sent_recorded: false,
             deadline: live_deadline,
             receiver,
             finished: false,
@@ -759,14 +788,13 @@ impl AsyncDispatch {
             attempt_ns: before,
             attempted,
             durable_wait_ns: None,
-            send_ns,
             response_ns: None,
         })
     }
 
     /// The local times of this write so far (`SendTrace`).
     pub(crate) fn trace(&self) -> SendTrace {
-        let send_ns = self.send_ns.load(std::sync::atomic::Ordering::Acquire);
+        let send_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
         SendTrace {
             command_id: self.id,
             attempt_ns: self.attempt_ns,
@@ -780,11 +808,6 @@ impl AsyncDispatch {
     /// revoked: a check may still stop it.
     pub fn unsent(&self) -> bool {
         !self.finished && matches!(self.handoff.load(std::sync::atomic::Ordering::Acquire), WRITE_PERMITTED | WRITE_PAUSED)
-    }
-    pub(crate) fn pause(&self) {
-        use std::sync::atomic::Ordering;
-        let _gate = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.handoff.compare_exchange(WRITE_PERMITTED, WRITE_PAUSED, Ordering::AcqRel, Ordering::Acquire);
     }
     pub(crate) fn resume(&self) -> bool {
         use std::sync::atomic::Ordering;
@@ -805,27 +828,31 @@ impl AsyncDispatch {
         }
         Ok(true)
     }
-    /// Wait until the released write has been handed to its socket, was
-    /// revoked or failed (`Driver::hand_off`). `arrived` ends the wait at
-    /// once: it reports a fact waiting to be processed, which is never held
-    /// back for a send. The write's own completion deadline is the last
-    /// bound; its worker and every stream worker unpark this thread.
-    pub(crate) fn await_handoff(&self, mut arrived: impl FnMut() -> bool) {
-        use std::sync::atomic::Ordering;
-        while !self.finished
-            && self.handoff.load(Ordering::Acquire) == WRITE_PERMITTED
-            && !self.worker_finished()
-            && !arrived()
-        {
-            let left = self.completion_deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return;
-            }
-            std::thread::park_timeout(left);
+    /// Commit the time the write was handed to its socket, once the
+    /// worker has reported it and before anything the venue answered is
+    /// applied: the command's clock at the venue starts there, not at its
+    /// attempt, which precedes it by an fsync and a re-check.
+    fn record_sent(&mut self, engine: &mut Engine) -> Result<()> {
+        if self.sent_recorded {
+            return Ok(());
         }
-    }
-    fn worker_finished(&self) -> bool {
-        self.worker_done.load(std::sync::atomic::Ordering::Acquire)
+        let sent_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
+        if sent_ns == 0 {
+            return Ok(());
+        }
+        self.sent_recorded = true;
+        // The writer's clock is the service clock the attempt was stamped
+        // with; a handoff that does not follow that attempt is reported
+        // and left out, not made a fault of the order path.
+        let follows = engine.state().commands.get(&self.id).is_some_and(|intent| {
+            intent.sent_ns.is_none() && intent.attempted_ns.is_some_and(|attempted| attempted <= sent_ns)
+        });
+        if !follows {
+            eprintln!("command {}: socket handoff at {sent_ns} ns does not follow its attempt; not recorded", self.id);
+            return Ok(());
+        }
+        engine.apply(Event::Sent { command_id: self.id, sent_ns })?;
+        Ok(())
     }
     pub(crate) fn is_cancel(&self) -> bool {
         self.cancel
@@ -864,6 +891,7 @@ impl AsyncDispatch {
         if self.finished {
             return Ok(None);
         }
+        self.record_sent(engine)?;
         // A revoked worker may finish while its Attempt is still flushing.
         // Persist its terminal record through the same ordered chain once
         // that prefix is durable. A missed deadline still exits to recovery.

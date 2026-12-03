@@ -3328,7 +3328,9 @@ pub(super) enum Awaits {
 pub(super) struct ControlSolver {
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
-    model: Option<(Model, String)>,
+    /// The candidate model with its journal encoding and identity: it is
+    /// serialized once, when it is formed (`Model::encoded`).
+    model: Option<(mm_core::engine::Encoded<Model>, String)>,
     /// State sequence at which this solver formed the pending cold-start memory.
     pending_memory_cut: Option<u64>,
     execution_evaluated_cut: Option<(u64, [u8; 32])>,
@@ -3422,20 +3424,22 @@ impl ControlSolver {
         if model.is_none()
             && let Some(state) = replay_state
             && state.model_cuts_verified()
-            && let Some(installed) = state.model.as_deref()
+            && let Some(installed) = state.model.as_ref()
             && installed.contract_sha256 == contract_sha256
             && Some(installed.expires_ns) == expires_ns
             && state.clock_ns < installed.expires_ns
             && installed.support == public.support
             && last_publication.as_ref().is_none_or(|release| installed.covers_model_evidence(&release.model))
         {
-            model = Some((installed.clone(), installed.sha256()?));
+            let encoded = Arc::clone(installed).encoded()?;
+            let sha = encoded.sha256();
+            model = Some((encoded, sha));
         }
         let candidate = incumbent.filter(|candidate| {
             if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels)) {
                 return false;
             }
-            let incumbent = model.as_ref().map(|(model, _)| model)
+            let incumbent = model.as_ref().map(|(model, _)| &**model)
                 .or_else(|| last_publication.as_ref().map(|release| &*release.model)
                     .filter(|model| matches_replacement(&model.market)));
             incumbent.is_none_or(|model| {
@@ -3613,11 +3617,12 @@ impl ControlSolver {
                         let rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
                         match rebuilt.validate() {
                             Ok(()) => {
-                                let sha = rebuilt.sha256()?;
+                                let encoded = Arc::new(rebuilt).encoded()?;
+                                let sha = encoded.sha256();
                                 if revised_market.is_some() {
                                     pending_memory_cut = state.model.is_none().then_some(state.sequence);
                                 }
-                                model = Some((rebuilt, sha));
+                                model = Some((encoded, sha));
                                 execution_evaluated_cut = Some((*seq, *hash));
                             }
                             Err(reason) => current.last_refusal = Some(format!("model refresh: {reason}")),
@@ -3665,10 +3670,12 @@ impl ControlSolver {
                     && model.market.shares_memory_basis(&candidate.market))
                     .then(|| (model, sha.to_owned(), control.transport.is_some() || control.renewal_due(state.clock_ns)))
             });
-            let (m, sha, released_with_control) = match &in_force {
-                Some((model, sha, true)) => (*model, sha, false),
-                Some(_) => (candidate, candidate_sha, true),
-                None => (candidate, candidate_sha, false),
+            // `encoded`: the candidate comes with its journal encoding; the
+            // model in force is the one already published or installed.
+            let (m, sha, released_with_control, encoded) = match &in_force {
+                Some((model, sha, true)) => (*model, sha, false, None),
+                Some(_) => (&**candidate, candidate_sha, true, Some(candidate)),
+                None => (&**candidate, candidate_sha, false, Some(candidate)),
             };
             solved_model_sha256 = Some(sha.clone());
             let mut snapshot = last_snapshot.cloned();
@@ -4016,7 +4023,13 @@ impl ControlSolver {
                 // is the digest of the text just encoded.
                 let model = match previous {
                     Some(publication) if publication.model_sha256 == *sha => publication.model.clone(),
-                    _ => mm_core::engine::Encoded::of(Arc::new(m.clone()))?,
+                    // The model in force, released again by a learner that
+                    // did not publish it (after a restart), is encoded here
+                    // once; a candidate was encoded when it was formed.
+                    _ => match encoded {
+                        Some(encoded) => encoded.clone(),
+                        None => Arc::new(m.clone()).encoded()?,
+                    },
                 };
                 let snapshot = match (snapshot, previous.and_then(|publication| publication.snapshot.as_ref())) {
                     (Some(snapshot), Some(published)) if snapshot == **published => Some(published.clone()),
