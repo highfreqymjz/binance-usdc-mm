@@ -158,8 +158,45 @@ impl TerminalExitRow {
         envelope.ok_or_else(|| "terminal exit lacks a branch with positive probability".into())
     }
 
+    /// The disposal under the point law (#407 K6, final design §10): the
+    /// probability-weighted branch values at the point opening Mark. It
+    /// exists only when every positive-mass branch has a point probability,
+    /// those probabilities sum to one, and every component of every branch
+    /// value is a point there. An exit law that only bounds how the exit
+    /// splits between its branches, or the price of a later disposal, has
+    /// no point: the disposal is then Unknown to the reference, never the
+    /// center of its enclosure.
+    fn point_disposal(&self, opening_mark: Option<f64>) -> Option<ValueVector> {
+        let mark = Interval::point(opening_mark.filter(|mark| mark.is_finite() && *mark > 0.0)?);
+        let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
+        let point = super::inventory::rounding_point;
+        let mut total = [0.0_f64; 3];
+        let mut resources = ValueVector::zero().resources.map(|_| 0.0_f64);
+        let mut mass = 0.0;
+        for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
+            let probability = point(outcome.probability)?;
+            let value = outcome.valued_branch(self.inventory_lots, mark).ok()??;
+            for (sum, component) in total.iter_mut().zip([value.profit, value.maker_notional, value.running_risk]) {
+                *sum += probability * point(component)?;
+            }
+            for (sum, &component) in resources.iter_mut().zip(&value.resources) {
+                *sum += probability * point(component)?;
+            }
+            mass += probability;
+        }
+        // The branch probabilities are binary64 points of one law.
+        ((mass - 1.0).abs() <= f64::EPSILON * outcomes.len() as f64 && total.iter().chain(&resources).all(|sum| sum.is_finite()))
+            .then_some(())?;
+        let mut value = ValueVector::zero();
+        value.profit = Interval::point(total[0]);
+        value.maker_notional = Interval::point(total[1]);
+        value.running_risk = Interval::point(total[2]);
+        value.resources = resources.map(Interval::point);
+        Some(value)
+    }
+
     fn inventory_terminal(
-        &self, opening_mark_domain: Interval, scratch: &mut MixtureScratch,
+        &self, opening_mark_domain: Interval, opening_mark_point: Option<f64>, scratch: &mut MixtureScratch,
         work: &mut dyn SolverWork,
     ) -> Result<InventoryTerminal> {
         self.check_opening_mark(opening_mark_domain)?;
@@ -192,7 +229,7 @@ impl TerminalExitRow {
         } else {
             None
         };
-        Ok(InventoryTerminal { lots: self.inventory_lots, disposal, wealth })
+        Ok(InventoryTerminal { lots: self.inventory_lots, disposal, point: self.point_disposal(opening_mark_point), wealth })
     }
 }
 
@@ -249,6 +286,7 @@ impl TerminalExitEvidence {
         rows: &[TerminalExitRow],
         lattice: std::ops::RangeInclusive<i64>,
         opening_mark_domain: Interval,
+        opening_mark_point: Option<f64>,
         work: &mut dyn SolverWork,
     ) -> Result<(Self, Vec<InventoryTerminal>)> {
         scope.validate()?;
@@ -265,7 +303,7 @@ impl TerminalExitEvidence {
         let mut values = Vec::with_capacity(rows.len());
         let mut scratch = MixtureScratch::default();
         for row in rows {
-            values.push(row.inventory_terminal(opening_mark_domain, &mut scratch, work)?);
+            values.push(row.inventory_terminal(opening_mark_domain, opening_mark_point, &mut scratch, work)?);
         }
         let evidence = Self {
             conditional_rows_sha256: fingerprint(&(

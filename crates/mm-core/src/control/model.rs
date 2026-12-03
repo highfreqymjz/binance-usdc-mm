@@ -500,27 +500,7 @@ pub struct CommandEffectCell {
     pub settled_fills: Vec<CommandFillOutcome>,
 }
 
-pub(super) enum CommandEffect<'a> {
-    Applied,
-    Rejected,
-    OldGenerationTerminated,
-    Outstanding,
-    Unresolved,
-    SettledFill(&'a CommandFillOutcome),
-}
-
 impl CommandEffectCell {
-    pub(super) fn outcomes(&self) -> impl Iterator<Item = (Interval, CommandEffect<'_>)> {
-        self.probabilities.into_iter().zip([
-            CommandEffect::Applied,
-            CommandEffect::Rejected,
-            CommandEffect::OldGenerationTerminated,
-            CommandEffect::Outstanding,
-            CommandEffect::Unresolved,
-        ]).chain(self.settled_fills.iter().map(|fill| {
-            (fill.probability, CommandEffect::SettledFill(fill))
-        })).filter(|(probability, _)| probability.upper > 0.0)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

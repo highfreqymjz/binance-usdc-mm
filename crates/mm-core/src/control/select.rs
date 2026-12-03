@@ -4,8 +4,8 @@
 use super::execution::OrderBelief;
 use super::fill::FillMoments;
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, solver_resource_exhausted, InventoryState};
-use super::kernel::{self, CommandTransition, KernelInput, KernelOrder, RestingAge};
+use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, solver_resource_exhausted};
+use super::kernel::{self, KernelInput};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
 use super::reward::ValueVector;
@@ -339,9 +339,6 @@ pub struct Decision {
     /// or a replacement inside the common reference envelope.
     #[serde(deserialize_with = "Option::deserialize")]
     pub continuation_replacement_error_per_second: Option<f64>,
-    /// Work of the event-by-event resting propagation in this evaluation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resting_propagation: Option<super::resting::RestingPropagationStats>,
     /// Coverage of the live price × quantity scan (#407 K7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_scan: Option<LiveScanCoverage>,
@@ -626,95 +623,18 @@ fn reserve_candidate_batch(
         .map_err(|_| "candidate vector allocation failed".into())
 }
 
-// Only reuse entry depth within a single immutable order-book cut.
-fn command_transition_with_depth(
-    inputs: &ControlInputs<'_>, candidate: &Candidate, last_depth: &mut Option<((i8, i64), Interval)>,
-) -> Result<CommandTransition> {
-    let mut requested = |key: OrderKey, side: i8, price: i64, lots: i64| -> Result<KernelOrder> {
-        let ahead_lots = match *last_depth {
-            Some((geometry, ahead)) if geometry == (side, price) => ahead,
-            _ => {
-                let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
-                let ahead = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)
-                    .ok_or("Unknown: candidate price has no queue coverage")?;
-                let bounds = Interval::new(0.0, Interval::from_integer(i128::from(ahead)).upper)?;
-                *last_depth = Some(((side, price), bounds));
-                bounds
-            }
-        };
-        Ok(KernelOrder {
-            key, side, price_ticks: price, remaining_lots: lots, total_lots: lots,
-            ahead_lots,
-            resting_age: RestingAge::Entry,
-        })
-    };
-    let action = &candidate.plan.commands.first().ok_or("candidate has no command")?.action;
-    Ok(match action {
-        Action::Post { key, side, price, lots } => CommandTransition {
-            operation: CommandOperation::Post,
-            previous: None,
-            requested: Some(requested(key.clone(), *side, *price, *lots)?),
-        },
-        Action::Cancel { key } => CommandTransition {
-            operation: CommandOperation::Cancel,
-            previous: Some(key.clone()),
-            requested: None,
-        },
-        Action::Amend { key, new_generation, price, total_lots } => {
-            let previous = inputs.orders.iter()
-                .find(|order| order.order_id == key.id && order.generation == key.generation && order.resting)
-                .ok_or("amendment targets no matching resting generation")?;
-            let remaining = total_lots.checked_sub(previous.filled_lots)
-                .filter(|&lots| lots > 0).ok_or("amendment has no requested residual")?;
-            CommandTransition {
-                operation: CommandOperation::Amend,
-                previous: Some(key.clone()),
-                requested: Some(KernelOrder { total_lots: *total_lots, ..requested(OrderKey { id: key.id, generation: *new_generation },
-                    previous.side, *price, remaining)? }),
-            }
-        }
-        Action::Reduce { .. } => return Err("reduce has no passive command race".into()),
-    })
-}
-
-/// Assemble reference rows under one public market law without sending.
-pub(crate) fn inventory_reference_rows(
+/// The public review of one reference publication cut (#407 K5): the first
+/// arrival law at the cut with no own order, shared by every inventory's
+/// Wait law and every quote's cycle.
+pub(crate) fn reference_review(
     inputs: &ControlInputs<'_>,
     model: &Model,
     continuation: &LocalContinuation,
-    lattice: &std::ops::RangeInclusive<i64>,
-    lots: i64,
-    candidates: &[&Candidate],
     review_end_ns: u64,
-    deadline_seconds: Interval,
-    source_remaining: Interval,
-    mut terminal_paths: Option<&mut kernel::TerminalCommandPathProducer<'_>>,
-    waiting_capital: Interval,
-    disposal: &ValueVector,
-    constraints: Option<&super::reward::OperatingConstraints>,
-    build_waiting: bool,
-    review: &mut Option<kernel::InventoryReview>,
-    continuation_values: Option<&super::inventory::InventoryValues>,
     work: &mut dyn SolverWork,
-    mut forecast: Option<&mut Option<FillMoments>>,
-) -> Result<(Option<InventoryState>, Vec<InventoryState>)> {
-    if forecast.is_some() && candidates.len() != 1 {
-        return Err("a command forecast requires one selected candidate".into());
-    }
-    if terminal_paths.is_some() && (candidates.len() != 1 || constraints.is_some()) {
-        return Err("truncated path evidence requires one original command review".into());
-    }
-    if !build_waiting && candidates.is_empty() {
-        return Ok((None, Vec::new()));
-    }
-    waiting_capital.validate()?;
-    let horizon_seconds = review_end_ns.checked_sub(inputs.now_ns)
+) -> Result<kernel::InventoryReview> {
+    let horizon_seconds = review_end_ns.checked_sub(inputs.now_ns).filter(|&duration| duration > 0)
         .ok_or("reference review deadline precedes its source")? as f64 / 1e9;
-    let anchor_remaining = Interval::point(
-        continuation.operating_end_ns.checked_sub(inputs.now_ns)
-            .ok_or("reference review source follows the operating end")? as f64 / 1e9,
-    );
-    let regional = source_remaining != anchor_remaining;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         mark_support_ticks: inputs.mark_domain_ticks,
@@ -723,96 +643,67 @@ pub(crate) fn inventory_reference_rows(
         memory_h: &inputs.memory_h,
         memory_error_by_decay: &inputs.memory_error_by_decay,
         features: &inputs.features,
-        inventory_lots: lots,
+        inventory_lots: inputs.inventory_lots,
         touch: inputs.touch.clone(),
-        // Inventory continuation is the no-resting-order reference baseline.
-        // Actual orders are valued separately by LocalContinuation so their
-        // residual value is not counted again in H(q).
+        // The reference state has no working order and no pending command.
         orders: Vec::new(),
         horizon_seconds,
         money_per_lot_tick: inputs.money_per_lot_tick,
         maker_fee_rate: inputs.maker_fee_rate,
         mark_variation: continuation.mark_variation()?,
-        capital_money: waiting_capital.upper,
+        capital_money: 0.0,
         requests: 0.0,
         price_response: continuation.price_response(),
     };
-    if review.is_none() {
-        *review = Some(kernel::InventoryReview::new(
-            &probe, continuation.operating_end_ns, review_end_ns, deadline_seconds, work,
-        )?);
-    }
-    let review = review.as_mut().ok_or("reference market review unavailable")?;
-    if review.review_end_ns() != review_end_ns {
-        return Err("reference market review reused at a different deadline".into());
-    }
-    review.require_source(&probe, continuation.operating_end_ns, deadline_seconds)?;
-    let waiting = build_waiting.then(|| {
-        review.waiting_state(lots, waiting_capital, disposal.clone(), constraints, work)
-    }).transpose()?;
-    if candidates.is_empty() {
-        return Ok((waiting, Vec::new()));
-    }
-    let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
-        .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
-        .ok_or("Unknown: reference cycle lacks a current fee schedule")?.rounding_scale;
-    let command_probe = KernelInput { requests: 1.0, ..probe };
-    reserve_solver_items::<InventoryState>(work, candidates.len())?;
-    let mut alternatives = Vec::with_capacity(candidates.len());
-    let mut last_depth = None;
-    // This reference cycle starts without existing orders. The Learner's
-    // lattice and quote gates already reserve the real execution obligations.
-    let require_regional_evidence = regional || terminal_paths.is_some();
+    kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_end_ns, work)
+}
+
+/// The reference quotes of `candidates` from `lots` of inventory (#407 K5):
+/// each new Post with its regenerative cycle under the published
+/// continuation policy (`kernel::ReferenceCycle`). A quote without a cycle
+/// (a missing point law, a price behind its touch) is no reference action
+/// and is left out.
+pub(crate) fn reference_quotes(
+    inputs: &ControlInputs<'_>,
+    model: &Model,
+    review: &mut kernel::InventoryReview,
+    lots: i64,
+    candidates: &[&Candidate],
+    work: &mut dyn SolverWork,
+) -> Result<Vec<super::inventory::ReferenceQuote>> {
+    reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
+    let mut quotes = Vec::with_capacity(candidates.len());
+    let mut last_depth: Option<((i8, i64), Interval)> = None;
     for &candidate in candidates {
         let CandidateKind::Post { side, price_ticks, lots: quote_lots } = candidate.kind else {
-            return Err("inventory-only reference cycle requires a new quote".into());
+            return Err("a reference action is a new quote".into());
         };
-        let mut cycle = None;
-        let state = (|| -> Result<InventoryState> {
-            let command = command_transition_with_depth(inputs, candidate, &mut last_depth)?;
-            // The quote's regenerative cycle under the published
-            // continuation policy (#407 K5): what the reference solves b with.
-            // A quote without one (a missing point law) is no reference
-            // action; its review rows are still built for the callers that
-            // only compare them.
-            let ahead = command.requested.as_ref().ok_or("reference post lacks its order")?.ahead_lots;
-            cycle = match review.reference_cycle(
-                &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, inputs.maker_fee_rate, work,
-            ) {
-                Ok(cycle) => Some(std::sync::Arc::new(cycle)),
-                Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
-                Err(_) => None,
-            };
-            let mut forecast_data = kernel::CommandForecast::default();
-            let state = kernel::command_inventory_state(
-                &command_probe, review, &command, continuation, source_remaining, terminal_paths.take(), fee_rounding_scale,
-                lattice, disposal.clone(), constraints, work, inputs.contract,
-                // A resting remainder is valued under the installed inventory
-                // continuation H; only the first solve, without one, cancels
-                // it at the next cut.
-                continuation_values, forecast.as_ref().map(|_| &mut forecast_data),
-            )?;
-            if let Some(output) = forecast.as_deref_mut() {
-                *output = forecast_data.evaluate(work).unwrap_or_default();
+        work.charge(1)?;
+        // Only reuse entry depth within a single immutable order-book cut.
+        let ahead = match last_depth {
+            Some((geometry, ahead)) if geometry == (side, price_ticks) => ahead,
+            _ => {
+                let price_atoms = price_ticks.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
+                let Some(depth) = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms) else {
+                    continue;
+                };
+                let ahead = Interval::new(0.0, Interval::from_integer(i128::from(depth)).upper)?;
+                last_depth = Some(((side, price_ticks), ahead));
+                ahead
             }
-            Ok(state)
-        })();
-        match state {
-            Ok(mut state) => {
-                state.reference_action = Some(super::inventory::ReferenceQuote {
-                    inventory_lots: lots, side, price_ticks, lots: quote_lots,
-                    improvement_per_second: Interval::point(0.0),
-                    ranking_margin_per_second: None, paired: None, cycle,
-                });
-                alternatives.push(state);
-            }
+        };
+        match review.reference_cycle(
+            &model.execution, inputs.contract, side, price_ticks, quote_lots, ahead, lots, inputs.maker_fee_rate, work,
+        ) {
+            Ok(cycle) => quotes.push(super::inventory::ReferenceQuote {
+                inventory_lots: lots, side, price_ticks, lots: quote_lots,
+                advantage: 0.0, cycle: Some(std::sync::Arc::new(cycle)),
+            }),
             Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
-            Err(reason) if require_regional_evidence => return Err(reason),
-            Err(reason) if reason.starts_with("Unknown:") => {}
-            Err(reason) => return Err(reason),
+            Err(_) => {}
         }
     }
-    Ok((waiting, alternatives))
+    Ok(quotes)
 }
 
 fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {
@@ -834,23 +725,6 @@ fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u6
         risk_increasing: true,
         requests: 1,
     }
-}
-
-pub(crate) fn frozen_reference_post(
-    inputs: &ControlInputs<'_>, model: &Model, side: i8, price: i64, lots: i64,
-    work: &mut dyn SolverWork,
-) -> Result<Candidate> {
-    let passive = passive_price_ticks(inputs, side);
-    if inputs.request_headroom == 0
-        || !inputs.contract.capabilities.post_only
-        || lots <= 0 || lots > model.support.maximum_order_lots
-        || !covered_price_ticks(inputs, side, &passive).is_some_and(|range| range.contains(&price))
-    {
-        return Err("frozen reference post is outside the current quote domain".into());
-    }
-    work.charge(1)?;
-    reserve_live_candidate_storage(work, 1)?;
-    Ok(post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id))
 }
 
 thread_local! {
@@ -906,7 +780,7 @@ pub(crate) fn optimize_live_quotes(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
-        continuation_replacement_error_per_second: None, resting_propagation: None, live_scan: None,
+        continuation_replacement_error_per_second: None, live_scan: None,
     };
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
@@ -934,7 +808,7 @@ pub(crate) fn optimize_live_quotes(
         // and the published queue service law for remainders.
         if let super::snapshot::ContinuationApproximation::LocalReview { queue_law, .. } = &control.continuation.approximation {
             return score_live_candidates(
-                inputs, model, control, queue_law.as_deref(), review_ns, horizon, &working, &mut decision, &mut work,
+                inputs, model, control, Some(queue_law.as_ref()), review_ns, horizon, &working, &mut decision, &mut work,
                 &check_reachable, &quote_legal,
             );
         }
@@ -1690,9 +1564,7 @@ fn score_live_candidates(
         price_response: continuation.price_response(),
     };
     // The public first-arrival law of this cut, shared by every action.
-    let review = kernel::InventoryReview::new(
-        &probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), work,
-    )?;
+    let review = kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_ns, work)?;
     let rows = review.live_point_rows(work)?;
     let review_ms = started.elapsed().as_secs_f64() * 1e3;
     let longest = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
