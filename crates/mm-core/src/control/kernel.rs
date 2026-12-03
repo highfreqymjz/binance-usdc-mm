@@ -1233,11 +1233,11 @@ impl QueueCalendar {
     /// order still in its Keep phase at v less the flights' settling time
     /// (`keep_tail_bound`, a Chernoff bound of the review's own step law,
     /// e^{−θ(v − s)} M_T(θ)/(1 − M_N(θ)) at its best θ: exponential in v),
-    /// or its Cancel never answered (that share does not decay). Two cycles
-    /// started at the same time from any two inventories both stand at the
-    /// no-order state from their end on, so a value that depends on the
-    /// state at v couples at that rate: a Doeblin coefficient of the cycle
-    /// over v, for the finite horizon's windows.
+    /// or its Cancel never answered (that share does not decay). It bounds
+    /// the cycle's own length (every cycle has ended by v but for it) and
+    /// the mass a last node leaves running; it is not a coupling of two
+    /// inventories (each cycle ends at its own inventory), so it does not
+    /// bound the inventory chain's mixing.
     pub fn running(&self) -> &[f64] {
         self.0.as_ref().map_or(&[], |law| law.running.as_slice())
     }
