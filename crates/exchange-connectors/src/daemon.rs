@@ -1184,7 +1184,7 @@ pub(crate) fn run_stoppable(
     // The checkpoint being encoded and written off the single writer: its
     // result, when it began, and the writer's own time spent beginning it.
     let mut checkpoint_job: Option<(
-        std::sync::mpsc::Receiver<(Result<mm_core::engine::CheckpointFile>, Option<Result<()>>)>,
+        std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
         Instant,
         std::time::Duration,
         Option<std::sync::MutexGuard<'static, ()>>,
@@ -2013,19 +2013,7 @@ pub(crate) fn run_stoppable(
                 let spawned = begun.and_then(|work| {
                     // The learning statistics at the same cut, written after
                     // the Core checkpoint they resume from.
-                    let learning = lifecycle.as_ref()
-                        .map(|lifecycle| lifecycle.learning_checkpoint(work.cut()))
-                        .transpose()
-                        .map(Option::flatten);
-                    let learning = match learning {
-                        Ok(learning) => learning,
-                        Err(reason) => {
-                            runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .wal_seq(engine.wal_sequence())
-                                .detail(&format!("learning statistics: {reason}")));
-                            None
-                        }
-                    };
+                    let learning = lifecycle.as_ref().and_then(|lifecycle| lifecycle.learning_checkpoint(work.cut()));
                     let (sender, receiver) = std::sync::mpsc::channel();
                     std::thread::Builder::new()
                         .name("core-checkpoint".into())
@@ -2034,9 +2022,18 @@ pub(crate) fn run_stoppable(
                             // lower the whole Trader process with setpriority.
                             #[cfg(target_os = "linux")]
                             crate::model_lifecycle::lower_priority();
+                            // The Core checkpoint is reported as soon as it
+                            // is written: finishing it, reclaiming the WAL
+                            // and the next checkpoint do not wait for the
+                            // observation thread to reach this cut. The
+                            // statistics follow when it has; their outcome
+                            // is in the learning status.
                             let written = work.write();
-                            let learned = written.is_ok().then(|| learning.map(|learning| learning.write())).flatten();
-                            let _ = sender.send((written, learned));
+                            let core_written = written.is_ok();
+                            let _ = sender.send(written);
+                            if core_written && let Some(learning) = learning {
+                                learning.write();
+                            }
                         })
                         .map(|_| receiver)
                         .map_err(|e| format!("checkpoint thread: {e}"))
@@ -2061,14 +2058,7 @@ pub(crate) fn run_stoppable(
             } else {
                 checkpoint_job.as_ref().and_then(|(receiver, _, _, _)| {
                     match receiver.try_recv() {
-                        Ok((result, learned)) => {
-                            if let Some(Err(reason)) = learned {
-                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                    .wal_seq(engine.wal_sequence())
-                                    .detail(&format!("learning statistics checkpoint: {reason}")));
-                            }
-                            Some(result)
-                        }
+                        Ok(result) => Some(result),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             Some(Err("checkpoint thread ended without a result".into()))
@@ -2086,11 +2076,20 @@ pub(crate) fn run_stoppable(
                 let finishing = Instant::now();
                 let finished = match result {
                     Ok(file) => {
-                        // Learning resumes from the newest checkpoint; no
-                        // other reader holds the WAL behind it. Reclaimed
-                        // segments and other writers on the disk move the
-                        // budget: refit it to the space now free.
-                        engine.checkpoint_finish_through(file, u64::MAX).and_then(|report| {
+                        // Learning keeps the segments its observation
+                        // thread has yet to read and those after its last
+                        // written statistics checkpoint, while one more
+                        // checkpoint interval still fits under the Risk
+                        // budget: statistics that lose their records after
+                        // that are formed again at the head.
+                        // Reclaimed segments and other writers on the disk
+                        // move the budget: refit it to the space now free.
+                        let learning_through = if engine.wal_reserve_at_stake() {
+                            u64::MAX
+                        } else {
+                            lifecycle.as_ref().map_or(u64::MAX, |lifecycle| lifecycle.learning_reclaim_through())
+                        };
+                        engine.checkpoint_finish_through(file, learning_through).and_then(|report| {
                             engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
                             Ok(report)
                         })

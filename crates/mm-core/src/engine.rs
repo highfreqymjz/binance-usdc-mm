@@ -8254,12 +8254,12 @@ pub struct Engine {
     checkpoint_requested: bool,
 }
 /// The single writer's learning entry (final design §1): every accepted
-/// record with its chain position and the states around it, once and in
+/// record with its chain position and the state it produced, once and in
 /// chain order. Called on the event thread after the record joins the
-/// chain, which gives up the event and the state before it: the observer
-/// hands them on and does no learning work on this thread.
+/// chain, which gives up the event: the observer hands it on and does no
+/// learning work on this thread.
 pub trait CommitObserver: Send {
-    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], before: Arc<State>, event: Event, after: &Arc<State>);
+    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], event: Event, after: &Arc<State>);
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -9225,6 +9225,124 @@ impl Replay {
         ))
     }
 }
+/// A second copy of the Core state that follows the committed chain at its
+/// own cut, for a consumer off the event thread. It advances by exactly the
+/// next record, either a committed event handed over in memory or the
+/// durable WAL, through the same application as a restart's replay, so its
+/// state at a cut is the writer's state there and no record is applied
+/// twice or skipped.
+pub struct Follower {
+    replay: Replay,
+    cut: (u64, [u8; 32]),
+    /// Where the last WAL read ended; a later one resumes there.
+    position: Option<crate::journal::ReadPosition>,
+}
+impl Follower {
+    /// Start from the writer's state at `cut`.
+    pub fn at(state: Arc<State>, cut: (u64, [u8; 32])) -> Result<Self> {
+        Ok(Self { replay: Replay::anchored(Arc::unwrap_or_clone(state), cut)?, cut, position: None })
+    }
+    /// The last record applied and its chain hash.
+    pub fn cut(&self) -> (u64, [u8; 32]) {
+        self.cut
+    }
+    /// The Core state at `cut`.
+    pub fn state(&self) -> Result<&Arc<State>> {
+        self.replay.state.as_ref().ok_or_else(|| "follower holds no Core state".into())
+    }
+    /// Apply the committed record `sequence`, whose frame hash is `hash`, if
+    /// it is the next one, and show the visitor the states around it.
+    /// Returns whether it was: an earlier record is already applied and a
+    /// later one waits for those between (`read_through`). A refusal leaves
+    /// the follower unusable.
+    pub fn apply<F>(&mut self, sequence: u64, hash: [u8; 32], event: &Event, visit: F) -> Result<bool>
+    where
+        F: FnOnce(&Arc<State>, &Arc<State>) -> Result<()>,
+    {
+        if Some(sequence) != self.cut.0.checked_add(1) {
+            return Ok(false);
+        }
+        let record = crate::journal::Record {
+            sequence,
+            previous_hash: self.cut.1,
+            payload: serde_json::Value::Null,
+            frame_hash: hash,
+        };
+        self.replay.validate_next(&record)?;
+        let before = Arc::clone(self.state()?);
+        self.replay.apply_decoded(&record, event, Some(&before))?;
+        self.cut = (sequence, hash);
+        visit(&before, self.state()?)?;
+        Ok(true)
+    }
+    /// Apply the durable records after `cut` through `through` from the WAL
+    /// at `path`, visiting each. The follower stands at the last record it
+    /// applied, also when a later one is not on disk yet or no longer
+    /// retained (an error: the caller reads again or starts elsewhere).
+    pub fn read_through<F>(
+        &mut self,
+        path: &Path,
+        max_record: usize,
+        through: u64,
+        decoded_events: &DecodedWalEvents,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, [u8; 32], &Arc<State>, &Event, &Arc<State>) -> Result<()>,
+    {
+        if through <= self.cut.0 {
+            return Ok(());
+        }
+        // Read-only: an incomplete final frame of the live writer ends the
+        // iteration and the file is left as it is.
+        let mut reader = match self.position {
+            Some(position) => Journal::reader_after_position_with_policy(
+                path, max_record, TailPolicy::RepairTorn, position, self.cut,
+            )?,
+            None => {
+                let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
+                while reader.head().0 <= self.cut.0 {
+                    match reader.next_cut() {
+                        Some(Ok(_)) => {}
+                        Some(Err(reason)) => return Err(reason),
+                        None => break,
+                    }
+                }
+                if reader.head() != (self.cut.0 + 1, self.cut.1) {
+                    return Err("follower cut is not retained in the Core WAL".into());
+                }
+                reader
+            }
+        };
+        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(self.replay.state.as_deref(), hash)) {
+            let (row, cached) = row?;
+            if row.sequence <= self.cut.0 {
+                continue;
+            }
+            if row.sequence > through {
+                break;
+            }
+            let sequence = row.sequence;
+            let mut visited = Ok(());
+            self.replay.visit_observed(
+                row, cached.as_deref(), &reader, Some(decoded_events), &|_| true,
+                &mut |sequence, hash, _, before: &Arc<State>, event: &Event, after: &Arc<State>| {
+                    // The record is applied: the visitor's refusal is the
+                    // consumer's, reported after the cut has moved with it.
+                    visited = visit(sequence, hash, before, event, after);
+                    Ok(())
+                },
+            )?;
+            self.cut = (sequence, reader.head().1);
+            self.position = Some(reader.read_position());
+            visited?;
+            if sequence == through {
+                return Ok(());
+            }
+        }
+        Err(format!("committed history through record {through} is not on disk yet or no longer retained"))
+    }
+}
 impl Engine {
     fn assemble(
         state: State,
@@ -9277,6 +9395,18 @@ impl Engine {
     /// Last accepted WAL record, including records awaiting group commit.
     pub fn wal_sequence(&self) -> u64 {
         self.journal.head().0.saturating_sub(1)
+    }
+
+    /// The last record whose fsync completed.
+    pub fn durable_sequence(&self) -> u64 {
+        self.journal.durable_head().0.saturating_sub(1)
+    }
+    /// One more checkpoint interval of records (`every_bytes`, the most the
+    /// WAL grows before the next chance to reclaim) would reach the budget
+    /// at which a halt is latched: reclaim then goes before any consumer's
+    /// claim on old segments.
+    pub fn wal_reserve_at_stake(&self) -> bool {
+        self.journal.risk_headroom_within(self.checkpoints.map_or(0, |policy| policy.every_bytes))
     }
 
     /// Latest durable Core boundary, including only fsync-completed records.
@@ -10002,9 +10132,9 @@ impl Engine {
         let hash = self.journal.head().1;
         self.appended.push_back((sequence, next.sequence, hash));
         lap(4);
-        let before = std::mem::replace(&mut self.state, Arc::new(next));
+        self.state = Arc::new(next);
         if let Some(observer) = &mut self.observer {
-            observer.observe(sequence, hash, before, event, &self.state);
+            observer.observe(sequence, hash, event, &self.state);
         }
         lap(5);
         if started.elapsed() >= std::time::Duration::from_millis(200) {

@@ -828,7 +828,13 @@ impl Lifecycle {
         self.writer.publish(&self.status);
     }
     /// The learning statistics at a Core checkpoint cut.
-    pub(crate) fn learning_checkpoint(&self, cut: (u64, [u8; 32])) -> Result<Option<host::LearningCheckpoint>> {
-        self.learning.as_ref().map_or(Ok(None), |learning| learning.checkpoint(cut))
+    pub(crate) fn learning_checkpoint(&self, cut: (u64, [u8; 32])) -> Option<host::LearningCheckpoint> {
+        self.learning.as_ref().map(|learning| learning.checkpoint(cut))
+    }
+
+    /// The last record whose WAL segment learning lets go (`u64::MAX`
+    /// without learning).
+    pub(crate) fn learning_reclaim_through(&self) -> u64 {
+        self.learning.as_ref().map_or(u64::MAX, host::Host::reclaim_through)
     }
 }
