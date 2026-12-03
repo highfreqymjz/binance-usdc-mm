@@ -437,6 +437,11 @@ fn replay_deferred(
     trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
 ) -> Result<()> {
     for operation in operations {
+        // Real observations: wait only while memory is short or the host is
+        // not observed, never for CPU, so the deferred records the
+        // observation thread keeps adding for this trainer stay bounded by
+        // the time the replay itself takes.
+        super::background::wait_for_replay();
         match operation {
             DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
                 parameters, &event, ordinal, sequence, Some(learned),
@@ -1260,7 +1265,9 @@ fn fit_public_market(
         .iter()
         .map(|window| window.end - split.clamp(window.start, window.end))
         .sum();
-    let fit = fitting::fit_hawkes_batches(&request, &endpoints)?;
+    // The fit stands still between objective evaluations while the event
+    // thread has a backlog.
+    let fit = fitting::fit_hawkes_batches(&request, &endpoints, super::background::yield_to_foreground)?;
     let open_segment = open_window_index
         .map(|index| &request.windows[index])
         .or(open_zero_duration.as_ref());

@@ -5,6 +5,7 @@
 //! actions against the installed local continuation bound.
 pub mod learner;
 pub mod public_learner;
+pub(crate) mod background;
 mod evidence_checkpoint;
 pub(crate) mod host;
 pub(crate) mod resource_pressure;
@@ -19,7 +20,7 @@ use mm_core::engine::{Engine, Event, State};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +173,7 @@ impl StatusWriter {
                 while woken.recv().is_ok() {
                     let latest = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                     let Some(status) = latest else { continue };
+                    let _unit = background::Unit::begin(background::Kind::LifecycleStatus);
                     let Ok(text) = serde_json::to_string(&status) else { continue };
                     // Operator status only: a failed write leaves the older file.
                     let tmp = path.with_extension("json.partial");
@@ -215,41 +217,6 @@ fn sync_directory(directory: &Path) -> Result<()> {
 pub(crate) fn lower_priority() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-    }
-}
-
-/// The in-process arbiter of routine background work (final design §1):
-/// one job at a time among the background solver and routine checkpoints,
-/// and none while the host reports resource pressure. The event thread
-/// never waits on it.
-static BACKGROUND_WORK: Mutex<()> = Mutex::new(());
-
-pub(crate) fn try_background_work() -> Option<MutexGuard<'static, ()>> {
-    if resource_pressure::routine_work_should_wait() {
-        return None;
-    }
-    match BACKGROUND_WORK.try_lock() {
-        Ok(slot) => Some(slot),
-        Err(TryLockError::Poisoned(slot)) => Some(slot.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
-}
-
-/// The background thread waits its turn; the event thread never calls this.
-pub(crate) fn wait_for_background_work() -> MutexGuard<'static, ()> {
-    while resource_pressure::routine_work_should_wait() {
-        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
-    }
-    BACKGROUND_WORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Where a replay of committed history off the event thread (the
-/// observation thread reading the WAL, statistics being formed again)
-/// yields to authoritative processing: it waits while the host reports
-/// resource pressure, as routine background work does.
-pub(crate) fn wait_for_replay() {
-    while resource_pressure::routine_work_should_wait() {
-        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
     }
 }
 
@@ -443,6 +410,11 @@ impl Lifecycle {
                     eprintln!("learning host tick took {} ms", host_started.elapsed().as_millis());
                 }
                 self.status.learning = Some(learning.status().clone());
+                // Changes in what background work waits for and in what the
+                // fast path is served by, for the run log.
+                while let Some(detail) = learning.take_background_note() {
+                    notes.push(Note { phase: self.status.phase, detail, model_sha256: None });
+                }
                 // Statistics that stopped, were formed again or could not be
                 // are a transition the run log records, not only a status line.
                 if let Some(detail) = learning.take_alarm() {

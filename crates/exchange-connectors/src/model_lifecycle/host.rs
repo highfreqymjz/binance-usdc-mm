@@ -42,18 +42,20 @@
 //!   Only without a usable statistics checkpoint are they rebuilt from the
 //!   retained WAL, or started empty at the head.
 use super::{
-    learner::{Awaits, CommandReconciliation, ControlSolver, LearnerState, Publication},
+    background::{self, BackgroundStatus, Kind, Need, Shortage},
+    learner::{self, Awaits, CommandReconciliation, ControlSolver, ExecutionInputs, LearnerState, Publication},
     public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
 use crate::daemon::ConfigFile;
-use mm_core::engine::Follower;
+use mm_core::{control::snapshot::ControlSnapshot, engine::Follower};
 use std::{
+    collections::{BTreeMap, VecDeque},
     sync::{
         Mutex, OnceLock, mpsc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const CHECKPOINT: &str = "trader-learning-v3.json.gz";
@@ -87,8 +89,6 @@ pub struct LearningCost {
     pub status_encodings: u64,
     pub status_encode_total_ns: u64,
     pub status_encode_maximum_ns: u64,
-    /// Wall time of the last background solve.
-    pub last_solve_ns: Option<u64>,
 }
 
 /// The statistics the Trader learns, owned by the observation thread.
@@ -331,6 +331,13 @@ struct Flow {
     /// refused forming is tried again there, once per checkpoint interval.
     core_checkpoint: Mutex<Option<(u64, [u8; 32])>>,
     report: Mutex<Arc<Report>>,
+    /// Changes in what background work waits for and in what the fast
+    /// path is served by, oldest first, for the run log, until the
+    /// lifecycle takes them.
+    notes: Mutex<VecDeque<String>>,
+    /// When the oldest control solve request not yet started became due
+    /// (`background::elapsed_ns` plus one; 0: none waits).
+    solve_pending_since_ns: AtomicU64,
 }
 
 impl Flow {
@@ -713,50 +720,170 @@ enum Job {
     Status,
 }
 
-#[derive(PartialEq)]
-struct SolveInputs {
-    cut: (u64, [u8; 32]),
-    incumbent: Option<(String, CoreWatermark)>,
-    refresh: Option<mm_core::control::model::Watermark>,
-}
-
-/// The inputs a solve's refusal can wait for (`Awaits`): none of them moves
-/// with the cut alone. A solve that waits is restarted when one changes.
+/// What a control pass reads besides the cut it stands at: every input of
+/// the model and of the reference that does not move with the cut alone.
+/// While these are unchanged and the reference in force serves, another pass
+/// would rebuild what is already published; the Core cut advancing is not by
+/// itself a reason to solve (final design K0, K5).
 #[derive(PartialEq)]
 struct Dependencies {
-    confirmed: bool,
+    /// The public market law (parameters and the cut it is trained through).
     incumbent: Option<(String, CoreWatermark)>,
+    /// A decision asked for a reference with evidence through this cut.
     refresh: Option<mm_core::control::model::Watermark>,
     official_mark_law: Option<String>,
     model_available: bool,
-    /// The installed control, whether it still applies, and whether its
-    /// review period has passed so that its renewal is due.
-    control: Option<(String, bool, bool)>,
+    /// The own-order statistics behind the command and queue laws.
+    execution: ExecutionInputs,
+    /// The touch laws' publication step is due against the touch-shift
+    /// count behind the solver's model, which this holds.
+    touch_due: Option<u64>,
+    /// The operating constraint prices (multipliers).
+    constraints: Option<mm_core::control::reward::OperatingConstraints>,
 }
 
 impl Dependencies {
-    fn at(state: &State, learning: &Learning) -> Result<Self> {
-        let now_ns = state.clock_ns;
-        let control = state.control.as_deref().map(|control| -> Result<(String, bool, bool)> {
-            // Applicability includes the priced domain: current facts that
-            // leave it (Funding window or rate, funded inventory lattice)
-            // change this dependency and restart a waiting solve.
-            Ok((control.sha256()?, state.applicable_installed_control(now_ns).is_ok(), control.renewal_due(now_ns)))
-        }).transpose()?;
-        Ok(Self {
-            confirmed: state.position_confirmed && state.health.is_some(),
+    fn at(state: &State, learning: &Learning, minimum_records: u64, touch_evaluated: Option<u64>) -> Self {
+        Self {
             incumbent: learning.public.incumbent().map(|candidate| {
                 (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
             }),
             refresh: learning.control.continuation_refresh_through().cloned(),
             official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
-            control,
-        })
+            execution: learning.control.execution_inputs(),
+            touch_due: touch_evaluated.filter(|&evaluated| {
+                public_learner::cadence_due(learning.control.touch_shifts(), evaluated, minimum_records)
+            }),
+            constraints: learning.control.constraints().cloned(),
+        }
+    }
+
+    /// The first input that differs from `later`, by name.
+    fn changed(&self, later: &Self) -> Option<&'static str> {
+        [
+            (self.incumbent != later.incumbent, "market_law"),
+            (self.refresh != later.refresh, "decision_refresh"),
+            (self.official_mark_law != later.official_mark_law, "official_mark_law"),
+            (self.model_available != later.model_available, "model_availability"),
+            (self.execution != later.execution, "execution_statistics"),
+            (self.touch_due != later.touch_due, "touch_law_cadence"),
+            (self.constraints != later.constraints, "constraint_prices"),
+        ].into_iter().find_map(|(differs, name)| differs.then_some(name))
     }
 }
 
+/// What the reference in force can do for the fast path at the current cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    /// Applicable at the current facts and not yet due for renewal.
+    Serving,
+    /// Applicable, and half of what it covers has passed: its successor is
+    /// solved now so that it installs before this one ends.
+    RenewalDue,
+    /// Applicable, but the displayed touch left the price domain in which
+    /// it values own orders: the published policy evaluated on the current
+    /// domain (a transport) is what serves again, not a new policy.
+    OutOfPriceDomain,
+    /// None installed, or the installed one does not apply here: outside
+    /// its validity, or the current facts (Funding window or rate, funded
+    /// inventory lattice) left the domain it priced.
+    Unserved,
+}
+
+impl Reference {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::RenewalDue => "renewal_due",
+            Self::OutOfPriceDomain => "out_of_price_domain",
+            Self::Unserved => "unserved",
+        }
+    }
+
+    fn of(control: &ControlSnapshot, state: &State) -> Self {
+        if !learner::prices_touch(control, state) {
+            Self::OutOfPriceDomain
+        } else if control.renewal_due(state.clock_ns) {
+            Self::RenewalDue
+        } else {
+            Self::Serving
+        }
+    }
+
+    /// The installed control, or else a release that is in publication
+    /// order, applies at the current facts and only waits for the lifecycle
+    /// to install it: solving again would not install it sooner.
+    fn at(state: &State, installed: &Result<&ControlSnapshot>, release: Option<&Publication>) -> Self {
+        let installed = installed.as_ref().map_or(Self::Unserved, |control| Self::of(control, state));
+        if installed == Self::Serving {
+            return installed;
+        }
+        let now_ns = state.clock_ns;
+        release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
+            .filter(|(release, snapshot)| {
+                state.control.as_deref().is_none_or(|control| control != *snapshot)
+                    && state.check_control_publication_order(snapshot, now_ns).is_ok()
+                    && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
+            })
+            .map_or(installed, |(_, snapshot)| Self::of(snapshot, state))
+    }
+}
+
+/// The last pass started: its cut, its inputs and what the reference could
+/// serve then.
+struct Solved {
+    cut: (u64, [u8; 32]),
+    dependencies: Dependencies,
+    reference: Reference,
+}
+
+/// When the background solver ran and what the fast path had meanwhile, for
+/// the operator: the measured quantities behind "the next control installs
+/// before the one in force ends".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceStatus {
+    /// What the reference in force can serve at the last judged cut:
+    /// `serving`, `renewal_due`, `out_of_price_domain` or `unserved`.
+    pub state: Option<String>,
+    /// Why no installed control applies, while none does.
+    pub unserved_reason: Option<String>,
+    /// Confirmed cuts at which the need for a pass was judged, those at
+    /// which none was needed, and the observation-thread time of judging.
+    pub judged_cuts: u64,
+    pub passes_not_needed: u64,
+    pub judge_total_ns: u64,
+    pub judge_maximum_ns: u64,
+    /// Passes started, by what made them due: `first`, a changed input by
+    /// its name, `unreleased_model`, `renewal`, `price_domain`, `unserved`, `awaited_input`.
+    pub passes_started: BTreeMap<String, u64>,
+    /// Core time with no applicable installed control at judged cuts.
+    pub unserved_episodes: u64,
+    pub unserved_total_ns: u64,
+    pub longest_unserved_ns: u64,
+    /// Core time at which the current episode began.
+    pub unserved_since_ns: Option<u64>,
+    /// Renewal passes started, and the time the reference in force still
+    /// covered when each started.
+    pub renewals_started: u64,
+    pub last_renewal_lead_ns: Option<u64>,
+    pub minimum_renewal_lead_ns: Option<u64>,
+    /// Wall time of the renewal passes that returned.
+    pub last_renewal_pass_ns: Option<u64>,
+    pub maximum_renewal_pass_ns: u64,
+    /// Installed controls that replaced an earlier one, and the time the
+    /// earlier one still covered at that moment (negative: it had ended).
+    pub handovers: u64,
+    pub handovers_after_end: u64,
+    pub last_handover_margin_ns: Option<i64>,
+    pub minimum_handover_margin_ns: Option<i64>,
+}
+
 struct SolveJob {
+    /// Incremented whenever a pass starts on inputs (`Dependencies`) that
+    /// differ from the previous pass's: the solver does not retry an
+    /// improvement its own need overran on the same inputs.
+    inputs_epoch: u64,
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
     official_mark: public_learner::official_mark::Learning,
@@ -770,7 +897,17 @@ enum Outcome {
         publication: Result<Option<Arc<Publication>>>,
         refusal: Option<String>,
         awaits: Option<Awaits>,
-        elapsed: Duration,
+        /// Wall and CPU time of the pass on the learning thread, and whether
+        /// it was stopped for a resource.
+        measured: background::Measured,
+        /// Whether the pass ran policy improvement of the reference, and
+        /// whether it evaluated the published policy at its cut.
+        improved_reference: bool,
+        evaluated_reference: bool,
+        /// `ControlSolver::touch_shifts_evaluated` after the pass.
+        touch_evaluated: Option<u64>,
+        /// `ControlSolver::unreleased_model` after the pass.
+        unreleased_model: Option<String>,
         /// The command outcome counts this solve reconciled on its copy of
         /// the statistics of this learning generation.
         reconciliation: Option<(u64, CommandReconciliation)>,
@@ -788,33 +925,44 @@ fn work(
     flow: Arc<Flow>,
     status: StatusSlot,
 ) {
-    // Linux nice is per thread: the event and checkpoint threads go first.
-    #[cfg(target_os = "linux")]
-    super::lower_priority();
+    // Every other thread of the Trader goes first (idle scheduling class).
+    background::enter_learning_thread();
     let mut solver = ControlSolver::default();
     let status_path = crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE);
     while let Ok(job) = jobs.recv() {
         let outcome = match job {
             Job::Fit(generation, fit) => {
-                let _slot = super::wait_for_background_work();
+                let _slot = background::wait_for_slot(Kind::PublicFit, true);
+                let _unit = background::Unit::begin(Kind::PublicFit);
                 Outcome::Fit(generation, fit.run())
             }
             Job::CatchUp(generation, job) => {
-                let _slot = super::wait_for_background_work();
+                // Real observations deferred for the fitted law: their
+                // replay waits for memory and a current host reading only,
+                // never for the foreground, before and while it runs.
+                let _slot = background::wait_for_slot(Kind::PublicCatchUp, false);
+                let _unit = background::Unit::begin(Kind::PublicCatchUp);
                 Outcome::CaughtUp(generation, job.run())
             }
             Job::Solve(generation, job) => {
-                let started = Instant::now();
-                let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
+                let unit = background::Unit::begin(Kind::ControlSolve);
+                let improvements = background::units(Kind::FullReference);
+                let evaluations = background::units(Kind::FixedReference);
+                let SolveJob { inputs_epoch, mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
-                    memory_continuity_interrupted, &status_path,
+                    memory_continuity_interrupted, &status_path, inputs_epoch,
                 );
+                let measured = unit.end();
                 Outcome::Solved {
                     awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
-                    elapsed: started.elapsed(),
+                    measured,
+                    improved_reference: background::units(Kind::FullReference) != improvements,
+                    evaluated_reference: background::units(Kind::FixedReference) != evaluations,
+                    touch_evaluated: solver.touch_shifts_evaluated(),
+                    unreleased_model: solver.unreleased_model().map(str::to_owned),
                     reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
                 }
             }
@@ -822,6 +970,7 @@ fn work(
                 let latest = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 // Operator status only: a failed write leaves the older file.
                 if let Some((path, bytes)) = latest {
+                    let _unit = background::Unit::begin(Kind::LearningStatus);
                     let _ = super::learner::publish_bytes(&path, &bytes);
                 }
                 continue;
@@ -843,38 +992,29 @@ pub struct LearningStatus {
     pub formation_ns: u64,
     /// The learning checkpoint cut the statistics continue from. None: no
     /// checkpoint was continued and `history_lost` says why.
-    #[serde(default)]
     pub continued_from: Option<u64>,
     /// Records after that checkpoint the statistics did not observe.
-    #[serde(default)]
     pub unobserved: Option<Unobserved>,
     /// Why the statistics hold no history from before they were formed
     /// (rebuilt from the retained WAL, or started empty at the head).
-    #[serde(default)]
     pub history_lost: Option<String>,
     /// The reconciliation of the command outcome counts (Post rejections,
     /// amend terminations) with every command the Core state retains, made
     /// once after the statistics were formed: what they held, what the
     /// retained commands give, and what those commands cannot give.
-    #[serde(default)]
     pub commands: Option<CommandReconciliation>,
     pub failure: Option<String>,
     /// Observation failures after which the statistics were formed again at
     /// the Core head (from their checkpoint, or empty), and the last such
     /// failure.
-    #[serde(default)]
     pub resynchronizations: u64,
-    #[serde(default)]
     pub last_resynchronized_failure: Option<String>,
     /// The cut of the last statistics checkpoint written in this run (or
     /// continued from at its start), and why the latest one was not written.
-    #[serde(default)]
     pub checkpoint_through: Option<u64>,
-    #[serde(default)]
     pub checkpoint_refusal: Option<String>,
     /// The commit path's queue was full and the observation thread is
     /// reading the WAL until it has caught up.
-    #[serde(default)]
     pub reading_wal: bool,
     pub fit_running: bool,
     pub solve_running: bool,
@@ -883,9 +1023,97 @@ pub struct LearningStatus {
     pub last_solve_error: Option<String>,
     /// What the last solve's refusal waits for, if no later cut alone can
     /// change it (`MarketLaw`, `OfficialMarkLaw`).
-    #[serde(default)]
     pub solve_awaits: Option<String>,
     pub cost: LearningCost,
+    /// Host capacity, background CPU, deferrals and their causes. The wall
+    /// and CPU time of the control solve are `kinds.control_solve` there.
+    pub background: BackgroundStatus,
+    /// When the control solver ran, and what served the fast path meanwhile.
+    pub reference: ReferenceStatus,
+}
+
+/// The control solve requests the host has not started, and what the next
+/// one is admitted against. A request is a cut at which a pass is due (an
+/// input changed, or the reference needs its successor) and cannot start
+/// yet: a newer such cut replaces an unstarted one (the statistics behind it
+/// are observed either way), so at most one is ever pending.
+#[derive(Default)]
+struct SolveRequests {
+    /// CPU time of the last pass that ran no policy improvement: what the
+    /// smallest useful pass needs (model, continuation, and the published
+    /// reference evaluated or transported).
+    pass_cpu_ns: Option<u64>,
+    /// The need and validity the last admitted solve was judged on.
+    admitted_on: Option<Need>,
+    /// Sequence of the pending request's cut and when the oldest request
+    /// it replaced became due (`background::elapsed_ns`).
+    pending: Option<(u64, u64)>,
+    merged: u64,
+    /// The causes of the current deferral episode, in order of appearance.
+    deferred_by: Vec<Shortage>,
+    /// Changes for the run log, taken by the observation thread's report.
+    notes: VecDeque<String>,
+}
+
+impl SolveRequests {
+    /// A solve is due at the cut `sequence` and has not started.
+    fn pend(&mut self, sequence: u64) {
+        match &mut self.pending {
+            Some((pending, _)) if *pending == sequence => {}
+            Some((pending, _)) => {
+                *pending = sequence;
+                self.merged += 1;
+            }
+            None => self.pending = Some((sequence, background::elapsed_ns())),
+        }
+    }
+
+    fn defer(&mut self, sequence: u64, cause: Shortage, need: Option<Need>) {
+        self.pend(sequence);
+        background::note_deferred(Kind::ControlSolve, cause);
+        if !self.deferred_by.contains(&cause) {
+            if self.deferred_by.is_empty() {
+                let need = need.map_or_else(String::new, |need| format!(
+                    "; needs {} ms of CPU inside a solve budget of {} ms", need.cpu_ns / 1_000_000, need.budget_ns / 1_000_000,
+                ));
+                self.notes.push_back(format!(
+                    "background control solve deferred: {} ({}{need}); the published reference serves until its own validity ends",
+                    cause.name(), background::describe(),
+                ));
+            }
+            self.deferred_by.push(cause);
+        }
+    }
+
+    /// The pending request is no longer due: the reference in force serves
+    /// again (a release was installed, or the facts returned to its domain)
+    /// and no input changed.
+    fn lapse(&mut self) {
+        if self.pending.take().is_none() {
+            return;
+        }
+        background::note_admitted(Kind::ControlSolve);
+        if !self.deferred_by.is_empty() {
+            let causes = std::mem::take(&mut self.deferred_by).into_iter().map(Shortage::name).collect::<Vec<_>>();
+            self.notes.push_back(format!(
+                "background control solve deferred by {} is no longer due: the reference in force serves",
+                causes.join(", "),
+            ));
+        }
+    }
+
+    fn start(&mut self, need: Option<Need>) {
+        background::note_admitted(Kind::ControlSolve);
+        let waited_ns = self.pending.take().map(|(_, since)| background::elapsed_ns().saturating_sub(since));
+        if !self.deferred_by.is_empty() {
+            let causes = std::mem::take(&mut self.deferred_by).into_iter().map(Shortage::name).collect::<Vec<_>>();
+            self.notes.push_back(format!(
+                "background control solve started after {} ms deferred by {}",
+                waited_ns.map_or(0, |waited| waited / 1_000_000), causes.join(", "),
+            ));
+        }
+        self.admitted_on = need;
+    }
 }
 
 /// What the observation thread reports to the lifecycle after a pass.
@@ -920,15 +1148,26 @@ struct Driver {
     jobs: mpsc::Sender<Job>,
     status_slot: StatusSlot,
     solving: bool,
-    /// The inputs of the last solve started: the confirmed cut, the public
-    /// incumbent law and the pending continuation refresh. The next solve
-    /// starts once that one has finished and any of these changed.
-    solved_inputs: Option<SolveInputs>,
-    /// The dependencies at the start of the running or last solve.
-    solve_dependencies: Option<Dependencies>,
-    /// What the last solve waits for, and its dependencies at its start:
-    /// while it holds, the next solve starts only when they change.
-    awaiting: Option<(Awaits, Dependencies)>,
+    /// The running or last pass. The next one starts when an input changed
+    /// since its start, or when the reference in force needs a successor
+    /// (renewal due, or it does not apply) and the cut has advanced.
+    solved: Option<Solved>,
+    /// What the last pass waits for: while it holds, a later cut is no
+    /// reason for another pass; a changed input or reference is.
+    awaiting: Option<Awaits>,
+    /// `ControlSolver::touch_shifts_evaluated` after the last pass.
+    touch_evaluated: Option<u64>,
+    /// `ControlSolver::unreleased_model` after the last pass, and the one a
+    /// pass has already been started for.
+    unreleased_model: Option<String>,
+    unreleased_model_tried: Option<String>,
+    /// Whether the running pass was started as a renewal.
+    renewing: bool,
+    /// The installed control last seen (active publication cut and end).
+    watched_control: Option<(u64, u64)>,
+    requests: SolveRequests,
+    /// See `SolveJob::inputs_epoch`.
+    inputs_epoch: u64,
     status_written: Option<Instant>,
     decided: bool,
     status: LearningStatus,
@@ -952,6 +1191,8 @@ pub(crate) struct Host {
     report: Arc<Report>,
     backlog_maximum: (u64, u64),
     alarm: Option<String>,
+    /// The host observation `status.background` was last filled at.
+    background_sample: Option<u64>,
     status: LearningStatus,
 }
 
@@ -1002,6 +1243,61 @@ fn serve_checkpoint(learning: &mut Learning, flow: &Flow, cut: (u64, [u8; 32])) 
 }
 
 impl Driver {
+    /// Record what the fast path is served by at this cut: time without an
+    /// applicable installed control, and how much of the earlier control was
+    /// left when a newer one was installed.
+    fn watch(
+        reported: &mut ReferenceStatus, watched_control: &mut Option<(u64, u64)>, notes: &mut VecDeque<String>,
+        solving: bool, state: &State, installed: &Result<&ControlSnapshot>, reference: Reference,
+    ) {
+        let now_ns = state.clock_ns;
+        if reported.state.as_deref() != Some(reference.name()) {
+            reported.state = Some(reference.name().to_owned());
+        }
+        let control = state.control.as_deref()
+            .map(|control| (control.active_published_at_ns(), control.active_valid_until_ns()));
+        if let Some(current) = control
+            && *watched_control != Some(current)
+        {
+            if let Some((_, earlier_end_ns)) = *watched_control {
+                let margin_ns = i64::try_from(i128::from(earlier_end_ns) - i128::from(now_ns)).unwrap_or(i64::MIN);
+                reported.handovers += 1;
+                reported.handovers_after_end += u64::from(margin_ns < 0);
+                reported.last_handover_margin_ns = Some(margin_ns);
+                reported.minimum_handover_margin_ns =
+                    Some(reported.minimum_handover_margin_ns.map_or(margin_ns, |least| least.min(margin_ns)));
+            }
+            *watched_control = Some(current);
+        }
+        match (installed, reported.unserved_since_ns) {
+            (Err(reason), None) => {
+                reported.unserved_since_ns = Some(now_ns);
+                reported.unserved_episodes += 1;
+                reported.unserved_reason = Some(reason.clone());
+                notes.push_back(format!(
+                    "no applicable control snapshot: {reason}; background solve {}",
+                    if solving { "running" } else { "due at this cut" },
+                ));
+            }
+            (Err(reason), Some(_)) => {
+                if reported.unserved_reason.as_deref() != Some(reason.as_str()) {
+                    reported.unserved_reason = Some(reason.clone());
+                }
+            }
+            (Ok(_), Some(since_ns)) => {
+                let lasted_ns = now_ns.saturating_sub(since_ns);
+                reported.unserved_since_ns = None;
+                reported.unserved_reason = None;
+                reported.unserved_total_ns = reported.unserved_total_ns.saturating_add(lasted_ns);
+                reported.longest_unserved_ns = reported.longest_unserved_ns.max(lasted_ns);
+                notes.push_back(format!(
+                    "control snapshot applicable again after {} ms without one", lasted_ns / 1_000_000,
+                ));
+            }
+            (Ok(_), None) => {}
+        }
+    }
+
     /// Whether the waiting refusal still describes what the next solve
     /// could change: the model release it made is installed (or restates
     /// the installed economic law), so only its dependencies remain.
@@ -1045,7 +1341,7 @@ impl Driver {
             return false;
         }
         // A replay of history yields to authoritative processing.
-        super::wait_for_replay();
+        background::wait_for_replay();
         let (learning, flow) = (&mut self.learning, &*self.flow);
         let read = self.follower.read_through(
             &self.config.core_wal, self.config.maximum_record_bytes, through, &DECODED_EVENTS,
@@ -1126,17 +1422,42 @@ impl Driver {
                 }
                 self.decided = true;
             }
-            Outcome::Solved { publication, refusal, awaits, elapsed, reconciliation } => {
+            Outcome::Solved {
+                publication, refusal, awaits, measured, improved_reference, evaluated_reference,
+                touch_evaluated, unreleased_model, reconciliation,
+            } => {
                 self.solving = false;
                 self.status.solves += 1;
                 self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
-                self.awaiting = awaits.zip(self.solve_dependencies.take());
+                self.awaiting = awaits.filter(|_| self.solved.is_some());
+                // The pass consumed the touch laws' step it was started on
+                // if its model now stands on a later count; a model it could
+                // not rebuild leaves the step as it was judged.
+                if self.touch_evaluated != touch_evaluated && let Some(last) = &mut self.solved {
+                    last.dependencies.touch_due = None;
+                }
+                self.touch_evaluated = touch_evaluated;
+                self.unreleased_model = unreleased_model;
+                if std::mem::take(&mut self.renewing) {
+                    let wall_ns = u64::try_from(measured.wall.as_nanos()).unwrap_or(u64::MAX);
+                    self.status.reference.last_renewal_pass_ns = Some(wall_ns);
+                    self.status.reference.maximum_renewal_pass_ns =
+                        self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
+                }
+                // What a useful pass needs is measured by one that ran to
+                // its end and evaluated the published policy. A pass that
+                // found the reference in force serving built nothing, and one
+                // stopped for a resource only bounds the need from below.
+                if measured.stopped.is_none() && !improved_reference && evaluated_reference
+                    && measured.cpu_ns.is_some()
+                {
+                    self.requests.pass_cpu_ns = measured.cpu_ns;
+                }
                 // Statistics formed again since that solve began are not
                 // the ones it reconciled: their own first solve does.
                 let reconciliation = reconciliation
                     .filter(|(generation, _)| *generation == self.generation)
                     .map(|(_, reconciliation)| reconciliation);
-                self.learning.cost.last_solve_ns = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
                 self.learning.control.note_refusal(refusal);
                 if let Some(reconciliation) = reconciliation.filter(|_| self.learning.failure.is_none()) {
                     self.learning.control.reconcile_commands(&reconciliation);
@@ -1194,7 +1515,7 @@ impl Driver {
         }
         let Some(cut) = Flow::slot(&self.flow.anchor).take() else { return false };
         // A replay of history yields to authoritative processing.
-        super::wait_for_replay();
+        background::wait_for_replay();
         let formed = form(&self.config, cut, || Self::state_at(&self.config, cut))
             .and_then(|(fresh, formed, state)| Ok((fresh, formed, Follower::at(Arc::clone(&state), cut)?, state)));
         match formed {
@@ -1206,8 +1527,11 @@ impl Driver {
                 // again, and one after a gap waits for the WAL.
                 self.held = None;
                 self.generation += 1;
-                self.solved_inputs = None;
+                self.solved = None;
                 self.awaiting = None;
+                self.touch_evaluated = None;
+                self.unreleased_model = None;
+                self.unreleased_model_tried = None;
                 self.forming = Forming::Idle;
                 self.status.resynchronizations += 1;
                 self.status.formed = format!("{reason}; {}", formed.note);
@@ -1258,41 +1582,131 @@ impl Driver {
         // position and granted account health: the solve waits for one. The
         // statistics and the Core state are those of the same cut, the
         // follower's; a solve never reads a later state than its statistics.
+        // The need for a pass is judged here, on this thread, once per pass
+        // over the records: never on the event thread.
         let state = Arc::clone(self.follower.state()?);
         let confirmed = state.position_confirmed && state.health.is_some();
-        if self.learning.failure.is_none() && !self.solving && confirmed
+        if self.learning.failure.is_none() && confirmed
             && let Some(cut) = self.learning.control.observed()
             && cut == self.follower.cut()
         {
-            let dependencies = Dependencies::at(&state, &self.learning)?;
-            let due = match &self.awaiting {
-                Some((awaits, waited)) if self.awaiting_holds(*awaits, &state) => waited != &dependencies,
-                _ => self.solved_inputs.as_ref().is_none_or(|inputs| {
-                    inputs.cut != cut || inputs.incumbent != dependencies.incumbent || inputs.refresh != dependencies.refresh
-                }),
+            let judging = Instant::now();
+            let now_ns = state.clock_ns;
+            let dependencies = Dependencies::at(&state, &self.learning, policy.minimum_records, self.touch_evaluated);
+            let installed = state.applicable_installed_control(now_ns);
+            let reference = Reference::at(&state, &installed, self.latest.as_deref());
+            Self::watch(
+                &mut self.status.reference, &mut self.watched_control, &mut self.requests.notes, self.solving,
+                &state, &installed, reference,
+            );
+            // What makes a pass due. An input the last pass did not read at
+            // its value now; a newer model the solver holds without a control
+            // of its own (once per model: the renewal put the bundle in force
+            // first); or a reference that needs its successor, at each newer
+            // cut until one is installed. While a refusal waits for an input
+            // (`Awaits`), a newer cut alone cannot change it.
+            let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
+            let trigger = match &self.solved {
+                None => Some("first"),
+                Some(last) => last.dependencies.changed(&dependencies)
+                    .or_else(|| (awaiting && last.reference != reference).then_some("awaited_input"))
+                    .or_else(|| (!awaiting && self.unreleased_model.is_some()
+                        && self.unreleased_model != self.unreleased_model_tried).then_some("unreleased_model"))
+                    .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
+                        Reference::Serving => None,
+                        Reference::RenewalDue => Some("renewal"),
+                        Reference::OutOfPriceDomain => Some("price_domain"),
+                        Reference::Unserved => Some("unserved"),
+                    }).flatten()),
             };
-            if due {
-                let (sequence, hash) = cut;
-                let started = Instant::now();
-                let official_mark = self.learning.public.official_mark()
-                    .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
-                let job = SolveJob {
-                    memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
-                    statistics: self.learning.control.snapshot_at(state)?,
-                    incumbent: self.learning.public.incumbent().cloned(),
-                    official_mark,
-                };
-                self.learning.note_snapshot(started);
-                self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
-                self.solving = true;
-                self.solved_inputs = Some(SolveInputs {
-                    cut,
-                    incumbent: dependencies.incumbent.clone(),
-                    refresh: dependencies.refresh.clone(),
+            if self.solving {
+                // The running pass answers its own cut. Only an input that
+                // changed since it started is a new request; it waits, one
+                // request replaced by each newer one, for the pass to return.
+                if self.solved.as_ref().is_some_and(|last| last.dependencies.changed(&dependencies).is_some()) {
+                    self.requests.pend(cut.0);
+                }
+            } else if let Some(trigger) = trigger {
+                // A pass renews or replaces a reference that still applies only
+                // if it can return before the solver's own deadline: the CPU
+                // the last completed pass without policy improvement took, at
+                // the rate the host delivers now, against the solver's budget
+                // for the window of the installed control (the window the
+                // solver publishes with, and the same budget function its
+                // deadline is set from). With no applicable reference there
+                // is nothing to keep using, and the pass is judged on the
+                // host's shortages alone. A pass that must improve the
+                // reference (its renewal, or no installed control applies)
+                // is not started while the last improvement was stopped for
+                // want of CPU and the host delivers no more than it obtained
+                // then: it would be stopped again and leave nothing. A pass
+                // for a touch that left the priced domain needs only the
+                // published policy evaluated there, and is not held back by
+                // that; whether it also improves is the solver's own
+                // admission.
+                let need = installed.as_ref().ok().zip(self.requests.pass_cpu_ns).map(|(control, cpu_ns)| Need {
+                    cpu_ns,
+                    budget_ns: u64::try_from(mm_core::control::inventory::ResourceLimitedWork::budget(
+                        control.published_at_ns, control.valid_until_ns,
+                    ).as_nanos()).unwrap_or(u64::MAX),
                 });
-                self.solve_dependencies = Some(dependencies);
-                self.awaiting = None;
+                if let Some(cause) = background::shortage(need).or_else(|| {
+                    (trigger == "renewal" || (trigger == "unserved" && installed.is_err()))
+                        .then(|| background::stopped_shortage(Kind::FullReference)).flatten()
+                }) {
+                    // Nothing is copied or queued: the statistics keep observing
+                    // and the next pass judges the then newest cut. The
+                    // reference in force serves until its own validity ends.
+                    self.requests.defer(cut.0, cause, need);
+                } else {
+                    self.requests.start(need);
+                    *self.status.reference.passes_started.entry(trigger.to_owned()).or_default() += 1;
+                    self.renewing = trigger == "renewal";
+                    if self.renewing && let Ok(control) = &installed {
+                        let lead_ns = control.active_valid_until_ns().saturating_sub(now_ns);
+                        let reported = &mut self.status.reference;
+                        reported.renewals_started += 1;
+                        reported.last_renewal_lead_ns = Some(lead_ns);
+                        reported.minimum_renewal_lead_ns =
+                            Some(reported.minimum_renewal_lead_ns.map_or(lead_ns, |least| least.min(lead_ns)));
+                        if reported.last_renewal_pass_ns.is_some_and(|pass_ns| pass_ns >= lead_ns) {
+                            self.requests.notes.push_back(format!(
+                                "control renewal started with {} ms of the reference in force left; the last renewal pass \
+                                 took {} ms: the reference serves to its own end and is not extended",
+                                lead_ns / 1_000_000, reported.last_renewal_pass_ns.unwrap_or(0) / 1_000_000,
+                            ));
+                        }
+                    }
+                    let (sequence, hash) = cut;
+                    let started = Instant::now();
+                    let official_mark = self.learning.public.official_mark()
+                        .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
+                    if self.solved.as_ref().is_none_or(|last| last.dependencies.changed(&dependencies).is_some()) {
+                        self.inputs_epoch += 1;
+                    }
+                    let job = SolveJob {
+                        inputs_epoch: self.inputs_epoch,
+                        memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
+                        statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
+                        incumbent: self.learning.public.incumbent().cloned(),
+                        official_mark,
+                    };
+                    self.learning.note_snapshot(started);
+                    self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
+                    self.solving = true;
+                    self.solved = Some(Solved { cut, dependencies, reference });
+                    self.unreleased_model_tried = self.unreleased_model.clone();
+                    self.awaiting = None;
+                }
+            } else {
+                self.requests.lapse();
+                self.status.reference.passes_not_needed += 1;
             }
+            let judged_ns = u64::try_from(judging.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let reported = &mut self.status.reference;
+            reported.judged_cuts += 1;
+            reported.judge_total_ns = reported.judge_total_ns.saturating_add(judged_ns);
+            reported.judge_maximum_ns = reported.judge_maximum_ns.max(judged_ns);
         }
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());
@@ -1318,6 +1732,15 @@ impl Driver {
         self.status.fit_running = self.learning.public.fit_running();
         self.status.solve_running = self.solving;
         self.status.cost = self.learning.cost;
+        self.status.background.solve_requests_merged = self.requests.merged;
+        self.status.background.solve_need_cpu_ns = self.requests.admitted_on.map(|need| need.cpu_ns);
+        self.status.background.solve_budget_ns = self.requests.admitted_on.map(|need| need.budget_ns);
+        self.flow.solve_pending_since_ns.store(
+            self.requests.pending.map_or(0, |(_, since)| since.saturating_add(1)), Ordering::Release,
+        );
+        if !self.requests.notes.is_empty() {
+            Flow::slot(&self.flow.notes).extend(self.requests.notes.drain(..));
+        }
         let report = Arc::new(Report { status: self.status.clone(), refusal, latest: self.latest.clone() });
         *Flow::slot(&self.flow.report) = report;
         if std::mem::take(&mut self.decided) {
@@ -1387,6 +1810,9 @@ impl Driver {
                 }
             }
             if !progressed {
+                // Nothing this thread can take now: whatever is left waits
+                // for the commit path or its fsync, not for CPU.
+                background::observation_turn(None);
                 std::thread::park();
                 continue;
             }
@@ -1394,6 +1820,13 @@ impl Driver {
                 refusal = Some(reason);
             }
             self.report(refusal);
+            // Background work yields while this pass ended short of the
+            // records committed when it began: the observation thread is
+            // behind, by the Core clock between the head and its cut.
+            background::observation_turn((self.follower.cut().0 < target).then(|| {
+                self.flow.head_clock_ns.load(Ordering::Relaxed)
+                    .saturating_sub(self.flow.cut_clock_ns.load(Ordering::Relaxed))
+            }));
         }
     }
 }
@@ -1403,6 +1836,8 @@ impl Drop for Host {
     /// jobs only that thread sends.
     fn drop(&mut self) {
         self.flow.stopped.store(true, Ordering::Release);
+        // A learning thread standing still for a backlog stops waiting.
+        background::release_learning_thread();
         self.flow.drop_checkpoint_request();
         let _ = self.control.send(Control::Stop);
         self.flow.wake();
@@ -1475,9 +1910,15 @@ impl Host {
             jobs,
             status_slot,
             solving: false,
-            solved_inputs: None,
-            solve_dependencies: None,
+            solved: None,
             awaiting: None,
+            touch_evaluated: None,
+            unreleased_model: None,
+            unreleased_model_tried: None,
+            renewing: false,
+            watched_control: None,
+            requests: SolveRequests::default(),
+            inputs_epoch: 0,
             status_written: None,
             decided: false,
             status: status.clone(),
@@ -1497,7 +1938,9 @@ impl Host {
         engine.set_observer(Some(Box::new(Observer {
             records: queue, queued: 0, capacity: 0, queuing: true, flow: Arc::clone(&flow),
         })));
-        Ok(Self { control, flow, report: Arc::default(), backlog_maximum: (0, 0), alarm: None, status })
+        Ok(Self {
+            control, flow, report: Arc::default(), backlog_maximum: (0, 0), alarm: None, background_sample: None, status,
+        })
     }
 
     pub(crate) fn status(&self) -> &LearningStatus {
@@ -1513,6 +1956,12 @@ impl Host {
     /// last call.
     pub(crate) fn take_alarm(&mut self) -> Option<String> {
         self.alarm.take()
+    }
+
+    /// A change in what background work waits for, or in what the fast
+    /// path is served by, for the run log; oldest first.
+    pub(crate) fn take_background_note(&mut self) -> Option<String> {
+        self.flow.notes.try_lock().ok().and_then(|mut notes| notes.pop_front()).or_else(background::take_note)
     }
 
     /// The statistics at a Core checkpoint cut, for its checkpoint thread:
@@ -1565,8 +2014,26 @@ impl Host {
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
         if let Some(report) = report.filter(|report| !Arc::ptr_eq(report, &self.report)) {
+            let background = self.status.background;
             self.status = report.status.clone();
+            self.status.background = background;
             self.report = report;
+            self.background_sample = None;
+        }
+        // The host readings change once per observation; so does this copy,
+        // which allocates nothing. The solve requests are the report's.
+        let sample = super::resource_pressure::samples();
+        if self.background_sample != Some(sample) {
+            self.background_sample = Some(sample);
+            let requests = self.report.status.background;
+            let mut measured = background::status();
+            let pending_ns = self.flow.solve_pending_since_ns.load(Ordering::Acquire).checked_sub(1)
+                .map(|since| background::elapsed_ns().saturating_sub(since));
+            measured.oldest_pending_request_age_ns = measured.oldest_pending_request_age_ns.max(pending_ns);
+            measured.solve_requests_merged = requests.solve_requests_merged;
+            measured.solve_need_cpu_ns = requests.solve_need_cpu_ns;
+            measured.solve_budget_ns = requests.solve_budget_ns;
+            self.status.background = measured;
         }
         if flow.checkpoint_requested.swap(false, Ordering::AcqRel) {
             engine.request_checkpoint();

@@ -775,7 +775,6 @@ struct Shared {
     dropped: AtomicU64,
     truncated_diagnostics: AtomicU64,
     persistence_errors: AtomicU64,
-    resources: ResourceCells,
     origin: Instant,
     base_ns: u64,
 }
@@ -826,14 +825,11 @@ impl RunLog {
     /// The latest resource counters of the writer thread's sampling; None
     /// while disabled or before the first sample.
     pub fn resources(&self) -> Option<ResourceSample> {
-        self.inner.as_ref().and_then(|(_, s)| s.resources.read())
+        self.inner.as_ref().and_then(|_| crate::model_lifecycle::resource_pressure::sample())
     }
     /// The largest resident size sampled since the last call.
     pub fn take_rss_window_peak(&self) -> Option<u64> {
-        self.inner
-            .as_ref()
-            .map(|(_, s)| s.resources.rss_window_peak_bytes.swap(0, Ordering::Relaxed))
-            .filter(|peak| *peak != 0)
+        self.inner.as_ref().and_then(|_| crate::model_lifecycle::resource_pressure::take_rss_window_peak())
     }
     /// Never blocks and never fails; a full queue counts a drop.
     pub fn emit(&self, event: Event) {
@@ -988,7 +984,6 @@ pub fn start(
         dropped: AtomicU64::new(0),
         truncated_diagnostics: AtomicU64::new(0),
         persistence_errors: AtomicU64::new(0),
-        resources: ResourceCells::default(),
         origin,
         base_ns,
     });
@@ -1069,7 +1064,6 @@ impl Writer {
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
         self.prune();
-        self.shared.resources.sample();
         let mut open = true;
         while open {
             let first = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -1117,7 +1111,6 @@ impl Writer {
                     self.file = None;
                 }
                 self.prune();
-                self.shared.resources.sample();
             }
         }
     }
@@ -1577,29 +1570,10 @@ pub(crate) fn peak_rss_bytes() -> Option<u64> {
     None
 }
 
-/// Host and process resource counters (#408), sampled by the writer thread
-/// at its one-second maintenance and read by the event thread as plain
-/// loads. Counters are cumulative; a window reports their differences.
-#[derive(Default)]
-struct ResourceCells {
-    samples: AtomicU64,
-    cpu_total_ticks: AtomicU64,
-    cpu_steal_ticks: AtomicU64,
-    cpu_idle_ticks: AtomicU64,
-    process_cpu_ns: AtomicU64,
-    rss_bytes: AtomicU64,
-    rss_window_peak_bytes: AtomicU64,
-    memory_available_bytes: AtomicU64,
-    psi_cpu_some_us: AtomicU64,
-    psi_memory_some_us: AtomicU64,
-    psi_memory_full_us: AtomicU64,
-    psi_io_some_us: AtomicU64,
-    psi_io_full_us: AtomicU64,
-    /// `ResourceSample::HOST_CPU` and the other source bits.
-    sources: AtomicU64,
-}
-/// One reading of the resource counters. A source the host does not offer
-/// (no `/proc`, no pressure files) is absent from `sources` and reads 0.
+/// One reading of the resource counters, cumulative, made by the host
+/// observer (`model_lifecycle::resource_pressure`, the one reader of
+/// `/proc`). A source the host does not offer (no `/proc`, no pressure
+/// files) is absent from `sources` and reads 0.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResourceSample {
     pub samples: u64,
@@ -1632,114 +1606,6 @@ impl ResourceSample {
         self.sources & source != 0
     }
 }
-/// The first line of a small `/proc` file starting with `prefix`, after it.
-fn proc_line(path: &str, prefix: &str) -> Option<String> {
-    use std::io::BufRead;
-    let file = std::fs::File::open(path).ok()?;
-    for line in std::io::BufReader::new(file).lines().take(64) {
-        let line = line.ok()?;
-        if let Some(rest) = line.strip_prefix(prefix) {
-            return Some(rest.to_owned());
-        }
-    }
-    None
-}
-/// `total=` of a pressure line (`some …` or `full …`), microseconds.
-fn pressure_total(path: &str, kind: &str) -> Option<u64> {
-    proc_line(path, kind)?
-        .split_whitespace()
-        .find_map(|field| field.strip_prefix("total="))?
-        .parse()
-        .ok()
-}
-impl ResourceCells {
-    /// Runs on the writer thread only.
-    fn sample(&self) {
-        let mut sources = 0;
-        if let Some(line) = proc_line("/proc/stat", "cpu ") {
-            // user nice system idle iowait irq softirq steal [guest guest_nice]:
-            // the guest columns are already inside user and nice.
-            let ticks: Vec<u64> = line.split_whitespace().take(8).filter_map(|t| t.parse().ok()).collect();
-            if ticks.len() == 8 {
-                self.cpu_total_ticks.store(ticks.iter().fold(0u64, |sum, t| sum.saturating_add(*t)), Ordering::Relaxed);
-                self.cpu_steal_ticks.store(ticks[7], Ordering::Relaxed);
-                self.cpu_idle_ticks.store(ticks[3].saturating_add(ticks[4]), Ordering::Relaxed);
-                sources |= ResourceSample::HOST_CPU;
-            }
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-            // getrusage initializes the complete record on successful return.
-            if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
-                let usage = unsafe { usage.assume_init() };
-                let ns = |t: libc::timeval| {
-                    u64::try_from(t.tv_sec).unwrap_or(0).saturating_mul(1_000_000_000)
-                        .saturating_add(u64::try_from(t.tv_usec).unwrap_or(0).saturating_mul(1_000))
-                };
-                self.process_cpu_ns.store(ns(usage.ru_utime).saturating_add(ns(usage.ru_stime)), Ordering::Relaxed);
-                sources |= ResourceSample::PROCESS_CPU;
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
-            .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
-            && let Ok(page) = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        {
-            let rss = pages.saturating_mul(page);
-            self.rss_bytes.store(rss, Ordering::Relaxed);
-            self.rss_window_peak_bytes.fetch_max(rss, Ordering::Relaxed);
-            sources |= ResourceSample::RSS;
-        }
-        if let Some(kib) = proc_line("/proc/meminfo", "MemAvailable:")
-            .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
-        {
-            self.memory_available_bytes.store(kib.saturating_mul(1024), Ordering::Relaxed);
-            sources |= ResourceSample::MEMORY_AVAILABLE;
-        }
-        if let Some(some) = pressure_total("/proc/pressure/cpu", "some ") {
-            self.psi_cpu_some_us.store(some, Ordering::Relaxed);
-            sources |= ResourceSample::PSI_CPU;
-        }
-        if let (Some(some), Some(full)) = (
-            pressure_total("/proc/pressure/memory", "some "),
-            pressure_total("/proc/pressure/memory", "full "),
-        ) {
-            self.psi_memory_some_us.store(some, Ordering::Relaxed);
-            self.psi_memory_full_us.store(full, Ordering::Relaxed);
-            sources |= ResourceSample::PSI_MEMORY;
-        }
-        if let (Some(some), Some(full)) = (
-            pressure_total("/proc/pressure/io", "some "),
-            pressure_total("/proc/pressure/io", "full "),
-        ) {
-            self.psi_io_some_us.store(some, Ordering::Relaxed);
-            self.psi_io_full_us.store(full, Ordering::Relaxed);
-            sources |= ResourceSample::PSI_IO;
-        }
-        self.sources.store(sources, Ordering::Relaxed);
-        self.samples.fetch_add(1, Ordering::Release);
-    }
-    fn read(&self) -> Option<ResourceSample> {
-        let samples = self.samples.load(Ordering::Acquire);
-        (samples != 0).then(|| ResourceSample {
-            samples,
-            cpu_total_ticks: self.cpu_total_ticks.load(Ordering::Relaxed),
-            cpu_steal_ticks: self.cpu_steal_ticks.load(Ordering::Relaxed),
-            cpu_idle_ticks: self.cpu_idle_ticks.load(Ordering::Relaxed),
-            process_cpu_ns: self.process_cpu_ns.load(Ordering::Relaxed),
-            rss_bytes: self.rss_bytes.load(Ordering::Relaxed),
-            memory_available_bytes: self.memory_available_bytes.load(Ordering::Relaxed),
-            psi_cpu_some_us: self.psi_cpu_some_us.load(Ordering::Relaxed),
-            psi_memory_some_us: self.psi_memory_some_us.load(Ordering::Relaxed),
-            psi_memory_full_us: self.psi_memory_full_us.load(Ordering::Relaxed),
-            psi_io_some_us: self.psi_io_some_us.load(Ordering::Relaxed),
-            psi_io_full_us: self.psi_io_full_us.load(Ordering::Relaxed),
-            sources: self.sources.load(Ordering::Relaxed),
-        })
-    }
-}
-
 /// Caller-side stage timing. Allocation-free on record; one record per
 /// non-empty stage per window.
 pub struct Latency {

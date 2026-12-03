@@ -283,6 +283,9 @@ pub(crate) fn spawn_file_writer(
                 && written != Some(latest.published_ns)
             {
                 written = Some(latest.published_ns);
+                let _unit = crate::model_lifecycle::background::Unit::begin(
+                    crate::model_lifecycle::background::Kind::StatusFile,
+                );
                 let _ = write_status_file(&path, &latest.status, &latest.runtime);
             }
             thread::sleep(FILE_INTERVAL);

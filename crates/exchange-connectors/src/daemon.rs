@@ -1686,12 +1686,23 @@ pub(crate) fn run_stoppable(
                 // Not while one is still being written: the next begins when
                 // that one has finished, and ingress is not held for it.
                 if checkpoint_job.is_none() && engine.checkpoint_due() {
+                    // A routine checkpoint yields to the foreground like other
+                    // background work, but never past the point where the WAL
+                    // it alone reclaims could reach the Risk budget: one more
+                    // checkpoint interval of growth (`every_bytes`, the most
+                    // the WAL grows before the next chance) would latch the
+                    // WAL budget halt. From there it is taken at once, like
+                    // the operating-close checkpoint, whatever the host's CPU
+                    // or the background slot (`wal_reserve_at_stake` is part
+                    // of `checkpoint_requires_priority`).
                     if engine.checkpoint_requires_priority() {
                         checkpoint_cut = true;
                         break;
                     }
                     if !checkpoint_contended {
-                        match crate::model_lifecycle::try_background_work() {
+                        match crate::model_lifecycle::background::try_slot(
+                            crate::model_lifecycle::background::Kind::Checkpoint, None,
+                        ) {
                             Some(slot) => {
                                 checkpoint_slot = Some(slot);
                                 checkpoint_cut = true;
@@ -1993,6 +2004,22 @@ pub(crate) fn run_stoppable(
                 });
                 last_counts = now_counts;
             }
+            // Background work yields while a record is still queued at the
+            // end of this turn. A drain that ended on its own bound (count,
+            // time or a checkpoint cut) did not see the queue empty: the
+            // record at its head, if there is one, is taken now and applied
+            // first by the next turn, and its age is the backlog's. Reported
+            // on every turn, before anything below can end the turn early.
+            if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut)
+                && buffered.is_none()
+                && let Ok(record) = rx.try_recv()
+            {
+                buffered = Some(record);
+            }
+            crate::model_lifecycle::background::event_turn(buffered.as_ref().map(|queued| {
+                let now = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                queued.as_ref().map_or(0, |record| now.saturating_sub(record.receive_ns))
+            }));
             // Only what takes or replaces the journal's files waits for a
             // turn without a flush in flight: beginning a checkpoint (its
             // commit would otherwise wait on this thread for that flush and
@@ -2022,6 +2049,9 @@ pub(crate) fn run_stoppable(
                             // lower the whole Trader process with setpriority.
                             #[cfg(target_os = "linux")]
                             crate::model_lifecycle::lower_priority();
+                            let _unit = crate::model_lifecycle::background::Unit::begin(
+                                crate::model_lifecycle::background::Kind::Checkpoint,
+                            );
                             // The Core checkpoint is reported as soon as it
                             // is written: finishing it, reclaiming the WAL
                             // and the next checkpoint do not wait for the

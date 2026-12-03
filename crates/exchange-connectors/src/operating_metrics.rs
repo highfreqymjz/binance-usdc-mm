@@ -458,24 +458,7 @@ struct Resources {
     sample: Option<ResourceSample>,
     event_thread_cpu_ns: Option<u64>,
 }
-/// CPU time of the calling thread.
-fn thread_cpu_ns() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // clock_gettime initializes the record on successful return.
-        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let time = unsafe { time.assume_init() };
-        Some(
-            u64::try_from(time.tv_sec).ok()?.saturating_mul(1_000_000_000)
-                .saturating_add(u64::try_from(time.tv_nsec).ok()?),
-        )
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    None
-}
+use crate::model_lifecycle::resource_pressure::thread_cpu_ns;
 impl Resources {
     fn read(log: &RunLog) -> Self {
         Self { sample: log.resources(), event_thread_cpu_ns: thread_cpu_ns() }

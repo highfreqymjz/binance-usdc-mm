@@ -374,6 +374,14 @@ impl QueueServiceStatistics {
 
 const MAX_FILL_OUTCOMES: usize = 20_000;
 
+/// See `ExecutionStatistics::law_inputs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExecutionInputs {
+    outcomes: CommandOutcomes,
+    queue_service: (u64, u64, u64, u128),
+    confirmations: [u64; 3],
+}
+
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     while samples.len() >= MAX_FILL_OUTCOMES {
         samples.pop_front();
@@ -499,6 +507,11 @@ struct ExecutionStatistics {
     /// were kept hold None for a termination: it counts as unanswered.
     #[serde(default)]
     decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
+    /// Samples ever added to `decision_confirmations` in this run, per
+    /// operation. The window slides at its capacity, so its length does not
+    /// identify its content; this count does (`law_inputs`).
+    #[serde(skip)]
+    decision_confirmation_samples: [u64; 3],
     confirmations_without_acquisition_time: u64,
     /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
     command_races: [CommandEffectObservations; 3],
@@ -927,6 +940,7 @@ impl ExecutionStatistics {
                             samples.pop_front();
                         }
                         samples.push_back((seconds, terminated));
+                        self.decision_confirmation_samples[operation] += 1;
                     }
                 }
                 let id = record["command_id"].as_u64().unwrap_or(0);
@@ -1053,6 +1067,24 @@ impl ExecutionStatistics {
             _ => {}
         }
     }
+    /// Identity of every own-order statistic `law` computes the command law
+    /// (rejection, amend termination, confirmation times) and the queue
+    /// service share from. While it is unchanged those parts of the law are
+    /// unchanged. The touch laws read `MarketStatistics`, which moves with
+    /// every ticker and is re-estimated at the public cadence. Counts `law`
+    /// only reports as evidence (fills, cancels, exposure, tracked orders)
+    /// are not part of it. A statistic added to `law` belongs here too.
+    fn law_inputs(&self) -> ExecutionInputs {
+        ExecutionInputs {
+            outcomes: self.outcomes,
+            queue_service: (
+                self.queue_service.generations, self.queue_service.traded_lots,
+                self.queue_service.depleted_lots, self.queue_service.depleted_lots_squared,
+            ),
+            confirmations: self.decision_confirmation_samples,
+        }
+    }
+
     /// What `law`, an execution law already in force, rests on that these
     /// statistics do not hold, among the inputs of the law the Core state
     /// cannot give back: the queue generations behind the service share
@@ -2915,6 +2947,23 @@ impl LearnerState {
         self.previous
     }
 
+    /// What the command and queue laws of the next model would be computed
+    /// from (`ExecutionStatistics::law_inputs`).
+    pub(super) fn execution_inputs(&self) -> ExecutionInputs {
+        self.execution.law_inputs()
+    }
+
+    /// Touch shifts counted so far, both sides: the count the touch laws'
+    /// publication cadence runs on.
+    pub(super) fn touch_shifts(&self) -> u64 {
+        self.statistics.touch_shifts.iter().sum()
+    }
+
+    /// The operating constraint prices the next control is solved under.
+    pub(super) fn constraints(&self) -> Option<&OperatingConstraints> {
+        self.constraints.as_ref()
+    }
+
     /// A copy for the background solver at the latest observed record,
     /// whose Core state is `state`.
     pub(super) fn snapshot_at(&self, state: Arc<State>) -> Result<Self> {
@@ -3285,7 +3334,6 @@ struct Status<'a> {
     funding_forecasts_evicted_before_label: u64,
     latest_funding_forecast_pair: Option<&'a FundingForecastPair>,
     inventory_exits: &'a InventoryExitStatistics,
-    last_inventory_solve_ns: Option<u64>,
     inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
     inventory_replacement: Option<&'a InventoryReplacementObservation>,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
@@ -3299,6 +3347,20 @@ struct Status<'a> {
     /// Why these statistics hold no history from before they were formed.
     statistics_began_without_history: Option<&'a str>,
     last_refusal: Option<&'a str>,
+}
+
+/// Whether the displayed touch lies inside the price domain in which the
+/// reference values own orders and commands (the covered book at its cut).
+/// A quote outside it has no structural value under this reference, so the
+/// touch leaving it ends what the reference can serve. A reference without
+/// such a domain (the exact settled flat policy) values no order at all.
+pub(super) fn prices_touch(reference: &ControlSnapshot, state: &State) -> bool {
+    let tick = state.config.contract.units().tick;
+    let (Some(domain), Some(ticker)) = (&reference.active_continuation().structural_orders, &state.last_ticker)
+    else {
+        return true;
+    };
+    tick <= 0 || [ticker.bid, ticker.ask].into_iter().all(|price| domain.covers_price(price.div_euclid(tick)))
 }
 
 /// The execution law of the model the Core holds installed with verified
@@ -3336,12 +3398,16 @@ pub(super) struct ControlSolver {
     execution_evaluated_cut: Option<(u64, [u8; 32])>,
     renewal_residual: Option<RenewalResidualObservation>,
     inventory_replacement: Option<InventoryReplacementObservation>,
-    last_inventory_solve_ns: Option<u64>,
     last_publication: Option<Arc<Publication>>,
     /// The last reconciliation of command outcome counts, and whether the
     /// host has yet to apply it to the observing statistics.
     command_reconciliation: Option<CommandReconciliation>,
     reconciliation_unapplied: bool,
+    /// The last policy improvement was stopped by its own need (`deadline`)
+    /// on these inputs (`SolveJob::inputs_epoch`) with this budget left
+    /// (ns): it is not tried again until the inputs change or more budget
+    /// is left. Cleared when an improvement completes.
+    improvement_overran: Option<(u64, u64)>,
 }
 
 impl ControlSolver {
@@ -3362,13 +3428,14 @@ impl ControlSolver {
         official_mark: &super::public_learner::official_mark::Learning,
         memory_continuity_interrupted: bool,
         status_path: &Path,
+        inputs_epoch: u64,
     ) -> Result<Option<Arc<Publication>>> {
+        let mut improvement_overran = self.improvement_overran.take();
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
         let mut renewal_residual = self.renewal_residual.take();
         let mut inventory_replacement = self.inventory_replacement.take();
-        let mut last_inventory_solve_ns = self.last_inventory_solve_ns.take();
         let mut last_publication = self.last_publication.take();
         // Statistics formed since the last reconciliation (restored, continued
         // across unobserved records, rebuilt or started empty) take the
@@ -3654,11 +3721,12 @@ impl ControlSolver {
             // for, published or installed, on the candidate's market memory.
             // A newer model replaces it only together with its own control.
             // The pass renews the bundle in force once its renewal is due
-            // (half of its review, or a transported reference that awaits
-            // its solve); before that it solves the newest candidate, which
-            // is released only with a snapshot. So a model change never ends
-            // the control in force, and a run of changes never postpones its
-            // renewal: each pass rebuilds the candidate from the newest law.
+            // (`ControlSnapshot::renewal_due`, counted from the cut its values
+            // were solved at, transported or not); before that it solves the
+            // newest candidate, which is released only with a snapshot. So a
+            // model change never ends the control in force, and a run of
+            // changes never postpones its renewal: each pass rebuilds the
+            // candidate from the newest law.
             let in_force = last_snapshot.zip(current.position.as_ref()).and_then(|(control, (_, _, state))| {
                 let model = match (previous, published_snapshot) {
                     (Some(publication), Some(published)) if std::ptr::eq(published, control) => &*publication.model,
@@ -3668,7 +3736,7 @@ impl ControlSolver {
                 (sha != candidate_sha.as_str()
                     && model.sha256().is_ok_and(|model_sha| model_sha == sha)
                     && model.market.shares_memory_basis(&candidate.market))
-                    .then(|| (model, sha.to_owned(), control.transport.is_some() || control.renewal_due(state.clock_ns)))
+                    .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns)))
             });
             // `encoded`: the candidate comes with its journal encoding; the
             // model in force is the one already published or installed.
@@ -3685,7 +3753,27 @@ impl ControlSolver {
             // The continuation, its model and the release all stand at the
             // snapshot's cut: the event thread hands over confirmed cuts only.
             let solve_cut = current.position.clone();
-            let continuation = authorization.zip(solve_cut.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            // The reference in force already answers this cut: it values this
+            // model under these constraint prices and this authorization, no
+            // decision asked for evidence past its own, its renewal is not
+            // due and the current facts lie inside the domain it priced. None
+            // of its inputs changed, so nothing is rebuilt or re-evaluated:
+            // no continuation, no reference rows (K5: the reference is
+            // updated on its actual dependencies, not at every cut).
+            let serving = authorization.is_some()
+                && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
+                    let now_ns = state.clock_ns;
+                    reference.active_model_sha256() == sha.as_str()
+                        && reference.authorization_sha256 == authorization_sha256
+                        && current.constraints.as_ref() == Some(&reference.constraints)
+                        && current.continuation_refresh.as_ref()
+                            .is_none_or(|request| reference.evidence_through.covers(&request.through))
+                        && !reference.renewal_due(now_ns)
+                        && reference.covers(now_ns) && !reference.review_expired(now_ns)
+                        && state.check_control_applicability(m, reference, now_ns).is_ok()
+                        && prices_touch(reference, state)
+                });
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_prediction = current.funding_forecast_calibration.prediction(
                     state, &through, authorization.minimum_window_fills,
@@ -3751,7 +3839,9 @@ impl ControlSolver {
             let operating = authorization.zip(solve_cut.as_ref())
                 .zip(continuation.as_ref())
                 .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
-            if let Some((authorization, (seq, hash, state), continuation)) = operating
+            if serving {
+                // `snapshot` is the reference in force, unchanged.
+            } else if let Some((authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
                 let evidence_through = Watermark {
@@ -3785,11 +3875,16 @@ impl ControlSolver {
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
+                    // Policy improvement at this cut is due when the reference
+                    // cannot be kept as it is, when a decision asked for
+                    // evidence past its own, or at its renewal. A transported
+                    // reference is not by itself a reason: it is the published
+                    // policy evaluated under the newer law, which serves the
+                    // fast path until the renewal of its source (K5).
                     let refresh = !incumbent_usable || last_snapshot.is_some_and(|previous| {
-                        previous.transport.is_some()
+                        previous.renewal_due(now_ns)
                             || current.continuation_refresh.as_ref()
                                 .is_some_and(|request| !previous.evidence_through.covers(&request.through))
-                            || now_ns >= previous.published_at_ns.saturating_add(refresh_ns)
                     });
                     if !incumbent_usable {
                         snapshot = None;
@@ -3824,16 +3919,30 @@ impl ControlSolver {
                             };
                             let bound_required = transported.transport_requires_frozen_bound();
                             if (bound_required || estimate_change)
-                                && let Some(_slot) = super::try_background_work()
-                                && let Ok(mm_core::engine::InventoryReferenceResult::FrozenPerturbation(change)) =
-                                    super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
-                                        now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
-                                        valid_until_ns.min(previous.valid_until_ns), solve_started,
-                                        super::resource_pressure::check_solver_memory, &mut None, Some(previous),
-                                    ))
-                                && let Some(transport) = &mut transported.transport
+                                && let Some((_slot, unit)) = super::background::try_unit(
+                                    super::background::Kind::FixedReference, None,
+                                )
                             {
-                                transport.frozen_score_change = Some(change);
+                                let certified_until_ns = valid_until_ns.min(previous.valid_until_ns);
+                                let evaluated = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
+                                    now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
+                                    certified_until_ns, solve_started,
+                                    super::resource_pressure::check_solver_memory, &mut None, Some(previous),
+                                ));
+                                match evaluated {
+                                    Ok(mm_core::engine::InventoryReferenceResult::FrozenPerturbation(change)) => {
+                                        if let Some(transport) = &mut transported.transport {
+                                            transport.frozen_score_change = Some(change);
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    // The solver's own deadline, by its own budget.
+                                    Err(_) => {
+                                        let _ = unit.overran(solve_started, mm_core::control::inventory::ResourceLimitedWork::budget(
+                                            now_ns, certified_until_ns,
+                                        ));
+                                    }
+                                }
                             }
                             if bound_required && transported.transport.as_ref().is_none_or(|value| value.frozen_score_change.is_none()) {
                                 return Ok(None);
@@ -3847,10 +3956,13 @@ impl ControlSolver {
                         }
                         Ok(Some(reused))
                     };
-                    // A first reuse can bridge a model or evidence update. Once
-                    // a refresh is due, leave the time budget to the full solve.
+                    // Before the renewal, a model, evidence or priced-domain
+                    // change is bridged by evaluating the published policy at
+                    // this cut (again from its source when it was transported
+                    // before). Once the renewal or a refresh is due, the time
+                    // budget is left to the full solve.
                     let early_source = transport_source.filter(|previous| {
-                        previous.transport.is_none() && current.continuation_refresh.is_none()
+                        !previous.renewal_due(now_ns) && current.continuation_refresh.is_none()
                     });
                     if let Some(previous) = early_source
                         && let Some(reused) = reuse_reference(previous, true)?
@@ -3860,19 +3972,70 @@ impl ControlSolver {
                     let can_defer_solve = early_source.is_some()
                         && snapshot.as_ref().and_then(|candidate| candidate.transport.as_ref())
                             .is_some_and(|transport| transport.frozen_score_change.is_some());
-                    let solve_slot = if refresh && !can_defer_solve && m.evidence_covered_by(&evidence_through) {
-                        super::try_background_work()
-                    } else {
+                    let improvement_due = refresh && !can_defer_solve && m.evidence_covered_by(&evidence_through);
+                    // Policy improvement is worth starting only if it can
+                    // finish before the solver's own deadline: the CPU its
+                    // last completed run took, at the rate the host delivers
+                    // now, against what is left of the solver's budget (the
+                    // same `ResourceLimitedWork::budget` its deadline is set
+                    // from). When it cannot, the published reference is
+                    // evaluated under the new law or kept instead (K5: fixed
+                    // policy evaluation serves the next fast-path reference),
+                    // within that reference's own validity. Only a pass left
+                    // without any reference attempts the improvement anyway,
+                    // inside its deadline, unless the last attempt was
+                    // stopped for want of CPU and the host delivers no more
+                    // now (`background::stopped_shortage`, in `try_unit`).
+                    // An improvement its own need overran (`deadline`: the CPU
+                    // it received was the whole budget) is not tried again on
+                    // the same inputs unless more budget is left now: it would
+                    // overrun again. The published policy is still evaluated.
+                    let improvement_budget = mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns);
+                    let left_ns = u64::try_from(improvement_budget.saturating_sub(solve_started.elapsed()).as_nanos())
+                        .unwrap_or(u64::MAX);
+                    let overran_before = improvement_overran
+                        .is_some_and(|(epoch, budget_ns)| epoch == inputs_epoch && left_ns <= budget_ns);
+                    let improvement_refused = if !improvement_due {
                         None
+                    } else if overran_before {
+                        Some(super::background::Shortage::Deadline)
+                    } else {
+                        super::background::need(super::background::Kind::FullReference, left_ns)
+                            .and_then(|need| super::background::shortage(Some(need)))
                     };
-                    let inventory_values = if let Some(_slot) = solve_slot {
+                    // The published policy is evaluated at this cut at most
+                    // once per pass, whatever asked for it.
+                    let mut reuse_tried = early_source.is_some();
+                    if improvement_refused.is_some() && !reuse_tried
+                        && let Some(previous) = transport_source
+                    {
+                        reuse_tried = true;
+                        if let Some(reused) = reuse_reference(previous, current.continuation_refresh.is_none())? {
+                            snapshot = Some(reused);
+                        }
+                    }
+                    let solve_slot = match improvement_refused {
+                        Some(cause) if snapshot.is_some() || overran_before => {
+                            super::background::note_deferred(super::background::Kind::FullReference, cause);
+                            None
+                        }
+                        _ if improvement_due => super::background::try_unit(super::background::Kind::FullReference, None),
+                        _ => None,
+                    };
+                    let inventory_values = if let Some((_slot, unit)) = solve_slot {
                         let mut residual = None;
-                        let started = std::time::Instant::now();
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, &mut residual, None,
                         ));
-                        last_inventory_solve_ns = Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        if result.is_err() {
+                            // The solver's own deadline, by its own budget.
+                            if unit.overran(solve_started, improvement_budget) == Some(super::background::Shortage::Deadline) {
+                                improvement_overran = Some((inputs_epoch, left_ns));
+                            }
+                        } else {
+                            improvement_overran = None;
+                        }
                         if let Some(result) = residual {
                             let residual = result.as_ref().ok();
                             let weighted_residual_per_second = residual.and_then(|residual| {
@@ -3940,7 +4103,9 @@ impl ControlSolver {
                                 && previous.continuation.operating_end_ns == next.continuation.operating_end_ns
                                 && previous.continuation.inventory_boundary.terminal == next.continuation.inventory_boundary.terminal
                                 && previous.continuation.inventory_boundary.funding == next.continuation.inventory_boundary.funding
-                                && let Some(_slot) = super::try_background_work()
+                                && let Some(_unit) = super::background::try_unit(
+                                    super::background::Kind::ReplacementScore, None,
+                                )
                             {
                                 let result = super::resource_pressure::with_solver_memory(|| {
                                     let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
@@ -3971,7 +4136,7 @@ impl ControlSolver {
                             current.last_refusal = Some("Unknown: renewal continuation has no publication certificate".into());
                         }
                     }
-                    if !published_at_cut && early_source.is_none()
+                    if !published_at_cut && !reuse_tried
                         && let Some(previous) = transport_source
                         && let Some(reused) = reuse_reference(previous, current.continuation_refresh.is_none())?
                     {
@@ -4109,7 +4274,6 @@ impl ControlSolver {
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
                 latest_funding_forecast_pair: current.funding_forecast_calibration.latest.as_ref(),
                 inventory_exits: &current.inventory_exits,
-                last_inventory_solve_ns,
                 inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
                     current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence >= observation.wal_sequence)
                         && solved_model_sha256.as_ref() == Some(&observation.model_sha256)
@@ -4138,12 +4302,12 @@ impl ControlSolver {
         }
         Ok(())
         })();
+        self.improvement_overran = improvement_overran;
         self.model = model;
         self.pending_memory_cut = pending_memory_cut;
         self.execution_evaluated_cut = execution_evaluated_cut;
         self.renewal_residual = renewal_residual;
         self.inventory_replacement = inventory_replacement;
-        self.last_inventory_solve_ns = last_inventory_solve_ns;
         self.last_publication = last_publication.clone();
         self.awaits = if self.model.is_none() && incumbent.is_none() {
             Some(Awaits::MarketLaw)
@@ -4158,5 +4322,18 @@ impl ControlSolver {
     /// What the last solve's refusal waits for, if no later cut can change it.
     pub(super) fn awaits(&self) -> Option<Awaits> {
         self.awaits
+    }
+
+    /// Touch shifts behind the touch laws of the model this solver holds:
+    /// the count their publication cadence is judged against.
+    pub(super) fn touch_shifts_evaluated(&self) -> Option<u64> {
+        self.model.as_ref().map(|(model, _)| model.execution.evidence.touch_shifts.iter().sum())
+    }
+
+    /// The model this solver holds when it is not the model of its latest
+    /// release: a newer law that still has no control of its own.
+    pub(super) fn unreleased_model(&self) -> Option<&str> {
+        let (_, sha) = self.model.as_ref()?;
+        self.last_publication.as_ref().is_none_or(|release| release.model_sha256 != *sha).then_some(sha.as_str())
     }
 }

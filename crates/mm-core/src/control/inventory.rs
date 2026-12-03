@@ -41,6 +41,16 @@ pub struct ResourceLimitedWork {
 const CHARGES_PER_CLOCK: u32 = 64;
 
 impl ResourceLimitedWork {
+    /// Wall time a background solve may spend on a result that is used from
+    /// its installation until `until_ns`, both counted from the cut at
+    /// `from_ns`: half of that window, so the published result stays usable
+    /// at least as long as it took. The one budget of the continuation and
+    /// reference solves and of the admission that decides whether to start
+    /// them.
+    pub fn budget(from_ns: u64, until_ns: u64) -> std::time::Duration {
+        std::time::Duration::from_nanos(until_ns.saturating_sub(from_ns) / 2)
+    }
+
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self { remaining: maximum, deadline, check, unclocked: 0 })
