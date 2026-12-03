@@ -12,7 +12,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 54;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 55;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -100,13 +100,24 @@ pub struct OrderContinuationEvidence {
     pub uncovered_command: ContinuationLotBounds,
 }
 
-/// Signed rate bound for one settlement on the committed decision clock.
+/// One settlement on the committed decision clock: its signed rate as a
+/// point law and its support.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HorizonFundingSettlement {
     pub earliest_ns: u64,
     pub latest_ns: u64,
+    /// Support of the settled rate: the Learner's prediction interval, the
+    /// venue's current forecast and the point, hulled.
     pub rate: Interval,
+    /// The conditional mean of the settled rate (#407 K4/K6): the venue's
+    /// forecast plus the mean forecast error of the matched settlements
+    /// (`LocalFundingPrediction::point_rate`); inside `rate`. Consumed by
+    /// `reward::funding_cash_point`.
+    pub point_rate: f64,
+    /// Weight of the matched settlements in `point_rate` (0: the venue's
+    /// forecast alone, the prior; up to 1: the settlements' mean error).
+    pub point_data_weight: f64,
     pub rate_evidence_sha256: String,
 }
 
@@ -380,7 +391,8 @@ impl LocalContinuation {
             }
             for (settlement, cash) in funding.settlements.iter().zip(&self.inventory_boundary.funding) {
                 settlement.rate.validate()?;
-                if !is_sha256(&settlement.rate_evidence_sha256)
+                if !settlement.rate.contains(settlement.point_rate)
+                    || !is_sha256(&settlement.rate_evidence_sha256)
                     || settlement.earliest_ns != cash.earliest_ns || settlement.latest_ns != cash.settlement_ns
                 {
                     return Err("Unknown: Funding cash window differs from its signed rate evidence".into());

@@ -70,6 +70,7 @@ impl FundingPager {
     pub fn history(&self) -> FundingHistory {
         FundingHistory {
             adjusted_interval_ms: None,
+            adjusted_rate_bounds: None,
             since_ms: self.since_ms,
             requested_end_ms: self.before_ms,
             complete: self.complete,
@@ -133,7 +134,7 @@ impl FundingPager {
                 return Err("unsupported funding rateType".into());
             }
             let funding_rate = row["fundingRate"].as_str().ok_or("missing fundingRate")?;
-            let rate_atoms = mm_core::wide_atoms(funding_rate, 18)?;
+            let rate_atoms = mm_core::wide_atoms(funding_rate, mm_core::facts::SETTLED_FUNDING_RATE_SCALE)?;
             let mark_price = row["markPrice"].as_str().ok_or("missing funding markPrice")?;
             if mm_core::wide_atoms(mark_price, 18)? <= 0 {
                 return Err("invalid funding markPrice".into());

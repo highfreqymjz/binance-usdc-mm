@@ -911,6 +911,8 @@ enum Outcome {
         /// The command outcome counts this solve reconciled on its copy of
         /// the statistics of this learning generation.
         reconciliation: Option<(u64, CommandReconciliation)>,
+        /// The lots the disposal depth law must track (#407 K4/K6).
+        exit_depth_required: Option<usize>,
     },
 }
 
@@ -964,6 +966,7 @@ fn work(
                     touch_evaluated: solver.touch_shifts_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
                     reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
+                    exit_depth_required: solver.take_exit_depth_required(),
                 }
             }
             Job::Status => {
@@ -1424,7 +1427,7 @@ impl Driver {
             }
             Outcome::Solved {
                 publication, refusal, awaits, measured, improved_reference, evaluated_reference,
-                touch_evaluated, unreleased_model, reconciliation,
+                touch_evaluated, unreleased_model, reconciliation, exit_depth_required,
             } => {
                 self.solving = false;
                 self.status.solves += 1;
@@ -1459,6 +1462,11 @@ impl Driver {
                     .filter(|(generation, _)| *generation == self.generation)
                     .map(|(_, reconciliation)| reconciliation);
                 self.learning.control.note_refusal(refusal);
+                // The disposal depth law observes on these statistics, not
+                // on the solve's copy: the funded domain it needs comes back.
+                if let Some(lots) = exit_depth_required {
+                    self.learning.control.require_exit_depth(lots);
+                }
                 if let Some(reconciliation) = reconciliation.filter(|_| self.learning.failure.is_none()) {
                     self.learning.control.reconcile_commands(&reconciliation);
                     self.status.commands = Some(reconciliation);
