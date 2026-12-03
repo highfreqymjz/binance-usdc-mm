@@ -795,7 +795,7 @@ impl InventoryReview {
                     }
                     let ahead = (first - 1 - own_lots).max(0);
                     let rate = released.ahead_rate(side, ahead, level_lots[index]);
-                    let (window, _, steps) = binomial_window(ahead.unsigned_abs(), -(-rate * last_node).exp_m1());
+                    let (window, _, steps) = binomial_window(ahead.unsigned_abs(), -(-rate * last_node).exp_m1(), f64::EPSILON);
                     work.charge(steps)?;
                     let reach = window.iter().map(|&(removed, _)| removed).max().unwrap_or(0);
                     ranges.push(((first - i64::try_from(reach).unwrap_or(i64::MAX)).max(1), last));
@@ -1218,7 +1218,7 @@ impl InventoryReview {
                 let deepest = first.saturating_mul(2).saturating_sub(1).min(limit);
                 let ahead = (deepest - own_lots).max(0);
                 let rate = removal.ahead_rate(side, ahead, level_lots[index]);
-                let width = |seconds: f64| binomial_window(ahead.unsigned_abs(), -(-rate * seconds).exp_m1()).0.len();
+                let width = |seconds: f64| binomial_window(ahead.unsigned_abs(), -(-rate * seconds).exp_m1(), f64::EPSILON).0.len();
                 let rows: usize = self.rows.iter().map(|row| width(row.point.elapsed_seconds)).sum();
                 let widest = width(longest);
                 let calendar: usize = (1..=months).map(|g| {
@@ -1830,10 +1830,13 @@ fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 
 /// tables read the expectation over K, as the uncut tables (above), each
 /// piece at its own mean time. The events after v leave the lot resting to
 /// v wherever removals moved it. The per-lot rate frozen over an interval is
-/// the law's own statement (the live scan's queue law). The binomial tail
-/// left out of a read is below binary64 on each side; through the
-/// equations, each keeping at least `least_own` of itself, the reads of a
-/// table of magnitude S err by at most Σ_x tail(x)·S/least_own
+/// the law's own statement (the live scan's queue law). Each time's
+/// binomial mixture leaves out at most ε over the largest mass of a group
+/// read at that time on each side (`binomial_window`: a piece of small mass
+/// reads fewer positions, each group's read within binary64 of its sum);
+/// at x the reads then leave out at most tail(x) = Σ_t M_t·tail_t, and
+/// through the equations, each keeping at least `least_own` of itself, the
+/// reads of a table of magnitude S err by at most Σ_x tail(x)·S/least_own
 /// (`QueueContinuation::removal_bound`).
 ///
 /// Without removal, as x → ∞ (a lot no trade reaches) A and C are 0 and E,
@@ -2096,10 +2099,15 @@ fn queue_continuation(
             .chain(calendar_nodes.iter().flat_map(|node| node.groups.iter())).map(|group| group.time).collect();
         times.sort_by(f64::total_cmp);
         times.dedup();
+        // Per time, the largest mass of a group read there: a mixture may
+        // leave out ε over that mass on each side (`binomial_window`), so no
+        // group's read moves by more than binary64 of its own sum.
+        let mut time_mass = vec![0.0_f64; times.len()];
         for group in whole_groups.iter_mut().chain(window_groups.iter_mut().flatten())
             .chain(calendar_nodes.iter_mut().flat_map(|node| node.groups.iter_mut()))
         {
             group.time_index = times.partition_point(|&time| time < group.time);
+            time_mass[group.time_index] = time_mass[group.time_index].max(group.mass);
         }
         // The calendar limits as x → ∞ without removal: no trade reaches the
         // lot, and a trade that moves the touch ends the order unfilled.
@@ -2262,12 +2270,15 @@ fn queue_continuation(
             let ahead = (x - removal.own_lots).max(0);
             let per_lot = if ahead > 0 { removal.per_lot_rate(side_index, ahead) } else { 0.0 };
             let mut mixes: Vec<Vec<(i64, f64)>> = Vec::with_capacity(times.len());
+            // Σ over the times of a group's mass times its mixture's tail: at
+            // most what a family's reads leave out at this position.
             let mut largest_tail = 0.0_f64;
             let mut mixed = Ok(());
-            for &time in &times {
-                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * time).exp_m1(), work) {
+            for (&time, &mass) in times.iter().zip(&time_mass) {
+                let tolerance = if mass > f64::EPSILON { f64::EPSILON / mass } else { 1.0 };
+                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * time).exp_m1(), tolerance, work) {
                     Ok((weights, tail)) => {
-                        largest_tail = largest_tail.max(tail);
+                        largest_tail += mass * tail;
                         mixes.push(weights.into_iter().map(|(removed, weight)| (x - removed as i64, weight)).collect());
                     }
                     Err(reason) => {
@@ -2870,14 +2881,14 @@ fn queue_continuation(
 
 /// The law of K ~ Binomial(n, p), the lots ahead removed before an event
 /// (`queue_continuation`): (k, P(K = k)) over the k that hold all of it but
-/// the returned tail, at most binary64 precision on each side, and the steps
-/// it took. From the mode outward by the pmf's ratios; on each side the
-/// ratio falls monotonically, so once P(k)·r/(1 − r) is below ε, with r the
-/// next ratio, it bounds all the mass left beyond k. The tail also holds
+/// the returned tail, at most `tolerance` on each side, and the steps it
+/// took. From the mode outward by the pmf's ratios; on each side the ratio
+/// falls monotonically, so once P(k)·r/(1 − r) is below the tolerance, with
+/// r the next ratio, it bounds all the mass left beyond k. The tail also holds
 /// the pmf's own rounding: ln C(n, m) summed over `short` logarithms and
 /// each step's ratio, at most (short + width) ulps of the peak, and the
 /// kept mass's distance from one.
-fn binomial_window(n: u64, p: f64) -> (Vec<(u64, f64)>, f64, usize) {
+fn binomial_window(n: u64, p: f64, tolerance: f64) -> (Vec<(u64, f64)>, f64, usize) {
     if n == 0 || !(p > 0.0) {
         return (vec![(0, 1.0)], 0.0, 1);
     }
@@ -2899,7 +2910,7 @@ fn binomial_window(n: u64, p: f64) -> (Vec<(u64, f64)>, f64, usize) {
     let (mut k, mut pmf) = (mode, peak);
     while k < n {
         let ratio = (n - k) as f64 * p / ((k + 1) as f64 * q);
-        if ratio < 1.0 && pmf * ratio / (1.0 - ratio) <= f64::EPSILON {
+        if ratio < 1.0 && pmf * ratio / (1.0 - ratio) <= tolerance {
             tail += pmf * ratio / (1.0 - ratio);
             break;
         }
@@ -2911,7 +2922,7 @@ fn binomial_window(n: u64, p: f64) -> (Vec<(u64, f64)>, f64, usize) {
     let (mut k, mut pmf) = (mode, peak);
     while k > 0 {
         let ratio = k as f64 * q / ((n - k + 1) as f64 * p);
-        if ratio < 1.0 && pmf * ratio / (1.0 - ratio) <= f64::EPSILON {
+        if ratio < 1.0 && pmf * ratio / (1.0 - ratio) <= tolerance {
             tail += pmf * ratio / (1.0 - ratio);
             break;
         }
@@ -2926,10 +2937,10 @@ fn binomial_window(n: u64, p: f64) -> (Vec<(u64, f64)>, f64, usize) {
 }
 
 /// `binomial_window`, charged to `work`.
-fn removal_mixture(n: u64, p: f64, work: &mut dyn SolverWork) -> Result<(Vec<(u64, f64)>, f64)> {
+fn removal_mixture(n: u64, p: f64, tolerance: f64, work: &mut dyn SolverWork) -> Result<(Vec<(u64, f64)>, f64)> {
     let short = n.min(n.saturating_sub(((n + 1) as f64 * p.clamp(0.0, 1.0)).floor() as u64));
     work.charge(usize::try_from(short).unwrap_or(usize::MAX).saturating_add(1))?;
-    let (weights, tail, steps) = binomial_window(n, p);
+    let (weights, tail, steps) = binomial_window(n, p, tolerance);
     work.charge(steps)?;
     reserve_solver_items::<(u64, f64)>(work, weights.len())?;
     Ok((weights, tail))
