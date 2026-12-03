@@ -430,8 +430,8 @@ impl<'a> CommandClock<'a> {
     /// yet in the book (`reference_cycle` starts its cycle at the Post):
     /// (E[min(s_P, v); accepted], the last retained answer time of an
     /// accepted Post, the accepted share with no answer by then), from the
-    /// Post answer law, with `accepted` the share the venue accepts (the
-    /// lower end of the rejection support, `post_rejection_support`).
+    /// Post answer law, with `accepted` the share the venue accepts (one
+    /// less the upper end of the rejection support, `post_rejection_support`).
     /// Unknown without it.
     pub(super) fn post_delay(&self, v: f64, accepted: f64) -> Result<(f64, f64, f64)> {
         let law = self.law()?;

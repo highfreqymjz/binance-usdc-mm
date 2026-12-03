@@ -4102,8 +4102,9 @@ pub(crate) struct TruncationError {
 impl InventoryReview {
     /// The cycle of a quote of `lots` at `price` posted at this review's cut
     /// behind `ahead` lots, from `origin` lots of inventory (which sets the
-    /// margin of each added lot). Unknown without a point Post rejection
-    /// share, a point queue share, the Cancel answer law, or for a price
+    /// margin of each added lot), at the upper end of the Post rejection
+    /// support. Unknown when every Post may be rejected (support up to one),
+    /// without a point queue share, the Cancel answer law, or for a price
     /// behind its own touch (the published policy rests no order there).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_cycle(
@@ -4122,8 +4123,23 @@ impl InventoryReview {
         // One source for every command law (`fill::CommandClock`), the
         // same the live scan reads.
         let clock = super::fill::CommandClock::of(execution);
-        // ReferenceCycle publishes a single transition, reward and duration.
-        // The reference SMDP cannot rank this cycle on a rejection interval.
+        // The Post rejection share (`fill::post_rejection_support`): a point,
+        // or before the Post's first own answer its support [0, ρ̄] from the
+        // review's rows (#409 C8; [0, 1] once refuted). The cycle is valued
+        // at the support's upper end, the infimum over the support of every
+        // policy's value and of its advantage over Wait (final design §7,
+        // local partial identification). Proof: in this cycle a rejected
+        // Post ends at once with nothing filled, no capital and no seconds
+        // (its answer delay, like an accepted Post's, is outside the cycle:
+        // `truncated_cycle` (5)), back at the same no-order state, and costs
+        // its one request. Its mass is a self-loop of zero duration, so a
+        // policy that Posts here is, path by path, the same accepted cycles
+        // preceded by a Geometric number of rejections, mean ρ/(1 − ρ), each
+        // costing ν_r ≥ 0 (`OperatingConstraints::validate`) and nothing else.
+        // Every value of every policy (gain, relative and finite-horizon
+        // values) is then nonincreasing in each Post's ρ, and Wait does not
+        // depend on it: the worst case over the support is ρ̄ at once, for
+        // every quote, whatever the dependence between quotes.
         let rows = self.live_point_rows(work)?;
         work.charge(rows.len())?;
         let support = super::fill::post_rejection_support(
@@ -4132,10 +4148,7 @@ impl InventoryReview {
         if !(0.0 <= support.share.lower && support.share.lower <= support.share.upper && support.share.upper <= 1.0) {
             return Err("Unknown: the Post rejection support is not a share".into());
         }
-        if support.share.lower != support.share.upper {
-            return Err("Unknown: reference cycle requires bounded ranking for Post rejection support".into());
-        }
-        let accepted = 1.0 - support.share.lower;
+        let accepted = 1.0 - support.share.upper;
         // A new Post joins the back of its level: the lots ahead are the
         // others' displayed lots there, a point (final design §6); the
         // continuation's removal moves it up from there.
