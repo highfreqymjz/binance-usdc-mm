@@ -1518,7 +1518,7 @@ impl InventoryPolicy {
         start: Option<&WarmStart<'_>>,
         improve: bool,
     ) -> Result<(Self, InventoryValues, OpportunityLaw, ReferenceSolveReport, Vec<ReferenceChoice>)> {
-        use super::kernel::ReferenceCycle;
+        use super::kernel::{CycleAllocation, ReferenceCycle};
         use super::smdp::{ReviewLaw, SmdpFailure, Solution};
         remaining.validate()?;
         constraints.validate()?;
@@ -1554,30 +1554,103 @@ impl InventoryPolicy {
         let holding: Vec<f64> = waits.iter().map(|wait| wait.reward / wait.seconds).collect();
         let request_weight = constraints.resources[super::reward::REQUESTS];
         let capital_weight = constraints.resources[super::reward::CAPITAL_SECONDS];
-        // The law of a cycle from state `at`: the cycle's own reward, the
+        // The law of a cycle from state `at` under one allocation of its
+        // acceptance (`kernel::CycleAllocation`): the cycle's own reward, the
         // holding reward of each inventory it passes for the time it spends
-        // there, and the inventory it ends at. None when a fill would leave
-        // the lattice.
-        let cycle_law = |cycle: &ReferenceCycle, at: usize| -> Option<ReviewLaw> {
-            let mut reward = cycle.profit - request_weight * cycle.requests - capital_weight * cycle.capital_seconds;
-            reward += holding[at] * cycle.rejection_seconds;
-            let mut successors = Vec::with_capacity(cycle.reach.len() + 1);
+        // there (a rejected Post's wait at `at` included), and the inventory
+        // it ends at; with its expected requests. None when a fill would
+        // leave the lattice.
+        let cycle_law = |cycle: &ReferenceCycle, allocation: &CycleAllocation, at: usize| -> Option<(ReviewLaw, f64)> {
+            let law = cycle.law(allocation).ok()?;
+            let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
+            reward += holding[at] * law.rejected_seconds;
+            let mut successors = Vec::with_capacity(law.reach.len() + 1);
+            // The rejected mass ends back at `at`, with the unfilled.
             let (mut above, mut rested) = (1.0, 0.0);
-            for filled in 0..=cycle.reach.len() {
+            for filled in 0..=law.reach.len() {
                 let target = usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count)?;
-                let next = cycle.reach.get(filled).copied().unwrap_or(0.0);
+                let next = law.reach.get(filled).copied().unwrap_or(0.0);
                 if above - next > 0.0 {
                     successors.push((target, above - next));
                 }
                 above = next;
-                if let Some(&rest) = cycle.rest.get(filled) {
+                if let Some(&rest) = law.rest.get(filled) {
                     reward += holding[target] * (rest - rested);
                     rested = rest;
                 }
             }
-            let law = ReviewLaw { reward, seconds: cycle.seconds, successors };
-            law.validate(count).ok().map(|()| law)
+            let review = ReviewLaw { reward, seconds: law.seconds, successors };
+            review.validate(count).ok().map(|()| (review, law.requests))
         };
+        // The law of a cycle at `at` that is worst under `solution`'s values
+        // among the joint laws of its acceptance and its rows (final design
+        // §6/§7, local partial identification: inf over the support of the
+        // advantage, `ReferenceCycle::worst`). With the values fixed the
+        // comparison is linear in the allocation: each row's accepted law
+        // and a rejection are valued by (P g, R + P b − g τ) at `at`.
+        let worst_law = |cycle: &ReferenceCycle, at: usize, solution: &Solution, work: &mut dyn SolverWork|
+            -> Result<Option<(ReviewLaw, f64)>>
+        {
+            let rows = cycle.rows.len();
+            work.charge(rows.saturating_mul(cycle.rows.first().map_or(0, |row| row.reach.len()) + 4))?;
+            let mut accepted = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let mut unit = vec![0.0; rows];
+                unit[row] = 1.0;
+                let one = CycleAllocation { accepted: unit, rejected: 0.0, rejected_seconds: 0.0 };
+                let Some((law, _)) = cycle_law(cycle, &one, at) else { return Ok(None) };
+                accepted.push((law.expected_gain(solution), law.score(at, solution)));
+            }
+            let rejected = (solution.gain[at], solution.bias[at] - request_weight);
+            let per_second = holding[at] - capital_weight * cycle.rejection.margin - solution.gain[at];
+            let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
+            let tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
+            let allocation = cycle.worst(&accepted, rejected, per_second, tolerance, work)?;
+            Ok(cycle_law(cycle, &allocation, at))
+        };
+        // A fixed policy of cycles valued at its worst joint laws: the
+        // allocation of each state against the policy's own values, until
+        // no state's allocation lowers its (P g, R + P b − g τ) beyond the
+        // evaluation's errors (policy iteration of the minimizing side over
+        // its finitely many greedy allocations). `from` seeds the first
+        // allocation.
+        let robust = |cycles: &[Option<&ReferenceCycle>], from: &Solution, work: &mut dyn SolverWork|
+            -> std::result::Result<(Solution, Vec<Option<(ReviewLaw, f64)>>), SmdpFailure>
+        {
+            let mut solution = from.clone();
+            let mut laws: Vec<Option<(ReviewLaw, f64)>> = vec![None; count];
+            for round in 0..=count.saturating_add(2) {
+                let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
+                let gain_tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
+                let tolerance = solution.residual + solution.forward_error;
+                let mut changed = false;
+                for at in 0..count {
+                    let Some(cycle) = cycles[at] else { continue };
+                    let candidate = worst_law(cycle, at, &solution, work)?
+                        .ok_or_else(|| SmdpFailure::from(String::from("SMDP policy quote left the lattice")))?;
+                    let lower = match &laws[at] {
+                        None => true,
+                        Some((current, _)) => {
+                            let (gain, current_gain) = (candidate.0.expected_gain(&solution), current.expected_gain(&solution));
+                            gain < current_gain - gain_tolerance
+                                || (gain <= current_gain + gain_tolerance
+                                    && candidate.0.score(at, &solution) < current.score(at, &solution) - tolerance)
+                        }
+                    };
+                    if lower {
+                        laws[at] = Some(candidate);
+                        changed = true;
+                    }
+                }
+                if !changed && round > 0 {
+                    return Ok((solution, laws));
+                }
+                let chosen: Vec<&ReviewLaw> = (0..count).map(|at| laws[at].as_ref().map_or(&waits[at], |law| &law.0)).collect();
+                solution = super::smdp::evaluate(&chosen, anchor, work)?;
+            }
+            Err(SmdpFailure::from(String::from("Unknown: the worst joint laws of the reference policy did not settle")))
+        };
+        let wait_solution = super::smdp::evaluate(&waits.iter().collect::<Vec<_>>(), anchor, work)?;
         let geometry_of = |quote: &ReferenceQuote| QuoteGeometry { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots };
         let mut budget_stops: Vec<String> = Vec::new();
         let (mut scan_complete, mut refused, mut first_refusal) = (true, 0usize, None::<String>);
@@ -1588,7 +1661,13 @@ impl InventoryPolicy {
         // Per state: the published law (None: Wait), and the runner-up's
         // geometry and law at this cut when it was compared or valued.
         let mut published_laws: Vec<Option<ReviewLaw>> = vec![None; count];
-        let mut runner_laws: Vec<Option<(Option<QuoteGeometry>, ReviewLaw, bool)>> = vec![None; count];
+        let mut published_requests: Vec<f64> = vec![0.0; count];
+        // The runner-up of each state: its geometry, its cycle (None:
+        // Wait) and whether the published action led it on the gain; its law
+        // is the worst under the published policy's own values.
+        let mut runner_cycles: Vec<Option<(Option<QuoteGeometry>, Option<Arc<ReferenceCycle>>, bool)>> = vec![None; count];
+        // The values the published quotes are first allocated against.
+        let mut seed = wait_solution.clone();
         let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
         let mut materialization_by_budget = false;
         // The live decision's reads below its clock: the published queue
@@ -1644,16 +1723,13 @@ impl InventoryPolicy {
             }
             eprintln!("inventory SMDP scan: {} quote cycles, refused {refused} {first_refusal:?}, complete {scan_complete}, {} ms",
                 quotes.len(), started.elapsed().as_millis());
-            // `policy[at]` is None for Wait or the scanned quote.
-            let law_of = |at: usize, choice: Option<usize>| -> Result<ReviewLaw> {
-                match choice {
-                    None => Ok(waits[at].clone()),
-                    Some(k) => cycle_law(&quotes[k].0, at).ok_or_else(|| "SMDP policy quote left the lattice".into()),
-                }
-            };
-            let evaluate_policy = |policy: &[Option<usize>], work: &mut dyn SolverWork| -> std::result::Result<Solution, SmdpFailure> {
-                let chosen = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect::<Result<Vec<_>>>()?;
-                super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor, work)
+            // `policy[at]` is None for Wait or the scanned quote; a policy is
+            // valued at its worst joint laws (`robust`).
+            let evaluate_policy = |policy: &[Option<usize>], from: &Solution, work: &mut dyn SolverWork|
+                -> std::result::Result<(Solution, Vec<Option<(ReviewLaw, f64)>>), SmdpFailure>
+            {
+                let cycles: Vec<Option<&ReferenceCycle>> = policy.iter().map(|choice| choice.map(|k| &*quotes[k].0)).collect();
+                robust(&cycles, from, work)
             };
             // Improvement stops at the end of its stage, checked at every
             // state of a round: a round that cannot finish is dropped and
@@ -1682,7 +1758,7 @@ impl InventoryPolicy {
                     let Some(geometry) = start.policy[at] else { continue };
                     let Some(k) = quotes.iter().position(|(_, quote)| geometry_of(quote) == geometry) else { continue };
                     match legal_at(&mut legality, at, k, work) {
-                        Ok(true) if cycle_law(&quotes[k].0, at).is_some() => {
+                        Ok(true) if matches!(worst_law(&quotes[k].0, at, &wait_solution, work), Ok(Some(_))) => {
                             policy[at] = Some(k);
                             warm_started += 1;
                         }
@@ -1695,13 +1771,13 @@ impl InventoryPolicy {
                     }
                 }
             }
-            let mut solution = match evaluate_policy(&policy, work) {
-                Ok(solution) => solution,
+            let (mut solution, mut policy_laws) = match evaluate_policy(&policy, &wait_solution, work) {
+                Ok(evaluated) => evaluated,
                 // A source policy without an evaluation here starts at Wait.
                 Err(_) if warm_started > 0 => {
                     policy = vec![None; count];
                     warm_started = 0;
-                    evaluate_policy(&policy, work)?
+                    evaluate_policy(&policy, &wait_solution, work)?
                 }
                 Err(failure) => return Err(failure.into()),
             };
@@ -1739,18 +1815,24 @@ impl InventoryPolicy {
                         stopped = SolveStop::Resources { reason };
                         break 'improve;
                     }
-                    let incumbent = totals(&law_of(at, policy[at])?, at);
+                    let incumbent = totals(policy_laws[at].as_ref().map_or(&waits[at], |law| &law.0), at);
                     // Only the quotes legal at this inventory are its actions
                     // (§9: the legal domain, fills and command laws are
                     // checked per target state), each judged once.
                     let mut ranked: Vec<(Option<usize>, (f64, f64))> = vec![(None, totals(&waits[at], at))];
                     for k in 0..quotes.len() {
                         match legal_at(&mut legality, at, k, work) {
-                            Ok(true) => {
-                                if let Some(law) = cycle_law(&quotes[k].0, at) {
-                                    ranked.push((Some(k), totals(&law, at)));
+                            Ok(true) => match worst_law(&quotes[k].0, at, &solution, work) {
+                                Ok(Some((law, _))) => ranked.push((Some(k), totals(&law, at))),
+                                Ok(None) => {}
+                                Err(reason) if solver_resource_exhausted(&reason) => {
+                                    stopped = SolveStop::Resources { reason };
+                                    break 'improve;
                                 }
-                            }
+                                // A quote without a joint law here is not an
+                                // action of this state (`Unknown`), the others are.
+                                Err(_) => {}
+                            },
                             Ok(false) => {}
                             Err(reason) if solver_resource_exhausted(&reason) => {
                                 stopped = SolveStop::Resources { reason };
@@ -1785,10 +1867,11 @@ impl InventoryPolicy {
                 if next == policy {
                     break;
                 }
-                match evaluate_policy(&next, work) {
-                    Ok(evaluated) => {
+                match evaluate_policy(&next, &solution, work) {
+                    Ok((evaluated, laws)) => {
                         policy = next;
                         solution = evaluated;
+                        policy_laws = laws;
                         rounds += 1;
                     }
                     // The step has no evaluation: the last evaluated policy
@@ -1812,6 +1895,7 @@ impl InventoryPolicy {
                 budget_stops.push("policy improvement".into());
             }
             improved_gain = Some(solution.gain[anchor]);
+            seed = solution.clone();
             eprintln!("inventory SMDP: {rounds} rounds from {warm_started} warm-started states (stopped: {stopped:?}), {} closed classes, gain at 0 {:.6}/s, residual {:.3e}, gain residual {:.3e}, κ₁ {:.3e}, quotes {}, {} ms",
                 solution.anchors.len(), solution.gain[anchor], solution.residual, solution.gain_residual, solution.condition,
                 policy.iter().flatten().count(), started.elapsed().as_millis());
@@ -1830,13 +1914,24 @@ impl InventoryPolicy {
                 let Some(k) = policy[at] else { continue };
                 match own_cycle(&mut scan, &mut legal, self.states[at].lots, &geometry_of(&quotes[k].1), work) {
                     Ok(Some(quote)) => {
-                        let Some(law) = quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)) else {
-                            failed += 1;
-                            continue;
+                        let valued = match quote.cycle.as_ref() {
+                            Some(cycle) => worst_law(cycle, at, &solution, work),
+                            None => Ok(None),
                         };
+                        match valued {
+                            Ok(Some(_)) => {}
+                            Err(reason) if solver_resource_exhausted(&reason) => {
+                                first_failure.get_or_insert(reason);
+                                materialization_by_budget = true;
+                                break;
+                            }
+                            Ok(None) | Err(_) => {
+                                failed += 1;
+                                continue;
+                            }
+                        }
                         window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.window_seconds));
                         materialized += 1;
-                        published_laws[at] = Some(law);
                         self.states[at].reference_action = Some(quote);
                     }
                     Ok(None) => {
@@ -1859,15 +1954,15 @@ impl InventoryPolicy {
                     break;
                 }
                 // Only where the published action is the one compared.
-                if published_laws[at].is_none() != policy[at].is_none() {
+                if self.states[at].reference_action.is_none() != policy[at].is_none() {
                     continue;
                 }
                 let Some((choice, by_gain)) = runners[at] else { continue };
-                runner_laws[at] = match choice {
-                    None => Some((None, waits[at].clone(), by_gain)),
+                runner_cycles[at] = match choice {
+                    None => Some((None, None, by_gain)),
                     Some(k) => match own_cycle(&mut scan, &mut legal, self.states[at].lots, &geometry_of(&quotes[k].1), work) {
-                        Ok(quote) => quote.and_then(|quote| quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)))
-                            .map(|law| (Some(geometry_of(&quotes[k].1)), law, by_gain)),
+                        Ok(quote) => quote.and_then(|quote| quote.cycle.clone())
+                            .map(|cycle| (Some(geometry_of(&quotes[k].1)), Some(cycle), by_gain)),
                         Err(reason) if solver_resource_exhausted(&reason) => break,
                         Err(_) => None,
                     },
@@ -1888,14 +1983,18 @@ impl InventoryPolicy {
                 if let Some(geometry) = start.policy[at] {
                     warm_started += 1;
                     match own_cycle(&mut scan, &mut legal, lots, &geometry, work) {
-                        Ok(Some(quote)) => match quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)) {
-                            Some(law) => {
+                        Ok(Some(quote)) => match quote.cycle.as_ref().map(|cycle| worst_law(cycle, at, &wait_solution, work)) {
+                            Some(Err(reason)) if solver_resource_exhausted(&reason) => {
+                                first_failure.get_or_insert(reason);
+                                materialization_by_budget = true;
+                                break;
+                            }
+                            Some(Ok(Some(_))) => {
                                 window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.window_seconds));
                                 materialized += 1;
-                                published_laws[at] = Some(law);
                                 self.states[at].reference_action = Some(quote);
                             }
-                            None => {
+                            _ => {
                                 failed += 1;
                                 first_failure.get_or_insert_with(|| "a published quote's cycle leaves the lattice at its own inventory".into());
                             }
@@ -1916,15 +2015,15 @@ impl InventoryPolicy {
                     }
                 }
                 // The runner-up is valued where the published action stands.
-                if published_laws[at].is_some() != start.policy[at].is_some() {
+                if self.states[at].reference_action.is_some() != start.policy[at].is_some() {
                     continue;
                 }
                 let Some(runner) = &start.choices[at].runner_up else { continue };
-                runner_laws[at] = match runner.geometry {
-                    None => Some((None, waits[at].clone(), runner.by_gain)),
+                runner_cycles[at] = match runner.geometry {
+                    None => Some((None, None, runner.by_gain)),
                     Some(geometry) => match own_cycle(&mut scan, &mut legal, lots, &geometry, work) {
-                        Ok(quote) => quote.and_then(|quote| quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)))
-                            .map(|law| (Some(geometry), law, runner.by_gain)),
+                        Ok(quote) => quote.and_then(|quote| quote.cycle.clone())
+                            .map(|cycle| (Some(geometry), Some(cycle), runner.by_gain)),
                         Err(reason) if solver_resource_exhausted(&reason) => {
                             materialization_by_budget = true;
                             break;
@@ -1965,6 +2064,16 @@ impl InventoryPolicy {
             };
             (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
+        // The published quotes at their worst joint laws under the published
+        // policy's own values (`robust`), with their expected requests.
+        let joint = |policy: &Self, seed: &Solution, work: &mut dyn SolverWork| -> Result<(Vec<Option<ReviewLaw>>, Vec<f64>)> {
+            let cycles: Vec<Option<&ReferenceCycle>> = policy.states.iter()
+                .map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref())).collect();
+            let (_, laws) = robust(&cycles, seed, work)?;
+            let requests = laws.iter().map(|law| law.as_ref().map_or(0.0, |law| law.1)).collect();
+            Ok((laws.into_iter().map(|law| law.map(|law| law.0)).collect(), requests))
+        };
+        (published_laws, published_requests) = joint(&self, &seed, work)?;
         let (mut values, at_now, slope, mut reference, mut values_stopped) =
             evaluate(&self, &published_laws, plan.begin(stages[1])?, work)?;
         let mut advantage = advantages(&published_laws, &at_now, &slope);
@@ -1976,10 +2085,10 @@ impl InventoryPolicy {
             // runner-ups of Wait.
             for &at in &reverted {
                 self.states[at].reference_action = None;
-                published_laws[at] = None;
-                runner_laws[at] = None;
+                runner_cycles[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
+            (published_laws, published_requests) = joint(&self, &reference, work)?;
             let (again, at_now, slope, again_reference, again_stopped) =
                 evaluate(&self, &published_laws, plan.begin(stages[2])?, work)?;
             values = again;
@@ -1994,6 +2103,20 @@ impl InventoryPolicy {
         }
         if values_stopped.is_some() {
             budget_stops.push("calendar values".into());
+        }
+        // The runner-ups at their worst joint laws under the published
+        // policy's values.
+        let mut runner_laws: Vec<Option<(Option<QuoteGeometry>, ReviewLaw, bool)>> = Vec::with_capacity(count);
+        for (at, runner) in runner_cycles.into_iter().enumerate() {
+            runner_laws.push(match runner {
+                Some((geometry, None, by_gain)) => Some((geometry, waits[at].clone(), by_gain)),
+                Some((geometry, Some(cycle), by_gain)) => match worst_law(&cycle, at, &reference, work) {
+                    Ok(Some((law, _))) => Some((geometry, law, by_gain)),
+                    Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
+                    Ok(None) | Err(_) => None,
+                },
+                None => None,
+            });
         }
         // The published choices, their projection errors and orderings, all
         // under the published policy's own evaluation (totals in USDC).
@@ -2071,12 +2194,12 @@ impl InventoryPolicy {
             let mut class_advantages = Vec::new();
             for at in members {
                 seconds += shares[at] * published[at].seconds;
-                let (Some(law), Some(cycle)) = (&published_laws[at],
-                    self.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_ref())) else { continue };
+                let Some(law) = &published_laws[at] else { continue };
+                let cycle_requests = published_requests[at];
                 // The cycle's total against waiting through the same time.
                 let advantage = law.reward + law.expected_successor(&reference.bias) - reference.bias[at] - holding[at] * law.seconds;
-                requests += shares[at] * cycle.requests;
-                class_advantages.push((shares[at] * cycle.requests, advantage / cycle.requests));
+                requests += shares[at] * cycle_requests;
+                class_advantages.push((shares[at] * cycle_requests, advantage / cycle_requests));
             }
             if !(requests > 0.0 && seconds > 0.0) {
                 continue;

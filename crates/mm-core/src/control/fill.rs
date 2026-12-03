@@ -359,6 +359,22 @@ impl<'a> CommandClock<'a> {
         Ok(receipts)
     }
 
+    /// The clock of every definitive Post answer, accepted or rejected
+    /// (the own decision cohort's, else the order channel's measured round
+    /// trips, the structural proxy before own Posts), with the share of
+    /// Posts it leaves without a time. Each retained point is the empirical
+    /// CDF at a received time, so the mass between two points lies between
+    /// their times (`ConfirmationLatencyLaw`).
+    pub(super) fn post_answer_clock(&self) -> Result<(&'a [super::model::ConfirmationLatencyPoint], f64)> {
+        let law = self.law()?;
+        let points = if law.post_answers.is_empty() { &law.order_channel_answers } else { &law.post_answers };
+        let last = points.last().ok_or("Unknown: no clock of Post answers")?.point;
+        if !(0.0..=1.0).contains(&last) {
+            return Err("Unknown: the Post answer clock is not a share".into());
+        }
+        Ok((points, 1.0 - last))
+    }
+
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
         self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
     }
