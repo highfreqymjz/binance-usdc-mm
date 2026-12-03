@@ -1100,6 +1100,19 @@ impl LiveScan<'_> {
         self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
     }
 
+    /// Point P(an Amend is accepted and confirmed within `seconds`). Before
+    /// the first own Amend there is no sample of it: the confirmation law of
+    /// a Post, the other order-entry request on the same connection and
+    /// matching path, is read until one exists. Without that, a resting
+    /// order could never be moved (every Amend was Unknown for lack of the
+    /// evidence only an Amend produces), and no order is withdrawn for a
+    /// point advantage, so a quote stayed where it was first placed.
+    fn amend_confirmed(&self, seconds: f64) -> Result<Option<f64>> {
+        let latency = self.latency()?;
+        Ok(latency.confirmed_point(CommandOperation::Amend, seconds)
+            .or_else(|| latency.confirmed_point(CommandOperation::Post, seconds)))
+    }
+
     /// The point probability that an order of this life rests (and can
     /// fill) through a row ending `seconds` after the cut.
     fn alive(&self, life: Life, seconds: f64) -> Result<f64> {
@@ -1112,11 +1125,11 @@ impl LiveScan<'_> {
             // the same for every share below one, so the first attempt is
             // ranked as if it rests; from then on the share is the real one.
             Life::Posted => 1.0 - self.rejection.unwrap_or(0.0),
-            Life::Amended => point(self.latency()?.confirmed_point(CommandOperation::Amend, seconds))?,
+            Life::Amended => point(self.amend_confirmed(seconds)?)?,
             Life::AmendInFlight => {
-                let latency = self.latency()?;
-                (1.0 - point(latency.confirmed_point(CommandOperation::Amend, seconds))?
-                    - point(latency.terminated_point(seconds))?).max(0.0)
+                // No amendment has been terminated before the first one.
+                let terminated = self.latency()?.terminated_point(seconds).unwrap_or(0.0);
+                (1.0 - point(self.amend_confirmed(seconds)?)? - terminated).max(0.0)
             }
         }.clamp(0.0, 1.0))
     }
