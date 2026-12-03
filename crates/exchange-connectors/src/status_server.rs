@@ -202,6 +202,7 @@ pub(crate) fn publish(
                 model_fault: Some(reason.clone()),
                 model_unavailable: Some(reason),
                 model_outages: 0,
+                post_rejection_test: Default::default(),
                 market_degraded: None,
                 market_trades: None,
                 control_sha256: None,

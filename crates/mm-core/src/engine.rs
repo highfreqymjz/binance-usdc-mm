@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 167;
+pub const STATE_VERSION: u32 = 168;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1193,6 +1193,8 @@ pub struct State {
     pub replacement_market: Option<ReplacementMarket>,
     /// Durable count of available -> unavailable transitions in this WAL.
     pub model_outages: u64,
+    /// The test of the Post rejection bound on every real rejection (#407 K7).
+    pub post_rejection_test: crate::control::fill::PostRejectionTest,
     /// Clock the installed model's market state was formed at.
     #[serde(deserialize_with = "required_option")]
     pub model_since_ns: Option<u64>,
@@ -1731,6 +1733,25 @@ impl State {
     }
 
 
+    /// Test `PostRejectionBound::BookEventBeforeAnswer` on a real Post
+    /// rejection (`PostRejectionTest`): a public book event of the
+    /// instrument committed after the decision cut.
+    fn test_post_rejection(&mut self, command_id: u64, intent: &Intent) {
+        let test = &mut self.post_rejection_test;
+        let Some(cut_ns) = intent.decision_certificate.as_ref().map(|certificate| certificate.checked_ns) else {
+            test.untested += 1;
+            return;
+        };
+        let latest = ["public/depth", "public/aggTrade", "public/bookTicker"].into_iter()
+            .filter_map(|source| self.public_sources.get(source).map(|cursor| cursor.last_receive_ns))
+            .max().unwrap_or(0);
+        if latest > cut_ns {
+            test.consistent += 1;
+        } else if test.refuted.is_none() {
+            test.refuted = Some([command_id, cut_ns, self.clock_ns, latest]);
+        }
+    }
+
     fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
         if self.model.is_some() && self.market.is_some() && self.model_unavailable.is_none() {
             self.apply_inner(&Event::ModelUnavailable {
@@ -1779,6 +1800,7 @@ impl State {
             model_unavailable: None,
             replacement_market: None,
             model_outages: 0,
+            post_rejection_test: Default::default(),
             model_since_ns: None,
             carried_memory: None,
             public_trade_bridge: PublicTradeBridge {
@@ -8304,6 +8326,9 @@ impl State {
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
                 self.remove_pending_command(receipt.command_id);
+                if receipt.outcome == ReceiptOutcome::Rejected && matches!(intent.command.action, Action::Post { .. }) {
+                    self.test_post_rejection(receipt.command_id, &intent);
+                }
                 self.requests.budget.resolve(
                     &format!("core/{}", receipt.command_id),
                     intent
