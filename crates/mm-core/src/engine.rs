@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 156;
+pub const STATE_VERSION: u32 = 157;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2025,16 +2025,20 @@ impl State {
     /// neither widen nor use up the mandate. Before the first account
     /// reconciliation the ledger is empty and nothing is consumed.
     fn loss_wealth(&self, trading_wealth: i128) -> Result<i128> {
-        let opening_cash = if let Some(opening) = &self.operating_opening {
+        // The anchor is the opening cut's trading wealth: its cash plus its
+        // position at the Official Mark, so a cut with a position neither
+        // consumes nor widens the loss budget.
+        let opening_wealth = if let Some(opening) = &self.operating_opening {
             let (_, factor) = self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?;
+            let wealth = opening.trading_wealth_18()?;
             // Round the opening wealth upward, preserving a conservative loss bound.
-            opening.trading_cash_18.div_euclid(factor)
-                .checked_add(i128::from(opening.trading_cash_18.rem_euclid(factor) != 0))
+            wealth.div_euclid(factor)
+                .checked_add(i128::from(wealth.rem_euclid(factor) != 0))
                 .ok_or("authorization opening wealth overflow")?
         } else {
             0
         };
-        let trading_wealth = trading_wealth.checked_sub(opening_cash).ok_or("authorization wealth delta overflow")?;
+        let trading_wealth = trading_wealth.checked_sub(opening_wealth).ok_or("authorization wealth delta overflow")?;
         self.config
             .mandate
             .loss_reference_equity_product_atoms
@@ -5715,6 +5719,13 @@ impl State {
             || !snapshot.complete_cash
             || !report.issues.is_empty()
             || snapshot.position != self.ledger.position
+            // The closing cut waits for the disposal: before the disposal
+            // cutoff the period closes flat, so every exit fill, fee and
+            // Funding falls inside it. Only inventory still held at the
+            // cutoff is closed at the Official Mark (#408). The opening
+            // may carry a position.
+            || (!opening && snapshot.position != 0
+                && mandate.disposal_cutoff_ns.is_none_or(|cutoff| snapshot.started_ns < cutoff))
             || snapshot.orders.iter().any(|order| !order.terminal)
             || !self.execution_settled()
             || self.venue_sweep.open_algo_orders != Some(0)
@@ -5728,13 +5739,11 @@ impl State {
         // A cut with a position is valued at the Official Mark (§17
         // 信息与账务); a flat cut is the case without a position value.
         let Some(wealth) = self.marked_trading_wealth(snapshot.completed_ns) else { return };
-        let Some(opening_wealth) = wealth.trading_wealth_18() else { return };
+        let Some(cut_wealth) = wealth.trading_wealth_18() else { return };
         let Ok((ledger_cash_18, factor)) = self.ledger.exact_cash_ratio(snapshot.money_decimals) else { return };
-        let rounding = i128::try_from(self.ledger.trade_count()).ok();
         let (Some(venue_cash_18), Some(cash_tolerance_18)) = (
             snapshot.equivalent_cash.checked_mul(factor),
-            rounding.and_then(|trades| snapshot.equivalent_cash_tolerance.checked_add(trades))
-                .and_then(|atoms| atoms.checked_mul(factor)),
+            crate::recovery::equivalent_cash_allowance_18(self, factor, snapshot.equivalent_cash_tolerance),
         ) else { return };
         let boundary = Some(OperatingOpening {
             reconciliation_sha256: report.snapshot_hash.clone(),
@@ -5747,7 +5756,7 @@ impl State {
             wal_anchor: None,
         });
         if opening {
-            self.operating_ledger.start_observed_drawdown(opening_wealth);
+            self.operating_ledger.start_observed_drawdown(cut_wealth);
             self.operating_opening = boundary;
         } else {
             self.operating_ledger.closing = boundary;
@@ -9817,8 +9826,14 @@ impl Engine {
                 || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
         })
     }
+    /// The closing cut's checkpoint is written once the account health of
+    /// the cut's own account read has been applied, so the checkpoint
+    /// carries the venue equity item; a health read at or after the cut
+    /// that did not supply it leaves the item Unknown.
     fn operating_close_checkpoint_due(&self) -> bool {
         self.state.operating_ledger.closing.as_ref()
+            .filter(|close| close.venue.equity.is_some()
+                || self.state.health.as_ref().is_some_and(|health| health.observed_ns >= close.completed_ns))
             .and_then(|close| close.wal_anchor.as_ref())
             .is_some_and(|anchor| anchor.sequence >= self.since.0)
     }
