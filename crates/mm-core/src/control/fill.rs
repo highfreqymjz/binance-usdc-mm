@@ -116,6 +116,99 @@ pub(super) struct Standing {
     pub gone: f64,
 }
 
+/// The bound that sets the upper end of the rejection share of a new Post
+/// before the matured own Posts give its point (#407 K7, C8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostRejectionBound {
+    /// The venue's rule alone: a share in [0, 1].
+    VenueRule,
+    /// The venue rejects a post-only order only when the book has come to
+    /// cross its price before it arrives. A price that is passive at the
+    /// cut is crossed only after a public book event, so the share is at
+    /// most the probability that the Post is still unanswered when the
+    /// cut's row ends (its first public event, or the review horizon):
+    /// Σ_r π_r (1 − F(a_r)), a_r the lower end of row r's time support.
+    /// A structural hypothesis, not an observation of own commands, tested
+    /// on every real rejection (`PostRejectionTest`); refuted, it is not
+    /// used again.
+    BookEventBeforeAnswer,
+}
+
+/// The test of `PostRejectionBound::BookEventBeforeAnswer` on the real
+/// Post rejections (Core state, replayed from the WAL): each one should
+/// have a public book event of the instrument (depth, aggregate trade or
+/// book ticker) committed after its decision cut and before the rejection.
+/// Local receive order across connections is not venue order (final
+/// design §2), so an event received after the answer still counts: a
+/// rejection is a counterexample only when no book event at all was
+/// committed between its cut and its rejection. One counterexample
+/// refutes the hypothesis; the share's support is then [0, 1].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostRejectionTest {
+    /// Rejections with a book event between their cut and their answer.
+    pub consistent: u64,
+    /// Rejections without a decision cut (a protective or recovered
+    /// command): not tested.
+    pub untested: u64,
+    /// The first counterexample: (command id, decision cut, rejection
+    /// commit, latest book event receive time), ns.
+    pub refuted: Option<[u64; 4]>,
+}
+
+/// The rejection share of a Post sent at the cut (#407 K7, C8): the point
+/// of the matured own Posts, or the support every valuation takes at both
+/// ends when there is none (final design §6: no made-up point). The cycle
+/// kernel and the Live scan read it from here, one computation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostRejectionSupport {
+    pub share: Interval,
+    /// None for the point law; otherwise the bound of the upper end.
+    pub bound: Option<PostRejectionBound>,
+}
+
+/// The rejection share of a Post sent at the cut (`age` = 0) over the
+/// rows of the cut's review, each `(π_r, a_r)`: its probability and the
+/// lower end of its time support, seconds. The point law when the
+/// matured own Posts give one; otherwise [0, Σ_r π_r (1 − F(a_r))] under
+/// `BookEventBeforeAnswer` while `test` has not refuted it and the Post
+/// answer law has a point at every a_r; otherwise [0, 1].
+///
+/// Every row counts, the one without an event by the review horizon too
+/// (an event may still precede an answer later than the horizon). The
+/// row's event lies in its time support [a, b] and 1 − F is
+/// nonincreasing, so 1 − F(a) bounds the row from above whatever the law
+/// of the time inside it; the point time could understate the bound
+/// (1 − F convex). F counts only accepted confirmations, so a rejected
+/// Post reads as unanswered: never smaller than the true unanswered
+/// mass. A Post already in flight at the cut is not covered: its share
+/// is conditioned on its age.
+pub fn post_rejection_support(
+    execution: &ExecutionLaw, rows: impl IntoIterator<Item = (f64, f64)>, test: &PostRejectionTest,
+) -> PostRejectionSupport {
+    if let Some(share) = super::kernel::point_post_rejection(execution) {
+        return PostRejectionSupport { share: Interval { lower: share, upper: share }, bound: None };
+    }
+    let before_answer = execution.confirmation_latency.as_ref().filter(|_| test.refuted.is_none()).and_then(|law| {
+        rows.into_iter()
+            .map(|(probability, lower)| law.confirmed_point(CommandOperation::Post, lower)
+                .map(|answered| probability * (1.0 - answered)))
+            .sum::<Option<f64>>()
+    });
+    match before_answer {
+        Some(mass) if mass.is_finite() => PostRejectionSupport {
+            share: Interval { lower: 0.0, upper: mass.clamp(0.0, 1.0) },
+            bound: Some(PostRejectionBound::BookEventBeforeAnswer),
+        },
+        _ => PostRejectionSupport {
+            share: Interval { lower: 0.0, upper: 1.0 },
+            bound: Some(PostRejectionBound::VenueRule),
+        },
+    }
+}
+
 /// The point command laws of one execution law (final design §6): the Post
 /// rejection share and the time from a command's cut to the venue's answer,
 /// for each operation. The answer bounds the effect from above (the venue
