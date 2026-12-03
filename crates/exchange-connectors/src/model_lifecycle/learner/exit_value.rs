@@ -111,7 +111,7 @@ pub(super) fn rows(
                 return Ok(TerminalExitValuation::ConditionalBranches(vec![TerminalExitOutcome {
                     probability: Interval::point(1.0),
                     net_fill_lots: (0, 0),
-                    closing_mark_money_per_lot: opening_mark,
+                    closing_mark_money_per_lot: disposal.closing_mark(),
                     mark_change_money_per_lot: zero,
                     gross_trade_cash: zero,
                     fees: zero,
@@ -125,7 +125,7 @@ pub(super) fn rows(
                     remainder: TerminalRemainder::SettledFlat,
                 }]));
             }
-            let (valuation, at_bound) = disposal.row(lots, opening_mark, &horizon)?;
+            let (valuation, at_bound) = disposal.row(lots, &horizon)?;
             bounded += u64::from(at_bound);
             Ok(valuation)
         })();
@@ -604,6 +604,10 @@ pub(super) struct DisposalLaw {
     /// Official Mark).
     basis_money: f64,
     mid_money: f64,
+    /// The cut's Official Mark, money per lot: the point of the closing
+    /// Mark (no Official Mark drift; the authorized operating stress bounds
+    /// only the opening domain and the protective bound, not this point).
+    mark_money: f64,
     taker_rate: f64,
     sides: [Option<SideLaw>; 2],
     /// Margin of m lots, money, m = 0..=K.
@@ -709,9 +713,14 @@ impl DisposalLaw {
                 Some(coverage.ask_ceiling as f64 / units.tick as f64 - mid_ticks),
             ]);
         Ok(Self {
-            tick_money, basis_money: mid_money - mark_money, mid_money, taker_rate, sides, margin, variance,
+            tick_money, basis_money: mid_money - mark_money, mid_money, mark_money, taker_rate, sides, margin, variance,
             boundary_ticks, identity,
         })
+    }
+
+    /// The closing Mark of every branch: the cut's Official Mark point.
+    fn closing_mark(&self) -> Interval {
+        Interval::point(self.mark_money)
     }
 
     fn identity(&self) -> &str {
@@ -736,7 +745,8 @@ impl DisposalLaw {
     /// and swept there at the covered book's boundary price. Unknown only
     /// without depth evidence for the reducing side, or without the renewal
     /// law and its variance point for a remainder with positive mass.
-    fn row(&self, lots: i64, opening_mark: Interval, horizon: &DisposalHorizon) -> Result<(TerminalExitValuation, bool)> {
+    fn row(&self, lots: i64, horizon: &DisposalHorizon) -> Result<(TerminalExitValuation, bool)> {
+        let closing_mark = self.closing_mark();
         let k = usize::try_from(lots.unsigned_abs()).map_err(|_| "exit inventory overflow")?;
         let sign = lots.signum() as f64;
         let side = usize::from(lots < 0);
@@ -765,7 +775,7 @@ impl DisposalLaw {
             outcomes.push(TerminalExitOutcome {
                 probability: point(covered),
                 net_fill_lots: (-lots, -lots),
-                closing_mark_money_per_lot: opening_mark,
+                closing_mark_money_per_lot: closing_mark,
                 mark_change_money_per_lot: zero,
                 gross_trade_cash: point(cash),
                 fees: point(fees),
@@ -822,7 +832,7 @@ impl DisposalLaw {
             outcomes.push(TerminalExitOutcome {
                 probability: point(probability),
                 net_fill_lots: (filled, filled),
-                closing_mark_money_per_lot: opening_mark,
+                closing_mark_money_per_lot: closing_mark,
                 mark_change_money_per_lot: zero,
                 gross_trade_cash: point(cash),
                 fees: point(fees),
