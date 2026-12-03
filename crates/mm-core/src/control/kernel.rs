@@ -704,24 +704,25 @@ impl InventoryReview {
     /// failed law.
     ///
     /// With `calendar`, the law also carries the calendar the reference's
-    /// cycles are cut at (`CalendarRequest`): its nodes chosen here from the
-    /// truncation law itself. From the previous calendar's nodes (two cells
-    /// merged where together they moved no more than the target), or the
-    /// review's expected row time doubling to the horizon, every cell over
-    /// which some lot's law (filled,
-    /// ended by an own-side change, resting) moves by more than the
-    /// request's total variation is halved and the calendar solved again,
-    /// until no cell does, a cell is too narrow to halve in binary64 (a jump
-    /// of the time law, kept whole), or the next
-    /// solve does not fit: its memory (`calendar_solve_bytes`, admitted
-    /// before it runs) or its work and time (the last measured solve
-    /// scaled by the estimates' ratio). The last finished one is kept, its
-    /// cells' changes published (`QueueCalendar::cells`); a first calendar
-    /// that does not fit has its cells merged in pairs until it does. The nodes stop at the
-    /// first at which every cycle's running mass is at most that variation
-    /// too: its Keep phase by v less the flights' settling time
-    /// (`keep_tail_bound`) plus the Cancels never answered, which keep
-    /// their order running (`execution`'s Cancel answer law).
+    /// cycles are cut at (`CalendarRequest`), its nodes chosen here from the
+    /// truncation law itself. The first nodes are the previous calendar's,
+    /// then the review's expected row time doubling to the horizon (from it
+    /// without a previous one); they stop at the first node at which every
+    /// cycle's running mass is within the stop target
+    /// (`cycle_running_bound`: the Keep phase by v less the flights'
+    /// settling time, plus the Cancels never answered). Without a
+    /// refinement target that one solve is the calendar. With one, the
+    /// previous calendar's cells are first merged where together they moved
+    /// no more than it (when that calendar met its own), and every cell over
+    /// which some lot's law (filled, ended by an own-side change, resting)
+    /// moves by more is halved and the calendar solved again, until no cell
+    /// does, a cell is too narrow to halve in binary64 (a jump of the time
+    /// law, kept whole), or the next solve does not fit: its memory
+    /// (`calendar_solve_bytes`, admitted before it runs) or its work and
+    /// time (the last measured solve scaled by the estimates' ratio). The
+    /// last finished one is kept, its cells' changes published
+    /// (`QueueCalendar::cells`); a first calendar that does not fit has its
+    /// cells merged in pairs until it does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_service_law(
         &mut self, in_flight_seconds: f64, removal: &super::model::QueueRemovalLaw, own_lots: i64,
@@ -776,7 +777,8 @@ impl InventoryReview {
         self.solve_queue_continuation(&law, law.removal.position_limits, deadline, false, work)?;
         if let Some(request) = calendar {
             if !(request.horizon.is_finite() && request.horizon > 0.0)
-                || !(request.cell_target.is_finite() && request.cell_target > 0.0)
+                || !(request.stop_target.is_finite() && request.stop_target > 0.0)
+                || request.refine.is_some_and(|target| !(target.is_finite() && target > 0.0))
             {
                 return Err("invalid calendar request".into());
             }
@@ -821,17 +823,20 @@ impl InventoryReview {
             let mut irreducible: std::collections::HashSet<u64> = std::collections::HashSet::new();
             let mut nodes: Vec<f64> = Vec::new();
             if let Some(previous) = request.previous.and_then(|calendar| calendar.0.as_ref()) {
-                // Cells are merged only from a calendar that met its own
-                // target (its changes then bound the merged cells'); one that
-                // did not is renewed as it stands.
-                let met = request.previous.and_then(QueueCalendar::reached).is_some_and(|reached| reached <= previous.cell_target);
+                // Cells are merged only when refining, and only from a
+                // calendar that met its own refinement target (its changes
+                // then bound the merged cells'); otherwise it is renewed as
+                // it stands.
+                let met = request.refine.is_some() && request.previous.and_then(QueueCalendar::reached)
+                    .zip(previous.refine).is_some_and(|(reached, target)| reached <= target);
                 let changes = if met { previous.cells.get().map_or(&[][..], Vec::as_slice) } else { &[][..] };
+                let merge_target = request.refine.unwrap_or(0.0);
                 let mut held = 0.0_f64;
                 for (index, &v) in previous.seconds.iter().enumerate().filter(|&(_, &v)| v < request.horizon) {
                     let here = changes.get(index).copied().unwrap_or(f64::INFINITY);
                     let next = changes.get(index + 1).copied().unwrap_or(f64::INFINITY);
                     let jumps = previous.irreducible.get().is_some_and(|cells| cells.contains(&v.to_bits()));
-                    if held + here + next <= request.cell_target && !jumps {
+                    if held + here + next <= merge_target && !jumps {
                         held += here;
                         continue;
                     }
@@ -864,7 +869,7 @@ impl InventoryReview {
                 // (`cycle_running_bound`), and on the Keep phase itself by v,
                 // per side.
                 let running = self.cycle_running_bound(execution, in_flight_seconds, &nodes, work)?;
-                let stop = running.iter().position(|&left| left <= request.cell_target);
+                let stop = running.iter().position(|&left| left <= request.stop_target);
                 nodes.truncate(stop.map_or(nodes.len(), |at| at + 1));
                 let steps = self.step_pieces(&nodes, work)?;
                 work.charge(nodes.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
@@ -917,7 +922,7 @@ impl InventoryReview {
                 let running = running[..nodes.len()].to_vec();
                 let (pieces, resolution) = self.calendar_pieces(&nodes, work)?;
                 let attempt = std::sync::Arc::new(CalendarLaw {
-                    horizon: request.horizon, need: request.need, cell_target: request.cell_target,
+                    horizon: request.horizon, need: request.need, stop_target: request.stop_target, refine: request.refine,
                     reads: reads.clone(), solved_ranges: solved_ranges.clone(), seconds: nodes.clone(), pieces, resolution, keep_tails, running, cells: std::sync::OnceLock::new(),
                     irreducible: std::sync::OnceLock::new(), cost: std::sync::OnceLock::new(), solved: SolvedContinuation::default(),
                 });
@@ -939,8 +944,10 @@ impl InventoryReview {
                 measured = Some((before.saturating_sub(work.remaining()) as f64, estimate, started.elapsed()));
                 let _ = attempt.cost.set(measured.unwrap_or_default());
                 let cells = calendar_cell_changes(&solved, request.need, request.reads, work)?;
+                // Without a refinement target the one solve is the calendar.
                 let split: Vec<bool> = cells.iter().zip(&nodes)
-                    .map(|(&change, v)| change > request.cell_target && !irreducible.contains(&v.to_bits())).collect();
+                    .map(|(&change, v)| request.refine.is_some_and(|target| change > target) && !irreducible.contains(&v.to_bits()))
+                    .collect();
                 let _ = attempt.cells.set(cells.clone());
                 let _ = attempt.irreducible.set(irreducible.clone());
                 kept = Some(attempt);
@@ -975,11 +982,14 @@ impl InventoryReview {
             if let Some(kept) = kept {
                 law.calendar = QueueCalendar(Some(kept));
             }
+            if request.refine.is_none() && rounds == 1 && stopped == "every cell within the target" {
+                stopped = "its one solve (no refinement asked)";
+            }
             let solved_positions = law.calendar.solved_ranges()
                 .map(|ranges| ranges.iter().map(|&(first, last)| last - first + 1).sum::<i64>());
-            eprintln!("queue calendar: {} nodes to {:.3} s, nodes solved at positions ask {} bid {}, reached {:?} for the target {:.3e}, {rounds} solves, stopped by {stopped}",
+            eprintln!("queue calendar: {} nodes to {:.3} s, nodes solved at positions ask {} bid {}, reached {:?} for the refinement target {:.3e}, {rounds} solves, stopped by {stopped}",
                 law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0),
-                solved_positions[0], solved_positions[1], law.calendar.reached(), request.cell_target);
+                solved_positions[0], solved_positions[1], law.calendar.reached(), request.refine.unwrap_or(f64::NAN));
         }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
@@ -1339,7 +1349,8 @@ pub(super) struct CalendarLaw {
     /// total variation a cell may carry.
     horizon: f64,
     need: [i64; 2],
-    cell_target: f64,
+    stop_target: f64,
+    refine: Option<f64>,
     /// The nodes chosen (`InventoryReview::queue_service_law`).
     seconds: Vec<f64>,
     /// Per side, the positions the cycles read (`CalendarRequest::reads`),
@@ -1382,11 +1393,15 @@ pub(crate) struct CalendarRequest<'a> {
     /// The deepest queue position a reference cycle reads, per ask (0) and
     /// bid (1): the lots ahead at its Post plus its lots.
     pub need: [i64; 2],
-    /// The total variation a cell between adjacent nodes may carry: the
-    /// change over it of a lot's law (filled, ended by an improving or a
-    /// receding own-side change, resting), at any position read; and the
-    /// running mass the last node may leave.
-    pub cell_target: f64,
+    /// The running mass the last node may leave: the nodes stop at the
+    /// first whose `cycle_running_bound` is within it.
+    pub stop_target: f64,
+    /// The total variation a cell between adjacent nodes may carry (the
+    /// change over it of a lot's law: filled, ended by an improving or a
+    /// receding own-side change, resting, at any position read): the cells
+    /// above it are halved and the calendar solved again. None: one solve
+    /// on the first nodes, no halving and no merging.
+    pub refine: Option<f64>,
     /// The calendar of the reference this one renews, if any: its nodes,
     /// cells' changes and jumps start this choice, so successive choices
     /// move from one another instead of starting again.
@@ -1443,7 +1458,7 @@ impl QueueCalendar {
         match (self.0.as_ref(), request) {
             (None, None) => true,
             (Some(law), Some(request)) => law.horizon == request.horizon && law.need == request.need
-                && law.cell_target == request.cell_target && law.reads[0] == request.reads[0] && law.reads[1] == request.reads[1],
+                && law.stop_target == request.stop_target && law.refine == request.refine && law.reads[0] == request.reads[0] && law.reads[1] == request.reads[1],
             _ => false,
         }
     }
@@ -1474,7 +1489,7 @@ impl QueueCalendar {
     }
 
     /// Per cell between adjacent nodes (from 0), the largest change of a
-    /// lot's law over it (`CalendarRequest::cell_target`), as solved; empty
+    /// lot's law over it (`CalendarRequest::refine`), as solved; empty
     /// where no calendar solve finished.
     pub fn cells(&self) -> &[f64] {
         self.0.as_ref().and_then(|law| law.cells.get()).map_or(&[], Vec::as_slice)
@@ -1492,10 +1507,10 @@ impl QueueCalendar {
             .map(|(&change, _)| change).fold(0.0, f64::max))
     }
 
-    /// The total variation a cell was asked to carry
-    /// (`CalendarRequest::cell_target`); None without a calendar.
-    pub fn cell_target(&self) -> Option<f64> {
-        self.0.as_ref().map(|law| law.cell_target)
+    /// The request's stop and refinement targets (`CalendarRequest`); None
+    /// without a calendar.
+    pub fn targets(&self) -> Option<(f64, Option<f64>)> {
+        self.0.as_ref().map(|law| (law.stop_target, law.refine))
     }
 
     /// The calendar nodes, seconds after a quote's Post; empty without.
@@ -3866,10 +3881,14 @@ impl QueueServiceLaw {
     }
 
     /// Whether the calendar stopped short of its request: no calendar solve
-    /// finished, or the precision reached (`QueueCalendar::reached`, the
-    /// jumps left out) is above the cell target. False without a calendar.
+    /// finished, or, when refining, the precision reached
+    /// (`QueueCalendar::reached`, the jumps left out) is above the
+    /// refinement target. False without a calendar.
     pub fn calendar_ended_by_budget(&self) -> bool {
-        self.calendar.cell_target().is_some_and(|target| self.calendar.reached().is_none_or(|reached| reached > target))
+        self.calendar.targets().is_some_and(|(_, refine)| match self.calendar.reached() {
+            None => true,
+            Some(reached) => refine.is_some_and(|target| reached > target),
+        })
     }
 
     /// Whether the continuation held with the law ended where its time or
