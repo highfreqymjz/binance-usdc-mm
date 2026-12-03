@@ -691,7 +691,7 @@ fn reserve_candidate_batch(
 
 /// The others' displayed lots at a price: the covered level without the own
 /// confirmed quantity resting there. None where the depth is not covered.
-fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64) -> Option<i64> {
+pub(crate) fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64) -> Option<i64> {
     let price_atoms = price.checked_mul(inputs.tick_atoms)?;
     let level = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)?;
     let own: i64 = inputs.orders.iter().filter(|order| order.resting && order.side == side && order.price_ticks == price)

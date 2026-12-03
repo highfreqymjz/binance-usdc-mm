@@ -419,42 +419,19 @@ impl InventoryReview {
     /// mass, which the reading of that piece may misplace, is the node's
     /// resolution (the second vector, normalized; with the mass the
     /// quadratures left out, `InventoryReviewKernel::omitted`).
-    fn calendar_pieces(
-        &mut self, calendar: &[f64], deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
-    ) -> Result<(Vec<Vec<CalendarPiece>>, Vec<f64>, bool)> {
+    fn calendar_pieces(&mut self, calendar: &[f64], work: &mut dyn SolverWork) -> Result<(Vec<Vec<CalendarPiece>>, Vec<f64>)> {
         let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
         if !(total.is_finite() && total > 0.0) {
             return Err("Unknown: live review has no point probability mass".into());
         }
+        work.charge(calendar.len().saturating_mul(self.rows.len() + calendar.len()))?;
         let mut nodes = Vec::with_capacity(calendar.len());
-        let out_of_time = || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
         let mut resolution = vec![0.0_f64; calendar.len()];
-        // The nodes computed, their resolutions with the quadratures'
-        // omitted mass, and whether the deadline or the resources ended them.
-        let finish = |nodes: Vec<Vec<CalendarPiece>>, mut resolution: Vec<f64>, omitted: f64, ended: bool| {
-            resolution.truncate(nodes.len());
-            for value in &mut resolution {
-                *value += omitted;
-            }
-            (nodes, resolution, ended)
-        };
         for (g, &v) in calendar.iter().enumerate() {
-            if out_of_time() {
-                return Ok(finish(nodes, resolution, self.kernel.omitted / total, true));
-            }
-            match work.charge(self.rows.len() + calendar.len()) {
-                Ok(()) => {}
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) =>
-                    return Ok(finish(nodes, resolution, self.kernel.omitted / total, true)),
-                Err(reason) => return Err(reason),
-            }
             let cuts: Vec<f64> = std::iter::once(0.0).chain(calendar[..=g].iter().copied()).map(|node| v - node).collect();
             reserve_solver_items::<CalendarPiece>(work, self.rows.len().saturating_add(cuts.len().saturating_mul(16)))?;
             let mut pieces = Vec::new();
             for index in 0..self.rows.len() {
-                if out_of_time() {
-                    return Ok(finish(nodes, resolution, self.kernel.omitted / total, true));
-                }
                 let (event, support, whole) = (self.rows[index].event, self.rows[index].time_support_seconds, self.rows[index].point);
                 if event == EventTag::Horizon {
                     // Nothing by the review's horizon: one time, counted once v reaches it.
@@ -488,12 +465,7 @@ impl InventoryReview {
                 points.dedup();
                 // The row before v: its mass and first moment, to tell what
                 // the pieces taken so far leave of it.
-                let span = match self.row_piece(index, support.lower, end, work) {
-                    Ok(span) => span,
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) =>
-                        return Ok(finish(nodes, resolution, self.kernel.omitted / total, true)),
-                    Err(reason) => return Err(reason),
-                };
+                let span = self.row_piece(index, support.lower, end, work)?;
                 let (span_mass, span_moment) = (span.probability, span.probability * span.elapsed_seconds);
                 let floor = (f64::EPSILON * span_mass).max(f64::MIN_POSITIVE / f64::EPSILON);
                 let (mut taken, mut taken_moment) = (0.0_f64, 0.0_f64);
@@ -512,12 +484,7 @@ impl InventoryReview {
                         resolution[g] += floor / total;
                         break;
                     }
-                    let piece = match self.row_piece(index, pair[0], pair[1], work) {
-                        Ok(piece) => piece,
-                        Err(reason) if super::inventory::solver_resource_exhausted(&reason) =>
-                            return Ok(finish(nodes, resolution, self.kernel.omitted / total, true)),
-                        Err(reason) => return Err(reason),
-                    };
+                    let piece = self.row_piece(index, pair[0], pair[1], work)?;
                     if piece.probability > 0.0 {
                         taken += piece.probability;
                         taken_moment += piece.probability * piece.elapsed_seconds;
@@ -533,7 +500,10 @@ impl InventoryReview {
         }
         // Every row mass and piece is within what the quadratures left out.
         let omitted = self.kernel.omitted / total;
-        Ok(finish(nodes, resolution, omitted, false))
+        for value in &mut resolution {
+            *value += omitted;
+        }
+        Ok((nodes, resolution))
     }
 
     /// The command nodes of `rows` (those of `live_point_rows` or
@@ -732,26 +702,25 @@ impl InventoryReview {
     /// The continuation ends at `deadline` (the reference solve's stage for
     /// it) where it has reached: deeper positions are incomplete, never a
     /// failed law.
+    ///
+    /// With `calendar`, the law also carries the calendar the reference's
+    /// cycles are cut at (`CalendarRequest`): its nodes chosen here from the
+    /// truncation law itself. From the request's nodes, every cell between
+    /// adjacent nodes over which some lot's law (filled, ended by an
+    /// own-side change, resting) moves by more than the request's total
+    /// variation is halved and the calendar solved again, until no cell
+    /// does, a halving no longer moves a node (binary64), or a solve does
+    /// not finish within `deadline` or the work (the last finished one is
+    /// kept, its cells' changes published: `QueueCalendar::cells`). The
+    /// nodes stop at the first at which every cycle has ended but for ε:
+    /// its Keep phase by v less the flights' settling time
+    /// (`keep_tail_bound`) plus the Cancels never answered, which keep their
+    /// order running (`execution`'s Cancel answer law).
     #[allow(clippy::too_many_arguments)]
-    /// How many of `calendar_seconds` the finite horizon reads: up to the
-    /// first node at which every cycle's order has, but for ε, left its Keep
-    /// phase and had its Cancel answered (`keep_tail_bound` at v − the
-    /// longest flight). The queue service law solves these
-    /// (`queue_service_law`); the solve plan estimates them (#660 cold start).
-    pub(crate) fn calendar_read_nodes(
-        &mut self, in_flight_seconds: f64, calendar_seconds: &[f64], work: &mut dyn SolverWork,
-    ) -> Result<usize> {
-        let steps = self.step_pieces(calendar_seconds, work)?;
-        work.charge(calendar_seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
-        let stop = calendar_seconds.iter().position(|&v| [-1_i8, 1]
-            .iter().all(|&side| keep_tail_bound(&steps, side, v - in_flight_seconds) <= f64::EPSILON));
-        Ok(stop.map_or(calendar_seconds.len(), |at| at + 1))
-    }
-
     pub(crate) fn queue_service_law(
         &mut self, in_flight_seconds: f64, removal: &super::model::QueueRemovalLaw, own_lots: i64,
-        level_lots: [i64; 2], position_limits: [i64; 2], calendar_seconds: &[f64], deadline: Option<std::time::Instant>,
-        work: &mut dyn SolverWork,
+        level_lots: [i64; 2], position_limits: [i64; 2], calendar: Option<CalendarRequest<'_>>, execution: &ExecutionLaw,
+        deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
     ) -> Result<std::sync::Arc<QueueServiceLaw>> {
         let removal = QueueContinuationRemoval {
             // `per_lot_second` is by bid (0), ask (1).
@@ -762,7 +731,7 @@ impl InventoryReview {
             position_limits,
         };
         if let Some(law) = self.queue_law.as_ref().filter(|law| law.in_flight_seconds == in_flight_seconds
-            && law.removal == removal && law.calendar.requested() == calendar_seconds)
+            && law.removal == removal && law.calendar.answers(calendar.as_ref()))
         {
             return Ok(std::sync::Arc::clone(law));
         }
@@ -795,26 +764,81 @@ impl InventoryReview {
             continuation: SolvedContinuation::default(),
         };
         let mut law = law;
-        if !calendar_seconds.is_empty() {
-            // The nodes the finite horizon reads: up to the first at which
-            // every cycle's order has, but for ε, left its Keep phase and had
-            // its Cancel answered (`keep_tail_bound` at v − the longest
-            // flight); the cycles end there, the later nodes are not read
-            // (the finite horizon books what is left by the running mass).
-            // The queue stage's deadline or the solver's resources may end
-            // them earlier (`calendar_pieces`).
-            let nodes = &calendar_seconds[..self.calendar_read_nodes(in_flight_seconds, calendar_seconds, work)?];
-            let (pieces, resolution, ended_by_budget) = self.calendar_pieces(nodes, deadline, work)?;
-            law.calendar = QueueCalendar(Some(std::sync::Arc::new(CalendarLaw {
-                requested: calendar_seconds.to_vec(), seconds: nodes[..pieces.len()].to_vec(), pieces, resolution,
-                solved: SolvedContinuation::default(), ended_by_budget,
-            })));
-        }
         law.validate()?;
-        // The tables without the calendar's, to the displayed depth. The
-        // calendar's are solved for a cycle's own positions when it is read
-        // (`queue_continuation_calendar`).
+        // The tables without the calendar's, to the displayed depth.
         self.solve_queue_continuation(&law, law.removal.position_limits, deadline, false, work)?;
+        if let Some(request) = calendar {
+            if request.seconds.is_empty() || request.seconds.iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
+                || request.seconds.windows(2).any(|pair| pair[0] >= pair[1])
+                || !(request.cell_target.is_finite() && request.cell_target > 0.0)
+            {
+                return Err("invalid calendar request".into());
+            }
+            // The flights' settling time (every Cancel answer step and
+            // in-flight window past), and the Cancels never answered: their
+            // order rests on (`truncated_cycle`). Without the Cancel answer
+            // law no cycle has a value, nor an end.
+            let clock = super::fill::CommandClock::of(execution);
+            let (settling, unanswered) = match clock.in_flight_knots() {
+                Ok(knots) => match knots.last() {
+                    Some(&last) => (last.max(in_flight_seconds), clock.standing(super::fill::Life::Cancelling, 0.0, last)?.live),
+                    None => (in_flight_seconds, 0.0),
+                },
+                Err(_) => (in_flight_seconds, 1.0),
+            };
+            let mut nodes = request.seconds.to_vec();
+            let mut kept: Option<std::sync::Arc<CalendarLaw>> = None;
+            loop {
+                let steps = self.step_pieces(&nodes, work)?;
+                work.charge(nodes.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+                let stop = nodes.iter().position(|&v| [-1_i8, 1].iter()
+                    .all(|&side| keep_tail_bound(&steps, side, v - settling) + unanswered <= f64::EPSILON));
+                nodes.truncate(stop.map_or(nodes.len(), |at| at + 1));
+                let (pieces, resolution) = self.calendar_pieces(&nodes, work)?;
+                let attempt = std::sync::Arc::new(CalendarLaw {
+                    requested: request.seconds.to_vec(), need: request.need, cell_target: request.cell_target,
+                    seconds: nodes.clone(), pieces, resolution, cells: std::sync::OnceLock::new(),
+                    solved: SolvedContinuation::default(),
+                });
+                law.calendar = QueueCalendar(Some(std::sync::Arc::clone(&attempt)));
+                let solved = match self.solve_queue_continuation(&law, request.need, deadline, true, work) {
+                    Ok(solved) => solved,
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                    Err(reason) => return Err(reason),
+                };
+                if solved.ended_by_budget || !(0..2).all(|side| solved.sides[side].covers(request.need[side])) {
+                    break;
+                }
+                let cells = calendar_cell_changes(&solved, request.need, work)?;
+                let split: Vec<bool> = cells.iter().map(|&change| change > request.cell_target).collect();
+                let _ = attempt.cells.set(cells);
+                kept = Some(attempt);
+                if !split.contains(&true) {
+                    break;
+                }
+                // Halve each such cell (the first from 0).
+                let mut refined = Vec::with_capacity(nodes.len() * 2);
+                let mut below = 0.0_f64;
+                for (&v, &halve) in nodes.iter().zip(&split) {
+                    let middle = below + (v - below) / 2.0;
+                    if halve && middle > below && middle < v {
+                        refined.push(middle);
+                    }
+                    refined.push(v);
+                    below = v;
+                }
+                if refined.len() == nodes.len() {
+                    break;
+                }
+                reserve_solver_items::<f64>(work, refined.len())?;
+                nodes = refined;
+            }
+            // The last finished calendar; without one, the first attempt
+            // (its tables end where the budget did: Unknown past them).
+            if let Some(kept) = kept {
+                law.calendar = QueueCalendar(Some(kept));
+            }
+        }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
         Ok(law)
@@ -923,6 +947,56 @@ impl InventoryReview {
         let seconds: f64 = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
         (seconds.is_finite() && seconds > 0.0).then_some(seconds)
             .ok_or_else(|| "Unknown: the review has no positive expected row time".into())
+    }
+
+    /// The work `reference_cycle` charges for a quote of `lots` behind
+    /// `ahead` lots, with the Cancel flight of `in_flight_seconds` and the
+    /// calendar nodes `calendar` (those a queue service law chose:
+    /// `QueueCalendar::seconds`), as its own charges: the flight and front reads, the Post's touch
+    /// bounds (each a pass over the rows, the first cycle of a side),
+    /// and `truncated_cycle` (its double loop over nodes and cells, a
+    /// flight per distinct unsettled time since a change, the Keep reads
+    /// and the terminal flights). Not the calendar solve
+    /// (`queue_continuation_work`).
+    pub(crate) fn reference_cycle_work(
+        &self, execution: &ExecutionLaw, in_flight_seconds: f64, calendar: &[f64], lots: i64, ahead: i64,
+    ) -> Result<f64> {
+        let clock = super::fill::CommandClock::of(execution);
+        let knots = clock.in_flight_knots()?;
+        let search = (usize::BITS - clock.points().leading_zeros()) as usize + 1;
+        let windows = if in_flight_seconds > 0.0 {
+            2 + ARRIVAL_BOUNDARIES_NS.iter().filter(|&&ns| (ns as f64 / 1e9) < in_flight_seconds).count()
+        } else {
+            1
+        };
+        let count = usize::try_from(lots.max(0)).map_err(|_| "reference cycle quantity overflow")?;
+        let mut total = knots.len().saturating_mul(search * 3).saturating_add(count.saturating_mul(windows + 4)) as f64;
+        let months = calendar.len();
+        if months == 0 {
+            return Ok(total);
+        }
+        let rows = self.rows.len();
+        let posts = clock.post_answers()?.0.len();
+        total += ((posts + months) * rows * (2 * KRONROD_NODES.len())) as f64;
+        total += (months * (months + 1)) as f64 * ((count + 2) * (count + 2) * 4) as f64;
+        let flight_work = ((knots.len() + windows + 2) * 3 * ((count + 2) * 8 + search)) as f64;
+        let settled_at = knots.last().copied().unwrap_or(0.0).max(in_flight_seconds);
+        let nodes: Vec<f64> = std::iter::once(0.0).chain(calendar.iter().copied()).collect();
+        let mut unsettled: Vec<u64> = Vec::new();
+        let mut settled = 0_usize;
+        for g in 1..=months {
+            for h in 0..=g {
+                let theta = nodes[g] - nodes[h];
+                if theta > settled_at { settled += 1 } else { unsettled.push(theta.to_bits()) }
+            }
+        }
+        unsettled.sort_unstable();
+        unsettled.dedup();
+        total += (unsettled.len() + 1) as f64 * flight_work + (settled * (count + 2) * 16) as f64;
+        let answers = knots.len();
+        total += ((months + 1) * (count + 1) * (CALENDAR + 6) + months * (answers + 1) * (count + 1) * 4) as f64;
+        total += (ahead.max(0) as f64 + lots as f64) * 2.0;
+        Ok(total)
     }
 
     /// Rows of the review: the work of one Wait law, and of reading the
@@ -1084,29 +1158,87 @@ pub(super) struct CalendarPiece {
 pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 
 pub(super) struct CalendarLaw {
-    /// The nodes asked for, and those solved (a prefix of them, see
-    /// `InventoryReview::queue_service_law`).
+    /// The request (`CalendarRequest`): its first nodes, positions and the
+    /// total variation a cell may carry.
     requested: Vec<f64>,
+    need: [i64; 2],
+    cell_target: f64,
+    /// The nodes chosen (`InventoryReview::queue_service_law`).
     seconds: Vec<f64>,
     pieces: Vec<Vec<CalendarPiece>>,
     /// Per node, the mass its pieces may misplace (`calendar_pieces`).
     resolution: Vec<f64>,
-    /// The nodes stopped at the queue stage's time or the solver's
-    /// resources: `seconds` holds only the nodes computed before.
-    ended_by_budget: bool,
+    /// Per cell between adjacent nodes (from 0), the largest change of a
+    /// lot's law over it at the positions solved (`calendar_cell_changes`).
+    cells: std::sync::OnceLock<Vec<f64>>,
     /// The continuation with the calendar tables.
     solved: SolvedContinuation,
 }
 
+/// What the reference's cycles read of the calendar
+/// (`InventoryReview::queue_service_law`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CalendarRequest<'a> {
+    /// The first nodes, seconds after a Post, increasing; the last is the
+    /// horizon.
+    pub seconds: &'a [f64],
+    /// The deepest queue position a reference cycle reads, per ask (0) and
+    /// bid (1): the lots ahead at its Post plus its lots.
+    pub need: [i64; 2],
+    /// The total variation a cell between adjacent nodes may carry: the
+    /// change over it of a lot's law (filled, ended by an improving or a
+    /// receding own-side change, resting), at any position read.
+    pub cell_target: f64,
+}
+
+/// Per cell between adjacent calendar nodes of `solved` (from node 0, the
+/// start, where every lot rests), the largest total variation between a
+/// lot's law at its two nodes (filled, ended by an improving or a receding
+/// own-side change, resting: the middles, `calendar_lot`) over the
+/// positions 1..=`need` of each side.
+fn calendar_cell_changes(solved: &QueueContinuationLaw, need: [i64; 2], work: &mut dyn SolverWork) -> Result<Vec<f64>> {
+    let months = solved.calendar.len() - 1;
+    let positions: usize = need.iter().map(|&deepest| deepest.max(0) as usize).sum();
+    work.charge(positions.saturating_mul(months + 1).saturating_mul(CALENDAR + 8))?;
+    reserve_solver_items::<f64>(work, months)?;
+    let mut changes = vec![0.0_f64; months];
+    for (side, &deepest) in solved.sides.iter().zip(&need) {
+        for x in 1..=deepest {
+            let mut below = [0.0_f64; 3];
+            for (cell, change) in changes.iter_mut().enumerate() {
+                let (lot, _) = calendar_lot(&side.calendar_bracket(cell + 1, x)?);
+                let here = [lot.fill, lot.improve, lot.recede];
+                let moved: f64 = here.iter().zip(&below).map(|(a, b)| (a - b).abs()).sum::<f64>()
+                    + (here.iter().sum::<f64>() - below.iter().sum::<f64>()).abs();
+                *change = change.max(moved / 2.0);
+                below = here;
+            }
+        }
+    }
+    Ok(changes)
+}
+
 impl QueueCalendar {
+    /// Whether this calendar was built for `request` (none for none).
+    fn answers(&self, request: Option<&CalendarRequest<'_>>) -> bool {
+        match (self.0.as_ref(), request) {
+            (None, None) => true,
+            (Some(law), Some(request)) => law.requested == request.seconds && law.need == request.need
+                && law.cell_target == request.cell_target,
+            _ => false,
+        }
+    }
+
+    /// Per cell between adjacent nodes (from 0), the largest change of a
+    /// lot's law over it (`CalendarRequest::cell_target`), as solved; empty
+    /// where no calendar solve finished.
+    pub fn cells(&self) -> &[f64] {
+        self.0.as_ref().and_then(|law| law.cells.get()).map_or(&[], Vec::as_slice)
+    }
+
     /// The calendar nodes, seconds after a quote's Post; empty without.
     pub fn seconds(&self) -> &[f64] {
         self.0.as_ref().map_or(&[], |law| law.seconds.as_slice())
-    }
-
-    /// The calendar nodes asked for (`seconds` is the prefix solved).
-    pub fn requested(&self) -> &[f64] {
-        self.0.as_ref().map_or(&[], |law| law.requested.as_slice())
     }
 
     pub(super) fn resolution(&self) -> &[f64] {
@@ -3368,10 +3500,16 @@ impl QueueServiceLaw {
         }).fold(1.0, f64::min))
     }
 
-    /// Whether the calendar nodes ended where the queue stage's time or the
-    /// solver's resources did (`InventoryReview::calendar_pieces`).
+    /// Whether the calendar was left short of its request: no calendar solve
+    /// finished within the queue stage's time or the solver's resources, or
+    /// the refinement stopped with a cell above the requested change
+    /// (`InventoryReview::queue_service_law`). Its errors are published
+    /// either way; a reference that waits everywhere on it is not evidence.
     pub fn calendar_ended_by_budget(&self) -> bool {
-        self.calendar.0.as_ref().is_some_and(|calendar| calendar.ended_by_budget)
+        self.calendar.0.as_ref().is_some_and(|calendar| match calendar.cells.get() {
+            None => true,
+            Some(cells) => cells.iter().any(|&change| change > calendar.cell_target),
+        })
     }
 
     /// Whether the continuation held with the law ended where its time or
@@ -3797,7 +3935,9 @@ fn truncated_cycle(
         return Ok(Vec::new());
     }
     let count = usize::try_from(lots).map_err(|_| "reference cycle quantity overflow")?;
-    work.charge(months.saturating_mul(months).saturating_mul(count + 2).saturating_mul(4))?;
+    // Per node g, each cell h ≤ g booked twice (right and left end), each
+    // change of each lot j over the flight's fills i ≤ L − j.
+    work.charge(months.saturating_mul(months + 1).saturating_mul((count + 2).saturating_mul(count + 2)).saturating_mul(4))?;
     reserve_solver_items::<f64>(work, (months + 1).saturating_mul(count + 1).saturating_mul(8))?;
     let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
     let knots = clock.in_flight_knots()?;
@@ -3922,13 +4062,43 @@ fn truncated_cycle(
     let search = (usize::BITS - clock.points().leading_zeros()) as usize + 1;
     let flight_work = (knots.len() + windows.len() + 2).saturating_mul(3)
         .saturating_mul((count + 2).saturating_mul(8).saturating_add(search));
+    // Past every answer step and in-flight window (θ_s) a flight differs
+    // only in the never-answered share's holding, which grows by
+    // never · K(last window) per second: derived from the flight at θ_s.
+    let settled_at = knots.last().copied().unwrap_or(0.0).max(windows[last]);
     let mut flight_at = |theta: f64, work: &mut dyn SolverWork| -> Result<std::rc::Rc<Flight>> {
         if let Some(found) = flights.get(&theta.to_bits()) {
             return Ok(std::rc::Rc::clone(found));
         }
-        work.charge(flight_work)?;
-        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(9))?;
-        let made = std::rc::Rc::new(flight(theta)?);
+        let made = if theta > settled_at {
+            let base = match flights.get(&settled_at.to_bits()) {
+                Some(found) => std::rc::Rc::clone(found),
+                None => {
+                    work.charge(flight_work)?;
+                    reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
+                    let made = std::rc::Rc::new(flight(settled_at)?);
+                    flights.insert(settled_at.to_bits(), std::rc::Rc::clone(&made));
+                    made
+                }
+            };
+            work.charge((count + 2).saturating_mul(16))?;
+            reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
+            let mut occupied = base.occupied.clone();
+            for (i, held) in occupied.iter_mut().enumerate().take(count + 1) {
+                *held += base.alive * (theta - settled_at) * window3(i, f64::INFINITY)?.0;
+            }
+            Flight {
+                answered: base.answered.clone(), answered_mark: base.answered_mark.clone(),
+                open: base.open.clone(), open_mark: base.open_mark.clone(), occupied, alive: base.alive,
+                later: base.later.clone(), later_mark: base.later_mark.clone(), remaining: base.remaining.clone(),
+                answered_abs: base.answered_abs.clone(), open_abs: base.open_abs.clone(), later_abs: base.later_abs.clone(),
+            }
+        } else {
+            work.charge(flight_work)?;
+            reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
+            flight(theta)?
+        };
+        let made = std::rc::Rc::new(made);
         flights.insert(theta.to_bits(), std::rc::Rc::clone(&made));
         Ok(made)
     };
