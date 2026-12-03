@@ -9225,12 +9225,12 @@ impl Replay {
         ))
     }
 }
-/// A second copy of the Core state that follows the committed chain at its
-/// own cut, for a consumer off the event thread. It advances by exactly the
-/// next record, either a committed event handed over in memory or the
-/// durable WAL, through the same application as a restart's replay, so its
-/// state at a cut is the writer's state there and no record is applied
-/// twice or skipped.
+/// The Core state at its own cut of the committed chain, for a consumer off
+/// the event thread. It advances by exactly the next record: it takes the
+/// writer's state after that record when the writer hands it over, or
+/// applies the record from the durable WAL the way a restart's replay does,
+/// so its state at a cut is the writer's state there and no record is
+/// taken twice or skipped.
 pub struct Follower {
     replay: Replay,
     cut: (u64, [u8; 32]),
@@ -9250,30 +9250,27 @@ impl Follower {
     pub fn state(&self) -> Result<&Arc<State>> {
         self.replay.state.as_ref().ok_or_else(|| "follower holds no Core state".into())
     }
-    /// Apply the committed record `sequence`, whose frame hash is `hash`, if
-    /// it is the next one, and show the visitor the states around it.
-    /// Returns whether it was: an earlier record is already applied and a
-    /// later one waits for those between (`read_through`). A refusal leaves
-    /// the follower unusable.
-    pub fn apply<F>(&mut self, sequence: u64, hash: [u8; 32], event: &Event, visit: F) -> Result<bool>
-    where
-        F: FnOnce(&Arc<State>, &Arc<State>) -> Result<()>,
-    {
+    /// Take the writer's own state after the committed record `sequence`,
+    /// whose frame hash is `hash`, if that record is the next one, and
+    /// return the state before it. None: an earlier record is already
+    /// applied, and a later one waits for those between (`read_through`).
+    /// Nothing is applied a second time and no state is copied; the
+    /// follower shares the writer's state until either moves on.
+    pub fn adopt(&mut self, sequence: u64, hash: [u8; 32], after: Arc<State>) -> Option<Arc<State>> {
         if Some(sequence) != self.cut.0.checked_add(1) {
-            return Ok(false);
+            return None;
         }
-        let record = crate::journal::Record {
-            sequence,
-            previous_hash: self.cut.1,
-            payload: serde_json::Value::Null,
-            frame_hash: hash,
-        };
-        self.replay.validate_next(&record)?;
-        let before = Arc::clone(self.state()?);
-        self.replay.apply_decoded(&record, event, Some(&before))?;
+        let replay = &mut self.replay;
+        if replay.recent_cuts.len() == Engine::APPENDED_CUTS {
+            replay.recent_cuts.pop_front();
+        }
+        replay.recent_cuts.push_back((sequence, after.sequence, hash));
+        replay.expected = sequence + 1;
+        replay.replayed += 1;
+        // The writer appended this record to the follower's own cut.
+        replay.linked = true;
         self.cut = (sequence, hash);
-        visit(&before, self.state()?)?;
-        Ok(true)
+        replay.state.replace(after)
     }
     /// Apply the durable records after `cut` through `through` from the WAL
     /// at `path`, visiting each. The follower stands at the last record it
@@ -9530,7 +9527,9 @@ impl Engine {
     }
     /// These checkpoints must proceed even while routine maintenance holds its slot.
     pub fn checkpoint_requires_priority(&self) -> bool {
-        self.operating_close_checkpoint_due() || self.journal.risk_headroom_exhausted()
+        // From the point where consumers' claims on old segments yield: the
+        // checkpoint that reclaims them does not wait for a maintenance slot.
+        self.operating_close_checkpoint_due() || self.wal_reserve_at_stake()
     }
     /// The single writer's part of starting a checkpoint: every accepted
     /// record is made durable and the state at the chain head is shared.

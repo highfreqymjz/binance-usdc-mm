@@ -2,20 +2,22 @@
 //!
 //! - The event thread hands every record the Core accepts, once and in WAL
 //!   order, to the observation thread through `Engine::set_observer`: the
-//!   committed event with its chain position, moved into a bounded queue.
-//!   The commit path does nothing else for learning and never waits. When
-//!   the queue is full the record is not queued and nothing is lost: it is
-//!   in the WAL, and the observation thread reads it there.
-//! - The observation thread owns the statistics and a `Follower`, its own
-//!   copy of the Core state at the cut it has observed. It applies exactly
-//!   the next record, from the queue or from the durable WAL, through the
-//!   application a restart replays with, and observes the same (before,
-//!   event, after) triple the commit path produced. It publishes the
-//!   adaptive law, starts the fits and solves, and copies the statistics
-//!   for a checkpoint when its cut is that checkpoint's cut. One solve runs
-//!   at a time, started from the latest observed cut: a solve request is
-//!   never queued behind one, and a checkpoint request replaces an older
-//!   one still waiting.
+//!   committed event with its chain position and the state it produced
+//!   (the `Arc` the engine holds, not a copy). The commit path does nothing
+//!   else for learning and never waits. The queue holds no more records
+//!   than have ever been committed ahead of the durable head: those are the
+//!   only ones the WAL cannot give. Beyond that the record is not queued
+//!   and nothing is lost: the observation thread reads it from the WAL.
+//! - The observation thread owns the statistics and a `Follower`, the Core
+//!   state at the cut it has observed. It takes exactly the next record:
+//!   from the queue, adopting the writer's own state after it, or from the
+//!   durable WAL, applying it the way a restart replays. Either way it
+//!   observes the (before, event, after) triple the commit path produced.
+//!   It publishes the adaptive law, starts the fits and solves, and copies
+//!   the statistics for a checkpoint when its cut is that checkpoint's cut.
+//!   One solve runs at a time, started from the latest observed cut: a
+//!   solve request is never queued behind one, and a checkpoint request
+//!   replaces an older one still waiting.
 //! - The learning thread runs the public warmup fit and the control solve
 //!   (market law, continuation, inventory reference) over immutable
 //!   snapshots: a Core state `Arc` and a copy of the statistics at its cut.
@@ -64,33 +66,26 @@ pub struct LearningCost {
     /// Committed records not yet observed, and the Core clock at the head
     /// minus the Core clock at the observed cut: no unobserved record is
     /// older than that. The largest of each in this run.
-    #[serde(default)]
     pub backlog_records: u64,
-    #[serde(default)]
     pub backlog_lag_ns: u64,
-    #[serde(default)]
     pub backlog_maximum_records: u64,
-    #[serde(default)]
     pub backlog_maximum_lag_ns: u64,
-    /// Times the queue was full and observation continued from the WAL.
-    #[serde(default)]
+    /// Times the queue was full and observation continued from the WAL,
+    /// and the most records the queue holds: the most ever committed ahead
+    /// of the durable head.
     pub queue_overflows: u64,
+    pub queue_capacity: u64,
     pub observed_records: u64,
     pub observe_total_ns: u64,
     pub observe_maximum_ns: u64,
     /// Copying the statistics for the last solve or checkpoint.
     pub last_snapshot_ns: Option<u64>,
     pub maximum_snapshot_ns: u64,
-    #[serde(default)]
     pub snapshots: u64,
-    #[serde(default)]
     pub snapshot_total_ns: u64,
     /// Encoding the public learner's operator status.
-    #[serde(default)]
     pub status_encodings: u64,
-    #[serde(default)]
     pub status_encode_total_ns: u64,
-    #[serde(default)]
     pub status_encode_maximum_ns: u64,
     /// Wall time of the last background solve.
     pub last_solve_ns: Option<u64>,
@@ -142,8 +137,15 @@ impl LearningCheckpoint {
     /// learning status.
     pub(crate) fn write(self) {
         let Self { cut, statistics, flow } = self;
-        // A dropped request was replaced by a later checkpoint's.
+        // A dropped request was replaced by a later checkpoint's, or the
+        // host is gone.
         let Ok(copied) = statistics.recv() else { return };
+        // One writer at a time, and never an older cut over a newer one:
+        // the files have one temporary name and one final name.
+        let _writing = Flow::slot(&flow.writing);
+        if cut <= flow.written.load(Ordering::Acquire) {
+            return;
+        }
         let written = copied.and_then(|copied| {
             let Some(SavedAtCut { directory, identity, saved }) = copied else { return Ok(false) };
             super::evidence_checkpoint::publish_state(&directory, CHECKPOINT, &identity, &saved)?;
@@ -152,13 +154,13 @@ impl LearningCheckpoint {
         });
         let refusal = match written {
             Ok(true) => {
-                flow.written.fetch_max(cut, Ordering::AcqRel);
+                flow.written.store(cut, Ordering::Release);
                 None
             }
             Ok(false) => return,
             Err(reason) => Some(format!("statistics checkpoint at WAL record {cut}: {reason}")),
         };
-        *flow.checkpoint_refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = refusal;
+        *Flow::slot(&flow.checkpoint_refusal) = refusal;
     }
 }
 
@@ -264,11 +266,13 @@ impl Learning {
     }
 }
 
-/// A committed record as the commit path hands it over.
+/// A committed record as the commit path hands it over: the event and the
+/// writer's state after it.
 struct Record {
     sequence: u64,
     hash: [u8; 32],
     event: Event,
+    after: Arc<State>,
 }
 
 /// What reaches the observation thread besides records.
@@ -294,12 +298,19 @@ struct Flow {
     /// The last record observed and the Core clock there.
     cut: AtomicU64,
     cut_clock_ns: AtomicU64,
-    /// The queue was full and the commit path stopped queuing; the
-    /// observation thread, having emptied it and read the WAL, asks for
-    /// records again.
+    /// Records the observation thread has taken off the queue.
+    dequeued: AtomicU64,
+    /// Whether the commit path is queuing, and the most it queues. A full
+    /// queue stops it; the observation thread, having emptied the queue and
+    /// read the WAL, asks for records again.
+    queuing: AtomicBool,
+    capacity: AtomicU64,
     resume: AtomicBool,
     overflows: AtomicU64,
     stopped: AtomicBool,
+    /// Statistics stopped, were formed again or could not be: for the run
+    /// log, until the lifecycle takes it.
+    alarm: Mutex<Option<String>>,
     /// A fitted law, a started fit or statistics formed again are state the
     /// next restart must not lose or repeat from an earlier window.
     checkpoint_requested: AtomicBool,
@@ -310,6 +321,7 @@ struct Flow {
     /// The cut of the last statistics checkpoint written, and why the
     /// latest one was not.
     written: AtomicU64,
+    writing: Mutex<()>,
     checkpoint_refusal: Mutex<Option<String>>,
     /// Statistics are being formed again and need a durable Core cut to
     /// form them through; the event thread answers with its durable head.
@@ -328,12 +340,30 @@ impl Flow {
     fn slot<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// No statistics will be copied for the waiting checkpoint request: its
+    /// checkpoint thread stops waiting.
+    fn drop_checkpoint_request(&self) {
+        let mut waiting = Self::slot(&self.checkpoint);
+        self.checkpoint_at.store(u64::MAX, Ordering::Release);
+        *waiting = None;
+    }
+
+    fn alarm(&self, detail: String) {
+        *Self::slot(&self.alarm) = Some(detail);
+    }
 }
 
-/// The commit path's whole part in learning: move the committed event into
-/// the observation thread's queue if it has room.
+/// The commit path's whole part in learning: hand the committed event and
+/// the state after it to the observation thread if its queue has room.
 struct Observer {
-    records: mpsc::SyncSender<Record>,
+    records: mpsc::Sender<Record>,
+    /// Records queued so far.
+    queued: u64,
+    /// The most records committed ahead of the durable head so far: what
+    /// the queue must hold for the observation thread to stay at the head,
+    /// since the WAL gives every older record.
+    capacity: u64,
     /// False from a full queue until the observation thread asks again.
     queuing: bool,
     flow: Arc<Flow>,
@@ -342,20 +372,29 @@ struct Observer {
 impl mm_core::engine::CommitObserver for Observer {
     fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], event: Event, after: &Arc<State>) {
         let flow = &self.flow;
+        let ahead = sequence.saturating_sub(flow.durable.load(Ordering::Acquire));
+        if ahead > self.capacity {
+            self.capacity = ahead;
+            flow.capacity.store(ahead, Ordering::Relaxed);
+        }
         if !self.queuing && flow.resume.swap(false, Ordering::AcqRel) {
             self.queuing = true;
+            flow.queuing.store(true, Ordering::Relaxed);
         }
         if self.queuing {
-            match self.records.try_send(Record { sequence, hash: chain_hash, event }) {
-                Ok(()) => {}
+            if self.queued - flow.dequeued.load(Ordering::Acquire) < self.capacity {
+                let record = Record { sequence, hash: chain_hash, event, after: Arc::clone(after) };
+                if self.records.send(record).is_err() {
+                    flow.stopped.store(true, Ordering::Release);
+                }
+                self.queued += 1;
+            } else {
                 // Not queued and not lost: the record is in the WAL, where
                 // the observation thread reads it and those after it.
-                Err(mpsc::TrySendError::Full(_)) => {
-                    self.queuing = false;
-                    flow.resume.store(false, Ordering::Release);
-                    flow.overflows.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => flow.stopped.store(true, Ordering::Release),
+                self.queuing = false;
+                flow.queuing.store(false, Ordering::Relaxed);
+                flow.resume.store(false, Ordering::Release);
+                flow.overflows.fetch_add(1, Ordering::Relaxed);
             }
         }
         flow.head_clock_ns.store(after.clock_ns, Ordering::Relaxed);
@@ -636,6 +675,29 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
     }
 }
 
+/// Form the statistics through the durable Core cut `cut`: from what is on
+/// disk (`restore`), or, when nothing there can be continued or rebuilt,
+/// empty at `cut` with the loss reported. `state` gives the Core state at
+/// `cut` for that case. The one way statistics are formed, at a start and
+/// after an observation failure. Returns them, how they were formed, and
+/// the Core state at `cut` when `restore` replayed to it.
+fn form(
+    config: &Arc<ConfigFile>, cut: (u64, [u8; 32]), state: impl FnOnce() -> Result<Arc<State>>,
+) -> Result<(Learning, Formed, Arc<State>)> {
+    match restore(config, cut) {
+        Ok((learning, formed, state)) => Ok((learning, formed, Arc::new(state))),
+        // Statistics that cannot be formed from history start at the cut;
+        // the Trader still recovers, reconciles and protects.
+        Err(reason) => {
+            let state = state()?;
+            let mut fresh = start_at(config, cut, &state)?;
+            fresh.control.begin_without_history(&reason);
+            let note = format!("{reason}; statistics start at WAL record {}", cut.0);
+            Ok((fresh, Formed::lost(note, reason), state))
+        }
+    }
+}
+
 enum Job {
     /// A warmup fit of learning generation `.0`.
     Fit(u64, FitJob),
@@ -732,24 +794,19 @@ fn work(
         let outcome = match job {
             Job::Fit(generation, fit) => {
                 let _slot = super::wait_for_background_work();
-                Outcome::Fit(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit.run()))
-                    .unwrap_or_else(|_| Err("public market fit panicked".into())))
+                Outcome::Fit(generation, fit.run())
             }
             Job::CatchUp(generation, job) => {
                 let _slot = super::wait_for_background_work();
-                Outcome::CaughtUp(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
-                    .unwrap_or_else(|_| Err("public warmup catch-up panicked".into())))
+                Outcome::CaughtUp(generation, job.run())
             }
             Job::Solve(generation, job) => {
                 let started = Instant::now();
                 let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
-                let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.solve(
+                let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
                     memory_continuity_interrupted, &status_path,
-                ))).unwrap_or_else(|_| {
-                    solver = ControlSolver::default();
-                    Err("control solve panicked".into())
-                });
+                );
                 Outcome::Solved {
                     awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
@@ -812,6 +869,10 @@ pub struct LearningStatus {
     pub checkpoint_through: Option<u64>,
     #[serde(default)]
     pub checkpoint_refusal: Option<String>,
+    /// The commit path's queue was full and the observation thread is
+    /// reading the WAL until it has caught up.
+    #[serde(default)]
+    pub reading_wal: bool,
     pub fit_running: bool,
     pub solve_running: bool,
     pub solves: u64,
@@ -846,9 +907,9 @@ struct Driver {
     /// A queued record that waits for the records before it to be durable.
     held: Option<Record>,
     /// The statistics an observation failure stopped are being formed
-    /// again: the durable cut was asked for (`Some(false)`), or forming
-    /// them was refused (`Some(true)`).
-    forming: Option<bool>,
+    /// again: a durable cut was asked for (`Asked`), or forming them
+    /// through the cut `Refused.0` was refused and waits for a later one.
+    forming: Forming,
     /// Incremented when the statistics are formed again; work started on
     /// earlier statistics is dropped.
     generation: u64,
@@ -871,6 +932,14 @@ struct Driver {
     flow: Arc<Flow>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Forming {
+    Idle,
+    /// `.0`: an earlier cut was refused since the statistics stopped.
+    Asked(bool),
+    Refused(u64),
+}
+
 /// The learning host the lifecycle drives at the quiet point of each turn:
 /// the event thread's end of the observation thread.
 pub(crate) struct Host {
@@ -878,6 +947,7 @@ pub(crate) struct Host {
     flow: Arc<Flow>,
     report: Arc<Report>,
     backlog_maximum: (u64, u64),
+    alarm: Option<String>,
     status: LearningStatus,
 }
 
@@ -953,6 +1023,15 @@ impl Driver {
         self.learning.failure.get_or_insert(format!("Core follower stopped after WAL record {sequence}: {reason}"));
     }
 
+    /// The Core state at the durable cut `cut`, from the newest Core
+    /// checkpoint before it and the WAL between, observing nothing.
+    fn state_at(config: &ConfigFile, cut: (u64, [u8; 32])) -> Result<Arc<State>> {
+        Engine::inspect_history_through_bookmarks(
+            &config.core_wal, config.maximum_record_bytes, cut.0, Some(cut.1), &mut None,
+            Some(&DECODED_EVENTS), |_| false, |_, _, _, _, _, _| Ok(()),
+        ).map(Arc::new)
+    }
+
     /// Read the durable WAL after the follower's cut through `through`,
     /// observing each record. Returns whether any was read.
     fn read(&mut self, through: u64) -> bool {
@@ -961,6 +1040,8 @@ impl Driver {
         if through <= before {
             return false;
         }
+        // A replay of history yields to authoritative processing.
+        super::wait_for_replay();
         let (learning, flow) = (&mut self.learning, &*self.flow);
         let read = self.follower.read_through(
             &self.config.core_wal, self.config.maximum_record_bytes, through, &DECODED_EVENTS,
@@ -976,40 +1057,39 @@ impl Driver {
         self.follower.cut().0 > before
     }
 
-    /// Observe a queued record if it is the next one. A later record waits
-    /// (`held`) until the records before it are read from the WAL; an
-    /// earlier one was read there already. Returns whether it was observed.
+    /// Observe a queued record if it is the next one, with the writer's own
+    /// state after it. A later record waits (`held`) until the records
+    /// before it are read from the WAL; an earlier one was read there
+    /// already. Returns whether any record was observed on the way.
     fn take(&mut self, record: Record) -> bool {
+        self.flow.dequeued.fetch_add(1, Ordering::Release);
+        self.offer(record)
+    }
+
+    fn offer(&mut self, record: Record) -> bool {
         if self.learning.failure.is_some() {
             // Statistics stopped by a failure observe nothing more; those
             // formed in their place start at a later cut.
             return false;
         }
-        let cut = self.follower.cut().0;
-        if record.sequence <= cut {
+        let started = self.follower.cut().0;
+        if record.sequence <= started {
             return false;
         }
-        if record.sequence > cut + 1 {
+        if record.sequence > started + 1 {
             self.read(record.sequence - 1);
             if self.learning.failure.is_some() || self.follower.cut().0 + 1 != record.sequence {
+                let progressed = self.follower.cut().0 > started;
                 self.held = Some(record);
-                return false;
+                return progressed;
             }
         }
-        let Record { sequence, hash, event } = record;
-        let (learning, flow) = (&mut self.learning, &*self.flow);
-        let applied = self.follower.apply(sequence, hash, &event, |before, after| {
-            learning.observe(sequence, hash, before, &event, after);
-            observed(learning, flow, (sequence, hash), after);
-            Ok(())
-        });
-        match applied {
-            Ok(applied) => applied,
-            Err(reason) => {
-                self.stop(reason);
-                false
-            }
+        let Record { sequence, hash, event, after } = record;
+        if let Some(before) = self.follower.adopt(sequence, hash, Arc::clone(&after)) {
+            self.learning.observe(sequence, hash, &before, &event, &after);
+            observed(&mut self.learning, &self.flow, (sequence, hash), &after);
         }
+        self.follower.cut().0 > started
     }
 
     /// Finished work of the learning thread.
@@ -1078,27 +1158,39 @@ impl Driver {
     /// An observation failed: the statistics since their last complete cut
     /// are not a learning cut, and none of them is published or
     /// checkpointed. They are formed again here, through the durable cut
-    /// the event thread names, the way a start forms them (`restore`): from
+    /// the event thread names, the way a start forms them (`form`): from
     /// their checkpoint and the records after it where those can be
-    /// observed, and across a reported gap where they cannot. The installed
+    /// observed, across a reported gap where they cannot, and empty at the
+    /// cut when nothing on disk can be continued. A cut they cannot be
+    /// formed through at all (its records could not be read) is tried again
+    /// at the next durable one: nothing here stops for good. The installed
     /// model, control and protection stay as they are. Returns whether
     /// statistics were formed.
     fn form_again(&mut self) -> bool {
         let Some(reason) = self.learning.failure.clone() else { return false };
         match self.forming {
-            None => {
+            Forming::Idle => {
+                self.flow.alarm(format!("statistics stopped: {reason}"));
+                self.flow.drop_checkpoint_request();
                 self.flow.anchor_wanted.store(true, Ordering::Release);
-                self.forming = Some(false);
+                self.forming = Forming::Asked(false);
                 return false;
             }
-            Some(true) => return false,
-            Some(false) => {}
+            Forming::Refused(through) if self.flow.durable.load(Ordering::Acquire) > through => {
+                self.flow.anchor_wanted.store(true, Ordering::Release);
+                self.forming = Forming::Asked(true);
+                return false;
+            }
+            Forming::Refused(_) => return false,
+            Forming::Asked(_) => {}
         }
         let Some(cut) = Flow::slot(&self.flow.anchor).take() else { return false };
-        let formed = restore(&self.config, cut)
-            .and_then(|(fresh, formed, state)| Ok((fresh, formed, Follower::at(Arc::new(state), cut)?)));
+        // A replay of history yields to authoritative processing.
+        super::wait_for_replay();
+        let formed = form(&self.config, cut, || Self::state_at(&self.config, cut))
+            .and_then(|(fresh, formed, state)| Ok((fresh, formed, Follower::at(Arc::clone(&state), cut)?, state)));
         match formed {
-            Ok((mut fresh, formed, follower)) => {
+            Ok((mut fresh, formed, follower, state)) => {
                 fresh.cost = self.learning.cost;
                 self.learning = fresh;
                 self.follower = follower;
@@ -1108,7 +1200,7 @@ impl Driver {
                 self.generation += 1;
                 self.solved_inputs = None;
                 self.awaiting = None;
-                self.forming = None;
+                self.forming = Forming::Idle;
                 self.status.resynchronizations += 1;
                 self.status.formed = format!("{reason}; {}", formed.note);
                 self.status.continued_from = formed.continued_from;
@@ -1117,16 +1209,21 @@ impl Driver {
                 self.status.commands = None;
                 self.status.last_resynchronized_failure = Some(reason);
                 self.decided = true;
-                let (learning, flow) = (&mut self.learning, &*self.flow);
-                if let Ok(state) = self.follower.state() {
-                    observed(learning, flow, cut, state);
-                }
+                self.flow.alarm(format!("statistics formed again: {}", self.status.formed));
+                observed(&mut self.learning, &self.flow, cut, &state);
                 true
             }
             Err(refused) => {
-                self.status.history_lost =
-                    Some(format!("{reason}; forming at WAL record {} refused: {refused}", cut.0));
-                self.forming = Some(true);
+                let refusal = format!(
+                    "{reason}; forming at WAL record {} refused: {refused}; it is tried again at the next durable record",
+                    cut.0,
+                );
+                // Reported once per stop; the status carries each retry.
+                if self.forming == Forming::Asked(false) {
+                    self.flow.alarm(format!("statistics not formed: {refusal}"));
+                }
+                self.status.history_lost = Some(refusal);
+                self.forming = Forming::Refused(cut.0);
                 false
             }
         }
@@ -1235,13 +1332,19 @@ impl Driver {
             let mut progressed = false;
             let mut refusal = None;
             // A checkpoint of the cut this thread stands at is copied
-            // before any later record is taken.
+            // before any later record is taken; stopped statistics have
+            // none to copy, and the request's thread does not wait for them.
             if self.learning.failure.is_none() {
                 serve_checkpoint(&mut self.learning, &self.flow, self.follower.cut());
+            } else if self.flow.checkpoint_at.load(Ordering::Acquire) != u64::MAX {
+                self.flow.drop_checkpoint_request();
             }
             loop {
                 match control.try_recv() {
-                    Ok(Control::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                    Ok(Control::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                        self.flow.drop_checkpoint_request();
+                        return;
+                    }
                     Ok(Control::Outcome(outcome)) => {
                         progressed = true;
                         if let Err(reason) = self.outcome(outcome) {
@@ -1253,7 +1356,7 @@ impl Driver {
             }
             progressed |= self.form_again();
             if let Some(record) = self.held.take() {
-                progressed |= self.take(record);
+                progressed |= self.offer(record);
             }
             let mut emptied = false;
             while self.held.is_none() && self.follower.cut().0 < target {
@@ -1291,6 +1394,8 @@ impl Drop for Host {
     /// The observation thread ends, and with it the learning thread, whose
     /// jobs only that thread sends.
     fn drop(&mut self) {
+        self.flow.stopped.store(true, Ordering::Release);
+        self.flow.drop_checkpoint_request();
         let _ = self.control.send(Control::Stop);
         self.flow.wake();
     }
@@ -1308,17 +1413,8 @@ impl Host {
         let policy = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         let contract = public_learner::identity(policy, &config.binding)?;
         let forming = Instant::now();
-        let (learning, formed) = match restore(&config, (sequence, hash)) {
-            // The Core state the replay ended at is the engine's own.
-            Ok((learning, formed, _)) => (learning, formed),
-            // Statistics that cannot be formed from history start at the
-            // head; the Trader still recovers, reconciles and protects.
-            Err(reason) => {
-                let mut fresh = start_at(&config, (sequence, hash), &engine.shared_state())?;
-                fresh.control.begin_without_history(&reason);
-                (fresh, Formed::lost(format!("{reason}; statistics start at WAL record {sequence}"), reason))
-            }
-        };
+        // The Core state `restore` replayed to is the engine's own.
+        let (learning, formed, _) = form(&config, (sequence, hash), || Ok(engine.shared_state()))?;
         if formed.unobserved.is_some() || formed.history_lost.is_some()
             || formed.continued_from.is_some_and(|saved| engine.retained_checkpoint_hash(saved).is_none())
         {
@@ -1348,10 +1444,7 @@ impl Host {
             history_lost: formed.history_lost,
             ..LearningStatus::default()
         };
-        // The queue holds as many records as the operator lets public
-        // learning keep in memory (`window_receipts`): beyond that the
-        // records are read from the WAL instead.
-        let (queue, records) = mpsc::sync_channel(policy.window_receipts);
+        let (queue, records) = mpsc::channel();
         let (control, controls) = mpsc::channel();
         let (jobs, receiver) = mpsc::channel();
         let status_slot = StatusSlot::default();
@@ -1369,7 +1462,7 @@ impl Host {
             learning,
             follower: Follower::at(state, (sequence, hash))?,
             held: None,
-            forming: None,
+            forming: Forming::Idle,
             generation: 0,
             jobs,
             status_slot,
@@ -1392,12 +1485,26 @@ impl Host {
             })
             .map_err(|error| format!("observation thread: {error}"))?;
         let _ = flow.observer.set(observer.thread().clone());
-        engine.set_observer(Some(Box::new(Observer { records: queue, queuing: true, flow: Arc::clone(&flow) })));
-        Ok(Self { control, flow, report: Arc::default(), backlog_maximum: (0, 0), status })
+        flow.queuing.store(true, Ordering::Release);
+        engine.set_observer(Some(Box::new(Observer {
+            records: queue, queued: 0, capacity: 0, queuing: true, flow: Arc::clone(&flow),
+        })));
+        Ok(Self { control, flow, report: Arc::default(), backlog_maximum: (0, 0), alarm: None, status })
     }
 
     pub(crate) fn status(&self) -> &LearningStatus {
         &self.status
+    }
+
+    /// The observation thread has ended: nothing is observed again.
+    pub(crate) fn stopped(&self) -> bool {
+        self.flow.stopped.load(Ordering::Acquire)
+    }
+
+    /// Statistics stopped, were formed again or could not be, since the
+    /// last call.
+    pub(crate) fn take_alarm(&mut self) -> Option<String> {
+        self.alarm.take()
     }
 
     /// The statistics at a Core checkpoint cut, for its checkpoint thread:
@@ -1405,8 +1512,13 @@ impl Host {
     /// request still waiting is replaced: only the newest cut is copied.
     pub(crate) fn checkpoint(&self, cut: (u64, [u8; 32])) -> LearningCheckpoint {
         let (reply, statistics) = mpsc::channel();
-        *Flow::slot(&self.flow.checkpoint) = Some((cut, reply));
-        self.flow.checkpoint_at.store(cut.0, Ordering::Release);
+        // Without an observation thread the request is dropped here and
+        // its checkpoint thread does not wait.
+        if !self.stopped() {
+            let mut waiting = Flow::slot(&self.flow.checkpoint);
+            *waiting = Some((cut, reply));
+            self.flow.checkpoint_at.store(cut.0, Ordering::Release);
+        }
         self.flow.wake();
         LearningCheckpoint { cut: cut.0, statistics, flow: Arc::clone(&self.flow) }
     }
@@ -1464,6 +1576,7 @@ impl Host {
             backlog_maximum_records: self.backlog_maximum.0,
             backlog_maximum_lag_ns: self.backlog_maximum.1,
             queue_overflows: flow.overflows.load(Ordering::Relaxed),
+            queue_capacity: flow.capacity.load(Ordering::Relaxed),
             ..self.report.status.cost
         };
         let written = flow.written.load(Ordering::Acquire);
@@ -1471,6 +1584,12 @@ impl Host {
         if let Ok(refusal) = flow.checkpoint_refusal.try_lock() {
             self.status.checkpoint_refusal.clone_from(&refusal);
         }
+        if let Ok(mut alarm) = flow.alarm.try_lock()
+            && alarm.is_some()
+        {
+            self.alarm = alarm.take();
+        }
+        self.status.reading_wal = !flow.queuing.load(Ordering::Relaxed);
         if let Some(refusal) = &self.report.refusal {
             return Err(refusal.clone());
         }
