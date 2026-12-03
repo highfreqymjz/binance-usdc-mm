@@ -674,8 +674,15 @@ mod tests {
             error: super::super::kernel::TruncationError::default(),
         };
         ReferenceCycle {
-            side: 1, reach: vec![1.0], rest: vec![1.0], rejection_seconds: 0.0, profit: 1.0, requests: 0.0,
-            capital_seconds: 0.0, seconds: 1.0, window_seconds: 1.0,
+            side: 1,
+            rows: vec![super::super::kernel::CycleRow {
+                probability: 1.0, reach: vec![1.0], rest: vec![1.0], profit: 1.0, requests: 0.0, capital_seconds: 0.0,
+            }],
+            rejection: super::super::kernel::RejectionLaw {
+                share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),
+                fixed: true, margin: 0.0,
+            },
+            window_seconds: 1.0,
             truncated: vec![node(0.5, 1.0, 0.0, 0.0), node(1.0, 0.0, 1.0, 1.0)],
         }
     }
