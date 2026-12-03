@@ -21,7 +21,6 @@ pub const QUERY_LATE: &str = "query response exceeded its bounded completion dea
 
 fn persist_response(
     engine: &mut Engine,
-    kind: Kind,
     id: u64,
     response: &Response,
     maximum: usize,
@@ -33,17 +32,7 @@ fn persist_response(
     // Status, headers and partial bytes are evidence too. A JSON envelope
     // retains arbitrary body bytes without requiring a complete UTF-8 body.
     engine.apply(Event::ServiceResponse { id, raw })?;
-    // A read's response is group-committed (`Engine::deferrable`): it cannot
-    // have changed venue state, and every later send's durable attempt and
-    // every reconciliation commits it first. A synchronous fsync here held
-    // the event thread 70–150 ms per read on Tokyo, and one of 1.3 s pushed
-    // a recovery cycle past its bound. A protective response stays durable
-    // at once.
-    if kind.reads_only() {
-        Ok(())
-    } else {
-        engine.commit_pending()
-    }
+    engine.commit_pending()
 }
 
 pub fn deadman_request(binding: &Binding, countdown_ms: u64) -> Result<WireRequest> {
@@ -136,9 +125,6 @@ pub(crate) struct PendingRead {
     abandoned: bool,
     kind: Kind,
     id: u64,
-    /// WAL sequence of the read's `ServiceAttempt`: its worker starts once
-    /// that record is durable.
-    attempt_sequence: u64,
     request_hash: String,
     accounting_time: mm_core::request_budget::TimeRange,
     maximum_response_bytes: usize,
@@ -204,21 +190,15 @@ impl AsyncReads {
         self.pending.retain(|p| p.staged.is_none());
         Ok(())
     }
-    /// Starts the staged reads whose attempts are durable: no read leaves
-    /// before its reservation is on disk. The fsync runs on the WAL flush
-    /// worker, not the event thread (Tokyo: 70–150 ms per recovery step,
-    /// once 1.3 s, past the cycle bound); a read whose attempt is still in
-    /// flight starts at a later step, and the reads of one wave share that
-    /// fsync.
+    /// Starts the staged reads: first one commit makes every staged attempt
+    /// (and every record before it) durable, so no read leaves before its
+    /// reservation is on disk, and the reads of one wave share that fsync.
     pub fn launch(&mut self, engine: &mut Engine) -> Result<()> {
         if self.pending.iter().all(|p| p.staged.is_none()) {
             return Ok(());
         }
-        engine.flush_pending_async()?;
+        engine.commit_pending()?;
         for pending in &mut self.pending {
-            if pending.staged.is_none() || !engine.command_attempt_durable(pending.attempt_sequence)? {
-                continue;
-            }
             if let Some(worker) = pending.staged.take() {
                 std::thread::Builder::new()
                     .name("recovery-read".into())
@@ -269,7 +249,6 @@ impl AsyncReads {
                 }
                 Ok((Ok(response), _)) => persist_response(
                     engine,
-                    pending.kind,
                     pending.id,
                     &response,
                     pending.maximum_response_bytes,
@@ -334,7 +313,6 @@ impl AsyncReads {
                 Ok(response) => {
                     persist_response(
                         engine,
-                        pending.kind,
                         pending.id,
                         &response,
                         pending.maximum_response_bytes,
@@ -463,7 +441,6 @@ impl AsyncReads {
                 now_ns: now,
                 accounting_time: options.accounting_time,
             }))?;
-            let attempt_sequence = engine.wal_sequence();
             let client = client.clone();
             let credentials = if private {
                 Some(Credentials::new(
@@ -557,7 +534,7 @@ impl AsyncReads {
             // An attempt still pending in the journal (a deferred query
             // attempt) is staged until `launch` has made it durable; a
             // durable one (every protective write) starts at once.
-            let staged = if !engine.command_attempt_durable(attempt_sequence)? {
+            let staged = if engine.pending_records() > 0 {
                 Some(Box::new(worker) as Box<dyn FnOnce() + Send>)
             } else {
                 std::thread::Builder::new()
@@ -570,7 +547,6 @@ impl AsyncReads {
                 abandoned: false,
                 kind,
                 id,
-                attempt_sequence,
                 request_hash,
                 accounting_time: options.accounting_time,
                 maximum_response_bytes: options.maximum_response_bytes,
