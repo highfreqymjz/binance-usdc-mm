@@ -2487,8 +2487,11 @@ impl LiveScan<'_> {
         let (mut row_low, mut row_high, mut row_reads) = (vec![0.0_f64; count], vec![0.0_f64; count], vec![0.0_f64; count]);
         let mut states: Vec<(Marginals, Marginals)> = Vec::with_capacity(ends.len());
         let mut vertices: Vec<[f64; 9]> = Vec::new();
+        // The other side's one state with mass one (`side_states`): an
+        // empty side holds it at index 0 with no generation, as a resting
+        // order holds it at index 0 live.
         let fixed_other_state = match action.other {
-            SideLaw::Empty => Some(2),
+            SideLaw::Empty => Some(0),
             SideLaw::One(generation) if generation.life == Life::Resting => Some(0),
             _ => None,
         };
