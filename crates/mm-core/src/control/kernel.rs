@@ -781,6 +781,16 @@ impl InventoryReview {
         Ok(slot.install(std::sync::Arc::new(solved)))
     }
 
+    /// The review's expected seconds per row (the mean time to its first
+    /// event or its end): the unit of the calendar nodes at which the
+    /// reference cycles are cut (`engine::solve_inventory_reference`).
+    pub(crate) fn expected_row_seconds(&self, work: &mut dyn SolverWork) -> Result<f64> {
+        let rows = self.live_point_rows(work)?;
+        let seconds: f64 = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+            .ok_or_else(|| "Unknown: the review has no positive expected row time".into())
+    }
+
     /// Rows of the review: the work of one Wait law, and of reading the
     /// review once for a quote's cycle.
     pub(crate) fn row_count(&self) -> usize {

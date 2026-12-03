@@ -2851,10 +2851,23 @@ impl State {
         let in_flight_seconds = model.execution.confirmation_latency.as_ref()
             .map_or(0.0, |latency| latency.in_flight_seconds());
         // The calendar nodes at which each cycle is also cut
-        // (`kernel::CycleTruncation`): the nodes of the finite-horizon
-        // values that read the truncated law. None until that solver
-        // passes its nodes here; the cycles then carry no truncation.
-        let calendar_seconds: Vec<f64> = Vec::new();
+        // (`kernel::CycleTruncation`), read by the finite-horizon values
+        // (`InventoryPolicy::finite_horizon_values`, final design §10):
+        // from the review's expected row time e, doubling, c_h = e·2^h,
+        // until a node reaches the horizon, so every elapsed time of a
+        // cycle within the horizon lies between two nodes. The queue
+        // continuation's work grows with the square of the node count
+        // (`queue_continuation_work`), hence the doubling.
+        let row_seconds = review.expected_row_seconds(&mut work)?;
+        let mut calendar_seconds: Vec<f64> = Vec::new();
+        let mut node = row_seconds;
+        loop {
+            calendar_seconds.push(node);
+            if node >= continuation.maximum_remaining_seconds {
+                break;
+            }
+            node *= 2.0;
+        }
         let lot = self.config.contract.units().lot;
         let own_lots = model.support.maximum_order_lots
             .min(self.config.contract.limits.max_quantity / lot)
