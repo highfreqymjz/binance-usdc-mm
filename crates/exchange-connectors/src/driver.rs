@@ -1730,8 +1730,16 @@ pub(crate) fn defer_uncovered_write(reason: String) -> Result<u64> {
     }
 }
 /// Independent recovery reads in flight at once (`AsyncReads`); each is
-/// still admitted by the request budget on its own.
-pub(crate) const RECOVERY_READS_IN_FLIGHT: usize = 4;
+/// still admitted by the request budget on its own. A wave's reads are
+/// independent by construction, so the largest wave goes out together: the
+/// light refresh's reads (`LIGHT_QUERIES_PER_REFRESH`); a full cycle's proof
+/// wave (rules, account and symbol configuration, commission, trading
+/// status, order rate limits, Funding info) is smaller. A lower bound split
+/// waves into sequential round trips, and the full cycle ran past
+/// `maximum_cycle_ms` on every attempt (Tokyo, 2026-12-03: eleven steps
+/// about 80 ms apart, 964–1039 ms).
+pub(crate) const RECOVERY_READS_IN_FLIGHT: usize =
+    crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH as usize;
 /// How far past a turn's accounting range its exclusive windows are opened.
 const EXCLUSIVE_WINDOW_LOOKAHEAD_MS: u64 = 2_000;
 /// Pause before a quote write that did not fit its deadlines is retried.
