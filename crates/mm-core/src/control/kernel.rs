@@ -282,11 +282,6 @@ pub struct CommandTransition {
     pub previous: Option<OrderKey>,
     /// Remaining at the cut, before any further fill of the old generation.
     pub requested: Option<KernelOrder>,
-    /// Keep (#407 K7): the `requested` order of a Post already rests at the
-    /// venue with its real queue position. Nothing is sent, so there is no
-    /// request, rejection or confirmation; its fills and residual follow the
-    /// same structural law as a new order.
-    pub keep: bool,
 }
 
 impl CommandTransition {
@@ -302,7 +297,6 @@ impl CommandTransition {
         let valid_shape = match (self.operation, previous, self.requested.as_ref()) {
             (CommandOperation::Post, None, Some(new)) =>
                 !orders.iter().any(|order| order.key.id == new.key.id),
-            _ if self.keep => false,
             (CommandOperation::Cancel, Some(_), None) => true,
             (CommandOperation::Amend, Some(old), Some(new)) =>
                 old.key.id == new.key.id && old.key.generation < new.key.generation && old.side == new.side,
@@ -556,6 +550,152 @@ impl InventoryReview {
         self.law.review_end_ns()
     }
 
+    /// The positive-mass public rows of this review under the point
+    /// conditional law (#407 K1/K3/K4), normalized, as the live price ×
+    /// quantity scan reads them (#407 K7). Unknown when a row lacks its point
+    /// law or point Mark law: never a midpoint.
+    pub(super) fn live_point_rows(&self, work: &mut dyn SolverWork) -> Result<Vec<LivePointRow>> {
+        work.charge(self.rows.len())?;
+        reserve_solver_items::<LivePointRow>(work, self.rows.len())?;
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in self.rows.iter().filter(|row| row.probability.upper > 0.0) {
+            let point = row.point.ok_or("Unknown: live review row lacks its point law")?;
+            let aggressor = match row.event {
+                EventTag::AggregateTrade { aggressor } => Some(aggressor),
+                _ => None,
+            };
+            let mark_change = self.mark_variation.point_change(aggressor, point.elapsed_seconds)
+                .filter(|change| change.is_finite())
+                .ok_or("Unknown: live review row lacks a point Official Mark change")?;
+            let variance = self.mark_variation.point_variance(point.elapsed_seconds)
+                .filter(|variance| variance.is_finite())
+                .ok_or("Unknown: live review row lacks a point Official Mark variance")?;
+            rows.push(LivePointRow {
+                probability: point.probability,
+                elapsed_seconds: point.elapsed_seconds,
+                support_upper_seconds: row.time_support_seconds.upper,
+                aggressor,
+                channel: row.aggregate_channel.filter(|_| aggressor.is_some()),
+                mark_change_ticks: mark_change,
+                mark_variance_ticks: variance,
+                bid_after_ticks: row.bid_after_ticks,
+                ask_after_ticks: row.ask_after_ticks,
+            });
+        }
+        let total: f64 = rows.iter().map(|row| row.probability).sum();
+        if !(total.is_finite() && total > 0.0) {
+            return Err("Unknown: live review has no point probability mass".into());
+        }
+        for row in &mut rows {
+            row.probability /= total;
+        }
+        Ok(rows)
+    }
+
+    /// P(S ≥ ⌈threshold⌉) of one aggregate trade's quantity on `channel`
+    /// under the point quantity law: the same-price FIFO tail of an order
+    /// whose point queue ahead plus own lots is `threshold` (#407 K2).
+    pub(super) fn point_service_tail(&self, channel: usize, threshold: f64) -> Result<f64> {
+        let quantities = self.kernel.quantity_laws.get(channel).ok_or("point service channel outside the market law")?;
+        let threshold = threshold.ceil();
+        if !(threshold.is_finite() && threshold < i64::MAX as f64) {
+            return Err("Unknown: point service threshold outside the quantity law".into());
+        }
+        Ok(quantities.point_tail(threshold as i64))
+    }
+
+    pub(super) fn market_parameters_sha256(&self) -> &str {
+        &self.market_parameters_sha256
+    }
+
+    /// The point queue service law of this review (#407 K6), published with
+    /// the reference so the live decision only reads it: the aggregate-trade
+    /// rows that can serve a resting order, with their point probability,
+    /// point time and point Official Mark change, and the review's expected
+    /// point duration.
+    pub(crate) fn queue_service_law(&self, work: &mut dyn SolverWork) -> Result<QueueServiceLaw> {
+        let rows = self.live_point_rows(work)?;
+        let expected_seconds = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
+        let law = QueueServiceLaw {
+            market_parameters_sha256: self.market_parameters_sha256.clone(),
+            expected_seconds,
+            rows: rows.iter().filter_map(|row| Some(QueueServiceRow {
+                probability: row.probability,
+                elapsed_seconds: row.elapsed_seconds,
+                aggressor: row.aggressor?,
+                channel: row.channel?,
+                mark_change_ticks: row.mark_change_ticks,
+            })).collect(),
+        };
+        law.validate()?;
+        Ok(law)
+    }
+}
+
+/// One public review row under the point conditional law, as the live
+/// price × quantity scan reads it (#407 K7). Probabilities are normalized
+/// over the review's positive-mass rows.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LivePointRow {
+    pub probability: f64,
+    pub elapsed_seconds: f64,
+    pub support_upper_seconds: f64,
+    /// The aggressor of a same-price aggregate trade row.
+    pub aggressor: Option<i8>,
+    pub channel: Option<usize>,
+    /// Point Official Mark change over the row (`MarkVariation::point_change`).
+    pub mark_change_ticks: f64,
+    /// Point Official Mark variance over the row, ticks².
+    pub mark_variance_ticks: f64,
+    pub bid_after_ticks: i64,
+    pub ask_after_ticks: i64,
+}
+
+/// The point queue service law of the published reference review (#407
+/// K6): what one further review serves a resting order that is at or
+/// inside its own side's touch. The live decision values the unfilled
+/// remainder of an order with it (`select.rs`, the queue value U): the
+/// order is kept through one more review of this law and cancelled if it
+/// still rests, a realizable policy, so U lower-bounds the queue value of
+/// the re-deciding Trader. Each row's fill of k lots is P(S ≥ ⌈a + k⌉) of
+/// the row's aggregate quantity law over the point queue ahead a.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueServiceLaw {
+    /// The market law whose quantity laws serve the rows.
+    pub market_parameters_sha256: String,
+    /// Point expected duration of the whole review, seconds.
+    pub expected_seconds: f64,
+    pub rows: Vec<QueueServiceRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueServiceRow {
+    /// Point probability of the row in its review.
+    pub probability: f64,
+    pub elapsed_seconds: f64,
+    /// The trade's aggressor: it serves resting orders of side −aggressor.
+    pub aggressor: i8,
+    pub channel: usize,
+    pub mark_change_ticks: f64,
+}
+
+impl QueueServiceLaw {
+    pub fn validate(&self) -> Result<()> {
+        let mass: f64 = self.rows.iter().map(|row| row.probability).sum();
+        if !super::model::is_sha256(&self.market_parameters_sha256)
+            || !(self.expected_seconds.is_finite() && self.expected_seconds > 0.0)
+            || !(mass <= 1.0 + self.rows.len() as f64 * f64::EPSILON)
+            || self.rows.iter().any(|row| !matches!(row.aggressor, -1 | 1)
+                || !(row.probability.is_finite() && row.probability >= 0.0)
+                || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
+                || !row.mark_change_ticks.is_finite())
+        {
+            return Err("invalid queue service law".into());
+        }
+        Ok(())
+    }
 }
 
 fn hull_values(values: &[ValueVector]) -> Result<ValueVector> {
@@ -617,8 +757,6 @@ struct CommandForecastBranch {
     maximum: i64,
     mark_change: Interval,
     exact_zero_mark_change: bool,
-    /// The outcome's point probability (#407 K2), as scored.
-    point: Option<f64>,
 }
 
 #[derive(Default)]
@@ -660,53 +798,6 @@ impl CommandForecast {
         }
         let [probability, lots, lots_squared, lot_mark_ticks] = mix_command_forecast(&rows, &mut scratch, work)?;
         Ok(Some(FillMoments { probability, lots, lots_squared, lot_mark_ticks: Some(lot_mark_ticks) }))
-    }
-
-    /// Point fill moments of the command's target order under the same point
-    /// law that scores the action (`InventoryState::point_review_law`): row
-    /// masses at their centers, branch masses by the point outcome law where
-    /// the row has one (else their centers), normalized, and a fill range
-    /// without its conditional law at its center lot. The decision freezes
-    /// these as its first prediction (#407 K7/K8).
-    pub(super) fn point_moments(&self) -> Option<FillMoments> {
-        let row_mass = |probability: Interval| probability.midpoint().max(0.0);
-        let total: f64 = self.rows.iter().map(|&(probability, _)| row_mass(probability)).sum();
-        if !(total > 0.0) {
-            return None;
-        }
-        let (mut fill, mut lots, mut lots_squared, mut lot_mark) = (0.0, 0.0, 0.0, 0.0);
-        let mut start = 0;
-        for &(probability, end) in &self.rows {
-            let branches = &self.branches[start..end];
-            start = end;
-            let row = row_mass(probability) / total;
-            // The point outcome law where the row has one, as in
-            // `point_review_law`; otherwise the enclosure centers.
-            let pointed = branches.iter().all(|branch| branch.point.is_some());
-            let branch_mass = |branch: &CommandForecastBranch| match branch.point {
-                Some(point) if pointed => point,
-                _ => branch.probability.midpoint().max(0.0),
-            };
-            let mass: f64 = branches.iter().map(branch_mass).sum();
-            if row == 0.0 || !(mass > 0.0) {
-                continue;
-            }
-            for branch in branches {
-                let weight = row * branch_mass(branch) / mass;
-                let filled = (branch.minimum + (branch.maximum - branch.minimum) / 2) as f64;
-                let mark_change = if filled == 0.0 || branch.exact_zero_mark_change { 0.0 } else { branch.mark_change.midpoint() };
-                if filled > 0.0 { fill += weight; }
-                lots += weight * filled;
-                lots_squared += weight * filled * filled;
-                lot_mark += weight * filled * mark_change;
-            }
-        }
-        [fill, lots, lots_squared, lot_mark].iter().all(|value| value.is_finite()).then(|| FillMoments {
-            probability: Interval::point(fill.clamp(0.0, 1.0)),
-            lots: Interval::point(lots),
-            lots_squared: Interval::point(lots_squared),
-            lot_mark_ticks: Some(Interval::point(lot_mark)),
-        })
     }
 
     fn reserve_row(&mut self, additional: usize, work: &mut dyn SolverWork) -> Result<()> {
@@ -834,6 +925,15 @@ fn structural_command_cell(
     Ok(CommandEffectCell { probabilities, settled_fills })
 }
 
+/// The point rejection share of a new Post (#407 K2): rejections over the
+/// durable own attempts. None before the first attempt: the design gives no
+/// public prior for it (§229: no p0 from a support midpoint).
+pub(super) fn point_post_rejection(execution: &ExecutionLaw) -> Option<f64> {
+    let evidence = &execution.evidence;
+    (evidence.attempts > 0 && evidence.rejections <= evidence.attempts)
+        .then(|| evidence.rejections as f64 / evidence.attempts as f64)
+}
+
 /// The point lot law of one resting order generation on one review row
 /// (#407 K2): on a same-price aggregate against it at or inside the touch,
 /// P(F = k) = T_k − T_{k+1}, T_k = P(S ≥ ⌈ρA + k⌉), from the point quantity
@@ -908,7 +1008,7 @@ impl PointCommandCell {
     fn new(
         quantity_laws: &[AggregateQuantityLaw], row: &StepRow, touch: &Touch,
         operation: super::model::CommandOperation, order: &KernelOrder, requested: Option<&KernelOrder>,
-        execution: &ExecutionLaw, keep: bool, work: &mut dyn SolverWork,
+        execution: &ExecutionLaw, work: &mut dyn SolverWork,
     ) -> Result<Option<Self>> {
         use super::model::CommandOperation;
         let Some(point) = row.point else { return Ok(None) };
@@ -922,18 +1022,10 @@ impl PointCommandCell {
         let cell = match operation {
             CommandOperation::Post => {
                 let target = requested.ok_or("point Post lacks its requested order")?;
-                let evidence = &execution.evidence;
                 // Before the first own attempt there is no rejection law:
                 // the design gives no public prior for it (§229: no p0 from a
                 // support midpoint), so the point stays Unknown.
-                // A kept order already rests at the venue: nothing can reject it.
-                let rejected = if keep {
-                    0.0
-                } else if evidence.attempts == 0 || evidence.rejections > evidence.attempts {
-                    return Ok(None);
-                } else {
-                    evidence.rejections as f64 / evidence.attempts as f64
-                };
+                let Some(rejected) = point_post_rejection(execution) else { return Ok(None) };
                 let Some((fills, outstanding)) = law(target, 1.0 - rejected, work)? else { return Ok(None) };
                 Self { applied: 0.0, rejected, terminated: 0.0, outstanding, fills, amended_fills: Vec::new() }
             }
@@ -983,7 +1075,7 @@ impl PointCommandCell {
 
 /// Point margin money of the gross lots at the cut: the same margin as
 /// `gross_capital_money` at the cut's Mark instead of its support bound.
-fn point_capital_money(
+pub(super) fn point_capital_money(
     contract: &crate::contracts::Contract, mark_ticks: i64, quoted_price: i64, gross_lots: u64,
 ) -> Result<f64> {
     let units = contract.units();
@@ -1093,12 +1185,9 @@ pub(super) fn command_inventory_state(
 ) -> Result<InventoryState> {
     use super::model::CommandEffect;
 
-    // A new command spends one request at the cut; a Keep spends none. A
-    // two-sided pair also counts its first leg, valued as a concurrent order.
-    let first_request = if command.keep { 0.0 } else { 1.0 };
-    if !(input.requests.is_finite() && input.requests >= first_request && input.requests.fract() == 0.0)
+    // A new command spends one request at the cut.
+    if !(input.requests.is_finite() && input.requests >= 1.0 && input.requests.fract() == 0.0)
         || fee_rounding_scale > 18
-        || (command.keep && command.operation != super::model::CommandOperation::Post)
     {
         return Err("invalid reference command review economics".into());
     }
@@ -1280,13 +1369,8 @@ pub(super) fn command_inventory_state(
     let rows = &review.rows;
     let law = &review.law;
     let quantity_laws = &review.kernel.quantity_laws;
-    // A kept order is already at the venue: nothing can reject it.
-    let rejection = if command.keep {
-        Interval::point(0.0)
-    } else {
-        input.execution.post_rejection
-            .ok_or("Unknown: structural command law lacks a rejection enclosure")?
-    };
+    let rejection = input.execution.post_rejection
+        .ok_or("Unknown: structural command law lacks a rejection enclosure")?;
     let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
         work.charge(order.remaining_lots.saturating_add(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs() as usize * 3 + 5)?;
         let cell = structural_command_cell(
@@ -1294,7 +1378,7 @@ pub(super) fn command_inventory_state(
             rejection, input.execution.confirmation_latency.as_ref(), maker_fee_millibp, fee_rounding_scale,
         )?;
         let point_cell = PointCommandCell::new(
-            quantity_laws, row, &input.touch, command.operation, order, requested, input.execution, command.keep, work,
+            quantity_laws, row, &input.touch, command.operation, order, requested, input.execution, work,
         )?;
         let point_reward = PointRowReward::new(input, row, point_capital);
         // Conditioning on a private outcome can change the review duration:
@@ -1467,7 +1551,6 @@ pub(super) fn command_inventory_state(
                         data.branches.push(CommandForecastBranch {
                             probability, minimum: 0, maximum,
                             mark_change: row.mark_change_ticks, exact_zero_mark_change: false,
-                            point: point_probability,
                         });
                     }
                     work.reserve(std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>())?;
@@ -1531,7 +1614,6 @@ pub(super) fn command_inventory_state(
             if let Some(data) = &mut forecast_data {
                 data.branches.push(CommandForecastBranch {
                     probability, minimum, maximum, mark_change, exact_zero_mark_change,
-                    point: point_probability,
                 });
             }
             let target = if order.side > 0 { (minimum, maximum) } else { (-maximum, -minimum) };

@@ -229,6 +229,10 @@ pub enum ContinuationApproximation {
         values_sha256: String,
         wait_coverage_sha256: String,
         residual: ValueVector,
+        /// The reference review's point queue service law (#407 K6): the live
+        /// decision reads the queue value of unfilled remainders from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_law: Option<std::sync::Arc<super::kernel::QueueServiceLaw>>,
     },
     /// Short-term evidence used by a solve or by a transport with a validated
     /// source value. This cannot qualify as the source of a publication.
@@ -321,7 +325,10 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, policy_sha256,
-                provisional_values_sha256, values_sha256, wait_coverage_sha256, stationary_wait_inputs, residual, .. } => {
+                provisional_values_sha256, values_sha256, wait_coverage_sha256, stationary_wait_inputs, residual, queue_law, .. } => {
+                if let Some(law) = queue_law {
+                    law.validate()?;
+                }
                 if valuation_inputs_sha256.as_ref().is_some_and(|hash| !is_sha256(hash))
                     || stationary_wait_inputs.as_ref().is_some_and(|hash| !is_sha256(hash))
                     || *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns

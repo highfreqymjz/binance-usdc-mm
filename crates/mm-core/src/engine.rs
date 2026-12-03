@@ -2927,6 +2927,18 @@ impl State {
             certified.inventory_boundary.model_error = residual.hull(&crate::control::reward::ValueVector::zero())?;
             work.charge(wait_coverage.len())?;
             let stationary_wait = self.stationary_wait_covered(model, continuation, constraints, &wait_coverage)?;
+            // The live decision reads the queue value of unfilled remainders
+            // from this review's point service law (#407 K6/K7). Without one
+            // it values no resting remainder and reports that as Unknown.
+            let queue_law = match reference_review.as_ref().map(|review| review.queue_service_law(&mut work)) {
+                Some(Ok(law)) => Some(std::sync::Arc::new(law)),
+                Some(Err(reason)) if crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                Some(Err(reason)) => {
+                    eprintln!("inventory reference: no queue service law: {reason}");
+                    None
+                }
+                None => None,
+            };
             let execution_signature = self.execution_signature()?;
             let pending_command_headroom = self.pending_command_headroom()?;
             certified.approximation = ContinuationApproximation::LocalReview {
@@ -2940,6 +2952,7 @@ impl State {
                 )?),
                 policy_sha256, frozen_policy: policy.frozen_reference(Some([inputs.touch.bid_ticks, inputs.touch.ask_ticks]), &mut work)?, provisional_values_sha256,
                 values_sha256: fingerprint(&values)?, wait_coverage_sha256: fingerprint(&wait_coverage)?, residual,
+                queue_law,
             };
             Ok(certified)
         }).transpose()?;
