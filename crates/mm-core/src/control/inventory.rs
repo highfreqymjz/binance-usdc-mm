@@ -2077,6 +2077,11 @@ impl InventoryPolicy {
                 value_windows.calendar_ready.set(true);
                 // The published quotes valued again on the calendar, kept
                 // only when every one of them is.
+                // The calendar near a boundary (`ValueWindows::calendar`
+                // decides what of the stage's deadline it keeps) and the
+                // recursion on it, which is what the values are: the recursion
+                // runs on the solve's own budget, not a share of the stage
+                // (the stages after it are small).
                 let solved = (value_windows.calendar.borrow_mut())(deadline, work).and_then(|()| {
                     let mut cycles = Vec::new();
                     for at in 0..count {
@@ -2109,7 +2114,7 @@ impl InventoryPolicy {
             }
             let computed = policy.finite_horizon_values(
                 horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts.clone(),
-                far_publication, deadline, work,
+                far_publication, if far_publication { deadline } else { None }, work,
             );
             // A recursion stopped before the clock publishes nothing; the
             // long-run reference within the transient bound stands instead

@@ -362,7 +362,8 @@ pub(crate) fn calendar_values(
                 // move them by up to the whole value range, as a cycle that
                 // pays only at its end does), so they are not published
                 // (#660 review: a stop before the first node read).
-                return Err(format!("Unknown: calendar recursion stopped ({reason}) at {previous_time:.0} s left, before {now:.0} s: later values not computed").into());
+                return Err(format!("Unknown: calendar recursion stopped ({reason}) at {previous_time:.0} s left, before {now:.0} s: later values not computed; computed {index} of {} times",
+                    at_now + 1).into());
             }
             {
                 // The read window's deviation range (`amplitude`).
