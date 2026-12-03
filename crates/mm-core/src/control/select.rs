@@ -1278,7 +1278,11 @@ impl LiveScan<'_> {
             if fill > 0.0 {
                 // Binary64 guard: the conditional mean fill time lies in the
                 // continuation's duration.
-                let time = (later - seconds / fill).clamp(later - continuation.duration_seconds, later);
+                // A lot whose mean fill time lies past the operating end
+                // takes V at the operating end, the value function's own
+                // terminal boundary.
+                let time = (later - seconds / fill)
+                    .clamp((later - continuation.duration_seconds).max(0.0).min(later), later);
                 let lots = after + i64::from(side) * j as i64;
                 accumulated += fill * (edge + self.value(lots, time)? - self.value(lots - i64::from(side), time)?);
             }
@@ -1645,16 +1649,19 @@ fn score_live_candidates(
         serving[usize::from(-row.aggressor > 0)].push(*row);
     }
     let queue_seconds = law.expected_seconds;
-    // A resting remainder follows the continuation for up to its duration
-    // after the live review. Its fills take V(q', t − τ) at their mean
-    // times, so that window must end before the operating end and hold no
-    // Funding settlement; otherwise the remainder is cancelled at the next
-    // decision (a realizable policy, so a lower bound on its value).
-    let window_end = remaining - longest - published.duration_seconds;
-    let continuation = if window_end < 0.0 {
-        decision.omissions.push(("queue-continuation".into(), "queue continuation outlasts the operating horizon".into()));
-        None
-    } else if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
+    // A resting remainder follows the continuation after the live review.
+    // Its fills take V(q', t − τ) at their conditional mean times, which lie
+    // within the review horizon of the cut in all but a vanishing mass (an
+    // order rests about 1/P(touch change) events); the continuation's
+    // duration is the bound at which that mass is below binary64 precision
+    // (1050 s on Tokyo against an operating window of 30–60 s, so
+    // requiring the whole duration inside the window disabled the
+    // continuation at every decision). Past the operating end V is its
+    // terminal boundary. The window holds no Funding settlement; otherwise
+    // the remainder is cancelled at the next decision (a realizable
+    // policy, so a lower bound on its value).
+    let window_end = (remaining - longest - published.duration_seconds).max(0.0);
+    let continuation = if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
         && cash.earliest_remaining_seconds >= window_end)
     {
         decision.omissions.push(("queue-continuation".into(), "queue continuation overlaps a Funding settlement".into()));
