@@ -185,7 +185,7 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
             entry.4 += lots as f64;
         }
         let mut channel_classes = Vec::new();
-        let (mut events, mut g, mut jump, mut jump2, mut touched) = (0u64, 0.0, 0.0, 0.0, 0u64);
+        let (mut events, mut g, mut jump, mut jump2) = (0u64, 0.0, 0.0, 0.0);
         for ((lower, _), (n, sg, sj, sj2, sl)) in categories.iter().zip(&sums) {
             if *n == 0 {
                 continue;
@@ -194,10 +194,11 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
             // The touch changes with a trade that takes about the touch's
             // 1500 lots, plus a floor of other quote changes in its node.
             let touch_changed = ((sl / count / 1_500.0 + 0.05).min(0.9) * count).round() as u64;
-            touched += touch_changed;
             // Every trade of the tape weighs one: weights are counts.
             channel_classes.push(QuantityImpact {
-                lower_lots: *lower, weight: count, mean_lots: sl / count, excitation_strength: sg / count,
+                lower_lots: *lower, weight: count,
+                // No covariate tilt on the synthetic tape: the class law is its frequencies.
+                tilt: vec![0.0; model.market.features.len()], mean_lots: sl / count, excitation_strength: sg / count,
                 jump_weight: count, effective_jump_events: count, jump_ticks: sj / count, jump_ticks_squared: sj2 / count,
                 touch_weight: count, touch_changed_weight: touch_changed as f64,
                 forecast_weight: count, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.04,
@@ -215,9 +216,8 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
         impacts.push(EventImpact {
             weight: count, excitation_strength: g / count, jump_weight: count, effective_jump_events: count,
             jump_ticks: jump / count, jump_ticks_squared: jump2 / count, shared_node_weight: 0.0,
-            // Quote changes received about 2 ms after the trade of their node.
-            quote_offset_weight: touched as f64, quote_offset_seconds: 0.002, quote_offset_seconds_squared: 0.000_005,
-            quote_offset_max_seconds: 0.02,
+            // No prospective score of a conditional class law: the frequencies apply.
+            class_forecast_weight: 0.0, class_log_likelihood: 0.0, class_frequency_log_likelihood: 0.0,
         });
         classes.push(channel_classes);
     }
@@ -570,7 +570,8 @@ fn run() -> Result<()> {
             evidence: mm_core::control::model::QueueRemovalEvidence {
                 removed_lots: [6_000_000.0, 6_000_000.0], lot_seconds: [300_000_000.0, 300_000_000.0],
                 reached_generations: 300, unreached_generations: 100,
-                ahead_removed_lots: 50_000.0, uniform_ahead_removed_lots: 50_000.0,
+                // θ = ln ω = 0 (uniform allocation) from 300 informative generations.
+                informative_generations: 300, odds_score: 0.0, odds_information: 100.0,
             },
         }),
         touch_shift_rates: [mm_core::control::interval::Interval { lower: 0.3, upper: 0.5 }; 2],
@@ -694,7 +695,7 @@ fn run() -> Result<()> {
                 }).collect::<Vec<_>>() }))?),
                 queue_track: None, queue_entry: None, amend_entry: None, queue_entering: false,
                 filled_lots: 0, resting: true,
-                confirmed_resting_since_ns: Some(now_ns - 20_000_000_000), command_pending: inflight && side < 0, reduce_only: false,
+                command_pending: inflight && side < 0, reduce_only: false,
             });
         }
         state.execution.orders = std::sync::Arc::new(beliefs);
@@ -712,7 +713,6 @@ fn run() -> Result<()> {
                 previous_price: None, economic_cancel_filled: None, prepared_working_cut: None,
             });
         }
-        state.execution.updated_ns = now_ns;
     }
     eprintln!("initial halts cleared by the reconciled account: {:?}", state.halted);
     state.halted.clear();
