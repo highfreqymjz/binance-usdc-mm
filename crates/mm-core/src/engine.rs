@@ -3230,18 +3230,24 @@ impl State {
         // refinement its stage stops is no failure (the last finished
         // calendar stands).
         let refine = source_solve.as_ref().filter(|solve| solve.improvement_wanted()).map(|_| cell_target);
+        let funding_nodes: Vec<f64> = settlement.funding.iter()
+            .map(|cash| remaining.upper - cash.remaining_seconds)
+            .filter(|&elapsed| 0.0 < elapsed && elapsed < remaining.upper)
+            .collect();
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
-            // The calendar is solved by the stage's deadline (the kernel keeps
-            // its last finished calendar and stops refining when the next
-            // solve would not fit, `kernel::CalendarRequest`); the recursion
-            // on it takes what is left, and past it extends on the affine
-            // line within its published error (a ranking error, R3 §8).
+            // Solved once (no refinement) the calendar runs on the solve's own
+            // budget: the values near a boundary need it. A refinement keeps
+            // to the stage's deadline (the kernel keeps its last finished
+            // calendar and stops refining when the next solve would not fit,
+            // `kernel::CalendarRequest`).
+            let deadline = if refine.is_some() { deadline } else { None };
             let removal = model.execution.queue_removal.as_ref()
                 .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
             let law = review.borrow_mut().queue_service_law(
                 in_flight_seconds, removal, own_lots, level_lots, position_limits,
                 Some(crate::control::kernel::CalendarRequest {
                     horizon: remaining.upper, need, stop_target: first_target, refine,
+                    required_nodes: &funding_nodes,
                     previous: source_law.as_deref().map(|law| &law.calendar),
                     reads: [&reads[0], &reads[1]],
                 }),

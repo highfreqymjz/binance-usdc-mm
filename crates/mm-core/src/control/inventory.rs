@@ -1329,7 +1329,7 @@ impl InventoryPolicy {
             return Err("invalid finite-horizon publication".into());
         }
         let low = (earliest_clock - window).max(0.0);
-        let far = if far { parts } else { None };
+        let (far, clamp) = if far { (parts, None) } else { (None, parts) };
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
             // window starts past the transient of the boundary below it.
@@ -1379,7 +1379,34 @@ impl InventoryPolicy {
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
             gain: &solution.gain, bias: &solution.bias, step_seconds,
         };
-        let output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        // Each error within its trivial bound (`transient`): the transient
+        // after the boundary below the read window never exceeds the span S
+        // at it, so the true V is within S of the long-run line
+        // A = g t + b + d∞ where d∞ is known, and a computed value's error
+        // within its distance from A plus S.
+        if let Some(parts) = &clamp {
+            let span = parts.bound.span;
+            let mut segment = 0.0_f64;
+            for (node, (&time, scores)) in output.nodes.iter().zip(&output.scores).enumerate() {
+                let mut largest = 0.0_f64;
+                for at in 0..count {
+                    if let Some(constant) = parts.constants[at] {
+                        let line = solution.gain[at] * time + solution.bias[at] + constant;
+                        let trivial = (scores[at] - line).abs() + span;
+                        let error = &mut output.value_errors[node][at];
+                        *error = error.min(trivial);
+                        largest = largest.max(trivial);
+                    } else {
+                        largest = f64::INFINITY;
+                    }
+                }
+                if node > 0 {
+                    output.errors[node - 1] = output.errors[node - 1].min(segment.max(largest));
+                }
+                segment = largest;
+            }
+        }
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
         eprintln!("inventory calendar values: {} times, step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
             output.times, output.nodes.len(), output.nodes[0]);
@@ -1409,11 +1436,6 @@ impl InventoryPolicy {
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
         solution: &super::smdp::Solution, constraints: &OperatingConstraints, windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
     ) -> Result<std::result::Result<(FarParts, Option<String>), String>> {
-        if self.states.iter().any(|state| state.reference_action.is_some()) {
-            // Embedded-state mixing does not bound finite-horizon values
-            // when the paths can regenerate at different calendar times.
-            return Ok(Err("quote cycles require a finite-calendar value".into()));
-        }
         let count = self.states.len();
         let low = (earliest_clock - window).max(0.0);
         if let Some(cash) = self.funding.iter().find(|cash| low < cash.remaining_seconds && cash.remaining_seconds <= now) {
@@ -1647,6 +1669,7 @@ impl InventoryPolicy {
         // the lattice.
         let cycle_law = |cycle: &ReferenceCycle, at: usize| -> Option<ReviewLaw> {
             let mut reward = cycle.profit - request_weight * cycle.requests - capital_weight * cycle.capital_seconds;
+            reward += holding[at] * cycle.rejection_seconds;
             let mut successors = Vec::with_capacity(cycle.reach.len() + 1);
             let (mut above, mut rested) = (1.0, 0.0);
             for filled in 0..=cycle.reach.len() {
@@ -2046,15 +2069,25 @@ impl InventoryPolicy {
             let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
-            let (parts, mut near) = match policy.far_test(horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows, work)? {
-                Ok((parts, near)) => (Some(parts), near),
-                Err(reason) => (None, Some(reason)),
+            let has_quotes = policy.states.iter().any(|state| state.reference_action.is_some());
+            let (parts, near) = if has_quotes {
+                (None, Some("the quoted policy requires its joint cycle calendar".into()))
+            } else {
+                match policy.far_test(horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows, work)? {
+                    Ok((parts, near)) => (Some(parts), near),
+                    Err(reason) => (None, Some(reason)),
+                }
             };
             if let Some(reason) = &near && !value_windows.calendar_ready.get() {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
                 value_windows.calendar_ready.set(true);
                 // The published quotes valued again on the calendar, kept
                 // only when every one of them is.
+                // The calendar near a boundary (`ValueWindows::calendar`
+                // decides what of the stage's deadline it keeps) and the
+                // recursion on it, which is what the values are: the recursion
+                // runs on the solve's own budget, not a share of the stage
+                // (the stages after it are small).
                 let solved = (value_windows.calendar.borrow_mut())(deadline, work).and_then(|()| {
                     let mut cycles = Vec::new();
                     for at in 0..count {
@@ -2073,37 +2106,17 @@ impl InventoryPolicy {
                         }
                     },
                     Err(reason) if reason.starts_with("Unknown") || solver_resource_exhausted(&reason) => {
-                        eprintln!("inventory values near a boundary without a calendar ({reason})");
                         value_windows.calendar_failed.set(true);
+                        return Err(reason);
                     }
                     Err(reason) => return Err(reason),
                 }
             }
-            // Near a boundary without a calendar, the long-run reference and
-            // the transient bound as its (ranking) error.
-            let far_publication = parts.is_some() && (near.is_none() || value_windows.calendar_failed.get());
-            if parts.is_none() && near.is_none() {
-                near = Some("no far-from-boundary publication".into());
-            }
-            let computed = policy.finite_horizon_values(
-                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts.clone(),
-                far_publication, deadline, work,
-            );
-            // A recursion stopped before the clock publishes nothing; the
-            // long-run reference within the transient bound stands instead
-            // (a ranking error), and the stop is reported.
-            let (values, at_now, slope, (stopped, completed, measured)) = match (computed, parts) {
-                (Err(reason), Some(parts)) if !far_publication && reason.starts_with("Unknown: calendar recursion stopped") => {
-                    eprintln!("inventory values: {reason}; the long-run reference within the transient bound instead");
-                    value_windows.calendar_failed.set(true);
-                    let (values, at_now, slope, (_, _, measured)) = policy.finite_horizon_values(
-                        horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution,
-                        Some(parts), true, deadline, work,
-                    )?;
-                    (values, at_now, slope, (Some(reason), 0.0, measured))
-                }
-                (computed, _) => computed?,
-            };
+            let far_publication = parts.is_some() && near.is_none();
+            let (values, at_now, slope, (stopped, completed, measured)) = policy.finite_horizon_values(
+                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts,
+                far_publication, if far_publication { deadline } else { None }, work,
+            )?;
             Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured, near))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over

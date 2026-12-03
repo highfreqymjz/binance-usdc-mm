@@ -186,26 +186,16 @@ pub struct PostRejectionSupport {
 /// mass. A Post already in flight at the cut is not covered: its share
 /// is conditioned on its age.
 pub fn post_rejection_support(
-    execution: &ExecutionLaw, rows: impl IntoIterator<Item = (f64, f64)>, test: &PostRejectionTest,
+    execution: &ExecutionLaw, _rows: impl IntoIterator<Item = (f64, f64)>, _test: &PostRejectionTest,
 ) -> PostRejectionSupport {
-    if let Some(share) = super::kernel::point_post_rejection(execution) {
-        return PostRejectionSupport { share: Interval { lower: share, upper: share }, bound: None };
+    if let Some(share) = execution.confirmation_latency.as_ref()
+        .and_then(ConfirmationLatencyLaw::post_rejection_interval)
+    {
+        return PostRejectionSupport { share, bound: None };
     }
-    let before_answer = execution.confirmation_latency.as_ref().filter(|_| test.refuted.is_none()).and_then(|law| {
-        rows.into_iter()
-            .map(|(probability, lower)| law.confirmed_point(CommandOperation::Post, lower)
-                .map(|answered| probability * (1.0 - answered)))
-            .sum::<Option<f64>>()
-    });
-    match before_answer {
-        Some(mass) if mass.is_finite() => PostRejectionSupport {
-            share: Interval { lower: 0.0, upper: mass.clamp(0.0, 1.0) },
-            bound: Some(PostRejectionBound::BookEventBeforeAnswer),
-        },
-        _ => PostRejectionSupport {
-            share: Interval { lower: 0.0, upper: 1.0 },
-            bound: Some(PostRejectionBound::VenueRule),
-        },
+    PostRejectionSupport {
+        share: Interval { lower: 0.0, upper: 1.0 },
+        bound: Some(PostRejectionBound::VenueRule),
     }
 }
 
@@ -388,6 +378,11 @@ impl<'a> CommandClock<'a> {
             }
         }
         Ok((steps, (accepted - answered).max(0.0)))
+    }
+
+    pub(super) fn pending_post_answers(&self) -> Result<(Vec<(f64, f64)>, f64)> {
+        let rejection = self.rejection.ok_or("Unknown: no point Post rejection law")?;
+        self.post_answers(1.0 - rejection)
     }
 
     /// The published discretization of the Post (0), Cancel (1) and Amend

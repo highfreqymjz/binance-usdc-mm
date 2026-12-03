@@ -784,6 +784,7 @@ impl Session {
             evidence_hash: evidence_hash.clone(),
             contract_sha256: mm_core::joint::controller::fingerprint(&self.binding.contract)?,
             receive_ns,
+            request_started_ns: None,
             wall_time_ns: None,
             valid_until_ns,
             clock_offset_ms: None,

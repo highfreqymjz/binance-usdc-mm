@@ -972,6 +972,7 @@ struct Present {
     lots: i64,
     width: i64,
     life: Life,
+    pending_entry: Option<kernel::PendingPostEntry>,
 }
 
 const TARGET: usize = 0;
@@ -1055,7 +1056,7 @@ struct LiveScan<'a> {
 /// start from, served by the row): index ℓ is the value of ℓ remaining lots.
 /// Beside the values, index ℓ of the second vector is the probability that
 /// lot ℓ fills after the row (`remainder_values`).
-type RowCache = std::collections::HashMap<(usize, i64, bool), (Vec<f64>, Vec<f64>)>;
+type RowCache = std::collections::HashMap<(usize, i64, bool, u64), (Vec<f64>, Vec<f64>)>;
 
 impl LiveScan<'_> {
     /// The queue ahead of `order` `seconds` after the cut, exact on whole
@@ -1277,7 +1278,9 @@ impl LiveScan<'_> {
         let table = &self.continuation.sides[usize::from(side > 0)];
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
-        let later = self.remaining - row.elapsed_seconds;
+        let entry = present.pending_entry.map_or(row.elapsed_seconds, |entry| entry.seconds);
+        let later = self.remaining - entry;
+        let pending_seconds = present.pending_entry.map_or(0.0, |entry| entry.wait_seconds);
         let edge = s * u * (self.reference_ticks - price as f64) - self.fee_per_lot(price)?;
         let step = |lots: i64, time: f64| -> Result<f64> {
             Ok(self.value(lots, time)? - self.value(lots - i64::from(side), time)?)
@@ -1326,7 +1329,7 @@ impl LiveScan<'_> {
                 }
                 accumulated += s * u * (lot.mark + lot.recede * flown_mark + lot.recede_mark * flown);
                 let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
-                accumulated -= self.capital_weight * (capital - previous_capital) * lot.rest_seconds;
+                accumulated -= self.capital_weight * (capital - previous_capital) * (pending_seconds + lot.rest_seconds);
                 previous_capital = capital;
                 values.push(accumulated - self.request_weight * (1.0 - now(j) - lot.fill).max(0.0));
             }
@@ -1356,7 +1359,7 @@ impl LiveScan<'_> {
                     accumulated += s * u * flown_mark;
                 }
                 let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
-                accumulated -= self.capital_weight * (capital - previous_capital) * flight.seconds * (1.0 - now(j));
+                accumulated -= self.capital_weight * (capital - previous_capital) * (pending_seconds + flight.seconds * (1.0 - now(j)));
                 previous_capital = capital;
                 values.push(accumulated - if resting { self.request_weight * (1.0 - now(j)) } else { 0.0 });
             }
@@ -1371,7 +1374,7 @@ impl LiveScan<'_> {
         &self, cache: &'c mut RowCache, row: &kernel::LivePointRow, present: &Present, after: i64,
         served: Option<usize>, work: &mut dyn SolverWork,
     ) -> Result<&'c (Vec<f64>, Vec<f64>)> {
-        let key = (present.slot, after, served.is_some());
+        let key = (present.slot, after, served.is_some(), present.pending_entry.map_or(0, |entry| entry.seconds.to_bits()));
         if !cache.contains_key(&key) {
             let values = self.remainder_values(row, present, after, served, work)?;
             cache.insert(key, values);
@@ -1530,7 +1533,7 @@ impl LiveScan<'_> {
             Ok(2.0 * bids * asks)
         };
         let reached = row.aggressor.zip(row.measure).and_then(|(aggressor, channel)| present.iter().position(|order|
-            order.order.side == -aggressor && order.lots > 0
+            order.slot != PENDING && order.order.side == -aggressor && order.lots > 0
                 && Self::at_or_inside(order.order.side, order.order.price, self.touch.bid_ticks, self.touch.ask_ticks))
             .map(|index| (index, channel)));
         let Some((index, channel)) = reached else {
@@ -1575,8 +1578,8 @@ impl LiveScan<'_> {
             return Err("live action has no target quantity".into());
         }
         let maximum = *lots.last().ok_or("live action has no target quantity")?;
-        let concurrent = action.concurrent.map(|(order, lots)| Present { slot: CONCURRENT, order, lots, width: lots, life: Life::Resting });
-        let alternate = action.alternate.map(|(order, lots)| Present { slot: ALTERNATE, order, lots, width: lots, life: Life::AmendInFlight });
+        let concurrent = action.concurrent.map(|(order, lots)| Present { slot: CONCURRENT, order, lots, width: lots, life: Life::Resting, pending_entry: None });
+        let alternate = action.alternate.map(|(order, lots)| Present { slot: ALTERNATE, order, lots, width: lots, life: Life::AmendInFlight, pending_entry: None });
         let price = action.prices().fold(self.touch.mark_floor_ticks, i64::max);
         let fixed = self.inventory.unsigned_abs()
             + concurrent.map_or(0, |order| order.lots.unsigned_abs());
@@ -1603,6 +1606,19 @@ impl LiveScan<'_> {
             let alive = standing.live;
             let alternate_alive = if alternate.is_some() { self.standing(Life::AmendInFlight, index)?.live } else { 0.0 };
             let pending = if alternate.is_some() { 0.0 } else { standing.pending };
+            let entries = if pending > 0.0 {
+                let (entries, unresolved) = self.nodes.pending_posts(index)?;
+                if unresolved > 0.0 || entries.iter().any(|entry| entry.seconds >= self.remaining) {
+                    return Err("Unknown: accepted Post has an unpriced pending or terminal obligation".into());
+                }
+                let entry_mass = entries.iter().map(|entry| entry.weight).sum::<f64>();
+                if (entry_mass - pending).abs() > super::reward::branch_mass_tolerance(self.clock.points()) {
+                    return Err("Unknown: Post entry mass disagrees with the row command law".into());
+                }
+                entries
+            } else {
+                &[]
+            };
             let gone = (1.0 - alive - alternate_alive - pending).max(0.0);
             let (mut shared, mut shared_read) = (hold, 0.0);
             // The branch values present at the row (each unweighted).
@@ -1627,30 +1643,22 @@ impl LiveScan<'_> {
                 if let Some((order, life)) = action.target.filter(|_| alive > 0.0) {
                     // The target's queue values are cached at its largest
                     // quantity, so every L reads the same vectors.
-                    let target = Present { slot: TARGET, order, lots: target_lots, width: maximum, life: life.after() };
+                    let target = Present { slot: TARGET, order, lots: target_lots, width: maximum, life: life.after(), pending_entry: None };
                     let present: Vec<Present> = std::iter::once(target).chain(concurrent).collect();
                     let branch = self.branch_value(row, &present, &mut cache, work)?;
                     here.push(branch);
                     value += alive * branch;
                     lots_read += alive * self.branch_lots(row, &present, &mut cache, work)?;
                 }
-                if let Some((order, life)) = action.target.filter(|_| pending > 0.0) {
-                    // The Post is accepted but not yet in the book at the
-                    // row's time (final design §6: the command competes
-                    // with the public events until it takes effect). The
-                    // row's trade cannot fill it; the row plays out over
-                    // the other order, and the whole quantity then rests
-                    // from the back of its level with its queue value
-                    // after the row. Its queue is the level at the cut: a
-                    // trade of the row that consumed part of that level
-                    // leaves fewer lots ahead than this takes, so it never
-                    // adds a fill.
-                    let coming = Present { slot: PENDING, order, lots: target_lots, width: maximum, life: life.after() };
-                    let present: Vec<Present> = std::iter::once(coming).chain(concurrent).collect();
-                    let branch = self.branch_value(row, &present, &mut cache, work)?;
-                    here.push(branch);
-                    value += pending * branch;
-                    lots_read += pending * self.branch_lots(row, &present, &mut cache, work)?;
+                if let Some((order, _)) = action.target {
+                    for &entry in entries {
+                        let coming = Present { slot: PENDING, order, lots: target_lots, width: maximum, life: Life::Resting, pending_entry: Some(entry) };
+                        let present: Vec<Present> = std::iter::once(coming).chain(concurrent).collect();
+                        let branch = self.branch_value(row, &present, &mut cache, work)?;
+                        here.push(branch);
+                        value += entry.weight * branch;
+                        lots_read += entry.weight * self.branch_lots(row, &present, &mut cache, work)?;
+                    }
                 }
                 let gross = fixed + alternate_lots.max(target_lots.unsigned_abs());
                 value -= self.capital_weight * self.capital_money(price, gross)? * row.elapsed_seconds;
