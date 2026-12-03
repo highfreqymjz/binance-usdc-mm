@@ -96,7 +96,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v53", policy, binding))
+    fingerprint(&("control-learner-v54", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -153,46 +153,6 @@ impl MarketStatistics {
     }
 }
 
-// The existing command-effect family spends 2.5% across its cells,
-// outcomes and two tails. Use the same nominal budget per touch regime.
-const INVERSE_COVERAGE_MISSES: f64 = 40.0;
-
-fn touch_log_threshold(count: u64) -> Result<Interval> {
-    let count = i128::from(count);
-    // Four touch estimands, two tails each, and telescoping count weights
-    // 1 / ((n + 1)(n + 2)). The weights sum to one over all looks.
-    Interval::point(8.0 * INVERSE_COVERAGE_MISSES).ln()?
-        .add(Interval::from_integer(count + 1).ln()?)?
-        .add(Interval::from_integer(count + 2).ln()?)
-}
-
-fn touch_rate(count: u64, exposure_seconds: f64) -> Result<Interval> {
-    let n = Interval::from_integer(i128::from(count));
-    let limit = touch_log_threshold(count)?;
-    let deviation = n.scale(2.0)?.mul(limit)?.sqrt()?;
-    // Invert the counting-process exponential bound. The Poisson
-    // divergence is at least (n - a)^2 / (2 max(n, a)), for compensator a.
-    let exposure = Interval::point(exposure_seconds);
-    let lower = n.sub(deviation)?.div_positive(exposure)?.lower.max(0.0);
-    let upper = n.add(deviation)?.add(limit.scale(2.0)?)?.div_positive(exposure)?.upper;
-    Interval::new(lower, upper)
-}
-
-/// Two-sided Hoeffding enclosure of a binomial fraction at the touch-law
-/// confidence threshold.
-fn binomial_fraction(up: u64, total: u64) -> Result<Interval> {
-    if up > total {
-        return Err("binomial successes exceed trials".into());
-    }
-    if total == 0 {
-        return Interval::new(0.0, 1.0);
-    }
-    let n = Interval::from_integer(i128::from(total));
-    let fraction = Interval::from_integer(i128::from(up)).div_positive(n)?;
-    let margin = touch_log_threshold(total)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
-    fraction.add(Interval::new(-margin, margin)?)?.probability()
-}
-
 // ---------------------------------------------------------------- execution statistics
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -237,7 +197,6 @@ struct QueueServiceStatistics {
     generations: u64,
     traded_lots: u64,
     depleted_lots: u64,
-    depleted_lots_squared: u128,
 }
 
 impl QueueServiceStatistics {
@@ -259,8 +218,6 @@ impl QueueServiceStatistics {
         self.generations = self.generations.saturating_add(1);
         self.traded_lots = self.traded_lots.saturating_add(traded.unsigned_abs());
         self.depleted_lots = self.depleted_lots.saturating_add(depleted);
-        self.depleted_lots_squared = self.depleted_lots_squared
-            .saturating_add(u128::from(depleted) * u128::from(depleted));
     }
 
     fn observe(&mut self, before: &State, event: &Event, after: &State) {
@@ -351,22 +308,10 @@ impl QueueServiceStatistics {
         }
     }
 
-    /// The point trade share ΣT/ΣD and a Hoeffding enclosure of the
-    /// depletion-weighted mean of the per-generation shares T_i/D_i, at the
-    /// touch laws' anytime threshold. Unknown without depleted queue ahead.
-    fn law(&self) -> Result<(Option<f64>, Interval)> {
-        if self.depleted_lots == 0 {
-            return Ok((None, Interval::new(0.0, 1.0)?));
-        }
-        let depleted = Interval::from_integer(i128::from(self.depleted_lots));
-        let share = Interval::from_integer(i128::from(self.traded_lots)).div_positive(depleted)?.probability()?;
-        let point = self.traded_lots as f64 / self.depleted_lots as f64;
-        let concentration = Interval::from_integer(i128::try_from(self.depleted_lots_squared)
-            .map_err(|_| "queue depletion moment overflow")?)
-            .div_positive(depleted.mul(depleted)?)?;
-        let margin = touch_log_threshold(self.generations)?.mul(concentration)?.scale(0.5)?.sqrt()?.upper;
-        let enclosure = share.add(Interval::new(-margin, margin)?)?.probability()?;
-        Ok((Some(point.clamp(enclosure.lower, enclosure.upper)), enclosure))
+    /// The point trade share ΣT/ΣD over generations. Unknown without
+    /// depleted queue ahead.
+    fn law(&self) -> Option<f64> {
+        (self.depleted_lots > 0).then(|| self.traded_lots as f64 / self.depleted_lots as f64)
     }
 }
 
@@ -379,58 +324,41 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     samples.push_back(sample);
 }
 
-/// Enclose each operation's confirmation-time distribution by its empirical
-/// CDF at order statistics of the confirmed samples and a uniform DKW band
-/// P(sup |F_n - F| > e) <= 2 exp(-2 n e^2). The band uses the same anytime
-/// coverage threshold as the touch laws, which bounds ln(2 / miss) for every
-/// sample count at once. Points finer than the band carry no information, so
-/// about 1/e order statistics are kept, evenly spaced in confirmed rank.
+/// Each operation's confirmation-time law: the empirical CDF over every
+/// attempted decision command of the answered times, at each distinct
+/// answered time (rejected, abandoned or untimed attempts count as never
+/// answered).
 fn confirmation_latency_law(
     samples: &[VecDeque<(Option<f64>, bool)>; 3],
-    amend_terminations: u64,
-    amend_outcomes: u64,
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
-    // The empirical CDF over `total` attempts of the answered times, at
-    // about 1/e order statistics, with the DKW band and the point CDF.
-    let cdf_points = |answered: &mut Vec<f64>, total: usize| -> Result<Vec<ConfirmationLatencyPoint>> {
+    let cdf_points = |answered: &mut Vec<f64>, total: usize| -> Vec<ConfirmationLatencyPoint> {
         if total == 0 || answered.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         answered.sort_by(f64::total_cmp);
-        let n = Interval::from_integer(total as i128);
-        let band = touch_log_threshold(total as u64)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
-        let levels = (1.0 / band).ceil().min(answered.len() as f64).max(1.0) as usize;
-        let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(levels);
-        for level in 1..=levels {
-            let rank = (level * answered.len()).div_ceil(levels);
-            let seconds = answered[rank - 1];
-            if points.last().is_some_and(|point| point.seconds >= seconds) {
-                continue;
+        let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
+        for (rank, &seconds) in answered.iter().enumerate() {
+            let point = (rank + 1) as f64 / total as f64;
+            match points.last_mut() {
+                Some(last) if last.seconds == seconds => last.point = Some(point),
+                _ => points.push(ConfirmationLatencyPoint { seconds, point: Some(point) }),
             }
-            let at_or_below = answered.partition_point(|sample| *sample <= seconds);
-            let cdf = Interval::from_integer(at_or_below as i128).div_positive(n)?;
-            let confirmed = cdf.add(Interval::new(-band, band)?)?.probability()?;
-            let point = (at_or_below as f64 / total as f64).clamp(confirmed.lower, confirmed.upper);
-            points.push(ConfirmationLatencyPoint { seconds, confirmed, point: Some(point) });
         }
-        Ok(points)
+        points
     };
     let timed = |seconds: &Option<f64>| seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
     let mut law = ConfirmationLatencyLaw::default();
     let amends = &samples[2];
-    // The share of answered amendments the venue terminated, over every
-    // answered amendment (counted by identity, with or without its time).
-    law.amend_termination = Some(binomial_fraction(amend_terminations, amend_outcomes)?);
     if !amends.is_empty() {
         let mut answered: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
             .filter_map(|(seconds, _)| timed(seconds)).collect();
-        law.amend_terminated = Some(cdf_points(&mut answered, amends.len())?);
+        law.amend_terminated = Some(cdf_points(&mut answered, amends.len()));
     }
     for (operation, observations) in samples.iter().enumerate() {
         let mut confirmed: Vec<f64> = observations.iter().filter(|(_, terminated)| !*terminated)
             .filter_map(|(seconds, _)| timed(seconds)).collect();
-        law.operations[operation] = cdf_points(&mut confirmed, observations.len())?;
+        law.operations[operation] = cdf_points(&mut confirmed, observations.len());
     }
     law.validate()?;
     Ok(law)
@@ -1073,26 +1001,14 @@ impl ExecutionStatistics {
     }
 
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
-        let (service_fraction_point, service_fraction) = self.queue_service.law()?;
+        let service_fraction_point = self.queue_service.law();
         let exposure = market.touch_exposure_seconds;
         if !exposure.is_finite() || exposure <= 0.0 {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            service_fraction,
             service_fraction_point,
-            touch_shift_rates: [
-                touch_rate(market.touch_shifts[0], exposure)?,
-                touch_rate(market.touch_shifts[1], exposure)?,
-            ],
-            touch_shift_up_fraction: [
-                binomial_fraction(market.touch_shift_up[0], market.touch_shifts[0])?,
-                binomial_fraction(market.touch_shift_up[1], market.touch_shifts[1])?,
-            ],
-            post_rejection: Some(binomial_fraction(self.outcomes.post_rejections, self.outcomes.posts)?),
-            confirmation_latency: Some(confirmation_latency_law(
-                &self.decision_confirmations, self.outcomes.amend_terminations, self.outcomes.amends,
-            )?),
+            confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
@@ -3541,10 +3457,7 @@ impl ControlSolver {
                     let unchanged = revised_market.is_none() && previous_model.is_some_and(|previous| {
                         let prior = &previous.execution;
                         execution.same_execution_parameters(prior)
-                            || (execution.post_rejection == prior.post_rejection
-                                && execution.confirmation_latency == prior.confirmation_latency
-                                && execution.service_fraction == prior.service_fraction
-                                && execution.service_fraction_point == prior.service_fraction_point
+                            || (execution.same_command_parameters(prior)
                                 && !super::public_learner::cadence_due(
                                     execution.evidence.touch_shifts.iter().sum(),
                                     prior.evidence.touch_shifts.iter().sum(),
