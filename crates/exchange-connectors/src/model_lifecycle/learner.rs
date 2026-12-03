@@ -3002,16 +3002,17 @@ fn local_mark_risk(
                     if let Some(reason) = rejected {
                         eprintln!("conditional price response not applied: {reason}");
                     }
-                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: weight, mean s, rms s, max |s|): {:?}; operator defect {defect:e} over {horizon_seconds} s",
+                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: weight, mean s, rms s, max |s|; class law forecasts: weight, mean ln p conditional, mean ln p by frequency alone): {:?}; operator defect {defect:e} over {horizon_seconds} s",
                         response.impacts.iter().map(|impact| (impact.weight, impact.excitation_strength, impact.jump_weight,
                             impact.effective_jump_events, impact.shared_node_weight, impact.jump_ticks, impact.jump_standard_error(),
                             impact.quote_offset_weight, impact.quote_offset_seconds, impact.quote_offset_seconds_squared.sqrt(),
-                            impact.quote_offset_max_seconds)).collect::<Vec<_>>());
-                    eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, weight, mean lots, P(touch changes), mean g, attributed weight, its effective trades, mean mid jump ticks, its standard error, forecast weight, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
+                            impact.quote_offset_max_seconds, (impact.class_forecast_weight, impact.class_log_likelihood,
+                            impact.class_frequency_log_likelihood))).collect::<Vec<_>>());
+                    eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, weight, mean lots, P(touch changes), mean g, attributed weight, its effective trades, mean mid jump ticks, its standard error, forecast weight, mean forecast error ticks, mean squared forecast error ticks², tilt θ per covariate): {:?}",
                         response.classes.iter().map(|classes| classes.iter().map(|class| (class.lower_lots, class.weight,
                             class.mean_lots, class.touch_change(), class.excitation_strength, class.jump_weight,
                             class.effective_jump_events, class.jump_ticks, class.jump_standard_error(),
-                            class.forecast_weight, class.forecast_error_ticks, class.forecast_error_ticks_squared))
+                            (class.forecast_weight, class.forecast_error_ticks, class.forecast_error_ticks_squared), &class.tilt))
                             .collect::<Vec<_>>()).collect::<Vec<_>>());
                 }
                 Err(reason) => eprintln!("conditional price response unavailable: {reason}"),
@@ -3026,7 +3027,7 @@ fn local_mark_risk(
         Ok((response, _, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
-    let law = fingerprint(&("local-conditional-price-response-v2", &law, &price_response, &price_response_unavailable))?;
+    let law = fingerprint(&("local-conditional-price-response-v3", &law, &price_response, &price_response_unavailable))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,

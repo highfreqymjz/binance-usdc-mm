@@ -519,6 +519,17 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// The forgetting rate of the batch being observed. Transient.
     #[serde(skip)]
     forgetting_rate: Option<f64>,
+    /// [aggressor sell, aggressor buy]: the conditional class law of the
+    /// side's trades given the visible state
+    /// (`mm_core::joint::online::ConditionalClassLaw`), over the `ClassKey`
+    /// categories, and (Σw, Σw ln p, Σw ln p_frequency) of its prospective
+    /// score, discounted like the sums.
+    class_laws: [Option<mm_core::joint::online::ConditionalClassLaw>; 2],
+    class_scores: [[f64; 3]; 2],
+    /// The baseline covariates of the market state before the batch being
+    /// observed: the state each of its trades arrives in. Transient.
+    #[serde(skip)]
+    features_before: Option<Vec<f64>>,
 }
 
 /// Entries of one category's discounted sums (`TradeImpacts::sums`). w is
@@ -649,6 +660,7 @@ impl TradeImpacts {
         self.quotes.clear();
         self.quote_ms = None;
         self.trade_ms = None;
+        self.features_before = None;
     }
 
     fn sum(&mut self, side: usize, category: usize) -> &mut [f64; SUMS] {
@@ -686,6 +698,12 @@ impl TradeImpacts {
                     *value *= decay;
                 }
             }
+            for scores in &mut self.class_scores {
+                scores.iter_mut().for_each(|value| *value *= decay);
+            }
+            for law in self.class_laws.iter_mut().flatten() {
+                law.discount(decay);
+            }
         }
         self.discounted_ns = Some(self.discounted_ns.map_or(receive_ns, |last| last.max(receive_ns)));
     }
@@ -722,7 +740,7 @@ impl TradeImpacts {
     fn observe_trade(
         &mut self, state: &State, trade: &mm_core::facts::PublicTrade, ms: Option<u64>, forgetting_rate: Option<f64>,
     ) {
-        let observed = (|| -> Result<(String, (OpenTrade, f64, f64))> {
+        let observed = (|| -> Result<(String, (OpenTrade, f64, f64, usize))> {
             let model = state.model.as_ref().filter(|_| state.model_fault.is_none() && state.model_unavailable.is_none())
                 .ok_or("no installed model")?;
             let law = &model.market;
@@ -741,10 +759,12 @@ impl TradeImpacts {
                     .iter().find(|(_, category)| *category == index).map_or(0, |(lower, _)| lots - lower),
                 _ => 0,
             };
+            // The category index space of the channel (`ClassKey`).
+            let categories = marks.bins.len() + 2;
             Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, ms, receive_ns: trade.receive_ns },
-                excess as f64, strength)))
+                excess as f64, strength, categories)))
         })();
-        let Ok((basis, (current, lots, strength))) = observed else {
+        let Ok((basis, (current, lots, strength, categories))) = observed else {
             self.interrupt();
             return;
         };
@@ -752,6 +772,12 @@ impl TradeImpacts {
             *self = Self { market_basis_sha256: Some(basis), ..Self::default() };
         }
         self.discount(trade.receive_ns, forgetting_rate);
+        // The class law forecasts the trade's class from the state it came
+        // into, then learns from it.
+        if let (Some(category), Some(z)) = (current.category, self.features_before.take()) {
+            self.observe_class(current.side, category, categories, &z);
+            self.features_before = Some(z);
+        }
         // The service quantity law counts every trade with nq at once.
         if let Some(category) = current.category {
             let weight = self.weight_of(current.receive_ns);
@@ -764,6 +790,32 @@ impl TradeImpacts {
         self.trade_ms = Some(current.ms);
         self.open.push_back(current);
         self.settle();
+    }
+
+    /// One step of the side's conditional class law on a trade of
+    /// `category` at covariates `z`, against the class weights before the
+    /// trade. A law of other dimensions (a changed covariate set) starts
+    /// again; a step the law refuses leaves it unchanged.
+    fn observe_class(&mut self, side: usize, category: usize, categories: usize, z: &[f64]) {
+        let weights: Vec<f64> = (0..categories)
+            .map(|index| self.sums[side].get(index).map_or(0.0, |sum| sum[WEIGHT]))
+            .collect();
+        if self.class_laws[side].as_ref().is_none_or(|law| law.categories != categories || law.features != z.len()) {
+            self.class_laws[side] = mm_core::joint::online::ConditionalClassLaw::new(categories, z.len()).ok();
+            self.class_scores[side] = [0.0; 3];
+        }
+        let Some(law) = &mut self.class_laws[side] else { return };
+        let mut stepped = law.clone();
+        let Ok(forecast) = stepped.observe(&weights, z, category) else { return };
+        *law = stepped;
+        if let Some(log_probability) = forecast {
+            let frequency = (weights[category] / weights.iter().sum::<f64>()).ln();
+            let held = &mut self.class_scores[side];
+            let next = [held[0] + 1.0, held[1] + log_probability, held[2] + frequency];
+            if next.iter().all(|value| value.is_finite()) {
+                *held = next;
+            }
+        }
     }
 
     /// Attribute each node the quote stream has passed, and drop the quotes
@@ -834,7 +886,7 @@ impl TradeImpacts {
     /// class, its weight its frequency, so the classes hold exactly the sums
     /// of the side; one without an attributed mark or touch outcome makes
     /// the whole side Unknown: nothing joins a neighbouring category.
-    fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw)
+    fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw, features: usize)
         -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
     {
         let sums = &self.sums[side];
@@ -852,9 +904,15 @@ impl TradeImpacts {
                 *total += value;
             }
             let scored = sum[SCORED];
+            // θ of the class; the law's prior value 0 before it learned
+            // under these covariates.
+            let tilt = self.class_laws[side].as_ref()
+                .filter(|law| law.features == features && index < law.categories)
+                .map_or_else(|| vec![0.0; features], |law| law.tilt(index).to_vec());
             classes.push(mm_core::joint::response::QuantityImpact {
                 lower_lots,
                 weight: sum[WEIGHT],
+                tilt,
                 mean_lots: lower_lots as f64 + sum[LOTS] / sum[WEIGHT],
                 excitation_strength: sum[STRENGTH] / sum[WEIGHT],
                 jump_weight: sum[JUMP_WEIGHT],
@@ -871,6 +929,7 @@ impl TradeImpacts {
             });
         }
         let [offsets, offset, offset_squared, offset_max] = self.quote_offsets[side];
+        let [class_scored, class_log, class_frequency] = self.class_scores[side];
         (total[WEIGHT] >= 1.0 && total[JUMP_WEIGHT] >= 1.0 && total[JUMP_WEIGHT_SQUARED] > 0.0).then(|| (
             mm_core::joint::response::EventImpact {
                 weight: total[WEIGHT],
@@ -886,6 +945,9 @@ impl TradeImpacts {
                 quote_offset_seconds: if offsets > 0.0 { offset / offsets } else { 0.0 },
                 quote_offset_seconds_squared: if offsets > 0.0 { offset_squared / offsets } else { 0.0 },
                 quote_offset_max_seconds: offset_max,
+                class_forecast_weight: class_scored,
+                class_log_likelihood: if class_scored > 0.0 { class_log / class_scored } else { 0.0 },
+                class_frequency_log_likelihood: if class_scored > 0.0 { class_frequency / class_scored } else { 0.0 },
             },
             classes,
         ))
@@ -903,7 +965,7 @@ impl TradeImpacts {
         }
         let (impacts, classes) = market.parameters.channels.iter().enumerate().map(|(channel, law)| {
             let aggressor = market.aggressor_of_channel(channel)?;
-            self.impact(usize::from(aggressor > 0), &law.marks).ok_or_else(|| -> String {
+            self.impact(usize::from(aggressor > 0), &law.marks, market.features.len()).ok_or_else(|| -> String {
                 format!("aggressor {aggressor} trades hold less than one unit of attributed price-change weight")
             })
         }).collect::<Result<(Vec<_>, Vec<_>)>>()?;
@@ -1089,6 +1151,11 @@ impl Learning {
                 _ => {}
             }
         }
+        // The covariates this batch left are the state the next batch's
+        // trades arrive in.
+        self.trade_impacts.features_before = batch.applied_state.market.as_ref()
+            .filter(|market| market.degraded.is_none() && market.features.iter().all(|value| value.is_finite()))
+            .map(|market| market.features.clone());
     }
 
     /// The public trade run ended: the open trade's successor is unobserved.
