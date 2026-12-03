@@ -566,8 +566,8 @@ pub struct ExecutionLaw {
     /// leaves by cancellation (final design §6). [0, 1] while unidentified.
     pub service_fraction: Interval,
     /// Point estimate of the same share from real own-order lifecycles and
-    /// public prints: ΣT/ΣD over generations. None (Unknown) without
-    /// evidence; never a default. The point FIFO law consumes it.
+    /// public prints: ΣT/ΣD over generations. None without evidence; the
+    /// point FIFO law then reads `service_share_point`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_fraction_point: Option<f64>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
@@ -715,6 +715,18 @@ impl ConfirmationLatencyLaw {
 }
 
 impl ExecutionLaw {
+    /// The share of the queue ahead that trades must consume before an
+    /// order is reached, as the point FIFO law reads it: the estimate from
+    /// own-order lifecycles, or, before any own order has rested, the upper
+    /// end of its enclosure (1 while unidentified: nobody ahead cancels,
+    /// the whole queue must trade first). That end understates every fill;
+    /// it is the bound, not an estimate. Requiring the estimate before any
+    /// quote could be valued left the account unable to place the orders
+    /// whose lifecycles are its only evidence (Tokyo 01:30 UTC, after the
+    /// learner restarted from the watchdog's takeover).
+    pub fn service_share_point(&self) -> f64 {
+        self.service_fraction_point.unwrap_or(self.service_fraction.upper)
+    }
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {

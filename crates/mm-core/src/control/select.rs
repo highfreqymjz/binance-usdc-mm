@@ -1062,8 +1062,7 @@ struct LiveScan<'a> {
 type RowCache = std::collections::HashMap<(usize, i64, bool), Vec<f64>>;
 
 impl LiveScan<'_> {
-    fn point_queue(share: Option<f64>, ahead: Interval) -> Result<f64> {
-        let share = share.ok_or("Unknown: no point queue service share")?;
+    fn point_queue(share: f64, ahead: Interval) -> Result<f64> {
         Ok((share * ahead.upper).max(ahead.lower))
     }
 
@@ -1466,7 +1465,7 @@ fn score_live_candidates(
         }
         _ => (None, 0.0),
     };
-    let share = model.execution.service_fraction_point;
+    let share = model.execution.service_share_point();
     let resting: Vec<&OrderBelief> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
     let resting_lots: i64 = resting.iter().map(|order| order.remaining_lots).sum();
     // The inventories any action can reach through the step and the

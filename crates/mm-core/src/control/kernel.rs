@@ -955,7 +955,7 @@ fn point_fill_law(
     };
     let mut tails = vec![0.0; quantity];
     if let Some(channel) = channel {
-        let Some(share) = execution.service_fraction_point else { return Ok(None) };
+        let share = execution.service_share_point();
         let quantities = quantity_laws.get(channel).ok_or("point fill channel outside the market law")?;
         let ahead = target.ahead_lots;
         let queue = (share * ahead.upper).max(ahead.lower);
@@ -1434,10 +1434,10 @@ pub(super) fn command_inventory_state(
             }
         }
         // The same fill law at its point (#407 K2), as for a point Post at
-        // its queue position; None without a point service share.
+        // its queue position (`ExecutionLaw::service_share_point`).
         let other_point: Option<Vec<f64>> = match reached_other {
             None => Some(vec![1.0]),
-            Some((quote, channel)) => input.execution.service_fraction_point.map(|share| {
+            Some((quote, channel)) => Some(input.execution.service_share_point()).map(|share| {
                 let quantities = &quantity_laws[channel];
                 let queue = (share * quote.ahead_lots.upper).max(quote.ahead_lots.lower);
                 let tail = |lots: i64| if lots == 0 { 1.0 } else if lots > quote.remaining_lots { 0.0 } else {
