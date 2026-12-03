@@ -6,6 +6,7 @@
 //!
 //! Model output is never send authorization: the Core revalidates hard
 //! protection, the authorization and venue legality before any send.
+pub mod calendar;
 pub mod execution;
 pub mod fill;
 pub mod interval;
