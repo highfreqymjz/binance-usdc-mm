@@ -2333,6 +2333,7 @@ pub(crate) fn run_stoppable(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
                 wall_now,
             ) {
+                operating.end_turn();
                 continue;
             }
             let now = base_ns

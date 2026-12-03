@@ -305,12 +305,14 @@ struct Totals {
     /// change of what a decision binds: the execution signature (orders and
     /// commands) or the economic observation (market and account facts),
     /// seen at the end of a turn while the gates are open and no command is
-    /// in flight. Changes before the last one is valued merge into one
-    /// episode; an episode ends once, either revalued (`revaluations`) when
-    /// a record the engine applied valued its latest state, in a later turn
-    /// or in the turn that saw the change (then opened and closed at once,
-    /// latency 0), or dropped when the gates close or a command goes out
-    /// first. So revaluations + dropped + open ≤ change_episodes.
+    /// in flight, or before the application of a record evaluated at the
+    /// state it was applied to. Changes before the last one is valued merge
+    /// into one episode. An episode ends once: revalued (`revaluations`)
+    /// when a record the engine applied valued its latest state (latency to
+    /// that application; 0 for a change opened and ended in the same turn),
+    /// also when that record's own commands then close the gates; or
+    /// dropped when the gates close with no record of the turn having
+    /// valued it. So revaluations + dropped + open ≤ change_episodes.
     relevant_changes: u64,
     change_episodes: u64,
     changes_merged: u64,
@@ -636,6 +638,16 @@ struct Now {
     resources: Resources,
 }
 
+/// The inputs an applied record valued, and whether they were the state at
+/// its application: the engine applies a record evaluated at the applying
+/// instant only on the current sequence, execution signature and economic
+/// observation (`State::apply_decision`), while a deferred one binds its
+/// earlier economic cut.
+struct Valued {
+    inputs: (String, String),
+    current: bool,
+}
+
 pub struct OperatingMetrics {
     last_ns: u64,
     held: Held,
@@ -659,11 +671,13 @@ pub struct OperatingMetrics {
     shed_total: u64,
     /// The execution signature and economic observation last seen while a
     /// decision could be made, the open change episode (since when, and the
-    /// inputs it waits to see valued), and those a record applied in this
-    /// turn valued.
+    /// inputs it waits to see valued), and what the last record applied in
+    /// this turn valued.
     inputs: Option<(String, String)>,
     change: Option<(u64, (String, String))>,
-    valued: Option<(String, String)>,
+    valued: Option<Valued>,
+    /// A record applied in this turn ended the open episode.
+    revalued_in_turn: bool,
     /// The state changed since the last end-of-turn observation.
     inputs_pending: bool,
     /// Gates open and no command in flight at the last `read`.
@@ -704,6 +718,7 @@ impl OperatingMetrics {
             inputs: None,
             change: None,
             valued: None,
+            revalued_in_turn: false,
             inputs_pending: false,
             decidable: false,
             wealth_window: wealth,
@@ -757,18 +772,43 @@ impl OperatingMetrics {
             if std::mem::take(&mut self.inputs_pending) || self.inputs.is_none() {
                 self.note_inputs(state, now_ns, latency);
             }
-            // What this turn's records valued answers this turn only.
-            self.valued = None;
+            self.end_turn();
         }
+    }
+
+    /// What this turn's records valued answers this turn only: also when a
+    /// turn ends without its end-of-turn observation.
+    pub fn end_turn(&mut self) {
+        self.valued = None;
+        self.revalued_in_turn = false;
     }
 
     /// A relevant change at the end of a turn (`Totals::relevant_changes`).
     fn note_inputs(&mut self, state: &State, now_ns: u64, latency: &mut Latency) {
-        // What a record applied in this turn valued; it answers this turn's
-        // change only.
         let valued = self.valued.take();
+        let mut previous = self.inputs.take();
+        // A record applied at the current state in this turn valued every
+        // change of the turn before its application, also when its own
+        // commands leave nothing decidable at the end of the turn. A change
+        // since the last turn end that it did not end as part of an open
+        // episode opened and ended at once (latency 0).
+        if let Some(Valued { inputs: at_application, current: true }) = &valued
+            && let Some(before) = &previous
+            && before != at_application
+        {
+            self.each(|totals| totals.relevant_changes += 1);
+            if self.revalued_in_turn {
+                self.each(|totals| totals.changes_merged += 1);
+            } else {
+                self.each(|totals| {
+                    totals.change_episodes += 1;
+                    totals.revaluations += 1;
+                });
+                latency.record(Stage::ChangeToRevaluation, 0);
+            }
+            previous = Some(at_application.clone());
+        }
         if !self.decidable {
-            self.inputs = None;
             if self.change.take().is_some() {
                 self.each(|totals| totals.change_episodes_dropped += 1);
             }
@@ -778,12 +818,12 @@ impl OperatingMetrics {
             return;
         };
         let inputs = (execution, economic);
-        let previous = self.inputs.replace(inputs.clone());
+        self.inputs = Some(inputs.clone());
         if previous.is_none_or(|previous| previous == inputs) {
             return;
         }
         self.each(|totals| totals.relevant_changes += 1);
-        if valued.as_ref() == Some(&inputs) {
+        if valued.is_some_and(|valued| valued.inputs == inputs) {
             // A record applied in this turn valued the changed state: the
             // open episode, or one opened and closed within this turn, ends
             // revalued.
@@ -1276,17 +1316,23 @@ impl OperatingMetrics {
             self.valuation = Some(Valuation { review_ns: u64::MAX, causes: [bit(Gap::DecisionUnknown); 2] });
             return;
         };
-        // The inputs this record valued: a change waiting for exactly them
-        // was revalued.
-        let valued = (
-            record.execution_signature.clone(),
-            record.economic_observation.clone().unwrap_or_default(),
-        );
+        // The inputs this record valued. Evaluated at its application, with
+        // an economic observation, it valued the state then: the open
+        // episode, whose changes all came before, ends revalued. A deferred
+        // record ends only an episode waiting for exactly its cut.
+        let valued = Valued {
+            inputs: (
+                record.execution_signature.clone(),
+                record.economic_observation.clone().unwrap_or_default(),
+            ),
+            current: record.decision.now_ns == note.now_ns && record.economic_observation.is_some(),
+        };
         if let Some((since, waiting)) = &self.change
-            && *waiting == valued
+            && (valued.current || *waiting == valued.inputs)
         {
             latency.record(Stage::ChangeToRevaluation, note.now_ns.saturating_sub(*since));
             self.change = None;
+            self.revalued_in_turn = true;
             self.each(|totals| totals.revaluations += 1);
         }
         self.valued = Some(valued);

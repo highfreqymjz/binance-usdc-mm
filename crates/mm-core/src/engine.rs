@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 162;
+pub const STATE_VERSION: u32 = 163;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -343,6 +343,7 @@ pub struct DecisionRecord {
     pub working_transition_cut: Option<String>,
     /// The sequence of the `ServiceIdentity` record of the run that decided:
     /// the source and the approved configuration it was decided under.
+    #[serde(deserialize_with = "required_option")]
     pub service_identity_sequence: Option<u64>,
 }
 impl DecisionRecord {
