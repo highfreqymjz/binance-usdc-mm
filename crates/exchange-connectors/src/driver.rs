@@ -111,6 +111,9 @@ pub struct Driver {
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
     dispatch_paused: bool,
+    /// Ends the service thread's idle park when an order write is handed
+    /// to its socket or its response has arrived.
+    waker: Option<crate::wake::Waker>,
     watchdog: Option<crate::watchdog::Readiness>,
     watchdog_seen: bool,
     config: Config,
@@ -268,6 +271,7 @@ impl Driver {
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
             dispatch_paused: false,
+            waker: None,
             watchdog: None,
             watchdog_seen: false,
             config,
@@ -288,6 +292,9 @@ impl Driver {
     }
     pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
         self.runlog = runlog;
+    }
+    pub(crate) fn set_waker(&mut self, waker: crate::wake::Waker) {
+        self.waker = Some(waker);
     }
     fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
         use crate::runlog::{Category, Event};
@@ -609,9 +616,9 @@ impl Driver {
         self.bootstrap_proof = None;
         Ok(())
     }
-    /// Checks an order write that has not yet reached its socket once
-    /// against the latest committed state, after a batch of ingress records
-    /// was applied and made durable: health is derived from the committed
+    /// Checks an order write that has not yet reached its socket against
+    /// the latest committed state once its attempt is durable, after a
+    /// batch of ingress records was applied: health is derived from the committed
     /// facts (`Session::refresh_health`), then the write's admission checks
     /// are run again (`AsyncDispatch::recheck`). A write that still passes
     /// goes on; one that fails is revoked, nothing is sent, and its refusal
@@ -661,9 +668,6 @@ impl Driver {
     pub(crate) fn unsent_dispatch(&self) -> bool {
         self.dispatch.as_ref().is_some_and(|task| task.unsent())
     }
-    pub(crate) fn dispatch_needs_commit(&self) -> bool {
-        self.dispatch.as_ref().is_some_and(|task| !task.is_cancel() && !task.waiting_for_attempt())
-    }
     pub(crate) fn release_cancel(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
         if self.dispatch.as_ref().is_some_and(|task| task.is_cancel() && task.unsent()) {
             self.revalidate_pending(engine, session)?;
@@ -676,6 +680,20 @@ impl Driver {
     pub(crate) fn finish_mutation_turn(&mut self) {
         self.dispatch_paused = false;
         if let Some(task) = &self.dispatch { task.resume(); }
+    }
+    /// Let a released order write reach its socket before the next turn
+    /// holds it back again (`begin_mutation_turn`). Its worker still has
+    /// the authority lease and the watchdog readiness to read; a turn that
+    /// begins meanwhile pauses it and it repeats those reads after the
+    /// turn, for as long as turns follow each other without a park. Nothing
+    /// is applied while this waits, so the write leaves on exactly the
+    /// state it was last checked against. A stream record that arrives
+    /// (`arrived`) ends the wait at once: the next turn processes it, and
+    /// the write is paused and checked again as before.
+    pub(crate) fn hand_off(&self, arrived: impl FnMut() -> bool) {
+        if let Some(task) = &self.dispatch {
+            task.await_handoff(arrived);
+        }
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
         self.note_abandoned_in_flight(engine, STOP_ABANDONED);
@@ -773,6 +791,7 @@ impl Driver {
                 self.config.authority.clone(),
                 self.watchdog.clone(),
                 self.dispatch_paused,
+                self.waker.clone(),
             ) {
                 Ok(dispatch) => {
                     self.dispatch = Some(dispatch);
@@ -1163,9 +1182,6 @@ impl Driver {
             self.release_cancel(engine, session)?;
             if self.unsent_dispatch() {
                 self.revalidate_pending(engine, session)?;
-                if self.dispatch_needs_commit() {
-                    engine.commit_pending()?;
-                }
             }
             Ok(step)
         });
@@ -1666,6 +1682,7 @@ impl Driver {
                     self.config.authority.clone(),
                     self.watchdog.clone(),
                     self.dispatch_paused,
+                    self.waker.clone(),
                 ) {
                     Ok(dispatch) => self.dispatch = Some(dispatch),
                     Err(reason) if !increases_risk && budget_refused(&reason) => {

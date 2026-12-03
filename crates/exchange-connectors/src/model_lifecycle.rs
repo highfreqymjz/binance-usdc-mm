@@ -113,6 +113,19 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
+    /// The journal encoding of the control snapshot in force, kept from
+    /// its installation or being made on a thread of its own
+    /// (`installed_control_encoded`).
+    control_encoding: Option<ControlEncoding>,
+}
+/// The encoding of one installed control snapshot: ready, or still being
+/// made off the event thread.
+enum ControlEncoding {
+    Ready(mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>),
+    Pending(
+        Arc<mm_core::control::snapshot::ControlSnapshot>,
+        std::sync::mpsc::Receiver<Result<mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>>>,
+    ),
 }
 
 /// `model_lifecycle.json` next to `status.json`, rewritten on change.
@@ -269,6 +282,7 @@ impl Lifecycle {
             adapter_binding: binding.adapter_fingerprint()?,
             learning,
             observed_ns: 0,
+            control_encoding: None,
         })
     }
     pub fn status(&self) -> &Status {
@@ -469,12 +483,14 @@ impl Lifecycle {
         notes: &mut Vec<Note>,
     ) -> Result<()> {
         let learner::Publication {
-            model,
+            model: published_model,
             model_sha256,
-            snapshot,
+            snapshot: published_control,
             snapshot_sha256,
             adapter_binding,
         } = publication;
+        let model = &**published_model;
+        let snapshot = published_control.as_ref().map(mm_core::engine::Encoded::value);
         if adapter_binding != &self.adapter_binding {
             self.status.refusal = Some("published model belongs to another deployment or environment".into());
             return Ok(());
@@ -595,24 +611,38 @@ impl Lifecycle {
                         );
                         return Ok(());
                     }
-                    let control = if let Some(snapshot) = published_snapshot {
+                    // The published snapshot comes with its journal
+                    // encoding. The installed one, kept under a re-verified
+                    // model, has the encoding of its own installation; one
+                    // restored from the journal is encoded on a thread of
+                    // its own, and the switch waits for that.
+                    let control = if published_snapshot.is_some() {
                         let sha = snapshot_sha256.clone().ok_or("published snapshot lacks an identity")?;
-                        Some((mm_core::control::snapshot::ControlSnapshot::clone(snapshot), sha))
-                    } else if &current == model_sha256 && let Some(snapshot) = installed_control {
-                        Some((snapshot.clone(), snapshot.sha256()?))
+                        let encoded = published_control.clone().ok_or("published snapshot lacks its journal encoding")?;
+                        Some((encoded, sha))
+                    } else if &current == model_sha256 && installed_control.is_some() {
+                        let installed = Arc::clone(engine.state().control.as_ref().ok_or("installed control missing")?);
+                        let Some(encoded) = self.installed_control_encoded(&installed)? else {
+                            self.status.refusal = Some("installed control snapshot is being encoded for the model switch".into());
+                            return Ok(());
+                        };
+                        Some((encoded, installed.sha256()?))
                     } else {
                         None
                     };
                     let switch_started = std::time::Instant::now();
-                    let switched = engine.switch_model(model.clone(), control.as_ref().map(|(snapshot, _)| snapshot.clone()), now_ns);
-                    eprintln!("model switch: {} ms (control {})", switch_started.elapsed().as_millis(), control.is_some());
+                    let switched = engine.switch_model(
+                        published_model, control.as_ref().map(|(encoded, _)| encoded), now_ns,
+                    );
                     match switched {
                         Ok(_) => {
+                            eprintln!("model switch: {} ms (control {})", switch_started.elapsed().as_millis(), control.is_some());
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
-                            if let Some((snapshot, _)) = &control {
-                                self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
+                            if let Some((encoded, _)) = &control {
+                                self.status.last_control_cut_to_install_ns = now_ns.checked_sub(encoded.value().active_published_at_ns());
                             }
+                            self.control_encoding = control.as_ref().map(|(encoded, _)| ControlEncoding::Ready(encoded.clone()));
                             self.status.model_sha256 = Some(model_sha256.clone());
                             self.status.control_sha256 = control.as_ref().map(|(_, sha)| sha.clone());
                             self.status.refusal = None;
@@ -622,9 +652,7 @@ impl Lifecycle {
                                 model_sha256: Some(model_sha256.clone()),
                             });
                         }
-                        Err(reason) => {
-                            self.status.refusal = Some(format!("compatible model switch refused: {reason}"));
-                        }
+                        Err(reason) => self.note_refusal(format!("compatible model switch refused: {reason}")),
                     }
                     return Ok(());
                 }
@@ -694,11 +722,14 @@ impl Lifecycle {
                 return Ok(());
             }
             let install_started = std::time::Instant::now();
-            let installed = engine.install_control(Arc::clone(snapshot), now_ns);
-            eprintln!("control install: {} ms ({})", install_started.elapsed().as_millis(),
-                installed.as_ref().map_or_else(|reason| format!("refused: {reason}"), |_| "ok".into()));
-            match installed {
+            let encoded = published_control.as_ref().ok_or("published snapshot lacks its journal encoding")?;
+            // An install refused while its evidence cuts are still being
+            // verified is tried again each turn: the attempt checks, and
+            // copies nothing of the snapshot until it is accepted.
+            match engine.install_control(encoded, now_ns) {
                 Ok(_) => {
+                    eprintln!("control install: {} ms", install_started.elapsed().as_millis());
+                    self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
                     self.status.control_installs += 1;
                     self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
                     self.status.control_sha256 = Some(sha.clone());
@@ -709,12 +740,55 @@ impl Lifecycle {
                         model_sha256: Some(model_sha256.clone()),
                     });
                 }
-                Err(reason) => {
-                    self.status.refusal = Some(format!("control snapshot refused: {reason}"));
-                }
+                Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}")),
             }
         }
         Ok(())
+    }
+    /// Record why a publication was not installed, and say so once: the
+    /// same refusal repeats every turn while its cause lasts.
+    fn note_refusal(&mut self, refusal: String) {
+        if self.status.refusal.as_deref() != Some(refusal.as_str()) {
+            eprintln!("{refusal}");
+        }
+        self.status.refusal = Some(refusal);
+    }
+    /// The journal encoding of the installed control snapshot: the one it
+    /// was installed with, or, for a snapshot restored from the journal,
+    /// one made on a thread of its own (`None` until that has finished).
+    fn installed_control_encoded(
+        &mut self, installed: &Arc<mm_core::control::snapshot::ControlSnapshot>,
+    ) -> Result<Option<mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>>> {
+        match &self.control_encoding {
+            Some(ControlEncoding::Ready(encoded)) if Arc::ptr_eq(encoded.value(), installed) => {
+                return Ok(Some(encoded.clone()));
+            }
+            Some(ControlEncoding::Pending(pending, result)) if Arc::ptr_eq(pending, installed) => {
+                return match result.try_recv() {
+                    Ok(encoded) => {
+                        let encoded = encoded?;
+                        self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
+                        Ok(Some(encoded))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.control_encoding = None;
+                        Err("control snapshot encoding thread ended without a result".into())
+                    }
+                };
+            }
+            _ => {}
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let value = Arc::clone(installed);
+        std::thread::Builder::new()
+            .name("control-encoding".into())
+            .spawn(move || {
+                let _ = sender.send(mm_core::engine::Encoded::of(value));
+            })
+            .map_err(|error| format!("control snapshot encoding thread: {error}"))?;
+        self.control_encoding = Some(ControlEncoding::Pending(Arc::clone(installed), receiver));
+        Ok(None)
     }
     fn finish(&mut self, state: &State, notes: &mut Vec<Note>) {
         let phase = self.phase(state);

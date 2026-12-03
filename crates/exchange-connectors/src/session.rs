@@ -66,6 +66,9 @@ pub struct Session {
     /// Immediate pings on the private stream worker (`stream::PingNow`);
     /// set by the daemon that runs the worker.
     private_ping: Option<crate::stream::PingNow>,
+    /// Ends the service thread's idle park when the decision worker has a
+    /// result; set by the daemon that runs the loop.
+    waker: Option<crate::wake::Waker>,
 }
 /// One decision the session took or refused, for the run log.
 #[derive(Clone, Debug, Serialize)]
@@ -75,7 +78,7 @@ pub struct DecisionNote {
     pub now_ns: u64,
     pub trigger: Option<String>,
     pub elapsed_ns: u64,
-    pub record: Option<DecisionRecord>,
+    pub record: Option<std::sync::Arc<DecisionRecord>>,
     pub refusal: Option<String>,
 }
 
@@ -289,6 +292,7 @@ impl Session {
             clear_watchdog_halt_on_reconcile: false,
             fee_schedule_expired: None,
             private_ping: None,
+            waker: None,
         })
     }
     pub(crate) fn bind_private_ping(&mut self, ping: crate::stream::PingNow) {
@@ -300,6 +304,9 @@ impl Session {
         if let Some(ping) = &self.private_ping {
             ping.request();
         }
+    }
+    pub(crate) fn bind_waker(&mut self, waker: crate::wake::Waker) {
+        self.waker = Some(waker);
     }
     pub(crate) fn defer_economic_review(&mut self) {
         self.defer_economic_review = true;
@@ -505,7 +512,7 @@ impl Session {
             let mut worker = self.decision_worker.0.borrow_mut();
             let worker = match worker.as_mut() {
                 Some(worker) => worker,
-                None => worker.insert(DecisionWorker::start()?),
+                None => worker.insert(DecisionWorker::start(self.waker.clone())?),
             };
             // A result that finished while no review was due can wait here
             // past the market freshness of its cut; it can no longer bind,
@@ -528,9 +535,12 @@ impl Session {
         };
         let Some((evaluated_ns, evaluated, elapsed_ns)) = finished else { return Ok(()) };
         let deferred = evaluated_ns < now_ns;
-        let result = evaluated.and_then(|record| {
-            engine.apply(Event::Decision { record: Box::new(record.clone()), now_ns })?;
-            Ok(record)
+        // The record's journal form was encoded by the worker: the event
+        // thread applies it and links it into the chain. The record itself
+        // is shared, not copied, by the event, the state and the note.
+        let result = evaluated.and_then(|evaluated| {
+            engine.commit_decision(&evaluated, now_ns)?;
+            Ok(std::sync::Arc::clone(evaluated.value()))
         });
         let result = match result {
             // A deferred record that no longer binds (an order or command
@@ -1808,15 +1818,20 @@ pub enum Step {
     NeedsEvidence(Work),
 }
 
+/// A decision record with its journal encoding.
+type Evaluated = mm_core::engine::Encoded<mm_core::engine::DecisionRecord>;
+
 /// The economic search off the event thread.
 struct DecisionWorker {
     jobs: std::sync::mpsc::Sender<(std::sync::Arc<mm_core::engine::State>, u64)>,
-    results: std::sync::mpsc::Receiver<(u64, Result<mm_core::engine::DecisionRecord>, u64)>,
+    results: std::sync::mpsc::Receiver<(u64, Result<Evaluated>, u64)>,
     busy: bool,
 }
 
 impl DecisionWorker {
-    fn start() -> Result<Self> {
+    /// `waker`: called when a result is ready, so the event thread applies
+    /// it at once instead of at its next turn for another reason.
+    fn start(waker: Option<crate::wake::Waker>) -> Result<Self> {
         let (jobs, inbox) = std::sync::mpsc::channel::<(std::sync::Arc<mm_core::engine::State>, u64)>();
         let (outbox, results) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -1845,8 +1860,14 @@ impl DecisionWorker {
                         with_solver_memory(|| state.decide(now_ns, check_solver_memory))
                     })).unwrap_or_else(|_| Err("decision worker panicked".into()));
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    // The journal JSON of the record is encoded here, not
+                    // on the event thread that commits it.
+                    let result = result.and_then(|record| mm_core::engine::Encoded::of(std::sync::Arc::new(record)));
                     if outbox.send((now_ns, result, elapsed)).is_err() {
                         return;
+                    }
+                    if let Some(waker) = &waker {
+                        waker.wake();
                     }
                 }
             })
@@ -1860,7 +1881,7 @@ impl DecisionWorker {
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Option<(u64, Result<mm_core::engine::DecisionRecord>, u64)>> {
+    fn poll(&mut self) -> Result<Option<(u64, Result<Evaluated>, u64)>> {
         match self.results.try_recv() {
             Ok(finished) => {
                 self.busy = false;

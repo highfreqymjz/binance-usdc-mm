@@ -435,6 +435,8 @@ pub struct AsyncDispatch {
     maximum_response_bytes: usize,
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     worker: std::thread::Thread,
+    /// The worker has delivered its result (a response or a refusal).
+    worker_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     receiver: std::sync::mpsc::Receiver<Result<(Response, Option<u64>)>>,
     finished: bool,
@@ -456,6 +458,7 @@ impl AsyncDispatch {
         authority_path: std::path::PathBuf,
         watchdog: Option<crate::watchdog::Readiness>,
         paused: bool,
+        waker: Option<crate::wake::Waker>,
     ) -> Result<Self> {
         #[cfg(feature = "live-orders")]
         {
@@ -470,6 +473,7 @@ impl AsyncDispatch {
                 authority_path,
                 watchdog,
                 paused,
+                waker,
             )
         }
         #[cfg(not(feature = "live-orders"))]
@@ -485,6 +489,7 @@ impl AsyncDispatch {
                 authority_path,
                 watchdog,
                 paused,
+                waker,
             );
             Err("live order transport is disabled in this build".into())
         }
@@ -503,6 +508,7 @@ impl AsyncDispatch {
         authority_path: std::path::PathBuf,
         watchdog: Option<crate::watchdog::Readiness>,
         paused: bool,
+        waker: Option<crate::wake::Waker>,
     ) -> Result<Self> {
         binding.check_state(engine.state())?;
         if client.venue != binding.venue || client.environment != binding.environment {
@@ -612,6 +618,9 @@ impl AsyncDispatch {
         let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
         let worker_deadline = live_deadline.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker_waker = waker.clone();
+        let worker_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = worker_done.clone();
         let spawned = std::thread::Builder::new()
             .name("order-write".into())
             .spawn(move || {
@@ -671,19 +680,29 @@ impl AsyncDispatch {
                     // The successful state transition is the start of the
                     // socket attempt. Cancellation cannot win afterward.
                     match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
-                        Ok(_) => { drop(limit); return client.request(
-                            &wire.method,
-                            &wire.path,
-                            &wire.parameters,
-                            Some(&credentials),
-                            timestamp_ms,
-                        ); }
+                        Ok(_) => {
+                            drop(limit);
+                            // The handoff is decided: the service thread
+                            // need not hold its next turn for it.
+                            if let Some(waker) = &waker { waker.unpark(); }
+                            return client.request(
+                                &wire.method,
+                                &wire.path,
+                                &wire.parameters,
+                                Some(&credentials),
+                                timestamp_ms,
+                            );
+                        }
                         Err(WRITE_PAUSED) => continue,
                         Err(_) => return Err("asynchronous write revoked".into()),
                     }
                 })();
                 let result = result.map(|response| (response, worker_clock.now_ns().ok()));
                 let _ = sender.send(result);
+                done.store(true, std::sync::atomic::Ordering::Release);
+                // The response (or the refusal) is applied on the service
+                // thread's next turn: start that turn now.
+                if let Some(waker) = &worker_waker { waker.wake(); }
             });
         let Ok(worker) = spawned else {
             // `spawn` returns an error only when the closure was not started,
@@ -702,6 +721,7 @@ impl AsyncDispatch {
             maximum_response_bytes,
             handoff,
             worker: worker.thread().clone(),
+            worker_done,
             deadline: live_deadline,
             receiver,
             finished: false,
@@ -740,8 +760,27 @@ impl AsyncDispatch {
         }
         Ok(true)
     }
-    pub(crate) fn waiting_for_attempt(&self) -> bool {
-        self.durable_attempt.is_some()
+    /// Wait until the released write has been handed to its socket, was
+    /// revoked or failed (`Driver::hand_off`). `arrived` ends the wait at
+    /// once: it reports a fact waiting to be processed, which is never held
+    /// back for a send. The write's own completion deadline is the last
+    /// bound; its worker and every stream worker unpark this thread.
+    pub(crate) fn await_handoff(&self, mut arrived: impl FnMut() -> bool) {
+        use std::sync::atomic::Ordering;
+        while !self.finished
+            && self.handoff.load(Ordering::Acquire) == WRITE_PERMITTED
+            && !self.worker_finished()
+            && !arrived()
+        {
+            let left = self.completion_deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::park_timeout(left);
+        }
+    }
+    fn worker_finished(&self) -> bool {
+        self.worker_done.load(std::sync::atomic::Ordering::Acquire)
     }
     pub(crate) fn is_cancel(&self) -> bool {
         self.cancel

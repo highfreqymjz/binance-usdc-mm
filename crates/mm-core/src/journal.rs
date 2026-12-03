@@ -16,6 +16,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant},
 };
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
@@ -50,20 +51,22 @@ pub fn parse_hex(text: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
+/// The one current journal record format: a JSON object with the chain
+/// position first and the payload last.
 #[derive(Serialize)]
-struct WireV2<'a, T: Serialize> {
+struct RecordHead<'a> {
     sequence: u64,
     previous_hash: &'a str,
-    payload: &'a T,
+    payload: (),
 }
-/// Encode the one current journal record format.
-fn encode<T: Serialize>(sequence: u64, previous: [u8; 32], payload: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(&WireV2 {
-        sequence,
-        previous_hash: &hex(&previous),
-        payload,
-    })
-    .map_err(err)
+/// The text of a record up to its payload. The record is this head, the
+/// payload's JSON text and a closing brace; the writer and the torn-tail
+/// check both take it from here.
+fn record_head(sequence: u64, previous: [u8; 32]) -> Result<Vec<u8>> {
+    let mut head = serde_json::to_vec(&RecordHead { sequence, previous_hash: &hex(&previous), payload: () })
+        .map_err(err)?;
+    head.truncate(head.len() - b"null}".len());
+    Ok(head)
 }
 /// What a resume may do with an incomplete final frame. Damage anywhere else
 /// is refused under every policy.
@@ -144,8 +147,7 @@ fn check_capacity(max_record: usize) -> Result<()> {
 /// would have written next. `partial` is everything after the length prefix.
 fn check_torn(partial: &[u8], length: usize, sequence: u64, previous: [u8; 32]) -> Result<()> {
     // Field order is fixed by the format, so the head of the next frame is known.
-    let mut expected = encode(sequence, previous, &serde_json::Value::Null)?;
-    expected.truncate(expected.len() - b"null}".len());
+    let expected = record_head(sequence, previous)?;
     let body = &partial[..partial.len().min(length)];
     let shared = body.len().min(expected.len());
     if body[..shared] != expected[..shared] {
@@ -927,7 +929,7 @@ impl RecordReader {
         }
     }
 }
-/// Group-commit bounds for deferred appends (see `Journal::append_deferred`).
+/// Group-commit bounds for grouped appends (see `Durability::Grouped`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupCommit {
     /// Commit once this many records are pending.
@@ -947,8 +949,12 @@ impl Default for GroupCommit {
     }
 }
 pub struct Journal {
+    /// The active segment, until the durability worker takes it over
+    /// (`Journal::flusher`); from then on the worker alone writes it.
     file: Option<Box<dyn DurableWrite>>,
-    flush: Option<FlushInFlight>,
+    flusher: Option<Flusher>,
+    /// Called by the durability worker after each fsync it completes.
+    durable_waker: Option<DurableWaker>,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
     hash: [u8; 32],
@@ -962,13 +968,15 @@ pub struct Journal {
     /// Distances below `maximum_bytes`; `reserved_bytes <= soft_bytes`.
     soft_bytes: u64,
     reserved_bytes: u64,
-    /// Complete frames accepted by `append_deferred` and not yet written.
+    /// Complete frames staged and not yet handed to the durability worker.
     pending: Vec<u8>,
     pending_records: usize,
     pending_since: Option<Instant>,
     group: GroupCommit,
     /// Commits that wrote and fsynced a pending batch, since open.
     fsyncs: u64,
+    /// Durations of those not yet taken by the owner (`take_fsync_ns`).
+    fsync_ns: Vec<u64>,
     /// Chain head, total size and active segment size at the last fsync.
     durable: (u64, [u8; 32], u64, u64),
     /// Segment 0; empty when no rotation is configured.
@@ -990,12 +998,172 @@ pub struct Journal {
 }
 
 type JournalCut = (u64, [u8; 32], u64, u64);
-type FlushResult = (Box<dyn DurableWrite>, Result<()>);
+/// How far a record must have got when its append returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// Written and fsynced, with every record before it.
+    Synced,
+    /// Group commit: durable with the owner's next flush or the next
+    /// synced append; here only once the byte bound of `GroupCommit` is
+    /// reached. For observations no external effect follows on its own.
+    Grouped,
+    /// Handed to the durability worker at once with every record before
+    /// it; the caller does not wait. For an order attempt, whose sender
+    /// waits on `Journal::sequence_durable`, and for facts the owner does
+    /// not wait for.
+    Submitted,
+    /// Staged only: it leaves with the owner's next flush. For records
+    /// that precede no external effect of their own.
+    Staged,
+    /// `Staged`, and the segment is not rotated for it: the audit of a
+    /// cancellation must not wait on storage before its socket permit.
+    StagedInPlace,
+}
+/// Wakes the journal's owner when a submitted range has become durable.
+pub type DurableWaker = Arc<dyn Fn() + Send + Sync>;
 
-struct FlushInFlight {
-    task: std::thread::JoinHandle<FlushResult>,
-    cut: JournalCut,
-    records: usize,
+/// What the owner hands the durability worker, in chain order.
+enum FlushJob {
+    /// A contiguous range of complete frames, continuing the last one.
+    Write(Vec<u8>),
+    /// The active segment was rotated (every earlier range is durable):
+    /// later ranges belong to this file.
+    Replace(Box<dyn DurableWrite>),
+}
+#[derive(Default)]
+struct FlushProgress {
+    /// Ranges written and fsynced, in the order they were submitted.
+    completed: u64,
+    fsyncs: u64,
+    /// Duration of each write and fsync the owner has not yet taken.
+    fsync_ns: Vec<u64>,
+    failed: Option<String>,
+    waker: Option<DurableWaker>,
+}
+/// The durability worker: one long-lived thread that owns the active
+/// segment. It writes the submitted ranges in the order they were staged
+/// and covers every range already queued with one fsync, so a range
+/// submitted while an fsync runs (an order attempt behind a flush of public
+/// evidence) is written the moment that fsync returns, without a turn of
+/// the owner's thread in between. Nothing is reordered and nothing is
+/// reported durable before the fsync that covers it has returned.
+struct Flusher {
+    jobs: Option<mpsc::Sender<FlushJob>>,
+    progress: Arc<(Mutex<FlushProgress>, Condvar)>,
+    task: Option<std::thread::JoinHandle<()>>,
+    /// Chain cut and record count of each submitted range not yet seen
+    /// durable by the owner, oldest first.
+    inflight: VecDeque<(JournalCut, usize)>,
+    /// Ranges the owner has already taken into `Journal::durable`.
+    acknowledged: u64,
+    /// Fsyncs of the worker the owner has already counted.
+    counted_fsyncs: u64,
+}
+impl Flusher {
+    fn start(mut file: Box<dyn DurableWrite>, waker: Option<DurableWaker>) -> Result<Self> {
+        let (jobs, inbox) = mpsc::channel::<FlushJob>();
+        let progress = Arc::new((
+            Mutex::new(FlushProgress { waker, ..FlushProgress::default() }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&progress);
+        let task = std::thread::Builder::new()
+            .name("core-wal-flush".into())
+            .spawn(move || {
+                // However the worker ends (its queue closed, a failed
+                // write, a panic), nothing more becomes durable through
+                // it: say so to whoever waits.
+                struct Stopped(Arc<(Mutex<FlushProgress>, Condvar)>);
+                impl Drop for Stopped {
+                    fn drop(&mut self) {
+                        let waker = {
+                            let mut progress = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                            progress.failed.get_or_insert_with(|| "journal flush worker stopped".into());
+                            progress.waker.clone()
+                        };
+                        self.0.1.notify_all();
+                        if let Some(waker) = &waker {
+                            waker();
+                        }
+                    }
+                }
+                let _stopped = Stopped(Arc::clone(&shared));
+                let publish = |ranges: u64, started: Instant, result: std::io::Result<()>| {
+                    let failed = result.is_err();
+                    let waker = {
+                        let mut progress = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        match result {
+                            Ok(()) => {
+                                progress.completed += ranges;
+                                progress.fsyncs += 1;
+                                progress.fsync_ns.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                            }
+                            Err(reason) => progress.failed = Some(err(reason)),
+                        }
+                        progress.waker.clone()
+                    };
+                    shared.1.notify_all();
+                    if let Some(waker) = &waker {
+                        waker();
+                    }
+                    !failed
+                };
+                let mut next = inbox.recv().ok();
+                while let Some(job) = next.take() {
+                    match job {
+                        FlushJob::Replace(replacement) => file = replacement,
+                        FlushJob::Write(bytes) => {
+                            // Every range queued behind this one joins its
+                            // fsync; a rotation ends the group.
+                            let started = Instant::now();
+                            let mut ranges = 1;
+                            let mut result = file.write_all(&bytes);
+                            while result.is_ok() {
+                                match inbox.try_recv() {
+                                    Ok(FlushJob::Write(bytes)) => {
+                                        ranges += 1;
+                                        result = file.write_all(&bytes);
+                                    }
+                                    Ok(replace) => {
+                                        next = Some(replace);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let result = result.and_then(|()| file.durable_sync());
+                            // After a failure nothing later may be written:
+                            // the chain on disk ends at the last fsync.
+                            if !publish(ranges, started, result) {
+                                return;
+                            }
+                        }
+                    }
+                    if next.is_none() {
+                        next = inbox.recv().ok();
+                    }
+                }
+            })
+            .map_err(err)?;
+        Ok(Self {
+            jobs: Some(jobs),
+            progress,
+            task: Some(task),
+            inflight: VecDeque::new(),
+            acknowledged: 0,
+            counted_fsyncs: 0,
+        })
+    }
+}
+/// The worker ends when its queue closes; the segment file is closed (and
+/// its lock released) before the journal is gone.
+impl Drop for Flusher {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
 }
 /// Remove the temporary segment headers an interrupted rotation of the
 /// journal at `path` left behind. Only its writer rotates, and the caller
@@ -1048,7 +1216,8 @@ impl Journal {
         let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
         Self {
             file: Some(file),
-            flush: None,
+            flusher: None,
+            durable_waker: None,
             next,
             hash,
             max_record,
@@ -1063,6 +1232,7 @@ impl Journal {
             pending_since: None,
             group: GroupCommit::default(),
             fsyncs: 0,
+            fsync_ns: Vec::new(),
             durable: (next, hash, bytes, active_bytes),
             path,
             _anchor: anchor,
@@ -1275,8 +1445,10 @@ impl Journal {
             let _ = self.sealed.remove(position);
             self.bytes_written -= bytes;
             self.durable.2 -= bytes;
-            if let Some(flush) = &mut self.flush {
-                flush.cut.2 -= bytes;
+            if let Some(flusher) = &mut self.flusher {
+                for (cut, _) in &mut flusher.inflight {
+                    cut.2 -= bytes;
+                }
             }
             if let Err(reason) = sync_directory(directory(&self.path)) {
                 self.poisoned = true;
@@ -1320,7 +1492,17 @@ impl Journal {
             bytes: self.active_bytes,
             first: self.active_first,
         });
-        self.file = Some(Box::new(file));
+        // `commit` above left nothing in flight: the worker, when there is
+        // one, switches files before any later range.
+        match &self.flusher {
+            Some(flusher) => flusher
+                .jobs
+                .as_ref()
+                .ok_or("journal flush worker stopped")?
+                .send(FlushJob::Replace(Box::new(file)))
+                .map_err(|_| "journal flush worker stopped")?,
+            None => self.file = Some(Box::new(file)),
+        }
         self.active = index;
         self.active_first = self.next;
         self.active_bytes = SEGMENT_HEADER;
@@ -1334,6 +1516,11 @@ impl Journal {
     /// was opened (a measurement; header and rotation syncs not counted).
     pub fn fsyncs(&self) -> u64 {
         self.fsyncs
+    }
+    /// The duration of each write and fsync of the durability worker since
+    /// the last call, in nanoseconds.
+    pub(crate) fn take_fsync_ns(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.fsync_ns)
     }
     fn rotation_due(&self, frame: u64) -> bool {
         self.segment_bytes.is_some_and(|limit| {
@@ -1388,46 +1575,53 @@ impl Journal {
                     > limit - self.reserved_bytes
         })
     }
-    /// Durable append: returns only after this record and every record
-    /// appended before it (deferred ones included) are written and fsynced.
-    pub fn append<T: Serialize + 'static>(&mut self, event: &T) -> Result<u64> {
-        self.append_class(event, Class::Routine)
+    /// Durable append of `event` as its JSON text: returns only after this
+    /// record and every record appended before it are written and fsynced.
+    pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
+        let payload = serde_json::to_string(event).map_err(err)?;
+        self.append_pieces(&[&payload], Class::Routine, Durability::Synced)
     }
-    /// Budget refusals are decided before any byte is written and do not
-    /// poison the writer.
-    pub fn append_class<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
-        let sequence = self.stage(event, class)?;
-        self.commit()?;
-        Ok(sequence)
-    }
-    /// Group commit: the record joins the chain now and becomes durable with
-    /// the next durable append or `commit`, or here once a `GroupCommit`
-    /// bound is reached. It must not be the last record before an external
-    /// effect: whoever sends after it commits first.
-    pub fn append_deferred<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
-        let sequence = self.stage(event, class)?;
-        // The age and record bounds are served by the owner's flush of each
-        // turn (`flush_pending_async`; the daemon calls it once per loop
-        // turn). Synced here, every public record arriving while a flush
-        // ran joined that flush and then paid its own fsync on the event
-        // thread (the 5 ms age bound is reached on every record during a
-        // 70–150 ms Tokyo fsync). A flush is not started here either: one
-        // started mid-turn was in flight at nearly every turn's start, and
-        // the daemon skips its model tick, decision and checkpoint while a
-        // flush is in flight (Tokyo 01:38 UTC: 10 decisions in 3 minutes,
-        // the public stream resubscribed 6 times at startup). Only the
-        // byte bound, which limits what a crash can lose and the memory
-        // held, waits for storage.
-        if self.pending_records > 0 && self.pending.len() >= self.group.maximum_bytes {
-            self.commit()?;
+    /// Append the record whose payload is the JSON text `pieces` form when
+    /// concatenated (one complete JSON value), and take it as far as `how`
+    /// says. The pieces are written into the frame as they are: the payload
+    /// is neither parsed nor assembled in a buffer of its own. Budget
+    /// refusals are decided before any byte is staged and do not poison the
+    /// writer.
+    pub(crate) fn append_pieces(&mut self, pieces: &[&str], class: Class, how: Durability) -> Result<u64> {
+        let head = record_head(self.next, self.hash)?;
+        let length = head.len() + pieces.iter().map(|piece| piece.len()).sum::<usize>() + 1;
+        let resulting_bytes = self.admit(length, class, how != Durability::StagedInPlace)?;
+        // Each frame is contiguous in the batch, so a crash during the one
+        // write leaves complete frames and at most a prefix of one more.
+        self.pending.reserve(length + FRAMING as usize);
+        self.pending.extend_from_slice(&(length as u32).to_le_bytes());
+        let mut hasher = Sha256::new();
+        for part in std::iter::once(head.as_slice())
+            .chain(pieces.iter().map(|piece| piece.as_bytes()))
+            .chain(std::iter::once(b"}".as_slice()))
+        {
+            hasher.update(part);
+            self.pending.extend_from_slice(part);
+        }
+        let hash: [u8; 32] = hasher.finalize().into();
+        self.pending.extend_from_slice(&hash);
+        let sequence = self.account(length, hash, resulting_bytes)?;
+        match how {
+            Durability::Synced => self.commit()?,
+            // The age and record bounds are served by the owner's flush of
+            // each turn (`flush_pending_async`). Synced here, every public
+            // record arriving while a flush ran paid its own fsync on the
+            // event thread. Only the byte bound, which limits what a crash
+            // can lose and the memory held, waits for storage.
+            Durability::Grouped => {
+                if self.pending.len() >= self.group.maximum_bytes {
+                    self.commit()?;
+                }
+            }
+            Durability::Submitted => self.submit_pending()?,
+            Durability::Staged | Durability::StagedInPlace => {}
         }
         Ok(sequence)
-    }
-    /// Queue the audit of a cancellation against an already durable order.
-    /// Rotation is deferred to the next ordinary append so it cannot wait
-    /// on storage before this cancellation's socket permit.
-    pub(crate) fn stage_cancel_audit<T: Serialize + 'static>(&mut self, event: &T) -> Result<u64> {
-        self.stage_record(event, Class::Safety, false)
     }
     pub fn set_group_commit(&mut self, group: GroupCommit) -> Result<()> {
         if group.maximum_records == 0 || group.maximum_bytes == 0 {
@@ -1438,7 +1632,10 @@ impl Journal {
     }
     /// Records accepted but not yet durable.
     pub fn pending_records(&self) -> usize {
-        self.pending_records + self.flush.as_ref().map_or(0, |flush| flush.records)
+        self.pending_records
+            + self.flusher.as_ref().map_or(0, |flusher| {
+                flusher.inflight.iter().map(|(_, records)| records).sum()
+            })
     }
     /// A `GroupCommit` bound is reached.
     pub fn commit_due(&self) -> bool {
@@ -1449,89 +1646,73 @@ impl Journal {
                     .pending_since
                     .is_some_and(|t| t.elapsed() >= self.group.maximum_age))
     }
-    /// Write every pending frame with one `write_all` and one fsync.
-    /// A failure poisons the writer and leaves the durable chain head.
+    /// Make every accepted record durable before returning: hand what is
+    /// pending to the durability worker and wait for the fsync that covers
+    /// the last staged record. A failure poisons the writer and leaves the
+    /// durable chain head.
     pub fn commit(&mut self) -> Result<()> {
-        self.finish_flush(true)?;
+        self.submit_pending()?;
+        self.finish_flush(true)
+    }
+
+    /// Start the flush of what is pending unless one is already in flight:
+    /// records nobody waits for are flushed one range at a time, so the
+    /// worker goes idle between them and an order attempt is behind at
+    /// most the one fsync that was running when it was staged.
+    pub(crate) fn flush_pending_async(&mut self) -> Result<()> {
+        self.finish_flush(false)?;
+        if self.flush_inflight() {
+            return Ok(());
+        }
+        self.submit_pending()
+    }
+
+    /// Call `waker` after every fsync of the durability worker, so the
+    /// owner's thread can act on a durable order attempt at once instead of
+    /// at its next timed turn.
+    pub(crate) fn set_durable_waker(&mut self, waker: DurableWaker) {
+        if let Some(flusher) = &self.flusher {
+            flusher.progress.0.lock().unwrap_or_else(|e| e.into_inner()).waker = Some(waker.clone());
+        }
+        self.durable_waker = Some(waker);
+    }
+
+    fn flush_inflight(&self) -> bool {
+        self.flusher.as_ref().is_some_and(|flusher| !flusher.inflight.is_empty())
+    }
+
+    /// Hand the pending frames to the durability worker as the next range
+    /// of the chain. The worker is started on first use and owns the active
+    /// segment from then on.
+    fn submit_pending(&mut self) -> Result<()> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
         if self.pending_records == 0 {
             return Ok(());
         }
-        self.poisoned = true;
-        let result = (|| -> Result<()> {
-            let file = self.file.as_mut().ok_or("missing journal file")?;
-            file.write_all(&self.pending).map_err(err)?;
-            file.durable_sync().map_err(err)
-        })();
-        if let Err(error) = result {
-            (self.next, self.hash, self.bytes_written, self.active_bytes) = self.durable;
-            self.pending.clear();
-            self.pending_records = 0;
-            self.pending_since = None;
-            return Err(error);
+        if self.flusher.is_none() {
+            let file = self.file.take().ok_or("missing journal file")?;
+            match Flusher::start(file, self.durable_waker.clone()) {
+                Ok(flusher) => self.flusher = Some(flusher),
+                Err(reason) => {
+                    self.fail_flush();
+                    return Err(reason);
+                }
+            }
         }
-        self.pending.clear();
-        self.pending_records = 0;
-        self.pending_since = None;
-        self.durable = (self.next, self.hash, self.bytes_written, self.active_bytes);
-        self.poisoned = false;
-        self.fsyncs = self.fsyncs.saturating_add(1);
-        Ok(())
-    }
-
-    /// Stage an order attempt, then move its ordered byte prefix to the
-    /// durability worker. The caller may stage later facts while it runs.
-    pub(crate) fn append_async<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
-        // A per-turn flush of deferred records may still run: wait for it.
-        self.finish_flush(true)?;
-        let sequence = self.stage(event, class)?;
-        self.flush_pending_async()?;
-        Ok(sequence)
-    }
-
-    /// Stage a record that precedes no external effect of its own (a
-    /// decision, a control install). It leaves with the owner's next flush
-    /// (`flush_pending_async`, once per daemon loop turn) or the next
-    /// durable append; nothing waits for storage here and no flush is
-    /// started mid-turn. Unlike `append_async` no caller waits on this
-    /// record's durability against a deadline; a send that follows it
-    /// stages its own attempt with `append_async`, which waits for the
-    /// flush in flight and covers every record before it.
-    pub(crate) fn append_background<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
-        self.stage(event, class)
-    }
-
-    pub(crate) fn flush_pending_async(&mut self) -> Result<()> {
-        self.finish_flush(false)?;
-        if self.flush.is_some() || self.pending_records == 0 {
-            return Ok(());
-        }
-        let mut file = self.file.take().ok_or("missing journal file")?;
         let bytes = std::mem::take(&mut self.pending);
         let records = std::mem::take(&mut self.pending_records);
         self.pending_since = None;
-        let task = std::thread::Builder::new()
-            .name("core-wal-flush".into())
-            .spawn(move || {
-                let result = file.write_all(&bytes).and_then(|_| file.durable_sync()).map_err(err);
-                (file, result)
-            });
-        match task {
-            Ok(task) => {
-                self.flush = Some(FlushInFlight {
-                    task,
-                    cut: (self.next, self.hash, self.bytes_written, self.active_bytes),
-                    records,
-                });
-                Ok(())
-            }
-            Err(reason) => {
-                self.fail_flush();
-                Err(err(reason))
-            }
+        let cut = (self.next, self.hash, self.bytes_written, self.active_bytes);
+        let flusher = self.flusher.as_mut().ok_or("missing journal flush worker")?;
+        let sent = flusher.jobs.as_ref().is_some_and(|jobs| jobs.send(FlushJob::Write(bytes)).is_ok());
+        if !sent {
+            self.fail_flush();
+            return Err("journal flush worker stopped".into());
         }
+        flusher.inflight.push_back((cut, records));
+        Ok(())
     }
 
     pub(crate) fn sequence_durable(&mut self, sequence: u64) -> Result<bool> {
@@ -1541,32 +1722,42 @@ impl Journal {
 
     pub(crate) fn flush_in_progress(&mut self) -> Result<bool> {
         self.finish_flush(false)?;
-        Ok(self.flush.is_some())
+        Ok(self.flush_inflight())
     }
 
+    /// Take what the durability worker has made durable into the durable
+    /// head; with `wait`, first wait until every submitted range is.
     fn finish_flush(&mut self, wait: bool) -> Result<()> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
-        if !self.flush.as_ref().is_some_and(|flush| wait || flush.task.is_finished()) {
+        let Some(flusher) = &mut self.flusher else {
+            return Ok(());
+        };
+        if flusher.inflight.is_empty() {
             return Ok(());
         }
-        let flush = self.flush.take().ok_or("missing journal flush")?;
-        match flush.task.join() {
-            Ok((file, result)) => {
-                self.file = Some(file);
-                if let Err(reason) = result {
-                    self.fail_flush();
-                    return Err(reason);
-                }
+        let submitted = flusher.acknowledged + flusher.inflight.len() as u64;
+        let (completed, fsyncs, failed) = {
+            let mut progress = flusher.progress.0.lock().unwrap_or_else(|e| e.into_inner());
+            // The worker reports every fsync and its own end.
+            while wait && progress.completed < submitted && progress.failed.is_none() {
+                progress = flusher.progress.1.wait(progress).unwrap_or_else(|e| e.into_inner());
             }
-            Err(_) => {
-                self.fail_flush();
-                return Err("journal flush worker panicked".into());
-            }
+            self.fsync_ns.append(&mut progress.fsync_ns);
+            (progress.completed, progress.fsyncs, progress.failed.clone())
+        };
+        while flusher.acknowledged < completed {
+            let Some((cut, _)) = flusher.inflight.pop_front() else { break };
+            self.durable = cut;
+            flusher.acknowledged += 1;
         }
-        self.durable = flush.cut;
-        self.fsyncs = self.fsyncs.saturating_add(1);
+        self.fsyncs = self.fsyncs.saturating_add(fsyncs - flusher.counted_fsyncs);
+        flusher.counted_fsyncs = fsyncs;
+        if let Some(reason) = failed {
+            self.fail_flush();
+            return Err(reason);
+        }
         Ok(())
     }
 
@@ -1576,6 +1767,9 @@ impl Journal {
         self.pending.clear();
         self.pending_records = 0;
         self.pending_since = None;
+        if let Some(flusher) = &mut self.flusher {
+            flusher.inflight.clear();
+        }
     }
     /// Stage the original JSON bytes of a reader-verified frame. Re-encoding
     /// its payload can change the digest even when it represents the same event.
@@ -1591,47 +1785,28 @@ impl Journal {
         Ok(())
     }
 
-    fn stage<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
-        self.stage_record(event, class, true)
-    }
-
-    fn stage_record<T: Serialize + 'static>(&mut self, event: &T, class: Class, allow_rotation: bool) -> Result<u64> {
-        // The record is the JSON value of the event. A payload that already
-        // is one (the Core's wire form) is encoded as it is, not copied. One
-        // already encoded as JSON text (`engine::Encoded`, produced off the
-        // event thread) is placed in the record as it is: only the chain
-        // position is encoded here.
-        let any = event as &dyn std::any::Any;
-        let bytes = if let Some(encoded) = any.downcast_ref::<Box<serde_json::value::RawValue>>() {
-            encode(self.next, self.hash, encoded)?
-        } else {
-            let converted;
-            let payload = match any.downcast_ref::<serde_json::Value>() {
-                Some(value) => value,
-                None => {
-                    converted = serde_json::to_value(event).map_err(err)?;
-                    &converted
-                }
-            };
-            encode(self.next, self.hash, payload)?
-        };
-        let hash = Sha256::digest(&bytes).into();
-        self.stage_frame(&bytes, hash, class, allow_rotation)
-    }
-
     fn stage_frame(&mut self, bytes: &[u8], hash: [u8; 32], class: Class, allow_rotation: bool) -> Result<u64> {
+        let resulting_bytes = self.admit(bytes.len(), class, allow_rotation)?;
+        self.pending.reserve(bytes.len() + FRAMING as usize);
+        self.pending.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.pending.extend_from_slice(bytes);
+        self.pending.extend_from_slice(&hash);
+        self.account(bytes.len(), hash, resulting_bytes)
+    }
+
+    /// Whether a record of `length` bytes may join the chain now: the
+    /// capacity and byte-budget checks, then the rotation it calls for.
+    /// Returns the journal's size with the record. Nothing of the chain
+    /// has changed when this refuses.
+    fn admit(&mut self, length: usize, class: Class, allow_rotation: bool) -> Result<u64> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
-        let sequence = self.next;
-        if bytes.len() > self.max_record {
+        if length > self.max_record {
             return Err("record capacity exceeded".into());
         }
-        let next = self
-            .next
-            .checked_add(1)
-            .ok_or("journal sequence overflow")?;
-        let frame = bytes.len() as u64 + FRAMING;
+        self.next.checked_add(1).ok_or("journal sequence overflow")?;
+        let frame = length as u64 + FRAMING;
         let rotate = allow_rotation && self.rotation_due(frame);
         let resulting_bytes = self
             .bytes_written
@@ -1658,21 +1833,21 @@ impl Journal {
         if rotate {
             self.rotate()?;
         }
-        // Each frame is contiguous in the batch, so a crash during the one
-        // write leaves complete frames and at most a prefix of one more.
-        self.pending.reserve(bytes.len() + FRAMING as usize);
-        self.pending
-            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.pending.extend_from_slice(bytes);
-        self.pending.extend_from_slice(&hash);
+        Ok(resulting_bytes)
+    }
+
+    /// The frame of `length` bytes with checksum `hash` is in `pending`:
+    /// it becomes the chain's head.
+    fn account(&mut self, length: usize, hash: [u8; 32], resulting_bytes: u64) -> Result<u64> {
+        let sequence = self.next;
         self.pending_records += 1;
         self.pending_since.get_or_insert_with(Instant::now);
         self.hash = hash;
         self.appended += resulting_bytes - self.bytes_written;
         self.bytes_written = resulting_bytes;
         self.last_frame_start = Some(self.active_bytes);
-        self.active_bytes += frame;
-        self.next = next;
+        self.active_bytes += length as u64 + FRAMING;
+        self.next = sequence + 1;
         Ok(sequence)
     }
     /// Resume under the writer lock without retaining historical payloads.
@@ -1877,7 +2052,7 @@ mod tests {
             journal.rotate()?;
             let covered = journal.append(&"second covered segment")?;
             journal.rotate()?;
-            journal.append_async(&"retained asynchronous successor", Class::Risk)?;
+            journal.append_pieces(&[r#""retained asynchronous successor""#], Class::Risk, Durability::Submitted)?;
             let initial_bytes = journal.bytes_written;
             let first_bytes = std::fs::metadata(segment_path(&path, 1)).map_err(err)?.len();
             let second = segment_path(&path, 2);

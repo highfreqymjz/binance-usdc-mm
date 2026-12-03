@@ -178,3 +178,4 @@ pub mod model_lifecycle;
 /// Read-only operating-period reconciliation between two flat cuts.
 pub mod operating_report;
 mod learning_window;
+mod wake;
