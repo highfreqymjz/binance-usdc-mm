@@ -1670,6 +1670,8 @@ impl Session {
     }
     /// Halts a complete reconciliation clears.
     pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
+        // Account restrictions can persist after a successful reconcile and
+        // are released through the explicit operator halt-clear path.
         let mut halts = vec![
             "private_evidence_invalid",
             "private_stream_gap",
@@ -1691,11 +1693,6 @@ impl Session {
             // concerns no account fact, so a complete reconciliation of the
             // restarted service clears it.
             crate::daemon::PUBLIC_OVERLOAD_HALT,
-            // An account-restricted write answer (-2017/-4109/-4192/-4402):
-            // the recovery's account refresh refuses a locked
-            // apiTradingStatus before it commits, so a complete
-            // reconciliation is the account's proof of trading again.
-            crate::outcome::ACCOUNT_RESTRICTED_HALT,
         ];
         if self.clear_shutdown_on_reconcile {
             halts.push(mm_core::engine::SHUTDOWN_HALT);

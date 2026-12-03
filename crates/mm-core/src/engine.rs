@@ -52,10 +52,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 pub const STATE_VERSION: u32 = 172;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
-/// Halts an operator may release offline (`Event::ClearOperatorHalt`):
-/// Binance `ALGO_UPDATE`-family events (orders this system never places
-/// and the open-order reads cannot see) and `MARGIN_CALL`. No other halt.
-pub const OPERATOR_CLEARED_HALTS: [&str; 2] = ["external_algo_order", "margin_call"];
+/// Halt latched when a venue write response reports an account restriction.
+pub const ACCOUNT_RESTRICTED_HALT: &str = "account_restricted";
+/// Halts an operator may release offline (cf. `Event::ClearOperatorHalt`).
+pub const OPERATOR_CLEARED_HALTS: [&str; 3] = ["external_algo_order", "margin_call", ACCOUNT_RESTRICTED_HALT];
 fn check_operator_note(note: &str, what: &str) -> Result<()> {
     if note.trim().is_empty()
         || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
@@ -3220,23 +3220,35 @@ impl State {
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
             review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
+        // Near a boundary the calendar is solved once on its first nodes (the
+        // doubling grid, or the source's): its cells and truncation are
+        // ranking errors (R3 §8), published and holding no order back. It is
+        // refined towards the gate's precision (`cell_target`) only when the
+        // source's ordering is not proven (`ReferenceSolveReport::
+        // improvement_wanted`), within the stage that needs it (after the
+        // scan and the materialization) and the memory admission; a
+        // refinement its stage stops is no failure (the last finished
+        // calendar stands).
+        let refine = source_solve.as_ref().filter(|solve| solve.improvement_wanted()).map(|_| cell_target);
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
-            // The calendar is solved by the stage's deadline (the kernel keeps
-            // its last finished calendar and stops refining when the next
-            // solve would not fit, `kernel::CalendarRequest`); the recursion
-            // on it takes what is left, and past it extends on the affine
-            // line within its published error (a ranking error, R3 §8).
+            // Solved once (no refinement) the calendar runs on the solve's own
+            // budget: the values near a boundary need it. A refinement keeps
+            // to the stage's deadline (the kernel keeps its last finished
+            // calendar and stops refining when the next solve would not fit,
+            // `kernel::CalendarRequest`).
+            let deadline = if refine.is_some() { deadline } else { None };
             let removal = model.execution.queue_removal.as_ref()
                 .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
             let law = review.borrow_mut().queue_service_law(
                 in_flight_seconds, removal, own_lots, level_lots, position_limits,
                 Some(crate::control::kernel::CalendarRequest {
-                    horizon: remaining.upper, need, cell_target, previous: source_law.as_deref().map(|law| &law.calendar),
+                    horizon: remaining.upper, need, stop_target: first_target, refine,
+                    previous: source_law.as_deref().map(|law| &law.calendar),
                     reads: [&reads[0], &reads[1]],
                 }),
                 &model.execution, deadline, work,
             )?;
-            eprintln!("inventory reference: queue service law chose {} calendar nodes (cell target {cell_target:.3e}, reached {:?}, jumps excluded)",
+            eprintln!("inventory reference: queue service law chose {} calendar nodes (stop target {first_target:.3e}, refinement {refine:?}, reached {:?}, jumps excluded)",
                 law.calendar.seconds().len(), law.calendar.reached());
             if law.calendar.reached().is_none() {
                 // No calendar finished by the stage's deadline: the review's
@@ -3462,7 +3474,10 @@ impl State {
         let calendar = calendar_law.borrow().clone();
         // A calendar that did not finish (the values near a boundary then
         // rest on the long-run reference) is a stopped stage too.
-        let calendar_by_budget = calendar.as_ref().is_some_and(|law| law.calendar_ended_by_budget())
+        // A calendar that did not finish at all (the values near a boundary
+        // then rest on the long-run reference) is a stopped stage; a
+        // refinement stopped short of its target is not.
+        let calendar_by_budget = calendar.as_ref().is_some_and(|law| law.calendar.reached().is_none())
             || value_windows.calendar_failed.get();
         match calendar.as_ref().map(|law| (cell_target, law.calendar.reached())) {
             Some((target, reached)) => {

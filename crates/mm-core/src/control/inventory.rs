@@ -1162,10 +1162,18 @@ pub(crate) struct ValueWindows<'a> {
 }
 
 /// A far-from-boundary publication's parts (`InventoryPolicy::far_test`).
+#[derive(Clone)]
 pub(crate) struct FarParts {
     bound: super::transient::TransientBound,
     constants: Vec<Option<f64>>,
     classes: Vec<Option<usize>>,
+    /// Near a boundary, where the calendar recursion may start: the
+    /// settlement below the read window, each state's value there (the
+    /// previous segment's long-run line and the settlement's cash on its
+    /// inventory) and its error (that segment's transient bound carried
+    /// there). None when that boundary is the operating end, or a state's
+    /// constant there is not known.
+    start: Option<(f64, Vec<f64>, Vec<f64>)>,
 }
 
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
@@ -1317,7 +1325,7 @@ impl InventoryPolicy {
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution,
-        constraints: &OperatingConstraints, resolution: f64, far: Option<FarParts>, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+        constraints: &OperatingConstraints, resolution: f64, parts: Option<FarParts>, far: bool, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
     ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, (Option<String>, f64, Option<super::transient::TransientBound>))> {
         use super::calendar::{CalendarAction, CalendarInputs, calendar_values};
         let count = self.states.len();
@@ -1328,10 +1336,11 @@ impl InventoryPolicy {
             return Err("invalid finite-horizon publication".into());
         }
         let low = (earliest_clock - window).max(0.0);
+        let (far, clamp) = if far { (parts, None) } else { (None, parts) };
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
             // window starts past the transient of the boundary below it.
-            let FarParts { bound, constants, classes } = parts;
+            let FarParts { bound, constants, classes, .. } = parts;
             let error = bound.bound;
             let score = |time: f64| -> Vec<f64> {
                 (0..count).map(|at| solution.gain[at] * time + solution.bias[at] + constants[at].unwrap_or(0.0)).collect()
@@ -1376,11 +1385,44 @@ impl InventoryPolicy {
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
             gain: &solution.gain, bias: &solution.bias, step_seconds,
+            // Near a boundary the recursion starts at the settlement below
+            // the read window (the segment's transient bound carried as its
+            // error), not at the operating end.
+            start: clamp.as_ref().and_then(|parts| parts.start.as_ref())
+                .filter(|(time, _, _)| *time <= low)
+                .map(|(time, values, errors)| super::calendar::CalendarStart { time: *time, values: values.clone(), errors: errors.clone() }),
         };
-        let output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        // Each error within its trivial bound (`transient`): the transient
+        // after the boundary below the read window never exceeds the span S
+        // at it, so the true V is within S of the long-run line
+        // A = g t + b + d∞ where d∞ is known, and a computed value's error
+        // within its distance from A plus S.
+        if let Some(parts) = &clamp {
+            let span = parts.bound.span;
+            let mut segment = 0.0_f64;
+            for (node, (&time, scores)) in output.nodes.iter().zip(&output.scores).enumerate() {
+                let mut largest = 0.0_f64;
+                for at in 0..count {
+                    if let Some(constant) = parts.constants[at] {
+                        let line = solution.gain[at] * time + solution.bias[at] + constant;
+                        let trivial = (scores[at] - line).abs() + span;
+                        let error = &mut output.value_errors[node][at];
+                        *error = error.min(trivial);
+                        largest = largest.max(trivial);
+                    } else {
+                        largest = f64::INFINITY;
+                    }
+                }
+                if node > 0 {
+                    output.errors[node - 1] = output.errors[node - 1].min(segment.max(largest));
+                }
+                segment = largest;
+            }
+        }
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
-        eprintln!("inventory calendar values: {} times ({} extended on the affine line), step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
-            output.times, output.extended, output.nodes.len(), output.nodes[0]);
+        eprintln!("inventory calendar values: {} times, step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
+            output.times, output.nodes.len(), output.nodes[0]);
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
@@ -1391,7 +1433,7 @@ impl InventoryPolicy {
             far: None,
         };
         let _ = resolution;
-        Ok((values, output.at_now, output.slope, (output.stopped, output.completed, None)))
+        Ok((values, output.at_now, output.slope, (None, 1.0, None)))
     }
 
     /// Whether the values of the policy `laws` (evaluated as `solution`) may
@@ -1532,9 +1574,16 @@ impl InventoryPolicy {
             let mut span = (0..count).filter_map(|at| constants[at].map(|constant| (deviation(at) - constant).abs()))
                 .chain(class_range.values().map(|&(low, high)| high - low))
                 .fold(0.0_f64, f64::max) + in_flight(0.0);
+            let mut start = None;
             for pair in boundaries.windows(2) {
                 let ((from, _), (to, cash)) = (pair[0], pair[1]);
                 let carried = contraction.bound(from, to - from, span, &mut **running, work)?.bound;
+                // The values at this settlement, paid: the previous segment's
+                // line, within its transient carried here.
+                start = constants.iter().all(Option::is_some).then(|| (to,
+                    (0..count).map(|at| solution.gain[at] * to + solution.bias[at] + constants[at].unwrap_or(0.0)
+                        + cash * self.states[at].lots as f64).collect::<Vec<f64>>(),
+                    vec![carried; count]));
                 passed += cash;
                 constants = constants_after(passed, work)?;
                 // The settlement pays cash on the inventory held; the far
@@ -1549,7 +1598,7 @@ impl InventoryPolicy {
             let near = (!(bound.bound <= windows.resolution)).then(|| format!(
                 "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}), above the ranking precision {:.3e}; window {:?}",
                 bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
-            Ok(Ok((FarParts { bound, constants, classes }, near)))
+            Ok(Ok((FarParts { bound, constants, classes, start }, near)))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
@@ -2048,6 +2097,11 @@ impl InventoryPolicy {
                 value_windows.calendar_ready.set(true);
                 // The published quotes valued again on the calendar, kept
                 // only when every one of them is.
+                // The calendar near a boundary (`ValueWindows::calendar`
+                // decides what of the stage's deadline it keeps) and the
+                // recursion on it, which is what the values are: the recursion
+                // runs on the solve's own budget, not a share of the stage
+                // (the stages after it are small).
                 let solved = (value_windows.calendar.borrow_mut())(deadline, work).and_then(|()| {
                     let mut cycles = Vec::new();
                     for at in 0..count {
@@ -2074,16 +2128,29 @@ impl InventoryPolicy {
             }
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its (ranking) error.
-            let far = match (&near, value_windows.calendar_failed.get()) {
-                (None, _) | (Some(_), true) => parts,
-                (Some(_), false) => None,
-            };
-            if far.is_none() && near.is_none() {
+            let far_publication = parts.is_some() && (near.is_none() || value_windows.calendar_failed.get());
+            if parts.is_none() && near.is_none() {
                 near = Some("no far-from-boundary publication".into());
             }
-            let (values, at_now, slope, (stopped, completed, measured)) = policy.finite_horizon_values(
-                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, far, deadline, work,
-            )?;
+            let computed = policy.finite_horizon_values(
+                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts.clone(),
+                far_publication, if far_publication { deadline } else { None }, work,
+            );
+            // A recursion stopped before the clock publishes nothing; the
+            // long-run reference within the transient bound stands instead
+            // (a ranking error), and the stop is reported.
+            let (values, at_now, slope, (stopped, completed, measured)) = match (computed, parts) {
+                (Err(reason), Some(parts)) if !far_publication && reason.starts_with("Unknown: calendar recursion stopped") => {
+                    eprintln!("inventory values: {reason}; the long-run reference within the transient bound instead");
+                    value_windows.calendar_failed.set(true);
+                    let (values, at_now, slope, (_, _, measured)) = policy.finite_horizon_values(
+                        horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution,
+                        Some(parts), true, deadline, work,
+                    )?;
+                    (values, at_now, slope, (Some(reason), 0.0, measured))
+                }
+                (computed, _) => computed?,
+            };
             Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured, near))
         };
         // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over

@@ -2963,11 +2963,12 @@ pub fn clear_request_cooldown(
     })
 }
 /// Operator instructions for `clear_operator_halt`, printed with its result.
-pub const CLEAR_OPERATOR_HALT_GUIDE: &str = "Releases external_algo_order or margin_call, the \
-two halts no reconciliation clears, after the operator checked the account at the venue: for \
+pub const CLEAR_OPERATOR_HALT_GUIDE: &str = "Releases external_algo_order, margin_call or \
+account_restricted after the operator checked the account at the venue: for \
 external_algo_order that no conditional, algo, strategy or grid order of the account remains \
 and whoever placed them is stopped; for margin_call that the margin ratio is back where the \
-mandate allows. Stop the service first (this command needs the core WAL's writer lock). Pass \
+mandate allows, and for account_restricted that the venue lifted the restriction reported \
+by the write response. Stop the service first (this command needs the core WAL's writer lock). Pass \
 the halt with --halt and again with --confirm-halt, and a --note saying what was checked. Any \
 other halt is refused. Refused while compliance_halt.json exists. The release is a core WAL \
 record (ClearOperatorHalt, with the note) and a runlog event operator_halt_cleared; it also \
