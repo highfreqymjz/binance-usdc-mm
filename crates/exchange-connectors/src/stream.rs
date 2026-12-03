@@ -773,6 +773,11 @@ pub fn run_with_clock(
             drop(links);
             Ok(())
         })();
+        // A frame read when the connection ended is never handed over; its
+        // stamp must not hold the service's receive order or silence back.
+        if let Some(inflight) = &options.inflight {
+            inflight.store(0, Ordering::SeqCst);
+        }
         match session {
             Ok(()) => return Ok(()),
             Err(reason) => {
@@ -792,11 +797,13 @@ pub fn run_with_clock(
                 let stable = ready_at.is_some_and(|ready| {
                     ended.saturating_duration_since(ready) >= tuning.reconnect_reset_after
                 });
-                // A planned rotation of a ready connection is no failure: no
-                // budget, no back-off. One that never became ready counts.
-                let planned = rotated && ready_at.is_some();
                 // Bounded by the request budget of the snapshot instead.
                 let overloaded = options.overload.requested(attempt);
+                // A planned rotation of a ready connection is no failure: no
+                // budget, no back-off. One that never became ready counts,
+                // and one whose end overloaded waits for its gap like any
+                // overload.
+                let planned = rotated && ready_at.is_some() && !overloaded;
                 let ended_attempt = attempt;
                 if stable {
                     unstable = 0;
