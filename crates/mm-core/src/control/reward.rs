@@ -1,11 +1,49 @@
-//! The one reward vector of a random step (final design §8.2):
-//! Maker notional, self-financing economic wealth change, running risk and
-//! resource consumption, each over the same step and as an enclosure.
+//! The one reward of a random step (final design §8, K4):
+//!
+//!   r = D − μR − ν·c,
+//!   D = u q (M_H − M_t) + u Σ_j s_j f_j (M_H − p_j) − Fee + Funding,
+//!   R = Σ_j (u q_(j−))² (ΔM_j)²,
+//!
+//! with c the venue requests and the capital money·seconds the step really
+//! occupies. `ValueVector` carries (Maker notional, D, R, c) of one step;
+//! `OperatingConstraints::score` is the only place they are weighted.
+//!
+//! Coordinates. Accounts, risk R and Funding are in Official Mark M. The
+//! point path values D in the prediction coordinate M̃ = M + α of K1/K4:
+//! with the potential Φ(s) = u q α(s) the step earns D′ = D + Φ(s′) − Φ(s),
+//! which is what `StepReward` accumulates when its coordinate is M̃:
+//!
+//!   hold q over a segment:   u q (M̃′ − M̃)            [= u q ΔM + q u Δα]
+//!   fill s·f at p at M̃′:     u s f (M̃′ − p) − fee     [= u s f (M′ − p) − fee + u s f α′]
+//!
+//! so Σ D′ = Σ D + Φ(s_T) − Φ(s_0) along any path (the q u Δα of the holds
+//! and the u s f α′ of the fills telescope to u q_T α_T − u q_0 α_0). Values
+//! in that coordinate are V′ = V − Φ; the terminal value subtracts Φ(s_T)
+//! (`terminal::TerminalExitRow::arriving_potential_money`), which returns
+//! the accumulated wealth to Official Mark accounting. Φ(s_0) is common to
+//! every action of a cut.
+//!
+//! Order of events. A step is accumulated in the order its events happen:
+//! each `hold` charges the risk of the position carried before the next
+//! event, each `fill` changes the position for the holds that follow. A
+//! fill followed by a Mark move pays risk on the new position; the same
+//! move before the fill does not (design §17 path risk).
 use super::interval::Interval;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Resource dimensions of `ValueVector::resources`, in order.
+///
+/// `venue_requests`: order requests the valued policy sends to the venue
+/// (Post, Amend, Cancel and the disposal's reductions), one per request at
+/// the time it is sent. The authorization bounds the rate of these economic
+/// commands; the Learner measures the same count (`OperatingWindows`).
+///
+/// `capital_money_seconds`: margin money held times seconds. The margin is
+/// the contract's required margin at the Mark of the gross quantity the
+/// account can be made to hold: |position| plus the remaining quantity of
+/// every own order that rests or is in flight (`State::occupied_margin_at`
+/// for the measurement; the same gross quantity for a valued action).
 pub const RESOURCE_DIMENSIONS: &[&str] = &["venue_requests", "capital_money_seconds"];
 pub const RESOURCE_COUNT: usize = 2;
 pub const REQUESTS: usize = 0;
@@ -149,6 +187,126 @@ impl ValueVector {
                 self.resources[CAPITAL_SECONDS].hull(other.resources[CAPITAL_SECONDS]),
             ],
         })
+    }
+}
+
+/// The signed Maker fee of own fills (design K4, §16.1): the account's real
+/// rate (negative: a rebate) on the fill's notional, rounded at the venue's
+/// fee precision for the smallest quantity that can execute on its own (one
+/// lot) and accumulated over the lots: a charge rounds up, a rebate's
+/// magnitude down. Exact integers; linear in the lots filled at one price,
+/// so one per-lot fee serves every quantity of a price row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MakerFee {
+    rate_millibp: i64,
+    /// Money atoms of one lot per price tick.
+    lot_tick_notional: i128,
+    /// Fee units (10^−rounding_scale money) per money atom, as a ratio.
+    finer: i128,
+    coarser: i128,
+    /// Money of one fee unit.
+    unit_money: f64,
+}
+
+impl MakerFee {
+    /// The fee law of the account's schedule usable at `now_ns`.
+    pub fn new(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
+        let fees = contract.fee_schedule.as_ref()
+            .filter(|fees| fees.usable_at(now_ns / 1_000_000))
+            .ok_or("no eligible official fee schedule")?;
+        let units = contract.units();
+        let scale = fees.rounding_scale;
+        let finer = 10_i128.checked_pow(u32::from(scale.saturating_sub(contract.money_decimals)))
+            .ok_or("fee scale overflow")?;
+        let coarser = 10_i128.checked_pow(u32::from(contract.money_decimals.saturating_sub(scale)))
+            .ok_or("fee scale overflow")?;
+        Ok(Self {
+            rate_millibp: fees.maker_fee_millibp,
+            lot_tick_notional: contract.notional(units.tick, units.lot)?,
+            finer, coarser,
+            unit_money: 10_f64.powi(-i32::from(scale)),
+        })
+    }
+
+    /// Signed fee, money, of one lot executed at `price_ticks`. None when
+    /// the exact product leaves the integer range.
+    pub fn per_lot(&self, price_ticks: i64) -> Option<f64> {
+        if price_ticks <= 0 {
+            return None;
+        }
+        let magnitude = i128::from(self.rate_millibp).abs();
+        let notional = self.lot_tick_notional.checked_mul(i128::from(price_ticks))?;
+        let numerator = notional.checked_mul(magnitude)?.checked_mul(self.finer)?;
+        let denominator = crate::contracts::FEE_RATE_DENOMINATOR.checked_mul(self.coarser)?;
+        let charge = self.rate_millibp > 0;
+        let units = numerator / denominator + i128::from(charge && numerator % denominator != 0);
+        let money = units as f64 * self.unit_money;
+        Some(if charge { money } else { -money })
+    }
+}
+
+/// One step's point reward accumulated in the order of its events (design
+/// K4; module documentation). Prices are in ticks of the coordinate the
+/// caller values the step in, positions in signed lots.
+#[derive(Debug, Clone, Copy)]
+pub struct StepReward {
+    money_per_lot_tick: f64,
+    position_lots: f64,
+    coordinate_ticks: f64,
+    profit: f64,
+    risk: f64,
+    maker_notional: f64,
+    requests: f64,
+    capital_seconds: f64,
+}
+
+impl StepReward {
+    /// A step that starts with `origin_lots` at coordinate price
+    /// `coordinate_ticks` and sends `requests` venue requests at its cut.
+    pub fn at(origin_lots: i64, coordinate_ticks: f64, money_per_lot_tick: f64, requests: f64) -> Self {
+        Self {
+            money_per_lot_tick, position_lots: origin_lots as f64, coordinate_ticks,
+            profit: 0.0, risk: 0.0, maker_notional: 0.0, requests, capital_seconds: 0.0,
+        }
+    }
+
+    /// The position carried over one segment of the step, before its next
+    /// event: the coordinate moves by `change_ticks`, the Official Mark
+    /// accumulates `mark_variance_ticks` (ticks²: Σ (ΔM)² of the segment in
+    /// expectation) and `capital_money` of margin is held for `seconds`.
+    pub fn hold(&mut self, change_ticks: f64, mark_variance_ticks: f64, capital_money: f64, seconds: f64) {
+        let exposure = self.money_per_lot_tick * self.position_lots;
+        self.profit += exposure * change_ticks;
+        self.risk += exposure * exposure * mark_variance_ticks;
+        self.capital_seconds += capital_money * seconds;
+        self.coordinate_ticks += change_ticks;
+    }
+
+    /// An own Maker fill of `lots` on `side` (+1 bought, −1 sold) at
+    /// `price_ticks`, at the coordinate the holds before it reached, paying
+    /// the signed `fee_per_lot` (`MakerFee::per_lot`).
+    pub fn fill(&mut self, side: i8, lots: i64, price_ticks: i64, fee_per_lot: f64) {
+        let signed = f64::from(side) * lots as f64;
+        let price = price_ticks as f64;
+        self.profit += self.money_per_lot_tick * signed * (self.coordinate_ticks - price) - lots as f64 * fee_per_lot;
+        self.maker_notional += self.money_per_lot_tick * lots as f64 * price;
+        self.position_lots += signed;
+    }
+
+    /// A Funding settlement inside the step: the position held at the
+    /// settlement cut receives `cash_per_lot` (signed money per lot long),
+    /// once. External flows are not rewards and have no entry here.
+    pub fn settle_funding(&mut self, cash_per_lot: f64) {
+        self.profit += self.position_lots * cash_per_lot;
+    }
+
+    pub fn finish(self) -> ValueVector {
+        ValueVector {
+            maker_notional: Interval::point(self.maker_notional),
+            profit: Interval::point(self.profit),
+            running_risk: Interval::point(self.risk),
+            resources: [Interval::point(self.requests), Interval::point(self.capital_seconds)],
+        }
     }
 }
 
@@ -506,7 +664,9 @@ impl OperatingConstraints {
         }
         Ok(())
     }
-    /// The profit-first value `Π − μR − ν·c`.
+    /// r = D − μR − ν·c (design K4): the only weighting of a step's
+    /// components. A resource a continuation value already charged is not
+    /// charged again by the caller.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
         self.validate()?;
         value.validate()?;

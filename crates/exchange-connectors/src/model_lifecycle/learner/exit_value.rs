@@ -18,9 +18,49 @@ pub(super) fn rows(
     funding: &HorizonFundingEvidence,
     mandate: &OperatingAuthorization,
     mark_variation: Option<f64>,
+    price_response: Option<&mm_core::joint::response::PriceResponse>,
 ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
     let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
     let opening_mark = state.official_mark_support_money_per_lot(model)?;
+    // α(s_T) per lot, money (design K4): the step rewards carry inventory in
+    // the prediction coordinate M̃ = mid + Ψ(L; h) (`kernel::PointPrice`),
+    // so the inventory that arrives at the operating end has been credited
+    // α(s_T) = mid_T − M_T + Ψ(L; h_T) above its Official Mark value. The
+    // exit below sweeps this cut's displayed book and marks at this cut's
+    // Official Mark, so the basis mid − M is this cut's too; the memory part
+    // is its expectation at the operating end under the response's own
+    // closed affine law, cᵀΦ(L)e^{D(T−t)}h_t. Without a published response
+    // no row has a prediction price and only the basis remains.
+    let basis_per_lot = {
+        let contract = &state.config.contract;
+        let units = contract.units();
+        let touch = state.external_touch()?;
+        let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
+        let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?).div_positive(scale)?;
+        let doubled_mid = touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?;
+        let memory_ticks = match price_response
+            .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
+        {
+            Some(response) => {
+                let parameters = &model.market.parameters;
+                let operator = response.operator(parameters)?;
+                let market = state.market.as_ref().filter(|market| market.degraded.is_none())
+                    .ok_or("Unknown: exit potential needs the market memory")?;
+                let mut memory = market.memory.clone();
+                memory.advance(parameters,
+                    mm_core::control::model::model_time(model.market.time_origin_ns, state.clock_ns)?)?;
+                let seconds = funding.operating_end_ns.saturating_sub(state.clock_ns) as f64 / 1e9;
+                let mut row = vec![0.0; operator.dimension()];
+                operator.propagated_row(operator.horizon_row(), seconds, &mut row)?;
+                operator.decayed(&row, &memory.h, &parameters.beta, 0.0)?
+            }
+            None => 0.0,
+        };
+        Interval::from_integer(i128::from(doubled_mid)).scale(0.5)?.sub(touch.mark_ticks)?
+            .add(Interval::point(memory_ticks))?.mul(per_tick)?
+    };
+    let margin_mark_atoms = state.official_mark.as_ref()
+        .ok_or("Unknown: exit valuation needs a current Official Mark")?.margin_atoms()?;
     let cutoff = state
         .config
         .mandate
@@ -76,13 +116,18 @@ pub(super) fn rows(
             structural_exit(
                 state, &depth, lots, opening_mark, mark_variation,
                 covers_nonflat_disposal.then(|| cutoff.saturating_sub(end) as f64 / 1e9),
-                mandate.request_rate_limit,
+                mandate.request_rate_limit, margin_mark_atoms,
             )
         })();
         let Ok(valuation) = valued else { continue };
         rows.push(TerminalExitRow {
             inventory_lots: lots,
             opening_mark_money_per_lot: opening_mark,
+            arriving_potential_money: if lots == 0 {
+                Interval::point(0.0)
+            } else {
+                basis_per_lot.mul(Interval::from_integer(i128::from(lots)))?
+            },
             valuation,
         });
     }
@@ -126,14 +171,22 @@ pub(super) fn rows(
 /// and values the remainder as an outstanding obligation: it is disposed
 /// later at a price between the next displayed levels that cover the whole
 /// inventory and the Official Mark support, against a closing Mark anywhere
-/// in that support, paying the taker fee and at most the authorized request
-/// rate over the disposal window. The remainder is valued only when Funding is
-/// free through the authorized disposal cutoff. Inventory held through
-/// disposal carries Mark variation: the Official Mark QR rate times the
-/// squared exposure over the disposal time bounds the running risk.
+/// in that support, paying the taker fee. The remainder is valued only when
+/// Funding is free through the authorized disposal cutoff. Inventory held
+/// through disposal carries Mark variation: the Official Mark QR rate times
+/// the squared exposure over the disposal time bounds the running risk.
+///
+/// Resources of the remainder, in the units the operating constraints
+/// price (`reward::RESOURCE_DIMENSIONS`). Requests: the reductions the
+/// remainder still needs. When this cut's displayed side covers the whole
+/// inventory, one further reduction completes it. Otherwise at least one,
+/// and no more than the authorization lets the policy send over the
+/// disposal window (a bound on what can be sent, not a count). Capital: the
+/// margin of the lots still held, for at most the disposal window. The
+/// immediate sweep holds nothing after the operating end.
 fn structural_exit(
     state: &State, depth: &mm_core::engine::TerminalDisposalDepth, lots: i64, opening_mark: Interval,
-    mark_rate: Option<f64>, disposal_seconds: Option<f64>, request_rate_limit: f64,
+    mark_rate: Option<f64>, disposal_seconds: Option<f64>, request_rate_limit: f64, margin_mark_atoms: i64,
 ) -> Result<TerminalExitValuation> {
     let contract = &state.config.contract;
     let units = contract.units();
@@ -213,8 +266,18 @@ fn structural_exit(
         let slippage_and_fees = remaining.mul(edge.sub(price.mul(taker)?)?)?;
         let mut remainder = ValueVector::zero();
         remainder.profit = slippage_and_fees;
-        remainder.resources[mm_core::control::reward::REQUESTS] =
-            Interval::new(0.0, (request_rate_limit * seconds).max(0.0))?;
+        remainder.resources[mm_core::control::reward::REQUESTS] = if swept >= needed {
+            Interval::point(1.0)
+        } else {
+            Interval::new(1.0, (request_rate_limit * seconds).max(1.0))?
+        };
+        let held = |lots: i64| -> Result<f64> {
+            let quantity = lots.checked_mul(lot).ok_or("exit remainder quantity overflow")?;
+            let margin = contract.required_margin(contract.notional(margin_mark_atoms, quantity)?)?;
+            Ok(Interval::from_integer(margin).div_positive(scale)?.upper)
+        };
+        remainder.resources[mm_core::control::reward::CAPITAL_SECONDS] =
+            Interval::new(0.0, held(lots.abs())? * seconds)?;
         let partial = if lots > 0 { (-filled, 0) } else { (0, filled) };
         outcomes.push(TerminalExitOutcome {
             probability: if complete { Interval::new(0.0, 1.0)? } else { Interval::point(1.0) },
