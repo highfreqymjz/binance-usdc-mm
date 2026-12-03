@@ -477,13 +477,24 @@ impl BinaryMixture {
     }
 }
 
+/// How far a sum of `count` branch probabilities, each a computed binary64
+/// point, can stand from one by rounding alone: one unit in the last place
+/// of one per term (each term carries at most half of it, its sum at most
+/// another half). The one rule for every check that a point law's branches
+/// sum to one (this module's mixtures, the terminal point disposal).
+pub fn branch_mass_tolerance(count: usize) -> f64 {
+    f64::EPSILON * count as f64
+}
+
 pub(super) fn validate_mixture_mass_iter<T, I>(branches: I) -> Result<()>
 where
     I: Iterator<Item = (Interval, T)> + Clone,
 {
     let mut lower_mass = Interval::point(0.0);
     let mut upper_mass = Interval::point(0.0);
+    let mut count = 0usize;
     for (probability, _) in branches.clone() {
+        count += 1;
         probability.validate()?;
         if probability.lower < 0.0 || probability.upper > 1.0 {
             return Err("invalid conditional branch probability".into());
@@ -492,12 +503,13 @@ where
         upper_mass = upper_mass.add(Interval::point(probability.upper))?;
     }
     use std::cmp::Ordering::{Greater, Less};
-    if lower_mass.lower > 1.0 || upper_mass.upper < 1.0
-        || (lower_mass.upper > 1.0
-            && exact_mass_cmp_one(branches.clone().map(|(p, _)| p.lower)) == Greater)
-        || (upper_mass.lower < 1.0
-            && exact_mass_cmp_one(branches.map(|(p, _)| p.upper)) == Less)
-    {
+    // Exactly, then within the rounding of the terms themselves.
+    let tolerance = branch_mass_tolerance(count);
+    let above = lower_mass.lower > 1.0 || (lower_mass.upper > 1.0
+        && exact_mass_cmp_one(branches.clone().map(|(p, _)| p.lower)) == Greater);
+    let below = upper_mass.upper < 1.0 || (upper_mass.lower < 1.0
+        && exact_mass_cmp_one(branches.map(|(p, _)| p.upper)) == Less);
+    if (above && lower_mass.lower - 1.0 > tolerance) || (below && 1.0 - upper_mass.upper > tolerance) {
         return Err("conditional branch probabilities cannot sum to one".into());
     }
     Ok(())
