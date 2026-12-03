@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 162;
+pub const STATE_VERSION: u32 = 163;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -341,6 +341,10 @@ pub struct DecisionRecord {
     /// Published transition cut when this record authorizes a working change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_transition_cut: Option<String>,
+    /// The sequence of the `ServiceIdentity` record of the run that decided:
+    /// the source and the approved configuration it was decided under.
+    #[serde(deserialize_with = "required_option")]
+    pub service_identity_sequence: Option<u64>,
 }
 impl DecisionRecord {
     pub fn sha256(&self) -> Result<String> {
@@ -941,6 +945,14 @@ pub enum EventOf<C, M, D, R, F> {
     Restart,
     /// Final durable result after workers stop and Core records are committed.
     ServiceStopped { clean: bool },
+    /// What this run of the service is: the source commit its binary was
+    /// built from, whether that tree was clean, and the SHA-256 of the
+    /// approved configuration file it loaded. Committed once at each start.
+    ServiceIdentity {
+        source_commit: String,
+        source_clean: bool,
+        approved_config_sha256: String,
+    },
     /// The service's monotonic clock and the wall clock diverged (the host
     /// slept, or the process was suspended or stalled): time passed that
     /// the kernel clock did not see. Derived health is dropped, the position
@@ -1164,6 +1176,9 @@ pub struct State {
     /// Consumed from the final record of the preceding run by Restart.
     #[serde(deserialize_with = "required_option")]
     pub previous_service_stop: Option<ServiceStop>,
+    /// The identity of the running service (`Event::ServiceIdentity`).
+    #[serde(deserialize_with = "required_option")]
+    pub service_identity: Option<ServiceIdentity>,
     pub source_epochs: BTreeMap<String, u64>,
     pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
     #[serde(deserialize_with = "required_option")]
@@ -1315,8 +1330,18 @@ pub struct State {
     /// No reduce is planned before this instant after a refusal.
     pub reduce_retry_ns: u64,
 }
-/// The authorized opening cut and its transfer-adjusted equity in 10^-18
-/// settlement units. Subsequent reconciliations cannot reset this basis.
+/// The release and approved configuration a service run declared at start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceIdentity {
+    /// The Core state sequence its record produced (as `ServiceStop`):
+    /// what decision records and operating reports cite.
+    pub sequence: u64,
+    pub source_commit: String,
+    pub source_clean: bool,
+    pub approved_config_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceStop {
@@ -1324,6 +1349,8 @@ pub struct ServiceStop {
     pub clean: bool,
 }
 
+/// The authorized opening cut and its transfer-adjusted equity in 10^-18
+/// settlement units. Subsequent reconciliations cannot reset this basis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingOpening {
@@ -1748,6 +1775,7 @@ impl State {
         Ok(Self {
             service_stop: None,
             previous_service_stop: None,
+            service_identity: None,
             source_epochs: BTreeMap::new(),
             public_sources: imbl::OrdMap::new(),
             funding_forecast: None,
@@ -4154,6 +4182,7 @@ impl State {
             economic_observation,
             working_transition_cut,
             only_wait_admissible,
+            service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
@@ -5392,7 +5421,9 @@ impl State {
         crate::joint::controller::fingerprint(&(orders, commands, sweep))
     }
 
-    fn economic_observation(&self) -> Result<String> {
+    /// The market and account facts a decision binds (`DecisionRecord::
+    /// economic_observation`), as of this state.
+    pub fn economic_observation(&self) -> Result<String> {
         let headroom = self.pending_command_headroom()?;
         self.economic_observation_with_headroom(headroom)
     }
@@ -8420,6 +8451,20 @@ impl State {
                     self.safety.renewal = None;
                 }
             }
+            Event::ServiceIdentity { source_commit, source_clean, approved_config_sha256 } => {
+                let hex = |text: &str, length: usize| {
+                    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                if !(hex(source_commit, 40) || hex(source_commit, 64)) || !hex(approved_config_sha256, 64) {
+                    return Err("service identity needs a hex source commit and configuration SHA-256".into());
+                }
+                self.service_identity = Some(ServiceIdentity {
+                    sequence: self.sequence.checked_add(1).ok_or("identity sequence overflow")?,
+                    source_commit: source_commit.clone(),
+                    source_clean: *source_clean,
+                    approved_config_sha256: approved_config_sha256.clone(),
+                });
+            }
             Event::ServiceStopped { clean } => {
                 if *clean && (!self.session_settled() || self.ledger.missing_fees() != 0) {
                     return Err("clean stop requires settled obligations and complete fees".into());
@@ -8431,6 +8476,8 @@ impl State {
             }
             Event::Restart => {
                 self.previous_service_stop = self.service_stop.take();
+                // A new run states its own identity.
+                self.service_identity = None;
                 self.funding_forecast = None;
                 self.public_sources = self.public_sources.iter()
                     .map(|(key, source)| {

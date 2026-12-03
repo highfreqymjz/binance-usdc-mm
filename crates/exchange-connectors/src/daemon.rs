@@ -273,6 +273,10 @@ pub struct ConfigFile {
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
+    /// The SHA-256 of the file bytes this configuration was approved and
+    /// loaded as (`load_approved`); not part of the file.
+    #[serde(skip)]
+    pub approved_config_sha256: Option<String>,
     pub binding: Binding,
     pub core: Config,
     pub core_wal: PathBuf,
@@ -1221,6 +1225,15 @@ pub(crate) fn run_stoppable(
     engine.set_checkpoint_policy(CheckpointConfig::default().policy())?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
+    // What this run is, before anything it decides or books (R3 §17).
+    engine.apply(Event::ServiceIdentity {
+        source_commit: crate::SOURCE_COMMIT.to_owned(),
+        source_clean: crate::SOURCE_CLEAN,
+        approved_config_sha256: config
+            .approved_config_sha256
+            .clone()
+            .ok_or("the service runs only a configuration loaded by its approved SHA-256")?,
+    })?;
     let group = GroupCommitConfig::default().bounds();
     engine.set_group_commit(group)?;
     // Learning observes every record from here on; the statistics are first
@@ -2320,6 +2333,7 @@ pub(crate) fn run_stoppable(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
                 wall_now,
             ) {
+                operating.end_turn();
                 continue;
             }
             let now = base_ns
@@ -2479,6 +2493,11 @@ pub(crate) fn run_stoppable(
             // instead of after the idle park (K7 refill).
             if matches!(&tick, Some(Ok(crate::session::Step::Sent(_)))) {
                 service_waker.wake();
+            }
+            if let Some(driver) = &mut driver {
+                for margin in driver.take_lease_margins() {
+                    latency.record(Stage::LeaseMargin, margin);
+                }
             }
             if let Some(trace) = driver.as_mut().and_then(crate::driver::Driver::take_send_trace) {
                 operating.note_send(&trace, engine.state(), &mut latency);
@@ -3118,7 +3137,9 @@ pub fn load_approved(
     if crate::hash(&bytes) != approved_sha256 {
         return Err("service config bytes differ from the approved SHA-256".into());
     }
-    parse_config(&bytes)
+    let mut config = parse_config(&bytes)?;
+    config.approved_config_sha256 = Some(approved_sha256.to_owned());
+    Ok(config)
 }
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {

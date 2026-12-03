@@ -1,6 +1,10 @@
 //! Venue adapters around the single mm-core. No strategy or account defaults.
 //!
 //! The configured `Venue` selects the production Binance `ExecutionAdapter`.
+/// The git commit this binary was built from (`build.rs`).
+pub const SOURCE_COMMIT: &str = env!("MM_SOURCE_COMMIT");
+/// The tree had no changes or untracked files when it was built.
+pub const SOURCE_CLEAN: bool = matches!(env!("MM_SOURCE_CLEAN").as_bytes(), b"true");
 pub mod adapter;
 pub mod adapters;
 pub mod auth;

@@ -85,6 +85,80 @@ pub struct Report {
     pub decisions_with_plan: usize,
     pub commands_attempted: usize,
     pub unresolved_evidence: Vec<&'static str>,
+    /// The service identity of the run that wrote the closing cut.
+    pub service_identity: Option<mm_core::engine::ServiceIdentity>,
+    /// Every command created in the period, one row each (R3 §17 分阶段
+    /// 「实际普通经营」): decision → Prepared → durable Attempt → send →
+    /// receipt → fills → exit or residual obligation → fees and cash.
+    pub commands: Vec<CommandRow>,
+    pub command_totals: CommandTotals,
+}
+
+/// One command, keyed by its id, from its decision to its cash.
+#[derive(Serialize)]
+pub struct CommandRow {
+    pub command_id: u64,
+    pub action: mm_core::joint::control::Action,
+    /// The managed order it acts on (a Post or Reduce creates it).
+    pub order_id: u64,
+    /// The economic decision that certified it; None for protection and
+    /// exits, which no economic decision certifies.
+    pub certificate: Option<mm_core::engine::DecisionCertificate>,
+    pub exit_or_protection: bool,
+    pub status: mm_core::engine::CommandStatus,
+    pub created_ns: u64,
+    pub attempted_ns: Option<u64>,
+    pub sent_ns: Option<u64>,
+    pub receipt: Option<mm_core::engine::Receipt>,
+    /// The order's executions, for the command that created the order.
+    /// Executions after an amendment stay with the order, so they are
+    /// listed under its Post (or Reduce), not under the Amend.
+    pub fills: Vec<CommandFill>,
+    pub gross_execution_cash_18: i128,
+    pub fees_18: i128,
+    pub net_cash_18: i128,
+    /// The order at the closing cut: its total and filled quantity, whether
+    /// it is terminal, a command still pending on it, and what of it can
+    /// still execute (the residual obligation).
+    pub order_total: Option<i64>,
+    pub order_filled: Option<i64>,
+    pub order_terminal: Option<bool>,
+    pub order_pending: Option<mm_core::orders::Pending>,
+    pub residual_quantity: i64,
+}
+
+#[derive(Serialize)]
+pub struct CommandFill {
+    pub trade_id: u64,
+    pub side: i64,
+    pub quantity: i64,
+    pub price: i64,
+    pub maker: Option<bool>,
+    pub execution_ms: Option<u64>,
+    /// The execution cash and the fees the ledger booked for this trade in
+    /// the period; no fee while the venue has not reported it.
+    pub gross_cash_18: i128,
+    pub fee_18: Option<i128>,
+}
+
+/// The rows summed, and how they meet the booked period: their net cash
+/// against the booked fills less their fees, Funding and other trading cash
+/// outside every row, and what remains open at the closing cut.
+#[derive(Serialize)]
+pub struct CommandTotals {
+    pub rows: usize,
+    pub economic: usize,
+    pub exit_or_protection: usize,
+    pub fills: usize,
+    pub net_cash_18: i128,
+    /// Booked fills less booked fees minus the rows' net cash: fills of
+    /// orders created before the period or never attributed to an order.
+    pub unattributed_fill_cash_18: i128,
+    pub booked_funding_18: i128,
+    pub booked_other_trading_cash_18: i128,
+    pub exact_trading_cash_change_18: i128,
+    pub residual_quantity: i64,
+    pub unresolved_commands: usize,
 }
 
 /// Read the fixed operating period from a verified Core checkpoint.
@@ -144,6 +218,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut unresolved = Vec::new();
     // Liquidity metadata can arrive after the first booking.
     let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>)>::new();
+    // Per trade, its booked execution cash and fees, for the command rows.
+    let mut booked_trade_cash = BTreeMap::<u64, (i128, i128)>::new();
     projection.visit_bookings(|sequence, batch| {
         if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
@@ -152,6 +228,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             fees_18 = fees_18
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
+            let cash = booked_trade_cash.entry(trade.trade_id).or_default();
+            cash.1 = cash.1.checked_add(trade.fee_delta_18).ok_or("trade fee overflow")?;
             if !trade.newly_booked {
                 if let Some((_, maker)) = booked_trade_metadata.get_mut(&trade.trade_id) {
                     *maker = (*maker).or(trade.maker);
@@ -159,6 +237,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
                 continue;
             }
             booked_fills += 1;
+            cash.0 = trade.gross_cash_18;
             gross_18 = gross_18
                 .checked_add(trade.gross_cash_18)
                 .ok_or("period gross cash overflow")?;
@@ -222,6 +301,14 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     } else {
         0.0
     };
+    let (commands, command_totals) = command_rows(
+        closing_state,
+        opened_ns,
+        closed_ns,
+        &booked_trade_cash,
+        gross_18.checked_sub(fees_18).ok_or("period net fill cash overflow")?,
+        (funding_18, other_18, exact),
+    )?;
     Ok(Report {
         identity: closing_state.config.contract.identity.clone(),
         environment: binding.environment,
@@ -287,7 +374,112 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         decisions_with_plan: projection.decisions_with_plan,
         commands_attempted: projection.attempted_count(),
         unresolved_evidence: unresolved,
+        service_identity: closing_state.service_identity.clone(),
+        commands,
+        command_totals,
     })
+}
+
+/// The commands created in `[opened_ns, closed_ns]`, in id order, each
+/// chained to its order's fills, fees and residual obligation.
+fn command_rows(
+    state: &mm_core::engine::State,
+    opened_ns: u64,
+    closed_ns: u64,
+    booked_trade_cash: &BTreeMap<u64, (i128, i128)>,
+    booked_net_fill_cash_18: i128,
+    (funding_18, other_18, exact_18): (i128, i128, i128),
+) -> Result<(Vec<CommandRow>, CommandTotals)> {
+    use mm_core::joint::control::Action;
+    let mut rows = Vec::new();
+    let mut totals = CommandTotals {
+        rows: 0,
+        economic: 0,
+        exit_or_protection: 0,
+        fills: 0,
+        net_cash_18: 0,
+        unattributed_fill_cash_18: 0,
+        booked_funding_18: funding_18,
+        booked_other_trading_cash_18: other_18,
+        exact_trading_cash_change_18: exact_18,
+        residual_quantity: 0,
+        unresolved_commands: 0,
+    };
+    for (&command_id, intent) in &state.commands {
+        if !(opened_ns..=closed_ns).contains(&intent.created_ns) {
+            continue;
+        }
+        let action = &intent.command.action;
+        let (order_id, creates) = match action {
+            Action::Post { key, .. } => (key.id, true),
+            Action::Reduce { .. } => (command_id, true),
+            Action::Cancel { key } | Action::Amend { key, .. } => (key.id, false),
+        };
+        let order = state.orders.get(&order_id);
+        let mut fills = Vec::new();
+        let (mut gross, mut fees) = (0i128, 0i128);
+        if creates && let Some(order) = order {
+            for (trade_id, _) in order.order.trades_in(0, u64::MAX) {
+                let trade = state.ledger.lookup_trade(trade_id)?.ok_or("order execution missing from the ledger")?;
+                let &(gross_cash_18, fee_18) = booked_trade_cash
+                    .get(&trade_id)
+                    .ok_or("order execution not booked in the operating period")?;
+                gross = gross.checked_add(gross_cash_18).ok_or("command execution cash overflow")?;
+                fees = fees.checked_add(fee_18).ok_or("command fee overflow")?;
+                fills.push(CommandFill {
+                    trade_id,
+                    side: trade.side,
+                    quantity: trade.quantity,
+                    price: trade.price,
+                    maker: trade.maker,
+                    execution_ms: trade.execution_ms,
+                    gross_cash_18,
+                    fee_18: trade.fee.map(|_| fee_18),
+                });
+            }
+        }
+        let net = gross.checked_sub(fees).ok_or("command net cash overflow")?;
+        let residual = if creates { order.map_or(0, |order| order.order.remaining_bound()) } else { 0 };
+        let exit = intent.decision_certificate.is_none();
+        totals.rows += 1;
+        totals.economic += usize::from(!exit);
+        totals.exit_or_protection += usize::from(exit);
+        totals.fills += fills.len();
+        totals.net_cash_18 = totals.net_cash_18.checked_add(net).ok_or("command net cash overflow")?;
+        totals.residual_quantity = totals.residual_quantity.saturating_add(residual);
+        totals.unresolved_commands += usize::from(matches!(
+            intent.status,
+            mm_core::engine::CommandStatus::Waiting
+                | mm_core::engine::CommandStatus::Prepared
+                | mm_core::engine::CommandStatus::Attempted
+                | mm_core::engine::CommandStatus::Unknown
+        ));
+        rows.push(CommandRow {
+            command_id,
+            action: action.clone(),
+            order_id,
+            certificate: intent.decision_certificate.clone(),
+            exit_or_protection: exit,
+            status: intent.status,
+            created_ns: intent.created_ns,
+            attempted_ns: intent.attempted_ns,
+            sent_ns: intent.sent_ns,
+            receipt: intent.receipt.clone(),
+            fills,
+            gross_execution_cash_18: gross,
+            fees_18: fees,
+            net_cash_18: net,
+            order_total: order.map(|order| order.order.total),
+            order_filled: order.map(|order| order.order.filled),
+            order_terminal: order.map(|order| order.order.terminal),
+            order_pending: order.map(|order| order.order.pending),
+            residual_quantity: residual,
+        });
+    }
+    totals.unattributed_fill_cash_18 = booked_net_fill_cash_18
+        .checked_sub(totals.net_cash_18)
+        .ok_or("unattributed cash overflow")?;
+    Ok((rows, totals))
 }
 
 #[cfg(test)]
