@@ -619,30 +619,123 @@ impl InventoryReview {
         let mut rows = Vec::with_capacity(self.rows.len());
         for row in self.rows.iter().filter(|row| row.probability.upper > 0.0) {
             let point = row.point.ok_or("Unknown: live review row lacks its point law")?;
-            let aggressor = match row.event {
-                EventTag::AggregateTrade { aggressor } => Some(aggressor),
-                _ => None,
-            };
-            let price = point.price
-                .ok_or("Unknown: live review row lacks its conditional price response")?;
-            let variance = self.mark_variation.point_variance(point.elapsed_seconds)
-                .filter(|variance| variance.is_finite())
-                .ok_or("Unknown: live review row lacks a point Official Mark variance")?;
-            rows.push(LivePointRow {
-                probability: point.probability,
-                elapsed_seconds: point.elapsed_seconds,
-                support_upper_seconds: row.time_support_seconds.upper,
-                aggressor,
-                channel: row.aggregate_channel.filter(|_| aggressor.is_some()),
-                mark_change_ticks: price.change_ticks,
-                fill_reference_ticks: price.reference_ticks,
-                excitation_ticks: price.excitation_ticks,
-                carried_ticks: price.carried_ticks,
-                mark_variance_ticks: variance,
-                bid_after_ticks: row.bid_after_ticks,
-                ask_after_ticks: row.ask_after_ticks,
-            });
+            rows.push(self.live_row(row, point)?);
         }
+        Self::normalized(rows)
+    }
+
+    /// The same law cut at `seconds` after the cut, at most the review
+    /// horizon (final design §7/§10): the rows whose event precedes
+    /// `seconds`, and the truncated branch, on which nothing has happened
+    /// by `seconds` (`LivePointRow::at_deadline`). These are the
+    /// conditional expectations at a calendar boundary v that
+    ///   V(v, z) = E[r_(0, min(τ, v)) + 1{τ < v} V(v − τ, z′) + 1{τ ≥ v} G(z_v)]
+    /// reads: P(τ < v, row) with E[τ | row, τ < v], and P(τ ≥ v) with the
+    /// state held to v, where the rewards of every row accrue over its own
+    /// time and of the truncated branch over v. The masses are the point
+    /// first-arrival integrals themselves: the time bucket that holds v is
+    /// integrated again on its part before v, never split in proportion.
+    /// The price response keeps the review's own endpoint H (a row's change
+    /// is to H), so truncated rows and whole rows share one coordinate.
+    pub(super) fn live_point_rows_until(&mut self, seconds: f64, work: &mut dyn SolverWork) -> Result<Vec<LivePointRow>> {
+        let horizon = self.law.deadline_seconds().upper;
+        if !(seconds > 0.0 && seconds <= horizon) {
+            return Err("review truncation lies outside the review".into());
+        }
+        if seconds == horizon {
+            return self.live_point_rows(work);
+        }
+        work.charge(self.rows.len().saturating_mul(2))?;
+        reserve_solver_items::<LivePointRow>(work, self.rows.len())?;
+        let survival = self.kernel.point.as_ref().map(|point| point.survival(seconds))
+            .ok_or("Unknown: live review has no point hazards")?;
+        let spread = self.touch.spread_ticks();
+        let mut scratch = Vec::new();
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for index in 0..self.rows.len() {
+            let row = &self.rows[index];
+            if row.probability.upper <= 0.0 {
+                continue;
+            }
+            let support = row.time_support_seconds;
+            let point = match row.event {
+                // Nothing by `seconds`: the truncated branch.
+                EventTag::Horizon => PointRow { probability: survival, elapsed_seconds: seconds, price: None },
+                _ if support.upper <= seconds => {
+                    let point = row.point.ok_or("Unknown: live review row lacks its point law")?;
+                    rows.push(self.live_row(row, point)?);
+                    continue;
+                }
+                _ if support.lower >= seconds => continue,
+                event => {
+                    let (event, channel) = (event, row.aggregate_channel);
+                    let integrals = self.kernel.point_integrals(support.lower, seconds, work)?
+                        .ok_or("Unknown: live review has no point hazards")?;
+                    match (event, channel) {
+                        (EventTag::AggregateTrade { .. }, Some(channel)) => PointIntegrals::row(
+                            integrals.channels.get(channel).ok_or("review row channel outside the market law")?,
+                            support.lower, seconds,
+                        ),
+                        (EventTag::TouchShift { side, up }, _) => {
+                            let side_index = usize::from(side < 0);
+                            let up_share = if spread <= 1 { 0.0 } else {
+                                self.kernel.point.as_ref().map(|point| point.up_fraction[side_index])
+                                    .ok_or("Unknown: live review has no point hazards")?
+                            };
+                            let whole = PointIntegrals::row(&integrals.shifts[side_index], support.lower, seconds);
+                            PointRow { probability: whole.probability * if up { up_share } else { 1.0 - up_share }, ..whole }
+                        }
+                        _ => return Err("review row lacks its event source".into()),
+                    }
+                }
+            };
+            if !(point.probability > 0.0) {
+                continue;
+            }
+            let row = &self.rows[index];
+            let prices = self.kernel.point_prices.as_ref()
+                .ok_or("Unknown: live review row lacks its conditional price response")?;
+            work.charge(prices.operator.work())?;
+            let price = prices.price(&self.kernel.memory_h, &self.touch, row, point.elapsed_seconds, &mut scratch)?;
+            let mut live = self.live_row(row, PointRow { price: Some(price), ..point })?;
+            live.support_upper_seconds = seconds;
+            live.at_deadline = row.event == EventTag::Horizon;
+            rows.push(live);
+        }
+        Self::normalized(rows)
+    }
+
+    fn live_row(&self, row: &StepRow, point: PointRow) -> Result<LivePointRow> {
+        let aggressor = match row.event {
+            EventTag::AggregateTrade { aggressor } => Some(aggressor),
+            _ => None,
+        };
+        let price = point.price
+            .ok_or("Unknown: live review row lacks its conditional price response")?;
+        let variance = self.mark_variation.point_variance(point.elapsed_seconds)
+            .filter(|variance| variance.is_finite())
+            .ok_or("Unknown: live review row lacks a point Official Mark variance")?;
+        Ok(LivePointRow {
+            probability: point.probability,
+            elapsed_seconds: point.elapsed_seconds,
+            support_upper_seconds: row.time_support_seconds.upper,
+            at_deadline: row.event == EventTag::Horizon,
+            aggressor,
+            channel: row.aggregate_channel.filter(|_| aggressor.is_some()),
+            mark_change_ticks: price.change_ticks,
+            fill_reference_ticks: price.reference_ticks,
+            excitation_ticks: price.excitation_ticks,
+            carried_ticks: price.carried_ticks,
+            mark_variance_ticks: variance,
+            bid_after_ticks: row.bid_after_ticks,
+            ask_after_ticks: row.ask_after_ticks,
+        })
+    }
+
+    /// The rows' point masses are the first-arrival integrals of one
+    /// normalized law, so they sum to one up to quadrature rounding; the
+    /// division removes that rounding only.
+    fn normalized(mut rows: Vec<LivePointRow>) -> Result<Vec<LivePointRow>> {
         let total: f64 = rows.iter().map(|row| row.probability).sum();
         if !(total.is_finite() && total > 0.0) {
             return Err("Unknown: live review has no point probability mass".into());
@@ -1177,6 +1270,9 @@ pub(super) struct LivePointRow {
     pub probability: f64,
     pub elapsed_seconds: f64,
     pub support_upper_seconds: f64,
+    /// The truncated branch: nothing happened by the review's deadline (or
+    /// by the boundary of `live_point_rows_until`), the state is held to it.
+    pub at_deadline: bool,
     /// The aggressor of a same-price aggregate trade row.
     pub aggressor: Option<i8>,
     pub channel: Option<usize>,
@@ -1720,9 +1816,12 @@ fn point_fill_law(
 /// The point structural command law of one review row (#407 K2), the point
 /// counterpart of `structural_command_cell`. The command is effective at the
 /// venue by the row's point conditional time t with the learned point
-/// probability; the generation it leaves live fills by `point_fill_law`.
-/// - Post: rejected with the measured share r (rejections over attempts);
-///   otherwise the order joins the back of its level.
+/// probability (`fill::CommandClock::standing`, the node the live scan
+/// reads); the generation it leaves live fills by `point_fill_law`.
+/// - Post: accepted and applied by t with F_P(t), when the order rests from
+///   the back of its level and the row can fill it; accepted and still to
+///   come with (1 − r) − F_P(t), when it rests unfilled through the row;
+///   rejected with the measured share r (rejections over attempts).
 /// - Cancel: terminal by t with the point confirmation CDF F_C(t);
 ///   otherwise the order still rests and can fill.
 /// - Amend: the venue has amended by t with F_A(t) (the new generation rests
@@ -1766,6 +1865,7 @@ impl PointCommandCell {
         let elapsed = point.elapsed_seconds;
         // (mass, mass × change) of the unfilled target over its generations.
         let mut unfilled = (0.0, 0.0);
+        let mut pending = 0.0;
         let mut changes = |target: &KernelOrder, live: f64, work: &mut dyn SolverWork| -> Result<Vec<f64>> {
             let (Some(prices), Some(price)) = (prices, point.price) else { return Ok(Vec::new()) };
             let reached = match (row.event, row.aggregate_channel) {
@@ -1793,42 +1893,56 @@ impl PointCommandCell {
             let any: f64 = fills.iter().sum();
             Ok(Some((fills.into_iter().map(|mass| live * mass).collect(), live * (1.0 - any).max(0.0))))
         };
-        let latency = execution.confirmation_latency.as_ref();
+        // The command node at the row's point time, from the same law as
+        // the live scan (`fill::CommandClock`): the generation is live, to
+        // come or gone on disjoint branches of the row.
+        use super::fill::Life;
+        let clock = super::fill::CommandClock::of(execution);
         let cell = match operation {
             CommandOperation::Post => {
                 let target = requested.ok_or("point Post lacks its requested order")?;
                 // Before the first own attempt there is no rejection law:
                 // the design gives no public prior for it (§229: no p0 from a
                 // support midpoint), so the point stays Unknown.
-                let Some(rejected) = point_post_rejection(execution) else { return Ok(None) };
-                let Some((fills, outstanding)) = law(target, 1.0 - rejected, work)? else { return Ok(None) };
-                let fill_changes = changes(target, 1.0 - rejected, work)?;
-                Self { applied: 0.0, rejected, terminated: 0.0, outstanding, fills, amended_fills: Vec::new(),
+                let Ok(node) = clock.standing(Life::Posted, 0.0, elapsed) else { return Ok(None) };
+                let Some((fills, outstanding)) = law(target, node.live, work)? else { return Ok(None) };
+                let fill_changes = changes(target, node.live, work)?;
+                // An accepted Post the venue has not applied yet: the order
+                // is not in the book, the row cannot fill it, and it rests
+                // afterwards.
+                pending = node.pending;
+                Self { applied: 0.0, rejected: node.gone, terminated: 0.0, outstanding: outstanding + node.pending,
+                    fills, amended_fills: Vec::new(),
                     fill_changes, amended_fill_changes: Vec::new(), outstanding_change: None }
             }
             CommandOperation::Cancel => {
-                let Some(effective) = latency.and_then(|law| law.confirmed_point(operation, elapsed)) else { return Ok(None) };
-                let Some((fills, outstanding)) = law(order, 1.0 - effective, work)? else { return Ok(None) };
-                let fill_changes = changes(order, 1.0 - effective, work)?;
-                Self { applied: effective, rejected: 0.0, terminated: 0.0, outstanding, fills, amended_fills: Vec::new(),
+                let Ok(node) = clock.standing(Life::Cancelling, 0.0, elapsed) else { return Ok(None) };
+                let Some((fills, outstanding)) = law(order, node.live, work)? else { return Ok(None) };
+                let fill_changes = changes(order, node.live, work)?;
+                Self { applied: node.gone, rejected: 0.0, terminated: 0.0, outstanding, fills, amended_fills: Vec::new(),
                     fill_changes, amended_fill_changes: Vec::new(), outstanding_change: None }
             }
             CommandOperation::Amend => {
                 let new = requested.ok_or("point Amend lacks its requested generation")?;
-                let Some(latency) = latency else { return Ok(None) };
-                let (Some(amended), Some(terminated)) =
-                    (latency.confirmed_point(operation, elapsed), latency.terminated_point(elapsed)) else { return Ok(None) };
-                let in_flight = (1.0 - amended - terminated).max(0.0);
-                let Some((fills, old_outstanding)) = law(order, in_flight, work)? else { return Ok(None) };
-                let Some((amended_fills, new_outstanding)) = law(new, amended, work)? else { return Ok(None) };
-                let fill_changes = changes(order, in_flight, work)?;
-                let amended_fill_changes = changes(new, amended, work)?;
+                let (Ok(amended), Ok(old)) = (
+                    clock.standing(Life::Amended, 0.0, elapsed), clock.standing(Life::AmendInFlight, 0.0, elapsed),
+                ) else { return Ok(None) };
+                let Some((fills, old_outstanding)) = law(order, old.live, work)? else { return Ok(None) };
+                let Some((amended_fills, new_outstanding)) = law(new, amended.live, work)? else { return Ok(None) };
+                let fill_changes = changes(order, old.live, work)?;
+                let amended_fill_changes = changes(new, amended.live, work)?;
                 Self {
-                    applied: 0.0, rejected: 0.0, terminated, outstanding: old_outstanding + new_outstanding,
+                    applied: 0.0, rejected: 0.0, terminated: amended.gone, outstanding: old_outstanding + new_outstanding,
                     fills, amended_fills, fill_changes, amended_fill_changes, outstanding_change: None,
                 }
             }
         };
+        // A generation still to come rests unfilled through the row at the
+        // row's mean change: the row's quantity does not condition it.
+        if let Some(price) = point.price.filter(|_| pending > 0.0 && prices.is_some()) {
+            unfilled.0 += pending;
+            unfilled.1 += pending * price.change_ticks;
+        }
         let outstanding_change = (unfilled.0 > 0.0).then(|| unfilled.1 / unfilled.0).filter(|change: &f64| change.is_finite());
         Ok(Some(Self { outstanding_change, ..cell }))
     }
