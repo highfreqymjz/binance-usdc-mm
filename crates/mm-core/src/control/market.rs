@@ -229,6 +229,12 @@ impl Touch {
     pub fn spread_ticks(&self) -> i64 {
         self.ask_ticks - self.bid_ticks
     }
+    /// The external touch mid in ticks: the price the conditional response
+    /// (`joint::response`) is learned on and the prediction price
+    /// M̃ = mid + Ψ(L; h) starts from.
+    pub fn mid_ticks(&self) -> f64 {
+        (self.bid_ticks as f64 + self.ask_ticks as f64) / 2.0
+    }
     /// The touch of a canonical book with own displayed quantity removed.
     pub fn of_book(
         book: &Book,
