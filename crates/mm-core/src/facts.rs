@@ -107,6 +107,28 @@ pub fn exact_atoms(price_atoms: i64, residual: Option<SubAtoms>) -> Result<i128>
         .ok_or_else(|| "mark price overflow".into())
 }
 
+thread_local! {
+    /// The receive time of the evidence frame whose journal record is being
+    /// encoded on this thread (`with_frame_receive_ns`), if any.
+    static FRAME_RECEIVE_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+/// Serialize a fact of an evidence frame for the Core journal: inside
+/// `encode`, a fact body's own `receive_ns` equal to `frame_receive_ns` is
+/// left out (the journal restores it from the frame when it reads the
+/// record). Everywhere else the field is always written.
+pub(crate) fn with_frame_receive_ns<T>(frame_receive_ns: u64, encode: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRAME_RECEIVE_NS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(FRAME_RECEIVE_NS.with(|cell| cell.replace(Some(frame_receive_ns))));
+    encode()
+}
+fn receive_ns_elided(receive_ns: &u64) -> bool {
+    FRAME_RECEIVE_NS.with(|cell| cell.get() == Some(*receive_ns))
+}
 /// A venue mark or index price. `price_atoms` is the integer price that
 /// ledger accounting, account health and risk budgets read; `residual`
 /// keeps the venue's own precision for valuation. Both come from
@@ -117,6 +139,7 @@ pub struct OfficialMark {
     /// The venue price rounded to the nearest instrument price atom, a half
     /// atom rounding up.
     pub price_atoms: i64,
+    #[serde(skip_serializing_if = "receive_ns_elided")]
     pub receive_ns: u64,
     /// Venue precision below the atom: the exact venue price is
     /// `price_atoms + residual`. Absent in records written before the field
@@ -215,6 +238,7 @@ pub struct PublicTrade {
     /// Exchange-reported aggregate quantity excluding RPI executions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_quantity: Option<i64>,
+    #[serde(skip_serializing_if = "receive_ns_elided")]
     pub receive_ns: u64,
     /// The venue's individual trade ids the aggregate covers (Binance
     /// aggTrade `f`, `l`). Endpoints identify executions; an interior ID
@@ -246,6 +270,7 @@ pub struct Ticker {
     pub bid_quantity: i64,
     pub ask: i64,
     pub ask_quantity: i64,
+    #[serde(skip_serializing_if = "receive_ns_elided")]
     pub receive_ns: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +287,7 @@ pub struct Coverage {
 pub struct Snapshot {
     pub epoch: u64,
     pub sequence: u64,
+    #[serde(skip_serializing_if = "receive_ns_elided")]
     pub receive_ns: u64,
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,
@@ -272,6 +298,7 @@ pub struct Delta {
     pub epoch: u64,
     pub parent_sequence: u64,
     pub sequence: u64,
+    #[serde(skip_serializing_if = "receive_ns_elided")]
     pub receive_ns: u64,
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,

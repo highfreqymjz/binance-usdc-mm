@@ -995,6 +995,19 @@ pub struct Journal {
 }
 
 type JournalCut = (u64, [u8; 32], u64, u64);
+/// A record payload already encoded as JSON text by the journal's owner
+/// (the Core's wire form of an event). It must be one complete JSON value;
+/// the journal places it in the record as it is.
+pub struct EncodedJson(pub String);
+/// Outside the journal (which places the text as it is) the payload
+/// serializes as the JSON value it encodes.
+impl Serialize for EncodedJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serde_json::from_str::<&serde_json::value::RawValue>(&self.0)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
 /// Wakes the journal's owner when a submitted range has become durable.
 pub type DurableWaker = Arc<dyn Fn() + Send + Sync>;
 
@@ -1636,12 +1649,14 @@ impl Journal {
         Ok(())
     }
 
-    /// Stage an order attempt and hand it, with every record staged before
-    /// it, to the durability worker at once. Nothing waits for storage
-    /// here: a flush already running is not waited for on this thread, and
-    /// the worker writes this range as soon as that fsync returns. The
-    /// caller may stage later facts while it runs and learns of the
-    /// attempt's durability from `sequence_durable`.
+    /// Stage a record and hand it, with every record staged before it, to
+    /// the durability worker at once: an order attempt, or a fact the owner
+    /// does not wait for (`Engine::recorded_behind`). Nothing waits for
+    /// storage here: a flush already running is not waited for on this
+    /// thread, and the worker writes this range as soon as that fsync
+    /// returns. The caller may stage later records while it runs; whoever
+    /// needs this one durable (the sender of the attempt) learns of it from
+    /// `sequence_durable`.
     pub(crate) fn append_async<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         self.finish_flush(false)?;
         let sequence = self.stage(event, class)?;
@@ -1658,18 +1673,6 @@ impl Journal {
     /// with `append_async`, whose range covers every record before it.
     pub(crate) fn append_background<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         self.stage(event, class)
-    }
-
-    /// `append_background` for a payload whose JSON is already encoded
-    /// (the Core's `EncodedValue` wire form): the frame is assembled around it,
-    /// byte for byte what `encode` writes for the same payload value.
-    pub(crate) fn append_background_encoded(&mut self, payload_json: &str, class: Class) -> Result<u64> {
-        let mut bytes = Vec::with_capacity(payload_json.len() + 128);
-        write!(bytes, r#"{{"sequence":{},"previous_hash":"{}","payload":"#, self.next, hex(&self.hash)).map_err(err)?;
-        bytes.extend_from_slice(payload_json.as_bytes());
-        bytes.push(b'}');
-        let hash = Sha256::digest(&bytes).into();
-        self.stage_frame(&bytes, hash, class, true)
     }
 
     /// Start the flush of what is pending unless one is already in flight:
@@ -1812,7 +1815,17 @@ impl Journal {
         // event thread) is placed in the record as it is: only the chain
         // position is encoded here.
         let any = event as &dyn std::any::Any;
-        let bytes = if let Some(encoded) = any.downcast_ref::<Box<serde_json::value::RawValue>>() {
+        let bytes = if let Some(EncodedJson(payload)) = any.downcast_ref::<EncodedJson>() {
+            // The record `encode` writes for this payload, assembled around
+            // its text: the payload is neither parsed nor copied through a
+            // JSON value.
+            let mut bytes = Vec::with_capacity(payload.len() + 128);
+            write!(bytes, r#"{{"sequence":{},"previous_hash":"{}","payload":"#, self.next, hex(&self.hash))
+                .map_err(err)?;
+            bytes.extend_from_slice(payload.as_bytes());
+            bytes.push(b'}');
+            bytes
+        } else if let Some(encoded) = any.downcast_ref::<Box<serde_json::value::RawValue>>() {
             encode(self.next, self.hash, encoded)?
         } else {
             let converted;

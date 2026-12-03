@@ -8104,7 +8104,7 @@ enum CommitMode {
 }
 
 /// The journal JSON of one value inside an event, in the form the Core
-/// journal writes it (`wire`: the value's `serde_json::Value`, compactly
+/// journal writes it (`wire`: the value's own serde form, compactly
 /// encoded). Whoever produces a large published value (the learning thread
 /// its model and control snapshot, the decision worker its record) encodes
 /// it once on its own thread; the event thread then links the record into
@@ -8117,8 +8117,7 @@ pub struct EncodedValue(Arc<str>);
 
 impl EncodedValue {
     pub fn of<T: Serialize>(value: &T) -> Result<Self> {
-        let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
-        Ok(Self(serde_json::to_string(&value).map_err(|e| e.to_string())?.into()))
+        Ok(Self(serde_json::to_string(value).map_err(|e| e.to_string())?.into()))
     }
 }
 
@@ -8357,39 +8356,89 @@ pub struct ChainReport {
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
 /// `unwire` restores each from the same state, so replay sees the event.
-fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
-    let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
-    let configured = match (state, event) {
-        (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
-            frame.identity == state.config.contract.identity
+fn wire(state: Option<&State>, event: &Event) -> Result<crate::journal::EncodedJson> {
+    // The record is written straight from the event: no intermediate JSON
+    // value is built for it (#409 M0).
+    let text = match event {
+        Event::EvidenceFrame(frame) => serde_json::to_string(&WireEvent::EvidenceFrame(WireFrame::of(state, frame))),
+        Event::EvidenceApplied { frame, applied_ns, public_transport } => {
+            serde_json::to_string(&WireEvent::EvidenceApplied {
+                frame: WireFrame::of(state, frame),
+                applied_ns: *applied_ns,
+                public_transport: *public_transport,
+            })
         }
-        _ => false,
+        _ => serde_json::to_string(event),
     };
-    if let Some(frame) = frame_mut(&mut payload) {
-        if configured {
-            frame.remove("identity");
+    Ok(crate::journal::EncodedJson(text.map_err(|e| e.to_string())?))
+}
+/// The two evidence events as the journal writes them: the event's own
+/// serde form with the frame in its compact form (`WireFrame`).
+#[derive(Serialize)]
+enum WireEvent<'a> {
+    EvidenceFrame(WireFrame<'a>),
+    EvidenceApplied {
+        frame: WireFrame<'a>,
+        applied_ns: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        public_transport: bool,
+    },
+}
+/// `input::Frame` field by field, without what the state it is applied to
+/// already says (see `wire`).
+#[derive(Serialize)]
+struct WireFrame<'a> {
+    run_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<&'a crate::joint::controller::Identity>,
+    source: &'a str,
+    epoch: u64,
+    sequence: u64,
+    receive_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wall_time_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exchange_time_ns: Option<u64>,
+    evidence_hash: &'a str,
+    facts: WireFacts<'a>,
+}
+impl<'a> WireFrame<'a> {
+    fn of(state: Option<&State>, frame: &'a crate::input::Frame) -> Self {
+        let configured = state.is_some_and(|state| frame.identity == state.config.contract.identity);
+        Self {
+            run_id: &frame.run_id,
+            identity: (!configured).then_some(&frame.identity),
+            source: &frame.source,
+            epoch: frame.epoch,
+            sequence: frame.sequence,
+            receive_ns: frame.receive_ns,
+            wall_time_ns: (frame.wall_time_ns != frame.receive_ns).then_some(frame.wall_time_ns),
+            exchange_time_ns: frame.exchange_time_ns,
+            evidence_hash: &frame.evidence_hash,
+            facts: WireFacts(&frame.facts, frame.receive_ns),
         }
-        for key in ["exchange_time_ns"] {
-            if frame.get(key).is_some_and(serde_json::Value::is_null) {
-                frame.remove(key);
-            }
-        }
-        let receive = frame.get("receive_ns").cloned();
-        if receive.is_some() && frame.get("wall_time_ns") == receive.as_ref() {
-            frame.remove("wall_time_ns");
-        }
-        if let Some(facts) = frame.get_mut("facts").and_then(|f| f.as_array_mut()) {
-            for fact in facts {
-                if let Some(inner) = timed_fact(fact)
-                    && receive.is_some()
-                    && inner.get("receive_ns") == receive.as_ref()
-                {
-                    inner.remove("receive_ns");
+    }
+}
+/// The frame's facts; a fact whose type carries its own `receive_ns`
+/// (`timed_fact`) leaves it out when it equals the frame's.
+struct WireFacts<'a>(&'a [crate::input::Fact], u64);
+impl Serialize for WireFacts<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        struct WireFact<'a>(&'a crate::input::Fact, u64);
+        impl Serialize for WireFact<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+                use crate::input::Fact;
+                match self.0 {
+                    Fact::OfficialMark(_) | Fact::ReferencePrice(_) | Fact::PublicTrade(_) | Fact::Ticker(_)
+                    | Fact::ReferenceTicker(_) | Fact::BookSnapshot(_) | Fact::BookDelta(_) => {
+                        crate::facts::with_frame_receive_ns(self.1, || self.0.serialize(serializer))
+                    }
+                    fact => fact.serialize(serializer),
                 }
             }
         }
+        serializer.collect_seq(self.0.iter().map(|fact| WireFact(fact, self.1)))
     }
-    Ok(payload)
 }
 /// An event together with its journal payload as JSON text, both formed off
 /// the event thread. Only events whose wire form does not depend on the
@@ -9429,6 +9478,49 @@ impl Engine {
     /// preceded by a durable record (`Attempt`, `ServiceAttempt`, ...) whose
     /// fsync covers all records before it. Halts, plans, sends, responses,
     /// account evidence and model faults stay durable at once.
+    /// Whether the event thread may go on after `event` without waiting for
+    /// its fsync. These are facts: what the venue reported or this process
+    /// observed has already happened, and the record only preserves it.
+    /// The record is handed to the durability worker at once
+    /// (`Journal::append_async`); nothing is skipped.
+    ///
+    /// Durable-before-send is unchanged. Every write to the venue that can
+    /// add risk waits for its own `Attempt`, staged after these records, to
+    /// be fsynced, and that fsync covers them; a reduce, a service write,
+    /// a plan, a halt and every change of authority are still synced where
+    /// they are appended, which covers them too. A cancel is the one write
+    /// that may precede their fsync, as it may precede its own audit: it
+    /// removes risk, and its order was durable before it was ever sent.
+    ///
+    /// After a crash the tail that was not yet fsynced is missing exactly
+    /// as if the process had stopped before reading those messages from
+    /// its sockets: every attempted command is Unknown, the position is
+    /// unconfirmed and `reconciliation_required` holds until the account,
+    /// orders, trades and fees have been read back from the venue.
+    pub fn recorded_behind(&self, event: &Event) -> bool {
+        self.group
+            && matches!(
+                event,
+                // Private stream and account-query evidence (fills, order
+                // reports, balances) and what the Core derives from it.
+                Event::EvidenceFrame(_)
+                    | Event::EvidenceApplied { .. }
+                    | Event::Fill { .. }
+                    | Event::Cash { .. }
+                    | Event::OrderClosed { .. }
+                    | Event::Health(_)
+                    | Event::Reconciliation(_)
+                    // The outcome of a command already sent, or the
+                    // retirement of one that was never sent.
+                    | Event::Receipt(_)
+                    | Event::ReceiptObserved { .. }
+                    | Event::TransportResponse { .. }
+                    | Event::OrderQueryResponse { .. }
+                    | Event::Timeout { .. }
+                    | Event::ExpireUnsent { .. }
+                    | Event::WithdrawUnsent { .. }
+            )
+    }
     pub fn deferrable(&self, event: &Event) -> bool {
         self.group
             && match event {
@@ -9704,17 +9796,17 @@ impl Engine {
             };
             return self.committed(event, next, sequence, started, phases, mark, &["encoded"]);
         }
-        let payload = match &mode {
+        let (mode, payload) = match mode {
             CommitMode::Prepared(prepared) => {
                 // The prepared payload is the record `wire` encodes; a
                 // debug build proves it on every such commit.
                 #[cfg(debug_assertions)]
-                if serde_json::to_string(&wire(Some(&self.state), &event)?).map_err(|e| e.to_string())? != *prepared {
+                if wire(Some(&self.state), &event)?.0 != prepared {
                     return Err("prepared journal payload differs from the event's wire form".into());
                 }
-                serde_json::Value::Null
+                (CommitMode::Prepared(String::new()), crate::journal::EncodedJson(prepared))
             }
-            _ => wire(Some(&self.state), &event)?,
+            mode => (mode, wire(Some(&self.state), &event)?),
         };
         lap(3);
         let sequence = match mode {
@@ -9727,7 +9819,7 @@ impl Engine {
             // whose range on that worker covers the decision. Synced here
             // each decision held the event thread for an fsync (70–150 ms
             // on Tokyo), most of them Keep or Wait with nothing to send.
-            CommitMode::Prepared(prepared) => self.journal.append_background_encoded(&prepared, class)?,
+            CommitMode::Prepared(_) => self.journal.append_background(&payload, class)?,
             CommitMode::Standard
                 if matches!(&event, Event::InstallControl { .. } | Event::SwitchModel { .. } | Event::Decision { .. }) =>
             {
@@ -9736,14 +9828,14 @@ impl Engine {
             CommitMode::Standard if self.deferrable(&event) => {
                 self.journal.append_deferred(&payload, class)?
             }
+            // A fact the venue or this process has already produced: its
+            // range goes to the durability worker now and the event thread
+            // goes on (`recorded_behind`).
+            CommitMode::Standard if self.recorded_behind(&event) => self.journal.append_async(&payload, class)?,
             CommitMode::Standard => self.journal.append_class(&payload, class)?,
         };
-        let head: Vec<&str> = match &event {
-            Event::InstallControl { .. } => vec!["InstallControl"],
-            Event::SwitchModel { .. } => vec!["SwitchModel"],
-            Event::Decision { .. } => vec!["Decision"],
-            _ => payload.as_object().map(|map| map.keys().take(3).map(String::as_str).collect()).unwrap_or_default(),
-        };
+        // The event's tag: the first key of its record.
+        let head: Vec<&str> = payload.0.split('"').nth(1).into_iter().collect();
         self.committed(event, next, sequence, started, phases, mark, &head)
     }
     /// The record joined the chain at `sequence`: the state it produced
@@ -9930,7 +10022,7 @@ impl Engine {
         // `commit_from` marks the publication cuts verified before the
         // record is written, so the record always carries the flag.
         let payload = format!(
-            r#"{{"InstallControl":{{"cuts_verified":true,"now_ns":{now_ns},"snapshot":{}}}}}"#, encoded.0,
+r#"{{"InstallControl":{{"snapshot":{},"now_ns":{now_ns},"cuts_verified":true}}}}"#, encoded.0,
         );
         self.commit_from(
             Event::InstallControl { snapshot, cuts_verified: false, now_ns }, None, CommitMode::Prepared(payload),
@@ -9945,7 +10037,7 @@ impl Engine {
     ) -> Result<u64> {
         self.check_wal_risk_headroom()?;
         let payload = format!(
-            r#"{{"SwitchModel":{{"cuts_verified":true,"model":{},"now_ns":{now_ns},"snapshot":{}}}}}"#,
+            r#"{{"SwitchModel":{{"model":{},"snapshot":{},"now_ns":{now_ns},"cuts_verified":true}}}}"#,
             model_encoded.0, snapshot.as_ref().map_or("null", |(_, encoded)| &encoded.0),
         );
         self.commit_from(Event::SwitchModel {
@@ -9958,7 +10050,7 @@ impl Engine {
     /// Commit a decision record whose journal JSON its evaluator encoded.
     pub fn apply_decision_encoded(&mut self, record: DecisionRecord, encoded: &EncodedValue, now_ns: u64) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        let payload = format!(r#"{{"Decision":{{"now_ns":{now_ns},"record":{}}}}}"#, encoded.0);
+        let payload = format!(r#"{{"Decision":{{"record":{},"now_ns":{now_ns}}}}}"#, encoded.0);
         self.commit_from(Event::Decision { record: Box::new(record), now_ns }, None, CommitMode::Prepared(payload))
     }
     /// Coverage returned after an outage: re-form the market memory.
