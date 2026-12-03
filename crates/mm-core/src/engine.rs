@@ -260,6 +260,12 @@ pub struct Intent {
     /// is not an attempt; query causality is checked against this timestamp.
     #[serde(deserialize_with = "required_attempted_ns")]
     pub attempted_ns: Option<u64>,
+    /// Local monotonic time at which the write was handed to its socket
+    /// (`Event::Sent`): the origin of the command's clock at the venue.
+    /// `attempted_ns` precedes it by the attempt's fsync and its re-check.
+    /// None while unsent, and for a write whose worker never reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ns: Option<u64>,
     pub expires_ns: u64,
     pub rule_version: u64,
     pub account_version: u64,
@@ -855,6 +861,13 @@ pub enum EventOf<C, M, D, R, F> {
     },
     Timeout {
         command_id: u64,
+    },
+    /// The order write of an attempted command was handed to its socket at
+    /// `sent_ns` (the writer's clock at the handoff). A fact about a
+    /// command already attempted: it changes no status and no obligation.
+    Sent {
+        command_id: u64,
+        sent_ns: u64,
     },
     Receipt(Receipt),
     /// Authoritative transport receipt with the worker's acquisition clock.
@@ -3327,6 +3340,7 @@ impl State {
                     status: CommandStatus::Waiting,
                     created_ns: now,
                     attempted_ns: None,
+                    sent_ns: None,
                     expires_ns: expires,
                     rule_version: self.config.contract.identity.rules_version,
                     account_version: version,
@@ -7584,6 +7598,13 @@ impl State {
                 command.attempted_ns = Some(*now_ns);
                 command.request_serial = Some(serial);
             }
+            Event::Sent { command_id, sent_ns } => {
+                let intent = self.commands.get_mut(command_id).ok_or("sent command unknown")?;
+                if intent.sent_ns.is_some() || intent.attempted_ns.is_none_or(|attempted| *sent_ns < attempted) {
+                    return Err("socket handoff does not follow the command's one attempt".into());
+                }
+                intent.sent_ns = Some(*sent_ns);
+            }
             Event::Timeout { command_id } => {
                 let intent = self.commands.get_mut(command_id).ok_or("unknown command")?;
                 if !matches!(
@@ -8115,6 +8136,9 @@ impl State {
     }
 }
 
+/// See `Engine::set_before_fact`.
+pub type BeforeFact = Arc<dyn Fn() + Send + Sync>;
+
 enum CommitMode {
     Standard,
     AsyncAttempt,
@@ -8206,6 +8230,9 @@ pub struct Engine {
     appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
     publication_verification: Option<PublicationVerification>,
     verified_publication_cuts: PublicationHashes,
+    /// Called before any record other than an observation is applied
+    /// (`set_before_fact`; never journaled).
+    before_fact: Option<BeforeFact>,
     /// In-process learning: sees every accepted record once, in WAL order,
     /// with the states before and after it (never journaled).
     observer: Option<Box<dyn CommitObserver>>,
@@ -8431,6 +8458,12 @@ fn shell(event: &Event) -> Option<(ShellEvent, usize)> {
             1,
         ),
         Event::ServiceResponse { id, raw: _ } => (EventOf::ServiceResponse { id: *id, raw: Slot(0) }, 1),
+        Event::InstallModel { model: _, now_ns, memory_cut, cuts_verified } => (
+            EventOf::InstallModel {
+                model: Slot(0), now_ns: *now_ns, memory_cut: *memory_cut, cuts_verified: *cuts_verified,
+            },
+            1,
+        ),
         Event::InstallControl { snapshot: _, now_ns, cuts_verified } => (
             EventOf::InstallControl { snapshot: Slot(0), now_ns: *now_ns, cuts_verified: *cuts_verified },
             1,
@@ -9207,6 +9240,7 @@ impl Engine {
             publication_verification: None,
             verified_publication_cuts: BTreeMap::new(),
             observer: None,
+            before_fact: None,
             checkpoint_requested: false,
         }
     }
@@ -9598,6 +9632,7 @@ impl Engine {
                     | Event::ReceiptObserved { .. }
                     | Event::TransportResponse { .. }
                     | Event::OrderQueryResponse { .. }
+                    | Event::Sent { .. }
                     | Event::Timeout { .. }
                     | Event::ExpireUnsent { .. }
                     | Event::WithdrawUnsent { .. }
@@ -9854,6 +9889,13 @@ impl Engine {
             Event::WithdrawUnsent { check_command_evidence, .. } => *check_command_evidence = true,
             _ => {}
         }
+        // An order write already released to its worker is held back
+        // before a hard fact changes under it; observations do not.
+        if let Some(hold) = &self.before_fact
+            && !self.deferrable(&event)
+        {
+            hold();
+        }
         lap(0);
         let mut next = self.state.as_ref().clone();
         lap(1);
@@ -9882,13 +9924,17 @@ impl Engine {
         let how = match mode {
             CommitMode::AsyncAttempt => Durability::Submitted,
             CommitMode::CancelAudit => Durability::StagedInPlace,
-            // A control install, a model switch on the same memory basis
-            // and a decision change no venue state and send nothing
+            // A model or control install, a model switch on the same memory
+            // basis and a decision change no venue state and send nothing
             // themselves: they leave with the next flush. A send the
             // decision planned stages its own attempt, whose range covers
             // the decision.
             CommitMode::Standard
-                if matches!(&event, Event::InstallControl { .. } | Event::SwitchModel { .. } | Event::Decision { .. }) =>
+                if matches!(
+                    &event,
+                    Event::InstallModel { .. } | Event::InstallControl { .. } | Event::SwitchModel { .. }
+                        | Event::Decision { .. }
+                ) =>
             {
                 Durability::Staged
             }
@@ -10026,25 +10072,34 @@ impl Engine {
     pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
         self.journal.flush_in_progress()
     }
-    /// Call `waker` after every fsync of the journal's durability worker
-    /// (`Journal::set_durable_waker`).
+    /// Call `hold` before any record that is not an observation
+    /// (`deferrable`: public market evidence, derived feed health, read-only
+    /// service bookkeeping) is applied: a private report, a command
+    /// outcome, a halt, a protection step, a decision, an install. The
+    /// owner uses it to hold back an order write it has released until the
+    /// write has been checked against the fact (K8). Observations do not
+    /// call it: the write is checked against them without being held.
+    pub fn set_before_fact(&mut self, hold: BeforeFact) {
+        self.before_fact = Some(hold);
+    }
     /// The duration of each write and fsync of the journal's durability
     /// worker since the last call, in nanoseconds.
     pub fn take_journal_fsync_ns(&mut self) -> Vec<u64> {
         self.journal.take_fsync_ns()
     }
+    /// Call `waker` after every fsync of the journal's durability worker
+    /// (`Journal::set_durable_waker`).
     pub fn set_journal_durable_waker(&mut self, waker: crate::journal::DurableWaker) {
         self.journal.set_durable_waker(waker);
     }
-    /// `memory_cut`: the state sequence of the Core cut the model's memory
-    /// initialization is bound to (`state_sequence_at`).
-    pub fn install_model(&mut self, model: Model, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
-        self.apply(Event::InstallModel {
-            model: Arc::new(model),
-            now_ns,
-            memory_cut,
-            cuts_verified: false,
-        })
+    /// Install the model its publisher encoded. `memory_cut`: the state
+    /// sequence of the Core cut the model's memory initialization is bound
+    /// to (`state_sequence_at`).
+    pub fn install_model(&mut self, model: &Encoded<Model>, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
+        self.apply_embedding(
+            Event::InstallModel { model: Arc::clone(model.value()), now_ns, memory_cut, cuts_verified: false },
+            &[model.json()],
+        )
     }
     /// The state sequence at a recent durable journal cut with this hash.
     /// The Learner names cuts by journal record; the kernel orders its

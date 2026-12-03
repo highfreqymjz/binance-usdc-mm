@@ -924,6 +924,13 @@ impl Model {
         }
         Ok(())
     }
+    /// The model with its journal encoding, serialized once: its identity
+    /// (`sha256`) is the digest of that same text and is kept with it.
+    pub fn encoded(self: std::sync::Arc<Self>) -> Result<crate::engine::Encoded<Self>> {
+        let encoded = crate::engine::Encoded::of(self)?;
+        let _ = encoded.sha256_cache.set(encoded.sha256());
+        Ok(encoded)
+    }
     pub fn sha256(&self) -> Result<String> {
         if let Some(cached) = self.sha256_cache.get() {
             return Ok(cached.clone());

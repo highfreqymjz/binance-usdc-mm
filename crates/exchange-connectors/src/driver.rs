@@ -114,6 +114,10 @@ pub struct Driver {
     /// loop takes them for its latency windows.
     send_trace: Option<crate::execution::SendTrace>,
     dispatch_paused: bool,
+    /// Holds a released write back before a hard fact is applied; given to
+    /// the engine on the first tick.
+    hold: crate::execution::Hold,
+    hold_bound: bool,
     /// Ends the service thread's idle park when an order write is handed
     /// to its socket or its response has arrived.
     waker: Option<crate::wake::Waker>,
@@ -278,6 +282,8 @@ impl Driver {
             dispatch: None,
             send_trace: None,
             dispatch_paused: false,
+            hold: crate::execution::Hold::default(),
+            hold_bound: false,
             waker: None,
             watchdog: None,
             watchdog_seen: false,
@@ -668,9 +674,13 @@ impl Driver {
             task.cancel_unsent();
         }
     }
+    /// A write started during the turn waits for the turn's end. One
+    /// already released is not held back for the turn as such: only a hard
+    /// fact applied in it holds it (`execution::Hold`), so a run of market
+    /// records does not make its worker repeat the lease and readiness
+    /// reads again and again while the market moves.
     pub(crate) fn begin_mutation_turn(&mut self) {
         self.dispatch_paused = true;
-        if let Some(task) = &self.dispatch { task.pause(); }
     }
     pub(crate) fn unsent_dispatch(&self) -> bool {
         self.dispatch.as_ref().is_some_and(|task| task.unsent())
@@ -687,20 +697,6 @@ impl Driver {
     pub(crate) fn finish_mutation_turn(&mut self) {
         self.dispatch_paused = false;
         if let Some(task) = &self.dispatch { task.resume(); }
-    }
-    /// Let a released order write reach its socket before the next turn
-    /// holds it back again (`begin_mutation_turn`). Its worker still has
-    /// the authority lease and the watchdog readiness to read; a turn that
-    /// begins meanwhile pauses it and it repeats those reads after the
-    /// turn, for as long as turns follow each other without a park. Nothing
-    /// is applied while this waits, so the write leaves on exactly the
-    /// state it was last checked against. A stream record that arrives
-    /// (`arrived`) ends the wait at once: the next turn processes it, and
-    /// the write is paused and checked again as before.
-    pub(crate) fn hand_off(&self, arrived: impl FnMut() -> bool) {
-        if let Some(task) = &self.dispatch {
-            task.await_handoff(arrived);
-        }
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
         self.note_abandoned_in_flight(engine, STOP_ABANDONED);
@@ -801,6 +797,7 @@ impl Driver {
                 self.waker.clone(),
             ) {
                 Ok(dispatch) => {
+                    self.hold.bind(&dispatch);
                     self.dispatch = Some(dispatch);
                     return Ok(Some(crate::session::Step::Progress));
                 }
@@ -1204,6 +1201,11 @@ impl Driver {
         session: &mut Session,
         allow_new_risk: bool,
     ) -> Result<crate::session::Step> {
+        if !self.hold_bound {
+            let hold = self.hold.clone();
+            engine.set_before_fact(std::sync::Arc::new(move || hold.hold()));
+            self.hold_bound = true;
+        }
         let protection_ready = self.protect_requests(engine)?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
@@ -1692,7 +1694,10 @@ impl Driver {
                     self.dispatch_paused,
                     self.waker.clone(),
                 ) {
-                    Ok(dispatch) => self.dispatch = Some(dispatch),
+                    Ok(dispatch) => {
+                        self.hold.bind(&dispatch);
+                        self.dispatch = Some(dispatch);
+                    }
                     Err(reason) if !increases_risk && budget_refused(&reason) => {
                         return Ok(crate::session::Step::NeedsEvidence(
                             mm_core::engine::Work::WaitUntil { at_ns: now.saturating_add(WRITE_DEFER_NS) },
