@@ -16,7 +16,7 @@ time = { version = "0.3", features = ["parsing"] }
 sha2 = "0.10"
 flate2 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "raw_value"] }
 clap = { version = "4", features = ["derive"] }
 
 mio = { version = "1.2", features = ["os-poll", "net"] }

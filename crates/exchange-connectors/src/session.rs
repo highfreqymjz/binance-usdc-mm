@@ -6,6 +6,7 @@ use crate::{
     market::MarketAdapter,
     model_lifecycle::Policy as LifecyclePolicy,
     private,
+    protocol::market::{Content, Event as PublicEvent, PublicFrame},
 };
 use mm_core::{
     engine::{DecisionRecord, Engine, Event, Receipt, ReceiptOutcome, Work},
@@ -30,7 +31,7 @@ pub struct Session {
     last_managed_trade_ms: Option<u64>,
     /// An order-caused ACCOUNT_UPDATE that arrived before its fill was
     /// fully booked, corroborated once it is.
-    deferred_account: Option<serde_json::Value>,
+    deferred_account: Option<private::AccountUpdate>,
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
@@ -244,13 +245,7 @@ impl Session {
         binding.check_state(engine.state())?;
         crate::model_lifecycle::resource_pressure::start_observer();
         let identity = binding.contract.identity.clone();
-        let mut market = MarketAdapter::new(
-            binding.venue,
-            identity.clone(),
-            *binding.contract.units(),
-            engine.state().config.maximum_book_levels,
-        )?;
-        market.seed_sources(engine.state())?;
+        let market = MarketAdapter::new(binding.venue, identity.clone(), engine.state())?;
         Ok(Self {
             binding,
             last_private_transport_ns: 0,
@@ -772,46 +767,14 @@ impl Session {
             receive_ns.max(engine.state().clock_ns),
         )
     }
-    pub fn public(
+    /// One public frame as the stream worker decoded it (`stream::Body`):
+    /// duplicates, the connection epoch and the book's sequence are checked
+    /// here and the frame committed once. The frame's bytes are not read
+    /// again.
+    pub(crate) fn public_decoded_at(
         &mut self,
         engine: &mut Engine,
-        raw: &[u8],
-        receive_ns: u64,
-    ) -> Result<Option<u64>> {
-        self.public_at(engine, raw, receive_ns, receive_ns)
-    }
-    pub fn public_at(
-        &mut self,
-        engine: &mut Engine,
-        raw: &[u8],
-        receive_ns: u64,
-        apply_ns: u64,
-    ) -> Result<Option<u64>> {
-        self.public_provenance_at(engine, raw, receive_ns, apply_ns, None, None)
-    }
-    pub fn public_provenance_at(
-        &mut self,
-        engine: &mut Engine,
-        raw: &[u8],
-        receive_ns: u64,
-        apply_ns: u64,
-        connection: Option<u32>,
-        wall_time_ns: Option<u64>,
-    ) -> Result<Option<u64>> {
-        self.public_sampled_provenance_at(
-            engine,
-            raw,
-            receive_ns,
-            apply_ns,
-            connection,
-            wall_time_ns,
-            None,
-        )
-    }
-    pub(crate) fn public_sampled_provenance_at(
-        &mut self,
-        engine: &mut Engine,
-        raw: &[u8],
+        frame: PublicFrame,
         receive_ns: u64,
         apply_ns: u64,
         connection: Option<u32>,
@@ -842,21 +805,29 @@ impl Session {
         }
         // Connection transitions are transport evidence even when the first
         // packet on the new connection repeats an exchange event.
-        let packet = crate::market::PublicPacket::new(raw);
-        let observation = self.market.observation(&packet).map(|mut observation| {
-            observation.connection = connection;
-            observation.sampled_receive_ns = sampled_receive_ns;
-            observation.environment = connection.map(|_| self.binding.environment.as_str().into());
-            observation
+        let PublicFrame {
+            evidence_sha256,
+            event,
+        } = frame;
+        let event = event.map(|event| {
+            let observation = self.market.observation(
+                &event,
+                &evidence_sha256,
+                connection,
+                sampled_receive_ns,
+                connection.map(|_| self.binding.environment.as_str().into()),
+            );
+            (event, observation)
         });
-        if let Ok(observation) = &observation {
-            match engine
+        let mut late_trade = false;
+        if let Ok((_, observation)) = &event {
+            let cursor = engine
                 .state()
                 .public_sources
-                .get(observation.stream.source())
-                .map_or(Ok(false), |cursor| -> Result<bool> {
-                    Ok(cursor.duplicate(observation)? && !cursor.reconstructs_depth(observation))
-                }) {
+                .get(observation.stream.source());
+            match cursor.map_or(Ok(false), |cursor| -> Result<bool> {
+                Ok(cursor.duplicate(observation)? && !cursor.reconstructs_depth(observation))
+            }) {
                 Ok(true) => return Ok(None),
                 Err(reason) => {
                     engine.apply(Event::ModelFault {
@@ -866,22 +837,26 @@ impl Session {
                 }
                 Ok(false) => {}
             }
+            late_trade = observation.stream == mm_core::input::PublicStream::AggregateTrade
+                && cursor
+                    .and_then(|cursor| cursor.native_sequence)
+                    .zip(observation.native_sequence)
+                    .is_some_and(|(high, id)| id < high);
         }
-        if let Ok(mut observation) = observation.clone()
-            && observation.stream == mm_core::input::PublicStream::AggregateTrade
-            && engine
-                .state()
-                .public_sources
-                .get(observation.stream.source())
-                .and_then(|cursor| cursor.native_sequence)
-                .zip(observation.native_sequence)
-                .is_some_and(|(high, id)| id < high)
+        if late_trade
+            && let Ok((
+                PublicEvent {
+                    content: Content::Trade(trade),
+                    ..
+                },
+                mut observation,
+            )) = event
         {
             // Late missing public evidence is not replayed into today's BBO,
             // trade or past policy. Preserve the complete observed trade so a
             // verified conditional reconstruction has price/quantity/side,
             // not only an identity hash.
-            let historical_trade = self.market.decode_historical_trade(&packet, receive_ns)?;
+            let historical_trade = mm_core::input::Fact::HistoricalPublicTrade(trade);
             observation.historical = true;
             let source = observation.stream.source().to_owned();
             let sequence = engine
@@ -892,7 +867,6 @@ impl Session {
                     s.checked_add(1).ok_or("public source sequence overflow")
                 })?;
             let exchange_time_ns = crate::market::exchange_time_ns(&observation)?;
-            let evidence_hash = observation.raw_sha256.clone();
             let frame = Frame {
                 epoch: observation.epoch,
                 run_id: self.binding.deployment.clone(),
@@ -902,7 +876,7 @@ impl Session {
                 receive_ns,
                 wall_time_ns: wall_time_ns.unwrap_or(0),
                 exchange_time_ns,
-                evidence_hash,
+                evidence_hash: evidence_sha256,
                 facts: vec![
                     mm_core::input::Fact::PublicObservation(observation),
                     historical_trade,
@@ -934,20 +908,22 @@ impl Session {
             }
             return result.map(Some);
         }
-        let mut next = self.market.clone();
-        next.sync_sequences(engine.state());
-        let mut facts_committed = false;
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
+        // The snapshot bridge state the frame leads to, adopted once the
+        // core has accepted the frame (or there is nothing to commit).
+        let mut awaiting_bridge = None;
+        let mut facts_committed = false;
         let committed = (|| {
-            let Some(mut frame) = next.decode_canonical_packet(
-                &packet,
-                observation,
+            let (frame, awaiting) = self.market.canonical_frame(
+                engine.state(),
+                event,
+                evidence_sha256,
                 receive_ns,
-                &engine.state().book,
-            )?
-            else {
+            )?;
+            awaiting_bridge = Some(awaiting);
+            let Some(mut frame) = frame else {
                 self.refresh_health(engine, apply_ns)?;
                 return Ok(None);
             };
@@ -955,7 +931,6 @@ impl Session {
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when the statistical observation is unsupported. A
             // frame without Delivered remains a canonical-only frame.
-            // Commit adapter cursors only after the core accepts the frame.
             let (source, sequence, hash) = (
                 frame.source.clone(),
                 frame.sequence,
@@ -969,17 +944,15 @@ impl Session {
                 .is_some_and(|(seq, h)| *seq == sequence && *h == hash);
             result.map(Some)
         })();
+        if let Some(awaiting) = awaiting_bridge
+            && (committed.is_ok() || facts_committed)
+        {
+            self.market.set_awaiting_bridge(awaiting);
+        }
         match committed {
-            // A frame without facts leaves the book unchanged but may still
-            // advance adapter cursors (the Binance snapshot bridge).
-            Ok(sequence) => {
-                self.market = next;
-                Ok(sequence)
-            }
+            Ok(sequence) => Ok(sequence),
             Err(reason) => {
-                if facts_committed {
-                    self.market = next;
-                } else {
+                if !facts_committed {
                     self.last_public_transport_ns = previous;
                 }
                 // A rejected source event cannot leave a previously usable
@@ -991,22 +964,13 @@ impl Session {
             }
         }
     }
-    pub fn private(&mut self, engine: &mut Engine, raw: &[u8], receive_ns: u64) -> Result<u64> {
-        self.private_at(engine, raw, receive_ns, receive_ns)
-    }
-    pub fn private_at(
+    /// One user data frame as the stream worker decoded it (`stream::Body`);
+    /// `Err` when the worker found it not to be valid evidence. The frame's
+    /// bytes are not read again.
+    pub(crate) fn private_decoded_at(
         &mut self,
         engine: &mut Engine,
-        raw: &[u8],
-        receive_ns: u64,
-        apply_ns: u64,
-    ) -> Result<u64> {
-        self.private_provenance_at(engine, raw, receive_ns, apply_ns, None, None)
-    }
-    pub fn private_provenance_at(
-        &mut self,
-        engine: &mut Engine,
-        raw: &[u8],
+        evidence: Result<private::PrivateEvidence>,
         receive_ns: u64,
         apply_ns: u64,
         wall_time_ns: Option<u64>,
@@ -1032,7 +996,7 @@ impl Session {
             }
             self.last_private_connection = Some(connection);
         }
-        let result = self.private_inner(engine, raw, receive_ns, apply_ns, wall_time_ns);
+        let result = self.private_inner(engine, evidence, receive_ns, apply_ns, wall_time_ns);
         if result.is_err() {
             engine.apply(Event::Trip {
                 reason: "private_evidence_invalid".into(),
@@ -1046,17 +1010,17 @@ impl Session {
         evidence: &private::PrivateEvidence,
         receive_ns: u64,
     ) -> Result<private::FillBatch> {
-        let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
+        let update = &evidence.update;
         let mut batch = private::stage_fills(&self.binding, state, &evidence.fills)?;
         // Keep the terminal in the very same canonical/WAL transaction as
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
-        if v["e"] == "ORDER_TRADE_UPDATE" {
-            if v["o"]["x"] == "AMENDMENT" {
-                let raw_id = v["o"]["M"]
-                    .as_u64()
-                    .or_else(|| v["o"]["M"].as_str()?.parse().ok())
-                    .ok_or("amendment lacks modifyId")?;
+        // Another contract's order update carries no order state of ours:
+        // it is account evidence only (`evidence.foreign` latches the
+        // account refresh).
+        if evidence.event == "ORDER_TRADE_UPDATE" && !evidence.foreign {
+            if update.execution.as_deref() == Some("AMENDMENT") {
+                let raw_id = update.modify_id.ok_or("amendment lacks modifyId")?;
                 let observed = evidence.orders.first().ok_or("amendment lacks order state")?;
                 if evidence.orders.len() != 1 {
                     return Err("amendment has ambiguous order state".into());
@@ -1076,7 +1040,7 @@ impl Session {
                     ),
                     _ => return Err("modifyId identifies a non-amendment command".into()),
                 };
-                let effective_ms = v["o"]["T"].as_u64().ok_or("amendment lacks transaction time")?;
+                let effective_ms = update.transaction_ms.ok_or("amendment lacks transaction time")?;
                 let current_generation = state.orders.get(&order_id).ok_or("unknown amended order")?.generation;
                 let unresolved = matches!(
                     intent.status,
@@ -1111,7 +1075,9 @@ impl Session {
                         evidence: evidence.evidence_hash.clone(),
                     }));
                 }
-            } else if v["o"]["x"] == "NEW" && v["o"]["X"] == "NEW" {
+            } else if update.execution.as_deref() == Some("NEW")
+                && update.status.as_deref() == Some("NEW")
+            {
                 let observed = evidence.orders.first().ok_or("new order event lacks order state")?;
                 if evidence.orders.len() != 1 {
                     return Err("new order event has ambiguous order state".into());
@@ -1142,7 +1108,7 @@ impl Session {
                         if observed.side != i64::from(side) || observed.price != Some(price) || observed.total != lots {
                             return Err("new order event conflicts with attempted post".into());
                         }
-                        let effective_ms = v["o"]["T"].as_u64().ok_or("new order event lacks transaction time")?;
+                        let effective_ms = update.transaction_ms.ok_or("new order event lacks transaction time")?;
                         batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
                             command_id,
                             outcome: ReceiptOutcome::Accepted,
@@ -1155,12 +1121,12 @@ impl Session {
                     }
                 }
             }
-            let status = v["o"]["X"].as_str().ok_or("private order status absent")?;
+            let status = update.status.as_deref().ok_or("private order status absent")?;
             if matches!(
                 status,
                 "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED"
             ) {
-                let event_ms = v["o"]["T"].as_u64().ok_or("terminal lacks transaction time")?;
+                let event_ms = update.transaction_ms.ok_or("terminal lacks transaction time")?;
                 for observed in &evidence.orders {
                     let Some(id) = observed
                         .client_id
@@ -1252,32 +1218,35 @@ impl Session {
     fn private_inner(
         &mut self,
         engine: &mut Engine,
-        raw: &[u8],
+        evidence: Result<private::PrivateEvidence>,
         receive_ns: u64,
         apply_ns: u64,
         wall_time_ns: Option<u64>,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
-        let evidence = private::decode(&self.binding, raw)?;
-        let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
-        let source = v["e"].as_str().ok_or("missing private event")?;
-        let source = format!("private/{}", source.trim_end_matches("_snapshot"));
+        let evidence = evidence?;
+        // The name of an unknown event is the venue's own text: it is
+        // logged, never a key of the journal's source table.
+        let source = if evidence.unknown {
+            "private/unknown".to_owned()
+        } else {
+            format!("private/{}", evidence.event.trim_end_matches("_snapshot"))
+        };
         let private::FillBatch {
             facts,
             external,
             requires_account_refresh: terminal_generation_unknown,
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
-        let event = v["e"].as_str();
-        let foreign_contract_event = private::is_foreign_trade_event(
-            &evidence.raw,
-            &self.binding.contract.identity.instrument,
-        );
+        let event = Some(evidence.event.as_str());
+        let foreign_contract_event = evidence.foreign;
         let paired_account = event == Some("ACCOUNT_UPDATE")
-            && v["T"]
-                .as_u64()
+            && evidence
+                .transaction_ms
                 .is_some_and(|t| Some(t) == self.last_managed_trade_ms)
-            && crate::binance_account::corroborates_fill(&self.binding, engine.state(), v)
-                .unwrap_or(false);
+            && evidence.account.as_ref().is_some_and(|account| {
+                crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
+                    .unwrap_or(false)
+            });
         let last_managed_trade_ms = evidence
             .fills
             .first()
@@ -1303,7 +1272,10 @@ impl Session {
         let deferred = deferred.filter(|_| own_fill_frame);
         let defer_account = event == Some("ACCOUNT_UPDATE")
             && !paired_account
-            && v["a"]["m"] == "ORDER";
+            && evidence
+                .account
+                .as_ref()
+                .is_some_and(|account| account.reason.as_deref() == Some("ORDER"));
         // The fill classifier cannot see an external resting order before its
         // first execution. A namespace match alone is not proof of ownership.
         let unknown_order = evidence.orders.iter().any(|order| {
@@ -1314,7 +1286,7 @@ impl Session {
                 .is_none_or(|id| !engine.state().orders.contains_key(&id))
         });
         let requires_account_refresh = terminal_generation_unknown
-            || foreign_contract_event || external > 0 || unknown_order
+            || foreign_contract_event || evidence.unknown || external > 0 || unknown_order
             || matches!(
                 event,
                 Some("MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
@@ -1385,9 +1357,9 @@ impl Session {
             sequence,
             receive_ns,
             wall_time_ns: wall_time_ns.unwrap_or(0),
-            exchange_time_ns: v["T"]
-                .as_u64()
-                .or(v["E"].as_u64())
+            exchange_time_ns: evidence
+                .transaction_ms
+                .or(evidence.event_ms)
                 .map(|ms| {
                     ms.checked_mul(1_000_000)
                         .ok_or("private exchange timestamp overflow")
@@ -1410,9 +1382,11 @@ impl Session {
             self.last_private_transport_ns = receive_ns;
             // Arriving last, the fill is already booked: corroborate now.
             if defer_account
-                && !crate::binance_account::corroborates_fill(&self.binding, engine.state(), v).unwrap_or(false)
+                && let Some(account) = &evidence.account
+                && !crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
+                    .unwrap_or(false)
             {
-                self.deferred_account = Some(v.clone());
+                self.deferred_account = Some(account.clone());
             }
             if let Some(packet) = deferred {
                 let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
@@ -1724,11 +1698,9 @@ fn correlated_cancelled_amendment(
     receive_ns: u64,
     evidence: &private::PrivateEvidence,
 ) -> Result<Option<(u64, i64, i64)>> {
-    let raw = evidence.raw.get("data").unwrap_or(&evidence.raw);
-    let update = &raw["o"];
-    if raw["e"] != "ORDER_TRADE_UPDATE"
-        || update["x"] != "CANCELED"
-        || update["X"] != "CANCELED"
+    if evidence.event != "ORDER_TRADE_UPDATE"
+        || evidence.update.execution.as_deref() != Some("CANCELED")
+        || evidence.update.status.as_deref() != Some("CANCELED")
         || evidence.orders.len() != 1
     {
         return Ok(None);

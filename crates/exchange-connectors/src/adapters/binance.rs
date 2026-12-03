@@ -21,7 +21,7 @@ impl ExecutionAdapter for BinanceAdapter {
         options: Options,
         callback: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()> {
-        if options.venue.name() != self.key() {
+        if options.binding.venue.name() != self.key() {
             return Err("stream adapter venue mismatch".into());
         }
         stream::run(options, callback)

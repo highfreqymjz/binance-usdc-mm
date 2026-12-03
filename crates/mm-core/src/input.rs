@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Fact {
-    /// Source identity for the batch; original bytes remain in the evidence WAL.
+    /// Source identity for the batch.
     PublicObservation(PublicObservation),
     FundingForecast(facts::FundingForecast),
     FundingHistory(facts::FundingHistory),
@@ -247,9 +247,10 @@ pub struct PublicObservation {
     pub first_sequence: Option<u64>,
     pub event_ms: Option<u64>,
     pub transaction_ms: Option<u64>,
-    /// Hash of normalized exchange payload, independent of wrapper/receive time.
+    /// The event's identity: a hash of its stream, native identity, venue
+    /// times and the content the kernel consumes, independent of connection,
+    /// wrapper and receive time. It is the frame's `evidence_hash`.
     pub payload_sha256: String,
-    pub raw_sha256: String,
 }
 impl PublicObservation {
     pub fn validate(&self, frame: &Frame) -> Result<()> {
@@ -259,7 +260,7 @@ impl PublicObservation {
             || self.event_id.is_empty()
             || self.event_id.len() > 128
             || !hash(&self.payload_sha256)
-            || self.raw_sha256 != frame.evidence_hash
+            || self.payload_sha256 != frame.evidence_hash
         {
             return Err("public source identity/hash mismatch".into());
         }
