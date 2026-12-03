@@ -702,11 +702,12 @@ impl InventoryReview {
     /// cycles are cut at (`CalendarRequest`): its nodes chosen here from the
     /// truncation law itself. From the previous calendar's nodes (two cells
     /// merged where together they moved no more than the target), or the
-    /// one cell (0, horizon], every cell over which some lot's law (filled,
+    /// review's expected row time doubling to the horizon, every cell over
+    /// which some lot's law (filled,
     /// ended by an own-side change, resting) moves by more than the
     /// request's total variation is halved and the calendar solved again,
-    /// until no cell does, a halving no longer moves a node (binary64) or
-    /// shrinks the cell (a jump of the time law, kept whole), or the next
+    /// until no cell does, a cell is too narrow to halve in binary64 (a jump
+    /// of the time law, kept whole), or the next
     /// solve does not fit: its memory (`calendar_solve_bytes`, admitted
     /// before it runs) or its work and time (the last measured solve
     /// scaled by the estimates' ratio). The last finished one is kept, its
@@ -789,9 +790,9 @@ impl InventoryReview {
             // The first nodes: the previous calendar's (`CalendarRequest::
             // previous`) within the horizon, two cells merged where together
             // they moved no more than the target there, and the horizon;
-            // without one, the one cell (0, horizon]. Its cells that halving
-            // did not shrink (a jump of the time law: a step at a fixed time)
-            // stay whole.
+            // without one, the review's expected row time doubling to the
+            // horizon. Its cells too narrow to halve (a jump of the time law:
+            // a step at a fixed time) stay whole.
             // The positions whose nodes are solved: each read range reaching
             // down by the most lots removal takes ahead of its first within
             // the horizon (the binomial window's largest count), merged.
@@ -840,12 +841,20 @@ impl InventoryReview {
                     }
                 }
             }
+            if nodes.is_empty() {
+                // Without one, from the review's expected row time e,
+                // doubling: e·2^k below the horizon (each cell then holds
+                // about as many of the step's events as all those below it).
+                let mut node = law.expected_seconds;
+                while node.is_finite() && node > 0.0 && node < request.horizon {
+                    nodes.push(node);
+                    node *= 2.0;
+                }
+            }
             nodes.push(request.horizon);
             reserve_solver_items::<f64>(work, nodes.len().saturating_mul(4))?;
             let mut kept: Option<std::sync::Arc<CalendarLaw>> = None;
-            // The parent cell's change of each cell just halved (by its upper
-            // node), and the last solve's measured cost against its estimate.
-            let mut halved: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+            // The last solve's measured cost against its estimate.
             let mut measured: Option<(f64, f64, std::time::Duration)> = request.previous
                 .and_then(|calendar| calendar.0.as_ref()).and_then(|previous| previous.cost.get().copied());
             loop {
@@ -918,21 +927,6 @@ impl InventoryReview {
                 measured = Some((before.saturating_sub(work.remaining()) as f64, estimate, started.elapsed()));
                 let _ = attempt.cost.set(measured.unwrap_or_default());
                 let cells = calendar_cell_changes(&solved, request.need, request.reads, work)?;
-                // A halved cell whose halves both moved as much as it did is
-                // a jump: it stays whole from here on.
-                for (index, &v) in nodes.iter().enumerate() {
-                    if let Some(&parent) = halved.get(&v.to_bits()) {
-                        let below = if index == 0 { None } else { cells.get(index - 1) };
-                        let halves = cells[index].max(below.copied().unwrap_or(0.0));
-                        if halves >= parent {
-                            irreducible.insert(v.to_bits());
-                            if index > 0 {
-                                irreducible.insert(nodes[index - 1].to_bits());
-                            }
-                        }
-                    }
-                }
-                halved.clear();
                 let split: Vec<bool> = cells.iter().zip(&nodes)
                     .map(|(&change, v)| change > request.cell_target && !irreducible.contains(&v.to_bits())).collect();
                 let _ = attempt.cells.set(cells.clone());
@@ -941,15 +935,18 @@ impl InventoryReview {
                 if !split.contains(&true) {
                     break;
                 }
-                // Halve each such cell (the first from 0).
+                // Halve each such cell (the first from 0); one too narrow to
+                // halve in binary64 is a jump of the time law, kept whole.
                 let mut refined = Vec::with_capacity(nodes.len() * 2);
                 let mut below = 0.0_f64;
-                for ((&v, &halve), &change) in nodes.iter().zip(&split).zip(&cells) {
+                for (&v, &halve) in nodes.iter().zip(&split) {
                     let middle = below + (v - below) / 2.0;
-                    if halve && middle > below && middle < v {
-                        refined.push(middle);
-                        halved.insert(middle.to_bits(), change);
-                        halved.insert(v.to_bits(), change);
+                    if halve {
+                        if middle > below && middle < v {
+                            refined.push(middle);
+                        } else {
+                            irreducible.insert(v.to_bits());
+                        }
                     }
                     refined.push(v);
                     below = v;
@@ -1322,8 +1319,9 @@ pub(super) struct CalendarLaw {
     /// Per cell between adjacent nodes (from 0), the largest change of a
     /// lot's law over it at the positions solved (`calendar_cell_changes`).
     cells: std::sync::OnceLock<Vec<f64>>,
-    /// The cells (by their upper node's bits) that halving did not shrink:
-    /// a jump of the time law, kept whole.
+    /// The cells (by their upper node's bits) too narrow to halve in
+    /// binary64 while still moving more than the target: a jump of the time
+    /// law, kept whole.
     irreducible: std::sync::OnceLock<std::collections::HashSet<u64>>,
     /// The solve's measured cost: (work charged, its estimate by
     /// `queue_continuation_work`, time taken).
