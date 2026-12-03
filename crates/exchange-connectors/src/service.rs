@@ -129,7 +129,9 @@ pub(crate) struct PendingRead {
     accounting_time: mm_core::request_budget::TimeRange,
     maximum_response_bytes: usize,
     completion_deadline: std::time::Instant,
-    receiver: std::sync::mpsc::Receiver<Result<Response>>,
+    /// The worker's result and the instant it was produced: lateness is
+    /// judged on arrival, not on when the event thread next looked.
+    receiver: std::sync::mpsc::Receiver<(Result<Response>, std::time::Instant)>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// The worker of a read whose attempt is not yet durable: started by
     /// `launch` after one commit of every staged attempt.
@@ -245,13 +247,13 @@ impl AsyncReads {
                     index += 1;
                     continue;
                 }
-                Ok(Ok(response)) => persist_response(
+                Ok((Ok(response), _)) => persist_response(
                     engine,
                     pending.id,
                     &response,
                     pending.maximum_response_bytes,
                 )?,
-                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Ok((Err(_), _)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
             self.pending.remove(index);
             ended = true;
@@ -270,8 +272,8 @@ impl AsyncReads {
             return Err(READ_PENDING.into());
         }
         if let Some(slot) = slot {
-            let result = match self.pending[slot].receiver.try_recv() {
-                Ok(result) => result,
+            let (result, arrived) = match self.pending[slot].receiver.try_recv() {
+                Ok(answer) => answer,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     let pending = &mut self.pending[slot];
                     if !pending.kind.is_query()
@@ -302,7 +304,7 @@ impl AsyncReads {
                     return Err(READ_PENDING.into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err("recovery read worker lost".into())
+                    (Err("recovery read worker lost".into()), std::time::Instant::now())
                 }
             };
             let pending = self.pending.remove(slot);
@@ -318,7 +320,7 @@ impl AsyncReads {
                     if !engine.state().services.contains_key(&pending.id) {
                         return Err("service response arrived after its reservation retired".into());
                     }
-                    if std::time::Instant::now() >= pending.completion_deadline {
+                    if arrived >= pending.completion_deadline {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
                             evidence_hash: None,
@@ -527,7 +529,7 @@ impl AsyncReads {
                         )
                     }
                 })();
-                let _ = sender.send(result);
+                let _ = sender.send((result, std::time::Instant::now()));
             };
             // An attempt still pending in the journal (a deferred query
             // attempt) is staged until `launch` has made it durable; a
