@@ -5198,14 +5198,28 @@ impl State {
         let other_commands = SerializeIterator(self.pending_commands()
             .filter(|(id, _)| *id != command_id)
             .map(|(id, intent)| (id, intent.status)));
-        let market_inputs = self.market.as_ref().map(|market| {
-            (&market.model_sha256, &market.features, &market.degraded)
-        });
+        // What the command means and whether it may be sent: the book's
+        // identity and validity, the model, the position, every own order
+        // and every other command. The public market's content (book
+        // levels, tickers, prints, marks, features) is not part of it: it
+        // changes every few milliseconds, the command waits 70–150 ms for
+        // its attempt to become durable, and bound to that content 9 of 11
+        // commands were revoked before they left (Tokyo 01:51 UTC). A quote
+        // priced a moment ago is re-priced by the next decision; the price
+        // band, the risk gates and the review deadline are checked at the
+        // send on their own.
+        let market_inputs = self.market.as_ref().map(|market| (&market.model_sha256, &market.degraded));
         crate::joint::controller::fingerprint(&(
-            self.normalized_valuation_facts()?,
+            (self.book.epoch, &self.book.invalid),
             (market_inputs, self.model_since_ns),
+            (self.position_confirmed, self.ledger.position),
             orders, other_commands, &self.venue_sweep,
-            SerializeIterator(self.execution.orders.values()),
+            // The execution belief of each order without its queue
+            // position, which moves with every book change at its level.
+            SerializeIterator(self.execution.orders.values().map(|order| {
+                (order.order_id, order.generation, order.side, order.price_ticks, order.remaining_lots,
+                    order.filled_lots, order.resting, order.command_pending, order.reduce_only)
+            })),
         ))
     }
 

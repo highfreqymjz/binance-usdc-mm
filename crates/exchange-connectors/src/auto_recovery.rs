@@ -460,8 +460,12 @@ impl Recovery {
         // `full_valid_ms`. Tripping here cleared health and unconfirmed
         // the position for up to `full_spacing_ms` (60 s on Tokyo) each
         // time a full cycle ran a few ms past its bound.
+        // Two REST snapshots that disagree because a fill was booked between
+        // them are re-read (`Progress::AccountChanged`) without a trip: the
+        // account is as proven as before the cycle.
         if let Err(reason) = &result
             && reason != crate::service::READ_PENDING
+            && reason != binance_account::SNAPSHOT_CHANGED
             && !crate::driver::budget_refused(reason)
             && !crate::driver::recovery_cycle_failed(reason)
         {
@@ -1541,6 +1545,16 @@ impl Refresh {
         // a missing read says nothing about the account, the next light
         // refresh retries it, and the grant still lapses on its own expiry.
         // Anything else invalidates the grant and requires full recovery.
+        // The account and position reads are two REST snapshots taken a few
+        // milliseconds apart: a fill booked between them makes them
+        // disagree. Nothing is wrong with the account and nothing was
+        // renewed; fresh reads are taken at the usual cadence. A quoting
+        // account fills all the time: tripping here cancelled both quotes
+        // and forced a full reconciliation on a fill (Tokyo 01:51 UTC).
+        if result.as_ref().is_err_and(|e| e == binance_account::SNAPSHOT_CHANGED) {
+            self.stage = RefreshStage::Done;
+            return Ok(RefreshProgress::Retry);
+        }
         if let Err(reason) = &result
             && reason != crate::service::READ_PENDING
             && !crate::driver::budget_refused(reason)
@@ -1551,9 +1565,7 @@ impl Refresh {
                 reason: "account_refresh_required".into(),
             })?;
         }
-        if result.as_ref().is_err_and(|e| {
-            e == binance_account::SNAPSHOT_CHANGED || e == "account facts expired during recovery"
-        }) {
+        if result.as_ref().is_err_and(|e| e == "account facts expired during recovery") {
             self.stage = RefreshStage::Done;
             return Self::escalate(engine, result.unwrap_err());
         }
@@ -1711,7 +1723,11 @@ impl Refresh {
                 if after != *before {
                     self.stage = RefreshStage::Done;
                     let state = engine.state();
-                    if state.health.is_none() && state.position_confirmed
+                    // Own order and fill reports during the reads are a
+                    // quoting account's normal activity, with or without a
+                    // current health grant: nothing is renewed from these
+                    // reads and the next refresh reads again.
+                    if state.position_confirmed
                         && state.halted.is_empty() && state.ledger.missing_fees() == 0
                         && before.keys().all(|key| after.contains_key(key))
                         && after.iter().filter(|(k, n)| before.get(*k) != Some(*n)).all(|(k, _)| {
