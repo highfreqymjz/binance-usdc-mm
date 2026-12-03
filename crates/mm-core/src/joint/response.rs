@@ -41,30 +41,60 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
+/// The effective number of discounted observations of total weight Σw:
+/// min(Σw, (Σw)²/Σw²). Kish's ratio alone is unchanged when every weight
+/// decays alike, so information would never fade with forgetting; Σw does
+/// (design §12: I′ = I₀ + ρ(I − I₀) + J). Below one unit nothing is
+/// identified.
+pub fn effective_observations(weight: f64, weight_squared: f64) -> f64 {
+    if !(weight > 0.0 && weight_squared > 0.0) {
+        return 0.0;
+    }
+    weight.min(weight * weight / weight_squared)
+}
+
+/// Standard error of a discounted sample mean with second moment
+/// `mean_squared` over `effective` observations (`effective_observations`),
+/// treating them as independent draws. None with at most one.
+fn standard_error(mean: f64, mean_squared: f64, effective: f64) -> Option<f64> {
+    if !(effective > 1.0) {
+        return None;
+    }
+    let variance = (mean_squared - mean * mean).max(0.0) * effective / (effective - 1.0);
+    Some((variance / effective).sqrt()).filter(|error| error.is_finite())
+}
+
 /// Learned conditional marks of the events of one channel, from the
-/// observed public stream: sample means over its events.
+/// observed public stream: discounted sample means. Each observation's
+/// weight decays as exp(−κ·age) with κ the forgetting rate the public
+/// Hawkes estimator learns from its own forward likelihood (design §12:
+/// forgetting by prospective error and effective information); without a
+/// learned κ the weights are 1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventImpact {
-    /// Aggregate trades of the channel with an ordinary quantity.
-    pub events: u64,
+    /// Σw of the aggregate trades of the channel with an ordinary quantity.
+    pub weight: f64,
     /// ḡ: mean of g(quantity) = q/(q + mark_scale) over those trades.
     pub excitation_strength: f64,
-    /// Trades with an attributed price mark.
-    pub jump_events: u64,
+    /// Σw of the trades with an attributed price mark, and its
+    /// `effective_observations`.
+    pub jump_weight: f64,
+    pub effective_jump_events: f64,
     /// d: mean BBO-mid change attributed to one trade, ticks.
     pub jump_ticks: f64,
-    /// Mean squared attributed change, ticks² (sampling error of `jump_ticks`).
+    /// Mean squared attributed change, ticks².
     pub jump_ticks_squared: f64,
-    /// Attributed trades whose millisecond held another trade of the same
-    /// aggressor: the share of the node attribution (`QuantityImpact`).
-    pub shared_node_events: u64,
+    /// Σw of the attributed trades whose millisecond held another trade of
+    /// the same aggressor: the share of the node attribution
+    /// (`QuantityImpact`).
+    pub shared_node_weight: f64,
     /// The declared clock approximation of the price mark: a node's quote
     /// change is placed at the receipt of its last trade. Over the
-    /// attributed nodes whose quote changed: their number, and the mean,
+    /// attributed nodes whose quote changed: their weight, and the mean,
     /// mean square and largest magnitude of the receipt time of that quote
     /// less the receipt time of that trade, seconds.
-    pub quote_offset_events: u64,
+    pub quote_offset_weight: f64,
     pub quote_offset_seconds: f64,
     pub quote_offset_seconds_squared: f64,
     pub quote_offset_max_seconds: f64,
@@ -72,26 +102,21 @@ pub struct EventImpact {
 
 impl EventImpact {
     /// Standard error of `jump_ticks`, treating the attributed trades as
-    /// independent draws. None with fewer than two.
+    /// independent draws. None with at most one effective trade.
     pub fn jump_standard_error(&self) -> Option<f64> {
-        if self.jump_events < 2 {
-            return None;
-        }
-        let n = self.jump_events as f64;
-        let variance = (self.jump_ticks_squared - self.jump_ticks * self.jump_ticks).max(0.0) * n / (n - 1.0);
-        Some((variance / n).sqrt())
+        standard_error(self.jump_ticks, self.jump_ticks_squared, self.effective_jump_events)
     }
 }
 
 /// The marks of the aggregate trades of one channel whose keyed quantity
 /// (`ClassKey`) lies in one class: a category of the law's quantity marks
 /// applied to the trade's ordinary quantity, or the class of no ordinary
-/// quantity (`lower_lots` = 0). Only a category with observed trades is a
-/// class: the frequency of its trades is its probability, so the classes
-/// are the joint law of the service quantity of an aggregate trade, its
-/// price and memory marks and whether the touch changed with it. A class
-/// lacking any of these has no value; nothing is taken from a neighbouring
-/// category or from the law of the total quantity.
+/// quantity (`lower_lots` = 0). Only a category holding weight is a class:
+/// the weight of its trades is its frequency, so the classes are the joint
+/// law of the service quantity of an aggregate trade, its price and memory
+/// marks and whether the touch changed with it. A class lacking any of
+/// these has no value; nothing is taken from a neighbouring category or
+/// from the law of the total quantity.
 ///
 /// One event node (final design §5): the trades of one aggressor in one
 /// exchange millisecond (a sweep) and the BBO change of that millisecond.
@@ -103,28 +128,32 @@ impl EventImpact {
 #[serde(deny_unknown_fields)]
 pub struct QuantityImpact {
     pub lower_lots: i64,
-    /// Trades of the class, every one with an ordinary quantity.
-    pub events: u64,
-    /// E[S | channel, S in the class], lots.
+    /// Σw of the trades of the class, every one with an ordinary quantity.
+    pub weight: f64,
+    /// E[S | channel, S in the class], lots: `lower_lots` plus the mean
+    /// excess over it, so it is never below the lower bound.
     pub mean_lots: f64,
     /// E[g(q) | channel, S in the class], g of the trade's total quantity q
     /// (the quantity that excites the memory).
     pub excitation_strength: f64,
-    /// Trades of the class with an attributed price mark.
-    pub jump_events: u64,
+    /// Σw of the trades of the class with an attributed price mark, and its
+    /// `effective_observations`.
+    pub jump_weight: f64,
+    pub effective_jump_events: f64,
     /// E[J | channel, S in the class], ticks, over those.
     pub jump_ticks: f64,
     /// Mean squared attributed change of the class, ticks².
     pub jump_ticks_squared: f64,
-    /// Trades of the class whose node's touch outcome was observed, and
-    /// those among them whose node changed the best bid or ask.
-    pub touch_events: u64,
-    pub touch_changed_events: u64,
+    /// Σw of the trades of the class whose node's touch outcome was
+    /// observed, and of those among them whose node changed the best bid or
+    /// ask.
+    pub touch_weight: f64,
+    pub touch_changed_weight: f64,
     /// Prospective score of the class mean: each attributed J was first
     /// compared with the mean of the J attributed before it in its own
-    /// category, then added to that mean. Forecasts scored, mean error
-    /// J − forecast (ticks) and mean squared error (ticks²).
-    pub forecast_events: u64,
+    /// category, then added to that mean. Weight of the forecasts scored,
+    /// mean error J − forecast (ticks) and mean squared error (ticks²).
+    pub forecast_weight: f64,
     pub forecast_error_ticks: f64,
     pub forecast_error_ticks_squared: f64,
 }
@@ -132,27 +161,88 @@ pub struct QuantityImpact {
 impl QuantityImpact {
     /// P(the touch changes with the trade | channel, S in the class).
     pub fn touch_change(&self) -> f64 {
-        self.touch_changed_events as f64 / self.touch_events as f64
+        self.touch_changed_weight / self.touch_weight
+    }
+
+    pub fn jump_standard_error(&self) -> Option<f64> {
+        standard_error(self.jump_ticks, self.jump_ticks_squared, self.effective_jump_events)
     }
 }
 
-/// Prospective score of the memory response Ψ(v; h) against realized BBO-mid
-/// changes on the Official Mark receipt clock: over each covered interval
-/// between two consecutive Official Mark receipts, of length v, the realized
-/// mid change less cᵀΦ(v)h of the response published before the interval
-/// began, h the Hawkes memory at its start. The forecast omits the baseline
-/// term μ(z) and whatever the events of the interval add beyond their
-/// expected cascade: those are in the error.
+/// Prospective score of the response against realized BBO-mid changes over
+/// covered intervals of `receipts` consecutive Official Mark receipts
+/// (1, 2, 4, …: as long as the covered runs and the response horizon L
+/// allow). Every interval is scored once, when it closes, by the response
+/// that was installed when it began; h is the Hawkes memory at its start,
+/// h′ at its end, v its length.
+///   y = realized mid change,
+///   f = cᵀΦ(v)h: the forecast of y from the memory alone (no baseline),
+///   a = Ψ(L; h), the potential the valuation adds to the mid at the start,
+///   m = y + Ψ(L; h′) − a: the realized increment of M̃ = mid + Ψ(L; h).
+/// If M̃ is the martingale the valuation takes it for, m has mean zero and
+/// is uncorrelated with a: `increment_slope` = Σ m·a / Σ a² is 0, and −1
+/// when the potential has no predictive content at this interval length.
+/// The forecast f is rejected (`rejects`) when its squared error exceeds
+/// that of forecasting no change by more than the sampling error of that
+/// excess allows.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseScore {
-    pub intervals: u64,
-    /// Mean realized − forecast, ticks.
-    pub error_ticks: f64,
-    /// Mean squared error, ticks².
-    pub error_ticks_squared: f64,
-    /// Mean squared realized change, ticks²: the error of forecasting zero.
+    pub receipts: u64,
+    /// Σw of the intervals and their `effective_observations`: the weights
+    /// decay with the same learned forgetting rate as the event marks, so a
+    /// response that has changed is not judged by old intervals, and an old
+    /// rejection fades as its weight does.
+    pub weight: f64,
+    pub effective_intervals: f64,
+    /// Mean interval length v, seconds.
+    pub seconds: f64,
+    /// Mean y² and mean (y − f)², ticks².
     pub realized_ticks_squared: f64,
+    pub error_ticks_squared: f64,
+    /// Mean δ and mean δ² of δ = (y − f)² − y² over the intervals, ticks²
+    /// and ticks⁴.
+    pub excess_ticks_squared: f64,
+    pub excess_second_moment: f64,
+    /// Mean and mean square of m, ticks and ticks².
+    pub increment_ticks: f64,
+    pub increment_ticks_squared: f64,
+    /// Σ m·a / Σ a²; None when the potential was zero throughout.
+    pub increment_slope: Option<f64>,
+}
+
+impl ResponseScore {
+    /// Whether the intervals reject the forecast at `confidence` when
+    /// `tests` interval lengths are tested together.
+    ///
+    /// One-sided test of E[δ] ≤ 0 at level α = (1 − confidence)/tests
+    /// (Bonferroni over the lengths tested at this cut): reject when
+    ///   mean δ > k·√(mean δ² / n),   k = √((1 − α)/α)   (Cantelli),
+    /// n the effective intervals. The raw second moment bounds the variance
+    /// from above without estimating a centre, and since mean δ ≤ √(mean δ²)
+    /// the statistic is at most √n: with n ≤ k² = (1 − α)/α intervals no
+    /// sample can reject, so a level is never rejected on fewer effective
+    /// intervals than the confidence requires. With n ≤ 1 nothing rejects.
+    /// δ is unbounded, so no finite-sample bound holds for every
+    /// distribution; this is the conservative one that needs no constant.
+    pub fn rejects(&self, confidence: f64, tests: usize) -> bool {
+        if !(confidence > 0.0 && confidence < 1.0) || tests == 0 || !(self.effective_intervals > 1.0) {
+            return false;
+        }
+        let alpha = (1.0 - confidence) / tests as f64;
+        let k = ((1.0 - alpha) / alpha).sqrt();
+        self.excess_ticks_squared > k * (self.excess_second_moment / self.effective_intervals).sqrt()
+    }
+
+    fn valid(&self) -> bool {
+        self.receipts >= 1 && self.weight > 0.0 && self.weight.is_finite()
+            && self.effective_intervals > 0.0 && self.effective_intervals.is_finite()
+            && [self.seconds, self.realized_ticks_squared, self.error_ticks_squared, self.increment_ticks_squared]
+                .iter().all(|value| value.is_finite() && *value >= 0.0)
+            && self.excess_ticks_squared.is_finite() && self.increment_ticks.is_finite()
+            && self.excess_second_moment.is_finite() && self.excess_second_moment >= 0.0
+            && self.increment_slope.is_none_or(f64::is_finite)
+    }
 }
 
 /// The class key of the response: the one place that says which quantity of
@@ -221,14 +311,22 @@ pub struct PriceResponse {
     /// `lower_lots`: the joint law of an event's quantity and its price and
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
     pub classes: Vec<Vec<QuantityImpact>>,
-    /// Horizon the cached nodes cover, seconds: the operating horizon at
-    /// publication, which bounds every review of the continuation. A review
-    /// evaluates the response at its own horizon, never at this bound.
+    /// The response horizon L, seconds: the operating horizon remaining at
+    /// publication. Every cut under this publication reads the potential
+    /// Ψ(L; h) at this one L, at both ends of every row, so within a
+    /// publication the potential is a function of the state alone. The next
+    /// publication has a shorter L′: the potential of the same state then
+    /// differs by Ψ(L′; h) − Ψ(L; h) = −cᵀe^{DL′}Φ(L − L′)h, which no row
+    /// books. It is negligible while L′ is many memory lifetimes and is not
+    /// near the operating end, where Ψ(L′; ·) itself goes to zero: there the
+    /// terminal potential (`potential_ticks` at the terminal cut, under the
+    /// publication then in force) is what returns wealth to the Official
+    /// Mark.
     pub maximum_seconds: f64,
-    /// Score of the responses published before this one for the same law
-    /// over the intervals that followed each; None before the first one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prospective: Option<ResponseScore>,
+    /// Prospective scores of the responses installed before this one for
+    /// the same law, by interval length; empty before the first scored
+    /// interval.
+    pub prospective: Vec<ResponseScore>,
     #[serde(skip)]
     operator: CachedOperator,
 }
@@ -259,7 +357,7 @@ impl PriceResponse {
         maximum_seconds: f64,
     ) -> Result<Self> {
         let response = Self {
-            market_parameters_sha256, impacts, classes, maximum_seconds, prospective: None,
+            market_parameters_sha256, impacts, classes, maximum_seconds, prospective: Vec::new(),
             operator: CachedOperator::default(),
         };
         response.validate()?;
@@ -271,8 +369,11 @@ impl PriceResponse {
             || !self.market_parameters_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             || self.impacts.is_empty()
             || !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0)
-            || self.impacts.iter().any(|impact| impact.events == 0 || impact.jump_events == 0
-                || impact.jump_events > impact.events || impact.shared_node_events > impact.jump_events
+            || self.impacts.iter().any(|impact| !(impact.weight > 0.0 && impact.weight.is_finite())
+                || !(impact.jump_weight > 0.0 && impact.jump_weight.is_finite())
+                || !(impact.effective_jump_events > 0.0 && impact.effective_jump_events.is_finite())
+                || !(impact.shared_node_weight >= 0.0 && impact.shared_node_weight.is_finite())
+                || !(impact.quote_offset_weight >= 0.0 && impact.quote_offset_weight.is_finite())
                 || ![impact.quote_offset_seconds, impact.quote_offset_seconds_squared, impact.quote_offset_max_seconds]
                     .iter().all(|value| value.is_finite())
                 || impact.quote_offset_seconds_squared < 0.0 || impact.quote_offset_max_seconds < 0.0
@@ -280,25 +381,32 @@ impl PriceResponse {
                 || !impact.jump_ticks.is_finite()
                 || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
             || self.classes.len() != self.impacts.len()
-            || self.classes.iter().zip(&self.impacts).any(|(classes, impact)| classes.is_empty()
-                || classes.iter().map(|class| class.events).sum::<u64>() != impact.events
-                || classes.iter().map(|class| class.jump_events).sum::<u64>() != impact.jump_events
+            // The classes partition the trades of their channel: their
+            // weights, and their attributed weights, sum to the channel's to
+            // the rounding of the sum.
+            || self.classes.iter().zip(&self.impacts).any(|(classes, impact)| {
+                let rounding = f64::EPSILON * (classes.len() as f64 + 1.0);
+                let weight: f64 = classes.iter().map(|class| class.weight).sum();
+                let jump_weight: f64 = classes.iter().map(|class| class.jump_weight).sum();
+                (weight - impact.weight).abs() > impact.weight * rounding
+                    || (jump_weight - impact.jump_weight).abs() > impact.jump_weight * rounding
+            })
+            || self.classes.iter().any(|classes| classes.is_empty()
                 || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
-                || classes.iter().any(|class| class.lower_lots < 0 || class.events == 0
-                    || class.jump_events == 0 || class.jump_events > class.events
-                    || class.touch_events == 0 || class.touch_events > class.events
-                    || class.touch_changed_events > class.touch_events
+                || classes.iter().any(|class| class.lower_lots < 0
+                    || !(class.weight > 0.0 && class.weight.is_finite())
+                    || !(class.jump_weight > 0.0 && class.jump_weight.is_finite())
+                    || !(class.effective_jump_events >= 0.0 && class.effective_jump_events.is_finite())
+                    || !(class.touch_weight > 0.0 && class.touch_weight.is_finite())
+                    || !(class.touch_changed_weight >= 0.0 && class.touch_changed_weight <= class.touch_weight)
                     || !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64)
                     || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
                     || !class.jump_ticks.is_finite()
                     || !(class.jump_ticks_squared.is_finite() && class.jump_ticks_squared >= 0.0)
-                    || class.forecast_events > class.jump_events
+                    || !(class.forecast_weight.is_finite() && class.forecast_weight >= 0.0)
                     || !class.forecast_error_ticks.is_finite()
                     || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
-            || self.prospective.is_some_and(|score| score.intervals == 0
-                || !score.error_ticks.is_finite()
-                || !(score.error_ticks_squared.is_finite() && score.error_ticks_squared >= 0.0)
-                || !(score.realized_ticks_squared.is_finite() && score.realized_ticks_squared >= 0.0))
+            || self.prospective.iter().any(|score| !score.valid())
         {
             return Err("invalid conditional price response inputs".into());
         }
@@ -310,6 +418,59 @@ impl PriceResponse {
     /// observed event.
     pub fn class_of(&self, channel: usize, lower_lots: i64) -> Option<&QuantityImpact> {
         self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
+    }
+
+    /// Ψ(L; h) = cᵀΦ(L)h in ticks: the potential the prediction price
+    /// M̃ = mid + Ψ(L; h) adds to the BBO mid at Hawkes memory `memory_h`
+    /// (h[channel][decay], the coordinates of `hawkes::Memory::h`), under
+    /// `law`. The terminal potential of design §8 is
+    /// Φ(s_T) = u·q_T·(mid_T + Ψ(L; h_T) − M_T) with this value at the
+    /// terminal cut.
+    pub fn potential_ticks(&self, law: &Parameters, memory_h: &[Vec<f64>]) -> Result<f64> {
+        let operator = self.operator(law)?;
+        let potential = operator.decayed(operator.horizon_row(), memory_h, &law.beta, 0.0)?;
+        if !potential.is_finite() {
+            return Err("conditional price response overflow".into());
+        }
+        Ok(potential)
+    }
+
+    /// Whether the numerical value of Ψ(L; h) at memory `memory_h` is
+    /// accurate enough to use. Its numerical error estimate (the difference
+    /// of two base steps, `ResponseOperator::horizon_error`) is judged
+    /// against two scales, and the response does not apply only when it
+    /// exceeds both:
+    /// - its sampling standard error from the mean jumps d_i,
+    ///   se(Ψ) = √(Σ_i se(d_i)² (a_iᵀΦ(L)h)²)
+    ///   (the strengths ḡ_i enter D and are not propagated);
+    /// - the rounding the last step of the computation alone can leave
+    ///   (`ResponseOperator::horizon_rounding`): a difference below it is
+    ///   not evidence of a numerical error, even when se(Ψ) is zero (every
+    ///   observed jump of a channel equal).
+    /// Unknown while a channel's mean jump has no standard error (at most
+    /// one effective event).
+    pub fn numerical_check(&self, law: &Parameters, memory_h: &[Vec<f64>]) -> Result<()> {
+        let operator = self.operator(law)?;
+        let error = operator.decayed(&operator.horizon_error, memory_h, &law.beta, 0.0)?;
+        let mut variance = 0.0;
+        for (impact, row) in self.impacts.iter().zip(&operator.channel_rows) {
+            let standard_error = impact.jump_standard_error().ok_or(
+                "Unknown: a mean price jump has no standard error (at most one effective event)")?;
+            let response = operator.decayed(row, memory_h, &law.beta, 0.0)?;
+            variance += standard_error * standard_error * response * response;
+        }
+        let sampling = variance.sqrt();
+        if !(error.is_finite() && sampling.is_finite()) {
+            return Err("conditional price response numerical check overflow".into());
+        }
+        let rounding = operator.decayed(&operator.horizon_rounding, memory_h, &law.beta, 0.0)?;
+        if error > sampling && error > rounding {
+            return Err(format!(
+                "numerical error of the price potential {error:e} ticks exceeds its sampling standard error {sampling:e} ticks and the rounding of its last step {rounding:e} ticks (operator defect {:e})",
+                operator.defect,
+            ));
+        }
+        Ok(())
     }
 
     /// The operator of these inputs under `law`, which must be the law
@@ -341,6 +502,77 @@ pub struct ResponseOperator {
     maximum_seconds: f64,
     /// max |DΦ(v) − e^{Dv} + I| over the nodes.
     pub defect: f64,
+    /// |cᵀΦ(L) − cᵀΦ̂(L)| by coordinate, Φ̂ the same integral computed from
+    /// a base step half as long (one more doubling): the numerical error
+    /// estimate of `horizon_row`.
+    horizon_error: Vec<f64>,
+    /// γ_n·Σ_i |c_i|(|Φ(L)_ik| + |Φ̂(L)_ik|) by coordinate, γ_n = nu/(1 − nu)
+    /// with u the unit roundoff and n the dimension: Higham's bound on the
+    /// rounding of the final inner product cᵀΦ in each of the two
+    /// computations. It bounds only that last step: the rounding carried
+    /// into Φ through the Taylor sum and the doublings is not bounded here
+    /// (an a-priori bound would run the same recursion on |D|, whose
+    /// exponential over L is vacuous), so it is a floor below which a
+    /// difference says nothing, not a bound on the whole error.
+    horizon_rounding: Vec<f64>,
+    /// a_iᵀΦ(L) for each event channel i, a_i = A_i flattened: the response
+    /// of a unit price jump of channel i, by memory coordinate.
+    channel_rows: Vec<Vec<f64>>,
+}
+
+/// e^{Dv} and Φ(v) = ∫₀ᵛ e^{Ds}ds at v = step·2^m, m = 0..=doublings, with
+/// the defect max |DΦ − e^{Dv} + I| over the nodes.
+fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Result<(Vec<(Vec<f64>, Vec<f64>)>, f64)> {
+    // Taylor sums at the base step: E = Σ (Dv₀)^r/r!, Φ = v₀ Σ (Dv₀)^r/(r+1)!.
+    let scaled: Vec<f64> = drift.iter().map(|value| value * step_seconds).collect();
+    let mut identity = vec![0.0; n * n];
+    for i in 0..n {
+        identity[i * n + i] = 1.0;
+    }
+    let mut term = identity.clone();
+    let mut propagator = identity.clone();
+    let mut integral = identity.clone();
+    let mut converged = false;
+    for order in 1..=64u32 {
+        term = multiply(&term, &scaled, n);
+        let inverse = 1.0 / f64::from(order);
+        term.iter_mut().for_each(|value| *value *= inverse);
+        let mut changed = false;
+        for index in 0..n * n {
+            let before = (propagator[index], integral[index]);
+            propagator[index] += term[index];
+            integral[index] += term[index] / f64::from(order + 1);
+            changed |= before != (propagator[index], integral[index]);
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err("conditional price response Taylor series did not converge".into());
+    }
+    integral.iter_mut().for_each(|value| *value *= step_seconds);
+    let mut nodes = Vec::with_capacity(doublings + 1);
+    let mut defect = 0.0_f64;
+    for level in 0..=doublings {
+        let product = multiply(drift, &integral, n);
+        for index in 0..n * n {
+            defect = defect.max((product[index] - propagator[index] + identity[index]).abs());
+        }
+        if propagator.iter().chain(&integral).any(|value| !value.is_finite()) || !defect.is_finite() {
+            return Err("conditional price response overflow".into());
+        }
+        if level < doublings {
+            let carried = multiply(&propagator, &integral, n);
+            let next: Vec<f64> = integral.iter().zip(carried).map(|(value, add)| value + add).collect();
+            let squared = multiply(&propagator, &propagator, n);
+            nodes.push((std::mem::replace(&mut propagator, squared), std::mem::replace(&mut integral, next)));
+        } else {
+            nodes.push((std::mem::take(&mut propagator), std::mem::take(&mut integral)));
+        }
+    }
+    Ok((nodes, defect))
 }
 
 fn multiply(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
@@ -421,58 +653,45 @@ impl ResponseOperator {
                 return Err("conditional price response horizon exceeds the dyadic refinement".into());
             }
         }
-        // Taylor sums at v₀: E = Σ (Dv₀)^r/r!, Φ = v₀ Σ (Dv₀)^r/(r+1)!.
-        let scaled: Vec<f64> = drift.iter().map(|value| value * step_seconds).collect();
-        let mut identity = vec![0.0; n * n];
-        for i in 0..n {
-            identity[i * n + i] = 1.0;
+        let (dyadic_nodes, defect) = dyadic(&drift, n, step_seconds, doublings)?;
+        let (_, horizon) = dyadic_nodes.last().ok_or("conditional price response has no node")?;
+        let mut coarse = vec![0.0; n];
+        row_times(&price, horizon, n, &mut coarse);
+        // The same horizon from a base step half as long.
+        let (refined, _) = dyadic(&drift, n, step_seconds / 2.0, doublings + 1)?;
+        let (_, refined_horizon) = refined.last().ok_or("conditional price response has no node")?;
+        let mut fine = vec![0.0; n];
+        row_times(&price, refined_horizon, n, &mut fine);
+        let horizon_error: Vec<f64> = coarse.iter().zip(&fine).map(|(a, b)| (a - b).abs()).collect();
+        let unit_roundoff = f64::EPSILON / 2.0;
+        let gamma = n as f64 * unit_roundoff / (1.0 - n as f64 * unit_roundoff);
+        let magnitude: Vec<f64> = price.iter().map(|value| value.abs()).collect();
+        let absolute = |integral: &[f64]| {
+            let integral: Vec<f64> = integral.iter().map(|value| value.abs()).collect();
+            let mut row = vec![0.0; n];
+            row_times(&magnitude, &integral, n, &mut row);
+            row
+        };
+        let horizon_rounding: Vec<f64> = absolute(horizon).iter().zip(absolute(refined_horizon))
+            .map(|(coarse, fine)| gamma * (coarse + fine)).collect();
+        let channel_rows = (0..channels).map(|i| {
+            let flat: Vec<f64> = law.excitation[i].iter().flatten().copied().collect();
+            let mut row = vec![0.0; n];
+            row_times(&flat, horizon, n, &mut row);
+            row
+        }).collect::<Vec<_>>();
+        if horizon_error.iter().chain(&horizon_rounding).chain(channel_rows.iter().flatten()).any(|value| !value.is_finite()) {
+            return Err("conditional price response overflow".into());
         }
-        let mut term = identity.clone();
-        let mut propagator = identity.clone();
-        let mut integral = identity.clone();
-        let mut converged = false;
-        for order in 1..=64u32 {
-            term = multiply(&term, &scaled, n);
-            let inverse = 1.0 / f64::from(order);
-            term.iter_mut().for_each(|value| *value *= inverse);
-            let mut changed = false;
-            for index in 0..n * n {
-                let before = (propagator[index], integral[index]);
-                propagator[index] += term[index];
-                integral[index] += term[index] / f64::from(order + 1);
-                changed |= before != (propagator[index], integral[index]);
-            }
-            if !changed {
-                converged = true;
-                break;
-            }
-        }
-        if !converged {
-            return Err("conditional price response Taylor series did not converge".into());
-        }
-        integral.iter_mut().for_each(|value| *value *= step_seconds);
-        let mut nodes = Vec::with_capacity(doublings + 1);
-        let mut defect = 0.0_f64;
-        for level in 0..=doublings {
-            let product = multiply(&drift, &integral, n);
-            for index in 0..n * n {
-                defect = defect.max((product[index] - propagator[index] + identity[index]).abs());
-            }
+        let nodes = dyadic_nodes.into_iter().map(|(propagator, integral)| {
             let mut response = vec![0.0; n];
             row_times(&price, &integral, n, &mut response);
-            if propagator.iter().chain(&response).any(|value| !value.is_finite()) || !defect.is_finite() {
-                return Err("conditional price response overflow".into());
-            }
-            if level < doublings {
-                let carried = multiply(&propagator, &integral, n);
-                integral.iter_mut().zip(carried).for_each(|(value, add)| *value += add);
-                let squared = multiply(&propagator, &propagator, n);
-                nodes.push(Node { propagator: std::mem::replace(&mut propagator, squared), response });
-            } else {
-                nodes.push(Node { propagator: std::mem::take(&mut propagator), response });
-            }
-        }
-        Ok(Self { dimension: n, decays, step_seconds, nodes, drift, price, maximum_seconds, defect })
+            Node { propagator, response }
+        }).collect();
+        Ok(Self {
+            dimension: n, decays, step_seconds, nodes, drift, price, maximum_seconds, defect,
+            horizon_error, horizon_rounding, channel_rows,
+        })
     }
 
     pub fn dimension(&self) -> usize {
@@ -623,9 +842,9 @@ mod tests {
 
     fn impact(strength: f64, jump: f64) -> EventImpact {
         EventImpact {
-            events: 10, excitation_strength: strength, jump_events: 10, jump_ticks: jump, jump_ticks_squared: jump * jump,
-            shared_node_events: 0, quote_offset_events: 0, quote_offset_seconds: 0.0,
-            quote_offset_seconds_squared: 0.0, quote_offset_max_seconds: 0.0,
+            weight: 10.0, excitation_strength: strength, jump_weight: 10.0, effective_jump_events: 10.0,
+            jump_ticks: jump, jump_ticks_squared: jump * jump, shared_node_weight: 0.0, quote_offset_weight: 0.0,
+            quote_offset_seconds: 0.0, quote_offset_seconds_squared: 0.0, quote_offset_max_seconds: 0.0,
         }
     }
 

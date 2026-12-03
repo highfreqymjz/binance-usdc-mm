@@ -2963,50 +2963,83 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64,
+    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
-    // The response operator of the installed law at the learned event marks
-    // (#407 K1), over the operating horizon: built here, on the Learner
-    // thread, and carried in memory with the evidence.
+    // The response of the installed law at the learned event marks (#407
+    // K1), over the operating horizon, or why none applies. The operator is
+    // built here, on the Learner thread, and carried in memory with the
+    // evidence. A response that cannot be formed, or whose forecast its own
+    // prospective score rejects at some interval length, leaves the rest of
+    // the Official Mark evidence standing and the point rows Unknown.
     let horizon_seconds = end.saturating_sub(state.clock_ns) as f64 / 1e9;
-    let mut price_response = official_mark.trade_impacts()
-        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds);
-    let operator = price_response.as_ref().map(|response| response.operator(&model.market.parameters)).transpose()?;
-    // Its prospective score over the Official-Mark intervals completed so
-    // far (#407 K1), kept by the public learner with its checkpoint.
-    if let Some(response) = price_response.as_mut() {
-        response.prospective = official_mark.response_score(&model.market.parameters_sha256);
-    }
+    let scores = official_mark.response_scores(&model.market.parameters_sha256);
+    let formed = official_mark.trade_impacts()
+        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds)
+        .and_then(|mut response| {
+            let operator = response.operator(&model.market.parameters)
+                .map_err(|reason| format!("conditional price response operator: {reason}"))?;
+            if !operator.defect.is_finite() {
+                return Err("conditional price response operator has no finite defect".into());
+            }
+            response.prospective = scores.clone();
+            if let Some(score) = scores.iter().find(|score| score.rejects(confidence, scores.len())) {
+                return Ok((response, operator.defect, Some(format!(
+                    "prospective score rejects the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds the zero forecast by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths tested at confidence {confidence}",
+                    score.receipts, score.seconds, score.excess_ticks_squared, score.excess_second_moment,
+                    score.effective_intervals, scores.len(),
+                ))));
+            }
+            // The numerical value at this cut's memory, against its own
+            // sampling error.
+            let numerical = state.market.as_ref().filter(|market| market.degraded.is_none())
+                .ok_or_else(|| -> String { "market coordinates unavailable".into() })
+                .and_then(|market| {
+                    let mut memory = market.memory.clone();
+                    memory.advance(&model.market.parameters, model.market.model_time(state.clock_ns)?)?;
+                    response.numerical_check(&model.market.parameters, &memory.h)
+                });
+            if let Err(reason) = numerical {
+                return Ok((response, operator.defect, Some(format!("conditional price response not numerically identified: {reason}"))));
+            }
+            Ok((response, operator.defect, None))
+        });
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
             eprintln!("official mark: variance {rate:?} ticks²/s");
-            eprintln!("conditional price response (per law channel: trades, mean g, attributed trades, of them in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: nodes, mean s, rms s, max |s|): {:?}; operator defect {:?} over {horizon_seconds} s",
-                price_response.as_ref().map(|response| response.impacts.iter()
-                    .map(|impact| (impact.events, impact.excitation_strength, impact.jump_events, impact.shared_node_events,
-                        impact.jump_ticks, impact.jump_standard_error(), impact.quote_offset_events, impact.quote_offset_seconds,
-                        impact.quote_offset_seconds_squared.sqrt(), impact.quote_offset_max_seconds))
-                    .collect::<Vec<_>>()),
-                operator.as_ref().map(|operator| operator.defect));
-            eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, trades, mean lots, P(touch changes), mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
-                price_response.as_ref().map(|response| response.classes.iter().map(|classes| classes.iter()
-                    .map(|class| (class.lower_lots, class.events, class.mean_lots, class.touch_change(),
-                        class.excitation_strength, class.jump_ticks,
-                        class.jump_ticks_squared, class.forecast_events, class.forecast_error_ticks,
-                        class.forecast_error_ticks_squared))
-                    .collect::<Vec<_>>()).collect::<Vec<_>>()));
-            eprintln!("conditional price response prospective score over Official-Mark intervals (intervals, mean error ticks, mean squared error ticks², mean squared realized mid change ticks²): {:?}",
-                price_response.as_ref().and_then(|response| response.prospective)
-                    .map(|score| (score.intervals, score.error_ticks, score.error_ticks_squared, score.realized_ticks_squared)));
+            match &formed {
+                Ok((response, defect, rejected)) => {
+                    if let Some(reason) = rejected {
+                        eprintln!("conditional price response not applied: {reason}");
+                    }
+                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: weight, mean s, rms s, max |s|): {:?}; operator defect {defect:e} over {horizon_seconds} s",
+                        response.impacts.iter().map(|impact| (impact.weight, impact.excitation_strength, impact.jump_weight,
+                            impact.effective_jump_events, impact.shared_node_weight, impact.jump_ticks, impact.jump_standard_error(),
+                            impact.quote_offset_weight, impact.quote_offset_seconds, impact.quote_offset_seconds_squared.sqrt(),
+                            impact.quote_offset_max_seconds)).collect::<Vec<_>>());
+                    eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, weight, mean lots, P(touch changes), mean g, attributed weight, its effective trades, mean mid jump ticks, its standard error, forecast weight, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
+                        response.classes.iter().map(|classes| classes.iter().map(|class| (class.lower_lots, class.weight,
+                            class.mean_lots, class.touch_change(), class.excitation_strength, class.jump_weight,
+                            class.effective_jump_events, class.jump_ticks, class.jump_standard_error(),
+                            class.forecast_weight, class.forecast_error_ticks, class.forecast_error_ticks_squared))
+                            .collect::<Vec<_>>()).collect::<Vec<_>>());
+                }
+                Err(reason) => eprintln!("conditional price response unavailable: {reason}"),
+            }
+            eprintln!("conditional price response prospective scores by interval length (Official Mark receipts, weight, effective intervals, mean seconds, mean realized² ticks², mean squared error ticks², excess over zero forecast ticks², mean squared excess ticks⁴, mean M̃ increment ticks, mean squared M̃ increment ticks², slope of the M̃ increment on the starting potential): {:?}",
+                scores.iter().map(|score| (score.receipts, score.weight, score.effective_intervals, score.seconds, score.realized_ticks_squared,
+                    score.error_ticks_squared, score.excess_ticks_squared, score.excess_second_moment,
+                    score.increment_ticks, score.increment_ticks_squared, score.increment_slope)).collect::<Vec<_>>());
         }
     }
-    let law = match &price_response {
-        Some(response) => fingerprint(&("local-conditional-price-response-v1", &law, response))?,
-        None => law,
+    let (price_response, price_response_unavailable) = match formed {
+        Ok((response, _, rejected)) => (Some(response), rejected),
+        Err(reason) => (None, Some(reason)),
     };
+    let law = fingerprint(&("local-conditional-price-response-v2", &law, &price_response, &price_response_unavailable))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -3023,6 +3056,7 @@ fn local_mark_risk(
             uncovered_review_ticks_squared: None,
         },
         price_response,
+        price_response_unavailable,
     })
 }
 
@@ -4361,7 +4395,7 @@ impl ControlSolver {
                     .and_then(|point| FundingForecastCalibration::prediction(&through, point));
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
@@ -4395,7 +4429,11 @@ impl ControlSolver {
                     )?;
                     exit_value::rows(
                         state, m, &through, scope, mark_variance_point,
-                        official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
+                        // A response the evidence declares not applicable
+                        // values nothing at the terminal cut either.
+                        official_mark.as_ref().ok()
+                            .filter(|evidence| evidence.price_response_unavailable.is_none())
+                            .and_then(|evidence| evidence.price_response.as_ref()),
                         &current.exit_depth, excluded.as_ref(), &mut work,
                     )
                 });

@@ -1075,20 +1075,20 @@ impl ServicePmf {
 
     /// The service quantity law of one channel from the joint class law of
     /// the published response (`joint::response::ClassKey`): each class
-    /// with observed events has the frequency of its events; a quantity
+    /// has the frequency of its discounted weight; a quantity
     /// bin spreads it evenly over its lots, the tail class is geometric
     /// with the success probability its mean quantity gives (the maximum
     /// likelihood of a geometric law from `tail_start`), and the class of
     /// no ordinary quantity is the mass at zero. None when a class is not a
     /// category of `marks`.
     fn joint(marks: &crate::joint::hawkes::MarkLaw, classes: &[crate::joint::response::QuantityImpact]) -> Option<Self> {
-        let events: u64 = classes.iter().map(|class| class.events).sum();
-        if events == 0 {
+        let weight: f64 = classes.iter().map(|class| class.weight).sum();
+        if !(weight > 0.0 && weight.is_finite()) {
             return None;
         }
         let mut law = Self { zero: 0.0, bins: Vec::new(), tail: None };
         for class in classes {
-            let mass = class.events as f64 / events as f64;
+            let mass = class.weight / weight;
             if class.lower_lots == 0 {
                 law.zero = mass;
             } else if class.lower_lots == marks.tail_start && marks.tail_offset == 0 {
