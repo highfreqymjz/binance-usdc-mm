@@ -957,8 +957,20 @@ impl DisposalLaw {
                 *slot = Some(SideLaw { seconds: effective.seconds, total, covered_cost, partial_cost, valid: effective.valid, remainder });
             }
         }
-        let identity = fingerprint(&("exit-depth-law-v4-independent-draw-truncated-at-window", law.digest(),
-            mark.price_atoms, touch.bid_ticks, touch.ask_ticks, fees.taker_fee_millibp, variance, horizon))?;
+        // Every input the rows read beyond the rows' own range (see
+        // `rows`): the depth law's state (with κ, K, the truncated mass,
+        // forecasts and scores), the contract (units, money scale, margin
+        // rules), the Official Mark (its price and the margin price), the
+        // external touch, the covered book boundary of the protective bound,
+        // the taker fee, the variance point, the horizon (Funding-free time,
+        // the unvalued settlement's gap, point cash and time after it), and
+        // what the solve budget let each side compute.
+        let computed: Vec<Option<(usize, bool)>> = sides.iter()
+            .map(|side| side.as_ref().map(|side: &SideLaw| (side.valid, side.remainder.is_some()))).collect();
+        let identity = fingerprint(&("exit-depth-law-v5-independent-draw-truncated-at-window", law.digest(),
+            contract, mark.price_atoms, margin_atoms, touch.bid_ticks, touch.ask_ticks,
+            state.book.coverage.as_ref().map(|coverage| (coverage.bid_floor, coverage.ask_ceiling)),
+            state.book.invalid.is_some(), fees.taker_fee_millibp, variance, horizon, computed))?;
         Ok(Self { tick_money, mid_money, mark_money, taker_rate, sides, identity })
     }
 
