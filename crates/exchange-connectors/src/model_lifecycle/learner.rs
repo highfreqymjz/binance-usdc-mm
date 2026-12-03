@@ -3,6 +3,7 @@
 //! (`ControlSolver::solve`) builds the model and the local operating contract
 //! from an immutable snapshot and hands the release back to the lifecycle.
 mod exit_value;
+mod private_calibration;
 
 use super::*;
 use crate::daemon::ConfigFile;
@@ -96,7 +97,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v56", policy, binding))
+    fingerprint(&("control-learner-v57", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -548,6 +549,17 @@ struct ReachedLabel {
 /// exactly the base law (θ = 0), so θ̂ = Σ s·y/μ / (Σ s²/μ · (1 + 1/G)) over
 /// the G generations with information: ω = 1 without labels and the
 /// private correction grows with their number (final design §12).
+///
+/// Information (final design §12, #409 M4): the state is that weighted
+/// least-squares information and vector of θ, kept as
+/// I′ = I₀ + ρ(I − I₀) + J, h′ = h₀ + ρ(h − h₀) + h_obs with
+/// θ̂ = (h₀ + h)/(I₀ + I), ρ = exp(−η Δt) and η from these labels' own
+/// forward error (`private_calibration::Information`); I₀ = (Σ J)/G and
+/// h₀ = 0 are the prior above, so with η = 0 θ̂ is the estimate above. A
+/// censored label adds its observed information only:
+/// J = (s²/μ)(1 − Var(K | support)/μ) and
+/// h_obs = θ̂·J + s(E[K | support] − E[K](θ̂))/μ, which are s²/μ and s·y/μ
+/// when K is exact and nothing when the support excludes nothing.
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
@@ -555,34 +567,69 @@ struct QueueRemovalCalibration {
     reached_generations: u64,
     unreached_generations: u64,
     informative_generations: u64,
-    /// Σ s·y/μ and Σ s²/μ over the informative generations.
+    /// Σ h_obs and Σ J over the informative generations, undiscounted: the
+    /// evidence.
     odds_score: f64,
     odds_information: f64,
+    information: private_calibration::Information,
+    /// Generations whose label was open at a restart, a clock
+    /// discontinuity or a public coverage gap: no label.
+    interrupted_generations: u64,
+    /// Forward log likelihood of the matured labels under the base law
+    /// (ω = 1) and under the ω held before each label, on the same labels;
+    /// labels outside both laws' numerical support are counted apart.
+    forward_labels: u64,
+    forward_log_likelihood_base: f64,
+    forward_log_likelihood_corrected: f64,
+    forward_outside_support: u64,
+}
+
+/// The removal odds with their information and the forward comparison of
+/// the base law (ω = 1) and the calibrated ω on the same matured labels.
+#[derive(Serialize)]
+struct QueueRemovalStatus {
+    ahead_odds: f64,
+    open_generations: usize,
+    reached_generations: u64,
+    unreached_generations: u64,
+    informative_generations: u64,
+    interrupted_generations: u64,
+    information: mm_core::control::model::CalibrationInformation,
+    forward_labels: u64,
+    forward_log_likelihood_base: f64,
+    forward_log_likelihood_corrected: f64,
+    forward_outside_support: u64,
 }
 
 impl QueueRemovalCalibration {
+    /// (I₀, h₀) of θ = ln ω: one generation of average information at θ = 0.
+    fn prior(&self) -> (f64, f64) {
+        let generations = self.informative_generations as f64;
+        (if generations > 0.0 { self.odds_information / generations } else { 0.0 }, 0.0)
+    }
+
+    /// θ̂ = ln ω at the matured labels; 0 without removal information.
+    fn log_odds(&self) -> f64 {
+        self.information.estimate(self.prior()).unwrap_or(0.0)
+    }
+
     /// ω at the matured labels; 1 without removal information.
     fn odds(&self) -> f64 {
-        let generations = self.informative_generations as f64;
-        if !(generations > 0.0 && self.odds_information > 0.0) {
-            return 1.0;
-        }
-        let log_odds = self.odds_score / (self.odds_information * (1.0 + 1.0 / generations));
-        let odds = log_odds.exp();
+        let odds = self.log_odds().exp();
         if odds.is_finite() && odds > 0.0 { odds } else { 1.0 }
     }
 
-    /// E[K | least ≤ K ≤ most] for K ~ Poisson(mean): the terms from the
-    /// largest one outward until they are below binary64 precision of it.
-    /// Where the law has no mass on the support, its least element: the
-    /// fewest removals the observation allows.
-    fn conditional_mean(mean: f64, least: i64, most: i64) -> f64 {
+    /// For K ~ Poisson(mean) on least ≤ K ≤ most: ln P(least ≤ K ≤ most),
+    /// E[K | ·] and Var(K | ·), by the terms from the largest one outward
+    /// until they are below binary64 precision of it. None where the law
+    /// has no mass on the support.
+    fn conditional(mean: f64, least: i64, most: i64) -> Option<(f64, f64, f64)> {
         let (least, most) = (least.max(0), most.max(least.max(0)));
-        if !(mean.is_finite() && mean > 0.0) || least == most {
-            return least as f64;
+        if !(mean.is_finite() && mean > 0.0) {
+            return (least == 0).then_some((0.0, 0.0, 0.0));
         }
         let mode = (mean.floor() as i64).clamp(least, most);
-        let (mut mass, mut first) = (1.0, mode as f64);
+        let (mut mass, mut first, mut second) = (1.0, mode as f64, (mode as f64) * (mode as f64));
         let mut term = 1.0;
         let mut k = mode;
         while k < most {
@@ -591,6 +638,7 @@ impl QueueRemovalCalibration {
             if term <= f64::EPSILON { break; }
             mass += term;
             first += term * k as f64;
+            second += term * (k as f64) * (k as f64);
         }
         term = 1.0;
         k = mode;
@@ -600,13 +648,21 @@ impl QueueRemovalCalibration {
             if term <= f64::EPSILON { break; }
             mass += term;
             first += term * k as f64;
+            second += term * (k as f64) * (k as f64);
         }
-        first / mass
+        // ln P(K = mode) = mode·ln(mean) − mean − ln(mode!).
+        let log_mode = mode as f64 * mean.ln() - mean - (2..=mode).map(|j| (j as f64).ln()).sum::<f64>();
+        let expected = first / mass;
+        let log_mass = log_mode + mass.ln();
+        log_mass.is_finite().then_some((log_mass, expected, (second / mass - expected * expected).max(0.0)))
     }
 
-    /// Mature one label: K removed ahead within [least, most], its belief's
-    /// expected removals ahead `removals`.
-    fn close(&mut self, reached: bool, least: i64, most: i64, removals: &mm_core::control::execution::AheadRemovals) {
+    /// Mature one label at `now_ns`, once: K removed ahead within
+    /// [least, most], its belief's expected removals ahead `removals`.
+    fn close(
+        &mut self, now_ns: u64, reached: bool, least: i64, most: i64,
+        removals: &mm_core::control::execution::AheadRemovals,
+    ) {
         let (mean, slope, offset) = (removals.expected_lots, removals.slope_lots, removals.slope_log_odds_lots);
         if ![mean, slope, offset].iter().all(|value| value.is_finite()) {
             return;
@@ -621,21 +677,52 @@ impl QueueRemovalCalibration {
         if !(mean > 0.0 && slope > 0.0) {
             return;
         }
-        let now = (mean + slope * self.odds().ln() - offset).max(0.0);
-        let removed = Self::conditional_mean(now, least, most);
-        let response = removed - mean + offset;
-        let (score, information) = (self.odds_score + slope * response / mean, self.odds_information + slope * slope / mean);
-        if score.is_finite() && information.is_finite() {
-            self.informative_generations = self.informative_generations.saturating_add(1);
-            self.odds_score = score;
-            self.odds_information = information;
+        let (prior, log_odds) = (self.prior(), self.log_odds());
+        let now = (mean + slope * log_odds - offset).max(0.0);
+        let base = (mean - offset).max(0.0);
+        let corrected = Self::conditional(now, least, most);
+        match corrected.zip(Self::conditional(base, least, most)) {
+            Some((corrected, base)) => {
+                self.forward_labels = self.forward_labels.saturating_add(1);
+                self.forward_log_likelihood_corrected += corrected.0;
+                self.forward_log_likelihood_base += base.0;
+            }
+            None => self.forward_outside_support = self.forward_outside_support.saturating_add(1),
+        }
+        // Outside the law's support: the fewest removals the label allows.
+        let (removed, variance) = corrected.map_or((least.max(0) as f64, 0.0), |(_, expected, variance)| (expected, variance));
+        let fisher = slope * slope / mean;
+        let observed = fisher * (1.0 - variance / mean).clamp(0.0, 1.0);
+        let vector = log_odds * observed + slope * (removed - now) / mean;
+        if !(observed.is_finite() && vector.is_finite()) {
+            return;
+        }
+        self.informative_generations = self.informative_generations.saturating_add(1);
+        self.odds_score += vector;
+        self.odds_information += observed;
+        self.information.consume(now_ns, prior, slope * (removed - now) / mean, fisher, observed, vector);
+    }
+
+    fn status(&self) -> QueueRemovalStatus {
+        QueueRemovalStatus {
+            ahead_odds: self.odds(),
+            open_generations: self.open.len(),
+            reached_generations: self.reached_generations,
+            unreached_generations: self.unreached_generations,
+            informative_generations: self.informative_generations,
+            interrupted_generations: self.interrupted_generations,
+            information: self.information.published(self.prior()),
+            forward_labels: self.forward_labels,
+            forward_log_likelihood_base: self.forward_log_likelihood_base,
+            forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
+            forward_outside_support: self.forward_outside_support,
         }
     }
 
     /// The label of a reached generation once the print that carried its
     /// first fill is known: `before_lots` printed before that print, the
     /// print's `print_lots`.
-    fn close_reached(&mut self, label: &ReachedLabel, before_lots: i64, print_lots: Option<i64>) {
+    fn close_reached(&mut self, now_ns: u64, label: &ReachedLabel, before_lots: i64, print_lots: Option<i64>) {
         // Without that print's other lots the queue ahead took V₀ lots.
         let most = label.ahead_at_rest_lots - before_lots;
         let (least, most) = match print_lots {
@@ -647,7 +734,7 @@ impl QueueRemovalCalibration {
             // The print never arrived: the queue ahead it took is unknown.
             None => (0, most),
         };
-        self.close(true, least, most, &label.ahead_removals);
+        self.close(now_ns, true, least, most, &label.ahead_removals);
     }
 
     fn observe(&mut self, before: &State, event: &Event, after: &State) {
@@ -657,9 +744,11 @@ impl QueueRemovalCalibration {
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
         {
             // Prints may be missing: the open generations are not evidence.
+            self.interrupted_generations = self.interrupted_generations.saturating_add(self.open.len() as u64);
             self.open.clear();
             return;
         }
+        let now_ns = after.clock_ns;
         let units = *after.config.contract.units();
         if units.lot <= 0 {
             self.open.clear();
@@ -692,7 +781,7 @@ impl QueueRemovalCalibration {
                         if passed {
                             let track = self.open.swap_remove(index);
                             if let Some(label) = &track.reached {
-                                self.close_reached(label, track.printed_lots, None);
+                                self.close_reached(now_ns, label, track.printed_lots, None);
                             }
                             continue;
                         }
@@ -706,7 +795,7 @@ impl QueueRemovalCalibration {
                         if carries_fill {
                             let track = self.open.swap_remove(index);
                             if let Some(label) = &track.reached {
-                                self.close_reached(label, track.printed_lots, Some(lots));
+                                self.close_reached(now_ns, label, track.printed_lots, Some(lots));
                             }
                             continue;
                         }
@@ -742,7 +831,7 @@ impl QueueRemovalCalibration {
                         // The print that carried the fill is already counted.
                         Some((_, lots)) => {
                             let track = self.open.swap_remove(index);
-                            self.close_reached(&label, track.printed_lots - lots, Some(lots));
+                            self.close_reached(now_ns, &label, track.printed_lots - lots, Some(lots));
                         }
                         None => self.open[index].reached = Some(label),
                     }
@@ -766,14 +855,14 @@ impl QueueRemovalCalibration {
             }
             let track = self.open.swap_remove(index);
             match &track.reached {
-                Some(label) => self.close_reached(label, track.printed_lots, None),
+                Some(label) => self.close_reached(now_ns, label, track.printed_lots, None),
                 None => {
                     if let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref())
                         .filter(|queue| !queue.reached)
                     {
                         // At least one lot was still ahead when it ended.
                         let removals = queue.ahead_removals;
-                        self.close(false, 0, queue.ahead_at_rest_lots.round() as i64 - track.printed_lots - 1, &removals);
+                        self.close(now_ns, false, 0, queue.ahead_at_rest_lots.round() as i64 - track.printed_lots - 1, &removals);
                     }
                 }
             }
@@ -802,125 +891,18 @@ impl QueueRemovalCalibration {
     }
 }
 
-const MAX_FILL_OUTCOMES: usize = 20_000;
-
 /// See `ExecutionStatistics::law_inputs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExecutionInputs {
     outcomes: CommandOutcomes,
     /// The matured labels of the queue removal odds: reached and unreached
-    /// generations, the informative ones, and the bits of Σ s·y/μ and Σ s²/μ
+    /// generations, the informative ones, and the bits of Σ h_obs and Σ J
     /// (`QueueRemovalCalibration`).
     queue_removal: (u64, u64, u64, u64, u64),
-    confirmations: [u64; 3],
-}
-
-fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
-    while samples.len() >= MAX_FILL_OUTCOMES {
-        samples.pop_front();
-    }
-    samples.push_back(sample);
-}
-
-/// Each operation's confirmation-time law: the empirical CDF over every
-/// attempted decision command of the answered times (rejected, abandoned or
-/// untimed attempts count as never answered), published on its sampling
-/// resolution (`ConfirmationLatencyLaw`): with n attempts, the answered
-/// times at the CDF levels i/⌈√n⌉ and the last one, about √n points, with
-/// the largest share of attempts answered strictly between two retained
-/// times as the law's published discretization.
-fn confirmation_latency_law(
-    samples: &[VecDeque<(Option<f64>, bool)>; 3],
-) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
-    use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
-    let cdf_points = |answered: &mut Vec<f64>, total: usize| -> (Vec<ConfirmationLatencyPoint>, f64) {
-        if total == 0 || answered.is_empty() {
-            return (Vec::new(), 0.0);
-        }
-        answered.sort_by(f64::total_cmp);
-        let levels = (total as f64).sqrt().ceil() as usize;
-        // The ranks (1-based, among all attempts) at the levels i/levels that
-        // an answered time reaches, and the last answered rank.
-        let mut ranks: Vec<usize> = (1..=levels).map(|level| (level * total).div_ceil(levels))
-            .filter(|&rank| rank <= answered.len()).collect();
-        ranks.push(answered.len());
-        let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(ranks.len());
-        for rank in ranks {
-            let seconds = answered[rank - 1];
-            if points.last().is_some_and(|last| last.seconds >= seconds) {
-                continue;
-            }
-            // Every attempt answered at or before it (ties included).
-            let within = answered.partition_point(|&sample| sample <= seconds);
-            points.push(ConfirmationLatencyPoint { seconds, point: within as f64 / total as f64 });
-        }
-        // The published law holds each retained value to the next time: it
-        // misses the answers strictly between them (and before the first).
-        let mut below = 0.0_f64;
-        let mut largest = 0.0_f64;
-        for point in &points {
-            let before = answered.partition_point(|&sample| sample < point.seconds) as f64 / total as f64;
-            largest = largest.max(before - below);
-            below = point.point;
-        }
-        (points, largest)
-    };
-    let timed = |seconds: &Option<f64>| seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
-    let mut law = ConfirmationLatencyLaw::default();
-    let amends = &samples[2];
-    let mut terminated: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
-        .filter_map(|(seconds, _)| timed(seconds)).collect();
-    (law.amend_terminated, law.discretization[3]) = cdf_points(&mut terminated, amends.len());
-    for (operation, observations) in samples.iter().enumerate() {
-        let mut confirmed: Vec<f64> = observations.iter().filter(|(_, terminated)| !*terminated)
-            .filter_map(|(seconds, _)| timed(seconds)).collect();
-        (law.operations[operation], law.discretization[operation]) = cdf_points(&mut confirmed, observations.len());
-    }
-    law.validate()?;
-    Ok(law)
-}
-
-fn execution_quantiles(samples: &VecDeque<f64>) -> Option<Interval> {
-    if samples.is_empty() {
-        return None;
-    }
-    let mut sorted: Vec<_> = samples.iter().copied().collect();
-    sorted.sort_by(f64::total_cmp);
-    let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
-    Some(Interval { lower: at(0.1), upper: at(0.9) })
-}
-
-#[derive(Default, Serialize, Deserialize, Clone)]
-struct CommandEffectObservations {
-    rejected: u64,
-    /// One timing observation per command, including later exchange-time evidence.
-    accepted_by_command: BTreeMap<u64, Option<[u64; 2]>>,
-    terminated_by_command: BTreeMap<u64, Option<[u64; 2]>>,
-}
-
-impl CommandEffectObservations {
-    fn consume(&mut self, status: &str, record: &serde_json::Value) {
-        if status == "Rejected" {
-            self.rejected = self.rejected.saturating_add(1);
-            return;
-        }
-        let samples = match record["receipt"]["outcome"].as_str() {
-            Some("accepted") => &mut self.accepted_by_command,
-            Some("amend_cancelled") => &mut self.terminated_by_command,
-            _ => return,
-        };
-        let Some(command_id) = record["command_id"].as_u64() else { return };
-        let bound = record["effect_delay_ns"][0].as_u64()
-            .zip(record["effect_delay_ns"][1].as_u64())
-            .filter(|&(lower, upper)| lower <= upper);
-        let sample = samples.entry(command_id).or_default();
-        if let Some((lower, upper)) = bound {
-            *sample = Some([lower, upper]);
-        }
-        while samples.len() > MAX_FILL_OUTCOMES {
-            samples.pop_first();
-        }
-    }
+    /// The command law's samples (`CommandCalibration::inputs`).
+    commands: [u64; 5],
+    /// Matured blocks of the fill price residual, per side.
+    residual: [u64; 2],
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -930,39 +912,19 @@ struct ExecutionStatistics {
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
     unresolved_attempts: u64,
-    timed_post_confirmations: VecDeque<f64>,
-    timed_cancel_confirmations: VecDeque<f64>,
-    timed_amend_confirmations: VecDeque<f64>,
-    /// Post, Cancel, Amend decision commands in attempt order: the seconds
-    /// from the decision cut to the received answer of a confirmed command
-    /// (accepted, or an amendment the venue terminated), None for one
-    /// rejected, abandoned or untimed; and whether the venue terminated the
-    /// order instead (amend_cancelled). Samples from before termination times
-    /// were kept hold None for a termination: it counts as unanswered.
-    #[serde(default)]
-    decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
-    /// Samples ever added to `decision_confirmations` in this run, per
-    /// operation. The window slides at its capacity, so its length does not
-    /// identify its content; this count does (`law_inputs`).
-    #[serde(skip)]
-    decision_confirmation_samples: [u64; 3],
-    confirmations_without_acquisition_time: u64,
-    /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
-    command_races: [CommandEffectObservations; 3],
+    /// Matured decision commands as competing risks, and the outcome shares.
+    commands: private_calibration::CommandCalibration,
+    /// Frozen decision forecasts, their immature labels and the forward
+    /// comparison of matured ones.
+    labels: private_calibration::DecisionLabels,
+    /// The latest frozen winner valued again under each newly installed
+    /// model (the update's effect on the same input).
+    revaluations: private_calibration::Revaluations,
     fills: u64,
     partial_fills: u64,
     cancels: u64,
     exposure_seconds: f64,
     tracked_orders: u64,
-    #[serde(default)]
-    markout_window: MarkoutWindow,
-    markouts: [MarkoutStatistics; mm_core::learning::MARKOUT_HORIZONS_S.len()],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bbo_markouts: Option<[BboMarkoutStatistics; mm_core::learning::BBO_MARKOUT_HORIZONS_MS.len()]>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    markouts_awaiting_fee: BTreeMap<u64, Vec<(MarkoutSeries, f64)>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    markout_fee_capacity_omissions: Option<u64>,
     /// Private calibration of the removal allocation ahead of own orders.
     queue_removal: QueueRemovalCalibration,
     /// Commands sent and unanswered when the process that timed them
@@ -991,10 +953,11 @@ pub struct CommandOutcomes {
     /// Sent Posts the venue accepted or rejected, and the rejected ones.
     pub posts: u64,
     pub post_rejections: u64,
-    /// Sent amendments the venue answered, and those it answered by
-    /// terminating the order.
+    /// Sent amendments the venue answered, those it answered by
+    /// terminating the order and those it rejected.
     pub amends: u64,
     pub amend_terminations: u64,
+    pub amend_rejections: u64,
 }
 
 impl CommandOutcomes {
@@ -1041,6 +1004,7 @@ impl CommandOutcomes {
                     outcomes.amends += 1;
                     outcomes.amend_terminations += u64::from(answered && intent.receipt.as_ref()
                         .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled));
+                    outcomes.amend_rejections += u64::from(!answered);
                 }
                 _ => {}
             }
@@ -1081,199 +1045,7 @@ pub struct CommandReconciliation {
     pub queue_generations: u64,
 }
 
-/// Diagnostic projection of existing schedule outcomes. The ledger supplies
-/// quantity, side and fees at report time, including authoritative late fees.
-#[derive(Default, Serialize, Deserialize, Clone)]
-struct MarkoutWindow {
-    started_ns: Option<u64>,
-    evicted_fill_through_ns: Option<u64>,
-    rows: VecDeque<WindowMarkout>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct WindowMarkout {
-    trade_id: u64,
-    fill_upper_ns: u64,
-    horizon_ms: u64,
-    official: bool,
-    price: Option<f64>,
-    displayed_exit: Option<f64>,
-    reason: Option<String>,
-}
-
-#[derive(Default, Serialize)]
-struct WindowMarkoutSummary {
-    observed: u64,
-    unavailable: u64,
-    fee_observed: u64,
-    gross_bps_sum: f64,
-    after_fill_fee_bps_sum: f64,
-    signed_quantity_price_delta_atoms_sum: f64,
-    missing_reasons: BTreeMap<String, u64>,
-}
-
-impl MarkoutWindow {
-    fn observe(&mut self, record: &serde_json::Value) {
-        let Some(trade_id) = record["trade_id"].as_u64() else { return };
-        let Some(fill_upper_ns) = record["fill_time_upper_ns"].as_u64().or(record["filled_ns"].as_u64()) else { return };
-        let Some(horizon_ms) = record["horizon_ms"].as_u64() else { return };
-        let official = record["reference"] == "official";
-        if self.rows.len() >= MAX_FILL_OUTCOMES && let Some(row) = self.rows.pop_front() {
-            self.evicted_fill_through_ns = Some(self.evicted_fill_through_ns.unwrap_or(0).max(row.fill_upper_ns));
-        }
-        self.rows.push_back(WindowMarkout {
-            trade_id, fill_upper_ns, horizon_ms, official,
-            price: record[if official { "mark_price_atoms" } else { "mid_price_atoms" }].as_f64(),
-            displayed_exit: record["exit_bbo_price_atoms"].as_f64(),
-            reason: record["reason"].as_str().map(str::to_owned),
-        });
-    }
-
-    fn summary(&self, state: &State, window: &CompletedWindow) -> BTreeMap<String, WindowMarkoutSummary> {
-        let mut result = BTreeMap::new();
-        for row in self.rows.iter().filter(|r| window.start_ns < r.fill_upper_ns && r.fill_upper_ns <= window.end_ns) {
-            let trade = state.ledger.recorded_trade(row.trade_id);
-            let side = match trade.as_deref().map(|t| t.side) { Some(1) => "buy", Some(-1) => "sell", _ => "unknown" };
-            let observations = [(if row.official { "official" } else { "mid" }, row.price),
-                ("displayed_exit", row.displayed_exit)];
-            for &(reference, price) in &observations[..if row.official { 1 } else { 2 }] {
-                let group = result.entry(format!("{side}/{reference}/{}ms", row.horizon_ms))
-                    .or_insert_with(WindowMarkoutSummary::default);
-                let Some((trade, price)) = trade.as_deref().filter(|t| t.price > 0 && matches!(t.side,-1|1)).zip(price) else {
-                    group.unavailable += 1;
-                    *group.missing_reasons.entry(row.reason.as_deref().unwrap_or("missing_price_or_trade").to_owned()).or_default() += 1;
-                    continue;
-                };
-                let delta = trade.side as f64 * (price - trade.price as f64);
-                let gross = 1e4 * delta / trade.price as f64;
-                group.observed += 1;
-                group.signed_quantity_price_delta_atoms_sum += trade.quantity as f64 * delta;
-                group.gross_bps_sum += gross;
-                if let Some(fee) = markout_fee_bps(&state.config.contract, trade) {
-                    group.fee_observed += 1;
-                    group.after_fill_fee_bps_sum += gross - fee;
-                }
-            }
-        }
-        result
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-enum MarkoutSeries {
-    Official(usize),
-    Mid(usize),
-    DisplayedExit(usize),
-}
-
-#[derive(Default, Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct MarkoutStatistics {
-    mature: u64,
-    unavailable: u64,
-    signed_price_delta_atoms: i128,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    official_bps: Option<MarkoutBps>,
-}
-
-#[derive(Default, Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct BboMarkoutStatistics {
-    mid_bps: MarkoutBps,
-    displayed_exit_bps: MarkoutBps,
-}
-
-#[derive(Default, Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct MarkoutBps {
-    observed: u64,
-    unavailable: u64,
-    gross_bps_sum: f64,
-    fee_observed: u64,
-    after_fill_fee_bps_sum: f64,
-}
-
-impl MarkoutBps {
-    fn observe(&mut self, price: Option<f64>, record: &serde_json::Value) -> Option<f64> {
-        let observation = price.zip(record["fill_price"].as_i64())
-            .zip(record["side"].as_i64())
-            .filter(|&((_, fill), side)| fill > 0 && matches!(side, -1 | 1));
-        let Some(((price, fill), side)) = observation else {
-            self.unavailable = self.unavailable.saturating_add(1);
-            return None;
-        };
-        let gross_bps = 1e4 * side as f64 * (price - fill as f64) / fill as f64;
-        self.observed = self.observed.saturating_add(1);
-        self.gross_bps_sum += gross_bps;
-        Some(gross_bps)
-    }
-
-    fn book_fee(&mut self, gross_bps: f64, fee_bps: f64) {
-        self.fee_observed = self.fee_observed.saturating_add(1);
-        self.after_fill_fee_bps_sum += gross_bps - fee_bps;
-    }
-}
-
-fn markout_fee_bps(contract: &mm_core::contracts::Contract, trade: &mm_core::ledger::Trade) -> Option<f64> {
-    let fee = trade.fee?;
-    let notional = contract.notional(trade.price, trade.quantity).ok()?;
-    let residual_scale = 10_f64.powi(i32::from(contract.money_decimals) - i32::from(mm_core::RESIDUAL_DECIMALS));
-    Some(1e4 * (fee as f64 + trade.fee_residual as f64 * residual_scale) / notional as f64)
-}
-
 impl ExecutionStatistics {
-    fn markout_series(&mut self, series: MarkoutSeries) -> Option<&mut MarkoutBps> {
-        match series {
-            MarkoutSeries::Official(i) => Some(self.markouts.get_mut(i)?.official_bps.get_or_insert_with(Default::default)),
-            MarkoutSeries::Mid(i) => Some(&mut self.bbo_markouts.get_or_insert_with(Default::default).get_mut(i)?.mid_bps),
-            MarkoutSeries::DisplayedExit(i) => Some(&mut self.bbo_markouts.get_or_insert_with(Default::default).get_mut(i)?.displayed_exit_bps),
-        }
-    }
-
-    fn observe_markout(
-        &mut self, series: MarkoutSeries, price: Option<f64>, record: &serde_json::Value, state: &State,
-    ) {
-        let Some(gross_bps) = self.markout_series(series).and_then(|stats| stats.observe(price, record)) else {
-            return;
-        };
-        let Some(trade) = record["trade_id"].as_u64().and_then(|id| state.ledger.recorded_trade(id)) else {
-            return;
-        };
-        if let Some(fee_bps) = markout_fee_bps(&state.config.contract, &trade) {
-            if let Some(stats) = self.markout_series(series) {
-                stats.book_fee(gross_bps, fee_bps);
-            }
-        } else if trade.fee.is_none() {
-            if self.markouts_awaiting_fee.len() >= mm_core::learning::MAX_PENDING_MARKOUTS
-                && !self.markouts_awaiting_fee.contains_key(&trade.id)
-            {
-                let omitted = self.markout_fee_capacity_omissions.get_or_insert(0);
-                *omitted = omitted.saturating_add(1);
-            } else {
-                self.markouts_awaiting_fee.entry(trade.id).or_default().push((series, gross_bps));
-            }
-        }
-    }
-
-    fn settle_markout_fees(&mut self, before: &State, after: &State) {
-        if self.markouts_awaiting_fee.is_empty() {
-            return;
-        }
-        for (previous, trade) in before.ledger.trade_changes(&after.ledger) {
-            if previous.is_none_or(|old| old.fee.is_some()) || trade.fee.is_none() {
-                continue;
-            }
-            let Some(fee_bps) = markout_fee_bps(&after.config.contract, trade) else { continue };
-            if let Some(samples) = self.markouts_awaiting_fee.remove(&trade.id) {
-                for (series, gross_bps) in samples {
-                    if let Some(stats) = self.markout_series(series) {
-                        stats.book_fee(gross_bps, fee_bps);
-                    }
-                }
-            }
-        }
-    }
-
     /// The process that sent the open commands stopped, or the records up
     /// to `state` were not observed. A command sent and unanswered at
     /// `state` was timed by the interrupted process: its answer, whenever it
@@ -1307,10 +1079,15 @@ impl ExecutionStatistics {
             post_rejections: moved(now.post_rejections, held.post_rejections, retained.post_rejections),
             amends: moved(now.amends, held.amends, retained.amends),
             amend_terminations: moved(now.amend_terminations, held.amend_terminations, retained.amend_terminations),
+            amend_rejections: moved(now.amend_rejections, held.amend_rejections, retained.amend_rejections),
         };
+        // The outcomes the retained commands hold beyond those the outcome
+        // shares have consumed are matured labels without a record of
+        // their own: they enter once, here, undated.
+        self.commands.reconcile(&self.outcomes);
     }
 
-    fn consume(&mut self, record: &serde_json::Value, state: &State) {
+    fn consume(&mut self, record: &serde_json::Value) {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
@@ -1329,11 +1106,13 @@ impl ExecutionStatistics {
                     if action.get("Post").is_some() {
                         outcomes.posts = outcomes.posts.saturating_add(1);
                         outcomes.post_rejections = outcomes.post_rejections.saturating_add(u64::from(rejected));
+                        self.commands.post_answered(clock_ns, rejected);
                     } else if action.get("Amend").is_some() {
                         outcomes.amends = outcomes.amends.saturating_add(1);
-                        if !rejected && record["receipt"]["outcome"].as_str() == Some("amend_cancelled") {
-                            outcomes.amend_terminations = outcomes.amend_terminations.saturating_add(1);
-                        }
+                        let terminated = !rejected && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
+                        outcomes.amend_terminations = outcomes.amend_terminations.saturating_add(u64::from(terminated));
+                        outcomes.amend_rejections = outcomes.amend_rejections.saturating_add(u64::from(rejected));
+                        self.commands.amend_answered(clock_ns, terminated, rejected);
                     }
                 }
                 if record["command_id"].as_u64().is_some_and(|id| self.interrupted_commands.contains(&id)) {
@@ -1342,64 +1121,21 @@ impl ExecutionStatistics {
                     }
                     return;
                 }
-                if (status == "Confirmed" || (!timing_revision && status == "Rejected"))
-                    && record["attempted_ns"].as_u64().is_some()
-                {
+                // A matured decision command: one sample of its operation's
+                // competing-risk law, revised when the venue's own effect
+                // time arrives later.
+                if matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
                     let action = &record["resolved_command"]["action"];
                     if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
                         .position(|name| action.get(*name).is_some())
                     {
-                        self.command_races[operation].consume(status, record);
+                        self.commands.consume(operation, record, timing_revision);
                     }
                 }
                 if timing_revision {
                     return;
                 }
-                if matches!(status, "Confirmed" | "Rejected" | "Abandoned")
-                    && record["attempted_ns"].as_u64().is_some()
-                    && let Some(decided) = record["certificate"]["checked_ns"].as_u64()
-                {
-                    let action = &record["resolved_command"]["action"];
-                    if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
-                        .position(|name| action.get(*name).is_some())
-                    {
-                        let terminated = status == "Confirmed"
-                            && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                        let seconds = (status == "Confirmed").then(|| record["confirmation_receive_ns"].as_u64()
-                            .and_then(|received| received.checked_sub(decided))
-                            .map(|elapsed| elapsed as f64 / 1e9)).flatten();
-                        let samples = &mut self.decision_confirmations[operation];
-                        while samples.len() >= MAX_FILL_OUTCOMES {
-                            samples.pop_front();
-                        }
-                        samples.push_back((seconds, terminated));
-                        self.decision_confirmation_samples[operation] += 1;
-                    }
-                }
                 let id = record["command_id"].as_u64().unwrap_or(0);
-                if status == "Confirmed" && let Some(attempted) = record["attempted_ns"].as_u64() {
-                    let action = &record["resolved_command"]["action"];
-                    let amended_to_terminal = action.get("Amend").is_some()
-                        && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                    let samples = if action.get("Post").is_some() {
-                        Some(&mut self.timed_post_confirmations)
-                    } else if action.get("Cancel").is_some() {
-                        Some(&mut self.timed_cancel_confirmations)
-                    } else if action.get("Amend").is_some() && !amended_to_terminal {
-                        Some(&mut self.timed_amend_confirmations)
-                    } else {
-                        None
-                    };
-                    if let Some(samples) = samples {
-                        match record["confirmation_receive_ns"].as_u64()
-                            .and_then(|received| received.checked_sub(attempted))
-                        {
-                            Some(elapsed) => retain_execution_sample(samples, elapsed as f64 / 1e9),
-                            None => self.confirmations_without_acquisition_time =
-                                self.confirmations_without_acquisition_time.saturating_add(1),
-                        }
-                    }
-                }
                 if status == "Unknown" {
                     self.unresolved_attempts = self.unresolved_attempts.saturating_add(1);
                 }
@@ -1466,43 +1202,12 @@ impl ExecutionStatistics {
                     self.partial_fills = self.partial_fills.saturating_add(1);
                 }
             }
-            "markout" | "markout_unavailable" => {
-                self.markout_window.observe(record);
-                let horizon_ms = record["horizon_ms"].as_u64();
-                if record["reference"].as_str() == Some("bbo") {
-                    let Some(index) = mm_core::learning::BBO_MARKOUT_HORIZONS_MS.iter()
-                        .position(|&horizon| horizon_ms == Some(horizon))
-                    else { return };
-                    self.observe_markout(MarkoutSeries::Mid(index), record["mid_price_atoms"].as_f64(), record, state);
-                    self.observe_markout(
-                        MarkoutSeries::DisplayedExit(index), record["exit_bbo_price_atoms"].as_f64(), record, state,
-                    );
-                    return;
-                }
-                let Some(index) = mm_core::learning::MARKOUT_HORIZONS_S.iter()
-                    .position(|&horizon| horizon_ms == Some(horizon * 1_000))
-                else { return };
-                self.observe_markout(MarkoutSeries::Official(index), record["mark_price_atoms"].as_f64(), record, state);
-                let statistics = &mut self.markouts[index];
-                if let (Some(mark), Some(fill), Some(side)) = (
-                    record["mark_price_atoms"].as_i64(),
-                    record["fill_price"].as_i64(),
-                    record["side"].as_i64(),
-                ) {
-                    statistics.mature = statistics.mature.saturating_add(1);
-                    let delta = (i128::from(mark) - i128::from(fill)) * i128::from(side.signum());
-                    statistics.signed_price_delta_atoms =
-                        statistics.signed_price_delta_atoms.saturating_add(delta);
-                } else {
-                    statistics.unavailable = statistics.unavailable.saturating_add(1);
-                }
-            }
             _ => {}
         }
     }
     /// Identity of every own-order statistic `law` computes the command law
-    /// (rejection, amend termination, confirmation times) and the private
-    /// odds of the queue removal law from. While it is unchanged those parts of the law are
+    /// (rejection, amend termination, answer times), the private odds of the
+    /// queue removal law and the fill price residual from. While it is unchanged those parts of the law are
     /// unchanged. The touch laws read `MarketStatistics`, which moves with
     /// every ticker and is re-estimated at the public cadence. Counts `law`
     /// only reports as evidence (fills, cancels, exposure, tracked orders)
@@ -1515,7 +1220,8 @@ impl ExecutionStatistics {
                 self.queue_removal.informative_generations,
                 self.queue_removal.odds_score.to_bits(), self.queue_removal.odds_information.to_bits(),
             ),
-            confirmations: self.decision_confirmation_samples,
+            commands: self.commands.inputs(),
+            residual: self.labels.residual_inputs(),
         }
     }
 
@@ -1535,9 +1241,10 @@ impl ExecutionStatistics {
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
-                law.confirmation_latency.as_ref().is_some_and(|latency| !latency.operations[*operation].is_empty())
-                    && !self.decision_confirmations[*operation].iter().any(|(seconds, _)| seconds.is_some())
-            }).map(|(_, name)| format!("no timed {name} confirmation")))
+                law.confirmation_latency.as_ref().is_some_and(|latency| {
+                    self.commands.own_samples(*operation) < latency.basis[*operation].own_samples
+                })
+            }).map(|(_, name)| format!("fewer matured {name} commands than the law in force")))
     }
 
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
@@ -1556,6 +1263,7 @@ impl ExecutionStatistics {
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
+                    information: self.queue_removal.information.published(self.queue_removal.prior()),
                 },
             }
         });
@@ -1565,7 +1273,8 @@ impl ExecutionStatistics {
         }
         Ok(ExecutionLaw {
             queue_removal,
-            confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
+            fill_price_residual: self.labels.fill_price_residual(),
+            confirmation_latency: Some(self.commands.law()?),
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
@@ -3478,9 +3187,6 @@ pub(super) struct LearnerState {
     execution: ExecutionStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
     continuation_refresh: Option<ContinuationRefresh>,
-    pending_markouts: Vec<mm_core::learning::PendingMarkout>,
-    #[serde(skip)]
-    markout_schedule: Option<mm_core::learning::MarkoutSchedule>,
     windows: OperatingWindows,
     inventory_exits: InventoryExitStatistics,
     funding_forecast_calibration: FundingForecastCalibration,
@@ -3535,7 +3241,7 @@ impl LearnerState {
     /// available to observe. Sufficient statistics of matured labels stay as
     /// they are; everything still open at `saved` is closed the way a restart
     /// closes it (final design §12: an interrupted exposure is truncated or
-    /// censored, never a zero): pending markouts become unavailable, open
+    /// censored, never a zero): immature decision labels are interrupted, open
     /// queue generations and the open inventory episode are censored, sent
     /// commands are interrupted, the open operating window is dropped.
     pub(super) fn resume_after_gap(
@@ -3548,30 +3254,29 @@ impl LearnerState {
         if cut.0 <= saved.0 {
             return Err("an unobserved span must end after the saved learning cut".into());
         }
-        let maximum_horizon_error_ns = config.public_learning.as_ref()
-            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
+        config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
         // The snapshot a pending refresh named may have been replaced unseen.
         self.continuation_refresh = None;
         self.rebind_terminal_disposal(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
-        let records = mm_core::learning::execution_increments(
-            state, &interruption, state, &mut self.pending_markouts, &mut self.markout_schedule,
-            maximum_horizon_error_ns,
-        );
+        let records = mm_core::learning::execution_increments(state, &interruption, state);
         for record in &records {
-            self.execution.consume(record, state);
+            self.execution.consume(record);
         }
         self.execution.queue_removal.observe(state, &interruption, state);
+        // Immature decision labels are interrupted, never zeros; matured
+        // sufficient statistics stay and nothing is consumed twice. A fee
+        // booked in the unobserved span was not seen arriving: the trades
+        // waiting for it are settled from the ledger when it next changes.
+        self.execution.labels.observe(cut.0, state, &interruption, state);
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
-        // either. A fee booked in that span was not seen arriving: the
-        // markouts waiting for it stay without their fee.
+        // either.
         for track in self.execution.tracks.values_mut() {
             track.resting_ns = None;
         }
-        self.execution.markouts_awaiting_fee.clear();
         self.statistics.observe(state, state, &interruption);
         self.inventory_exits.observe(state, state, &interruption);
         self.windows.interrupt();
@@ -3679,25 +3384,23 @@ impl LearnerState {
         event: &Event,
         after: &Arc<State>,
     ) -> Result<()> {
-        let maximum_horizon_error_ns = config.public_learning.as_ref()
-            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
+        config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
         let authorization = config.core.mandate.operating.as_ref();
         let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
         let previous = self.previous;
         self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
         let execution = &mut self.execution;
-        execution.markout_window.started_ns.get_or_insert(before.clock_ns);
-        let records = mm_core::learning::execution_increments(
-            before, event, after, &mut self.pending_markouts, &mut self.markout_schedule, maximum_horizon_error_ns,
-        );
+        let records = mm_core::learning::execution_increments(before, event, after);
         for record in &records {
-            execution.consume(record, after);
+            execution.consume(record);
         }
         execution.queue_removal.observe(before, event, after);
+        execution.labels.observe(sequence, before, event, after);
+        execution.commands.observe_channel(event);
+        execution.revaluations.observe(before, event, after);
         if matches!(event, Event::Restart) {
             execution.interrupt(after);
         }
-        execution.settle_markout_fees(before, after);
         if let Some(request) = self.continuation_refresh.as_mut() {
             let applies = if let Some(snapshot) = after.control.as_ref()
                 .filter(|value| value.covers_source(after.clock_ns) && !value.review_expired(after.clock_ns))
@@ -3932,21 +3635,14 @@ struct Status<'a> {
     wal_sequence: Option<u64>,
     execution_fills: u64,
     core_history_counts: Option<CoreHistoryCounts>,
-    pending_markouts: usize,
-    markout_trades_awaiting_fee: usize,
-    markout_fee_capacity_omissions: u64,
-    markout_horizons_s: &'a [u64],
-    markouts: &'a [MarkoutStatistics],
-    bbo_markout_horizons_ms: &'a [u64],
-    bbo_markouts: Option<&'a [BboMarkoutStatistics]>,
-    execution_latency_samples: usize,
-    cancel_confirmation_samples: usize,
-    amend_confirmation_samples: usize,
-    post_confirmation_quantiles_seconds: Option<Interval>,
-    cancel_confirmation_quantiles_seconds: Option<Interval>,
-    amend_confirmation_quantiles_seconds: Option<Interval>,
-    confirmations_without_acquisition_time: u64,
-    command_effect_counts: [[u64; 5]; 3],
+    /// The private execution calibration (final design §12, #409 M4):
+    /// matured command samples, the frozen decision forecasts' labels with
+    /// the base and corrected forward errors on the same matured samples,
+    /// and the queue removal odds.
+    command_calibration: private_calibration::CommandCalibrationStatus,
+    decision_labels: private_calibration::DecisionLabelStatus<'a>,
+    revaluations: &'a private_calibration::Revaluations,
+    queue_removal_calibration: QueueRemovalStatus,
     amendments_terminated: u64,
     unresolved_attempts: u64,
     interrupted_command_outcomes: u64,
@@ -3954,9 +3650,6 @@ struct Status<'a> {
     /// commands the Core state retains, by this solver.
     command_reconciliation: Option<&'a CommandReconciliation>,
     windows_completed: usize,
-    markout_window_started_ns: Option<u64>,
-    markout_evicted_fill_through_ns: Option<u64>,
-    retained_window_markouts: Option<BTreeMap<String, WindowMarkoutSummary>>,
     latest_completed_window: Option<&'a CompletedWindow>,
     operating_profit_rate_target: Option<f64>,
     constraints: Option<&'a OperatingConstraints>,
@@ -4105,8 +3798,7 @@ impl ControlSolver {
         {
             let held = current.execution.outcomes;
             let (retained, commands) = CommandOutcomes::recount(state);
-            let timed = |operation: usize| current.execution.decision_confirmations[operation].iter()
-                .filter(|(seconds, _)| seconds.is_some()).count() as u64;
+            let timed = |operation: usize| current.execution.commands.timed(operation);
             let reconciliation = CommandReconciliation {
                 through: *sequence,
                 held,
@@ -4317,9 +4009,11 @@ impl ControlSolver {
                     // Every touch law is an anytime enclosure (its threshold
                     // spends the coverage over all counts at once), so an
                     // earlier law stays a valid enclosure and a refreshed one
-                    // only tightens it. The command law (rejection, timing)
-                    // and the private odds of the queue removal law change
-                    // only with own orders and are taken at once;
+                    // only tightens it. The private calibration (the command
+                    // law, the odds of the queue removal law, the fill
+                    // price residual) changes only when an own label matures
+                    // and is taken at once (final design §12: the update
+                    // reaches the next valuation, not only a report);
                     // the touch laws, which move with every ticker, are
                     // re-estimated at the public publication cadence of
                     // `public_learner::cadence_due` in touch shifts.
@@ -4876,40 +4570,15 @@ impl ControlSolver {
                     booked_cash_events: state.ledger.cash_event_count(),
                     missing_fees: state.ledger.missing_fees(),
                 }),
-                pending_markouts: current.pending_markouts.len(),
-                markout_trades_awaiting_fee: current.execution.markouts_awaiting_fee.len(),
-                markout_fee_capacity_omissions: current.execution.markout_fee_capacity_omissions.unwrap_or(0),
-                markout_horizons_s: &mm_core::learning::MARKOUT_HORIZONS_S,
-                markouts: &current.execution.markouts,
-                bbo_markout_horizons_ms: &mm_core::learning::BBO_MARKOUT_HORIZONS_MS,
-                bbo_markouts: current.execution.bbo_markouts.as_ref().map(|stats| stats.as_slice()),
-                execution_latency_samples: current.execution.timed_post_confirmations.len(),
-                cancel_confirmation_samples: current.execution.timed_cancel_confirmations.len(),
-                amend_confirmation_samples: current.execution.timed_amend_confirmations.len(),
-                post_confirmation_quantiles_seconds: execution_quantiles(&current.execution.timed_post_confirmations),
-                cancel_confirmation_quantiles_seconds: execution_quantiles(&current.execution.timed_cancel_confirmations),
-                amend_confirmation_quantiles_seconds: execution_quantiles(&current.execution.timed_amend_confirmations),
-                confirmations_without_acquisition_time: current.execution.confirmations_without_acquisition_time,
-                command_effect_counts: std::array::from_fn(|operation| {
-                    let effects = &current.execution.command_races[operation];
-                    [
-                        effects.accepted_by_command.values().flatten().count() as u64,
-                        effects.terminated_by_command.values().flatten().count() as u64,
-                        effects.accepted_by_command.values().filter(|value| value.is_none()).count() as u64,
-                        effects.terminated_by_command.values().filter(|value| value.is_none()).count() as u64,
-                        effects.rejected,
-                    ]
-                }),
+                command_calibration: current.execution.commands.status(),
+                decision_labels: current.execution.labels.status(),
+                revaluations: &current.execution.revaluations,
+                queue_removal_calibration: current.execution.queue_removal.status(),
                 amendments_terminated: current.execution.outcomes.amend_terminations,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 interrupted_command_outcomes: current.execution.interrupted_command_outcomes,
                 command_reconciliation: command_reconciliation.as_ref(),
                 windows_completed: current.windows.completed.len(),
-                markout_window_started_ns: current.execution.markout_window.started_ns,
-                markout_evicted_fill_through_ns: current.execution.markout_window.evicted_fill_through_ns,
-                retained_window_markouts: current.windows.completed.last().zip(current.position.as_ref())
-                    .filter(|(w, _)| current.execution.markout_window.started_ns.is_some_and(|at| at <= w.start_ns))
-                    .map(|(w, (_, _, state))| current.execution.markout_window.summary(state, w)),
                 latest_completed_window: current.windows.completed.last(),
                 operating_profit_rate_target: authorization.map(|scope| scope.minimum_profit_rate),
                 constraints: current.constraints.as_ref(),

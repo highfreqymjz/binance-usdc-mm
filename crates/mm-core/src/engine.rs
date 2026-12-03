@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 170;
+pub const STATE_VERSION: u32 = 171;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -4479,6 +4479,7 @@ impl State {
                     }
                     Ok(())
                 },
+                None,
             )?;
             (decision, working_cut)
         };
@@ -4532,6 +4533,37 @@ impl State {
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
+    /// Value again, at this state's cut, the baseline (Keep or Wait) and
+    /// the one action `record` chose there, under `model` and `control`
+    /// (#409 M4, final design §12 and §17 "自身反馈"): the same live
+    /// valuation the decision ran (`select::optimize_live_quotes`) with the
+    /// model and publication replaced, at the decision's own clock and
+    /// review deadline. This state must be the one the decision was made
+    /// on. Returns [Q(baseline), Q(chosen action)] in money. Nothing is
+    /// sent and nothing is recorded.
+    pub fn revalue_decision(
+        &self, record: &DecisionRecord, model: &Model, control: &ControlSnapshot,
+        check_solver_resources: fn(usize) -> Result<()>,
+    ) -> Result<[f64; 2]> {
+        let crate::control::select::Choice::Candidate(index) = record.decision.choice else {
+            return Err("only a decision that chose an action is revalued".into());
+        };
+        let kind = &record.decision.evaluated.get(index).ok_or("decision lacks its chosen candidate")?.candidate.kind;
+        let now_ns = record.decision.now_ns;
+        self.check_model_contract(model)?;
+        let market = self.market.as_ref().ok_or("no market state")?;
+        let account = self.control_account_cut(now_ns)?;
+        let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        let decision = crate::control::select::optimize_live_quotes(
+            &inputs, model, control, record.decision.review_ns, std::time::Instant::now(), check_solver_resources,
+            |_, _| Err("a revaluation sends nothing".into()), Some(kind),
+        )?;
+        if let crate::control::select::Choice::Unknown(reason) = &decision.choice {
+            return Err(reason.clone());
+        }
+        decision.revaluation.ok_or_else(|| "the revaluation did not reach the live valuation".into())
+    }
+
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
         control.active_valid_until_ns().min(model.expires_ns)
             .min(funding_limit_ns.saturating_sub(1))

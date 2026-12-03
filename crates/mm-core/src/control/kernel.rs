@@ -3922,13 +3922,13 @@ impl QueueServiceLaw {
     }
 }
 
-/// The point rejection share of a new Post (#407 K2): rejections over the
-/// durable own attempts. None before the first attempt: the design gives no
-/// public prior for it (§229: no p0 from a support midpoint).
+/// The point rejection share of a new Post (#407 K2, #409 M4): the
+/// calibrated share the Learner published from the matured own Posts
+/// (`CommandLawBasis::rejection_share`). None before the first answered
+/// Post: the design gives no public prior for it (§12: no p0 from a
+/// support midpoint).
 pub(super) fn point_post_rejection(execution: &ExecutionLaw) -> Option<f64> {
-    let evidence = &execution.evidence;
-    (evidence.attempts > 0 && evidence.rejections <= evidence.attempts)
-        .then(|| evidence.rejections as f64 / evidence.attempts as f64)
+    execution.confirmation_latency.as_ref()?.basis[0].rejection_share.filter(|point| (0.0..=1.0).contains(point))
 }
 
 /// Point margin money of the gross lots at the cut: the same margin as

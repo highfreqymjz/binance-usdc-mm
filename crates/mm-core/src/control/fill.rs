@@ -6,7 +6,7 @@
 //! in-flight continuation all read the command node from here, so a command
 //! has one law in every valuation.
 use super::interval::Interval;
-use super::model::{CommandOperation, ConfirmationLatencyLaw, ExecutionLaw};
+use super::model::{CommandOperation, ConfirmationLatencyLaw, ConfirmationLatencyPoint, ExecutionLaw};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -181,10 +181,12 @@ pub struct PostRejectionSupport {
 /// row's event lies in its time support [a, b] and 1 − F is
 /// nonincreasing, so 1 − F(a) bounds the row from above whatever the law
 /// of the time inside it; the point time could understate the bound
-/// (1 − F convex). F counts only accepted confirmations, so a rejected
-/// Post reads as unanswered: never smaller than the true unanswered
-/// mass. A Post already in flight at the cut is not covered: its share
-/// is conditioned on its age.
+/// (1 − F convex). F is the Post's settlement clock whatever the outcome
+/// (`ConfirmationLatencyLaw::answered_point`, #409 M4): a Post answered,
+/// accepted or rejected, before the row's event is not rejected by that
+/// event, and the clock has a point from the channel's base law before
+/// the first own Post. A Post already in flight at the cut is not covered:
+/// its share is conditioned on its age.
 pub fn post_rejection_support(
     execution: &ExecutionLaw, rows: impl IntoIterator<Item = (f64, f64)>, test: &PostRejectionTest,
 ) -> PostRejectionSupport {
@@ -193,7 +195,7 @@ pub fn post_rejection_support(
     }
     let before_answer = execution.confirmation_latency.as_ref().filter(|_| test.refuted.is_none()).and_then(|law| {
         rows.into_iter()
-            .map(|(probability, lower)| law.confirmed_point(CommandOperation::Post, lower)
+            .map(|(probability, lower)| law.answered_point(CommandOperation::Post, lower)
                 .map(|answered| probability * (1.0 - answered)))
             .sum::<Option<f64>>()
     });
@@ -262,6 +264,7 @@ impl<'a> CommandClock<'a> {
             life, age,
             &|operation| self.law()?.confirmed_point(operation, at).ok_or_else(missing),
             &|| self.law()?.terminated_point(at).ok_or_else(missing),
+            &|| self.law()?.cancel_gone_point(at).ok_or_else(missing),
         )
     }
 
@@ -278,23 +281,43 @@ impl<'a> CommandClock<'a> {
         self.node(
             life, age,
             &|operation| self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing),
-            &|| Ok(self.law()?.terminated_point_over(reached)),
+            &|| self.law()?.terminated_point_over(reached).ok_or_else(missing),
+            &|| self.law()?.cancel_gone_point_over(reached).ok_or_else(missing),
         )
     }
 
     /// The node from the answered shares by the node (`answered`, and
     /// `terminated` for the amendments the venue terminated), conditioned on
     /// no answer by `age`. Unknown where the evidence holds no point for a
-    /// needed share, where the law says the command was answered by `age`
-    /// with certainty, and for an aged Post when Posts are rejected: the
-    /// time of a rejection's answer is not retained, so the share of
-    /// rejections still to come at `age` has no law.
+    /// needed share and where the law says the command was answered by `age`
+    /// with certainty. An aged Post is conditioned on neither its acceptance
+    /// nor its rejection having been answered by `age` (#409 M4): with F_app
+    /// and F_rej the answer incidences and p the rejection share, it is live
+    /// with (F_app(t) − F_app(a))/(1 − F_app(a) − F_rej(a)) and gone with
+    /// (p − F_rej(a))/(1 − F_app(a) − F_rej(a)).
+    ///
+    /// A Cancelling order follows the policy that sends a Cancel again
+    /// whenever the venue refuses it (`ConfirmationLatencyLaw::cancel_gone`,
+    /// G from the first Cancel's cut): live with
+    /// 1 − (G(t) − G(a))/(1 − G(a)), so it leaves the book with certainty but
+    /// for the published remainder.
     fn node(
         &self, life: Life, age: f64, answered: &dyn Fn(CommandOperation) -> Result<f64>, terminated: &dyn Fn() -> Result<f64>,
+        cancel_gone: &dyn Fn() -> Result<f64>,
     ) -> Result<Standing> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         let answered_by_age = |operation: CommandOperation| -> Result<f64> {
             if age > 0.0 { self.law()?.confirmed_point(operation, age).ok_or_else(missing) } else { Ok(0.0) }
+        };
+        // A rejection answered by `age` is excluded too: the command is
+        // unanswered at the cut (#409 M4).
+        let rejected_by_age = |operation: CommandOperation| -> Result<f64> {
+            if age > 0.0 {
+                self.law()?.rejected_point(operation, age)
+                    .ok_or_else(|| -> String { "Unknown: no rejection answer law before the first answer".into() })
+            } else {
+                Ok(0.0)
+            }
         };
         let open = |answered_by_age: f64| -> Result<f64> {
             let open = 1.0 - answered_by_age;
@@ -305,26 +328,24 @@ impl<'a> CommandClock<'a> {
         let standing = match life {
             Life::Resting => Standing { live: 1.0, pending: 0.0, gone: 0.0 },
             Life::Posted => {
-                // Each command law is the one its own matured commands
-                // identify (#407 K2); R3 names no base law for a command's
-                // outcome or latency, so before the first sample it is
-                // Unknown (K8).
+                // The answer clock has the channel's base law (final
+                // design §6, `CommandLawBasis`); the rejection share has
+                // none, so before the first answered Post it is Unknown.
                 let rejection = self.rejection
                     .ok_or("Unknown: no point Post rejection law before the first own attempt")?;
-                if age > 0.0 && rejection > 0.0 {
-                    return Err("Unknown: the answer time of rejected Posts is not retained, so a Post \
-                        unanswered at this age has no rejection law".into());
-                }
                 let accepted = answered(CommandOperation::Post)?;
                 let before = answered_by_age(CommandOperation::Post)?;
-                let open = open(before)?;
+                let open = open(before + rejected_by_age(CommandOperation::Post)?)?;
                 let live = ((accepted - before) / open).clamp(0.0, 1.0);
                 let pending = (((1.0 - rejection) - accepted) / open).clamp(0.0, 1.0 - live);
                 Standing { live, pending, gone: 1.0 - live - pending }
             }
             Life::Cancelling => {
-                let effective = answered(CommandOperation::Cancel)?;
-                let live = ((1.0 - effective) / open(answered_by_age(CommandOperation::Cancel)?)?).clamp(0.0, 1.0);
+                // A refused Cancel leaves the order where it was and is
+                // sent again: only an applied one ends it.
+                let gone = cancel_gone()?;
+                let before = if age > 0.0 { self.law()?.cancel_gone_point(age).ok_or_else(missing)? } else { 0.0 };
+                let live = (1.0 - (gone - before) / open(before)?).clamp(0.0, 1.0);
                 Standing { live, pending: 0.0, gone: 1.0 - live }
             }
             Life::Amended | Life::AmendInFlight => {
@@ -334,7 +355,7 @@ impl<'a> CommandClock<'a> {
                     answered_by_age(CommandOperation::Amend)?,
                     if age > 0.0 { self.law()?.terminated_point(age).ok_or_else(missing)? } else { 0.0 },
                 );
-                let open = open(before.0 + before.1)?;
+                let open = open(before.0 + before.1 + rejected_by_age(CommandOperation::Amend)?)?;
                 // Applied, terminated and still in flight (or refused) are
                 // disjoint answers of the same attempts.
                 let applied = ((applied - before.0) / open).clamp(0.0, 1.0);
@@ -350,6 +371,22 @@ impl<'a> CommandClock<'a> {
         Ok(standing)
     }
 
+    /// The Post's accepted clock that `post_delay` and `post_answers` read,
+    /// capped at the caller's `accepted`: the published accepted incidence
+    /// (1 − ρ)·R when the rejection share ρ is known; before the first
+    /// answered Post, the settlement clock R itself
+    /// (`ConfirmationLatencyLaw::answered`), which with `accepted` = 1 is the
+    /// ρ = 0 end of the support [0, ρ̄] (`post_rejection_support`; the
+    /// caller carries the width). Unknown without a base law.
+    fn post_clock(&self) -> Result<&'a [ConfirmationLatencyPoint]> {
+        let law = self.law()?;
+        let points = if self.rejection.is_some() { &law.operations[0] } else { &law.answered[0] };
+        if points.is_empty() {
+            return Err("Unknown: no Post settlement clock".into());
+        }
+        Ok(points)
+    }
+
     /// The Post's own answer delay s_P, over which an accepted Post is not
     /// yet in the book (`reference_cycle` starts its cycle at the Post):
     /// (E[min(s_P, v); accepted], the last retained answer time of an
@@ -358,8 +395,7 @@ impl<'a> CommandClock<'a> {
     /// lower end of the rejection support, `post_rejection_support`).
     /// Unknown without it.
     pub(super) fn post_delay(&self, v: f64, accepted: f64) -> Result<(f64, f64, f64)> {
-        let law = self.law()?;
-        let points = &law.operations[0];
+        let points = self.post_clock()?;
         let last = points.last().map_or(0.0, |point| point.seconds);
         let (mut integral, mut from, mut answered) = (0.0, 0.0, 0.0);
         for point in points {
@@ -378,9 +414,8 @@ impl<'a> CommandClock<'a> {
     /// share answered (over all attempts), and the accepted share never
     /// answered, with `accepted` as in `post_delay`.
     pub(super) fn post_answers(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
-        let law = self.law()?;
         let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
-        for point in &law.operations[0] {
+        for point in self.post_clock()? {
             let now = point.point.min(accepted);
             if now > answered {
                 steps.push((point.seconds, now - answered));
