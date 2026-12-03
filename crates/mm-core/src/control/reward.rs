@@ -245,6 +245,19 @@ impl MakerFee {
     }
 }
 
+/// Point Funding cash of one settlement per lot held long, money (design
+/// K4, K6): −rate × M, the settlement's rate times the Official Mark money
+/// per lot, for `StepReward::settle_funding` and the finite-horizon values.
+/// The point exists only when the settlement's rate evidence is itself a
+/// point (the venue's committed forecast of that settlement); a rate known
+/// as an enclosure has no point and the cash is Unknown: never its
+/// midpoint. `mark_money_per_lot` is the Official Mark at the valuation cut,
+/// the predictor of the settlement Mark (no Official Mark drift is added).
+pub fn funding_cash_point(rate: Interval, mark_money_per_lot: f64) -> Option<f64> {
+    (rate.lower == rate.upper && rate.lower.is_finite() && mark_money_per_lot.is_finite() && mark_money_per_lot > 0.0)
+        .then(|| -rate.lower * mark_money_per_lot)
+}
+
 /// One step's point reward accumulated in the order of its events (design
 /// K4; module documentation). Prices are in ticks of the coordinate the
 /// caller values the step in, positions in signed lots.
