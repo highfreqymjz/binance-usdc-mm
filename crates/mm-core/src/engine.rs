@@ -2994,12 +2994,18 @@ impl State {
             // the largest own order behind them. Without a released removal
             // law no remainder has a continuation (final design §12: a
             // missing base law is reported, not replaced).
-            let own_lots = model.support.maximum_order_lots;
+            // The largest own order is the largest one the account can hold:
+            // the support and the exchange cap bound it only above the
+            // funded gross domain of this continuation.
             let lot = self.config.contract.units().lot;
+            let own_lots = model.support.maximum_order_lots
+                .min(self.config.contract.limits.max_quantity / lot)
+                .min(i64::from(continuation.maximum_gross_lots));
             let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
                 .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
             let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
             let queue_law = match reference_review.as_ref().map(|review| match model.execution.queue_removal.as_ref() {
+                _ if own_lots < 1 => Err("the continuation funds no own order".into()),
                 Some(removal) => review.queue_service_law(removal, own_lots, position_limits, &mut work),
                 None => Err("no released law of the queue ahead leaving without a trade".into()),
             }) {

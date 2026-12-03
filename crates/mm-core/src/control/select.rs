@@ -1797,18 +1797,26 @@ fn score_live_candidates(
     let law = queue_law.filter(|law| law.market_parameters_sha256 == review.market_parameters_sha256())
         .ok_or("Unknown: no published queue service law values order remainders")?;
     let resting: Vec<&OrderBelief> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
+    // The largest own order this cut can hold: the support and the
+    // exchange cap bound it only above the funded gross domain.
+    let own_lots = model.support.maximum_order_lots
+        .min(inputs.contract.limits.max_quantity / inputs.lot_atoms)
+        .min(i64::from(continuation.maximum_gross_lots));
     // The queue positions this cut needs the continuation to cover (ask,
     // bid): every resting order behind its belief, and a new order of the
-    // largest quantity behind the others' lots at each price it can be
-    // placed at (the covered levels in its passive range; an empty level
-    // has none ahead).
+    // largest quantity this side can post behind the others' lots at each
+    // price it can be placed at (the covered levels in its passive range;
+    // an empty level has none ahead). A side that can post nothing needs
+    // only its resting orders.
     let mut need = [-1_i8, 1].map(|side| {
+        let capacity = if side > 0 { inputs.bid_lots } else { inputs.ask_lots };
+        let Some(new_lots) = capacity.map(|lots| lots.min(own_lots)).filter(|lots| *lots > 0) else { return 0 };
         let prices = passive_price_ticks(inputs, side);
         let levels = if side > 0 { &inputs.book.bids } else { &inputs.book.asks };
         levels.iter().filter_map(|(&price_atoms, _)| {
             let price = price_atoms / inputs.tick_atoms;
             (price_atoms % inputs.tick_atoms == 0 && prices.contains(&price)).then(|| others_depth_lots(inputs, side, price))?
-        }).max().unwrap_or(0).saturating_add(model.support.maximum_order_lots)
+        }).max().unwrap_or(0).saturating_add(new_lots)
     });
     for order in &resting {
         if let Some(belief) = &order.queue_ahead {
@@ -1898,7 +1906,7 @@ fn score_live_candidates(
     let resting_lots: i64 = resting.iter().map(|order| order.remaining_lots).sum();
     // The inventories any action can reach through the step and the
     // remainder's later fills: every order and the largest new quantity.
-    let reach = model.support.maximum_order_lots.saturating_mul(2).saturating_add(resting_lots);
+    let reach = own_lots.saturating_mul(2).saturating_add(resting_lots);
     let window = lots.saturating_sub(reach).max(*lattice.start())..=lots.saturating_add(reach).min(*lattice.end());
     let after_review = continuation.as_ref().map_or(0.0, |continuation| continuation.duration_seconds).max(queue_seconds);
     let earliest = (remaining - longest - after_review).max(0.0);
@@ -2103,7 +2111,7 @@ fn score_live_candidates(
             target: None, lots: 0..=0, alternate: Some((*scan_order, order.remaining_lots)), concurrent, requests: 1.0,
         }, work).ok().and_then(|values| values.first().copied());
         let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
-        let maximum_total = model.support.maximum_order_lots.min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
+        let maximum_total = own_lots;
         let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
         // Extra exposure the amendment may add, within the lattice.
         let room = if order.side > 0 {
