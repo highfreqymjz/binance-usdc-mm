@@ -799,6 +799,50 @@ impl ConfirmationLatencyLaw {
         }
     }
 
+    /// E[F(T)] of the point CDF F behind `points` at a random time T with
+    /// P(T ≥ s) = `reached(s)`: F steps by ΔF_i at its retained times s_i, so
+    /// E[F(T)] = Σ_i ΔF_i P(T ≥ s_i). `reached` is read at those times only.
+    /// None when the operation has no retained evidence or a point lacks
+    /// its CDF value.
+    fn point_cdf_over(points: &[ConfirmationLatencyPoint], reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        if points.is_empty() {
+            return None;
+        }
+        let (mut total, mut before) = (0.0, 0.0);
+        for point in points {
+            let cdf = point.point?;
+            total += (cdf - before) * reached(point.seconds);
+            before = cdf;
+        }
+        Some(total)
+    }
+
+    /// E[P(accepted and confirmed within T of the cut)] over a random time
+    /// T with P(T ≥ s) = `reached(s)` (#407 K2): the command's answer time
+    /// integrated against the time of a review node on the law's own steps.
+    pub fn confirmed_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        Self::point_cdf_over(&self.operations[Self::index(operation)], reached)
+    }
+
+    /// `terminated_point` over a random time, as `confirmed_point_over`.
+    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        let points = self.amend_terminated.as_ref()?;
+        if points.is_empty() {
+            return Some(0.0);
+        }
+        Self::point_cdf_over(points, reached)
+    }
+
+    /// Every time at which a point CDF of this law steps, increasing: the
+    /// nodes of an integral against it.
+    pub fn step_seconds(&self) -> Vec<f64> {
+        let mut seconds: Vec<f64> = self.operations.iter().chain(self.amend_terminated.as_ref())
+            .flatten().map(|point| point.seconds).filter(|seconds| seconds.is_finite()).collect();
+        seconds.sort_by(f64::total_cmp);
+        seconds.dedup();
+        seconds
+    }
+
     /// Point P(accepted and confirmed within `seconds` of the cut) (#407 K2).
     pub fn confirmed_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
         Self::point_cdf(&self.operations[Self::index(operation)], seconds)

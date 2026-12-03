@@ -143,32 +143,50 @@ impl<'a> CommandClock<'a> {
         }
     }
 
-    fn answered(&self, operation: CommandOperation, seconds: f64) -> Result<f64> {
-        self.latency.ok_or("Unknown: no point command confirmation law")?
-            .confirmed_point(operation, seconds)
-            .ok_or_else(|| "Unknown: command law lacks a point at this time".into())
+    fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
+        self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
     }
 
-    fn terminated(&self, seconds: f64) -> Result<f64> {
-        self.latency.ok_or("Unknown: no point command confirmation law")?
-            .terminated_point(seconds)
-            .ok_or_else(|| "Unknown: command law lacks a point at this time".into())
+    /// The times at which a command law steps: the nodes of its integral
+    /// against a review row's time (final design §6: the nodes of the
+    /// actual conditional law, no fixed count).
+    pub(super) fn step_seconds(&self) -> Vec<f64> {
+        self.latency.map(ConfirmationLatencyLaw::step_seconds).unwrap_or_default()
     }
 
     /// The node `seconds` after the cut of a generation whose command was
     /// sent `age` seconds before the cut and has no answer at the cut
-    /// (`age` = 0: the command the evaluated action sends at the cut). The
-    /// law is the answer law conditioned on no answer by `age`. Unknown
-    /// where the evidence holds no point for a needed share, where the law
-    /// says the command was answered by `age` with certainty, and for an
-    /// aged Post when Posts are rejected: the time of a rejection's answer
-    /// is not retained, so the share of rejections still to come at `age`
-    /// has no law.
+    /// (`age` = 0: the command the evaluated action sends at the cut).
     pub(super) fn standing(&self, life: Life, age: f64, seconds: f64) -> Result<Standing> {
         if !(age.is_finite() && age >= 0.0 && seconds.is_finite() && seconds >= 0.0) {
             return Err("command node time is not finite".into());
         }
         let at = age + seconds;
+        self.standing_over(life, age, &|step| if step <= at { 1.0 } else { 0.0 })
+    }
+
+    /// The node of a generation over a random node time T: `reached(s)` is
+    /// P(age + T ≥ s), read at the steps of the command law. Every share of
+    /// the node is linear in the answer laws, so the node at a random time
+    /// is the answer laws integrated against that time: the command and the
+    /// public event that ends the row compete on the row's own time law,
+    /// the chain P(event at dτ) · P(command answered by τ), with the answer
+    /// time taken independent of the public events given the cut.
+    ///
+    /// The law is the answer law conditioned on no answer by `age`. Unknown
+    /// where the evidence holds no point for a needed share, where the law
+    /// says the command was answered by `age` with certainty, and for an
+    /// aged Post when Posts are rejected: the time of a rejection's answer
+    /// is not retained, so the share of rejections still to come at `age`
+    /// has no law.
+    pub(super) fn standing_over(&self, life: Life, age: f64, reached: &dyn Fn(f64) -> f64) -> Result<Standing> {
+        let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
+        let answered = |operation: CommandOperation| -> Result<f64> {
+            self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing)
+        };
+        let answered_by_age = |operation: CommandOperation| -> Result<f64> {
+            if age > 0.0 { self.law()?.confirmed_point(operation, age).ok_or_else(missing) } else { Ok(0.0) }
+        };
         let open = |answered_by_age: f64| -> Result<f64> {
             let open = 1.0 - answered_by_age;
             if open > 0.0 { Ok(open) } else {
@@ -184,31 +202,29 @@ impl<'a> CommandClock<'a> {
                 // Unknown (K8).
                 let rejection = self.rejection
                     .ok_or("Unknown: no point Post rejection law before the first own attempt")?;
-                let accepted = self.answered(CommandOperation::Post, at)?;
-                let before = if age > 0.0 { self.answered(CommandOperation::Post, age)? } else { 0.0 };
                 if age > 0.0 && rejection > 0.0 {
                     return Err("Unknown: the answer time of rejected Posts is not retained, so a Post \
                         unanswered at this age has no rejection law".into());
                 }
+                let accepted = answered(CommandOperation::Post)?;
+                let before = answered_by_age(CommandOperation::Post)?;
                 let open = open(before)?;
                 let live = ((accepted - before) / open).clamp(0.0, 1.0);
                 let pending = (((1.0 - rejection) - accepted) / open).clamp(0.0, 1.0 - live);
                 Standing { live, pending, gone: 1.0 - live - pending }
             }
             Life::Cancelling => {
-                let effective = self.answered(CommandOperation::Cancel, at)?;
-                let before = if age > 0.0 { self.answered(CommandOperation::Cancel, age)? } else { 0.0 };
-                let live = ((1.0 - effective) / open(before)?).clamp(0.0, 1.0);
+                let effective = answered(CommandOperation::Cancel)?;
+                let live = ((1.0 - effective) / open(answered_by_age(CommandOperation::Cancel)?)?).clamp(0.0, 1.0);
                 Standing { live, pending: 0.0, gone: 1.0 - live }
             }
             Life::Amended | Life::AmendInFlight => {
-                let applied = self.answered(CommandOperation::Amend, at)?;
-                let terminated = self.terminated(at)?;
-                let before = if age > 0.0 {
-                    (self.answered(CommandOperation::Amend, age)?, self.terminated(age)?)
-                } else {
-                    (0.0, 0.0)
-                };
+                let applied = answered(CommandOperation::Amend)?;
+                let terminated = self.law()?.terminated_point_over(reached).ok_or_else(missing)?;
+                let before = (
+                    answered_by_age(CommandOperation::Amend)?,
+                    if age > 0.0 { self.law()?.terminated_point(age).ok_or_else(missing)? } else { 0.0 },
+                );
                 let open = open(before.0 + before.1)?;
                 // Applied, terminated and still in flight (or refused) are
                 // disjoint answers of the same attempts.

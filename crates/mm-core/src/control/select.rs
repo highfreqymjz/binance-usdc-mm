@@ -1034,8 +1034,11 @@ struct LiveScan<'a> {
     /// 0 its tail T, 1 its D, 2 its G).
     service_tails: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), kernel::Series>>,
     values: super::inventory::PointValueStrip,
-    /// The point command laws: every generation's node comes from here.
+    /// The point command laws, and the node of every command at every row
+    /// (`kernel::InventoryReview::command_nodes`): each generation's node
+    /// comes from here.
     clock: super::fill::CommandClock<'a>,
+    nodes: kernel::CommandNodes,
     contract: &'a crate::contracts::Contract,
     touch: Touch,
     inventory: i64,
@@ -1144,11 +1147,10 @@ impl LiveScan<'_> {
         Ok(money)
     }
 
-    /// The command node of a generation of this life at a row ending
-    /// `seconds` after the cut, its command sent at the cut
-    /// (`fill::CommandClock::standing`).
-    fn standing(&self, life: Life, seconds: f64) -> Result<super::fill::Standing> {
-        self.clock.standing(life, 0.0, seconds)
+    /// The command node of a generation of this life at live row `row`,
+    /// its command sent at the cut.
+    fn standing(&self, life: Life, row: usize) -> Result<super::fill::Standing> {
+        self.nodes.standing(life, row)
     }
 
     /// The probability that a remainder resting at the end of the live row
@@ -1542,7 +1544,7 @@ impl LiveScan<'_> {
         reserve_solver_items::<f64>(work, lots.len())?;
         let mut totals = vec![-self.request_weight * action.requests; lots.len()];
         let mut cache = RowCache::new();
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             cache.clear();
             let hold = u * q * row.mark_change_ticks - self.risk_weight * u * u * q * q * row.mark_variance_ticks;
             // The command node at the row's time: the target's generation
@@ -1551,11 +1553,11 @@ impl LiveScan<'_> {
             // so only a Post has a branch with no generation in the book
             // and one to come.
             let standing = match action.target {
-                Some((_, life)) => self.standing(life, row.elapsed_seconds)?,
+                Some((_, life)) => self.standing(life, index)?,
                 None => super::fill::Standing { live: 0.0, pending: 0.0, gone: 1.0 },
             };
             let alive = standing.live;
-            let alternate_alive = if alternate.is_some() { self.standing(Life::AmendInFlight, row.elapsed_seconds)?.live } else { 0.0 };
+            let alternate_alive = if alternate.is_some() { self.standing(Life::AmendInFlight, index)?.live } else { 0.0 };
             let pending = if alternate.is_some() { 0.0 } else { standing.pending };
             let gone = (1.0 - alive - alternate_alive - pending).max(0.0);
             let mut shared = hold;
@@ -1608,7 +1610,7 @@ impl LiveScan<'_> {
     /// prediction (#407 K7/K8).
     fn forecast(&self, action: &ScanAction, target_lots: i64, work: &mut dyn SolverWork) -> Result<FillMoments> {
         let mut moments = super::fill::TailMoments::default();
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             let (Some(aggressor), Some(channel)) = (row.aggressor, row.channel) else { continue };
             let generations = action.target.map(|(order, life)| (order, life, target_lots)).into_iter()
                 .chain(action.alternate.map(|(order, lots)| (order, Life::AmendInFlight, lots)));
@@ -1618,7 +1620,7 @@ impl LiveScan<'_> {
                 {
                     continue;
                 }
-                let weight = row.probability * self.standing(life, row.elapsed_seconds)?.live;
+                let weight = row.probability * self.standing(life, index)?.live;
                 let tails = self.tails(channel, &order, row.elapsed_seconds, quantity, work)?;
                 let marks = self.marks(channel, &order, row.elapsed_seconds, quantity, work)?;
                 moments.add(weight, (1..=quantity as usize).map(|k| (
@@ -1740,6 +1742,8 @@ fn score_live_candidates(
         return Err("Unknown: no review time remains before a calendar boundary".into());
     }
     let rows = review.live_point_rows_until(until, work)?;
+    let clock = super::fill::CommandClock::of(&model.execution);
+    let nodes = review.command_nodes(&clock, &rows, work)?;
     let review = &review;
     let review_ms = started.elapsed().as_secs_f64() * 1e3;
     let longest = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
@@ -1793,7 +1797,8 @@ fn score_live_candidates(
         pmfs: review.service_pmfs()?,
         service_tails: Default::default(),
         values: strip,
-        clock: super::fill::CommandClock::of(&model.execution),
+        clock,
+        nodes,
         removal: model.execution.queue_removal.as_ref(),
         contract: inputs.contract,
         touch: inputs.touch.clone(),
