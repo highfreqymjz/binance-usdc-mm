@@ -966,6 +966,25 @@ impl ReferenceSolveReport {
     pub fn stopped_by_budget(&self) -> bool {
         !self.budget_stops.is_empty()
     }
+
+    /// Keep the coverage of an improvement that ran after this evaluation
+    /// but whose policy was not kept (it did not lead the evaluated one
+    /// beyond both values' errors, #660 C7): its scan, its rounds, why it
+    /// ended, and its stopped stages. The quotes it scanned and valued are
+    /// evidence for the published policy (a Wait no scanned quote beat),
+    /// however the policy itself came from the evaluation.
+    pub fn keep_improvement_coverage(&mut self, improvement: &ReferenceSolveReport) {
+        self.scan_complete = improvement.scan_complete;
+        self.scanned_quotes = improvement.scanned_quotes;
+        self.refused_quotes = improvement.refused_quotes;
+        self.improvement_rounds = improvement.improvement_rounds;
+        self.improvement_stopped = improvement.improvement_stopped.clone();
+        for stop in &improvement.budget_stops {
+            if !self.budget_stops.contains(stop) {
+                self.budget_stops.push(stop.clone());
+            }
+        }
+    }
 }
 
 /// The time plan of one reference solve (#407 K5/K6, final design §9):
@@ -978,7 +997,17 @@ impl ReferenceSolveReport {
 #[derive(Debug, Clone)]
 pub struct SolvePlan {
     deadline: Option<std::time::Instant>,
+    /// Each stage and its weight: its need in seconds where the last solve
+    /// measured it (`SolvePlan::new`), else its estimate at the measured rate.
     stages: Vec<(&'static str, f64)>,
+    /// Each stage's own estimated work (the unit every solve publishes in
+    /// `StageMeasure::estimate`, so measures of different solves compare).
+    estimates: Vec<f64>,
+    /// Seconds per unit of estimated work, from the last solve's stages that
+    /// ran to their end; None without one.
+    rate: Option<f64>,
+    /// Whether each stage's weight is its own measured need.
+    measured_need: Vec<bool>,
     next: usize,
     /// The stage begun last and when.
     open: Option<(usize, std::time::Instant)>,
@@ -989,7 +1018,7 @@ pub struct SolvePlan {
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
 /// estimate, its wall seconds, and the share of its work it completed
 /// (1 unless its time or the solver's resources stopped it). The next solve
-/// weighs its stages by these (`SolvePlan::from_measures`).
+/// weighs its stages by these (`SolvePlan::new`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageMeasure {
@@ -1000,38 +1029,55 @@ pub struct StageMeasure {
 }
 
 impl SolvePlan {
-    pub fn new(deadline: Option<std::time::Instant>, stages: Vec<(&'static str, f64)>) -> Result<Self> {
+    /// The plan of `stages` (each with its estimated work), weighed by the
+    /// stages of the last solve as they ran, `last` (#660 C2, C6):
+    /// - the rate, seconds per unit of estimate, is the seconds of the last
+    ///   solve's stages that ran to their end over their estimates (each
+    ///   solve publishes its own estimates, never its weights, so the rate
+    ///   is in one unit across solves);
+    /// - a stage that ran to its end needs its seconds;
+    /// - a stage its time or the resources stopped needs at least its
+    ///   seconds over the share it completed, and never less than its
+    ///   estimate at the rate (a stage that got almost no time measured
+    ///   almost nothing);
+    /// - any other stage needs its estimate at the rate.
+    /// Without a rate the weights are the estimates.
+    pub fn new(deadline: Option<std::time::Instant>, stages: Vec<(&'static str, f64)>, last: &[StageMeasure]) -> Result<Self> {
         if stages.is_empty() || stages.iter().any(|(_, work)| !(work.is_finite() && *work >= 0.0))
             || stages.iter().enumerate().any(|(at, (name, _))| stages[..at].iter().any(|(other, _)| other == name))
         {
             return Err("invalid reference solve plan".into());
         }
-        let measured = vec![(None, 1.0); stages.len()];
-        Ok(Self { deadline, stages, next: 0, open: None, measured })
-    }
-
-    /// The weights of `stages` from the stages of the last solve as they ran
-    /// (#660 C2): each stage's need is its seconds over the share it
-    /// completed; a stage the last solve did not run keeps its estimate in
-    /// seconds at the rate of the stages both share (their needs over their
-    /// estimates). Without a measure in common, the estimates.
-    /// Also returns the rate (seconds per unit of estimate) when the
-    /// weights are in seconds, for estimates made later (`reestimate`).
-    pub fn weighed(stages: Vec<(&'static str, f64)>, last: &[StageMeasure]) -> (Vec<(&'static str, f64)>, Option<f64>) {
-        let need = |measure: &StageMeasure| (measure.completed > 0.0 && measure.seconds.is_finite())
-            .then(|| measure.seconds / measure.completed);
-        let common: Vec<(f64, f64)> = stages.iter().filter_map(|(name, _)| last.iter()
-            .find(|measure| measure.stage == *name).and_then(|measure| need(measure).map(|need| (need, measure.estimate))))
-            .collect();
-        let (needs, estimates): (f64, f64) = common.iter().fold((0.0, 0.0), |(needs, estimates), (need, estimate)| (needs + need, estimates + estimate));
-        if common.is_empty() || !(needs > 0.0 && estimates > 0.0) {
-            return (stages, None);
+        let usable = |measure: &&StageMeasure| measure.seconds.is_finite() && measure.seconds >= 0.0
+            && measure.estimate.is_finite() && measure.estimate >= 0.0 && measure.completed.is_finite();
+        let (seconds, estimates) = last.iter().filter(usable).filter(|measure| measure.completed >= 1.0)
+            .fold((0.0, 0.0), |(seconds, estimates), measure| (seconds + measure.seconds, estimates + measure.estimate));
+        let rate = (seconds > 0.0 && estimates > 0.0).then(|| seconds / estimates);
+        let mut weighed = Vec::with_capacity(stages.len());
+        let mut measured_need = Vec::with_capacity(stages.len());
+        for &(name, estimate) in &stages {
+            let at_rate = rate.map(|rate| estimate * rate);
+            let need = last.iter().filter(usable).find(|measure| measure.stage == name).and_then(|measure| {
+                if measure.completed >= 1.0 {
+                    Some(measure.seconds)
+                } else if measure.completed > 0.0 {
+                    Some((measure.seconds / measure.completed).max(at_rate.unwrap_or(0.0)))
+                } else {
+                    None
+                }
+            });
+            measured_need.push(need.is_some() && rate.is_some());
+            weighed.push((name, match (need, at_rate) {
+                (Some(need), Some(_)) => need,
+                (_, Some(at_rate)) => at_rate,
+                (_, None) => estimate,
+            }));
         }
-        let rate = needs / estimates;
-        (stages.into_iter().map(|(name, estimate)| {
-            let measured = last.iter().find(|measure| measure.stage == name).and_then(need);
-            (name, measured.unwrap_or(estimate * rate))
-        }).collect(), Some(rate))
+        let measured = vec![(None, 1.0); stages.len()];
+        Ok(Self {
+            deadline, estimates: stages.iter().map(|(_, estimate)| *estimate).collect(), stages: weighed, rate,
+            measured_need, next: 0, open: None, measured,
+        })
     }
 
     fn close(&mut self) {
@@ -1051,7 +1097,7 @@ impl SolvePlan {
     /// The stages that ran, as they ran (`StageMeasure`), the last closed.
     pub fn measures(&mut self) -> Vec<StageMeasure> {
         self.close();
-        self.stages.iter().zip(&self.measured).filter_map(|((name, estimate), (seconds, completed))| seconds.map(|seconds| StageMeasure {
+        self.stages.iter().zip(&self.estimates).zip(&self.measured).filter_map(|(((name, _), estimate), (seconds, completed))| seconds.map(|seconds| StageMeasure {
             stage: (*name).to_owned(), estimate: *estimate, seconds, completed: *completed,
         })).collect()
     }
@@ -1070,14 +1116,18 @@ impl SolvePlan {
     }
 
     /// Replace the estimate of a stage not yet begun, once its size is known
-    /// (the scan and the improvement, after the candidates).
+    /// (the scan and the improvement, after the candidates). A stage weighed
+    /// by its own measured need keeps that weight.
     pub fn reestimate(&mut self, stage: &str, work: f64) -> Result<()> {
         let at = self.stages[self.next..].iter().position(|(name, _)| *name == stage)
             .map(|offset| self.next + offset).ok_or("reference solve stage already begun or not planned")?;
         if !(work.is_finite() && work >= 0.0) {
             return Err("invalid reference solve stage estimate".into());
         }
-        self.stages[at].1 = work;
+        self.estimates[at] = work;
+        if !self.measured_need[at] {
+            self.stages[at].1 = self.rate.map_or(work, |rate| work * rate);
+        }
         Ok(())
     }
 

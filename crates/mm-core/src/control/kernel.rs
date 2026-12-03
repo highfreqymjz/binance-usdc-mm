@@ -733,6 +733,21 @@ impl InventoryReview {
     /// it) where it has reached: deeper positions are incomplete, never a
     /// failed law.
     #[allow(clippy::too_many_arguments)]
+    /// How many of `calendar_seconds` the finite horizon reads: up to the
+    /// first node at which every cycle's order has, but for ε, left its Keep
+    /// phase and had its Cancel answered (`keep_tail_bound` at v − the
+    /// longest flight). The queue service law solves these
+    /// (`queue_service_law`); the solve plan estimates them (#660 cold start).
+    pub(crate) fn calendar_read_nodes(
+        &mut self, in_flight_seconds: f64, calendar_seconds: &[f64], work: &mut dyn SolverWork,
+    ) -> Result<usize> {
+        let steps = self.step_pieces(calendar_seconds, work)?;
+        work.charge(calendar_seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+        let stop = calendar_seconds.iter().position(|&v| [-1_i8, 1]
+            .iter().all(|&side| keep_tail_bound(&steps, side, v - in_flight_seconds) <= f64::EPSILON));
+        Ok(stop.map_or(calendar_seconds.len(), |at| at + 1))
+    }
+
     pub(crate) fn queue_service_law(
         &mut self, in_flight_seconds: f64, removal: &super::model::QueueRemovalLaw, own_lots: i64,
         level_lots: [i64; 2], position_limits: [i64; 2], calendar_seconds: &[f64], deadline: Option<std::time::Instant>,
@@ -788,11 +803,7 @@ impl InventoryReview {
             // (the finite horizon books what is left by the running mass).
             // The queue stage's deadline or the solver's resources may end
             // them earlier (`calendar_pieces`).
-            let steps = self.step_pieces(calendar_seconds, work)?;
-            work.charge(calendar_seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
-            let stop = calendar_seconds.iter().position(|&v| [-1_i8, 1]
-                .iter().all(|&side| keep_tail_bound(&steps, side, v - in_flight_seconds) <= f64::EPSILON));
-            let nodes = &calendar_seconds[..stop.map_or(calendar_seconds.len(), |at| at + 1)];
+            let nodes = &calendar_seconds[..self.calendar_read_nodes(in_flight_seconds, calendar_seconds, work)?];
             let (pieces, resolution, ended_by_budget) = self.calendar_pieces(nodes, deadline, work)?;
             law.calendar = QueueCalendar(Some(std::sync::Arc::new(CalendarLaw {
                 requested: calendar_seconds.to_vec(), seconds: nodes[..pieces.len()].to_vec(), pieces, resolution,

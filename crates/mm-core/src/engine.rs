@@ -2912,12 +2912,20 @@ impl State {
         let (surface, posts) = crate::control::select::quote_surface_size(&surface_inputs, model);
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
+        // The nodes the queue stage solves and the finite horizon reads: up
+        // to where every cycle has ended (`calendar_read_nodes`), not every
+        // node requested; the queue continuation's work is quadratic in them,
+        // so estimating it from the requested nodes overstated it several
+        // times on a cold start (#660). Where the review has no step law the
+        // queue stage refuses itself; the requested nodes bound it.
+        let read_nodes = review.calendar_read_nodes(in_flight_seconds, &calendar_seconds, &mut work)
+            .unwrap_or(calendar_seconds.len());
         let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
             .and_then(|removal| review.queue_continuation_work(
-                in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
+                in_flight_seconds, read_nodes, position_limits, removal, own_lots, level_lots,
             )).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
-        let nodes = calendar_seconds.len().max(1) as f64;
+        let nodes = read_nodes.max(1) as f64;
         let calendar = (segments + 1.0) * nodes * states * nodes * (fills + 1.0);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
         // its published policy and choices, on the same lattice. With it the
@@ -2965,9 +2973,9 @@ impl State {
             ContinuationApproximation::LocalReview { solve, .. } => Some(&solve.stages[..]),
             _ => None,
         }).unwrap_or(&[]);
-        let measured_stages: Vec<&str> = last_measures.iter().map(|measure| measure.stage.as_str()).collect();
-        let (stages, rate) = crate::control::inventory::SolvePlan::weighed(stages, last_measures);
-        let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
+        let mut plan = crate::control::inventory::SolvePlan::new(
+            work.time_left().map(|left| std::time::Instant::now() + left), stages, last_measures,
+        )?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
         // The candidates, on the solve's own budget. Past its deadline or its
         // resources the solve keeps what it can still value: with a source
@@ -3012,15 +3020,10 @@ impl State {
         }));
         // The scan and the improvement from the posts kept.
         let kept = reference_posts.len() as f64;
-        // (A stage weighed by its last measure keeps it.)
+        // (A stage weighed by its last measure keeps that weight.)
         if plan.plans("quote scan") {
-            let scale = rate.unwrap_or(1.0);
-            if !measured_stages.contains(&"quote scan") {
-                plan.reestimate("quote scan", scale * kept * (rows + fills))?;
-            }
-            if !measured_stages.contains(&"policy improvement") {
-                plan.reestimate("policy improvement", scale * 2.0 * states * kept * (kept.max(1.0).log2() + 1.0 + fills))?;
-            }
+            plan.reestimate("quote scan", kept * (rows + fills))?;
+            plan.reestimate("policy improvement", 2.0 * states * kept * (kept.max(1.0).log2() + 1.0 + fills))?;
         }
         // The surface emits buys before sells, then ascending prices and sizes.
         // Filtering keeps that order. Check it once before using binary searches.
@@ -3220,8 +3223,13 @@ impl State {
                 let mut chosen = match (evaluated, improved) {
                     (None, improved) => improved?,
                     // Improvement that did not finish leaves the evaluation.
-                    (Some(evaluated), Err(reason)) => {
+                    (Some(mut evaluated), Err(reason)) => {
                         eprintln!("inventory reference: improvement after the evaluation ended without a policy: {reason}");
+                        // Its coverage is lost: stopped at the resources, it
+                        // is a stopped stage (`reference_not_cut_to_wait`).
+                        if crate::control::inventory::solver_resource_exhausted(&reason) {
+                            evaluated.3.budget_stops.push("policy improvement".into());
+                        }
                         evaluated
                     }
                     // The improved policy replaces the evaluated one only with
@@ -3235,7 +3243,15 @@ impl State {
                             let lead = improved_value - evaluated_value;
                             eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (errors {evaluated_error:.3e} + {improved_error:.3e})",
                                 inputs.inventory_lots);
-                            if lead > evaluated_error + improved_error { improved } else { evaluated }
+                            if lead > evaluated_error + improved_error {
+                                improved
+                            } else {
+                                // The evaluated policy stands, with the
+                                // improvement's scan as its evidence (#660 C7).
+                                let mut evaluated = evaluated;
+                                evaluated.3.keep_improvement_coverage(&improved.3);
+                                evaluated
+                            }
                         }
                         _ => improved,
                     },
