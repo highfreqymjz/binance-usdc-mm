@@ -85,18 +85,16 @@ fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
 /// One release of the model and its operating evidence, handed from the
 /// background solver to the lifecycle on the event thread.
 pub struct Publication {
-    pub model: Model,
+    /// The model and the control snapshot, each with its journal JSON
+    /// encoded here on the learning thread (`mm_core::engine::Encoded`):
+    /// the event thread installs them without encoding them.
+    pub model: mm_core::engine::Encoded<Model>,
     pub model_sha256: String,
     pub adapter_binding: String,
     /// Shared with the Core event that installs it: the event thread
     /// neither copies nor re-encodes it beyond its WAL record.
-    pub snapshot: Option<Arc<ControlSnapshot>>,
+    pub snapshot: Option<mm_core::engine::Encoded<ControlSnapshot>>,
     pub snapshot_sha256: Option<String>,
-    /// The journal JSON of `model` and of `snapshot`, encoded here on the
-    /// learning thread (`mm_core::engine::EncodedValue`): the event thread
-    /// installs them without building or encoding their JSON.
-    pub model_encoded: mm_core::engine::EncodedValue,
-    pub snapshot_encoded: Option<mm_core::engine::EncodedValue>,
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
@@ -3422,7 +3420,7 @@ impl ControlSolver {
                 return false;
             }
             let incumbent = model.as_ref().map(|(model, _)| model)
-                .or_else(|| last_publication.as_ref().map(|release| &release.model)
+                .or_else(|| last_publication.as_ref().map(|release| &*release.model)
                     .filter(|model| matches_replacement(&model.market)));
             incumbent.is_none_or(|model| {
                 let trained = &model.market.trained_through;
@@ -3615,7 +3613,9 @@ impl ControlSolver {
         }
         if let Some((candidate, candidate_sha)) = &model {
             let previous = last_publication.as_deref();
-            let published_snapshot = previous.and_then(|publication| publication.snapshot.as_deref());
+            let published_snapshot = previous
+                .and_then(|publication| publication.snapshot.as_ref())
+                .map(|snapshot| &**snapshot);
             // A model-only release can leave Trader on its verified bundle.
             // Keep that inventory solve available after publication and restart.
             let last_snapshot = current.position.as_ref().and_then(|(_, _, state)| {
@@ -3640,7 +3640,7 @@ impl ControlSolver {
             // renewal: each pass rebuilds the candidate from the newest law.
             let in_force = last_snapshot.zip(current.position.as_ref()).and_then(|(control, (_, _, state))| {
                 let model = match (previous, published_snapshot) {
-                    (Some(publication), Some(published)) if std::ptr::eq(published, control) => &publication.model,
+                    (Some(publication), Some(published)) if std::ptr::eq(published, control) => &*publication.model,
                     _ => state.model.as_deref()?,
                 };
                 let sha = control.active_model_sha256();
@@ -3991,14 +3991,29 @@ impl ControlSolver {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
                 }
+                // Each value is serialized once per publication that
+                // changes it: a release that changes only one of the two
+                // keeps the other's encoding, and the snapshot's identity
+                // is the digest of the text just encoded.
+                let model = match previous {
+                    Some(publication) if publication.model_sha256 == *sha => publication.model.clone(),
+                    _ => mm_core::engine::Encoded::of(Arc::new(m.clone()))?,
+                };
+                let snapshot = match (snapshot, previous.and_then(|publication| publication.snapshot.as_ref())) {
+                    (Some(snapshot), Some(published)) if snapshot == **published => Some(published.clone()),
+                    (Some(snapshot), _) => {
+                        let encoded = mm_core::engine::Encoded::of(Arc::new(snapshot))?;
+                        let _ = encoded.value().sha256_cache.set(encoded.sha256());
+                        Some(encoded)
+                    }
+                    (None, _) => None,
+                };
                 let publication = Publication {
-                    model: m.clone(),
+                    model,
                     model_sha256: sha.clone(),
                     adapter_binding: adapter_binding.clone(),
-                    snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
-                    model_encoded: mm_core::engine::EncodedValue::of(m)?,
-                    snapshot_encoded: snapshot.as_ref().map(mm_core::engine::EncodedValue::of).transpose()?,
-                    snapshot: snapshot.map(Arc::new),
+                    snapshot_sha256: snapshot.as_ref().map(|snapshot| snapshot.value().sha256()).transpose()?,
+                    snapshot,
                 };
                 last_publication = Some(Arc::new(publication));
             }

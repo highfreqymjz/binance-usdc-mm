@@ -1917,11 +1917,10 @@ pub(crate) fn run_stoppable(
                                     ),
                             );
                         }
-                        // No commit here (PR 87): the Core journal commits on its
-                        // own when a group bound is reached at an append
-                        // (`Journal::append_deferred`), the batch is committed
-                        // at its end, and every send's durable attempt commits
-                        // all before it, the canonical fact prefix included.
+                        // No commit here: the turn's flush hands the batch to
+                        // the journal's durability worker at its end, and
+                        // every risk-adding send's durable attempt covers all
+                        // before it, the canonical fact prefix included.
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
                             runlog.emit(
@@ -1961,8 +1960,10 @@ pub(crate) fn run_stoppable(
                     }
                 }
             }
-            // The batch is durable before the model, the driver, the control
-            // socket or the next turn can act on it.
+            // The batch is applied. Its records are staged in the journal:
+            // facts are already with the durability worker, observations
+            // leave with this turn's flush. No send that can add risk
+            // precedes its own durable attempt, which covers them.
             latency.record_batch(drained);
             {
                 // Separated operational rates (#111), as deltas of the
@@ -1988,7 +1989,6 @@ pub(crate) fn run_stoppable(
                 });
                 last_counts = now_counts;
             }
-            let committing = Instant::now();
             // Only what takes or replaces the journal's files waits for a
             // turn without a flush in flight: beginning a checkpoint (its
             // commit would otherwise wait on this thread for that flush and
@@ -1996,17 +1996,9 @@ pub(crate) fn run_stoppable(
             // The model tick, the decision and the control install do not:
             // their records are staged in memory and written by the
             // durability worker, and with an fsync of 70–150 ms a flush is
-            // in flight on most turns.
+            // in flight on most turns. The turn's own flush starts at its
+            // end, after this.
             let journal_flushing = engine.journal_flush_in_progress()?;
-            // What is still pending here is deferrable (public evidence,
-            // health, read-only service records) or a background record (a
-            // decision, a control install): its fsync runs on the
-            // durability worker, one range at a time. Synced inline it
-            // blocked this thread about 60 times a second on Tokyo (IO
-            // pressure ~11%). Anything a send, fill or checkpoint needs is
-            // made durable on its own.
-            engine.flush_pending_async()?;
-            latency.record_since(Stage::WalCommit, committing);
             if !journal_flushing && checkpoint_cut {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
@@ -2320,22 +2312,44 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
+            if let Some(driver) = &mut driver
+                && driver.unsent_dispatch()
+            {
+                // The last check of an order write still held back (K8):
+                // its attempt durable, then the hard facts as this turn
+                // left them. A write that passes leaves when the turn ends;
+                // the records staged after its attempt (public evidence,
+                // health, later decisions) follow on the durability worker
+                // and are not waited for, the attempt and everything
+                // before it being durable.
+                driver.revalidate_pending(&mut engine, &session)?;
+            }
+            // The turn's one flush: what it staged and nobody waits for
+            // (public evidence, health, read-only service records, a
+            // decision, a control install) goes to the durability worker,
+            // one range at a time. Synced inline it blocked this thread
+            // about 60 times a second on Tokyo (IO pressure ~11%). Anything
+            // a send or a checkpoint needs is made durable on its own.
+            engine.flush_pending_async()?;
             latency.record_fsyncs(engine.journal_fsyncs());
+            for ns in engine.take_journal_fsync_ns() {
+                latency.record(Stage::WalCommit, ns);
+            }
             latency.flush_if_due(&runlog);
             if let Some(driver) = &mut driver {
-                if driver.unsent_dispatch() {
-                    // The last check of an order write still held back
-                    // (K8): its attempt durable, then the hard facts as
-                    // this turn left them. A write that passes leaves when
-                    // the turn ends; the records staged after its attempt
-                    // (public evidence, health, later decisions) follow on
-                    // the durability worker and are not waited for, the
-                    // attempt and everything before it being durable.
-                    driver.revalidate_pending(&mut engine, &session)?;
-                    engine.flush_pending_async()?;
-                }
                 driver.finish_mutation_turn();
-                driver.hand_off(IDLE_PARK);
+                // A fact that arrives is never held back for the handoff.
+                driver.hand_off(|| {
+                    if buffered.is_none() {
+                        match rx.try_recv() {
+                            Ok(record) => buffered = Some(record),
+                            Err(mpsc::TryRecvError::Empty) => return false,
+                            // The park below sees the closed queue.
+                            Err(mpsc::TryRecvError::Disconnected) => return true,
+                        }
+                    }
+                    true
+                });
             }
             if drained == 0 && buffered.is_none() {
                 // A bounded park avoids an idle spin while preserving
@@ -2449,9 +2463,7 @@ pub(crate) fn run_stoppable(
 /// Longest one turn drains ingress before it serves the clock, the driver and
 /// the deadlines again.
 const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
-/// Longest idle park of the service loop between turns without evidence,
-/// and the longest it holds its next turn for a released order write to
-/// reach its socket (`Driver::hand_off`).
+/// Longest idle park of the service loop between turns without evidence.
 const IDLE_PARK: Duration = Duration::from_millis(5);
 /// Shortest interval between two published status snapshots.
 const STATUS_INTERVAL: Duration = Duration::from_millis(50);

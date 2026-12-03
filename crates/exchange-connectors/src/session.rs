@@ -78,7 +78,7 @@ pub struct DecisionNote {
     pub now_ns: u64,
     pub trigger: Option<String>,
     pub elapsed_ns: u64,
-    pub record: Option<DecisionRecord>,
+    pub record: Option<std::sync::Arc<DecisionRecord>>,
     pub refusal: Option<String>,
 }
 
@@ -536,10 +536,11 @@ impl Session {
         let Some((evaluated_ns, evaluated, elapsed_ns)) = finished else { return Ok(()) };
         let deferred = evaluated_ns < now_ns;
         // The record's journal form was encoded by the worker: the event
-        // thread applies it and links it into the chain.
-        let result = evaluated.and_then(|(record, encoded)| {
-            engine.apply_decision_encoded(record.clone(), &encoded, now_ns)?;
-            Ok(record)
+        // thread applies it and links it into the chain. The record itself
+        // is shared, not copied, by the event, the state and the note.
+        let result = evaluated.and_then(|evaluated| {
+            engine.commit_decision(&evaluated, now_ns)?;
+            Ok(std::sync::Arc::clone(evaluated.value()))
         });
         let result = match result {
             // A deferred record that no longer binds (an order or command
@@ -1817,8 +1818,8 @@ pub enum Step {
     NeedsEvidence(Work),
 }
 
-/// A decision record with its journal encoding (`mm_core::engine::EncodedValue`).
-type Evaluated = (mm_core::engine::DecisionRecord, mm_core::engine::EncodedValue);
+/// A decision record with its journal encoding.
+type Evaluated = mm_core::engine::Encoded<mm_core::engine::DecisionRecord>;
 
 /// The economic search off the event thread.
 struct DecisionWorker {
@@ -1861,10 +1862,7 @@ impl DecisionWorker {
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     // The journal JSON of the record is encoded here, not
                     // on the event thread that commits it.
-                    let result = result.and_then(|record| {
-                        let encoded = mm_core::engine::EncodedValue::of(&record)?;
-                        Ok((record, encoded))
-                    });
+                    let result = result.and_then(|record| mm_core::engine::Encoded::of(std::sync::Arc::new(record)));
                     if outbox.send((now_ns, result, elapsed)).is_err() {
                         return;
                     }

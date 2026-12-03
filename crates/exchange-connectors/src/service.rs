@@ -24,7 +24,7 @@ pub const QUERY_LATE: &str = "query response exceeded its bounded completion dea
 /// (`Response::derive`). The event thread commits the record and compares.
 pub(crate) struct Answer {
     response: Response,
-    record: Result<mm_core::engine::Encoded>,
+    record: Result<(u64, mm_core::engine::Encoded<str>)>,
 }
 impl Answer {
     /// Status, headers and partial bytes are evidence too. A JSON envelope
@@ -41,7 +41,7 @@ impl Answer {
                 if raw.len() > maximum {
                     return Err("service response outside bounded evidence contract".into());
                 }
-                mm_core::engine::Encoded::service_response(id, raw)
+                Ok((id, mm_core::engine::Encoded::<str>::of(raw.into())?))
             });
         response.derive(rules);
         Self { response, record }
@@ -50,12 +50,12 @@ impl Answer {
 fn persist_response(
     engine: &mut Engine,
     kind: Kind,
-    record: Result<mm_core::engine::Encoded>,
+    record: Result<(u64, mm_core::engine::Encoded<str>)>,
 ) -> Result<()> {
-    let record = record?;
+    let (id, raw) = record?;
     let started = std::time::Instant::now();
-    let bytes = record.payload_bytes();
-    engine.apply_encoded(record)?;
+    let bytes = raw.json().len();
+    engine.service_response(id, &raw)?;
     if started.elapsed().as_millis() >= 100 {
         eprintln!("service response {kind:?}: {bytes} payload bytes journaled in {} ms",
             started.elapsed().as_millis());

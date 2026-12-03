@@ -616,9 +616,9 @@ impl Driver {
         self.bootstrap_proof = None;
         Ok(())
     }
-    /// Checks an order write that has not yet reached its socket once
-    /// against the latest committed state, after a batch of ingress records
-    /// was applied and made durable: health is derived from the committed
+    /// Checks an order write that has not yet reached its socket against
+    /// the latest committed state once its attempt is durable, after a
+    /// batch of ingress records was applied: health is derived from the committed
     /// facts (`Session::refresh_health`), then the write's admission checks
     /// are run again (`AsyncDispatch::recheck`). A write that still passes
     /// goes on; one that fails is revoked, nothing is sent, and its refusal
@@ -687,11 +687,12 @@ impl Driver {
     /// begins meanwhile pauses it and it repeats those reads after the
     /// turn, for as long as turns follow each other without a park. Nothing
     /// is applied while this waits, so the write leaves on exactly the
-    /// state it was last checked against. At most `bound`: a worker that
-    /// needs longer is paused and checked again as before.
-    pub(crate) fn hand_off(&self, bound: std::time::Duration) {
+    /// state it was last checked against. A stream record that arrives
+    /// (`arrived`) ends the wait at once: the next turn processes it, and
+    /// the write is paused and checked again as before.
+    pub(crate) fn hand_off(&self, arrived: impl FnMut() -> bool) {
         if let Some(task) = &self.dispatch {
-            task.await_handoff(bound);
+            task.await_handoff(arrived);
         }
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {

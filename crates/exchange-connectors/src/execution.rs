@@ -761,17 +761,21 @@ impl AsyncDispatch {
         Ok(true)
     }
     /// Wait until the released write has been handed to its socket, was
-    /// revoked or failed, for at most `bound` (`Driver::hand_off`).
-    pub(crate) fn await_handoff(&self, bound: std::time::Duration) {
+    /// revoked or failed (`Driver::hand_off`). `arrived` ends the wait at
+    /// once: it reports a fact waiting to be processed, which is never held
+    /// back for a send. The write's own completion deadline is the last
+    /// bound; its worker and every stream worker unpark this thread.
+    pub(crate) fn await_handoff(&self, mut arrived: impl FnMut() -> bool) {
         use std::sync::atomic::Ordering;
-        let started = std::time::Instant::now();
         while !self.finished
             && self.handoff.load(Ordering::Acquire) == WRITE_PERMITTED
             && !self.worker_finished()
+            && !arrived()
         {
-            let Some(left) = bound.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else {
+            let left = self.completion_deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
                 return;
-            };
+            }
             std::thread::park_timeout(left);
         }
     }

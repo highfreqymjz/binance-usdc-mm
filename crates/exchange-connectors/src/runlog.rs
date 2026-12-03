@@ -1252,7 +1252,7 @@ pub enum Stage {
     Private,
     /// Order/account reconciled with venue truth (reconciled stage boundary).
     Reconciled,
-    /// The end-of-turn Core group commit (fsync included).
+    /// One write and fsync of the Core journal by its durability worker.
     WalCommit,
     /// Receive → each full-chain mark (`stage_marks::Mark`).
     ReceiveToDecode,
