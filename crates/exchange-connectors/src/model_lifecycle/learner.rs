@@ -85,12 +85,15 @@ fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
 /// One release of the model and its operating evidence, handed from the
 /// background solver to the lifecycle on the event thread.
 pub struct Publication {
-    pub model: Model,
+    /// The model and the control snapshot, each with its journal JSON
+    /// encoded here on the learning thread (`mm_core::engine::Encoded`):
+    /// the event thread installs them without encoding them.
+    pub model: mm_core::engine::Encoded<Model>,
     pub model_sha256: String,
     pub adapter_binding: String,
     /// Shared with the Core event that installs it: the event thread
     /// neither copies nor re-encodes it beyond its WAL record.
-    pub snapshot: Option<Arc<ControlSnapshot>>,
+    pub snapshot: Option<mm_core::engine::Encoded<ControlSnapshot>>,
     pub snapshot_sha256: Option<String>,
 }
 
@@ -2397,13 +2400,10 @@ impl OperatingWindows {
             && now_ns > last
         {
             let dt = (now_ns - last) as f64 / 1e9;
-            let position = before.ledger.position.checked_abs().ok_or("operating inventory overflow")?;
-            let margin = after
-                .config
-                .contract
-                .required_margin(after.config.contract.notional(mark.price_atoms, position)?)?
-                as f64
-                / money_scale;
+            // The capital the constraint prices (`RESOURCE_DIMENSIONS`): the
+            // margin of the position and of every own order resting or in
+            // flight over the interval, at the margin Mark.
+            let margin = before.occupied_margin_at(mark.margin_atoms()?)? as f64 / money_scale;
             self.capital_seconds += margin * dt;
         }
         if let Some(last_mark) = self.last_mark
@@ -2416,7 +2416,11 @@ impl OperatingWindows {
         }
         self.last_clock_ns = Some(now_ns);
         self.last_mark = Some(mark.price_atoms);
-        if matches!(event, Event::Attempt { .. }) {
+        // The requests the constraint prices: economic commands as they are
+        // sent. A protective reduction is outside the request authorization.
+        if let Event::Attempt { command_id, .. } = event
+            && before.is_economic_command(*command_id)?
+        {
             self.attempted_requests = self.attempted_requests.saturating_add(1);
         }
         let mut counted = std::collections::BTreeSet::new();
@@ -2473,9 +2477,10 @@ impl OperatingWindows {
         // violations do not.
         let sufficient = fills >= authorization.minimum_window_fills;
         // Each multiplier moves on every completed window that observes its
-        // own violation: the request count and the margin held are exact in
-        // every window; the quadratic variation estimates the risk rate
-        // when the Official Mark stayed fresh through the window.
+        // own violation: the economic request count and the margin held by
+        // the position and the own orders are exact in every window; the
+        // quadratic variation estimates the risk rate when the Official
+        // Mark stayed fresh through the window.
         let observed = [!self.mark_uncovered, true, true];
         // Violations e (positive: the constraint is violated).
         let violations = [
@@ -2555,27 +2560,45 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
+    state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
-    let drift = official_mark.drift_per_second(confidence);
-    let fill_markout = official_mark.trade_markouts().conditional(confidence);
+    // The response operator of the installed law at the learned event marks
+    // (#407 K1), over the operating horizon: built here, on the Learner
+    // thread, and carried in memory with the evidence.
+    let horizon_seconds = end.saturating_sub(state.clock_ns) as f64 / 1e9;
+    let mut price_response = official_mark.trade_impacts()
+        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds);
+    let operator = price_response.as_ref().map(|response| response.operator(&model.market.parameters)).transpose()?;
+    // Its prospective score over the Official-Mark intervals completed so
+    // far (#407 K1), kept by the public learner with its checkpoint.
+    if let Some(response) = price_response.as_mut() {
+        response.prospective = official_mark.response_score(&model.market.parameters_sha256);
+    }
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("official mark: variance {rate:?} ticks²/s drift {drift:?} ticks/s at confidence {confidence}");
-            eprintln!("official mark after trades (ticks, [sell, buy aggressor][1/10/60/300 s]): {:?}",
-                fill_markout.map(|sides| sides.map(|side| side.map(|value| (value.midpoint(), value.width())))));
+            eprintln!("official mark: variance {rate:?} ticks²/s");
+            eprintln!("conditional price response (per law channel: events, mean g, mean mid jump ticks, its standard error): {:?}; operator defect {:?} over {horizon_seconds} s",
+                price_response.as_ref().map(|response| response.impacts.iter()
+                    .map(|impact| (impact.events, impact.excitation_strength, impact.jump_ticks, impact.jump_standard_error()))
+                    .collect::<Vec<_>>()),
+                operator.as_ref().map(|operator| operator.defect));
+            eprintln!("conditional price response by quantity class (per law channel: from lots, events, mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
+                price_response.as_ref().map(|response| response.classes.iter().map(|classes| classes.iter()
+                    .map(|class| (class.lower_lots, class.events, class.excitation_strength, class.jump_ticks,
+                        class.jump_ticks_squared, class.forecast_events, class.forecast_error_ticks,
+                        class.forecast_error_ticks_squared))
+                    .collect::<Vec<_>>()).collect::<Vec<_>>()));
+            eprintln!("conditional price response prospective score over Official-Mark intervals (intervals, mean error ticks, mean squared error ticks², mean squared realized mid change ticks²): {:?}",
+                price_response.as_ref().and_then(|response| response.prospective)
+                    .map(|score| (score.intervals, score.error_ticks, score.error_ticks_squared, score.realized_ticks_squared)));
         }
     }
-    let law = match drift {
-        Some(drift) => fingerprint(&("local-mark-drift-v1", &law, drift, confidence))?,
-        None => law,
-    };
-    let law = match fill_markout {
-        Some(markout) => fingerprint(&("local-mark-fill-markout-v1", &law, markout))?,
+    let law = match &price_response {
+        Some(response) => fingerprint(&("local-conditional-price-response-v1", &law, response))?,
         None => law,
     };
     Ok(OfficialMarkRiskEvidence {
@@ -2592,12 +2615,8 @@ fn local_mark_risk(
             clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
-            drift_ticks_per_second: drift,
-            fill_markout_ticks: fill_markout,
-            drift_point_ticks_per_second: drift.and(official_mark.drift_point())
-                .filter(|point| drift.is_some_and(|drift| drift.lower <= *point && *point <= drift.upper)),
-            fill_markout_point_ticks: fill_markout.and(official_mark.trade_markouts().conditional_point()),
         },
+        price_response,
     })
 }
 
@@ -3371,7 +3390,9 @@ pub(super) enum Awaits {
 pub(super) struct ControlSolver {
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
-    model: Option<(Model, String)>,
+    /// The candidate model with its journal encoding and identity: it is
+    /// serialized once, when it is formed (`Model::encoded`).
+    model: Option<(mm_core::engine::Encoded<Model>, String)>,
     /// State sequence at which this solver formed the pending cold-start memory.
     pending_memory_cut: Option<u64>,
     execution_evaluated_cut: Option<(u64, [u8; 32])>,
@@ -3463,21 +3484,23 @@ impl ControlSolver {
         if model.is_none()
             && let Some(state) = replay_state
             && state.model_cuts_verified()
-            && let Some(installed) = state.model.as_deref()
+            && let Some(installed) = state.model.as_ref()
             && installed.contract_sha256 == contract_sha256
             && Some(installed.expires_ns) == expires_ns
             && state.clock_ns < installed.expires_ns
             && installed.support == public.support
             && last_publication.as_ref().is_none_or(|release| installed.covers_model_evidence(&release.model))
         {
-            model = Some((installed.clone(), installed.sha256()?));
+            let encoded = Arc::clone(installed).encoded()?;
+            let sha = encoded.sha256();
+            model = Some((encoded, sha));
         }
         let candidate = incumbent.filter(|candidate| {
             if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels)) {
                 return false;
             }
-            let incumbent = model.as_ref().map(|(model, _)| model)
-                .or_else(|| last_publication.as_ref().map(|release| &release.model)
+            let incumbent = model.as_ref().map(|(model, _)| &**model)
+                .or_else(|| last_publication.as_ref().map(|release| &*release.model)
                     .filter(|model| matches_replacement(&model.market)));
             incumbent.is_none_or(|model| {
                 let trained = &model.market.trained_through;
@@ -3654,11 +3677,12 @@ impl ControlSolver {
                         let rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
                         match rebuilt.validate() {
                             Ok(()) => {
-                                let sha = rebuilt.sha256()?;
+                                let encoded = Arc::new(rebuilt).encoded()?;
+                                let sha = encoded.sha256();
                                 if revised_market.is_some() {
                                     pending_memory_cut = state.model.is_none().then_some(state.sequence);
                                 }
-                                model = Some((rebuilt, sha));
+                                model = Some((encoded, sha));
                                 execution_evaluated_cut = Some((*seq, *hash));
                             }
                             Err(reason) => current.last_refusal = Some(format!("model refresh: {reason}")),
@@ -3670,7 +3694,9 @@ impl ControlSolver {
         }
         if let Some((candidate, candidate_sha)) = &model {
             let previous = last_publication.as_deref();
-            let published_snapshot = previous.and_then(|publication| publication.snapshot.as_deref());
+            let published_snapshot = previous
+                .and_then(|publication| publication.snapshot.as_ref())
+                .map(|snapshot| &**snapshot);
             // A model-only release can leave Trader on its verified bundle.
             // Keep that inventory solve available after publication and restart.
             let last_snapshot = current.position.as_ref().and_then(|(_, _, state)| {
@@ -3696,7 +3722,7 @@ impl ControlSolver {
             // candidate from the newest law.
             let in_force = last_snapshot.zip(current.position.as_ref()).and_then(|(control, (_, _, state))| {
                 let model = match (previous, published_snapshot) {
-                    (Some(publication), Some(published)) if std::ptr::eq(published, control) => &publication.model,
+                    (Some(publication), Some(published)) if std::ptr::eq(published, control) => &*publication.model,
                     _ => state.model.as_deref()?,
                 };
                 let sha = control.active_model_sha256();
@@ -3705,10 +3731,12 @@ impl ControlSolver {
                     && model.market.shares_memory_basis(&candidate.market))
                     .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns)))
             });
-            let (m, sha, released_with_control) = match &in_force {
-                Some((model, sha, true)) => (*model, sha, false),
-                Some(_) => (candidate, candidate_sha, true),
-                None => (candidate, candidate_sha, false),
+            // `encoded`: the candidate comes with its journal encoding; the
+            // model in force is the one already published or installed.
+            let (m, sha, released_with_control, encoded) = match &in_force {
+                Some((model, sha, true)) => (*model, sha, false, None),
+                Some(_) => (&**candidate, candidate_sha, true, Some(candidate)),
+                None => (&**candidate, candidate_sha, false, Some(candidate)),
             };
             solved_model_sha256 = Some(sha.clone());
             let mut snapshot = last_snapshot.cloned();
@@ -3745,7 +3773,7 @@ impl ControlSolver {
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
@@ -3753,7 +3781,10 @@ impl ControlSolver {
                     _ => None,
                 });
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    exit_value::rows(state, m, &through, scope, authorization, mark_variation));
+                    exit_value::rows(
+                        state, m, &through, scope, authorization, mark_variation,
+                        official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
+                    ));
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;
                     order_value::structural_evidence(state, m, &through, funding, rows, authorization, mark_variation)
@@ -4132,12 +4163,35 @@ impl ControlSolver {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
                 }
+                // Each value is serialized once per publication that
+                // changes it: a release that changes only one of the two
+                // keeps the other's encoding, and the snapshot's identity
+                // is the digest of the text just encoded.
+                let model = match previous {
+                    Some(publication) if publication.model_sha256 == *sha => publication.model.clone(),
+                    // The model in force, released again by a learner that
+                    // did not publish it (after a restart), is encoded here
+                    // once; a candidate was encoded when it was formed.
+                    _ => match encoded {
+                        Some(encoded) => encoded.clone(),
+                        None => Arc::new(m.clone()).encoded()?,
+                    },
+                };
+                let snapshot = match (snapshot, previous.and_then(|publication| publication.snapshot.as_ref())) {
+                    (Some(snapshot), Some(published)) if snapshot == **published => Some(published.clone()),
+                    (Some(snapshot), _) => {
+                        let encoded = mm_core::engine::Encoded::of(Arc::new(snapshot))?;
+                        let _ = encoded.value().sha256_cache.set(encoded.sha256());
+                        Some(encoded)
+                    }
+                    (None, _) => None,
+                };
                 let publication = Publication {
-                    model: m.clone(),
+                    model,
                     model_sha256: sha.clone(),
                     adapter_binding: adapter_binding.clone(),
-                    snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
-                    snapshot: snapshot.map(Arc::new),
+                    snapshot_sha256: snapshot.as_ref().map(|snapshot| snapshot.value().sha256()).transpose()?,
+                    snapshot,
                 };
                 last_publication = Some(Arc::new(publication));
             }

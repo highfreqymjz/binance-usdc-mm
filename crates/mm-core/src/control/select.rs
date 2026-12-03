@@ -735,6 +735,7 @@ pub(crate) fn inventory_reference_rows(
         mark_variation: continuation.mark_variation()?,
         capital_money: waiting_capital.upper,
         requests: 0.0,
+        price_response: continuation.price_response(),
     };
     if review.is_none() {
         *review = Some(kernel::InventoryReview::new(
@@ -1042,7 +1043,9 @@ struct LiveScan<'a> {
     continuation: Option<std::sync::Arc<kernel::QueueContinuationLaw>>,
     /// The point quantity law of each aggregate-trade channel.
     pmfs: Vec<kernel::ServicePmf>,
-    service_tails: std::cell::RefCell<std::collections::HashMap<(usize, usize), kernel::Series>>,
+    /// By (live channel, serving channel, function of the serving channel:
+    /// 0 its tail T, 1 its I).
+    service_tails: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), kernel::Series>>,
     values: super::inventory::PointValueStrip,
     latency: Option<&'a super::model::ConfirmationLatencyLaw>,
     rejection: Option<f64>,
@@ -1050,12 +1053,14 @@ struct LiveScan<'a> {
     touch: Touch,
     inventory: i64,
     money_per_lot_tick: f64,
-    maker_fee_rate: f64,
+    fee: super::reward::MakerFee,
     risk_weight: f64,
     request_weight: f64,
     capital_weight: f64,
     remaining: f64,
-    tails: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[f64]>>>,
+    tails: std::cell::RefCell<std::collections::HashMap<(usize, u64), std::rc::Rc<[[f64; 2]]>>>,
+    /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
+    reference_ticks: f64,
     capital: std::cell::RefCell<std::collections::HashMap<(i64, u64), f64>>,
 }
 
@@ -1069,24 +1074,39 @@ impl LiveScan<'_> {
         Ok((share * ahead.upper).max(ahead.lower))
     }
 
-    /// T_k = P(S ≥ ⌈a + k⌉) for k = 0..=lots (at least) on `channel`
-    /// (T_0 = 1), shared by every action and quantity of the decision.
-    fn tails(&self, channel: usize, queue: f64, lots: i64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<[f64]>> {
+    /// [T_k, I_k] for k = 0..=lots (at least) on `channel`: T_k = P(S ≥ ⌈a + k⌉)
+    /// (T_0 = 1) and I_k = E[d(S) + ḡ(S)e; S ≥ ⌈a + k⌉] (I_0 over every S),
+    /// each threshold evaluated once (`InventoryReview::point_service`,
+    /// #407 K1/K2). Shared by every row, action and quantity of the decision.
+    fn tails(&self, channel: usize, queue: f64, lots: i64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<[[f64; 2]]>> {
         let lots = usize::try_from(lots).map_err(|_| "negative point service quantity")?;
         let key = (channel, queue.to_bits());
         if let Some(tails) = self.tails.borrow().get(&key).filter(|tails| tails.len() > lots) {
             return Ok(std::rc::Rc::clone(tails));
         }
         work.charge(lots + 1)?;
-        reserve_solver_items::<f64>(work, lots + 1)?;
+        reserve_solver_items::<[f64; 2]>(work, lots + 1)?;
         let mut tails = Vec::with_capacity(lots + 1);
-        tails.push(1.0);
+        tails.push([1.0, self.review.point_service(channel, 1.0)?.1]);
         for k in 1..=lots {
-            tails.push(self.review.point_service_tail(channel, queue + k as f64)?);
+            let (tail, impact) = self.review.point_service(channel, queue + k as f64)?;
+            tails.push([tail, impact]);
         }
-        let tails: std::rc::Rc<[f64]> = tails.into();
+        let tails: std::rc::Rc<[[f64; 2]]> = tails.into();
         self.tails.borrow_mut().insert(key, std::rc::Rc::clone(&tails));
         Ok(tails)
+    }
+
+    /// C_k = E[ΔM̃ · 1{S ≥ ⌈a + k⌉}] of a trade row (#407 K4): I_k + k_row·T_k,
+    /// ticks, from the row's `carried_ticks` and the channel's [T_k, I_k].
+    fn reached_change(carried_ticks: f64, tail: [f64; 2]) -> f64 {
+        tail[1] + carried_ticks * tail[0]
+    }
+
+    /// Signed Maker fee of one lot filled at `price` (`reward::MakerFee`:
+    /// the same per-lot fee as the reference rows, #407 K4).
+    fn fee_per_lot(&self, price: i64) -> Result<f64> {
+        self.fee.per_lot(price).ok_or_else(|| "Unknown: Maker fee has no exact value at this price".into())
     }
 
     /// Point margin money of `gross` lots quoted up to `price`.
@@ -1154,24 +1174,34 @@ impl LiveScan<'_> {
         Ok(ahead as i64)
     }
 
-    /// E[T_serving(x − S); S < x] = Σ_{k<x} P(S = k) P(S' ≥ x − k): a lot at
-    /// position x that the live row's aggregate S on `live` does not fill,
-    /// served by one aggregate on `serving` afterwards.
-    fn tail_after_service(&self, live: usize, serving: usize, x: i64, work: &mut dyn SolverWork) -> Result<f64> {
+    /// Σ_{k<x} m_live(k) f_serving(x − k): a lot at position x that the live
+    /// row's aggregate S on `live` does not fill, served by one aggregate on
+    /// `serving` afterwards. `measure` is the live quantity measure: 0 its
+    /// probability P(S = k), 1 that probability weighted by the class mark
+    /// d(k) + ḡ(k)e. `function` is f of the serving channel: 0 its tail T,
+    /// 1 its I (`tails`).
+    fn after_service(
+        &self, live: usize, measure: usize, serving: usize, function: usize, x: i64, work: &mut dyn SolverWork,
+    ) -> Result<f64> {
         let pmf = self.pmfs.get(live).ok_or("queue service channel outside the market law")?;
         let mut tails = self.service_tails.borrow_mut();
-        let series = tails.entry((live, serving)).or_insert_with(|| kernel::Series::new(pmf.ratio(), 0.0));
+        let series = tails.entry((live, serving, function)).or_insert_with(|| kernel::Series::new(pmf.ratio(), 0.0));
         let needed = x.saturating_sub(1);
         if series.len() < needed {
             let more = usize::try_from(needed - series.len()).map_err(|_| "queue tail length overflow")?;
             work.charge(more)?;
             reserve_solver_items::<f64>(work, more.saturating_mul(3))?;
             while series.len() < needed {
-                series.push(self.review.point_service_tail(serving, (series.len() + 1) as f64)?);
+                let position = (series.len() + 1) as f64;
+                let (tail, impact) = self.review.point_service(serving, position)?;
+                series.push(if function == 0 { tail } else { impact });
             }
         }
         work.charge(pmf.work())?;
-        pmf.convolve(series, x, needed)
+        match measure {
+            0 => pmf.convolve(series, x, needed),
+            _ => self.review.impact_pmf(live)?.convolve(series, x, needed),
+        }
     }
 
     /// Queue values U(ℓ), ℓ = 0..=width, of an order after live row `row`
@@ -1201,9 +1231,12 @@ impl LiveScan<'_> {
     ///   keep(ℓ) = Σ_{j≤ℓ} [W_j (e + V(q'+sj, t_j) − V(q'+s(j−1), t_j)) + s u C_j
     ///             − ν_c Δc_j D_j] − ν_r (1 − N_ℓ − W_ℓ),
     ///   cancel(ℓ) = −ν_r (1 − N_ℓ),
-    /// with e = s u (M + ΔM_row − p) − f u p the edge at the row's Mark,
+    /// with e = s u (M̃ − p) − fee(p) the edge at the cut's prediction price,
     /// (W, C, F, D)_j the continuation at lot j's position after the row
-    /// (its expectation over S when the row serves the order), N_j the
+    /// (its expectation over S when the row serves the order), with the
+    /// row's own change added to C_j: W_j ΔM̃_row for a row that does not
+    /// serve the order, and Σ_{k<x} P(S = k) ΔM̃_row(k) W(x − k) by the
+    /// quantity k of the aggregate when it does (#407 K1/K4), N_j the
     /// probability that the row itself fills lot j, Δc_j lot j's margin and
     /// t_j = t − τ_row − F_j/W_j its conditional mean fill time: exact for V
     /// affine in time over the fill times. An order behind its touch after
@@ -1222,7 +1255,7 @@ impl LiveScan<'_> {
             Some(channel) => Some(self.tails(channel, queue, present.width, work)?),
             None => None,
         };
-        let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j]);
+        let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j][0]);
         let mut values = Vec::with_capacity(width + 1);
         values.push(0.0);
         let reachable = Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks);
@@ -1240,8 +1273,8 @@ impl LiveScan<'_> {
         let s = f64::from(side);
         let u = self.money_per_lot_tick;
         let later = self.remaining - row.elapsed_seconds;
-        let edge = s * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - price as f64)
-            - self.maker_fee_rate * u * price as f64;
+        let edge = s * u * (self.reference_ticks - price as f64)
+            - self.fee_per_lot(price)?;
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
         for j in 1..=width {
@@ -1249,12 +1282,20 @@ impl LiveScan<'_> {
             let (fill, mark, seconds, rest) = match &series {
                 Some((channel, series)) => {
                     let pmf = &self.pmfs[*channel];
-                    work.charge(pmf.work().saturating_mul(4))?;
+                    work.charge(pmf.work().saturating_mul(5))?;
                     let [w, c, f, d] = *series;
-                    (pmf.convolve(w, x, x - 1)?, pmf.convolve(c, x, x - 1)?,
+                    let fill = pmf.convolve(w, x, x - 1)?;
+                    // The row's change by the quantity it served, carried
+                    // into the later fill.
+                    let row_change = self.review.impact_pmf(*channel)?.convolve(w, x, x - 1)?
+                        + row.carried_ticks * fill;
+                    (fill, pmf.convolve(c, x, x - 1)? + row_change,
                         pmf.convolve(f, x, x - 1)?, pmf.convolve(d, x, x - 1)?)
                 }
-                None => table.at(x),
+                None => {
+                    let (fill, mark, seconds, rest) = table.at(x);
+                    (fill, mark + fill * row.price_change_ticks, seconds, rest)
+                }
             };
             if fill > 0.0 {
                 // Binary64 guard: the conditional mean fill time lies in the
@@ -1283,9 +1324,12 @@ impl LiveScan<'_> {
     /// serving rows at its command survival S, and is gone after (no
     /// request):
     ///   U(ℓ) = Σ_{j≤ℓ} [G_j (e + V(q'+sj) − V(q'+s(j−1))) + s u C_j − ν_c Δc_j τ̄ (1 − N_j)],
-    /// with G_j = Σ π' S T(x_j) and C_j = Σ π' S T(x_j) ΔM' over the serving
-    /// rows at lot j's position x_j after the live row (its expectation over
-    /// S when the row serves the order), N_j as for a resting remainder and
+    /// with e the edge at the cut's prediction price, G_j = Σ π' S T(x_j) and
+    /// C_j = Σ π' S E[ΔM̃'; S' ≥ x_j] over the serving rows at lot j's
+    /// position x_j after the live row, by the serving trade's quantity S'
+    /// (#407 K1/K4), plus the live row's own change carried into the fill
+    /// (each an expectation over the live quantity when the row serves the
+    /// order, the row's change by that quantity), N_j as for a resting remainder and
     /// τ̄ the review's expected duration; V is taken τ̄ after the live row.
     /// Its exposure after that review is not valued.
     fn in_flight_values(
@@ -1302,11 +1346,11 @@ impl LiveScan<'_> {
             Some(channel) => Some(self.tails(channel, queue, present.width, work)?),
             None => None,
         };
-        let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j]);
+        let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j][0]);
         let mut served_tails = vec![0.0; width + 1];
         let mut markout = vec![0.0; width + 1];
         if Self::at_or_inside(side, price, row.bid_after_ticks, row.ask_after_ticks) {
-            // (channel, Σ π' S, Σ π' S ΔM') over the serving rows.
+            // (channel, Σ π' S, Σ π' S k') over the serving rows.
             let mut channels: Vec<(usize, f64, f64)> = Vec::new();
             for serving in &self.serving[usize::from(side > 0)] {
                 let weight = serving.probability * self.survival(present.life, row.elapsed_seconds, serving.elapsed_seconds)?;
@@ -1314,28 +1358,40 @@ impl LiveScan<'_> {
                 match channels.iter_mut().find(|entry| entry.0 == serving.channel) {
                     Some(entry) => {
                         entry.1 += weight;
-                        entry.2 += weight * serving.mark_change_ticks;
+                        entry.2 += weight * serving.carried_ticks;
                     }
-                    None => channels.push((serving.channel, weight, weight * serving.mark_change_ticks)),
+                    None => channels.push((serving.channel, weight, weight * serving.carried_ticks)),
                 }
             }
             let ahead = Self::ahead_lots(queue)?;
-            for (channel, weight, mark) in channels {
-                let tails = if served.is_none() { Some(self.tails(channel, queue, present.width, work)?) } else { None };
-                for j in 1..=width {
-                    let tail = match (&tails, served) {
-                        (Some(tails), _) => tails[j],
-                        (None, Some(live)) => self.tail_after_service(live, channel, ahead + j as i64, work)?,
-                        (None, None) => return Err("in-flight remainder lost its service".into()),
-                    };
-                    served_tails[j] += weight * tail;
-                    markout[j] += mark * tail;
+            for (channel, weight, carried) in channels {
+                match served {
+                    None => {
+                        let tails = self.tails(channel, queue, present.width, work)?;
+                        for j in 1..=width {
+                            let [tail, impact] = tails[j];
+                            served_tails[j] += weight * tail;
+                            markout[j] += weight * impact + carried * tail + weight * tail * row.price_change_ticks;
+                        }
+                    }
+                    Some(live) => {
+                        for j in 1..=width {
+                            let x = ahead + j as i64;
+                            let tail = self.after_service(live, 0, channel, 0, x, work)?;
+                            served_tails[j] += weight * tail;
+                            // The serving trade's change by its quantity,
+                            // and the live row's by the quantity it served.
+                            markout[j] += weight * self.after_service(live, 0, channel, 1, x, work)?
+                                + carried * tail
+                                + weight * (self.after_service(live, 1, channel, 0, x, work)? + row.carried_ticks * tail);
+                        }
+                    }
                 }
             }
         }
         let later = (self.remaining - row.elapsed_seconds - self.queue_seconds).max(0.0);
-        let edge = s * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - price as f64)
-            - self.maker_fee_rate * u * price as f64;
+        let edge = s * u * (self.reference_ticks - price as f64)
+            - self.fee_per_lot(price)?;
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut values = Vec::with_capacity(width + 1);
         values.push(0.0);
@@ -1380,7 +1436,14 @@ impl LiveScan<'_> {
     /// the row's aggregate trade fills the order it reaches (at or inside
     /// the cut touch on side −aggressor) by the same-price FIFO law,
     /// F = min(ℓ, K) with P(K ≥ k) = T_k, and the successor inventory takes
-    /// V(q', t − τ_row); the reached order adds its own future after the row
+    /// V(q', t − τ_row). Lot k fills only when the aggregate's quantity S
+    /// reaches it, and the row's price change depends on S, so the fills are
+    /// worth Σ_k [T_k e + s u C_k] with e = s u (M̃ − p) − fee(p) the edge at
+    /// the cut's prediction price and C_k = E[ΔM̃ · 1{S ≥ ⌈a⌉ + k}]
+    /// (`reached_change`, #407 K4): the marginal lot k adds
+    /// T_k (e + ΔV_k) + s u C_k, whose price part s·E[ΔM̃ | S ≥ ⌈a⌉ + k] is the
+    /// response to the trades large enough to reach it, not the row's mean.
+    /// The reached order adds its own future after the row
     /// over every quantity of the aggregate (its unfilled lots advance by
     /// it), every other order still resting adds its queue value at its
     /// queue. One aggregate has one aggressor and one price: at most one
@@ -1405,12 +1468,14 @@ impl LiveScan<'_> {
         let side = i64::from(filled.order.side);
         let tails = self.tails(channel, filled.order.queue, filled.lots, work)?;
         let u = self.money_per_lot_tick;
-        let edge = f64::from(filled.order.side) * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - filled.order.price as f64)
-            - self.maker_fee_rate * u * filled.order.price as f64;
-        work.charge(filled.lots.unsigned_abs() as usize + 1)?;
-        let mut value = 0.0;
+        let edge = f64::from(filled.order.side) * u * (self.reference_ticks - filled.order.price as f64)
+            - self.fee_per_lot(filled.order.price)?;
+        work.charge((filled.lots.unsigned_abs() as usize + 1).saturating_mul(2))?;
+        // Σ_k k P(K = k) E[ΔM̃ | K = k] = Σ_{k≥1} C_k.
+        let mut value = f64::from(filled.order.side) * u * (1..=filled.lots as usize)
+            .map(|k| Self::reached_change(row.carried_ticks, tails[k])).sum::<f64>();
         for k in 0..=filled.lots {
-            let mass = if k < filled.lots { tails[k as usize] - tails[k as usize + 1] } else { tails[k as usize] }.max(0.0);
+            let mass = if k < filled.lots { tails[k as usize][0] - tails[k as usize + 1][0] } else { tails[k as usize][0] }.max(0.0);
             if mass == 0.0 { continue; }
             let after = q + side * k;
             let mut outcome = self.value(after, successor)? + k as f64 * edge;
@@ -1450,7 +1515,7 @@ impl LiveScan<'_> {
         let mut cache = RowCache::new();
         for row in &self.rows {
             cache.clear();
-            let hold = u * q * row.mark_change_ticks - self.risk_weight * u * u * q * q * row.mark_variance_ticks;
+            let hold = u * q * row.price_change_ticks - self.risk_weight * u * u * q * q * row.mark_variance_ticks;
             let alive = match action.target { Some((_, life)) => self.alive(life, row.elapsed_seconds)?, None => 0.0 };
             let alternate_alive = if alternate.is_some() { self.alive(Life::AmendInFlight, row.elapsed_seconds)? } else { 0.0 };
             let gone = (1.0 - alive - alternate_alive).max(0.0);
@@ -1488,7 +1553,7 @@ impl LiveScan<'_> {
     /// command laws and tails that valued it: the decision's first
     /// prediction (#407 K7/K8).
     fn forecast(&self, action: &ScanAction, target_lots: i64, work: &mut dyn SolverWork) -> Result<FillMoments> {
-        let (mut fill, mut lots, mut squared, mut mark) = (0.0, 0.0, 0.0, 0.0);
+        let (mut fill, mut lots, mut squared) = (0.0, 0.0, 0.0);
         for row in &self.rows {
             let (Some(aggressor), Some(channel)) = (row.aggressor, row.channel) else { continue };
             let generations = action.target.map(|(order, life)| (order, life, target_lots)).into_iter()
@@ -1501,11 +1566,10 @@ impl LiveScan<'_> {
                 }
                 let weight = row.probability * self.alive(life, row.elapsed_seconds)?;
                 let tails = self.tails(channel, order.queue, quantity, work)?;
-                fill += weight * tails[1];
+                fill += weight * tails[1][0];
                 for k in 1..=quantity as usize {
-                    lots += weight * tails[k];
-                    squared += weight * (2 * k - 1) as f64 * tails[k];
-                    mark += weight * tails[k] * row.mark_change_ticks;
+                    lots += weight * tails[k][0];
+                    squared += weight * (2 * k - 1) as f64 * tails[k][0];
                 }
             }
         }
@@ -1513,7 +1577,6 @@ impl LiveScan<'_> {
             probability: Interval::point(fill.clamp(0.0, 1.0)),
             lots: Interval::point(lots),
             lots_squared: Interval::point(squared),
-            lot_mark_ticks: Some(Interval::point(mark)),
         })
     }
 }
@@ -1529,6 +1592,26 @@ pub struct LiveScanCoverage {
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
     pub elapsed_ns: u64,
+    /// The post prices of each side without an order (0 the ask, 1 the bid).
+    /// Counts only: nothing reads them to value or choose.
+    pub posts: [PostSideCoverage; 2],
+}
+
+/// What became of one side's post prices in a live scan. `prices` is every
+/// price generated; each is in exactly one of the other counts, or was left
+/// out with a reason in `Decision::omissions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostSideCoverage {
+    pub prices: u32,
+    /// All legal quantities valued.
+    pub valued: u32,
+    /// Excluded by the proven upper bound (out of every row's reach).
+    pub out_of_reach: u32,
+    /// No legal quantity: the inventory room is below the venue minimum.
+    pub no_legal_quantity: u32,
+    /// Left unvalued by the deadline or the work budget.
+    pub uncovered: u32,
 }
 
 /// A valued live command, before its plan is formed.
@@ -1602,6 +1685,7 @@ fn score_live_candidates(
         mark_variation: continuation.mark_variation()?,
         capital_money: waiting_capital,
         requests: 0.0,
+        price_response: continuation.price_response(),
     };
     // The public first-arrival law of this cut, shared by every action.
     let review = kernel::InventoryReview::new(
@@ -1680,12 +1764,13 @@ fn score_live_candidates(
         touch: inputs.touch.clone(),
         inventory: lots,
         money_per_lot_tick: inputs.money_per_lot_tick,
-        maker_fee_rate: inputs.maker_fee_rate,
+        fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)?,
         risk_weight: constraints.running_risk,
         request_weight: constraints.resources[super::reward::REQUESTS],
         capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
         remaining,
         tails: Default::default(),
+        reference_ticks: review.point_reference_ticks()?,
         capital: Default::default(),
     };
     let expected_seconds: f64 = scan.rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
@@ -1810,13 +1895,21 @@ fn score_live_candidates(
         let mut side_rows: Vec<&PostRow> = post_rows.iter().filter(|row| row.side == side).collect();
         if side > 0 { side_rows.reverse(); }
         for row in side_rows {
+            let post = usize::from(side > 0);
+            coverage.posts[post].prices += 1;
             if !open {
                 coverage.prices_uncovered += 1;
+                coverage.posts[post].uncovered += 1;
                 continue;
             }
             let maximum = row.max_lots.min(room);
             if !reaches(side, row.price) || maximum < row.minimum {
                 coverage.prices_bounded += 1;
+                if reaches(side, row.price) {
+                    coverage.posts[post].no_legal_quantity += 1;
+                } else {
+                    coverage.posts[post].out_of_reach += 1;
+                }
                 continue;
             }
             let queue = match entry_queue(side, row.price) {
@@ -1836,8 +1929,11 @@ fn score_live_candidates(
             let price = row.price;
             let legal = |target_lots: i64| (row.certified || row.legal(inputs, target_lots).unwrap_or(false))
                 .then_some(LiveCommand::Post { side, price, lots: target_lots });
+            let (valued, uncovered) = (coverage.prices_valued, coverage.prices_uncovered);
             open = value_action(action, &legal, &format!("post-{side}-{price}"),
                 decision, &mut coverage, &mut positives, &mut best_q, work)?;
+            coverage.posts[post].valued += coverage.prices_valued - valued;
+            coverage.posts[post].uncovered += coverage.prices_uncovered - uncovered;
         }
     }
     // Amendments of each resting order. The new generation joins the back

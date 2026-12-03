@@ -1,0 +1,1283 @@
+//! Operating measurements of the running Trader (#408, the acceptance
+//! section "持续高频经营验收"): whether each side was quoted, why not when it
+//! was not, how long the decision and command chain and a refill took, what
+//! the host gave the process and what the ledger booked.
+//!
+//! These are records, never conditions: nothing here is read by a decision,
+//! an admission or a send.
+//!
+//! Every accumulation on the event thread is a fixed number of additions.
+//! Each turn the service loop calls `observe`, which adds the time since the
+//! previous turn to the state that held over it and then reads the state
+//! that holds from now: at most two active orders, the pending commands and
+//! a few committed fields. A state lasts from the turn that first saw it to
+//! the turn that first saw the next one, so a transition is placed within
+//! one loop turn. The window record is assembled once per window; encoding
+//! and file writes are the run log writer's.
+//!
+//! **Quote coverage.** The denominator is the authorized operating time: the
+//! mandate carries an operating authorization, its approved start is
+//! reached, its end is not, and the operating period is not closed. Faults, halts and missing models are
+//! inside it. Per side that time is split into five exclusive states:
+//!
+//! * `resting`: an order of the side is confirmed in the book (a receipt or
+//!   a private event resolved its placement), no command on it is in
+//!   flight and the private and account facts are usable. This is the
+//!   known in-book time and the only time counted as coverage. It starts at
+//!   the local receipt of the confirmation, never at the send: a receipt is
+//!   not the instant the order took effect.
+//! * `unverified`: an order last confirmed in the book while the private
+//!   or account facts are not usable: whether it still rests is unknown.
+//! * `changing`: a confirmed order with a cancel or amendment in flight or
+//!   unresolved. It may already have left the book or moved: unknown effect.
+//! * `placing`: a post in flight or unresolved. It may already rest: unknown
+//!   effect.
+//! * `empty`: no order of the side. Each interval has one primary cause, the
+//!   first in `GAPS` whose condition holds; every cause that holds is also
+//!   added to its own concurrent total.
+//!
+//! Reduce-only orders are protection, not quotes, and are left out.
+//!
+//! **What a decision says about an empty side** holds by order of
+//! application, not by clocks: a record the engine applied binds the orders
+//! and commands of that moment (`Engine::apply_decision`), so it stands
+//! until an observation sees the orders, the commands, the position or the
+//! gates change, or its review passes.
+
+use crate::{
+    execution::SendTrace,
+    runlog::{Category, Event, Latency, Reason, ResourceSample, RunLog, SegmentQuantiles, Stage},
+    session::DecisionNote,
+};
+use mm_core::{
+    control::select::Choice,
+    engine::{CommandStatus, State},
+    joint::control::Action,
+    orders::Pending,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, VecDeque};
+
+/// Side index: 0 the ask (side −1), 1 the bid (side +1).
+const ASK: usize = 0;
+const BID: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Quote {
+    #[default]
+    Empty,
+    Placing,
+    Changing,
+    Unverified,
+    Resting,
+}
+
+/// Causes of a side without an order, in order of precedence: the primary
+/// cause of an interval is the first one that holds.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Gap {
+    /// The mandate does not authorize quoting this side.
+    SideNotAuthorized,
+    /// No complete flat reconciliation has opened the operating period.
+    PeriodNotOpen,
+    /// The book is invalid or its feed is not usable.
+    FeedGap,
+    /// Private or account facts are missing, unusable or unconfirmed, or an
+    /// authority source (exchange rules, server clock) is faulted.
+    AccountGap,
+    /// A halt is latched.
+    Halted,
+    /// The venue rate-limit cooldown blocks every request.
+    RequestCooldown,
+    /// The deadman is not armed or its renewal is due: the engine schedules
+    /// the renewal before any decision.
+    Deadman,
+    /// No usable model: none installed, faulted, unavailable or expired.
+    ModelUnavailable,
+    /// No control snapshot is installed.
+    ControlMissing,
+    /// The installed control snapshot does not cover now or its review expired.
+    ControlExpired,
+    /// A command is prepared or in flight (one command per decision).
+    CommandInFlight,
+    /// A review is due and its record is not applied yet: the search is
+    /// queued or running, or its result waits for the event thread.
+    DecisionPending,
+    /// No applied decision stands for the current orders and no review is
+    /// due: the engine has scheduled nothing to decide. Not a compute gap.
+    NoReviewDue,
+    /// The last decision left prices of this side unvalued at its deadline,
+    /// or stopped before reaching the side.
+    SearchUncovered,
+    /// The last decision ended Unknown, was refused, or reported no scan.
+    DecisionUnknown,
+    /// The last decision generated a post of this side and left it out (not
+    /// legal, not admitted, or its inputs failed), or chose a candidate
+    /// that prepared no command.
+    CandidateRefused,
+    /// Every post price of this side in reach had no legal quantity (the
+    /// inventory room is below the venue minimum) and none was valued.
+    NoLegalQuantity,
+    /// The last decision generated no post price of this side.
+    NoCandidate,
+    /// The last decision valued this side's post prices, or excluded them
+    /// by the proven upper bound, and kept the baseline.
+    EvaluatedNoAction,
+}
+const GAP_COUNT: usize = 19;
+macro_rules! gap_fields {
+    ($($cause:literal),*) => {
+        [
+            [$((concat!("ask_gap_", $cause, "_ns"), concat!("ask_with_", $cause, "_ns"))),*],
+            [$((concat!("bid_gap_", $cause, "_ns"), concat!("bid_with_", $cause, "_ns"))),*],
+        ]
+    };
+}
+/// Per side and cause: the primary total and the concurrent total.
+const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = gap_fields!(
+    "side_not_authorized",
+    "period_not_open",
+    "feed",
+    "account",
+    "halted",
+    "request_cooldown",
+    "deadman",
+    "model_unavailable",
+    "control_missing",
+    "control_expired",
+    "command_in_flight",
+    "decision_pending",
+    "no_review_due",
+    "search_uncovered",
+    "decision_unknown",
+    "candidate_refused",
+    "no_legal_quantity",
+    "no_candidate",
+    "evaluated_no_action"
+);
+const QUOTE_FIELDS: [[&str; 5]; 2] = [
+    ["ask_empty_ns", "ask_placing_ns", "ask_changing_ns", "ask_unverified_ns", "ask_resting_ns"],
+    ["bid_empty_ns", "bid_placing_ns", "bid_changing_ns", "bid_unverified_ns", "bid_resting_ns"],
+];
+const REFILL_FIELDS: [[&str; 3]; 2] = [
+    ["ask_refills_after_fill", "ask_refills_after_cancel", "ask_refill_open_ns"],
+    ["bid_refills_after_fill", "bid_refills_after_cancel", "bid_refill_open_ns"],
+];
+/// Per side: post prices generated, valued, out of reach, without a legal
+/// quantity and left uncovered (`PostSideCoverage`).
+const POST_FIELDS: [[&str; 5]; 2] = [
+    ["ask_post_prices", "ask_post_valued", "ask_post_out_of_reach", "ask_post_no_legal_quantity", "ask_post_uncovered"],
+    ["bid_post_prices", "bid_post_valued", "bid_post_out_of_reach", "bid_post_no_legal_quantity", "bid_post_uncovered"],
+];
+
+fn bit(gap: Gap) -> u32 {
+    1 << gap as usize
+}
+
+/// What held between two observations.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    authorized: bool,
+    quotes: [Quote; 2],
+    /// Causes that hold for each empty side.
+    causes: [u32; 2],
+    position_abs: u64,
+    /// The last turn's drain ended at its bound, not at an empty queue.
+    backlog: bool,
+    /// The book is invalid or its feed unusable; the private or account
+    /// facts are unusable (the `feed` and `account` gap conditions).
+    feed_gap: bool,
+    account_gap: bool,
+    /// A halt is latched while a position is held; a reduce-only order is
+    /// active; an attempt's outcome is unknown.
+    halted_with_position: bool,
+    reduce_order: bool,
+    unknown_command: bool,
+}
+
+#[derive(Clone, Default)]
+struct SideTotals {
+    /// By `Quote`: empty, placing, changing, unverified, resting.
+    quote_ns: [u64; 5],
+    /// By `POST_FIELDS`.
+    posts: [u64; 5],
+    primary_ns: [u64; GAP_COUNT],
+    concurrent_ns: [u64; GAP_COUNT],
+    refills_after_fill: u64,
+    refills_after_cancel: u64,
+}
+
+/// Counts of the ledger's bookings (`OperatingLedger::bookings`), in the
+/// ledger's own units: notional in money atoms, cash in 10^-18 settlement
+/// units. A fill is classified once, by the liquidity flag of its first
+/// booking; a later booking of the same trade (its fee or its flag arrived
+/// late) adds its fee and is counted in `rebooked_fills`, so a fill first
+/// booked without a flag stays under `unflagged`.
+#[derive(Clone, Default)]
+struct Economics {
+    fills: u64,
+    maker_fills: u64,
+    taker_fills: u64,
+    unflagged_fills: u64,
+    rebooked_fills: u64,
+    maker_notional_atoms: i128,
+    taker_notional_atoms: i128,
+    unflagged_notional_atoms: i128,
+    buy_notional_atoms: i128,
+    sell_notional_atoms: i128,
+    gross_cash_18: i128,
+    fees_18: i128,
+    funding_receipts: u64,
+    funding_18: i128,
+    other_cash_18: i128,
+    capital_18: i128,
+}
+
+#[derive(Clone, Default)]
+struct Totals {
+    elapsed_ns: u64,
+    authorized_ns: u64,
+    sides: [SideTotals; 2],
+    /// Both sides resting; both sides with an order in any state; neither.
+    both_resting_ns: u64,
+    both_present_ns: u64,
+    none_present_ns: u64,
+    /// |position| integrated over all observed time (lots × ns).
+    position_abs_lot_ns: u128,
+    decisions: u64,
+    decisions_candidate: u64,
+    decisions_baseline: u64,
+    decisions_unknown: u64,
+    decisions_refused: u64,
+    decisions_superseded: u64,
+    decisions_blocked: u64,
+    decisions_uncovered: u64,
+    scan_prices_valued: u64,
+    scan_prices_bounded: u64,
+    scan_prices_uncovered: u64,
+    scan_quantities_valued: u64,
+    omissions: u64,
+    sends: u64,
+    sends_without_response: u64,
+    writes_not_sent: u64,
+    economics: Economics,
+    /// Time in a backlog (`note_ingress`), its episodes, and the public
+    /// records shed.
+    backlog_ns: u64,
+    backlog_episodes: u64,
+    shed_records: u64,
+    /// All observed time, whether or not a side was empty, with the book
+    /// feed not usable and with the private or account facts not usable,
+    /// and how often each began.
+    feed_gap_ns: u64,
+    feed_gap_episodes: u64,
+    account_gap_ns: u64,
+    account_gap_episodes: u64,
+    /// Inventory lots opened and closed (first in first out), the lot time
+    /// of the closed ones, and closed lots whose opening predates the run.
+    opened_lots: u64,
+    closed_lots: u64,
+    closed_lot_ns: u128,
+    closed_unseen_lots: u64,
+    halted_with_position_ns: u64,
+    reduce_order_ns: u64,
+    unknown_command_ns: u64,
+}
+impl Totals {
+    fn accrue(&mut self, held: &Held, dt: u64) {
+        self.elapsed_ns = self.elapsed_ns.saturating_add(dt);
+        self.position_abs_lot_ns = self
+            .position_abs_lot_ns
+            .saturating_add(u128::from(held.position_abs) * u128::from(dt));
+        for (holds, total) in [
+            (held.backlog, &mut self.backlog_ns),
+            (held.feed_gap, &mut self.feed_gap_ns),
+            (held.account_gap, &mut self.account_gap_ns),
+            (held.halted_with_position, &mut self.halted_with_position_ns),
+            (held.reduce_order, &mut self.reduce_order_ns),
+            (held.unknown_command, &mut self.unknown_command_ns),
+        ] {
+            if holds {
+                *total = total.saturating_add(dt);
+            }
+        }
+        if !held.authorized {
+            return;
+        }
+        self.authorized_ns = self.authorized_ns.saturating_add(dt);
+        for side in [ASK, BID] {
+            let totals = &mut self.sides[side];
+            let quote = held.quotes[side];
+            totals.quote_ns[quote as usize] = totals.quote_ns[quote as usize].saturating_add(dt);
+            if quote != Quote::Empty {
+                continue;
+            }
+            let causes = held.causes[side];
+            let primary = causes.trailing_zeros() as usize;
+            if primary < GAP_COUNT {
+                totals.primary_ns[primary] = totals.primary_ns[primary].saturating_add(dt);
+            }
+            for cause in 0..GAP_COUNT {
+                if causes & (1 << cause) != 0 {
+                    totals.concurrent_ns[cause] = totals.concurrent_ns[cause].saturating_add(dt);
+                }
+            }
+        }
+        let present = held.quotes.map(|quote| quote != Quote::Empty);
+        if held.quotes == [Quote::Resting; 2] {
+            self.both_resting_ns = self.both_resting_ns.saturating_add(dt);
+        }
+        if present == [true; 2] {
+            self.both_present_ns = self.both_present_ns.saturating_add(dt);
+        }
+        if present == [false; 2] {
+            self.none_present_ns = self.none_present_ns.saturating_add(dt);
+        }
+    }
+    /// The non-zero totals by field name. A field left out is zero.
+    fn fields(&self, out: &mut Vec<(&'static str, i128)>) {
+        let mut put = |name: &'static str, value: i128| {
+            if value != 0 {
+                out.push((name, value));
+            }
+        };
+        put("unauthorized_ns", i128::from(self.elapsed_ns - self.authorized_ns));
+        for side in [ASK, BID] {
+            let totals = &self.sides[side];
+            for (name, ns) in QUOTE_FIELDS[side].iter().zip(totals.quote_ns) {
+                put(name, i128::from(ns));
+            }
+            for (cause, (primary, concurrent)) in GAP_FIELDS[side].iter().enumerate() {
+                put(primary, i128::from(totals.primary_ns[cause]));
+                put(concurrent, i128::from(totals.concurrent_ns[cause]));
+            }
+            put(REFILL_FIELDS[side][0], i128::from(totals.refills_after_fill));
+            put(REFILL_FIELDS[side][1], i128::from(totals.refills_after_cancel));
+            for (name, count) in POST_FIELDS[side].iter().zip(totals.posts) {
+                put(name, i128::from(count));
+            }
+        }
+        put("backlog_ns", i128::from(self.backlog_ns));
+        put("backlog_episodes", i128::from(self.backlog_episodes));
+        put("shed_records", i128::from(self.shed_records));
+        put("feed_gap_ns", i128::from(self.feed_gap_ns));
+        put("feed_gap_episodes", i128::from(self.feed_gap_episodes));
+        put("account_gap_ns", i128::from(self.account_gap_ns));
+        put("account_gap_episodes", i128::from(self.account_gap_episodes));
+        put("opened_lots", i128::from(self.opened_lots));
+        put("closed_lots", i128::from(self.closed_lots));
+        put("closed_lot_ns", i128::try_from(self.closed_lot_ns).unwrap_or(i128::MAX));
+        put("closed_unseen_lots", i128::from(self.closed_unseen_lots));
+        put("halted_with_position_ns", i128::from(self.halted_with_position_ns));
+        put("reduce_order_ns", i128::from(self.reduce_order_ns));
+        put("unknown_command_ns", i128::from(self.unknown_command_ns));
+        put("both_resting_ns", i128::from(self.both_resting_ns));
+        put("both_present_ns", i128::from(self.both_present_ns));
+        put("none_present_ns", i128::from(self.none_present_ns));
+        put("position_abs_lot_ns", i128::try_from(self.position_abs_lot_ns).unwrap_or(i128::MAX));
+        put("decisions", i128::from(self.decisions));
+        put("decisions_candidate", i128::from(self.decisions_candidate));
+        put("decisions_baseline", i128::from(self.decisions_baseline));
+        put("decisions_unknown", i128::from(self.decisions_unknown));
+        put("decisions_refused", i128::from(self.decisions_refused));
+        put("decisions_superseded", i128::from(self.decisions_superseded));
+        put("decisions_blocked", i128::from(self.decisions_blocked));
+        put("decisions_uncovered", i128::from(self.decisions_uncovered));
+        put("scan_prices_valued", i128::from(self.scan_prices_valued));
+        put("scan_prices_bounded", i128::from(self.scan_prices_bounded));
+        put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
+        put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
+        put("omissions", i128::from(self.omissions));
+        put("sends", i128::from(self.sends));
+        put("sends_without_response", i128::from(self.sends_without_response));
+        put("writes_not_sent", i128::from(self.writes_not_sent));
+        let e = &self.economics;
+        put("fills", i128::from(e.fills));
+        put("maker_fills", i128::from(e.maker_fills));
+        put("taker_fills", i128::from(e.taker_fills));
+        put("unflagged_fills", i128::from(e.unflagged_fills));
+        put("rebooked_fills", i128::from(e.rebooked_fills));
+        put("maker_notional_atoms", e.maker_notional_atoms);
+        put("taker_notional_atoms", e.taker_notional_atoms);
+        put("unflagged_notional_atoms", e.unflagged_notional_atoms);
+        put("buy_notional_atoms", e.buy_notional_atoms);
+        put("sell_notional_atoms", e.sell_notional_atoms);
+        put("gross_cash_18", e.gross_cash_18);
+        put("fees_18", e.fees_18);
+        put("funding_receipts", i128::from(e.funding_receipts));
+        put("funding_18", e.funding_18);
+        put("other_cash_18", e.other_cash_18);
+        put("capital_18", e.capital_18);
+    }
+}
+
+/// The ledger's exact trading cash and, when an official Mark is known, its
+/// exact marked trading wealth (10^-18 settlement units, capital flows out).
+#[derive(Clone, Copy, Default)]
+struct Wealth {
+    cash_18: Option<i128>,
+    marked_18: Option<i128>,
+    /// The ledger's margin occupied integrated over time (atoms × ns).
+    capital_atom_ns: i128,
+}
+impl Wealth {
+    fn of(state: &State) -> Self {
+        let decimals = state.config.contract.money_decimals;
+        Self {
+            cash_18: state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash),
+            marked_18: state
+                .official_mark
+                .as_ref()
+                .and_then(|mark| state.ledger.exact_trading_wealth(mark.price_atoms, decimals).ok()),
+            capital_atom_ns: state.operating_ledger.capital_atom_ns,
+        }
+    }
+    /// The change since `open`; a marked change needs a Mark at both ends.
+    fn change(&self, open: &Self, out: &mut Vec<(&'static str, i128)>) {
+        if self.capital_atom_ns != open.capital_atom_ns {
+            out.push(("capital_atom_ns", self.capital_atom_ns - open.capital_atom_ns));
+        }
+        if let (Some(now), Some(then)) = (self.cash_18, open.cash_18) {
+            out.push(("trading_cash_change_18", now - then));
+        }
+        match (self.marked_18, open.marked_18) {
+            (Some(now), Some(then)) => {
+                out.push(("wealth_marked", 1));
+                out.push(("trading_wealth_change_18", now - then));
+            }
+            _ => out.push(("wealth_marked", 0)),
+        }
+    }
+}
+
+/// Process and host resources at one instant (`ResourceSample`) and the CPU
+/// time of the event thread.
+#[derive(Clone, Copy, Default)]
+struct Resources {
+    sample: Option<ResourceSample>,
+    event_thread_cpu_ns: Option<u64>,
+}
+use crate::model_lifecycle::resource_pressure::thread_cpu_ns;
+impl Resources {
+    fn read(log: &RunLog) -> Self {
+        Self { sample: log.resources(), event_thread_cpu_ns: thread_cpu_ns() }
+    }
+    /// The change since `open`. CPU steal and memory pressure are separate
+    /// sources: `host_cpu_steal_ticks` over `host_cpu_total_ticks` is the
+    /// share of host CPU time the hypervisor withheld; `psi_memory_*` is
+    /// time tasks stalled on memory. `resource_sources` says which the host
+    /// offered (`ResourceSample::*` bits); a source not offered has no field.
+    fn change(&self, open: &Self, out: &mut Vec<(&'static str, i128)>) {
+        if let (Some(now), Some(then)) = (self.event_thread_cpu_ns, open.event_thread_cpu_ns) {
+            out.push(("event_thread_cpu_ns", i128::from(now.saturating_sub(then))));
+        }
+        let (Some(now), Some(then)) = (self.sample, open.sample) else {
+            out.push(("resource_sources", 0));
+            return;
+        };
+        let sources = now.sources & then.sources;
+        out.push(("resource_sources", i128::from(sources)));
+        out.push(("resource_samples", i128::from(now.samples.saturating_sub(then.samples))));
+        let mut delta = |source: u64, name: &'static str, now: u64, then: u64| {
+            if sources & source != 0 {
+                out.push((name, i128::from(now.saturating_sub(then))));
+            }
+        };
+        delta(ResourceSample::HOST_CPU, "host_cpu_total_ticks", now.cpu_total_ticks, then.cpu_total_ticks);
+        delta(ResourceSample::HOST_CPU, "host_cpu_steal_ticks", now.cpu_steal_ticks, then.cpu_steal_ticks);
+        delta(ResourceSample::HOST_CPU, "host_cpu_idle_ticks", now.cpu_idle_ticks, then.cpu_idle_ticks);
+        delta(ResourceSample::PROCESS_CPU, "process_cpu_ns", now.process_cpu_ns, then.process_cpu_ns);
+        delta(ResourceSample::PSI_CPU, "psi_cpu_some_us", now.psi_cpu_some_us, then.psi_cpu_some_us);
+        delta(ResourceSample::PSI_MEMORY, "psi_memory_some_us", now.psi_memory_some_us, then.psi_memory_some_us);
+        delta(ResourceSample::PSI_MEMORY, "psi_memory_full_us", now.psi_memory_full_us, then.psi_memory_full_us);
+        delta(ResourceSample::PSI_IO, "psi_io_some_us", now.psi_io_some_us, then.psi_io_some_us);
+        delta(ResourceSample::PSI_IO, "psi_io_full_us", now.psi_io_full_us, then.psi_io_full_us);
+        if now.has(ResourceSample::RSS) {
+            out.push(("rss_bytes", i128::from(now.rss_bytes)));
+        }
+        if now.has(ResourceSample::MEMORY_AVAILABLE) {
+            out.push(("memory_available_bytes", i128::from(now.memory_available_bytes)));
+        }
+    }
+}
+
+/// A side's confirmed order is gone and its next one is not yet resting.
+#[derive(Clone, Copy)]
+struct Refill {
+    since_ns: u64,
+    valued: bool,
+    sent: bool,
+}
+#[derive(Clone, Copy, Default)]
+struct SideTrack {
+    quote: Quote,
+    /// The active order of the side, and whether it was seen confirmed.
+    order: Option<u64>,
+    confirmed: bool,
+    refill: Option<Refill>,
+    /// The socket handoff of the post that made an order of this side (its
+    /// order id and the time), and whether a fill of it was seen.
+    sent: Option<(u64, u64)>,
+    fill_seen: bool,
+}
+
+/// The last completed decision that sent nothing, per side.
+#[derive(Clone, Copy)]
+struct Valuation {
+    review_ns: u64,
+    causes: [u32; 2],
+}
+
+/// The current window and the run so far, for the status snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct OperatingStatus {
+    /// Totals of the current window so far, by the field names of the
+    /// `operating_window` run log record. A field left out is zero.
+    pub window: BTreeMap<&'static str, i128>,
+    /// The same totals since this process started.
+    pub run: BTreeMap<&'static str, i128>,
+    /// Latency segments of the current window so far.
+    pub segments: Vec<SegmentQuantiles>,
+    /// The request budget now (`OperatingMetrics::requests`).
+    pub requests: serde_json::Value,
+}
+
+/// Levels, wealth and resources read once for the summaries of an instant.
+struct Now {
+    levels: Vec<(&'static str, i128)>,
+    wealth: Wealth,
+    resources: Resources,
+}
+
+pub struct OperatingMetrics {
+    last_ns: u64,
+    held: Held,
+    window: Totals,
+    run: Totals,
+    window_open_ns: u64,
+    run_open_ns: u64,
+    sides: [SideTrack; 2],
+    command_in_flight: bool,
+    /// What the last applied decision that sent nothing says of each side,
+    /// until the orders, the commands, the position or the gates change.
+    valuation: Option<Valuation>,
+    sequence: u64,
+    /// The last booking batch counted (its WAL sequence).
+    booked_through: Option<u64>,
+    /// Open inventory lots, oldest first: when opened (None before this
+    /// run) and how many.
+    position: i64,
+    open_lots: VecDeque<(Option<u64>, u64)>,
+    backlog_since_ns: Option<u64>,
+    shed_total: u64,
+    /// Per request dimension, the largest use of one of its budget windows
+    /// seen at an observation of this operating window. The budget drops a
+    /// window once it has ended, so the largest is kept here as it is seen.
+    request_peaks: BTreeMap<String, u64>,
+    wealth_window: Wealth,
+    wealth_run: Wealth,
+    resources_window: Resources,
+    resources_run: Resources,
+}
+
+impl OperatingMetrics {
+    pub fn new(state: &State, now_ns: u64, log: &RunLog) -> Self {
+        let wealth = Wealth::of(state);
+        let resources = Resources::read(log);
+        let position = state.ledger.position;
+        let mut metrics = Self {
+            last_ns: now_ns,
+            held: Held::default(),
+            window: Totals::default(),
+            run: Totals::default(),
+            window_open_ns: now_ns,
+            run_open_ns: now_ns,
+            sides: [SideTrack::default(); 2],
+            command_in_flight: false,
+            valuation: None,
+            sequence: state.sequence,
+            // Bookings before this process are not this run's.
+            booked_through: state.operating_ledger.bookings.get_max().map(|(sequence, _)| *sequence),
+            position,
+            open_lots: (position != 0).then_some((None, position.unsigned_abs())).into_iter().collect(),
+            backlog_since_ns: None,
+            shed_total: 0,
+            request_peaks: BTreeMap::new(),
+            wealth_window: wealth,
+            wealth_run: wealth,
+            resources_window: resources,
+            resources_run: resources,
+        };
+        metrics.read(state, now_ns, false, None);
+        metrics.note_requests(state);
+        metrics
+    }
+
+    fn each(&mut self, mut add: impl FnMut(&mut Totals)) {
+        add(&mut self.window);
+        add(&mut self.run);
+    }
+
+    /// Adds the time since the previous observation to the state that held
+    /// over it, then reads the state that holds from now. `review_due`: a
+    /// due review is waiting for its record (`Session::decision_due_since`).
+    /// `ingress`, at the end of a turn: whether the turn's drain of the
+    /// ingress queue ended at its record or time bound instead of at an
+    /// empty queue, and the public records shed so far.
+    pub fn observe(
+        &mut self,
+        state: &State,
+        now_ns: u64,
+        review_due: bool,
+        ingress: Option<(bool, u64)>,
+        latency: &mut Latency,
+    ) {
+        let dt = now_ns.saturating_sub(self.last_ns);
+        self.last_ns = self.last_ns.max(now_ns);
+        let now_ns = self.last_ns;
+        let held = self.held;
+        self.each(|totals| totals.accrue(&held, dt));
+        if state.sequence != self.sequence {
+            self.sequence = state.sequence;
+            self.book(state);
+            self.note_requests(state);
+        }
+        if let Some((backlog, shed_total)) = ingress {
+            self.note_ingress(backlog, shed_total, now_ns, latency);
+        }
+        self.inventory(state.ledger.position, now_ns, latency);
+        self.read(state, now_ns, review_due, Some(latency));
+    }
+
+    /// Keeps the largest use of a budget window of each request dimension.
+    fn note_requests(&mut self, state: &State) {
+        for (dimension, windows) in &state.requests.budget.usage {
+            let Some(used) = windows.values().filter_map(|usage| usage.upper_bound().ok()).max() else {
+                continue;
+            };
+            match self.request_peaks.get_mut(dimension) {
+                Some(peak) => *peak = (*peak).max(used),
+                None => {
+                    self.request_peaks.insert(dimension.clone(), used);
+                }
+            }
+        }
+    }
+
+    /// The request budget: per venue dimension its capacity and window, the
+    /// use of its latest window (observed, attempted and reserved together,
+    /// the budget's own upper bound) and the largest use of one window seen
+    /// in this operating window, and the cooldown.
+    fn requests(&self, state: &State) -> serde_json::Value {
+        let budget = &state.requests.budget;
+        let dimensions: serde_json::Map<String, serde_json::Value> = budget
+            .limits
+            .iter()
+            .map(|(dimension, limit)| {
+                let last = budget
+                    .usage
+                    .get(dimension)
+                    .and_then(|windows| windows.get_max())
+                    .and_then(|(_, usage)| usage.upper_bound().ok());
+                (
+                    dimension.clone(),
+                    serde_json::json!({
+                        "capacity": limit.capacity,
+                        "window_ms": limit.window_ms,
+                        "last_window_used": last,
+                        "peak_window_used": self.request_peaks.get(dimension),
+                    }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "ready": budget.ready,
+            "blocked_until_ms": budget.blocked_until_ms,
+            "throttle_streak": budget.throttle_streak,
+            "reservations": budget.reservations.len(),
+            "dimensions": dimensions,
+        })
+    }
+
+    /// A backlog lasts from the first turn whose drain ended at its bound
+    /// to the first turn that emptied the queue. The flag holds from this
+    /// observation on: the time before it was already added to what held.
+    fn note_ingress(&mut self, backlog: bool, shed_total: u64, now_ns: u64, latency: &mut Latency) {
+        let shed = shed_total.saturating_sub(self.shed_total);
+        self.shed_total = shed_total;
+        if shed != 0 {
+            self.each(|totals| totals.shed_records += shed);
+        }
+        match (backlog, self.backlog_since_ns) {
+            (true, None) => {
+                self.backlog_since_ns = Some(now_ns);
+                self.each(|totals| totals.backlog_episodes += 1);
+            }
+            (false, Some(since)) => {
+                self.backlog_since_ns = None;
+                latency.record(Stage::BacklogRecovery, now_ns.saturating_sub(since));
+            }
+            _ => {}
+        }
+        self.held.backlog = backlog;
+    }
+
+    /// Inventory lots first in first out: an increase of |position| opens
+    /// lots now, a decrease closes the oldest. Seen at observations, so a
+    /// buy and a sell between two of them net out unseen.
+    fn inventory(&mut self, position: i64, now_ns: u64, latency: &mut Latency) {
+        if position == self.position {
+            return;
+        }
+        let before = self.position;
+        self.position = position;
+        // Lots closed: the whole old position on a change of sign.
+        let (mut closing, opening) = if before.signum() * position.signum() < 0 {
+            (before.unsigned_abs(), position.unsigned_abs())
+        } else if position.unsigned_abs() < before.unsigned_abs() {
+            (before.unsigned_abs() - position.unsigned_abs(), 0)
+        } else {
+            (0, position.unsigned_abs() - before.unsigned_abs())
+        };
+        let (mut closed, mut lot_ns, mut unseen) = (0u64, 0u128, 0u64);
+        while closing != 0 {
+            let Some((opened_ns, lots)) = self.open_lots.front_mut() else { break };
+            let take = closing.min(*lots);
+            match *opened_ns {
+                Some(opened_ns) => {
+                    let held_ns = now_ns.saturating_sub(opened_ns);
+                    closed += take;
+                    lot_ns = lot_ns.saturating_add(u128::from(take) * u128::from(held_ns));
+                    latency.record(Stage::Holding, held_ns);
+                }
+                None => unseen += take,
+            }
+            *lots -= take;
+            closing -= take;
+            if *lots == 0 {
+                self.open_lots.pop_front();
+            }
+        }
+        if opening != 0 {
+            self.open_lots.push_back((Some(now_ns), opening));
+        }
+        self.each(|totals| {
+            totals.opened_lots += opening;
+            totals.closed_lots += closed;
+            totals.closed_lot_ns = totals.closed_lot_ns.saturating_add(lot_ns);
+            totals.closed_unseen_lots += unseen;
+        });
+    }
+
+    /// Counts the booking batches committed since the last one counted.
+    fn book(&mut self, state: &State) {
+        use std::ops::Bound;
+        let after = self.booked_through.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut through = self.booked_through;
+        let mut added = Economics::default();
+        for (sequence, batch) in state.operating_ledger.bookings.range((after, Bound::Unbounded)) {
+            through = Some(*sequence);
+            for trade in &batch.trades {
+                added.fees_18 = added.fees_18.saturating_add(trade.fee_delta_18);
+                if !trade.newly_booked {
+                    added.rebooked_fills += 1;
+                    continue;
+                }
+                added.fills += 1;
+                added.gross_cash_18 = added.gross_cash_18.saturating_add(trade.gross_cash_18);
+                // A buy pays cash: its gross execution cash is negative.
+                if trade.gross_cash_18 < 0 {
+                    added.buy_notional_atoms = added.buy_notional_atoms.saturating_add(trade.notional_atoms);
+                } else {
+                    added.sell_notional_atoms = added.sell_notional_atoms.saturating_add(trade.notional_atoms);
+                }
+                let (count, notional) = match trade.maker {
+                    Some(true) => (&mut added.maker_fills, &mut added.maker_notional_atoms),
+                    Some(false) => (&mut added.taker_fills, &mut added.taker_notional_atoms),
+                    None => (&mut added.unflagged_fills, &mut added.unflagged_notional_atoms),
+                };
+                *count += 1;
+                *notional = notional.saturating_add(trade.notional_atoms);
+            }
+            for booking in &batch.cash {
+                if booking.capital {
+                    added.capital_18 = added.capital_18.saturating_add(booking.amount_18);
+                } else if mm_core::input::is_funding_cash_identity(&booking.identity) {
+                    added.funding_receipts += 1;
+                    added.funding_18 = added.funding_18.saturating_add(booking.amount_18);
+                } else {
+                    added.other_cash_18 = added.other_cash_18.saturating_add(booking.amount_18);
+                }
+            }
+        }
+        if through == self.booked_through {
+            return;
+        }
+        self.booked_through = through;
+        self.each(|totals| {
+            let e = &mut totals.economics;
+            e.fills += added.fills;
+            e.maker_fills += added.maker_fills;
+            e.taker_fills += added.taker_fills;
+            e.unflagged_fills += added.unflagged_fills;
+            e.rebooked_fills += added.rebooked_fills;
+            e.maker_notional_atoms = e.maker_notional_atoms.saturating_add(added.maker_notional_atoms);
+            e.taker_notional_atoms = e.taker_notional_atoms.saturating_add(added.taker_notional_atoms);
+            e.unflagged_notional_atoms = e.unflagged_notional_atoms.saturating_add(added.unflagged_notional_atoms);
+            e.buy_notional_atoms = e.buy_notional_atoms.saturating_add(added.buy_notional_atoms);
+            e.sell_notional_atoms = e.sell_notional_atoms.saturating_add(added.sell_notional_atoms);
+            e.gross_cash_18 = e.gross_cash_18.saturating_add(added.gross_cash_18);
+            e.fees_18 = e.fees_18.saturating_add(added.fees_18);
+            e.funding_receipts += added.funding_receipts;
+            e.funding_18 = e.funding_18.saturating_add(added.funding_18);
+            e.other_cash_18 = e.other_cash_18.saturating_add(added.other_cash_18);
+            e.capital_18 = e.capital_18.saturating_add(added.capital_18);
+        });
+    }
+
+    /// Reads what holds from `now_ns`: each side's quote, the causes of an
+    /// empty side and the refill of a side whose order is gone.
+    fn read(&mut self, state: &State, now_ns: u64, review_due: bool, mut latency: Option<&mut Latency>) {
+        let mandate = &state.config.mandate;
+        let authorized = mandate.operating.is_some()
+            && mandate.operating_start_not_before_ns.is_none_or(|start| now_ns >= start)
+            && mandate.expires_ns.is_some_and(|end| now_ns < end)
+            && state.operating_ledger.closing.is_none();
+        let private_usable = state.position_confirmed
+            && state
+                .system_health
+                .as_ref()
+                .is_some_and(|health| health.private.is_usable(now_ns) && health.account.is_usable(now_ns));
+        // The ordinary order of each side: confirmed and idle ranks first.
+        let mut seen: [(Quote, Option<u64>); 2] = [(Quote::Empty, None); 2];
+        let mut filled = [false; 2];
+        let mut reduce_order = false;
+        for (id, managed) in state.active_orders() {
+            if managed.reduce_only {
+                reduce_order = true;
+                continue;
+            }
+            let quote = match managed.order.pending {
+                Pending::None if private_usable => Quote::Resting,
+                Pending::None => Quote::Unverified,
+                Pending::Place | Pending::UnknownPlace => Quote::Placing,
+                Pending::Cancel
+                | Pending::UnknownCancel
+                | Pending::Amend { .. }
+                | Pending::UnknownAmend { .. } => Quote::Changing,
+            };
+            let side = usize::from(managed.order.side > 0);
+            if quote as usize >= seen[side].0 as usize {
+                seen[side] = (quote, Some(*id));
+                filled[side] = managed.order.filled > 0;
+            }
+        }
+        let mut command_in_flight = false;
+        let mut unknown_command = false;
+        for (_, intent) in state.pending_commands() {
+            command_in_flight = true;
+            unknown_command |= intent.status == CommandStatus::Unknown;
+        }
+        let position_abs = state.ledger.position.unsigned_abs();
+        // A change of the orders, the commands or the position ends what the
+        // last decision said: it bound the ones it was applied to.
+        if command_in_flight != self.command_in_flight
+            || position_abs != self.held.position_abs
+            || [ASK, BID].iter().any(|&side| self.sides[side].order != seen[side].1
+                || (self.sides[side].quote == Quote::Empty) != (seen[side].0 == Quote::Empty))
+        {
+            self.valuation = None;
+        }
+        self.command_in_flight = command_in_flight;
+
+        for side in [ASK, BID] {
+            let (quote, order) = seen[side];
+            let track = &mut self.sides[side];
+            // The life of an order whose post this run sent: first fill,
+            // full fill, or its end without one.
+            let ended = track.order.filter(|_| track.order != order);
+            let ended_filled = ended
+                .and_then(|id| state.orders.get(&id))
+                .is_some_and(|managed| managed.order.filled == managed.order.total);
+            if let Some((sent_order, send_ns)) = track.sent
+                && let Some(latency) = latency.as_deref_mut()
+            {
+                let since_send = now_ns.saturating_sub(send_ns);
+                let fill = (order == Some(sent_order) && filled[side])
+                    || (ended == Some(sent_order) && ended_filled);
+                if fill && !std::mem::replace(&mut track.fill_seen, true) {
+                    latency.record(Stage::SendToFirstFill, since_send);
+                }
+                if ended == Some(sent_order) {
+                    if ended_filled {
+                        latency.record(Stage::SendToFilled, since_send);
+                    } else if track.confirmed {
+                        latency.record(Stage::SendToCancelled, since_send);
+                    }
+                    track.sent = None;
+                }
+            }
+            // A confirmed order that is no longer the side's active order
+            // ended: filled, cancelled or expired.
+            if track.confirmed && track.order != order {
+                let filled = ended_filled;
+                if track.refill.is_none() {
+                    track.refill = Some(Refill { since_ns: now_ns, valued: false, sent: false });
+                }
+                let totals = [&mut self.window.sides[side], &mut self.run.sides[side]];
+                for totals in totals {
+                    if filled {
+                        totals.refills_after_fill += 1;
+                    } else {
+                        totals.refills_after_cancel += 1;
+                    }
+                }
+                track.confirmed = false;
+            }
+            track.order = order;
+            track.quote = quote;
+            if matches!(quote, Quote::Resting | Quote::Unverified | Quote::Changing) {
+                track.confirmed = true;
+                if let Some(refill) = track.refill.take()
+                    && let Some(latency) = latency.as_deref_mut()
+                {
+                    latency.record(Stage::RefillToResting, now_ns.saturating_sub(refill.since_ns));
+                }
+            }
+        }
+
+        // Causes that close the gates before any decision, as the engine
+        // orders its own work (`Engine::next_work`).
+        let mut gates = 0u32;
+        if state.operating_opening.is_none() {
+            gates |= bit(Gap::PeriodNotOpen);
+        }
+        if state.book.invalid.is_some()
+            || state.system_health.as_ref().is_none_or(|health| !health.book.is_usable(now_ns))
+        {
+            gates |= bit(Gap::FeedGap);
+        }
+        if !private_usable
+            || state.recovery.is_none()
+            || !state.authority_faults.is_empty()
+            || state.health.as_ref().is_none_or(|health| health.expired(now_ns))
+        {
+            gates |= bit(Gap::AccountGap);
+        }
+        if !state.halted.is_empty() {
+            gates |= bit(Gap::Halted);
+        }
+        // The cooldown end is venue time and the service clock is local Unix
+        // time (`daemon::absolute_clock_base`): the boundary is placed
+        // within the clock offset.
+        if state.requests.budget.blocked_until_ms > now_ns / 1_000_000 {
+            gates |= bit(Gap::RequestCooldown);
+        }
+        if state.safety.renewal_needed_at(now_ns / 1_000_000) {
+            gates |= bit(Gap::Deadman);
+        }
+        if state.model_fault.is_some()
+            || state.model_unavailable.is_some()
+            || state.model.as_ref().is_none_or(|model| model.expires_ns <= now_ns)
+        {
+            gates |= bit(Gap::ModelUnavailable);
+        }
+        match &state.control {
+            None => gates |= bit(Gap::ControlMissing),
+            Some(control) if !control.covers(now_ns) || control.review_expired(now_ns) => {
+                gates |= bit(Gap::ControlExpired);
+            }
+            Some(_) => {}
+        }
+        let feed_gap = gates & bit(Gap::FeedGap) != 0;
+        let account_gap = gates & bit(Gap::AccountGap) != 0;
+        let (feed_began, account_began) = (feed_gap && !self.held.feed_gap, account_gap && !self.held.account_gap);
+        if feed_began || account_began {
+            self.each(|totals| {
+                totals.feed_gap_episodes += u64::from(feed_began);
+                totals.account_gap_episodes += u64::from(account_began);
+            });
+        }
+        let open = gates == 0;
+        if !open || self.valuation.is_some_and(|valuation| now_ns > valuation.review_ns) {
+            self.valuation = None;
+        }
+        if command_in_flight {
+            gates |= bit(Gap::CommandInFlight);
+        }
+        let mut causes = [gates; 2];
+        if let Some(sides) = mandate.quote_sides {
+            if !sides.ask {
+                causes[ASK] |= bit(Gap::SideNotAuthorized);
+            }
+            if !sides.bid {
+                causes[BID] |= bit(Gap::SideNotAuthorized);
+            }
+        } else {
+            causes = causes.map(|mask| mask | bit(Gap::SideNotAuthorized));
+        }
+        if open {
+            for side in [ASK, BID] {
+                causes[side] |= match self.valuation {
+                    Some(valuation) => valuation.causes[side],
+                    None if review_due => bit(Gap::DecisionPending),
+                    None => bit(Gap::NoReviewDue),
+                };
+            }
+        }
+        self.held = Held {
+            authorized,
+            quotes: [seen[ASK].0, seen[BID].0],
+            causes,
+            position_abs,
+            backlog: self.held.backlog,
+            feed_gap,
+            account_gap,
+            halted_with_position: !state.halted.is_empty() && position_abs != 0,
+            reduce_order,
+            unknown_command,
+        };
+    }
+
+    /// A decision note of this turn, after an `observe` of the state it was
+    /// applied to: the decision latency of a record, the search coverage,
+    /// the refill's valuation and what an empty side is attributed to until
+    /// the orders, the commands or the gates change.
+    pub fn note_decision(&mut self, note: &DecisionNote, latency: &mut Latency) {
+        if note.blocked {
+            self.each(|totals| totals.decisions_blocked += 1);
+            return;
+        }
+        if note.superseded {
+            // The current cut is still to be valued.
+            self.each(|totals| totals.decisions_superseded += 1);
+            return;
+        }
+        let Some(record) = &note.record else {
+            self.each(|totals| totals.decisions_refused += 1);
+            self.valuation = Some(Valuation { review_ns: u64::MAX, causes: [bit(Gap::DecisionUnknown); 2] });
+            return;
+        };
+        latency.record(Stage::DecisionDueToProposal, note.now_ns.saturating_sub(note.due_ns));
+        latency.record(Stage::DecisionCutToProposal, note.now_ns.saturating_sub(note.cut_ns));
+        latency.record(Stage::DecisionCompute, note.elapsed_ns);
+        // The engine applied this record: it binds the orders as they are,
+        // so it is the valuation after any order that ended before it.
+        for track in &mut self.sides {
+            if let Some(refill) = &mut track.refill
+                && !refill.valued
+            {
+                refill.valued = true;
+                latency.record(Stage::RefillToValuation, note.now_ns.saturating_sub(refill.since_ns));
+            }
+        }
+        let decision = &record.decision;
+        let scan = decision.live_scan.unwrap_or_default();
+        let omitted = decision.omitted_count() as u64;
+        let sends = matches!(decision.choice, Choice::Candidate(_)) && !record.plan.commands.is_empty();
+        self.each(|totals| {
+            totals.decisions += 1;
+            match decision.choice {
+                Choice::Candidate(_) => totals.decisions_candidate += 1,
+                Choice::Baseline => totals.decisions_baseline += 1,
+                Choice::Unknown(_) => totals.decisions_unknown += 1,
+            }
+            totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
+            totals.scan_prices_valued += u64::from(scan.prices_valued);
+            totals.scan_prices_bounded += u64::from(scan.prices_bounded);
+            totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
+            totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
+            totals.omissions = totals.omissions.saturating_add(omitted);
+            for side in [ASK, BID] {
+                let post = &scan.posts[side];
+                let counts = [post.prices, post.valued, post.out_of_reach, post.no_legal_quantity, post.uncovered];
+                for (total, count) in totals.sides[side].posts.iter_mut().zip(counts) {
+                    *total += u64::from(count);
+                }
+            }
+        });
+        if sends {
+            // Its command changes the orders: the next decision reads them.
+            self.valuation = None;
+            return;
+        }
+        let mut causes = [0u32; 2];
+        for side in [ASK, BID] {
+            causes[side] = match (&decision.choice, &decision.live_scan) {
+                (Choice::Unknown(_), _) | (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
+                (Choice::Candidate(_), _) => bit(Gap::CandidateRefused),
+                (Choice::Baseline, Some(scan)) => {
+                    let post = &scan.posts[side];
+                    let mut mask = 0;
+                    // The scan can stop before it reaches a side's prices.
+                    if post.uncovered > 0 || (post.prices == 0 && scan.prices_uncovered > 0) {
+                        mask |= bit(Gap::SearchUncovered);
+                    }
+                    // `select` labels a post of a side `post-{side}-{price}`.
+                    let label = if side == BID { "post-1-" } else { "post--1-" };
+                    if decision.omissions.iter().any(|(omitted, _)| omitted.starts_with(label)) {
+                        mask |= bit(Gap::CandidateRefused);
+                    }
+                    if post.no_legal_quantity > 0 && post.valued == 0 {
+                        mask |= bit(Gap::NoLegalQuantity);
+                    }
+                    if mask != 0 {
+                        mask
+                    } else if post.valued > 0 || post.out_of_reach > 0 {
+                        bit(Gap::EvaluatedNoAction)
+                    } else {
+                        // Omissions beyond the retained ones name no side.
+                        bit(Gap::NoCandidate)
+                    }
+                }
+            };
+        }
+        self.valuation = Some(Valuation { review_ns: record.review_ns, causes });
+    }
+
+    /// The local times of an order write that just finished.
+    pub fn note_send(&mut self, trace: &SendTrace, state: &State, latency: &mut Latency) {
+        let intent = state.commands.get(&trace.command_id);
+        if let Some(intent) = intent {
+            latency.record(Stage::DecisionToAttempt, trace.attempt_ns.saturating_sub(intent.created_ns));
+        }
+        if let Some(wait) = trace.durable_wait_ns {
+            latency.record(Stage::AttemptToDurable, wait);
+        }
+        let Some(send_ns) = trace.send_ns else {
+            self.each(|totals| totals.writes_not_sent += 1);
+            return;
+        };
+        latency.record(Stage::AttemptToSend, send_ns.saturating_sub(trace.attempt_ns));
+        match trace.response_ns {
+            Some(response_ns) => latency.record(Stage::SendToAck, response_ns.saturating_sub(send_ns)),
+            None => self.each(|totals| totals.sends_without_response += 1),
+        }
+        self.each(|totals| totals.sends += 1);
+        let Some(Action::Post { key, side, .. }) = intent.map(|intent| &intent.command.action) else {
+            return;
+        };
+        let track = &mut self.sides[usize::from(*side > 0)];
+        track.sent = Some((key.id, send_ns));
+        track.fill_seen = false;
+        if let Some(refill) = &mut track.refill
+            && !refill.sent
+        {
+            // A post of the side after its order ended: the engine admits
+            // no second order of a side while one is active.
+            refill.sent = true;
+            latency.record(Stage::RefillToSend, send_ns.saturating_sub(refill.since_ns));
+        }
+    }
+
+    /// What is read from the state and the host now, once for every summary:
+    /// levels, the wealth and the resource counters.
+    fn now(&self, state: &State, log: &RunLog) -> Now {
+        let mut levels = vec![
+            ("position_lots", i128::from(state.ledger.position)),
+            // The ledger books only inside an open operating period.
+            (
+                "ledger_projecting",
+                i128::from(state.operating_opening.is_some() && state.operating_ledger.closing.is_none()),
+            ),
+        ];
+        let mut level = |name: &'static str, value: i128| {
+            if value != 0 {
+                levels.push((name, value));
+            }
+        };
+        for side in [ASK, BID] {
+            if let Some(refill) = &self.sides[side].refill {
+                level(REFILL_FIELDS[side][2], i128::from(self.last_ns.saturating_sub(refill.since_ns)));
+            }
+        }
+        level("missing_fees", state.ledger.missing_fees() as i128);
+        if let Some(since) = self.backlog_since_ns {
+            level("backlog_open_ns", i128::from(self.last_ns.saturating_sub(since)));
+        }
+        // Exit and risk responsibility now: loss consumed of the mandate,
+        // the ledger's observed marked drawdown, unresolved commands,
+        // latched halts, and inventory whose opening predates this run.
+        level("consumed_loss_atoms", state.safety.consumed_loss);
+        if let Some(drawdown) = &state.operating_ledger.observed_drawdown {
+            level("observed_drawdown_18", drawdown.maximum_drawdown_18);
+            level("drawdown_skipped_cuts", i128::from(drawdown.skipped_cuts));
+        }
+        level("halts", state.halted.len() as i128);
+        let (mut pending, mut unknown) = (0i128, 0i128);
+        for (_, intent) in state.pending_commands() {
+            pending += 1;
+            unknown += i128::from(intent.status == CommandStatus::Unknown);
+        }
+        level("pending_commands", pending);
+        level("unknown_commands", unknown);
+        level(
+            "open_unseen_lots",
+            i128::from(self.open_lots.iter().filter(|(opened, _)| opened.is_none()).map(|(_, lots)| *lots).sum::<u64>()),
+        );
+        if let Some((Some(opened_ns), _)) = self.open_lots.front() {
+            level("oldest_open_lot_ns", i128::from(self.last_ns.saturating_sub(*opened_ns)));
+        }
+        Now { levels, wealth: Wealth::of(state), resources: Resources::read(log) }
+    }
+
+    fn summary(
+        totals: &Totals,
+        open_ns: u64,
+        wealth: &Wealth,
+        resources: &Resources,
+        now: &Now,
+    ) -> Vec<(&'static str, i128)> {
+        let mut out = vec![
+            ("open_ns", i128::from(open_ns)),
+            ("window_ns", i128::from(totals.elapsed_ns)),
+            ("authorized_ns", i128::from(totals.authorized_ns)),
+        ];
+        out.extend_from_slice(&now.levels);
+        totals.fields(&mut out);
+        now.wealth.change(wealth, &mut out);
+        now.resources.change(resources, &mut out);
+        out
+    }
+
+    /// The current window and the run so far.
+    pub fn status(&self, state: &State, latency: &Latency, log: &RunLog) -> OperatingStatus {
+        let now = self.now(state, log);
+        OperatingStatus {
+            window: Self::summary(&self.window, self.window_open_ns, &self.wealth_window, &self.resources_window, &now)
+                .into_iter()
+                .collect(),
+            run: Self::summary(&self.run, self.run_open_ns, &self.wealth_run, &self.resources_run, &now)
+                .into_iter()
+                .collect(),
+            segments: latency.segments(),
+            requests: self.requests(state),
+        }
+    }
+
+    /// Ends the window: its record (`Latency::flush` adds the window's
+    /// latency segments and emits it) and a new window from now.
+    pub fn close_window(&mut self, state: &State, log: &RunLog) -> Event {
+        let mut event = Event::new(Category::Operating, Reason::OperatingWindow)
+            .state_sequence(state.sequence);
+        let now = self.now(state, log);
+        for (name, value) in
+            Self::summary(&self.window, self.window_open_ns, &self.wealth_window, &self.resources_window, &now)
+        {
+            event = event.value(name, value);
+        }
+        if let Some(peak) = log.take_rss_window_peak() {
+            event = event.value("rss_window_peak_bytes", peak);
+        }
+        event = event.diagnostic(serde_json::json!({ "requests": self.requests(state) }));
+        self.window = Totals::default();
+        self.window_open_ns = self.last_ns;
+        self.wealth_window = now.wealth;
+        self.resources_window = now.resources;
+        for peak in self.request_peaks.values_mut() {
+            *peak = 0;
+        }
+        event
+    }
+}

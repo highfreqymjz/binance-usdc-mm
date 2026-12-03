@@ -12,7 +12,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 52;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 53;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -283,9 +283,9 @@ impl LocalContinuation {
         let flat = |continuation: &Self| {
             matches!(&continuation.approximation, ContinuationApproximation::ExactSettledFlat)
         };
-        let mark = |continuation: &Self| {
-            continuation.official_mark_risk.as_ref().map(|mark| (mark.tick_atoms, mark.variation))
-        };
+        fn mark(continuation: &LocalContinuation) -> Option<(i64, MarkVariation, &Option<crate::joint::response::PriceResponse>)> {
+            continuation.official_mark_risk.as_ref().map(|mark| (mark.tick_atoms, mark.variation, &mark.price_response))
+        }
         let boundary = &self.inventory_boundary;
         let next_boundary = &fresh.inventory_boundary;
         flat(self) == flat(fresh)
@@ -461,6 +461,12 @@ impl LocalContinuation {
             None if self.maximum_gross_lots == 0 => Ok(MarkVariation::ZERO),
             None => Err("Unknown: missing Official Mark risk evidence".into()),
         }
+    }
+
+    /// The conditional price response published with the Official Mark
+    /// evidence (K1); None: the point rows have no price law.
+    pub fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
+        self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
     }
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {

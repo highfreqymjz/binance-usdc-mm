@@ -34,15 +34,29 @@ pub const ONLINE_STATS_VERSION: u32 = 9;
 ///   D' = ρ D − Δt ρ (I − I₀) + dJ[v],  D = ∂I/∂κ, dJ[v] = (∂f v) fᵀ + f (∂f v)ᵀ
 ///   A  = I'⁻¹ g,                        g = (n − μ) ∇μ / μ
 ///   dA = I'⁻¹ (∇g v − D' A),            ∇g = −n ∇μ∇μᵀ / μ² + (n/μ − 1) ∇²μ
-///   θ' = (1 − α) θ + α Π(θ + A)
-///   v' = v + α dA on free coordinates, (1 − α) v where Π clamps to 0
+///   y  = θ + A
+///   Π(y) = argmin (x − y)ᵀ I' (x − y) over excitation coordinates ≥ 0
+///   θ' = (1 − α) θ + α Π(y)
+///   v' = v + α (dA + dc) on free coordinates, (1 − α) v on those held at 0
 /// ```
+///
+/// A is the unconstrained minimizer of the step's quadratic model
+/// −gᵀ(x − θ) + ½ (x − θ)ᵀ I' (x − θ), which equals ½ (x − y)ᵀ I' (x − y) up
+/// to a constant: Π(y), the projection of y in the information metric, is
+/// that model's minimizer over the nonnegative excitation. It is not the
+/// coordinatewise clamp unless I' is diagonal across the held coordinates.
+/// With the coordinates Z held at 0 and the others F free,
+/// Π(y)_F = y_F + c, I'_FF c = I'_FZ y_Z, and
+/// I'_FF dc = D'_FZ y_Z + I'_FZ (v + dA)_Z − D'_FF c.
 ///
 /// ∇g and ∂f are exact for this count likelihood: the memory h does not
 /// depend on θ (only on β and the mark scale), μ is linear in the
 /// excitation and logistic in the baseline weights. α is the accepted
 /// stability backtrack fraction and is held fixed (no derivative through
-/// the backtrack search); Π's clamped coordinates have a stopped gradient.
+/// the backtrack search), and so is the set Z the projection holds at 0.
+/// The stable domain is not part of Π: the backtrack along θ → Π(y) proves
+/// only that its accepted point is certified, not that it is the model's
+/// minimizer over that domain.
 ///
 /// Mark Dirichlet and geometric-tail Beta masses are m = π + e with the
 /// prior π stored explicitly and only the excess discounted:
@@ -420,6 +434,129 @@ impl ProjectedNaturalGradient {
             }
         }
     }
+    /// The minimizer x of (x − y)ᵀ RᵀR (x − y) over x_j ≥ 0 for
+    /// j ≥ `unconstrained`, by the primal active-set method: `held` marks
+    /// the coordinates at 0, whose multipliers are nonnegative at the
+    /// result. `information` receives RᵀR when any coordinate is held.
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        r: &[f64],
+        unconstrained: usize,
+        y: &[f64],
+        x: &mut Vec<f64>,
+        held: &mut Vec<bool>,
+        information: &mut Vec<f64>,
+        factor: &mut Vec<f64>,
+        free: &mut Vec<usize>,
+        offset: &mut Vec<f64>,
+    ) -> Result<()> {
+        let n = y.len();
+        x.clear();
+        x.extend(y.iter().enumerate().map(|(j, value)| if j >= unconstrained { value.max(0.0) } else { *value }));
+        held.clear();
+        held.extend(y.iter().enumerate().map(|(j, value)| j >= unconstrained && *value < 0.0));
+        if !held.contains(&true) {
+            return Ok(());
+        }
+        information.clear();
+        information.extend((0..n * n).map(|index| {
+            let (i, j) = (index / n, index % n);
+            (0..=i.min(j)).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>()
+        }));
+        // The model value at the last point a held coordinate was released
+        // from: a release that does not lower it is rounding, not descent.
+        let mut released_at = f64::INFINITY;
+        loop {
+            // z: the minimizer with the held coordinates at 0.
+            offset.clear();
+            offset.extend((0..n).map(|f| {
+                (0..n).filter(|a| held[*a]).map(|a| information[f * n + a] * y[a]).sum::<f64>()
+            }));
+            Self::solve_free(information, held, offset, factor, free)?;
+            // The first bound the segment x → z meets.
+            let mut step = 1.0;
+            let mut blocking = None;
+            for j in unconstrained..n {
+                let target = y[j] + offset[j];
+                if !held[j] && target < 0.0 {
+                    let fraction = x[j] / (x[j] - target);
+                    if fraction < step {
+                        step = fraction;
+                        blocking = Some(j);
+                    }
+                }
+            }
+            for j in 0..n {
+                if !held[j] {
+                    let target = y[j] + offset[j];
+                    x[j] = if blocking.is_some() { x[j] + step * (target - x[j]) } else { target };
+                }
+            }
+            if let Some(j) = blocking {
+                x[j] = 0.0;
+                held[j] = true;
+                continue;
+            }
+            // Multipliers of the held coordinates: the model's gradient there.
+            let gradient = |a: usize| (0..n).map(|k| information[a * n + k] * (x[k] - y[k])).sum::<f64>();
+            let value = (0..n).map(|k| (x[k] - y[k]) * gradient(k)).sum::<f64>();
+            if !value.is_finite() {
+                return Err("online estimator: nonfinite information projection".into());
+            }
+            let release = (0..n).filter(|a| held[*a]).map(|a| (a, gradient(a)))
+                .filter(|(_, multiplier)| *multiplier < 0.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match release {
+                Some((a, _)) if value < released_at => {
+                    released_at = value;
+                    held[a] = false;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+    /// Solve I_FF u = b_F in place for the coordinates F not held, by
+    /// Cholesky factorization of that block of the row-major n×n `information`.
+    fn solve_free(
+        information: &[f64],
+        held: &[bool],
+        b: &mut [f64],
+        factor: &mut Vec<f64>,
+        free: &mut Vec<usize>,
+    ) -> Result<()> {
+        let n = held.len();
+        free.clear();
+        free.extend((0..n).filter(|j| !held[*j]));
+        let m = free.len();
+        factor.clear();
+        factor.resize(m * m, 0.0);
+        for i in 0..m {
+            for j in 0..=i {
+                let cross = (0..j).map(|k| factor[i * m + k] * factor[j * m + k]).sum::<f64>();
+                let value = information[free[i] * n + free[j]] - cross;
+                factor[i * m + j] = if i == j {
+                    if !(value > 0.0) {
+                        return Err("online estimator: information is not positive definite".into());
+                    }
+                    value.sqrt()
+                } else {
+                    value / factor[j * m + j]
+                };
+            }
+        }
+        for i in 0..m {
+            let cross = (0..i).map(|k| factor[i * m + k] * b[free[k]]).sum::<f64>();
+            b[free[i]] = (b[free[i]] - cross) / factor[i * m + i];
+        }
+        for i in (0..m).rev() {
+            let cross = (i + 1..m).map(|k| factor[k * m + i] * b[free[k]]).sum::<f64>();
+            b[free[i]] = (b[free[i]] - cross) / factor[i * m + i];
+        }
+        if free.iter().any(|j| !b[*j].is_finite()) {
+            return Err("online estimator: nonfinite information solve".into());
+        }
+        Ok(())
+    }
     /// Solve RᵀR x = b in place by triangular substitution.
     fn solve(r: &[f64], b: &mut [f64]) -> Result<()> {
         let n = b.len();
@@ -492,6 +629,12 @@ impl ProjectedNaturalGradient {
             correction,
             tangents,
             clamped,
+            proposal,
+            projected,
+            information,
+            factor,
+            free,
+            offset,
         } = workspace;
         let candidate = match candidate {
             Some(candidate) => {
@@ -680,25 +823,41 @@ impl ProjectedNaturalGradient {
                     - (0..n).map(|j| sensitivity[i * n + j] * direction[j]).sum::<f64>()
             }));
             Self::solve(r, correction)?;
-            let (baseline, excitation) = direction.split_at(weights);
-            for (weight, delta) in channel.weights.iter_mut().zip(baseline) {
-                *weight += delta;
+            // y = θ + A, then its projection in the information metric.
+            proposal.clear();
+            proposal.extend(
+                channel.weights.iter().chain(candidate.excitation[target].iter().flatten())
+                    .zip(direction).map(|(value, delta)| value + delta),
+            );
+            if proposal.iter().any(|value| !value.is_finite()) {
+                return Err("online estimator: excitation overflow".into());
             }
             let clamped = &mut clamped[target];
-            clamped.clear();
-            clamped.resize(n, false);
-            for ((coefficient, delta), clamp) in candidate.excitation[target]
-                .iter_mut()
-                .flatten()
-                .zip(excitation)
-                .zip(&mut clamped[weights..])
-            {
-                let next = *coefficient + delta;
-                if !next.is_finite() {
-                    return Err("online estimator: excitation overflow".into());
+            Self::project(r, weights, proposal, projected, clamped, information, factor, free, offset)?;
+            if clamped.contains(&true) {
+                // dc on the free coordinates, the held set fixed:
+                // I_FF dc = D_FZ y_Z + I_FZ (v + dA)_Z − D_FF c, c = Π(y)_F − y_F.
+                offset.clear();
+                offset.extend((0..n).map(|f| {
+                    (0..n).map(|k| {
+                        if clamped[k] {
+                            sensitivity[f * n + k] * proposal[k] + information[f * n + k] * (v[k] + correction[k])
+                        } else {
+                            -sensitivity[f * n + k] * (projected[k] - proposal[k])
+                        }
+                    }).sum::<f64>()
+                }));
+                Self::solve_free(information, clamped, offset, factor, free)?;
+                for (j, tangent) in correction.iter_mut().enumerate() {
+                    if !clamped[j] {
+                        *tangent += offset[j];
+                    }
                 }
-                *clamp = next < 0.0;
-                *coefficient = next.max(0.0);
+            }
+            let (baseline, excitation) = projected.split_at(weights);
+            channel.weights.copy_from_slice(baseline);
+            for (coefficient, value) in candidate.excitation[target].iter_mut().flatten().zip(excitation) {
+                *coefficient = *value;
             }
             tangents[target].clone_from(correction);
         }
@@ -761,7 +920,7 @@ impl ProjectedNaturalGradient {
                 fraction *= 0.5;
             }
         }
-        // v' = v + α dA; a clamped coordinate is (1 − α) θ + α·0.
+        // v' = v + α (dA + dc); a held coordinate is (1 − α) θ + α·0.
         for ((v, tangent), clamped) in forgetting.parameter_sensitivity.iter_mut().zip(&*tangents).zip(&*clamped) {
             for ((value, delta), clamp) in v.iter_mut().zip(tangent).zip(clamped) {
                 *value = if *clamp { (1.0 - accepted) * *value } else { *value + accepted * delta };
@@ -894,6 +1053,12 @@ struct StepWorkspace {
     correction: Vec<f64>,
     tangents: Vec<Vec<f64>>,
     clamped: Vec<Vec<bool>>,
+    proposal: Vec<f64>,
+    projected: Vec<f64>,
+    information: Vec<f64>,
+    factor: Vec<f64>,
+    free: Vec<usize>,
+    offset: Vec<f64>,
 }
 
 /// Storage the learning intervals of one filter reuse. It holds no

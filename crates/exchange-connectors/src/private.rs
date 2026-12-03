@@ -1,6 +1,11 @@
 //! Private evidence preserves external identifiers and unknown fees. Normalization
 //! does not claim REST snapshots are atomic or historical pages are complete.
-use crate::{Result, decimal, execution::Binding, hash};
+use crate::{
+    Result,
+    execution::Binding,
+    hash,
+    protocol::private as wire,
+};
 use mm_core::{
     engine::{CommandStatus, ReceiptOutcome, State},
     input::Fact,
@@ -43,11 +48,64 @@ pub struct Order {
     pub terminal: bool,
     pub evidence_hash: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What an `ORDER_TRADE_UPDATE` says of its order beyond the order state
+/// (`Order`) and the execution (`Fill`); each field as the venue sent it,
+/// absent when it did not.
+#[derive(Debug, Clone, Default)]
+pub struct OrderUpdate {
+    /// Execution type (`x`).
+    pub execution: Option<String>,
+    /// Order status (`X`).
+    pub status: Option<String>,
+    /// `M`.
+    pub modify_id: Option<u64>,
+    /// Order trade time (`o.T`).
+    pub transaction_ms: Option<u64>,
+}
+/// One balance of an `ACCOUNT_UPDATE` (`a.B[]`). Amounts are the venue's
+/// decimal text.
+#[derive(Debug, Clone, Default)]
+pub struct Balance {
+    pub asset: Option<String>,
+    pub wallet: Option<String>,
+    pub change: Option<String>,
+}
+/// One position of an `ACCOUNT_UPDATE` (`a.P[]`).
+#[derive(Debug, Clone, Default)]
+pub struct Position {
+    pub symbol: Option<String>,
+    pub position_side: Option<String>,
+    pub margin_type: Option<String>,
+    pub amount: Option<String>,
+    pub entry_price: Option<String>,
+}
+/// `a` of an `ACCOUNT_UPDATE`: a partial update; a list is `None` when the
+/// event carries none.
+#[derive(Debug, Clone, Default)]
+pub struct AccountUpdate {
+    /// Event reason type (`m`).
+    pub reason: Option<String>,
+    pub balances: Option<Vec<Balance>>,
+    pub positions: Option<Vec<Position>>,
+}
+/// One user data frame, decoded once, off the event thread.
+#[derive(Debug, Clone)]
 pub struct PrivateEvidence {
     pub fills: Vec<Fill>,
     pub orders: Vec<Order>,
-    pub raw: Value,
+    /// Event type (`e`).
+    pub event: String,
+    pub event_ms: Option<u64>,
+    pub transaction_ms: Option<u64>,
+    /// An execution or order update of another contract on this account.
+    pub foreign: bool,
+    /// An event type this system does not know. It carries no facts; the
+    /// account is re-read, as after any change it cannot attribute.
+    pub unknown: bool,
+    /// Of an `ORDER_TRADE_UPDATE`; empty for any other event.
+    pub update: OrderUpdate,
+    /// Of an `ACCOUNT_UPDATE`.
+    pub account: Option<AccountUpdate>,
     pub evidence_hash: String,
 }
 pub(crate) fn text(v: &Value) -> Result<String> {
@@ -70,102 +128,170 @@ pub(crate) fn reported_fee(
         binding.contract.money_decimals,
     )
 }
-/// Documented Binance user-data events that carry no fill: recorded as
-/// evidence with no facts; `Session::private` decides what each one latches
-/// (ACCOUNT_UPDATE: account refresh; MARGIN_CALL: a margin-call halt;
-/// ACCOUNT_CONFIG_UPDATE: the account modes are no longer proven;
-/// listenKeyExpired: the private connection is lost). The algo, strategy and
-/// grid events and the conditional trigger reject concern order kinds this
-/// system never places, held outside the open-order reads: they latch
-/// `session::EXTERNAL_ALGO_HALT`, which only an operator clears; any
-/// execution they lead to also arrives as ORDER_TRADE_UPDATE. An event not
-/// listed here, or not documented, is still invalid evidence.
-/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams>
-pub const BINANCE_RECORDED_EVENTS: &[&str] = &[
-    "ACCOUNT_UPDATE",
-    "MARGIN_CALL",
-    "ACCOUNT_CONFIG_UPDATE",
-    "listenKeyExpired",
-    "CONDITIONAL_ORDER_TRIGGER_REJECT",
-    "STRATEGY_UPDATE",
-    "GRID_UPDATE",
-    "ALGO_UPDATE",
-];
-pub(crate) fn is_foreign_trade_event(raw: &Value, target_symbol: &str) -> bool {
-    let value = raw.get("data").unwrap_or(raw);
-    let symbol = match value["e"].as_str() {
-        Some("ORDER_TRADE_UPDATE") => value["o"]["s"].as_str(),
-        Some("TRADE_LITE") => value["s"].as_str(),
-        _ => None,
-    };
-    symbol.is_some_and(|symbol| symbol != target_symbol)
+fn string<'i>(field: &'i Option<wire::Text<'_>>) -> Option<&'i str> {
+    field.as_ref().map(|text| text.0.as_ref())
 }
-pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
-    binding.validate()?;
-    let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
-    let mut fills = Vec::new();
-    let mut orders = Vec::new();
-    let h = hash(raw);
-    let u = binding.contract.units();
-    let v = root.get("data").unwrap_or(&root);
-    if is_foreign_trade_event(&root, &binding.contract.identity.instrument) {
-        return Ok(PrivateEvidence {
-            fills,
-            orders,
-            raw: root,
-            evidence_hash: h,
-        });
+/// An identifier: a non-empty string, or a number.
+fn identifier(field: &wire::Id) -> Result<String> {
+    match &field.0 {
+        Some(text) if !text.is_empty() => Ok(text.clone()),
+        _ => Err("missing private identifier".into()),
     }
-    if v["e"] == "ORDER_TRADE_UPDATE" {
-        let o = &v["o"];
-        let symbol = text(&o["s"])?;
-        if o["ps"].as_str() != Some("BOTH") {
-            return Err("private order outside one-way position mode".into());
+}
+fn symbol(field: &Option<wire::Text<'_>>) -> Result<String> {
+    match string(field) {
+        Some(text) if !text.is_empty() => Ok(text.to_owned()),
+        _ => Err("missing private identifier".into()),
+    }
+}
+/// The venue's text of a decimal field.
+fn amount<'i>(field: &'i Option<wire::Decimal<'_>>) -> Option<&'i str> {
+    field.as_ref().map(|decimal| decimal.0.as_ref())
+}
+fn decimal(field: &Option<wire::Decimal<'_>>, scale: u8) -> Result<i64> {
+    mm_core::atoms(amount(field).ok_or("missing exact decimal")?, scale)
+}
+fn side(field: &Option<wire::Text<'_>>, reason: &str) -> Result<i64> {
+    match string(field) {
+        Some("BUY") => Ok(1),
+        Some("SELL") => Ok(-1),
+        _ => Err(reason.into()),
+    }
+}
+fn account_update(account: Option<&wire::Account<'_>>) -> AccountUpdate {
+    let Some(account) = account else {
+        return AccountUpdate::default();
+    };
+    let owned = |field: &Option<wire::Text<'_>>| string(field).map(str::to_owned);
+    let decimal = |field: &Option<wire::Decimal<'_>>| amount(field).map(str::to_owned);
+    AccountUpdate {
+        reason: owned(&account.reason),
+        balances: account.balances.as_ref().map(|rows| {
+            rows.iter()
+                .map(|balance| Balance {
+                    asset: owned(&balance.asset),
+                    wallet: decimal(&balance.wallet),
+                    change: decimal(&balance.change),
+                })
+                .collect()
+        }),
+        positions: account.positions.as_ref().map(|rows| {
+            rows.iter()
+                .map(|position| Position {
+                    symbol: owned(&position.symbol),
+                    position_side: owned(&position.position_side),
+                    margin_type: owned(&position.margin_type),
+                    amount: decimal(&position.amount),
+                    entry_price: decimal(&position.entry_price),
+                })
+                .collect()
+        }),
+    }
+}
+impl PrivateEvidence {
+    /// Evidence of an event that carries no fill and no order state.
+    fn bare(event: &str, clock: (wire::Loose, wire::Loose), evidence_hash: String) -> Self {
+        Self {
+            fills: Vec::new(),
+            orders: Vec::new(),
+            event: event.to_owned(),
+            event_ms: clock.0.0,
+            transaction_ms: clock.1.0,
+            foreign: false,
+            unknown: false,
+            update: OrderUpdate::default(),
+            account: None,
+            evidence_hash,
         }
-        let client_id = o["c"].as_str().map(str::to_owned);
-        let exchange_order_id = text(&o["i"])?;
-        orders.push(Order {
-            client_id: client_id.clone(),
-            exchange_order_id: exchange_order_id.clone(),
-            symbol: symbol.clone(),
-            price: Some(decimal(&o["p"], u.price_decimals)?),
-            side: match o["S"].as_str() {
-                Some("BUY") => 1,
-                Some("SELL") => -1,
-                _ => return Err("invalid order side".into()),
-            },
-            total: decimal(&o["q"], u.quantity_decimals)?,
-            filled: decimal(&o["z"], u.quantity_decimals)?,
-            terminal: matches!(
-                o["X"].as_str(),
-                Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED")
-            ),
-            evidence_hash: h.clone(),
-        });
-        if o["x"] == "TRADE" {
-            let currency = o["N"].as_str().map(str::to_owned);
-            let (fee_atoms, fee_residual) = reported_fee(&o["n"], currency.as_deref(), binding);
-            fills.push(Fill {
-                external_id: text(&o["t"])?,
-                client_id,
-                exchange_order_id,
-                symbol,
-                side: match o["S"].as_str() {
-                    Some("BUY") => 1,
-                    Some("SELL") => -1,
-                    _ => return Err("invalid fill side".into()),
-                },
-                quantity: decimal(&o["l"], u.quantity_decimals)?,
-                price: decimal(&o["L"], u.price_decimals)?,
-                fee: fee_atoms,
-                fee_residual,
-                fee_currency: currency,
-                maker: o["m"].as_bool(),
-                event_ms: o["T"].as_u64().ok_or("missing fill clock")?,
+    }
+}
+/// The evidence of one parsed user data event; `text` is the event's text
+/// and `evidence_hash` the hash of the frame's bytes. The events that carry no fill are recorded as
+/// evidence with no facts; `Session` decides what each one latches
+/// (ACCOUNT_UPDATE: account refresh; MARGIN_CALL: a margin-call halt;
+/// ACCOUNT_CONFIG_UPDATE: the account modes are no longer proven). The algo,
+/// strategy and grid events and the conditional trigger reject concern order
+/// kinds this system never places, held outside the open-order reads: they
+/// latch `session::EXTERNAL_ALGO_HALT`, which only an operator clears; any
+/// execution they lead to also arrives as ORDER_TRADE_UPDATE.
+pub fn decode(
+    binding: &Binding,
+    event: &wire::Event<'_>,
+    text: &str,
+    evidence_hash: String,
+) -> Result<PrivateEvidence> {
+    let h = evidence_hash;
+    let u = binding.contract.units();
+    let foreign = |symbol: &Option<wire::Text<'_>>| {
+        string(symbol).is_some_and(|symbol| symbol != binding.contract.identity.instrument)
+    };
+    let evidence = match event {
+        wire::Event::OrderTradeUpdate(v) => {
+            let no_order = wire::Order::default();
+            let o = v.order.as_ref().unwrap_or(&no_order);
+            let mut evidence = PrivateEvidence::bare(
+                "ORDER_TRADE_UPDATE",
+                (v.event_ms, v.transaction_ms),
+                h.clone(),
+            );
+            evidence.update = OrderUpdate {
+                execution: string(&o.execution).map(str::to_owned),
+                status: string(&o.status).map(str::to_owned),
+                modify_id: o.modify_id.0,
+                transaction_ms: o.transaction_ms.0,
+            };
+            // An order of another contract is separated from the target
+            // contract's ledger before any of its fields is read.
+            if foreign(&o.symbol) {
+                evidence.foreign = true;
+                return Ok(evidence);
+            }
+            let symbol = symbol(&o.symbol)?;
+            if string(&o.position_side) != Some("BOTH") {
+                return Err("private order outside one-way position mode".into());
+            }
+            let client_id = string(&o.client_id).map(str::to_owned);
+            let exchange_order_id = identifier(&o.order_id)?;
+            evidence.orders.push(Order {
+                client_id: client_id.clone(),
+                exchange_order_id: exchange_order_id.clone(),
+                symbol: symbol.clone(),
+                price: Some(decimal(&o.price, u.price_decimals)?),
+                side: side(&o.side, "invalid order side")?,
+                total: decimal(&o.quantity, u.quantity_decimals)?,
+                filled: decimal(&o.filled, u.quantity_decimals)?,
+                terminal: matches!(
+                    string(&o.status),
+                    Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED")
+                ),
                 evidence_hash: h.clone(),
             });
+            if string(&o.execution) == Some("TRADE") {
+                let currency = string(&o.fee_asset).map(str::to_owned);
+                let (fee_atoms, fee_residual) = crate::fees::reported(
+                    amount(&o.fee).filter(|amount| !amount.is_empty()),
+                    currency.as_deref(),
+                    &binding.contract.identity.settlement_currency,
+                    binding.contract.money_decimals,
+                );
+                evidence.fills.push(Fill {
+                    external_id: identifier(&o.trade_id)?,
+                    client_id,
+                    exchange_order_id,
+                    symbol,
+                    side: side(&o.side, "invalid fill side")?,
+                    quantity: decimal(&o.last_quantity, u.quantity_decimals)?,
+                    price: decimal(&o.last_price, u.price_decimals)?,
+                    fee: fee_atoms,
+                    fee_residual,
+                    fee_currency: currency,
+                    maker: o.maker.0,
+                    event_ms: o.transaction_ms.0.ok_or("missing fill clock")?,
+                    evidence_hash: h.clone(),
+                });
+            }
+            evidence
         }
-    } else if v["e"] == "TRADE_LITE" {
         // "Fast trade stream ... only pushes TRADE Execution Type, and fewer
         // data fields": the execution without the fee and without the
         // order's cumulative quantity. It is booked under the same trade id
@@ -174,48 +300,70 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         // (`Ledger::trade`: same id, side, quantity and price; fee filled in
         // once). It proves nothing about the order's state.
         // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Trade-Lite
-        let symbol = text(&v["s"])?;
-        fills.push(Fill {
-            external_id: text(&v["t"])?,
-            client_id: v["c"].as_str().map(str::to_owned),
-            exchange_order_id: text(&v["i"])?,
-            symbol,
-            side: match v["S"].as_str() {
-                Some("BUY") => 1,
-                Some("SELL") => -1,
-                _ => return Err("invalid fill side".into()),
-            },
-            quantity: decimal(&v["l"], u.quantity_decimals)?,
-            price: decimal(&v["L"], u.price_decimals)?,
-            fee: None,
-            fee_residual: 0,
-            fee_currency: None,
-            maker: v["m"].as_bool(),
-            event_ms: v["T"].as_u64().ok_or("missing fill clock")?,
-            evidence_hash: h.clone(),
-        });
-    } else if !v["e"]
-        .as_str()
-        .is_some_and(|e| BINANCE_RECORDED_EVENTS.contains(&e))
-    {
-        return Err("unsupported Binance private event".into());
-    }
-    for f in &fills {
+        wire::Event::TradeLite(v) => {
+            let mut evidence =
+                PrivateEvidence::bare("TRADE_LITE", (v.event_ms, v.transaction_ms), h.clone());
+            if foreign(&v.symbol) {
+                evidence.foreign = true;
+                return Ok(evidence);
+            }
+            evidence.fills.push(Fill {
+                symbol: symbol(&v.symbol)?,
+                external_id: identifier(&v.trade_id)?,
+                client_id: string(&v.client_id).map(str::to_owned),
+                exchange_order_id: identifier(&v.order_id)?,
+                side: side(&v.side, "invalid fill side")?,
+                quantity: decimal(&v.last_quantity, u.quantity_decimals)?,
+                price: decimal(&v.last_price, u.price_decimals)?,
+                fee: None,
+                fee_residual: 0,
+                fee_currency: None,
+                maker: v.maker.0,
+                event_ms: v.transaction_ms.0.ok_or("missing fill clock")?,
+                evidence_hash: h.clone(),
+            });
+            evidence
+        }
+        wire::Event::AccountUpdate(v) => PrivateEvidence {
+            account: Some(account_update(v.account.as_ref())),
+            ..PrivateEvidence::bare("ACCOUNT_UPDATE", (v.event_ms, v.transaction_ms), h)
+        },
+        wire::Event::MarginCall(clock) => bare("MARGIN_CALL", clock, h),
+        wire::Event::AccountConfigUpdate(clock) => bare("ACCOUNT_CONFIG_UPDATE", clock, h),
+        wire::Event::ConditionalOrderTriggerReject(clock) => {
+            bare("CONDITIONAL_ORDER_TRIGGER_REJECT", clock, h)
+        }
+        wire::Event::StrategyUpdate(clock) => bare("STRATEGY_UPDATE", clock, h),
+        wire::Event::GridUpdate(clock) => bare("GRID_UPDATE", clock, h),
+        wire::Event::AlgoUpdate(clock) => bare("ALGO_UPDATE", clock, h),
+        wire::Event::ListenKeyExpired => {
+            PrivateEvidence::bare("listenKeyExpired", Default::default(), h)
+        }
+        // An event type this system does not know is evidence of its
+        // arrival only.
+        wire::Event::Unknown => PrivateEvidence {
+            unknown: true,
+            ..PrivateEvidence::bare(
+                wire::unknown_type(text).as_deref().unwrap_or("unknown"),
+                Default::default(),
+                h,
+            )
+        },
+    };
+    for f in &evidence.fills {
         if f.quantity <= 0 || f.price <= 0 {
             return Err("invalid private fill amount".into());
         }
     }
-    for o in &orders {
+    for o in &evidence.orders {
         if o.total <= 0 || o.filled < 0 || o.filled > o.total {
             return Err("invalid order cumulative quantities".into());
         }
     }
-    Ok(PrivateEvidence {
-        fills,
-        orders,
-        raw: root,
-        evidence_hash: h,
-    })
+    Ok(evidence)
+}
+fn bare(event: &str, clock: &wire::Clock, evidence_hash: String) -> PrivateEvidence {
+    PrivateEvidence::bare(event, (clock.event_ms, clock.transaction_ms), evidence_hash)
 }
 /// Core trade id for a venue execution; stable across stream and history.
 pub fn trade_identity(binding: &Binding, symbol: &str, external_id: &str) -> Result<(u64, String)> {
@@ -390,28 +538,3 @@ pub(crate) fn order_generation(
     Some(generation)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_foreign_trade_event;
-    use serde_json::json;
-
-    #[test]
-    fn foreign_trade_events_are_separated_from_the_target_contract_ledger() {
-        assert!(is_foreign_trade_event(
-            &json!({"e":"TRADE_LITE", "s":"BTCUSDT"}),
-            "BTCUSDC"
-        ));
-        assert!(is_foreign_trade_event(
-            &json!({"e":"ORDER_TRADE_UPDATE", "o":{"s":"BTCUSDT"}}),
-            "BTCUSDC"
-        ));
-        assert!(is_foreign_trade_event(
-            &json!({"data":{"e":"TRADE_LITE", "s":"BTCUSDT"}}),
-            "BTCUSDC"
-        ));
-        assert!(!is_foreign_trade_event(
-            &json!({"e":"TRADE_LITE", "s":"BTCUSDC"}),
-            "BTCUSDC"
-        ));
-    }
-}

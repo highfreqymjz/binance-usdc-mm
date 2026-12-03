@@ -12,6 +12,8 @@
 //! - `ingress_backlog`: the event thread ended its last turn with a record
 //!   still queued, or was behind for a share of the last observation
 //!   interval that leaves the unit too little time.
+//! - `observation_backlog`: the observation thread ended its last pass short
+//!   of the records committed when it began.
 //! - `foreground_cpu`: the Trader's other threads occupy the cores the host
 //!   delivers.
 //! - `steal`: the hypervisor withheld CPU (`/proc/stat` steal: exhausted
@@ -66,6 +68,7 @@ use super::resource_pressure;
 #[serde(rename_all = "snake_case")]
 pub enum Shortage {
     IngressBacklog,
+    ObservationBacklog,
     ForegroundCpu,
     Steal,
     CpuQuota,
@@ -74,17 +77,18 @@ pub enum Shortage {
     Unobserved,
 }
 
-const CAUSES: usize = 7;
+const CAUSES: usize = 8;
 
 impl Shortage {
     const ALL: [Self; CAUSES] = [
-        Self::IngressBacklog, Self::ForegroundCpu, Self::Steal, Self::CpuQuota, Self::Memory, Self::Deadline,
+        Self::IngressBacklog, Self::ObservationBacklog, Self::ForegroundCpu, Self::Steal, Self::CpuQuota, Self::Memory, Self::Deadline,
         Self::Unobserved,
     ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::IngressBacklog => "ingress_backlog",
+            Self::ObservationBacklog => "observation_backlog",
             Self::ForegroundCpu => "foreground_cpu",
             Self::Steal => "steal",
             Self::CpuQuota => "cpu_quota",
@@ -101,7 +105,7 @@ impl Shortage {
     /// The host delivered too little CPU to the unit: more of it, not a
     /// different unit, is what a new attempt needs.
     fn is_cpu(self) -> bool {
-        matches!(self, Self::IngressBacklog | Self::ForegroundCpu | Self::Steal | Self::CpuQuota)
+        matches!(self, Self::IngressBacklog | Self::ObservationBacklog | Self::ForegroundCpu | Self::Steal | Self::CpuQuota)
     }
 }
 
@@ -191,6 +195,10 @@ static PAUSED_NS: AtomicU64 = AtomicU64::new(0);
 /// Age of the record at the head of the ingress queue when the event thread
 /// last ended a turn without emptying it; 0 once a turn has emptied it.
 static BACKLOG_AGE_NS: AtomicU64 = AtomicU64::new(0);
+/// Core-clock lag of the observation thread when it last ended a pass short
+/// of the records committed when the pass began; 0 once a pass reached them
+/// or it waits for the commit path.
+static OBSERVATION_LAG_NS: AtomicU64 = AtomicU64::new(0);
 /// When the event thread fell behind (ns from `ORIGIN`, plus one; 0 while
 /// it is not), and the time it has been behind in all.
 static BEHIND_SINCE_NS: AtomicU64 = AtomicU64::new(0);
@@ -219,6 +227,8 @@ thread_local! {
     static STOPS: Cell<u64> = const { Cell::new(0) };
     static LAST_STOP: Cell<Option<Shortage>> = const { Cell::new(None) };
     static THREAD_PAUSED_NS: Cell<u64> = const { Cell::new(0) };
+    /// Of that, the time stood still for the observation thread alone.
+    static THREAD_OBSERVATION_PAUSED_NS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Nanoseconds since this process first measured anything here: the one
@@ -252,15 +262,44 @@ pub(crate) fn event_turn(queued_age_ns: Option<u64>) {
         if let Some(since) = BEHIND_SINCE_NS.swap(0, SeqCst).checked_sub(1) {
             BEHIND_TOTAL_NS.fetch_add(elapsed_ns().saturating_sub(since), SeqCst);
         }
-        // A lock and a system call only on the turn that ends a backlog.
-        if let Some(learner) = lock(&LEARNER).as_ref() {
-            learner.unpark();
-        }
+        wake_learner();
+    }
+}
+
+/// The observation thread reports each pass: its Core-clock lag if the pass
+/// ended short of the records committed when it began, `None` if it reached
+/// them or has nothing to take until the commit path goes on.
+pub(crate) fn observation_turn(lag_ns: Option<u64>) {
+    let lag = lag_ns.map_or(0, |lag| lag.max(1));
+    if OBSERVATION_LAG_NS.swap(lag, SeqCst) != 0 && lag == 0 {
+        wake_learner();
+    }
+}
+
+/// A lock and a system call only on the turn that ends a backlog; a learning
+/// thread still standing still for the other backlog parks again.
+fn wake_learner() {
+    if let Some(learner) = lock(&LEARNER).as_ref() {
+        learner.unpark();
     }
 }
 
 fn backlog_age_ns() -> Option<u64> {
     Some(BACKLOG_AGE_NS.load(SeqCst)).filter(|&age| age != 0)
+}
+
+fn observation_lag_ns() -> Option<u64> {
+    Some(OBSERVATION_LAG_NS.load(SeqCst)).filter(|&lag| lag != 0)
+}
+
+/// Where a replay of committed history off the event thread (the
+/// observation thread reading the WAL, statistics being formed again)
+/// yields: it replays real observations, so it waits only while memory is
+/// short or the host is not observed, never for CPU.
+pub(crate) fn wait_for_replay() {
+    while resource_pressure::host_shortage().is_some_and(|cause| matches!(cause, Shortage::Memory | Shortage::Unobserved)) {
+        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
+    }
 }
 
 /// Time the event thread has been behind in all, through now.
@@ -313,19 +352,30 @@ static IDLE_CLASS: AtomicU64 = AtomicU64::new(0);
 /// still while the event thread has a backlog; the caller reads its own
 /// deadline again when this returns. Any other thread passes straight on.
 pub(crate) fn yield_to_foreground() {
-    if !BACKGROUND_THREAD.with(Cell::get) || backlog_age_ns().is_none() {
+    if !BACKGROUND_THREAD.with(Cell::get) || (backlog_age_ns().is_none() && observation_lag_ns().is_none()) {
         return;
     }
     let started = Instant::now();
+    let mut observation_only_ns = 0u64;
     PAUSES.fetch_add(1, SeqCst);
-    while backlog_age_ns().is_some() {
-        // `event_turn` unparks after it clears the backlog; a token set
-        // between this check and the park makes the park return at once.
+    loop {
+        let ingress = backlog_age_ns().is_some();
+        if !ingress && observation_lag_ns().is_none() {
+            break;
+        }
+        let parked = Instant::now();
+        // `event_turn` and `observation_turn` unpark when a backlog ends;
+        // a token set between this check and the park returns at once.
         std::thread::park();
+        if !ingress {
+            observation_only_ns = observation_only_ns
+                .saturating_add(u64::try_from(parked.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
     }
     let paused = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     PAUSED_NS.fetch_add(paused, SeqCst);
     THREAD_PAUSED_NS.with(|total| total.set(total.get().saturating_add(paused)));
+    THREAD_OBSERVATION_PAUSED_NS.with(|total| total.set(total.get().saturating_add(observation_only_ns.min(paused))));
 }
 
 /// A running unit on this thread was refused a resource: the units open on
@@ -380,6 +430,9 @@ pub(crate) fn shortage(need: Option<Need>) -> Option<Shortage> {
     }
     if backlog_age_ns().is_some() {
         return Some(Shortage::IngressBacklog);
+    }
+    if observation_lag_ns().is_some() {
+        return Some(Shortage::ObservationBacklog);
     }
     let rate = background_rate()?;
     let cause_of = |fits: &dyn Fn(u64) -> bool| {
@@ -511,23 +564,7 @@ pub(crate) fn wait_for_slot(kind: Kind, yields_to_foreground: bool) -> MutexGuar
     lock(&SLOT)
 }
 
-/// CPU time the calling thread has consumed.
-fn thread_cpu_ns() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `time` is a valid out-pointer for the duration of the call.
-        let time = unsafe {
-            let mut time: libc::timespec = std::mem::zeroed();
-            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
-        }?;
-        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
-            .checked_add(u64::try_from(time.tv_nsec).ok()?)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
+use resource_pressure::thread_cpu_ns;
 
 /// Wall and CPU time of one unit, and why it was stopped if it was.
 #[derive(Debug, Clone, Copy)]
@@ -547,6 +584,7 @@ pub(crate) struct Unit {
     cpu_started_ns: Option<u64>,
     stops_before: u64,
     paused_before_ns: u64,
+    observation_paused_before_ns: u64,
     abandoned: bool,
     recorded: bool,
 }
@@ -559,6 +597,7 @@ impl Unit {
             cpu_started_ns: thread_cpu_ns(),
             stops_before: STOPS.with(Cell::get),
             paused_before_ns: THREAD_PAUSED_NS.with(Cell::get),
+            observation_paused_before_ns: THREAD_OBSERVATION_PAUSED_NS.with(Cell::get),
             abandoned: false,
             recorded: false,
         }
@@ -577,9 +616,13 @@ impl Unit {
         }
         let wall_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let paused_ns = THREAD_PAUSED_NS.with(Cell::get).saturating_sub(self.paused_before_ns).min(wall_ns);
+        let observation_ns = THREAD_OBSERVATION_PAUSED_NS.with(Cell::get)
+            .saturating_sub(self.observation_paused_before_ns).min(paused_ns);
+        let ingress_ns = paused_ns - observation_ns;
+        let backlog = if observation_ns > ingress_ns { Shortage::ObservationBacklog } else { Shortage::IngressBacklog };
         let cause = match self.cpu_started_ns.zip(thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from)) {
             // Without a CPU reading only the standing still is known.
-            None if paused_ns > wall_ns - paused_ns => Shortage::IngressBacklog,
+            None if paused_ns > wall_ns - paused_ns => backlog,
             None => Shortage::Deadline,
             Some(cpu_ns) => {
                 let runnable_ns = wall_ns - paused_ns;
@@ -590,7 +633,8 @@ impl Unit {
                 // The first of equal shares, in this order.
                 [
                     (cpu_ns, Shortage::Deadline),
-                    (paused_ns, Shortage::IngressBacklog),
+                    (ingress_ns, Shortage::IngressBacklog),
+                    (observation_ns, Shortage::ObservationBacklog),
                     (stolen_ns, Shortage::Steal),
                     (preempted_ns, Shortage::ForegroundCpu),
                 ].into_iter().rev().max_by_key(|(share, _)| *share).map_or(Shortage::Deadline, |(_, cause)| cause)
@@ -661,6 +705,7 @@ impl Drop for Unit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Causes {
     pub ingress_backlog: u64,
+    pub observation_backlog: u64,
     pub foreground_cpu: u64,
     pub steal: u64,
     pub cpu_quota: u64,
@@ -674,6 +719,7 @@ impl Causes {
         let count = |cause: Shortage| counters[cause as usize].load(SeqCst);
         Self {
             ingress_backlog: count(Shortage::IngressBacklog),
+            observation_backlog: count(Shortage::ObservationBacklog),
             foreground_cpu: count(Shortage::ForegroundCpu),
             steal: count(Shortage::Steal),
             cpu_quota: count(Shortage::CpuQuota),
@@ -770,14 +816,18 @@ pub struct BackgroundStatus {
     pub memory_headroom_bytes: Option<u64>,
     pub memory_pressured: bool,
     pub cgroup_cpu_throttled: bool,
-    /// `/proc/pressure/io` over the last 10 s: share of time some task, and
-    /// every task, stalled on I/O. Recorded; nothing is admitted against it.
+    /// Share of the last observation interval in which some task, and
+    /// every task, stalled on I/O (`/proc/pressure/io` totals). Recorded;
+    /// nothing is admitted against it.
     pub io_some_stalled_share: Option<f64>,
     pub io_full_stalled_share: Option<f64>,
     pub observation_stale: bool,
     /// Age of the record at the head of the ingress queue when the event
     /// thread last ended a turn without emptying it; `None` once a turn has.
     pub ingress_backlog_age_ns: Option<u64>,
+    /// Core-clock lag of the observation thread when its last pass ended
+    /// short of its records; `None` once a pass reached them.
+    pub observation_backlog_lag_ns: Option<u64>,
     pub kinds: Kinds,
     /// Units that had started and were refused a resource, by cause.
     pub stopped: Causes,
@@ -809,8 +859,12 @@ pub(crate) fn describe() -> String {
         ),
         None => "host CPU not measured".into(),
     };
-    match backlog_age_ns() {
+    let host = match backlog_age_ns() {
         Some(age) => format!("{host}, oldest queued ingress record {} ms", age / 1_000_000),
+        None => host,
+    };
+    match observation_lag_ns() {
+        Some(lag) => format!("{host}, observation thread behind by {} ms of Core time", lag / 1_000_000),
         None => host,
     }
 }
@@ -843,6 +897,7 @@ pub(crate) fn status() -> BackgroundStatus {
         io_full_stalled_share: host.io_stalled_ppm.map(|(_, full)| cores(full)),
         observation_stale: host.stale,
         ingress_backlog_age_ns: backlog_age_ns(),
+        observation_backlog_lag_ns: observation_lag_ns(),
         kinds: Kinds {
             public_fit: KindStatus::read(Kind::PublicFit),
             public_catch_up: KindStatus::read(Kind::PublicCatchUp),

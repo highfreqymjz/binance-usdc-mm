@@ -110,7 +110,17 @@ pub struct Driver {
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
+    /// Local times of the order write that just finished, until the service
+    /// loop takes them for its latency windows.
+    send_trace: Option<crate::execution::SendTrace>,
     dispatch_paused: bool,
+    /// Holds a released write back before a hard fact is applied; given to
+    /// the engine on the first tick.
+    hold: crate::execution::Hold,
+    hold_bound: bool,
+    /// Ends the service thread's idle park when an order write is handed
+    /// to its socket or its response has arrived.
+    waker: Option<crate::wake::Waker>,
     watchdog: Option<crate::watchdog::Readiness>,
     watchdog_seen: bool,
     config: Config,
@@ -160,6 +170,9 @@ pub(crate) struct Link {
 impl Driver {
     pub(crate) fn trading_send_counts(&self) -> crate::rest::TradingSendCounts {
         self.client.trading_send_counts()
+    }
+    pub(crate) fn take_send_trace(&mut self) -> Option<crate::execution::SendTrace> {
+        self.send_trace.take()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -267,7 +280,11 @@ impl Driver {
             reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
+            send_trace: None,
             dispatch_paused: false,
+            hold: crate::execution::Hold::default(),
+            hold_bound: false,
+            waker: None,
             watchdog: None,
             watchdog_seen: false,
             config,
@@ -288,6 +305,9 @@ impl Driver {
     }
     pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
         self.runlog = runlog;
+    }
+    pub(crate) fn set_waker(&mut self, waker: crate::wake::Waker) {
+        self.waker = Some(waker);
     }
     fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
         use crate::runlog::{Category, Event};
@@ -609,9 +629,9 @@ impl Driver {
         self.bootstrap_proof = None;
         Ok(())
     }
-    /// Checks an order write that has not yet reached its socket once
-    /// against the latest committed state, after a batch of ingress records
-    /// was applied and made durable: health is derived from the committed
+    /// Checks an order write that has not yet reached its socket against
+    /// the latest committed state once its attempt is durable, after a
+    /// batch of ingress records was applied: health is derived from the committed
     /// facts (`Session::refresh_health`), then the write's admission checks
     /// are run again (`AsyncDispatch::recheck`). A write that still passes
     /// goes on; one that fails is revoked, nothing is sent, and its refusal
@@ -654,15 +674,16 @@ impl Driver {
             task.cancel_unsent();
         }
     }
+    /// A write started during the turn waits for the turn's end. One
+    /// already released is not held back for the turn as such: only a hard
+    /// fact applied in it holds it (`execution::Hold`), so a run of market
+    /// records does not make its worker repeat the lease and readiness
+    /// reads again and again while the market moves.
     pub(crate) fn begin_mutation_turn(&mut self) {
         self.dispatch_paused = true;
-        if let Some(task) = &self.dispatch { task.pause(); }
     }
     pub(crate) fn unsent_dispatch(&self) -> bool {
         self.dispatch.as_ref().is_some_and(|task| task.unsent())
-    }
-    pub(crate) fn dispatch_needs_commit(&self) -> bool {
-        self.dispatch.as_ref().is_some_and(|task| !task.is_cancel() && !task.waiting_for_attempt())
     }
     pub(crate) fn release_cancel(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
         if self.dispatch.as_ref().is_some_and(|task| task.is_cancel() && task.unsent()) {
@@ -773,8 +794,10 @@ impl Driver {
                 self.config.authority.clone(),
                 self.watchdog.clone(),
                 self.dispatch_paused,
+                self.waker.clone(),
             ) {
                 Ok(dispatch) => {
+                    self.hold.bind(&dispatch);
                     self.dispatch = Some(dispatch);
                     return Ok(Some(crate::session::Step::Progress));
                 }
@@ -1163,9 +1186,6 @@ impl Driver {
             self.release_cancel(engine, session)?;
             if self.unsent_dispatch() {
                 self.revalidate_pending(engine, session)?;
-                if self.dispatch_needs_commit() {
-                    engine.commit_pending()?;
-                }
             }
             Ok(step)
         });
@@ -1181,6 +1201,11 @@ impl Driver {
         session: &mut Session,
         allow_new_risk: bool,
     ) -> Result<crate::session::Step> {
+        if !self.hold_bound {
+            let hold = self.hold.clone();
+            engine.set_before_fact(std::sync::Arc::new(move || hold.hold()));
+            self.hold_bound = true;
+        }
         let protection_ready = self.protect_requests(engine)?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
@@ -1245,6 +1270,7 @@ impl Driver {
         }
         if let Some(task) = &mut self.dispatch {
             if let Some(outcome) = task.poll(engine)? {
+                self.send_trace = Some(task.trace());
                 self.dispatch = None;
                 return Ok(crate::session::Step::Sent(outcome));
             }
@@ -1666,8 +1692,12 @@ impl Driver {
                     self.config.authority.clone(),
                     self.watchdog.clone(),
                     self.dispatch_paused,
+                    self.waker.clone(),
                 ) {
-                    Ok(dispatch) => self.dispatch = Some(dispatch),
+                    Ok(dispatch) => {
+                        self.hold.bind(&dispatch);
+                        self.dispatch = Some(dispatch);
+                    }
                     Err(reason) if !increases_risk && budget_refused(&reason) => {
                         return Ok(crate::session::Step::NeedsEvidence(
                             mm_core::engine::Work::WaitUntil { at_ns: now.saturating_add(WRITE_DEFER_NS) },

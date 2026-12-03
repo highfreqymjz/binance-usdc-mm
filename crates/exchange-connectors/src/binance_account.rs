@@ -58,27 +58,33 @@ fn money_text(v: &Value) -> Result<String> {
 /// A wallet amount in money atoms, rounded to the nearest atom when the
 /// venue reports more decimals (neither venue documents a precision for
 /// these fields), and the atoms of tolerance that adds: 1 when rounded.
-fn wallet_money(v: &Value, scale: u8) -> Result<(i128, i128)> {
-    let (atoms, residual) = mm_core::rounded_atoms(&money_text(v)?, scale)?;
+fn wallet_money(text: &str, scale: u8) -> Result<(i128, i128)> {
+    let (atoms, residual) = mm_core::rounded_atoms(text, scale)?;
     Ok((atoms, i128::from(residual != 0)))
 }
 
 /// A corroborating ORDER delta is not a health grant. Reject partial or
 /// unrelated balances/positions rather than treating omitted rows as zero.
-pub(crate) fn corroborates_fill(binding: &Binding, state: &mm_core::engine::State, packet: &Value) -> Result<bool> {
+pub(crate) fn corroborates_fill(
+    binding: &Binding,
+    state: &mm_core::engine::State,
+    update: &crate::private::AccountUpdate,
+) -> Result<bool> {
     let c = &binding.contract;
-    let account = &packet["a"];
-    let (Some(balances), Some(positions)) = (account["B"].as_array(), account["P"].as_array()) else { return Ok(false) };
-    let ([b], [p]) = (balances.as_slice(), positions.as_slice()) else { return Ok(false) };
-    if account["m"] != "ORDER" || b["a"] != c.identity.settlement_currency
-        || p["s"] != c.identity.instrument || p["ps"] != "BOTH" || p["mt"] != "isolated"
-        || mm_core::nearest_atoms(&money_text(&b["bc"] )?, 18)? != 0
+    let (Some([b]), Some([p])) = (update.balances.as_deref(), update.positions.as_deref()) else { return Ok(false) };
+    fn money(text: &Option<String>) -> Result<&str> {
+        text.as_deref().ok_or_else(|| "missing account money field".into())
+    }
+    if update.reason.as_deref() != Some("ORDER") || b.asset.as_deref() != Some(c.identity.settlement_currency.as_str())
+        || p.symbol.as_deref() != Some(c.identity.instrument.as_str())
+        || p.position_side.as_deref() != Some("BOTH") || p.margin_type.as_deref() != Some("isolated")
+        || mm_core::nearest_atoms(money(&b.change)?, 18)? != 0
         || state.health.is_some() || !state.position_confirmed || state.ledger.missing_fees() != 0
     { return Ok(false); }
-    let quantity = crate::decimal(&p["pa"], c.units().quantity_decimals)?;
+    let quantity = mm_core::atoms(p.amount.as_deref().ok_or("missing exact decimal")?, c.units().quantity_decimals)?;
     if quantity != state.ledger.position { return Ok(false); }
-    let (wallet, wt) = wallet_money(&b["wb"], c.money_decimals)?;
-    let (entry, et) = entry_notional(binding, quantity, &p["ep"])?;
+    let (wallet, wt) = wallet_money(money(&b.wallet)?, c.money_decimals)?;
+    let (entry, et) = entry_notional(binding, quantity, || Ok(money(&p.entry_price)?.to_owned()))?;
     Ok(wallet >= 0 && wallet.checked_sub(entry).zip(wt.checked_add(et)).is_some_and(|(cash, tolerance)| {
         mm_core::recovery::equivalent_cash_agrees(state, c.money_decimals, cash, tolerance)
     }))
@@ -104,12 +110,16 @@ const AVERAGE_PRICE_BITS: u32 = 40;
 /// compares with the ledger's cash (`Snapshot::equivalent_cash_tolerance`):
 /// the ledger books each fill at its exact price, so wallet minus the
 /// position at the true average entry equals the ledger's cash.
-fn entry_notional(binding: &Binding, position: i64, entry: &Value) -> Result<(i128, i128)> {
+fn entry_notional(
+    binding: &Binding,
+    position: i64,
+    entry: impl FnOnce() -> Result<String>,
+) -> Result<(i128, i128)> {
     if position == 0 {
         return Ok((0, 0));
     }
     let c = &binding.contract;
-    let price = mm_core::nearest_atoms(&money_text(entry)?, 18)?;
+    let price = mm_core::nearest_atoms(&entry()?, 18)?;
     if price <= 0 {
         return Err("invalid average entry price".into());
     }
@@ -322,7 +332,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 .ok_or("isolated equity overflow")?,
             _ => 0,
         };
-        let wallet = wallet_money(&asset["walletBalance"], c.money_decimals)?;
+        let wallet = wallet_money(&money_text(&asset["walletBalance"])?, c.money_decimals)?;
         // Equity is the asset's `marginBalance` ("margin balance": the
         // wallet plus unrealized PnL); free margin its `availableBalance`
         // ("available balance"), never above equity. Both rounded down.
@@ -334,7 +344,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
     if equity < 0 || free_margin < 0 || wallet < 0 {
         return Err("negative or invalid available account resources".into());
     }
-    let (notional, notional_tolerance) = entry_notional(binding, position, &entry)?;
+    let (notional, notional_tolerance) = entry_notional(binding, position, || money_text(&entry))?;
     let equivalent_cash = wallet
         .checked_sub(notional)
         .ok_or("economic account cash overflow")?;

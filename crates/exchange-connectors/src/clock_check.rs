@@ -271,7 +271,7 @@ impl ClockCheck {
             "validity_ns": self.validity_ns,
         }))
         .map_err(|e| e.to_string())?;
-        engine.apply(Event::ServiceResponse { id, raw })?;
+        engine.apply(Event::ServiceResponse { id, raw: raw.into() })?;
         engine.commit_pending()?;
         if pending.retired {
             return Ok(Some(Outcome::Failed(

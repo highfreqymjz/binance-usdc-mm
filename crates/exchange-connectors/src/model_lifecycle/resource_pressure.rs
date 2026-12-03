@@ -1,8 +1,11 @@
-//! The running host's limits, read from `/proc` and the cgroup files by one
-//! observer thread: memory headroom and stalls, cgroup CPU throttling, CPU
-//! steal, and the CPU the Trader and its learning thread consume. Admission
-//! of rebuildable numerical work against them is in `background`. Required
-//! evidence persistence and incremental WAL consumption bypass these gates.
+//! The running host's resources, read from `/proc` and the cgroup files by
+//! one observer thread, the Trader's only reader of them: host CPU and
+//! steal, the CPU the Trader and its learning thread consume, resident and
+//! available memory, pressure stalls (CPU, memory, I/O), cgroup memory
+//! bounds and CPU throttling. The run log's resource counters (#408) are
+//! this observer's cumulative readings (`sample`). Admission of rebuildable
+//! numerical work against them is in `background`. Required evidence
+//! persistence and incremental WAL consumption bypass these gates.
 
 use super::background::Shortage;
 
@@ -47,12 +50,19 @@ static OBSERVATION_EXPIRES_MS: AtomicU64 = AtomicU64::new(0);
 static MEMORY_PRESSURED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
-/// `/proc/pressure/io` avg10 of `some` and `full`, in millionths, plus one;
-/// 0 while the file is not readable.
+/// Share of the last observation interval in which some task, and every
+/// task, waited for I/O (`/proc/pressure/io` totals), in millionths, plus
+/// one; 0 while not measured.
 #[cfg(target_os = "linux")]
 static IO_SOME_PPM: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 static IO_FULL_PPM: AtomicU64 = AtomicU64::new(0);
+/// The cumulative readings of the last observation, for the run log.
+#[cfg(target_os = "linux")]
+static CUMULATIVE: std::sync::Mutex<Option<crate::runlog::ResourceSample>> = std::sync::Mutex::new(None);
+/// The largest resident size observed since the run log last took it.
+#[cfg(target_os = "linux")]
+static RSS_WINDOW_PEAK: AtomicU64 = AtomicU64::new(0);
 /// CPU readings of the last observation interval; `CPUS` is 0 until two
 /// samples of `/proc/stat` and `/proc/self/stat` exist.
 #[cfg(target_os = "linux")]
@@ -253,7 +263,8 @@ pub(super) struct Host {
     pub memory_headroom_bytes: Option<u64>,
     pub memory_pressured: bool,
     pub cpu_throttled: bool,
-    /// `(some, full)` avg10 of `/proc/pressure/io`, in millionths.
+    /// `(some, full)` share of the last observation interval stalled on
+    /// I/O (`/proc/pressure/io` totals), in millionths.
     pub io_stalled_ppm: Option<(u64, u64)>,
     pub stale: bool,
 }
@@ -318,13 +329,63 @@ fn elapsed_ms() -> u64 {
     super::background::elapsed_ns() / 1_000_000
 }
 
+/// The cumulative counters of the last observation, as the run log
+/// reports them; `None` off Linux or before the first observation.
+pub(crate) fn sample() -> Option<crate::runlog::ResourceSample> {
+    #[cfg(target_os = "linux")]
+    {
+        start_observer();
+        *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The largest resident size observed since the last call.
+pub(crate) fn take_rss_window_peak() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        start_observer();
+        Some(RSS_WINDOW_PEAK.swap(0, SeqCst)).filter(|&peak| peak != 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// CPU time the calling thread has consumed.
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // SAFETY: `time` is a valid out-pointer for the duration of the call.
+        let time = unsafe {
+            let mut time: libc::timespec = std::mem::zeroed();
+            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
+        }?;
+        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(time.tv_nsec).ok()?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// What the observer keeps between samples.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Counters {
-    /// `nr_throttled` of each cgroup directory's `cpu.stat`.
+    /// `nr_throttled` of each cgroup directory's `cpu.stat`, and the `full`
+    /// stall total of each `memory.pressure` file read.
     throttled: BTreeMap<PathBuf, u64>,
+    stalls: BTreeMap<PathBuf, u64>,
     cpu: Option<CpuSample>,
+    /// I/O stall totals (`some`, `full`, microseconds) at the last
+    /// observation.
+    io: Option<(u64, u64)>,
     /// When the last observation was made, and the event thread's time
     /// behind in all at it.
     observed: Option<(Instant, u64)>,
@@ -337,35 +398,48 @@ struct CpuSample {
     /// Jiffies of the aggregate `cpu` line: all states, and steal.
     host_total: u64,
     host_steal: u64,
-    /// Clock ticks (`utime + stime`) of the process, and of the learning
-    /// thread with its kernel thread id.
-    process_ticks: u64,
+    /// User and system CPU time of the process, and the clock ticks of the
+    /// learning thread with its kernel thread id.
+    process_ns: u64,
     learning: Option<(u64, u64)>,
 }
 
-/// `(cpus, all jiffies, steal jiffies)` from `/proc/stat`. The aggregate
-/// line is `cpu user nice system idle iowait irq softirq steal guest
-/// guest_nice`; guest time is already inside user and nice.
+/// `(cpus, all jiffies, steal jiffies, idle and I/O-wait jiffies)` from
+/// `/proc/stat`. The aggregate line is `cpu user nice system idle iowait irq
+/// softirq steal guest guest_nice`; guest time is already inside user and
+/// nice.
 #[cfg(target_os = "linux")]
-fn host_cpu() -> Option<(u64, u64, u64)> {
+fn host_cpu() -> Option<(u64, u64, u64, u64)> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let mut fields = text.lines().next()?.strip_prefix("cpu ")?.split_whitespace();
-    let (mut total, mut steal) = (0u64, 0u64);
-    for index in 0..8 {
-        let value = fields.next()?.parse::<u64>().ok()?;
-        total = total.checked_add(value)?;
-        if index == 7 {
-            steal = value;
-        }
+    let mut ticks = [0u64; 8];
+    for tick in &mut ticks {
+        *tick = fields.next()?.parse::<u64>().ok()?;
     }
+    let total = ticks.iter().try_fold(0u64, |sum, tick| sum.checked_add(*tick))?;
     let cpus = text.lines()
         .filter(|line| line.strip_prefix("cpu").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
         .count();
-    Some((u64::try_from(cpus).ok().filter(|&cpus| cpus != 0)?, total, steal))
+    Some((u64::try_from(cpus).ok().filter(|&cpus| cpus != 0)?, total, ticks[7], ticks[3].saturating_add(ticks[4])))
 }
 
-/// `utime + stime` in clock ticks from a `stat` file of this process or of
-/// one of its threads. The command name may contain spaces and parentheses;
+/// User and system CPU time of this process, all threads.
+#[cfg(target_os = "linux")]
+fn process_cpu_ns() -> Option<u64> {
+    // SAFETY: `getrusage` fills the whole record when it returns 0.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        (libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0).then_some(usage)
+    }?;
+    let ns = |time: libc::timeval| {
+        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(time.tv_usec).ok()?.checked_mul(1_000)?)
+    };
+    ns(usage.ru_utime)?.checked_add(ns(usage.ru_stime)?)
+}
+
+/// `utime + stime` in clock ticks from a `stat` file of one of this
+/// process's threads. The command name may contain spaces and parentheses;
 /// the fields counted here follow its closing one (state is field 3,
 /// `utime` 14, `stime` 15).
 #[cfg(target_os = "linux")]
@@ -375,17 +449,44 @@ fn task_ticks(path: &str) -> Option<u64> {
     fields.next()?.parse::<u64>().ok()?.checked_add(fields.next()?.parse::<u64>().ok()?)
 }
 
+/// `(some, full)` `total=` stall times of a pressure file, microseconds.
+/// The CPU file of the host has no meaningful `full` line on every kernel;
+/// its `some` is what is read.
 #[cfg(target_os = "linux")]
-fn observe_cpu(previous: &mut Option<CpuSample>) {
-    let sample = (|| {
-        let at = Instant::now();
-        let (cpus, host_total, host_steal) = host_cpu()?;
-        let process_ticks = task_ticks("/proc/self/stat")?;
+fn pressure_totals(path: &Path) -> Option<(u64, Option<u64>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let total = |kind: &str| text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == kind).then_some(())?;
+        fields.find_map(|field| field.strip_prefix("total="))?.parse::<u64>().ok()
+    });
+    Some((total("some")?, total("full")))
+}
+
+/// Reads the host's CPU counters; returns the cumulative host and process
+/// readings for the run log.
+#[cfg(target_os = "linux")]
+fn observe_cpu(previous: &mut Option<CpuSample>, cumulative: &mut crate::runlog::ResourceSample) {
+    use crate::runlog::ResourceSample;
+    let at = Instant::now();
+    let host = host_cpu();
+    let process_ns = process_cpu_ns();
+    if let Some((_, total, steal, idle)) = host {
+        cumulative.cpu_total_ticks = total;
+        cumulative.cpu_steal_ticks = steal;
+        cumulative.cpu_idle_ticks = idle;
+        cumulative.sources |= ResourceSample::HOST_CPU;
+    }
+    if let Some(process_ns) = process_ns {
+        cumulative.process_cpu_ns = process_ns;
+        cumulative.sources |= ResourceSample::PROCESS_CPU;
+    }
+    let sample = host.zip(process_ns).map(|((cpus, host_total, host_steal, _), process_ns)| {
         let learning = Some(LEARNING_TID.load(SeqCst)).filter(|&tid| tid != 0).and_then(|tid| {
             Some((tid, task_ticks(&format!("/proc/self/task/{tid}/stat"))?))
         });
-        Some((cpus, CpuSample { at, host_total, host_steal, process_ticks, learning }))
-    })();
+        (cpus, CpuSample { at, host_total, host_steal, process_ns, learning })
+    });
     let Some((cpus, sample)) = sample else {
         // Without a reading nothing is claimed about the CPU.
         CPUS.store(0, SeqCst);
@@ -397,19 +498,22 @@ fn observe_cpu(previous: &mut Option<CpuSample>) {
     let rates = previous.as_ref().and_then(|before| {
         let host = sample.host_total.checked_sub(before.host_total).filter(|&jiffies| jiffies != 0)?;
         let steal = sample.host_steal.checked_sub(before.host_steal)?;
-        let seconds = sample.at.duration_since(before.at).as_secs_f64();
-        if ticks_per_second == 0 || seconds <= 0.0 {
+        let interval_ns = u64::try_from(sample.at.duration_since(before.at).as_nanos()).ok().filter(|&ns| ns != 0)?;
+        if ticks_per_second == 0 {
             return None;
         }
-        let share = |ticks: u64| (ticks as f64 / ticks_per_second as f64 / seconds * 1e6).round() as u64;
-        let process = share(sample.process_ticks.checked_sub(before.process_ticks)?);
+        let process = u128::from(sample.process_ns.checked_sub(before.process_ns)?) * 1_000_000 / u128::from(interval_ns);
         // The same thread in both samples; a thread first seen now has
         // consumed nothing that the earlier process reading did not hold.
         let learning = match (sample.learning, before.learning) {
-            (Some((tid, now)), Some((before_tid, before))) if tid == before_tid => share(now.checked_sub(before)?),
+            (Some((tid, now)), Some((before_tid, before))) if tid == before_tid => {
+                u128::from(now.checked_sub(before)?) * 1_000_000_000 * 1_000_000
+                    / (u128::from(ticks_per_second) * u128::from(interval_ns))
+            }
             _ => 0,
         };
-        Some((steal.saturating_mul(1_000_000) / host, process, learning.min(process)))
+        let process = u64::try_from(process).ok()?;
+        Some((steal.saturating_mul(1_000_000) / host, process, u64::try_from(learning).ok()?.min(process)))
     });
     if let Some((_, ticks)) = sample.learning && ticks_per_second != 0 {
         let cpu_ns = u128::from(ticks) * 1_000_000_000 / u128::from(ticks_per_second);
@@ -429,18 +533,59 @@ fn observe_cpu(previous: &mut Option<CpuSample>) {
 
 #[cfg(target_os = "linux")]
 fn observe_resources(counters: &mut Counters) {
+    use crate::runlog::ResourceSample;
     let observed_ms = elapsed_ms();
     let total = RESERVED_TOTAL.load(SeqCst);
-    observe_cpu(&mut counters.cpu);
+    let mut cumulative = ResourceSample::default();
+    observe_cpu(&mut counters.cpu, &mut cumulative);
     let now = Instant::now();
     let (interval_ns, behind_before_ns) = counters.observed.map_or((0, 0), |(at, behind)| {
         (u64::try_from(now.duration_since(at).as_nanos()).unwrap_or(u64::MAX), behind)
     });
     counters.observed = Some((now, super::background::observe_interval(behind_before_ns, interval_ns)));
-    let (pressured, cpu_throttled, cgroup) = cgroup_pressure(&mut counters.throttled);
-    let (io_some, io_full) = io_stalled().map_or((0, 0), |(some, full)| (some + 1, full + 1));
-    IO_SOME_PPM.store(io_some, SeqCst);
-    IO_FULL_PPM.store(io_full, SeqCst);
+    if let Some((some, _)) = pressure_totals(Path::new("/proc/pressure/cpu")) {
+        cumulative.psi_cpu_some_us = some;
+        cumulative.sources |= ResourceSample::PSI_CPU;
+    }
+    let memory = pressure_totals(Path::new("/proc/pressure/memory"));
+    if let Some((some, Some(full))) = memory {
+        cumulative.psi_memory_some_us = some;
+        cumulative.psi_memory_full_us = full;
+        cumulative.sources |= ResourceSample::PSI_MEMORY;
+    }
+    let io = pressure_totals(Path::new("/proc/pressure/io"));
+    let io_shares = match (io, counters.io) {
+        (Some((some, Some(full))), Some((before_some, before_full))) if interval_ns != 0 => {
+            let share = |now: u64, before: u64| {
+                u64::try_from(u128::from(now.saturating_sub(before)) * 1_000 * 1_000_000 / u128::from(interval_ns))
+                    .unwrap_or(1_000_000).min(1_000_000)
+            };
+            Some((share(some, before_some), share(full, before_full)))
+        }
+        _ => None,
+    };
+    if let Some((some, Some(full))) = io {
+        cumulative.psi_io_some_us = some;
+        cumulative.psi_io_full_us = full;
+        cumulative.sources |= ResourceSample::PSI_IO;
+        counters.io = Some((some, full));
+    } else {
+        counters.io = None;
+    }
+    let (some, full) = io_shares.map_or((0, 0), |(some, full)| (some + 1, full + 1));
+    IO_SOME_PPM.store(some, SeqCst);
+    IO_FULL_PPM.store(full, SeqCst);
+    let (pressured, cpu_throttled, cgroup) = cgroup_pressure(counters, memory.and_then(|(_, full)| full));
+    if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+        // SAFETY: `sysconf` reads a constant of the running kernel.
+        && let Ok(page) = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+    {
+        let rss = pages.saturating_mul(page);
+        cumulative.rss_bytes = rss;
+        RSS_WINDOW_PEAK.fetch_max(rss, SeqCst);
+        cumulative.sources |= ResourceSample::RSS;
+    }
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
@@ -453,16 +598,13 @@ fn observe_resources(counters: &mut Counters) {
                     .checked_mul(1024)
             })
         });
-    let limit = if pressured {
-        0
-    } else {
-        host.into_iter().chain(cgroup).min().map_or(0, |headroom| {
-            total.saturating_add(headroom)
-        })
-    };
-    HEADROOM.store(if pressured { 0 } else {
-        host.into_iter().chain(cgroup).min().unwrap_or(0)
-    }, SeqCst);
+    if let Some(available) = host {
+        cumulative.memory_available_bytes = available;
+        cumulative.sources |= ResourceSample::MEMORY_AVAILABLE;
+    }
+    let headroom = host.into_iter().chain(cgroup).min();
+    let limit = if pressured { 0 } else { headroom.map_or(0, |headroom| total.saturating_add(headroom)) };
+    HEADROOM.store(if pressured { 0 } else { headroom.unwrap_or(0) }, SeqCst);
     MEMORY_PRESSURED.store(pressured, SeqCst);
     CPU_THROTTLED.store(cpu_throttled, SeqCst);
     RESERVATION_LIMIT.store(limit, SeqCst);
@@ -470,15 +612,26 @@ fn observe_resources(counters: &mut Counters) {
         observed_ms.saturating_add(u64::try_from((OBSERVATION_INTERVAL * MAXIMUM_MISSED_OBSERVATIONS).as_millis()).unwrap_or(u64::MAX)),
         SeqCst,
     );
-    SAMPLES.fetch_add(1, SeqCst);
+    cumulative.samples = SAMPLES.fetch_add(1, SeqCst) + 1;
+    *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cumulative);
 }
 
-/// `(memory pressured, CPU throttled, memory headroom)` over the cgroup
-/// hierarchy of this process.
+/// `(memory stalled, CPU throttled, memory headroom)` over the host and the
+/// cgroup hierarchy of this process. Memory stalled: every task waited for
+/// memory at some time since the last observation (a `full` stall total
+/// grew), or an enforced boundary is reached. `host_full_us` is the host's
+/// `full` memory stall total read for this observation.
 #[cfg(target_os = "linux")]
-fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, bool, Option<u64>) {
+fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> (bool, bool, Option<u64>) {
     let mut headroom: Option<u64> = None;
-    let mut pressured = memory_stalled(Path::new("/proc/pressure/memory"));
+    let grew = |stalls: &mut BTreeMap<PathBuf, u64>, path: PathBuf, full: Option<u64>| -> bool {
+        let Some(full) = full else {
+            stalls.remove(&path);
+            return false;
+        };
+        stalls.insert(path, full).is_some_and(|before| full > before)
+    };
+    let mut pressured = grew(&mut counters.stalls, PathBuf::from("/proc/pressure/memory"), host_full_us);
     let mut throttled_now = false;
     let directories = cgroup_directories();
     for directory in &directories {
@@ -493,7 +646,9 @@ fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, bool, Option
                 pressured |= used >= limit;
             }
         }
-        pressured |= memory_stalled(&directory.join("memory.pressure"));
+        let path = directory.join("memory.pressure");
+        let full = pressure_totals(&path).and_then(|(_, full)| full);
+        pressured |= grew(&mut counters.stalls, path, full);
         let path = directory.join("cpu.stat");
         if let Some(throttled) = std::fs::read_to_string(&path).ok().and_then(|text| {
             text.lines().find_map(|line| {
@@ -504,41 +659,16 @@ fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, bool, Option
                 fields.next()?.parse::<u64>().ok()
             })
         }) {
-            let previous = counters.insert(path, throttled);
+            let previous = counters.throttled.insert(path, throttled);
             throttled_now |= previous.is_some_and(|previous| throttled > previous);
         }
     }
-    // A cgroup move ends the old counters' scope and bounds this cache by
+    // A cgroup move ends the old counters' scope and bounds these caches by
     // the current hierarchy, independent of the number of migrations.
-    counters.retain(|path, _| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent)));
+    let current = |path: &PathBuf| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent));
+    counters.throttled.retain(|path, _| current(path));
+    counters.stalls.retain(|path, _| current(path) || path == Path::new("/proc/pressure/memory"));
     (pressured, throttled_now, headroom)
-}
-
-/// `(some, full)` avg10 of `/proc/pressure/io`, in millionths: the share of
-/// the last 10 s in which some task, and every task, waited for I/O.
-#[cfg(target_os = "linux")]
-fn io_stalled() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/pressure/io").ok()?;
-    let share = |kind: &str| text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        (fields.next()? == kind).then_some(())?;
-        let percent = fields.find_map(|field| field.strip_prefix("avg10="))?.parse::<f64>().ok()?;
-        (percent.is_finite() && percent >= 0.0).then(|| (percent * 1e4).round() as u64)
-    });
-    Some((share("some")?, share("full")?))
-}
-
-#[cfg(target_os = "linux")]
-fn memory_stalled(path: &Path) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|text| {
-        text.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next() == Some("full") && fields.any(|field| {
-                field.strip_prefix("avg10=").and_then(|value| value.parse::<f64>().ok())
-                    .is_some_and(|value| value > 0.0)
-            })
-        })
-    })
 }
 
 /// Honor ancestor limits as well as the process's leaf. Mount roots can differ

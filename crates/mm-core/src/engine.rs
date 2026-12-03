@@ -12,7 +12,7 @@ use crate::{
         snapshot::ControlSnapshot,
     },
     joint::control::{Action, Command, OrderKey, Plan},
-    journal::{Class, Journal, TailPolicy, TornTail},
+    journal::{Class, Durability, Journal, TailPolicy, TornTail},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
     risk::RiskMandate,
@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 150;
+pub const STATE_VERSION: u32 = 151;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -143,6 +143,16 @@ pub struct AccountHealth {
     pub transport_valid_until_ns: u64,
     pub book_epoch: u64,
     pub book_sequence: u64,
+}
+impl AccountHealth {
+    /// Any of its validities has ended: the engine refreshes health before
+    /// it decides (`Engine::next_work`).
+    pub fn expired(&self, now_ns: u64) -> bool {
+        now_ns >= self.valid_until_ns
+            || now_ns >= self.public_valid_until_ns
+            || now_ns >= self.private_valid_until_ns
+            || now_ns >= self.transport_valid_until_ns
+    }
 }
 /// The Core margin predicate against one marked account snapshot. The
 /// venue funds an increase of the position from the account's free margin
@@ -250,6 +260,12 @@ pub struct Intent {
     /// is not an attempt; query causality is checked against this timestamp.
     #[serde(deserialize_with = "required_attempted_ns")]
     pub attempted_ns: Option<u64>,
+    /// Local monotonic time at which the write was handed to its socket
+    /// (`Event::Sent`): the origin of the command's clock at the venue.
+    /// `attempted_ns` precedes it by the attempt's fsync and its re-check.
+    /// None while unsent, and for a write whose worker never reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ns: Option<u64>,
     pub expires_ns: u64,
     pub rule_version: u64,
     pub account_version: u64,
@@ -556,8 +572,20 @@ impl TerminalSweepEvidence {
         Ok((gross, marked_change))
     }
 }
+/// Every record of the Core journal, and every transition of the state.
+///
+/// The type parameters are the values an event embeds whole and that are
+/// encoded apart from the rest of its record: the control snapshot `C`,
+/// the model of a switch `M`, the decision record `D`, the raw service
+/// response `R` and the evidence frame `F`. `Event` is the enum with the
+/// values themselves; the same definition with a placeholder in their
+/// place (`ShellEvent`) gives the text around them in the record, and with
+/// the frame in its journal form it reads evidence records back
+/// (`JournaledEvidence`). One definition of the tags, fields and their
+/// serde attributes serves all three.
+pub type Event = EventOf<Arc<ControlSnapshot>, Arc<Model>, Arc<DecisionRecord>, Arc<str>, Box<crate::input::Frame>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Event {
+pub enum EventOf<C, M, D, R, F> {
     FundingForecast(crate::facts::FundingForecast),
     AuthorityObservation(crate::input::AuthorityObservation),
     AuthorityUnavailable {
@@ -595,7 +623,7 @@ pub enum Event {
     ServiceAttempt(crate::service::Attempt),
     ServiceResponse {
         id: u64,
-        raw: String,
+        raw: R,
     },
     RequestExclusiveWindows {
         time: crate::request_budget::TimeRange,
@@ -643,11 +671,11 @@ pub enum Event {
         receive_ns: u64,
         payload: Vec<u8>,
     },
-    EvidenceFrame(Box<crate::input::Frame>),
+    EvidenceFrame(F),
     /// Network receive time remains inside the frame; only apply time advances
     /// the single-writer clock. A delayed cross-source record is not fresh data.
     EvidenceApplied {
-        frame: Box<crate::input::Frame>,
+        frame: F,
         applied_ns: u64,
         /// The frame arrived on the public connection and proves it alive at
         /// its receive time; the kernel then refreshes derived feed health.
@@ -681,7 +709,7 @@ pub enum Event {
     /// applied since are replayed into that memory. Without it the market
     /// state is formed from rest at `now_ns`.
     InstallModel {
-        model: Box<Model>,
+        model: M,
         now_ns: u64,
         #[serde(deserialize_with = "required_option")]
         memory_cut: Option<u64>,
@@ -701,7 +729,7 @@ pub enum Event {
     /// Install or replace the immutable control snapshot of the installed
     /// model (final design §11). Replaces no fact and prepares no command.
     InstallControl {
-        snapshot: Arc<ControlSnapshot>,
+        snapshot: C,
         now_ns: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_verified: bool,
@@ -712,8 +740,8 @@ pub enum Event {
         now_ns: u64,
     },
     SwitchModel {
-        model: Box<Model>,
-        snapshot: Option<Box<ControlSnapshot>>,
+        model: M,
+        snapshot: Option<C>,
         now_ns: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_verified: bool,
@@ -722,7 +750,7 @@ pub enum Event {
     /// evaluated active set and, when a candidate was chosen under send
     /// authorization, the plan it prepares with its certificate.
     Decision {
-        record: Box<DecisionRecord>,
+        record: D,
         now_ns: u64,
     },
     /// Without an installed model there is no posterior a hole could
@@ -833,6 +861,13 @@ pub enum Event {
     },
     Timeout {
         command_id: u64,
+    },
+    /// The order write of an attempted command was handed to its socket at
+    /// `sent_ns` (the writer's clock at the handoff). A fact about a
+    /// command already attempted: it changes no status and no obligation.
+    Sent {
+        command_id: u64,
+        sent_ns: u64,
     },
     Receipt(Receipt),
     /// Authoritative transport receipt with the worker's acquisition clock.
@@ -3305,6 +3340,7 @@ impl State {
                     status: CommandStatus::Waiting,
                     created_ns: now,
                     attempted_ns: None,
+                    sent_ns: None,
                     expires_ns: expires,
                     rule_version: self.config.contract.identity.rules_version,
                     account_version: version,
@@ -3800,6 +3836,21 @@ impl State {
         Ok(Some((margin.free().max(0) / per_lot).min(i64::MAX as i128) as i64))
     }
     /// Margin the position and the resting orders occupy at `price`, money atoms.
+    /// Margin, in money atoms at `price`, of the gross quantity the account
+    /// can be made to hold at this cut: |position| plus the remaining
+    /// quantity of every own order that rests or is in flight. The capital
+    /// resource of `control::reward::RESOURCE_DIMENSIONS`, as the control
+    /// inputs price it and the operating windows measure it.
+    pub fn occupied_margin_at(&self, price: i64) -> Result<i128> {
+        self.occupied_margin(price, self.reachable_inventory_from(&self.execution_obligations()?)?)
+    }
+    /// Whether the command spends the authorization's request rate: an
+    /// economic Post, Amend or Cancel. A protective Reduce is sent under the
+    /// independent protection authority and is not a priced request.
+    pub fn is_economic_command(&self, command_id: u64) -> Result<bool> {
+        let intent = self.commands.get(&command_id).ok_or("unknown command")?;
+        Ok(!matches!(intent.command.action, Action::Reduce { .. }))
+    }
     fn occupied_margin(&self, price: i64, (low, high): (i64, i64)) -> Result<i128> {
         let contract = &self.config.contract;
         let position = self
@@ -4356,7 +4407,7 @@ impl State {
         self.economic_control(now_ns)?.sha256()
     }
     /// Apply a committed decision record at `now_ns`.
-    fn apply_decision(&mut self, record: &DecisionRecord, now_ns: u64) -> Result<()> {
+    fn apply_decision(&mut self, record: &Arc<DecisionRecord>, now_ns: u64) -> Result<()> {
         self.clock(now_ns)?;
         let model = self.model.clone().ok_or("decision without an installed model")?;
         let execution_signature = self.execution_signature_like(&record.execution_signature)?;
@@ -4519,7 +4570,7 @@ impl State {
                 };
             }
         }
-        self.last_decision = Some(Arc::new(record.clone()));
+        self.last_decision = Some(Arc::clone(record));
         Ok(())
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
@@ -6948,7 +6999,7 @@ impl State {
                 if memory_cut.is_some_and(|cut| cut > self.sequence) {
                     return Err("model installation cut is ahead of the Core state".into());
                 }
-                let model: Arc<Model> = Arc::from(model.clone());
+                let model: Arc<Model> = Arc::clone(model);
                 let mut market = MarketState::new(&model, model.sha256()?, *now_ns)?;
                 let mut formed_ns = *now_ns;
                 let lot = self.config.contract.units().lot;
@@ -7096,9 +7147,9 @@ impl State {
                 market.advance(previous_law, *now_ns)?;
                 market.model_sha256 = model.sha256()?;
                 self.model_epoch = self.model_epoch.checked_add(1).ok_or("model epoch overflow")?;
-                self.model = Some(Arc::from(model.clone()));
+                self.model = Some(Arc::clone(model));
                 self.model_cuts_verified = *cuts_verified;
-                self.control = snapshot.as_deref().map(|value| Arc::new(value.clone()));
+                self.control = snapshot.clone();
                 self.control_cuts_verified = *cuts_verified && snapshot.is_some();
                 self.last_decision = None;
             }
@@ -7561,6 +7612,13 @@ impl State {
                 command.status = CommandStatus::Attempted;
                 command.attempted_ns = Some(*now_ns);
                 command.request_serial = Some(serial);
+            }
+            Event::Sent { command_id, sent_ns } => {
+                let intent = self.commands.get_mut(command_id).ok_or("sent command unknown")?;
+                if intent.sent_ns.is_some() || intent.attempted_ns.is_none_or(|attempted| *sent_ns < attempted) {
+                    return Err("socket handoff does not follow the command's one attempt".into());
+                }
+                intent.sent_ns = Some(*sent_ns);
             }
             Event::Timeout { command_id } => {
                 let intent = self.commands.get_mut(command_id).ok_or("unknown command")?;
@@ -8093,10 +8151,59 @@ impl State {
     }
 }
 
+/// See `Engine::set_before_fact`.
+pub type BeforeFact = Arc<dyn Fn() + Send + Sync>;
+
 enum CommitMode {
     Standard,
     AsyncAttempt,
     CancelAudit,
+}
+
+/// A value an event embeds whole, with its journal JSON: the one way a
+/// large value reaches the Core with its encoding done elsewhere. Whoever
+/// produces the value (the learning thread its model and control snapshot,
+/// the decision worker its record, a read worker its response) encodes it
+/// once on its own thread; the event thread then links the record into the
+/// chain by copying and hashing that text. The text is made here from the
+/// very value it is kept with, so an event built from one cannot carry
+/// another value's encoding.
+#[derive(Debug)]
+pub struct Encoded<T: ?Sized> {
+    value: Arc<T>,
+    json: Arc<str>,
+}
+impl<T: ?Sized> Clone for Encoded<T> {
+    fn clone(&self) -> Self {
+        Self { value: Arc::clone(&self.value), json: Arc::clone(&self.json) }
+    }
+}
+impl<T: Serialize + ?Sized> Encoded<T> {
+    pub fn of(value: Arc<T>) -> Result<Self> {
+        let json = serde_json::to_string(&*value).map_err(|e| e.to_string())?.into();
+        Ok(Self { value, json })
+    }
+}
+impl<T: ?Sized> std::ops::Deref for Encoded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+impl<T: ?Sized> Encoded<T> {
+    pub fn value(&self) -> &Arc<T> {
+        &self.value
+    }
+    /// The value's JSON text.
+    pub fn json(&self) -> &str {
+        &self.json
+    }
+    /// The value's `fingerprint` (`joint::controller::fingerprint` hashes
+    /// this same text), without serializing the value a second time.
+    pub fn sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(self.json.as_bytes()))
+    }
 }
 
 type PublicationHashes = BTreeMap<u64, [u8; 32]>;
@@ -8138,16 +8245,21 @@ pub struct Engine {
     appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
     publication_verification: Option<PublicationVerification>,
     verified_publication_cuts: PublicationHashes,
+    /// Called before any record other than an observation is applied
+    /// (`set_before_fact`; never journaled).
+    before_fact: Option<BeforeFact>,
     /// In-process learning: sees every accepted record once, in WAL order,
     /// with the states before and after it (never journaled).
     observer: Option<Box<dyn CommitObserver>>,
     checkpoint_requested: bool,
 }
 /// The single writer's learning entry (final design §1): every accepted
-/// record with its chain position and the states around it. Called on the
-/// event thread after the record joins the chain; it must stay incremental.
+/// record with its chain position and the state it produced, once and in
+/// chain order. Called on the event thread after the record joins the
+/// chain, which gives up the event: the observer hands it on and does no
+/// learning work on this thread.
 pub trait CommitObserver: Send {
-    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>);
+    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], event: Event, after: &Arc<State>);
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -8334,88 +8446,215 @@ pub struct ChainReport {
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
 /// `unwire` restores each from the same state, so replay sees the event.
-fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
-    let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
-    let configured = match (state, event) {
-        (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
-            frame.identity == state.config.contract.identity
+/// Where an embedded value goes in a record: a string no field of an event
+/// can hold, numbered in the order the values follow each other.
+#[derive(Debug, Clone, Copy)]
+struct Slot(u8);
+impl Slot {
+    fn marker(self) -> String {
+        format!("\u{1}{}", self.0)
+    }
+}
+impl Serialize for Slot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.marker())
+    }
+}
+/// An event with a `Slot` for each embedded value: serialized, it is the
+/// text of the record around those values.
+type ShellEvent = EventOf<Slot, Slot, Slot, Slot, Slot>;
+
+/// The shell of an event that embeds values, with how many it embeds.
+/// Every field is named: a field added to one of these variants does not
+/// compile until it is carried here.
+fn shell(event: &Event) -> Option<(ShellEvent, usize)> {
+    Some(match event {
+        Event::EvidenceFrame(_) => (EventOf::EvidenceFrame(Slot(0)), 1),
+        Event::EvidenceApplied { frame: _, applied_ns, public_transport } => (
+            EventOf::EvidenceApplied { frame: Slot(0), applied_ns: *applied_ns, public_transport: *public_transport },
+            1,
+        ),
+        Event::ServiceResponse { id, raw: _ } => (EventOf::ServiceResponse { id: *id, raw: Slot(0) }, 1),
+        Event::InstallModel { model: _, now_ns, memory_cut, cuts_verified } => (
+            EventOf::InstallModel {
+                model: Slot(0), now_ns: *now_ns, memory_cut: *memory_cut, cuts_verified: *cuts_verified,
+            },
+            1,
+        ),
+        Event::InstallControl { snapshot: _, now_ns, cuts_verified } => (
+            EventOf::InstallControl { snapshot: Slot(0), now_ns: *now_ns, cuts_verified: *cuts_verified },
+            1,
+        ),
+        Event::SwitchModel { model: _, snapshot, now_ns, cuts_verified } => (
+            EventOf::SwitchModel {
+                model: Slot(0),
+                snapshot: snapshot.as_ref().map(|_| Slot(1)),
+                now_ns: *now_ns,
+                cuts_verified: *cuts_verified,
+            },
+            1 + usize::from(snapshot.is_some()),
+        ),
+        Event::Decision { record: _, now_ns } => (EventOf::Decision { record: Slot(0), now_ns: *now_ns }, 1),
+        _ => return None,
+    })
+}
+/// The record payload of an event as the pieces of JSON text that form it:
+/// the event's own text, or its shell cut at each slot with the embedded
+/// value's text between the cuts. `values` are the texts of the values the
+/// event embeds, in slot order; without them (an embedded value that came
+/// without its encoding) the event is encoded whole here.
+fn wire<'a>(shell_text: &'a mut String, event: &Event, values: &[&'a str]) -> Result<Vec<&'a str>> {
+    let embedded = shell(event).filter(|(_, slots)| *slots == values.len());
+    let Some((shell, slots)) = embedded else {
+        if !values.is_empty() {
+            return Err("event does not embed the encoded values it came with".into());
         }
-        _ => false,
+        *shell_text = serde_json::to_string(event).map_err(|e| e.to_string())?;
+        return Ok(vec![shell_text.as_str()]);
     };
-    if let Some(frame) = frame_mut(&mut payload) {
-        if configured {
-            frame.remove("identity");
-        }
-        for key in ["exchange_time_ns"] {
-            if frame.get(key).is_some_and(serde_json::Value::is_null) {
-                frame.remove(key);
-            }
-        }
-        let receive = frame.get("receive_ns").cloned();
-        if receive.is_some() && frame.get("wall_time_ns") == receive.as_ref() {
-            frame.remove("wall_time_ns");
-        }
-        if let Some(facts) = frame.get_mut("facts").and_then(|f| f.as_array_mut()) {
-            for fact in facts {
-                if let Some(inner) = timed_fact(fact)
-                    && receive.is_some()
-                    && inner.get("receive_ns") == receive.as_ref()
-                {
-                    inner.remove("receive_ns");
-                }
-            }
+    *shell_text = serde_json::to_string(&shell).map_err(|e| e.to_string())?;
+    let mut pieces = Vec::with_capacity(2 * slots + 1);
+    let mut rest = shell_text.as_str();
+    for (slot, value) in values.iter().enumerate() {
+        let marker = serde_json::to_string(&Slot(slot as u8)).map_err(|e| e.to_string())?;
+        let (before, after) = rest.split_once(&marker).ok_or("record shell lacks a slot for an embedded value")?;
+        pieces.push(before);
+        pieces.push(*value);
+        rest = after;
+    }
+    if rest.contains('\u{1}') || rest.contains("\\u0001") {
+        return Err("record shell has a slot without an embedded value".into());
+    }
+    pieces.push(rest);
+    Ok(pieces)
+}
+/// An evidence frame as the journal holds it, for writing and for reading:
+/// the frame without what the state it is applied to already says. The
+/// identity is left out when it is the configured one (anything else is
+/// refused when the frame is applied), the wall time when it equals the
+/// receive time, the venue time when there is none.
+#[derive(Serialize, Deserialize)]
+struct JournalFrame<'a> {
+    run_id: std::borrow::Cow<'a, str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<std::borrow::Cow<'a, crate::joint::controller::Identity>>,
+    source: std::borrow::Cow<'a, str>,
+    epoch: u64,
+    sequence: u64,
+    receive_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wall_time_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exchange_time_ns: Option<u64>,
+    evidence_hash: std::borrow::Cow<'a, str>,
+    facts: std::borrow::Cow<'a, [crate::input::Fact]>,
+}
+impl<'a> JournalFrame<'a> {
+    fn of(state: Option<&State>, frame: &'a crate::input::Frame) -> Self {
+        use std::borrow::Cow;
+        let crate::input::Frame {
+            run_id, identity, source, epoch, sequence, receive_ns, wall_time_ns, exchange_time_ns, evidence_hash, facts,
+        } = frame;
+        let configured = state.is_some_and(|state| *identity == state.config.contract.identity);
+        Self {
+            run_id: Cow::Borrowed(run_id),
+            identity: (!configured).then_some(Cow::Borrowed(identity)),
+            source: Cow::Borrowed(source),
+            epoch: *epoch,
+            sequence: *sequence,
+            receive_ns: *receive_ns,
+            wall_time_ns: (wall_time_ns != receive_ns).then_some(*wall_time_ns),
+            exchange_time_ns: *exchange_time_ns,
+            evidence_hash: Cow::Borrowed(evidence_hash),
+            facts: Cow::Borrowed(facts),
         }
     }
-    Ok(payload)
-}
-/// An event together with its journal payload as JSON text, both formed off
-/// the event thread. Only events whose wire form does not depend on the
-/// state they are applied to can be encoded ahead: the payload is then
-/// exactly what `wire` would form at the commit.
-pub struct Encoded {
-    event: Event,
-    payload: Box<serde_json::value::RawValue>,
-}
-impl Encoded {
-    /// `Event::ServiceResponse { id, raw }`. `wire` leaves this event as
-    /// serde writes it (it only rewrites evidence frames).
-    pub fn service_response(id: u64, raw: String) -> Result<Self> {
-        let event = Event::ServiceResponse { id, raw };
-        let payload = serde_json::value::to_raw_value(&event).map_err(|e| e.to_string())?;
-        Ok(Self { event, payload })
+    /// The frame, given the state its record was applied to.
+    fn restore(self, state: Option<&State>) -> Result<crate::input::Frame> {
+        let Self {
+            run_id, identity, source, epoch, sequence, receive_ns, wall_time_ns, exchange_time_ns, evidence_hash, facts,
+        } = self;
+        Ok(crate::input::Frame {
+            run_id: run_id.into_owned(),
+            identity: match identity {
+                Some(identity) => identity.into_owned(),
+                None => state.ok_or("core journal missing initialization")?.config.contract.identity.clone(),
+            },
+            source: source.into_owned(),
+            epoch,
+            sequence,
+            receive_ns,
+            wall_time_ns: wall_time_ns.unwrap_or(receive_ns),
+            exchange_time_ns,
+            evidence_hash: evidence_hash.into_owned(),
+            facts: facts.into_owned(),
+        })
     }
-    /// Bytes of the payload inside its journal record.
-    pub fn payload_bytes(&self) -> usize {
-        self.payload.get().len()
+}
+/// An evidence record as it is read: the event with its frame in journal
+/// form. No other embedded value occurs in the two evidence variants.
+type JournaledEvidence = EventOf<
+    serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, JournalFrame<'static>,
+>;
+/// The tag of `shell` in a record.
+fn record_tag(shell: &ShellEvent) -> Result<String> {
+    let text = serde_json::to_string(shell).map_err(|e| e.to_string())?;
+    Ok(text.split('"').nth(1).ok_or("event without a tag")?.to_owned())
+}
+/// Whether `payload` is an evidence record: its tag is one of the two the
+/// evidence variants serialize under.
+fn evidence_record(payload: &serde_json::Value) -> bool {
+    static TAGS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        [
+            EventOf::EvidenceFrame(Slot(0)),
+            EventOf::EvidenceApplied { frame: Slot(0), applied_ns: 0, public_transport: false },
+        ]
+        .iter()
+        .filter_map(|shell| record_tag(shell).ok())
+        .collect()
+    });
+    payload.as_object().is_some_and(|object| {
+        object.len() == 1 && object.keys().next().is_some_and(|tag| TAGS.contains(tag))
+    })
+}
+/// A record read from the journal, before the state it was applied to
+/// restores what its frame leaves out.
+enum Journaled {
+    Event(Event),
+    Evidence(JournaledEvidence),
+}
+impl Journaled {
+    fn decode(payload: serde_json::Value) -> Result<Self> {
+        if evidence_record(&payload) {
+            serde_json::from_value(payload).map(Self::Evidence).map_err(|e| e.to_string())
+        } else {
+            serde_json::from_value(payload).map(Self::Event).map_err(|e| e.to_string())
+        }
+    }
+    /// The frame's identity was left out: the event depends on the
+    /// identity configured in the state it is restored under.
+    fn identity_elided(&self) -> bool {
+        match self {
+            Self::Evidence(EventOf::EvidenceFrame(frame) | EventOf::EvidenceApplied { frame, .. }) => {
+                frame.identity.is_none()
+            }
+            _ => false,
+        }
+    }
+    fn restore(self, state: Option<&State>) -> Result<Event> {
+        match self {
+            Self::Event(event) => Ok(event),
+            Self::Evidence(EventOf::EvidenceFrame(frame)) => Ok(Event::EvidenceFrame(Box::new(frame.restore(state)?))),
+            Self::Evidence(EventOf::EvidenceApplied { frame, applied_ns, public_transport }) => {
+                Ok(Event::EvidenceApplied { frame: Box::new(frame.restore(state)?), applied_ns, public_transport })
+            }
+            Self::Evidence(_) => Err("evidence record holds another event".into()),
+        }
     }
 }
 /// Inverse of `wire`, given the state the event was applied to.
-fn unwire(state: Option<&State>, mut payload: serde_json::Value) -> Result<Event> {
-    if frame_ref(&payload).is_some() {
-        let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
-        if !frame.contains_key("identity") {
-            let state = state.ok_or("core journal missing initialization")?;
-            frame.insert(
-                "identity".into(),
-                serde_json::to_value(&state.config.contract.identity).map_err(|e| e.to_string())?,
-            );
-        }
-        let receive = frame
-            .get("receive_ns")
-            .cloned()
-            .ok_or("evidence frame without receive time")?;
-        frame
-            .entry("wall_time_ns")
-            .or_insert_with(|| receive.clone());
-        if let Some(facts) = frame.get_mut("facts").and_then(|f| f.as_array_mut()) {
-            for fact in facts {
-                if let Some(inner) = timed_fact(fact) {
-                    inner.entry("receive_ns").or_insert_with(|| receive.clone());
-                }
-            }
-        }
-    }
-    serde_json::from_value(payload).map_err(|e| e.to_string())
+fn unwire(state: Option<&State>, payload: serde_json::Value) -> Result<Event> {
+    Journaled::decode(payload)?.restore(state)
 }
 
 /// Process-local reuse of decoded events. The reader must validate every frame
@@ -8457,22 +8696,29 @@ impl DecodedWalEvents {
         if wire_bytes > MAXIMUM_WIRE_BYTES || wire_bytes == 0 {
             return unwire(state, payload).map(Arc::new);
         }
-        let identity = if frame_ref(&payload).is_some_and(|frame| !frame.contains_key("identity")) {
-            Some(&state.ok_or("core journal missing initialization")?.config.contract.identity)
+        let key = record.frame_hash;
+        // A frame decoded before under the same configured identity (or
+        // under none, when its record carries its own) is the same event.
+        let configured = state.map(|state| &state.config.contract.identity);
+        if let Ok(window) = self.0.lock()
+            && let Some(frame) = window.frames.get(&key)
+            && frame.identity.as_ref().is_none_or(|identity| Some(identity) == configured)
+        {
+            return Ok(Arc::clone(&frame.event));
+        }
+        let journaled = Journaled::decode(payload)?;
+        let identity = if journaled.identity_elided() {
+            Some(configured.ok_or("core journal missing initialization")?)
         } else {
             None
         };
+        let event = Arc::new(journaled.restore(state)?);
         let Ok(mut window) = self.0.lock() else {
-            return unwire(state, payload).map(Arc::new);
+            return Ok(event);
         };
-        let key = record.frame_hash;
-        if let Some(frame) = window.frames.get(&key) {
-            if frame.identity.as_ref() == identity {
-                return Ok(Arc::clone(&frame.event));
-            }
-            return unwire(state, payload).map(Arc::new);
+        if window.frames.contains_key(&key) {
+            return Ok(event);
         }
-        let event = Arc::new(unwire(state, payload)?);
         while window.frames.len() >= MAXIMUM_FRAMES || window.wire_bytes + wire_bytes > MAXIMUM_WIRE_BYTES {
             let oldest = window.order.pop_front().expect("nonempty decoded WAL window");
             let removed = window.frames.remove(&oldest).expect("decoded WAL frame is indexed");
@@ -8551,42 +8797,6 @@ mod decoded_wal_tests {
         assert!(!Arc::ptr_eq(&decoded, &cache.decode(None, &mut frame(2, 10), bytes)?));
         Ok(())
     }
-}
-type Object = serde_json::Map<String, serde_json::Value>;
-fn frame_ref(payload: &serde_json::Value) -> Option<&Object> {
-    let object = payload.as_object()?;
-    match object.iter().next()? {
-        (tag, body) if object.len() == 1 && tag == "EvidenceApplied" => {
-            body.get("frame")?.as_object()
-        }
-        (tag, body) if object.len() == 1 && tag == "EvidenceFrame" => body.as_object(),
-        _ => None,
-    }
-}
-fn frame_mut(payload: &mut serde_json::Value) -> Option<&mut Object> {
-    let object = payload.as_object_mut()?;
-    if object.len() != 1 {
-        return None;
-    }
-    match object.iter_mut().next()? {
-        (tag, body) if tag == "EvidenceApplied" => body.get_mut("frame")?.as_object_mut(),
-        (tag, body) if tag == "EvidenceFrame" => body.as_object_mut(),
-        _ => None,
-    }
-}
-/// The body of a fact whose type carries its own `receive_ns`.
-fn timed_fact(fact: &mut serde_json::Value) -> Option<&mut Object> {
-    let object = fact.as_object_mut()?;
-    if object.len() != 1 {
-        return None;
-    }
-    let (tag, body) = object.iter_mut().next()?;
-    matches!(
-        tag.as_str(),
-        "OfficialMark" | "ReferencePrice" | "PublicTrade" | "Ticker" | "ReferenceTicker" | "BookSnapshot" | "BookDelta"
-    )
-    .then(|| body.as_object_mut())
-    .flatten()
 }
 pub fn model_publication_cuts(model: &Model) -> Vec<&crate::control::model::Watermark> {
     let mut cuts = vec![&model.built_through, &model.market.trained_through, &model.execution.evidence.through];
@@ -9015,6 +9225,130 @@ impl Replay {
         ))
     }
 }
+/// The Core state at its own cut of the committed chain, for a consumer off
+/// the event thread. It advances by exactly the next record: it takes the
+/// writer's state after that record when the writer hands it over, or
+/// applies the record from the durable WAL the way a restart's replay does,
+/// so its state at a cut is the writer's state there and no record is
+/// taken twice or skipped.
+pub struct Follower {
+    replay: Replay,
+    cut: (u64, [u8; 32]),
+    /// Where the last WAL read ended and the record it ended after. Records
+    /// adopted since are skipped by their frame links from there, not read
+    /// again from the first retained frame.
+    position: Option<(crate::journal::ReadPosition, (u64, [u8; 32]))>,
+}
+impl Follower {
+    /// Start from the writer's state at `cut`.
+    pub fn at(state: Arc<State>, cut: (u64, [u8; 32])) -> Result<Self> {
+        Ok(Self { replay: Replay::anchored(Arc::unwrap_or_clone(state), cut)?, cut, position: None })
+    }
+    /// The last record applied and its chain hash.
+    pub fn cut(&self) -> (u64, [u8; 32]) {
+        self.cut
+    }
+    /// The Core state at `cut`.
+    pub fn state(&self) -> Result<&Arc<State>> {
+        self.replay.state.as_ref().ok_or_else(|| "follower holds no Core state".into())
+    }
+    /// Take the writer's own state after the committed record `sequence`,
+    /// whose frame hash is `hash`, if that record is the next one, and
+    /// return the state before it. None: an earlier record is already
+    /// applied, and a later one waits for those between (`read_through`).
+    /// Nothing is applied a second time and no state is copied; the
+    /// follower shares the writer's state until either moves on.
+    pub fn adopt(&mut self, sequence: u64, hash: [u8; 32], after: Arc<State>) -> Option<Arc<State>> {
+        if Some(sequence) != self.cut.0.checked_add(1) {
+            return None;
+        }
+        let replay = &mut self.replay;
+        if replay.recent_cuts.len() == Engine::APPENDED_CUTS {
+            replay.recent_cuts.pop_front();
+        }
+        replay.recent_cuts.push_back((sequence, after.sequence, hash));
+        replay.expected = sequence + 1;
+        replay.replayed += 1;
+        // The writer appended this record to the follower's own cut.
+        replay.linked = true;
+        self.cut = (sequence, hash);
+        replay.state.replace(after)
+    }
+    /// Apply the durable records after `cut` through `through` from the WAL
+    /// at `path`, visiting each. The follower stands at the last record it
+    /// applied, also when a later one is not on disk yet or no longer
+    /// retained (an error: the caller reads again or starts elsewhere).
+    pub fn read_through<F>(
+        &mut self,
+        path: &Path,
+        max_record: usize,
+        through: u64,
+        decoded_events: &DecodedWalEvents,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, [u8; 32], &Arc<State>, &Event, &Arc<State>) -> Result<()>,
+    {
+        if through <= self.cut.0 {
+            return Ok(());
+        }
+        // Read-only: an incomplete final frame of the live writer ends the
+        // iteration and the file is left as it is. From where the last read
+        // ended (or, the first time, from the first retained frame) the
+        // frames up to the follower's cut are passed by their links: the
+        // records adopted since that read, each read once.
+        // A bookmark whose record was reclaimed since (the learning
+        // checkpoint may pass it while records are adopted) is not an
+        // error: the follower's own cut is still retained, so the frames up
+        // to it are read from the first retained one, as on the first read.
+        let bookmarked = self.position.and_then(|(position, cut)| {
+            Journal::reader_after_position_with_policy(path, max_record, TailPolicy::RepairTorn, position, cut).ok()
+        });
+        let mut reader = match bookmarked {
+            Some(reader) => reader,
+            None => Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?,
+        };
+        while reader.head().0 <= self.cut.0 {
+            match reader.next_cut() {
+                Some(Ok(_)) => {}
+                Some(Err(reason)) => return Err(reason),
+                None => break,
+            }
+        }
+        // The chain at the follower's cut is the one it stands on.
+        if reader.head() != (self.cut.0 + 1, self.cut.1) {
+            return Err("follower cut is not retained in the Core WAL".into());
+        }
+        self.position = Some((reader.read_position(), self.cut));
+        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(self.replay.state.as_deref(), hash)) {
+            let (row, cached) = row?;
+            if row.sequence <= self.cut.0 {
+                continue;
+            }
+            if row.sequence > through {
+                break;
+            }
+            let sequence = row.sequence;
+            let mut visited = Ok(());
+            self.replay.visit_observed(
+                row, cached.as_deref(), &reader, Some(decoded_events), &|_| true,
+                &mut |sequence, hash, _, before: &Arc<State>, event: &Event, after: &Arc<State>| {
+                    // The record is applied: the visitor's refusal is the
+                    // consumer's, reported after the cut has moved with it.
+                    visited = visit(sequence, hash, before, event, after);
+                    Ok(())
+                },
+            )?;
+            self.cut = (sequence, reader.head().1);
+            self.position = Some((reader.read_position(), self.cut));
+            visited?;
+            if sequence == through {
+                return Ok(());
+            }
+        }
+        Err(format!("committed history through record {through} is not on disk yet or no longer retained"))
+    }
+}
 impl Engine {
     fn assemble(
         state: State,
@@ -9047,6 +9381,7 @@ impl Engine {
             publication_verification: None,
             verified_publication_cuts: BTreeMap::new(),
             observer: None,
+            before_fact: None,
             checkpoint_requested: false,
         }
     }
@@ -9066,6 +9401,18 @@ impl Engine {
     /// Last accepted WAL record, including records awaiting group commit.
     pub fn wal_sequence(&self) -> u64 {
         self.journal.head().0.saturating_sub(1)
+    }
+
+    /// The last record whose fsync completed.
+    pub fn durable_sequence(&self) -> u64 {
+        self.journal.durable_head().0.saturating_sub(1)
+    }
+    /// One more checkpoint interval of records (`every_bytes`, the most the
+    /// WAL grows before the next chance to reclaim) would reach the budget
+    /// at which a halt is latched: reclaim then goes before any consumer's
+    /// claim on old segments.
+    pub fn wal_reserve_at_stake(&self) -> bool {
+        self.journal.risk_headroom_within(self.checkpoints.map_or(0, |policy| policy.every_bytes))
     }
 
     /// Latest durable Core boundary, including only fsync-completed records.
@@ -9189,7 +9536,9 @@ impl Engine {
     }
     /// These checkpoints must proceed even while routine maintenance holds its slot.
     pub fn checkpoint_requires_priority(&self) -> bool {
-        self.operating_close_checkpoint_due() || self.journal.risk_headroom_exhausted()
+        // From the point where consumers' claims on old segments yield: the
+        // checkpoint that reclaims them does not wait for a maintenance slot.
+        self.operating_close_checkpoint_due() || self.wal_reserve_at_stake()
     }
     /// The single writer's part of starting a checkpoint: every accepted
     /// record is made durable and the state at the chain head is shared.
@@ -9400,12 +9749,55 @@ impl Engine {
     pub fn journal_fsyncs(&self) -> u64 {
         self.journal.fsyncs()
     }
+    /// Whether the event thread may go on after `event` without waiting for
+    /// its fsync. These are facts: what the venue reported or this process
+    /// observed has already happened, and the record only preserves it.
+    /// The record is handed to the durability worker at once
+    /// (`Durability::Submitted`); nothing is skipped.
+    ///
+    /// Durable-before-send is unchanged. Every write to the venue that can
+    /// add risk waits for its own `Attempt`, staged after these records, to
+    /// be fsynced, and that fsync covers them; a reduce, a service write,
+    /// a plan, a halt and every change of authority are still synced where
+    /// they are appended, which covers them too. A cancel is the one write
+    /// that may precede their fsync, as it may precede its own audit: it
+    /// removes risk, and its order was durable before it was ever sent.
+    ///
+    /// After a crash the tail that was not yet fsynced is missing exactly
+    /// as if the process had stopped before reading those messages from
+    /// its sockets: every attempted command is Unknown, the position is
+    /// unconfirmed and `reconciliation_required` holds until the account,
+    /// orders, trades and fees have been read back from the venue.
+    pub fn recorded_behind(&self, event: &Event) -> bool {
+        self.group
+            && matches!(
+                event,
+                // Private stream and account-query evidence (fills, order
+                // reports, balances) and what the Core derives from it.
+                Event::EvidenceFrame(_)
+                    | Event::EvidenceApplied { .. }
+                    | Event::Fill { .. }
+                    | Event::Cash { .. }
+                    | Event::OrderClosed { .. }
+                    | Event::Health(_)
+                    | Event::Reconciliation(_)
+                    // The outcome of a command already sent, or the
+                    // retirement of one that was never sent.
+                    | Event::Receipt(_)
+                    | Event::ReceiptObserved { .. }
+                    | Event::TransportResponse { .. }
+                    | Event::OrderQueryResponse { .. }
+                    | Event::Sent { .. }
+                    | Event::Timeout { .. }
+                    | Event::ExpireUnsent { .. }
+                    | Event::WithdrawUnsent { .. }
+            )
+    }
     /// Whether `event` may be group-committed. Only observations qualify:
-    /// public market evidence, derived feed health and posterior updates.
-    /// None of them is an external effect, and every external effect is
-    /// preceded by a durable record (`Attempt`, `ServiceAttempt`, ...) whose
-    /// fsync covers all records before it. Halts, plans, sends, responses,
-    /// account evidence and model faults stay durable at once.
+    /// public market evidence, derived feed health and read-only service
+    /// bookkeeping. None of them is an external effect, and every external
+    /// effect that can add risk is preceded by a durable record (`Attempt`,
+    /// `ServiceAttempt`, ...) whose fsync covers all records before it.
     pub fn deferrable(&self, event: &Event) -> bool {
         self.group
             && match event {
@@ -9502,13 +9894,6 @@ impl Engine {
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
         self.apply_from(event, None)
-    }
-    /// `apply` of an event whose journal payload was encoded off the event
-    /// thread (`Encoded`). The same checks, state transition, journal class
-    /// and durability as `apply`; the record holds the same payload.
-    pub fn apply_encoded(&mut self, encoded: Encoded) -> Result<u64> {
-        self.check_wal_risk_headroom()?;
-        self.commit_payload(encoded.event, None, CommitMode::Standard, Some(encoded.payload))
     }
     fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         self.check_wal_risk_headroom()?;
@@ -9615,16 +10000,17 @@ impl Engine {
     }
 
     fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
-        self.commit_payload(event, assessed, mode, None)
+        self.commit_payload(event, assessed, mode, &[])
     }
-    /// `encoded` is the event's wire payload as JSON text when it was
-    /// produced off the event thread (`Encoded`); otherwise it is formed here.
+    /// `values`: the journal JSON of the values the event embeds, in slot
+    /// order (`Encoded`), when they came with it; otherwise the event is
+    /// encoded whole here.
     fn commit_payload(
         &mut self,
         mut event: Event,
         assessed: Option<&Arc<State>>,
         mode: CommitMode,
-        encoded: Option<Box<serde_json::value::RawValue>>,
+        values: &[&str],
     ) -> Result<u64> {
         // Phase times of a slow commit (event thread budget diagnostics).
         let started = std::time::Instant::now();
@@ -9658,6 +10044,13 @@ impl Engine {
             Event::WithdrawUnsent { check_command_evidence, .. } => *check_command_evidence = true,
             _ => {}
         }
+        // An order write already released to its worker is held back
+        // before a hard fact changes under it; observations do not.
+        if let Some(hold) = &self.before_fact
+            && !self.deferrable(&event)
+        {
+            hold();
+        }
         lap(0);
         let mut next = self.state.as_ref().clone();
         lap(1);
@@ -9669,41 +10062,47 @@ impl Engine {
         next.apply_inner(&event)?;
         lap(2);
         let class = self.journal_class(&event);
-        if let Some(payload) = encoded {
-            if !matches!(mode, CommitMode::Standard) {
-                return Err("encoded payload outside the standard commit".into());
+        // The record is written straight from the event (#409 M0): no JSON
+        // value is built for it, and an embedded value that came with its
+        // text is copied once, into the frame, now that the event has been
+        // checked and applied.
+        let frame_text;
+        let mut shell_text = String::new();
+        let pieces = match &event {
+            Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if values.is_empty() => {
+                frame_text = serde_json::to_string(&JournalFrame::of(Some(&self.state), frame)).map_err(|e| e.to_string())?;
+                wire(&mut shell_text, &event, &[&frame_text])?
             }
-            lap(3);
-            let sequence = if self.deferrable(&event) {
-                self.journal.append_deferred(&payload, class)?
-            } else {
-                self.journal.append_class(&payload, class)?
-            };
-            return self.committed(event, next, sequence, started, phases, mark, &["encoded"]);
-        }
-        let payload = wire(Some(&self.state), &event)?;
-        lap(3);
-        let sequence = match mode {
-            CommitMode::AsyncAttempt => self.journal.append_async(&payload, class)?,
-            CommitMode::CancelAudit => self.journal.stage_cancel_audit(&payload)?,
-            // A control install and a decision change no venue state and
-            // send nothing themselves. Their write and fsync run on the
-            // durability worker; a send the decision planned stages its own
-            // attempt, whose durable append waits for that flush first and
-            // covers the decision. Synced here each decision held the event
-            // thread for an fsync (70–150 ms on Tokyo), most of them Keep or
-            // Wait with nothing to send.
-            CommitMode::Standard
-                if matches!(&event, Event::InstallControl { .. } | Event::Decision { .. }) =>
-            {
-                self.journal.append_background(&payload, class)?
-            }
-            CommitMode::Standard if self.deferrable(&event) => {
-                self.journal.append_deferred(&payload, class)?
-            }
-            CommitMode::Standard => self.journal.append_class(&payload, class)?,
+            _ => wire(&mut shell_text, &event, values)?,
         };
-        let head: Vec<&str> = payload.as_object().map(|map| map.keys().take(3).map(String::as_str).collect()).unwrap_or_default();
+        lap(3);
+        let how = match mode {
+            CommitMode::AsyncAttempt => Durability::Submitted,
+            CommitMode::CancelAudit => Durability::StagedInPlace,
+            // A model or control install, a model switch on the same memory
+            // basis and a decision change no venue state and send nothing
+            // themselves: they leave with the next flush. A send the
+            // decision planned stages its own attempt, whose range covers
+            // the decision.
+            CommitMode::Standard
+                if matches!(
+                    &event,
+                    Event::InstallModel { .. } | Event::InstallControl { .. } | Event::SwitchModel { .. }
+                        | Event::Decision { .. }
+                ) =>
+            {
+                Durability::Staged
+            }
+            CommitMode::Standard if self.deferrable(&event) => Durability::Grouped,
+            // A fact the venue or this process has already produced: its
+            // range goes to the durability worker now and the event thread
+            // goes on (`recorded_behind`).
+            CommitMode::Standard if self.recorded_behind(&event) => Durability::Submitted,
+            CommitMode::Standard => Durability::Synced,
+        };
+        let sequence = self.journal.append_pieces(&pieces, class, how)?;
+        // The event's tag: the first key of its record.
+        let head: Vec<&str> = shell_text.split('"').nth(1).into_iter().collect();
         self.committed(event, next, sequence, started, phases, mark, &head)
     }
     /// The record joined the chain at `sequence`: the state it produced
@@ -9741,11 +10140,10 @@ impl Engine {
         let hash = self.journal.head().1;
         self.appended.push_back((sequence, next.sequence, hash));
         lap(4);
-        let before = std::mem::replace(&mut self.state, Arc::new(next));
+        self.state = Arc::new(next);
         if let Some(observer) = &mut self.observer {
-            observer.observe(sequence, hash, &before, &event, &self.state);
+            observer.observe(sequence, hash, event, &self.state);
         }
-        drop(before);
         lap(5);
         if started.elapsed() >= std::time::Duration::from_millis(200) {
             let ms = |slot: usize| phases[slot].as_secs_f64() * 1e3;
@@ -9828,15 +10226,34 @@ impl Engine {
     pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
         self.journal.flush_in_progress()
     }
-    /// `memory_cut`: the state sequence of the Core cut the model's memory
-    /// initialization is bound to (`state_sequence_at`).
-    pub fn install_model(&mut self, model: Model, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
-        self.apply(Event::InstallModel {
-            model: Box::new(model),
-            now_ns,
-            memory_cut,
-            cuts_verified: false,
-        })
+    /// Call `hold` before any record that is not an observation
+    /// (`deferrable`: public market evidence, derived feed health, read-only
+    /// service bookkeeping) is applied: a private report, a command
+    /// outcome, a halt, a protection step, a decision, an install. The
+    /// owner uses it to hold back an order write it has released until the
+    /// write has been checked against the fact (K8). Observations do not
+    /// call it: the write is checked against them without being held.
+    pub fn set_before_fact(&mut self, hold: BeforeFact) {
+        self.before_fact = Some(hold);
+    }
+    /// The duration of each write and fsync of the journal's durability
+    /// worker since the last call, in nanoseconds.
+    pub fn take_journal_fsync_ns(&mut self) -> Vec<u64> {
+        self.journal.take_fsync_ns()
+    }
+    /// Call `waker` after every fsync of the journal's durability worker
+    /// (`Journal::set_durable_waker`).
+    pub fn set_journal_durable_waker(&mut self, waker: crate::journal::DurableWaker) {
+        self.journal.set_durable_waker(waker);
+    }
+    /// Install the model its publisher encoded. `memory_cut`: the state
+    /// sequence of the Core cut the model's memory initialization is bound
+    /// to (`state_sequence_at`).
+    pub fn install_model(&mut self, model: &Encoded<Model>, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
+        self.apply_embedding(
+            Event::InstallModel { model: Arc::clone(model.value()), now_ns, memory_cut, cuts_verified: false },
+            &[model.json()],
+        )
     }
     /// The state sequence at a recent durable journal cut with this hash.
     /// The Learner names cuts by journal record; the kernel orders its
@@ -9883,37 +10300,48 @@ impl Engine {
             now_ns,
         })
     }
-    pub fn install_control(&mut self, snapshot: Arc<ControlSnapshot>, now_ns: u64) -> Result<u64> {
-        self.apply(Event::InstallControl {
-            snapshot,
-            cuts_verified: false,
-            now_ns,
-        })
+    /// Install the control snapshot its publisher encoded.
+    pub fn install_control(&mut self, snapshot: &Encoded<ControlSnapshot>, now_ns: u64) -> Result<u64> {
+        self.apply_embedding(
+            Event::InstallControl { snapshot: Arc::clone(snapshot.value()), cuts_verified: false, now_ns },
+            &[snapshot.json()],
+        )
     }
-    pub fn switch_model(&mut self, model: Model, snapshot: Option<ControlSnapshot>, now_ns: u64) -> Result<u64> {
-        self.apply(Event::SwitchModel {
-            model: Box::new(model),
-            snapshot: snapshot.map(Box::new),
+    /// Switch to a model on the same memory basis, with its control
+    /// snapshot if any, each encoded by its publisher.
+    pub fn switch_model(
+        &mut self, model: &Encoded<Model>, snapshot: Option<&Encoded<ControlSnapshot>>, now_ns: u64,
+    ) -> Result<u64> {
+        let event = Event::SwitchModel {
+            model: Arc::clone(model.value()),
+            snapshot: snapshot.map(|snapshot| Arc::clone(snapshot.value())),
             cuts_verified: false,
             now_ns,
-        })
+        };
+        match snapshot {
+            Some(snapshot) => self.apply_embedding(event, &[model.json(), snapshot.json()]),
+            None => self.apply_embedding(event, &[model.json()]),
+        }
+    }
+    /// Commit the decision record its evaluator encoded.
+    pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<u64> {
+        self.apply_embedding(Event::Decision { record: Arc::clone(record.value()), now_ns }, &[record.json()])
+    }
+    /// Commit the raw response of service request `id`, encoded by the
+    /// worker that read it.
+    pub fn service_response(&mut self, id: u64, raw: &Encoded<str>) -> Result<u64> {
+        self.apply_embedding(Event::ServiceResponse { id, raw: Arc::clone(raw.value()) }, &[raw.json()])
     }
     /// Coverage returned after an outage: re-form the market memory.
     pub fn recover_market(&mut self, now_ns: u64) -> Result<u64> {
         self.apply(Event::MarketRecovered { now_ns })
     }
-    /// Decide at the current cut and commit the record (final design §9,
-    /// §14.2): the active set is evaluated synchronously against the
-    /// installed snapshot, the chosen plan is prepared when the eligibility
-    /// admits it, and the record
-    /// is durable before any send. Returns the committed record.
-    pub fn decide(&mut self, now_ns: u64, check_solver_resources: fn(usize) -> Result<()>) -> Result<DecisionRecord> {
-        let record = self.state.decide(now_ns, check_solver_resources)?;
-        self.apply(Event::Decision {
-            record: Box::new(record.clone()),
-            now_ns,
-        })?;
-        Ok(record)
+    /// `apply` of an event whose embedded values came with their journal
+    /// JSON: the same checks, state transition, journal class and
+    /// durability; the record holds the same payload.
+    fn apply_embedding(&mut self, event: Event, values: &[&str]) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        self.commit_payload(event, None, CommitMode::Standard, values)
     }
     /// Persist the protective cancel lifetime before a decision uses it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
@@ -10608,12 +11036,7 @@ impl Engine {
         if !self.state.halted.is_empty() {
             return Ok(idle(exit));
         }
-        if self.state.health.as_ref().is_none_or(|health| {
-            now_ns >= health.valid_until_ns
-                || now_ns >= health.public_valid_until_ns
-                || now_ns >= health.private_valid_until_ns
-                || now_ns >= health.transport_valid_until_ns
-        }) {
+        if self.state.health.as_ref().is_none_or(|health| health.expired(now_ns)) {
             return Ok(Work::RefreshHealth);
         }
         let health = self.state.health.as_ref().ok_or("account health unavailable")?;
@@ -10667,7 +11090,7 @@ impl Engine {
         // is in flight.
         let mut safety = self.state.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
-        if safety.renewal_due() || !safety.armed() {
+        if safety.renewal_needed() {
             return renewal_work(&safety);
         }
         if self.state.model.is_some() && self.state.control.is_some() {

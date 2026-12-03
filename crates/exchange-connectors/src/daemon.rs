@@ -23,10 +23,24 @@ use std::{
 
 /// Decision notes of this turn into the run log: every record and every
 /// refusal, with the chosen candidate's score and the review it is held to.
-fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
+fn emit_decision_notes(
+    runlog: &crate::runlog::RunLog,
+    session: &mut Session,
+    state: &mm_core::engine::State,
+    operating: &mut crate::operating_metrics::OperatingMetrics,
+    latency: &mut crate::runlog::Latency,
+) {
     use crate::runlog::{Category, Event as Log, Reason};
     use serde_json::json;
+    // What a note says of an empty side holds for the orders it was applied
+    // to: read them first, then the notes, in order of application.
+    let review_due = session.decision_due_since().is_some();
+    let mut observed = false;
     for note in session.take_decision_notes() {
+        if !std::mem::replace(&mut observed, true) {
+            operating.observe(state, note.now_ns, review_due, None, latency);
+        }
+        operating.note_decision(&note, latency);
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.wal_sequence).state_sequence(note.sequence);
         match &note.record {
             Some(record) => {
@@ -37,6 +51,9 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
                     "now_ns": note.now_ns,
                     "trigger": note.trigger,
                     "elapsed_ns": note.elapsed_ns,
+                    "cut_ns": note.cut_ns,
+                    "due_ns": note.due_ns,
+                    "live_scan": record.decision.live_scan,
                     "model_sha256": record.decision.model_sha256,
                     "basis_sha256": record.decision.basis_sha256,
                     "choice": record.decision.choice,
@@ -1151,6 +1168,13 @@ pub(crate) fn run_stoppable(
             .as_ref()
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
+    let mut operating =
+        crate::operating_metrics::OperatingMetrics::new(engine.state(), base_ns, &runlog);
+    // The operating status is a diagnostic copy: rebuilt once a second, as
+    // often as `status.json` is written, not at every status publication.
+    let mut operating_status: Option<(Instant, Arc<crate::operating_metrics::OperatingStatus>)> = None;
+    // Start of the previous driver tick (`Stage::DriverGap`).
+    let mut last_driver_tick: Option<Instant> = None;
     watch.observe(&runlog, engine.state(), base_ns);
     // Read-only status for operators (final design §15.7): a Core snapshot
     // written atomically at most once a second, by its own thread from the
@@ -1160,7 +1184,7 @@ pub(crate) fn run_stoppable(
     // The checkpoint being encoded and written off the single writer: its
     // result, when it began, and the writer's own time spent beginning it.
     let mut checkpoint_job: Option<(
-        std::sync::mpsc::Receiver<(Result<mm_core::engine::CheckpointFile>, Option<Result<()>>)>,
+        std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
         Instant,
         std::time::Duration,
         Option<std::sync::MutexGuard<'static, ()>>,
@@ -1262,6 +1286,17 @@ pub(crate) fn run_stoppable(
     );
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    // What ends this thread's idle park (#409 K0): a queued stream record,
+    // a finished decision, a durable order attempt, a venue response.
+    let service_waker = crate::wake::Waker::current();
+    session.bind_waker(service_waker.clone());
+    if let Some(driver) = &mut driver {
+        driver.set_waker(service_waker.clone());
+    }
+    engine.set_journal_durable_waker({
+        let waker = service_waker.clone();
+        Arc::new(move || waker.wake())
+    });
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
@@ -1278,19 +1313,19 @@ pub(crate) fn run_stoppable(
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     ];
+    // The contract the stream workers decode frames for.
+    let stream_binding = Arc::new(config.binding.clone());
     for private in [false, true] {
         startup_interrupted |= startup_stop();
         if startup_interrupted {
             continue;
         }
         let tx = tx.clone();
+        let waker = service_waker.clone();
         let options = stream::Options {
-            reference_market: config.binding.contract.identity.reference_market.as_ref().map(|r| r.symbol.clone()),
+            binding: stream_binding.clone(),
             broker: broker.clone(),
             gate: gate.clone(),
-            venue: config.binding.venue,
-            environment: config.binding.environment,
-            symbol: config.binding.contract.identity.instrument.clone(),
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
             duration,
@@ -1315,18 +1350,16 @@ pub(crate) fn run_stoppable(
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
-            let result = options.venue.execution_adapter().run_stream(options, &mut |mut r| {
-                // The service reads public and private frames from
-                // `raw` and journals them without the parsed copy:
-                // drop it here, off the service thread, so a queued
-                // record holds only its raw frame.
-                if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
-                    r.payload = serde_json::Value::Null;
-                }
+            let result = options.binding.venue.execution_adapter().run_stream(options, &mut |r| {
+                // A queued record holds the frame as the worker decoded it
+                // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
-                let disconnect = r.kind.ends_with("disconnect");
+                let disconnect = matches!(r.body, stream::Body::Ended { .. });
                 match tx.try_send(Ok(r)) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        waker.unpark();
+                        Ok(())
+                    }
                     Err(mpsc::TrySendError::Full(_)) => {
                         // The service learns of the lost records from
                         // this flag, ahead of the queued backlog.
@@ -1349,6 +1382,9 @@ pub(crate) fn run_stoppable(
             if let Err(reason) = result {
                 let _ = tx.send(Err((private, reason)));
             }
+            // Also when the worker ends without one: the service sees the
+            // closed queue at once.
+            waker.unpark();
         }));
     }
     drop(tx);
@@ -1617,6 +1653,14 @@ pub(crate) fn run_stoppable(
                         crate::rest::TradingSendCounts::default,
                         crate::driver::Driver::trading_send_counts,
                     ),
+                    operating: match &operating_status {
+                        Some((at, status)) if at.elapsed() < crate::status_server::FILE_INTERVAL => status.clone(),
+                        _ => {
+                            let status = Arc::new(operating.status(engine.state(), &latency, &runlog));
+                            operating_status = Some((Instant::now(), status.clone()));
+                            status
+                        }
+                    },
                 };
                 crate::status_server::publish(&status_shared, now, runtime, || {
                     mm_core::status::snapshot(&engine.state(), now)
@@ -1642,7 +1686,15 @@ pub(crate) fn run_stoppable(
                 // Not while one is still being written: the next begins when
                 // that one has finished, and ingress is not held for it.
                 if checkpoint_job.is_none() && engine.checkpoint_due() {
-                    if engine.checkpoint_requires_priority() {
+                    // A routine checkpoint yields to the foreground like other
+                    // background work, but never past the point where the WAL
+                    // it alone reclaims could reach the Risk budget: one more
+                    // checkpoint interval of growth (`every_bytes`, the most
+                    // the WAL grows before the next chance) would latch the
+                    // WAL budget halt. From there it is taken at once, like
+                    // the operating-close and exhausted-headroom checkpoints,
+                    // whatever the host's CPU or the background slot.
+                    if engine.checkpoint_requires_priority() || engine.wal_reserve_at_stake() {
                         checkpoint_cut = true;
                         break;
                     }
@@ -1706,7 +1758,7 @@ pub(crate) fn run_stoppable(
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
                 if let Ok(record) = &received {
-                    let latest = if record.kind.starts_with("private") {
+                    let latest = if record.body.private() {
                         &mut private_connection
                     } else {
                         &mut public_connection
@@ -1716,7 +1768,7 @@ pub(crate) fn run_stoppable(
                 // The shed connection's queued records are dropped unjournaled:
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && !record.body.private()
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
@@ -1725,7 +1777,7 @@ pub(crate) fn run_stoppable(
                 }
                 // A successor's record: the shed backlog is behind it.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && !record.body.private()
                 {
                     note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
@@ -1734,7 +1786,7 @@ pub(crate) fn run_stoppable(
                 // Resubscribing cannot help, and journaling unusable records
                 // would spend the evidence budget private records need.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && !record.body.private()
                     && (public_stopped || engine.routine_headroom_exhausted())
                 {
                     if !public_stopped {
@@ -1756,12 +1808,6 @@ pub(crate) fn run_stoppable(
                 }
                 match received {
                     Ok(record) => {
-                        if record.venue != config.binding.venue
-                            || record.environment != config.binding.environment
-                            || record.symbol != config.binding.contract.identity.instrument
-                        {
-                            return Err("foreign stream record identity".into());
-                        }
                         connections.record(&runlog, &record);
                         records = records.checked_add(1).ok_or("record count overflow")?;
                         let now = base_ns
@@ -1777,7 +1823,7 @@ pub(crate) fn run_stoppable(
                         crate::stage_marks::begin_if_idle(ingress_lag);
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
-                        if !record.kind.starts_with("private")
+                        if !record.body.private()
                             && now.saturating_sub(record.receive_ns) > backlog_ns
                         {
                             overload_public.request(record.connection);
@@ -1789,7 +1835,7 @@ pub(crate) fn run_stoppable(
                             );
                             continue;
                         }
-                        if record.kind.starts_with("private")
+                        if record.body.private()
                             && now.saturating_sub(record.receive_ns)
                                 > execution
                                     .recovery
@@ -1814,76 +1860,61 @@ pub(crate) fn run_stoppable(
                             failures += 1;
                             continue;
                         }
-                        if matches!(record.kind.as_str(), "disconnect" | "private_disconnect") {
+                        if let stream::Body::Ended { reason, .. } = &record.body {
                             // The worker's reason is not otherwise retained.
                             eprintln!(
-                                "{} connection {} ended: {}",
-                                record.kind,
+                                "{} connection {} ended: {reason}",
+                                record.body.kind(),
                                 record.connection,
-                                record.payload["reason"].as_str().unwrap_or("unspecified")
                             );
                             if let Some(driver) = &mut driver {
                                 driver.reset_recovery(&mut engine)?;
                             }
                         }
-                        let raw = record.raw.as_deref().map(str::as_bytes);
+                        let private = record.body.private();
+                        let private_frame = matches!(record.body, stream::Body::Private(_));
+                        let public_alive = matches!(
+                            record.body,
+                            stream::Body::Public(_) | stream::Body::Heartbeat { private: false }
+                        );
                         let applying = Instant::now();
-                        let applied = match record.kind.as_str() {
-                            "private_ready" | "private_heartbeat" => session
+                        // A venue frame arrives decoded by its stream worker
+                        // and is handed to the Core as it is.
+                        let applied = match record.body {
+                            stream::Body::PrivateReady => session
                                 .transport_at(&mut engine, true, record.receive_ns, now)
                                 .map(|_| ()),
-                            "public_heartbeat" => session
-                                .transport_at(&mut engine, false, record.receive_ns, now)
+                            stream::Body::Heartbeat { private } => session
+                                .transport_at(&mut engine, private, record.receive_ns, now)
                                 .map(|_| ()),
-                            "disconnect" => session.disconnect(&mut engine, false),
-                            "private_disconnect" => session.disconnect(&mut engine, true),
-                            "public" => {
-                                if let Some(raw) = raw {
-                                    session
-                                        .public_sampled_provenance_at(
-                                            &mut engine,
-                                            raw,
-                                            record.receive_ns,
-                                            now,
-                                            Some(record.connection),
-                                            record.wall_time_ns,
-                                            record.sampled_receive_ns,
-                                        )
-                                        .map(|_| ())
-                                } else {
-                                    Ok(())
-                                }
+                            stream::Body::Ended { private, .. } => {
+                                session.disconnect(&mut engine, private)
                             }
-                            "canonical" => {
-                                let frame: mm_core::input::Frame =
-                                    serde_json::from_value(record.payload.clone())
-                                        .map_err(|_| "invalid canonical stream frame")?;
-                                if frame.receive_ns != record.receive_ns {
-                                    return Err("canonical stream receive clock mismatch".into());
-                                }
-                                session.canonical(&mut engine, frame, now).map(|_| ())
-                            }
-                            "private" => {
-                                if let Some(raw) = raw {
-                                    session
-                                        .private_provenance_at(
-                                            &mut engine,
-                                            raw,
-                                            record.receive_ns,
-                                            now,
-                                            record.wall_time_ns,
-                                            Some(record.connection),
-                                        )
-                                        .map(|_| ())
-                                } else {
-                                    Err("private raw evidence missing".into())
-                                }
-                            }
-                            _ => Err("unknown stream record kind".into()),
+                            stream::Body::Public(frame) => session
+                                .public_decoded_at(
+                                    &mut engine,
+                                    *frame,
+                                    record.receive_ns,
+                                    now,
+                                    Some(record.connection),
+                                    record.wall_time_ns,
+                                    record.sampled_receive_ns,
+                                )
+                                .map(|_| ()),
+                            stream::Body::Private(evidence) => session
+                                .private_decoded_at(
+                                    &mut engine,
+                                    *evidence,
+                                    record.receive_ns,
+                                    now,
+                                    record.wall_time_ns,
+                                    Some(record.connection),
+                                )
+                                .map(|_| ()),
                         };
                         latency.record_since(Stage::SessionApply, applying);
-                        emit_decision_notes(&runlog, &mut session);
-                        if matches!(record.kind.as_str(), "public" | "public_heartbeat")
+                        emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
+                        if public_alive
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
                         {
@@ -1901,20 +1932,18 @@ pub(crate) fn run_stoppable(
                                     ),
                             );
                         }
-                        // No commit here (PR 87): the Core journal commits on its
-                        // own when a group bound is reached at an append
-                        // (`Journal::append_deferred`), the batch is committed
-                        // at its end, and every send's durable attempt commits
-                        // all before it, the canonical fact prefix included.
+                        // No commit here: the turn's flush hands the batch to
+                        // the journal's durability worker at its end, and
+                        // every risk-adding send's durable attempt covers all
+                        // before it, the canonical fact prefix included.
                         if let Err(reason) = applied {
-                            let private = record.kind.starts_with("private");
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ApplyFailed)
                                     .stream(private)
                                     .epoch(record.connection.into())
                                     .detail(&reason),
                             );
-                            if record.kind == "private" {
+                            if private_frame {
                                 restart_private.request(record.connection);
                                 runlog.emit(
                                     Log::new(
@@ -1926,7 +1955,7 @@ pub(crate) fn run_stoppable(
                                 );
                             }
                             failures += 1;
-                            report_input_fault(&runlog, engine.state(), record.kind.starts_with("private"), reason);
+                            report_input_fault(&runlog, engine.state(), private, reason);
                         }
                     }
                     Err((private, reason)) => {
@@ -1945,8 +1974,10 @@ pub(crate) fn run_stoppable(
                     }
                 }
             }
-            // The batch is durable before the model, the driver, the control
-            // socket or the next turn can act on it.
+            // The batch is applied. Its records are staged in the journal:
+            // facts are already with the durability worker, observations
+            // leave with this turn's flush. No send that can add risk
+            // precedes its own durable attempt, which covers them.
             latency.record_batch(drained);
             {
                 // Separated operational rates (#111), as deltas of the
@@ -1988,20 +2019,17 @@ pub(crate) fn run_stoppable(
                 let now = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 queued.as_ref().map_or(0, |record| now.saturating_sub(record.receive_ns))
             }));
-            let committing = Instant::now();
-            let admission_flushing = engine.journal_flush_in_progress()?;
-            if !admission_flushing {
-                // What is still pending here is deferrable (public evidence,
-                // health, read-only service records): its fsync runs on the
-                // flush thread. Synced inline it blocked this thread about
-                // 60 times a second on Tokyo (IO pressure ~11%). Anything a
-                // send, fill or checkpoint needs is made durable on its own.
-                engine.flush_pending_async()?;
-            }
-            latency.record_since(Stage::WalCommit, committing);
-            // An order write not yet at its socket is checked once against
-            // what this batch committed; a record alone never revokes it.
-            if !admission_flushing && checkpoint_cut {
+            // Only what takes or replaces the journal's files waits for a
+            // turn without a flush in flight: beginning a checkpoint (its
+            // commit would otherwise wait on this thread for that flush and
+            // then for its own) and completing one (segment reclamation).
+            // The model tick, the decision and the control install do not:
+            // their records are staged in memory and written by the
+            // durability worker, and with an fsync of 70–150 ms a flush is
+            // in flight on most turns. The turn's own flush starts at its
+            // end, after this.
+            let journal_flushing = engine.journal_flush_in_progress()?;
+            if !journal_flushing && checkpoint_cut {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
                 // The writer makes the journal durable and takes the state;
@@ -2011,19 +2039,7 @@ pub(crate) fn run_stoppable(
                 let spawned = begun.and_then(|work| {
                     // The learning statistics at the same cut, written after
                     // the Core checkpoint they resume from.
-                    let learning = lifecycle.as_ref()
-                        .map(|lifecycle| lifecycle.learning_checkpoint(work.cut()))
-                        .transpose()
-                        .map(Option::flatten);
-                    let learning = match learning {
-                        Ok(learning) => learning,
-                        Err(reason) => {
-                            runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .wal_seq(engine.wal_sequence())
-                                .detail(&format!("learning statistics: {reason}")));
-                            None
-                        }
-                    };
+                    let learning = lifecycle.as_ref().and_then(|lifecycle| lifecycle.learning_checkpoint(work.cut()));
                     let (sender, receiver) = std::sync::mpsc::channel();
                     std::thread::Builder::new()
                         .name("core-checkpoint".into())
@@ -2035,9 +2051,18 @@ pub(crate) fn run_stoppable(
                             let _unit = crate::model_lifecycle::background::Unit::begin(
                                 crate::model_lifecycle::background::Kind::Checkpoint,
                             );
+                            // The Core checkpoint is reported as soon as it
+                            // is written: finishing it, reclaiming the WAL
+                            // and the next checkpoint do not wait for the
+                            // observation thread to reach this cut. The
+                            // statistics follow when it has; their outcome
+                            // is in the learning status.
                             let written = work.write();
-                            let learned = written.is_ok().then(|| learning.map(|learning| learning.write())).flatten();
-                            let _ = sender.send((written, learned));
+                            let core_written = written.is_ok();
+                            let _ = sender.send(written);
+                            if core_written && let Some(learning) = learning {
+                                learning.write();
+                            }
                         })
                         .map(|_| receiver)
                         .map_err(|e| format!("checkpoint thread: {e}"))
@@ -2057,19 +2082,12 @@ pub(crate) fn run_stoppable(
                     }
                 }
             }
-            let written = if admission_flushing {
+            let written = if journal_flushing {
                 None
             } else {
                 checkpoint_job.as_ref().and_then(|(receiver, _, _, _)| {
                     match receiver.try_recv() {
-                        Ok((result, learned)) => {
-                            if let Some(Err(reason)) = learned {
-                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                    .wal_seq(engine.wal_sequence())
-                                    .detail(&format!("learning statistics checkpoint: {reason}")));
-                            }
-                            Some(result)
-                        }
+                        Ok(result) => Some(result),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             Some(Err("checkpoint thread ended without a result".into()))
@@ -2087,11 +2105,20 @@ pub(crate) fn run_stoppable(
                 let finishing = Instant::now();
                 let finished = match result {
                     Ok(file) => {
-                        // Learning resumes from the newest checkpoint; no
-                        // other reader holds the WAL behind it. Reclaimed
-                        // segments and other writers on the disk move the
-                        // budget: refit it to the space now free.
-                        engine.checkpoint_finish_through(file, u64::MAX).and_then(|report| {
+                        // Learning keeps the segments its observation
+                        // thread has yet to read and those after its last
+                        // written statistics checkpoint, while one more
+                        // checkpoint interval still fits under the Risk
+                        // budget: statistics that lose their records after
+                        // that are formed again at the head.
+                        // Reclaimed segments and other writers on the disk
+                        // move the budget: refit it to the space now free.
+                        let learning_through = if engine.wal_reserve_at_stake() {
+                            u64::MAX
+                        } else {
+                            lifecycle.as_ref().map_or(u64::MAX, |lifecycle| lifecycle.learning_reclaim_through())
+                        };
+                        engine.checkpoint_finish_through(file, learning_through).and_then(|report| {
                             engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
                             Ok(report)
                         })
@@ -2175,6 +2202,9 @@ pub(crate) fn run_stoppable(
             }
             let no_backlog =
                 drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut;
+            // The drain ended at its record or time bound, not at an empty
+            // queue (a checkpoint ending it early says nothing of the queue).
+            let ingress_backlog = drained >= MAXIMUM_BATCH_RECORDS || drain_cut;
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
                             let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
@@ -2218,7 +2248,7 @@ pub(crate) fn run_stoppable(
             // Install the learning host's release before this turn's timer
             // can add derived health or no-message evidence.
             // Protection and account gating remain on the writer.
-            if !admission_flushing && serving && let Some(lifecycle) = &mut lifecycle {
+            if serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
                 let lifecycle_started = std::time::Instant::now();
                 let notes = lifecycle.tick(&mut engine, &mut session, at)?;
@@ -2228,9 +2258,9 @@ pub(crate) fn run_stoppable(
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }
-            if !admission_flushing && let Some(ceiling) = quiet {
+            if let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
-                emit_decision_notes(&runlog, &mut session);
+                emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                 reviewed?;
             }
             // Without a lifecycle nothing else gives a public source whose
@@ -2256,7 +2286,7 @@ pub(crate) fn run_stoppable(
             {
                 driver.prepare_timed_disposal(&mut engine, ceiling)?;
             }
-            if !admission_flushing && let Some(ceiling) = quiet
+            if let Some(ceiling) = quiet
                 && engine.state().config.mandate.disposal_cutoff_ns.is_some_and(|cutoff| {
                     engine.state().clock_ns <= cutoff && cutoff < ceiling
                 })
@@ -2267,6 +2297,14 @@ pub(crate) fn run_stoppable(
             // loop iteration under bounded ingress; they do not wait for a quiet
             // market or an empty ingress queue.
             let ticking = Instant::now();
+            if driver.is_some() {
+                if let Some(previous) = last_driver_tick.replace(ticking) {
+                    latency.record(
+                        Stage::DriverGap,
+                        u64::try_from(ticking.duration_since(previous).as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+            }
             let tick = driver
                 .as_mut()
                 .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog))
@@ -2290,6 +2328,16 @@ pub(crate) fn run_stoppable(
             if let Some(Ok(step)) = &tick {
                 crate::runlog::note_step(&runlog, step, engine.state());
             }
+            // A venue response was applied (ACK, rejection, cancel result):
+            // the next command of the plan and the decision the changed
+            // orders call for start in the next turn, which follows at once
+            // instead of after the idle park (K7 refill).
+            if matches!(&tick, Some(Ok(crate::session::Step::Sent(_)))) {
+                service_waker.wake();
+            }
+            if let Some(trace) = driver.as_mut().and_then(crate::driver::Driver::take_send_trace) {
+                operating.note_send(&trace, engine.state(), &mut latency);
+            }
             if let Some(Err(reason)) = tick {
                 runlog.emit(
                     Log::new(Category::Trip, Reason::HaltDriverFailure)
@@ -2310,34 +2358,71 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
-            let admission_flushing = engine.journal_flush_in_progress()?;
-            if !admission_flushing {
-                latency.record_fsyncs(engine.journal_fsyncs());
+            if let Some(driver) = &mut driver
+                && driver.unsent_dispatch()
+            {
+                // The last check of an order write still held back (K8):
+                // its attempt durable, then the hard facts as this turn
+                // left them. A write that passes leaves when the turn ends;
+                // the records staged after its attempt (public evidence,
+                // health, later decisions) follow on the durability worker
+                // and are not waited for, the attempt and everything
+                // before it being durable.
+                driver.revalidate_pending(&mut engine, &session)?;
             }
-            latency.flush_if_due(&runlog);
+            // The turn's one flush: what it staged and nobody waits for
+            // (public evidence, health, read-only service records, a
+            // decision, a control install) goes to the durability worker,
+            // one range at a time. Synced inline it blocked this thread
+            // about 60 times a second on Tokyo (IO pressure ~11%). Anything
+            // a send or a checkpoint needs is made durable on its own.
+            engine.flush_pending_async()?;
+            latency.record_fsyncs(engine.journal_fsyncs());
+            for ns in engine.take_journal_fsync_ns() {
+                latency.record(Stage::WalCommit, ns);
+            }
+            // Quote coverage and gap attribution (#408): the time since the
+            // last turn goes to the state that held over it.
+            let observed_ns =
+                base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            operating.observe(
+                engine.state(),
+                observed_ns,
+                session.decision_due_since().is_some(),
+                Some((ingress_backlog, dropped)),
+                &mut latency,
+            );
+            if latency.due() {
+                let window = operating.close_window(engine.state(), &runlog);
+                latency.flush(&runlog, Some(window));
+            }
             if let Some(driver) = &mut driver {
-                if driver.unsent_dispatch() {
-                    driver.revalidate_pending(&mut engine, &session)?;
-                    if driver.dispatch_needs_commit() {
-                        engine.commit_pending()?;
-                    }
-                }
                 driver.finish_mutation_turn();
-                if driver.unsent_dispatch() { std::thread::yield_now(); }
             }
             if drained == 0 && buffered.is_none() {
                 // A bounded park avoids an idle spin while preserving
-                // deadline turns; evidence wakes it at once. At 100 us the
-                // idle loop ran ~10^4 turns/s, each rebuilding the status
-                // snapshot and statting the stop file: 0.31 vCPU with no
-                // model on the Tokyo host (perf, 2026-11-26), more than its
-                // sustained CPU baseline. Every deadline the loop serves
-                // (reviews >= 0.25 s, health and lease TTLs in seconds) is
-                // far coarser than IDLE_PARK.
-                match rx.recv_timeout(IDLE_PARK) {
-                    Ok(record) => buffered = Some(record),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // deadline turns. A stream record, a finished decision, a
+                // durable attempt or a venue response ends it at once
+                // (`wake::Waker`). At 100 us the idle loop ran ~10^4
+                // turns/s, each rebuilding the status snapshot and statting
+                // the stop file: 0.31 vCPU with no model on the Tokyo host
+                // (perf, 2026-11-26), more than its sustained CPU baseline.
+                // Every deadline the loop serves (health and lease TTLs in
+                // seconds) is far coarser than IDLE_PARK.
+                let mut disconnected = false;
+                service_waker.park(IDLE_PARK, || match rx.try_recv() {
+                    Ok(record) => {
+                        buffered = Some(record);
+                        true
+                    }
+                    Err(mpsc::TryRecvError::Empty) => false,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        true
+                    }
+                });
+                if disconnected {
+                    break;
                 }
             }
         }
@@ -2409,7 +2494,15 @@ pub(crate) fn run_stoppable(
     })();
     eprintln!("shutdown: finishing diagnostics, elapsed_ms={}",
         shutdown_teardown_started.elapsed().as_millis());
-    latency.flush(&runlog);
+    operating.observe(
+        engine.state(),
+        base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
+        false,
+        None,
+        &mut latency,
+    );
+    let window = operating.close_window(engine.state(), &runlog);
+    latency.flush(&runlog, Some(window));
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
     crate::runlog::exit(
         &runlog,

@@ -177,4 +177,8 @@ pub mod broker;
 pub mod model_lifecycle;
 /// Read-only operating-period reconciliation between two flat cuts.
 pub mod operating_report;
+/// Quote coverage, gap attribution, latency, resources and booked
+/// economics of the running Trader, per window (#408).
+pub mod operating_metrics;
 mod learning_window;
+mod wake;
