@@ -415,6 +415,21 @@ impl ProjectedNaturalGradient {
             if i == j { value - 1.0 } else { value }
         }));
     }
+    /// RᵀR becomes ρ RᵀR + (1 − ρ) I₀, I₀ the identity, by scaling R and
+    /// stacking the prior rows.
+    fn discount_information(r: &mut [f64], n: usize, rho: f64, row: &mut Vec<f64>) {
+        if rho < 1.0 {
+            let scale = rho.sqrt();
+            r.iter_mut().for_each(|value| *value *= scale);
+            let prior = (1.0 - rho).sqrt();
+            for i in 0..n {
+                row.clear();
+                row.resize(n, 0.0);
+                row[i] = prior;
+                Self::rank_one(r, row);
+            }
+        }
+    }
     /// Stack a row below R and restore the triangle by plane rotations:
     /// RᵀR gains rowᵀrow.
     fn rank_one(r: &mut [f64], row: &mut [f64]) {
@@ -800,17 +815,7 @@ impl ProjectedNaturalGradient {
             forgetting.information_age[target] = rho * forgetting.information_age[target]
                 + dt * rho * (0..n).map(|i| excess[i * n + i]).sum::<f64>().max(0.0);
             // I' = ρ I + (1 − ρ) I₀ + J by rotations of the triangular factor.
-            if rho < 1.0 {
-                let scale = rho.sqrt();
-                r.iter_mut().for_each(|value| *value *= scale);
-                let prior = (1.0 - rho).sqrt();
-                for i in 0..n {
-                    row.clear();
-                    row.resize(n, 0.0);
-                    row[i] = prior;
-                    Self::rank_one(r, row);
-                }
-            }
+            Self::discount_information(r, n, rho, row);
             if informative {
                 // The Fisher row is not read again: the rotations may use it up.
                 Self::rank_one(r, fisher_row);
@@ -1037,6 +1042,154 @@ fn copy_memory(target: &mut Memory, source: &Memory) {
 
 /// Storage an estimator step reuses: the candidate and proposed laws, the
 /// per-target vectors and the stability certificate of the last accepted law.
+/// The conditional class law of the aggregate trades of one channel given
+/// the visible state (final design §5: one event-conditional law p(m|i,X)),
+/// over the classes of the response (`joint::response::ClassKey`):
+///
+/// ```text
+///   p_j(z) = w_j exp(θ_jᵀ z) / Σ_{l: w_l > 0} w_l exp(θ_lᵀ z),   w_j > 0,
+///   p_j(z) = 0,                                                 w_j = 0,
+/// ```
+///
+/// with z the baseline covariates of the installed market law
+/// (`control::market::MarketState::features`), w_j the discounted weight of
+/// class j's trades (the existing probability mass of the class, design
+/// §5: reuse the real mass first) and θ_j its tilt. A class never observed
+/// has no support and no mass. With θ = 0 the law is the class frequency;
+/// θ learns how the visible state moves the mass between the observed
+/// classes.
+///
+/// θ is learned by the online natural gradient of `ProjectedNaturalGradient`
+/// on the categorical log-likelihood, at the state before each trade:
+///
+/// ```text
+///   g  = (e_y − p) ⊗ z,                  J = (diag p − p pᵀ) ⊗ z zᵀ,
+///   I' = ρ I + (1 − ρ) I₀ + J,           θ' = θ + I'⁻¹ g,
+/// ```
+///
+/// ρ = exp(−κ Δt) with κ the forgetting rate of the public Hawkes estimator
+/// over the receipt time since the last step, I₀ the identity. J is stacked
+/// on the triangular factor as the rows √p_j (e_j − p) ⊗ z, one per
+/// supported class. θ is unconstrained (no projection is active); a class
+/// without support has zero score and zero information, so its tilt moves
+/// only once it is observed. A trade of a class without prior weight is
+/// not scored and takes no step: its own weight then founds the class.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalClassLaw {
+    /// Dimension d of z and number of class categories K; θ is K × d, row
+    /// major by category.
+    pub features: usize,
+    pub categories: usize,
+    pub coefficients: Vec<f64>,
+    /// Upper triangular R with RᵀR the discounted information, (K·d)².
+    pub information_factor: Vec<f64>,
+    /// The discount ρ accumulated since the factor was last stepped.
+    pub pending_discount: f64,
+}
+
+impl ConditionalClassLaw {
+    pub fn new(categories: usize, features: usize) -> Result<Self> {
+        let n = categories.checked_mul(features).filter(|n| *n > 0)
+            .ok_or("conditional class law: invalid dimensions")?;
+        let mut information_factor = vec![0.0; n.checked_mul(n).ok_or("conditional class law: dimension overflow")?];
+        for i in 0..n {
+            information_factor[i * n + i] = 1.0;
+        }
+        Ok(Self { features, categories, coefficients: vec![0.0; n], information_factor, pending_discount: 1.0 })
+    }
+
+    pub fn valid(&self) -> bool {
+        let n = self.categories * self.features;
+        n > 0 && self.coefficients.len() == n
+            && n.checked_mul(n) == Some(self.information_factor.len())
+            && self.coefficients.iter().chain(&self.information_factor).all(|value| value.is_finite())
+            && (0..n).all(|i| self.information_factor[i * n + i] > 0.0
+                && self.information_factor[i * n..i * n + i].iter().all(|value| *value == 0.0))
+            && self.pending_discount.is_finite() && (0.0..=1.0).contains(&self.pending_discount)
+    }
+
+    /// Discount the information by `rho` (applied at the next step).
+    pub fn discount(&mut self, rho: f64) {
+        if rho.is_finite() && (0.0..1.0).contains(&rho) {
+            self.pending_discount *= rho;
+        }
+    }
+
+    /// θ_j of category j.
+    pub fn tilt(&self, category: usize) -> &[f64] {
+        &self.coefficients[category * self.features..(category + 1) * self.features]
+    }
+
+    /// One trade of category `observed` at covariates `z`, `weights` the
+    /// class weights before it, by category. Returns ln p_observed(z) of the
+    /// law before the step; None when the class had no weight (no forecast,
+    /// no step).
+    pub fn observe(&mut self, weights: &[f64], z: &[f64], observed: usize) -> Result<Option<f64>> {
+        let (k, d) = (self.categories, self.features);
+        if weights.len() != k || z.len() != d || observed >= k || !self.valid()
+            || weights.iter().chain(z).any(|value| !value.is_finite()) || weights.iter().any(|w| *w < 0.0)
+        {
+            return Err("conditional class law: invalid observation".into());
+        }
+        if !(weights[observed] > 0.0) {
+            return Ok(None);
+        }
+        let linear: Vec<f64> = (0..k).map(|j| self.tilt(j).iter().zip(z).map(|(a, b)| a * b).sum()).collect();
+        let mut p = Vec::with_capacity(k);
+        tilted_probabilities(weights, &linear, &mut p).ok_or("conditional class law: no supported class")?;
+        let log_probability = p[observed].ln();
+        let n = k * d;
+        let mut row = Vec::with_capacity(n);
+        ProjectedNaturalGradient::discount_information(&mut self.information_factor, n, self.pending_discount, &mut row);
+        self.pending_discount = 1.0;
+        for j in (0..k).filter(|j| p[*j] > 0.0) {
+            let root = p[j].sqrt();
+            row.clear();
+            row.extend((0..n).map(|index| {
+                let (category, feature) = (index / d, index % d);
+                root * (f64::from(u8::from(category == j)) - p[category]) * z[feature]
+            }));
+            ProjectedNaturalGradient::rank_one(&mut self.information_factor, &mut row);
+        }
+        let mut step: Vec<f64> = (0..n).map(|index| {
+            let (category, feature) = (index / d, index % d);
+            (f64::from(u8::from(category == observed)) - p[category]) * z[feature]
+        }).collect();
+        ProjectedNaturalGradient::solve(&self.information_factor, &mut step)?;
+        for (coefficient, delta) in self.coefficients.iter_mut().zip(&step) {
+            *coefficient += delta;
+        }
+        if !self.valid() || !log_probability.is_finite() {
+            return Err("conditional class law: nonfinite step".into());
+        }
+        Ok(Some(log_probability))
+    }
+}
+
+/// p_j ∝ w_j exp(η_j) over the j with w_j > 0, 0 elsewhere, into `out`;
+/// None when no weight is positive or a value is not finite. Computed from
+/// the largest ln w_j + η_j so no term overflows.
+pub fn tilted_probabilities(weights: &[f64], linear: &[f64], out: &mut Vec<f64>) -> Option<()> {
+    if weights.len() != linear.len() {
+        return None;
+    }
+    let exponent = |j: usize| (weights[j] > 0.0).then(|| weights[j].ln() + linear[j]);
+    let top = (0..weights.len()).filter_map(exponent).fold(f64::NEG_INFINITY, f64::max);
+    if !top.is_finite() {
+        return None;
+    }
+    out.clear();
+    out.extend((0..weights.len()).map(|j| exponent(j).map_or(0.0, |value| (value - top).exp())));
+    let total: f64 = out.iter().sum();
+    if !(total.is_finite() && total >= 1.0) {
+        return None;
+    }
+    out.iter_mut().for_each(|value| *value /= total);
+    Some(())
+}
+
+
 #[derive(Debug, Default)]
 struct StepWorkspace {
     candidate: Option<Parameters>,

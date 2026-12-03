@@ -1075,20 +1075,21 @@ impl ServicePmf {
 
     /// The service quantity law of one channel from the joint class law of
     /// the published response (`joint::response::ClassKey`): each class
-    /// has the frequency of its discounted weight; a quantity
+    /// has its probability under the conditional class law at the cut
+    /// (`PriceResponse::class_probabilities`, in `classes` order); a quantity
     /// bin spreads it evenly over its lots, the tail class is geometric
     /// with the success probability its mean quantity gives (the maximum
     /// likelihood of a geometric law from `tail_start`), and the class of
     /// no ordinary quantity is the mass at zero. None when a class is not a
     /// category of `marks`.
-    fn joint(marks: &crate::joint::hawkes::MarkLaw, classes: &[crate::joint::response::QuantityImpact]) -> Option<Self> {
-        let weight: f64 = classes.iter().map(|class| class.weight).sum();
-        if !(weight > 0.0 && weight.is_finite()) {
+    fn joint(
+        marks: &crate::joint::hawkes::MarkLaw, classes: &[crate::joint::response::QuantityImpact], probabilities: &[f64],
+    ) -> Option<Self> {
+        if probabilities.len() != classes.len() {
             return None;
         }
         let mut law = Self { zero: 0.0, bins: Vec::new(), tail: None };
-        for class in classes {
-            let mass = class.weight / weight;
+        for (class, &mass) in classes.iter().zip(probabilities) {
             if class.lower_lots == 0 {
                 law.zero = mass;
             } else if class.lower_lots == marks.tail_start && marks.tail_offset == 0 {
@@ -2736,8 +2737,11 @@ impl PointPrices {
         let response = operator.horizon_row().to_vec();
         let base_ticks = operator.decayed(&response, input.memory_h, &beta, 0.0).ok()?;
         let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
-        let service = input.law.parameters.channels.iter().zip(&source.classes)
-            .map(|(channel, classes)| ServicePmf::joint(&channel.marks, classes)).collect::<Option<Vec<_>>>()?;
+        // The class law conditioned on the visible state at the cut.
+        let service = input.law.parameters.channels.iter().zip(&source.classes).enumerate()
+            .map(|(index, (channel, classes))| ServicePmf::joint(
+                &channel.marks, classes, &source.class_probabilities(index, input.features)?,
+            )).collect::<Option<Vec<_>>>()?;
         let impact = service.iter().enumerate().map(|(channel, law)| {
             let excitation = operator.excited(&response, channel, &beta).ok()?;
             // Every class with mass is a class of the response by construction.

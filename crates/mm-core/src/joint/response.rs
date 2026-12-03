@@ -98,6 +98,14 @@ pub struct EventImpact {
     pub quote_offset_seconds: f64,
     pub quote_offset_seconds_squared: f64,
     pub quote_offset_max_seconds: f64,
+    /// Prospective score of the conditional class law
+    /// (`joint::online::ConditionalClassLaw`): each classed trade whose
+    /// class already held weight was forecast by the law before it learned
+    /// from it. Σw of those trades, and their mean log-probability under the
+    /// conditional law and under the class frequencies alone.
+    pub class_forecast_weight: f64,
+    pub class_log_likelihood: f64,
+    pub class_frequency_log_likelihood: f64,
 }
 
 impl EventImpact {
@@ -124,12 +132,20 @@ impl EventImpact {
 /// trades carry a change of zero (a structural assumption: the trades of a
 /// node are not ordered by the quotes). Every trade of a node shares its
 /// touch outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// The probability of a class given the visible state is the conditional
+/// class law: its weight tilted by exp(`tilt`ᵀ z), normalized over the
+/// classes of the channel (`PriceResponse::class_probabilities`). The
+/// marks of a class are conditioned on the class only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuantityImpact {
     pub lower_lots: i64,
     /// Σw of the trades of the class, every one with an ordinary quantity.
     pub weight: f64,
+    /// θ of the class in the conditional class law, one coefficient per
+    /// baseline covariate of the market law.
+    pub tilt: Vec<f64>,
     /// E[S | channel, S in the class], lots: `lower_lots` plus the mean
     /// excess over it, so it is never below the lower bound.
     pub mean_lots: f64,
@@ -377,6 +393,8 @@ impl PriceResponse {
                 || ![impact.quote_offset_seconds, impact.quote_offset_seconds_squared, impact.quote_offset_max_seconds]
                     .iter().all(|value| value.is_finite())
                 || impact.quote_offset_seconds_squared < 0.0 || impact.quote_offset_max_seconds < 0.0
+                || !(impact.class_forecast_weight >= 0.0 && impact.class_forecast_weight.is_finite())
+                || !(impact.class_log_likelihood <= 0.0 && impact.class_frequency_log_likelihood <= 0.0)
                 || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
                 || !impact.jump_ticks.is_finite()
                 || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
@@ -393,6 +411,8 @@ impl PriceResponse {
             })
             || self.classes.iter().any(|classes| classes.is_empty()
                 || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
+                || classes.iter().any(|class| class.tilt.len() != classes[0].tilt.len()
+                    || class.tilt.iter().any(|value| !value.is_finite()))
                 || classes.iter().any(|class| class.lower_lots < 0
                     || !(class.weight > 0.0 && class.weight.is_finite())
                     || !(class.jump_weight > 0.0 && class.jump_weight.is_finite())
@@ -411,6 +431,24 @@ impl PriceResponse {
             return Err("invalid conditional price response inputs".into());
         }
         Ok(())
+    }
+
+    /// P(class | channel, z) of each class of `channel`, in `classes` order:
+    /// the conditional class law at the baseline covariates `features`.
+    /// None without the channel, or when `features` does not match the
+    /// classes' tilts.
+    pub fn class_probabilities(&self, channel: usize, features: &[f64]) -> Option<Vec<f64>> {
+        let classes = self.classes.get(channel)?;
+        if classes.iter().any(|class| class.tilt.len() != features.len()) {
+            return None;
+        }
+        let weights: Vec<f64> = classes.iter().map(|class| class.weight).collect();
+        let linear: Vec<f64> = classes.iter()
+            .map(|class| class.tilt.iter().zip(features).map(|(a, b)| a * b).sum())
+            .collect();
+        let mut probabilities = Vec::with_capacity(classes.len());
+        super::online::tilted_probabilities(&weights, &linear, &mut probabilities)?;
+        Some(probabilities)
     }
 
     /// The class of `channel` whose category starts at the keyed quantity
@@ -845,6 +883,7 @@ mod tests {
             weight: 10.0, excitation_strength: strength, jump_weight: 10.0, effective_jump_events: 10.0,
             jump_ticks: jump, jump_ticks_squared: jump * jump, shared_node_weight: 0.0, quote_offset_weight: 0.0,
             quote_offset_seconds: 0.0, quote_offset_seconds_squared: 0.0, quote_offset_max_seconds: 0.0,
+            class_forecast_weight: 0.0, class_log_likelihood: 0.0, class_frequency_log_likelihood: 0.0,
         }
     }
 
