@@ -1328,7 +1328,7 @@ impl InventoryPolicy {
             return Err("invalid finite-horizon publication".into());
         }
         let low = (earliest_clock - window).max(0.0);
-        let (far, clamp) = if far { (parts, None) } else { (None, parts) };
+        let far = if far { parts } else { None };
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
             // window starts past the transient of the boundary below it.
@@ -1378,37 +1378,10 @@ impl InventoryPolicy {
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
             gain: &solution.gain, bias: &solution.bias, step_seconds,
         };
-        let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
-        // Each error within its trivial bound (`transient`): the transient
-        // after the boundary below the read window never exceeds the span S
-        // at it, so the true V is within S of the long-run line
-        // A = g t + b + d∞ where d∞ is known, and a computed value's error
-        // within its distance from A plus S.
-        if let Some(parts) = &clamp {
-            let span = parts.bound.span;
-            let mut segment = 0.0_f64;
-            for (node, (&time, scores)) in output.nodes.iter().zip(&output.scores).enumerate() {
-                let mut largest = 0.0_f64;
-                for at in 0..count {
-                    if let Some(constant) = parts.constants[at] {
-                        let line = solution.gain[at] * time + solution.bias[at] + constant;
-                        let trivial = (scores[at] - line).abs() + span;
-                        let error = &mut output.value_errors[node][at];
-                        *error = error.min(trivial);
-                        largest = largest.max(trivial);
-                    } else {
-                        largest = f64::INFINITY;
-                    }
-                }
-                if node > 0 {
-                    output.errors[node - 1] = output.errors[node - 1].min(segment.max(largest));
-                }
-                segment = largest;
-            }
-        }
+        let output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
-        eprintln!("inventory calendar values: {} times ({} extended on the affine line), step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
-            output.times, output.extended, output.nodes.len(), output.nodes[0]);
+        eprintln!("inventory calendar values: {} times, step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
+            output.times, output.nodes.len(), output.nodes[0]);
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
@@ -1419,7 +1392,7 @@ impl InventoryPolicy {
             far: None,
         };
         let _ = resolution;
-        Ok((values, output.at_now, output.slope, (output.stopped, output.completed, None)))
+        Ok((values, output.at_now, output.slope, (None, 1.0, None)))
     }
 
     /// Whether the values of the policy `laws` (evaluated as `solution`) may
@@ -1435,6 +1408,11 @@ impl InventoryPolicy {
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
         solution: &super::smdp::Solution, constraints: &OperatingConstraints, windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
     ) -> Result<std::result::Result<(FarParts, Option<String>), String>> {
+        if self.states.iter().any(|state| state.reference_action.is_some()) {
+            // Embedded-state mixing does not bound finite-horizon values
+            // when the paths can regenerate at different calendar times.
+            return Ok(Err("quote cycles require a finite-calendar value".into()));
+        }
         let count = self.states.len();
         let low = (earliest_clock - window).max(0.0);
         if let Some(cash) = self.funding.iter().find(|cash| low < cash.remaining_seconds && cash.remaining_seconds <= now) {
@@ -2094,7 +2072,7 @@ impl InventoryPolicy {
                         }
                     },
                     Err(reason) if reason.starts_with("Unknown") || solver_resource_exhausted(&reason) => {
-                        eprintln!("inventory values near a boundary without a calendar ({reason}): the long-run reference within the transient bound, a ranking error");
+                        eprintln!("inventory values near a boundary without a calendar ({reason})");
                         value_windows.calendar_failed.set(true);
                     }
                     Err(reason) => return Err(reason),
