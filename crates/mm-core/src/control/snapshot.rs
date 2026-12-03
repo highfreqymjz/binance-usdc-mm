@@ -750,6 +750,16 @@ impl ControlSnapshot {
         self.schema_version == SNAPSHOT_SCHEMA_VERSION && (self.published_at_ns..self.valid_until_ns).contains(&now_ns)
     }
 
+    /// Whether half of the review has passed since the active publication
+    /// cut. A solve bounded by half the review (its improvement scan uses a
+    /// quarter of the time left) and started by then installs before this
+    /// review ends, so consecutive controls cover the operating time
+    /// without gaps.
+    pub fn renewal_due(&self, now_ns: u64) -> bool {
+        let review_ns = (self.review_seconds * 1e9).ceil();
+        !review_ns.is_finite() || now_ns >= self.active_published_at_ns().saturating_add((review_ns / 2.0) as u64)
+    }
+
     pub fn review_expired(&self, now_ns: u64) -> bool {
         matches!(
             &self.continuation.approximation,
