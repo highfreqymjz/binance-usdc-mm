@@ -1,8 +1,8 @@
 use super::interval::Interval;
-use super::reward::{CAPITAL_SECONDS, MixtureScratch, OperatingConstraints, REQUESTS, ValueVector, validate_mixture_mass_iter};
+use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, HashMap}, ops::Range, sync::{Arc, RwLock}};
+use std::sync::Arc;
 
 /// Operation limits and host-aware admission for rebuildable solver buffers.
 /// Plain work counters remain usable by independent numerical callers.
@@ -11,6 +11,9 @@ pub trait SolverWork {
     fn constrain(&mut self, maximum: usize);
     fn charge(&mut self, amount: usize) -> Result<()>;
     fn reserve(&mut self, additional_bytes: usize) -> Result<()>;
+    /// Admit memory only, whatever the time: for work that publishes what
+    /// it has when its time ends.
+    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
     /// Wall time left before the deadline, when the budget has one.
     fn time_left(&self) -> Option<std::time::Duration> { None }
 }
@@ -86,9 +89,12 @@ impl SolverWork for ResourceLimitedWork {
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
         self.check_time()?;
-        (self.check)(additional_bytes)
-            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))?;
+        self.reserve_memory(additional_bytes)?;
         self.check_time()
+    }
+    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
+        (self.check)(additional_bytes)
+            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))
     }
 }
 
@@ -109,1040 +115,71 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
     work.reserve(bytes)
 }
 
-/// Largest Poisson mean per uniformized step: below -ln(f64::MIN_POSITIVE)
-/// (about 708.4), exp(-mean) is a normal binary64 with full relative precision.
-/// Bisection passes of a joint renewal ratio (two ends of at most 64 steps).
-const RATIO_PASSES: usize = 128;
+/// The point an enclosure holds, when the enclosure is only the outward
+/// rounding of a computed point: its width is within sixteen units in the
+/// last place of its magnitude (a handful of rounded operations on point
+/// inputs). An enclosure wider than that is a range, not a point, and has
+/// no point value: its center is never used as one (final design §14).
+pub fn rounding_point(value: Interval) -> Option<f64> {
+    let magnitude = value.lower.abs().max(value.upper.abs());
+    (value.upper - value.lower <= 16.0 * f64::EPSILON * magnitude).then(|| value.lower + (value.upper - value.lower) / 2.0)
+}
 
-pub(super) fn validate_solver_settings(
-    maximum_work: usize, poisson_tail: f64, tolerance: &ValueVector,
-) -> Result<()> {
-    tolerance.validate()?;
-    if maximum_work == 0
-        || !(0.0 < poisson_tail && poisson_tail < 1.0)
-        || [tolerance.maker_notional, tolerance.profit, tolerance.running_risk].iter()
-            .chain(&tolerance.resources).any(|bound| bound.lower != 0.0 || bound.upper <= 0.0)
-    {
+/// The score of a value vector whose every component is a point
+/// (`rounding_point`): profit less the priced path risk and resources.
+pub(crate) fn point_score(constraints: &OperatingConstraints, value: &ValueVector) -> Option<f64> {
+    let mut score = rounding_point(value.profit)? - constraints.running_risk * rounding_point(value.running_risk)?;
+    for (&resource, &price) in value.resources.iter().zip(&constraints.resources) {
+        score -= price * rounding_point(resource)?;
+    }
+    rounding_point(value.maker_notional)?;
+    score.is_finite().then_some(score)
+}
+
+pub(super) fn validate_solver_settings(maximum_work: usize, poisson_tail: f64) -> Result<()> {
+    if maximum_work == 0 || !(0.0 < poisson_tail && poisson_tail < 1.0) {
         return Err("invalid inventory solver budget or numerical tolerance".into());
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InventoryJump {
-    pub target_lots: i64,
-    pub rate_per_second: Interval,
-}
-
-fn visit_jump_rate_differences(
-    candidate: &[InventoryJump], baseline: &[InventoryJump],
-    mut visit: impl FnMut(i64, Interval) -> Result<()>,
-) -> Result<()> {
-    let mut candidate = candidate.iter().peekable();
-    let mut baseline = baseline.iter().peekable();
-    let zero = Interval::point(0.0);
-    while let Some(target) = candidate.peek().map(|jump| jump.target_lots)
-        .into_iter().chain(baseline.peek().map(|jump| jump.target_lots)).min()
-    {
-        let rate_at = |jumps: &mut std::iter::Peekable<std::slice::Iter<'_, InventoryJump>>| {
-            if jumps.peek().is_some_and(|jump| jump.target_lots == target) {
-                jumps.next().map_or(zero, |jump| jump.rate_per_second)
-            } else {
-                zero
-            }
-        };
-        let change = rate_at(&mut candidate).sub(rate_at(&mut baseline))?;
-        if change != zero {
-            visit(target, change)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct InventoryReviewLaw {
-    source_ns: u64,
-    operating_end_ns: u64,
-    review_end_ns: u64,
-    deadline_seconds: Interval,
-    probabilities: Vec<Interval>,
-    timing: Vec<InventoryReviewTiming>,
-    reviews_per_second: Interval,
-    /// Per row, its probability and conditional elapsed time under the
-    /// point conditional law of the same public rows (#407 K1/K3), or None
-    /// when any row lacks one.
-    #[serde(skip)]
-    point: Option<Vec<(f64, f64)>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub(crate) struct InventoryReviewTiming {
-    pub expected_seconds: Interval,
-    pub support_seconds: Interval,
-    pub at_deadline: bool,
-}
-
-impl InventoryReviewLaw {
-    pub(crate) fn new(
-        rows: impl Iterator<Item = (Interval, InventoryReviewTiming, Option<(f64, f64)>)> + Clone,
-        reviews_per_second: Interval,
-        source_ns: u64,
-        operating_end_ns: u64,
-        review_end_ns: u64,
-        deadline_seconds: Interval,
-        work: &mut dyn SolverWork,
-    ) -> Result<Arc<Self>> {
-        reviews_per_second.validate()?;
-        if reviews_per_second.lower <= 0.0 || review_end_ns <= source_ns || review_end_ns > operating_end_ns {
-            return Err("invalid original inventory review clock or frequency".into());
-        }
-        deadline_seconds.validate()?;
-        if deadline_seconds.lower <= 0.0
-            || deadline_seconds.upper != (review_end_ns - source_ns) as f64 / 1e9
-        {
-            return Err("invalid original inventory review deadline support".into());
-        }
-        let count = rows.clone().count();
-        reserve_solver_buffers(work, &[
-            (count, std::mem::size_of::<Interval>()),
-            (count, std::mem::size_of::<InventoryReviewTiming>()),
-            (1, std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>()),
-        ])?;
-        work.charge(count)?;
-        let mut retained = Vec::with_capacity(count);
-        let mut timing = Vec::with_capacity(count);
-        let mut point = Some(Vec::with_capacity(count));
-        let mut deadline_seen = false;
-        for (probability, row, point_row) in rows {
-            match (point_row, point.as_mut()) {
-                (Some((mass, seconds)), Some(points)) => {
-                    if !mass.is_finite() || mass < 0.0 || !seconds.is_finite()
-                        || seconds < row.support_seconds.lower || seconds > row.support_seconds.upper
-                    {
-                        return Err("invalid point inventory review row".into());
-                    }
-                    points.push((mass, seconds));
-                }
-                _ => point = None,
-            }
-            let InventoryReviewTiming { expected_seconds, support_seconds, at_deadline } = row;
-            expected_seconds.validate()?;
-            support_seconds.validate()?;
-            if support_seconds.lower < 0.0 || expected_seconds.lower < support_seconds.lower
-                || expected_seconds.upper > support_seconds.upper
-                || support_seconds.upper > deadline_seconds.upper
-                || (at_deadline && (deadline_seen || support_seconds != deadline_seconds
-                    || expected_seconds != deadline_seconds))
-            {
-                return Err("invalid original inventory review timing".into());
-            }
-            deadline_seen |= at_deadline;
-            retained.push(probability);
-            timing.push(row);
-        }
-        validate_mixture_mass_iter(retained.iter().map(|&p| (p, ())))?;
-        Ok(Arc::new(Self {
-            source_ns, operating_end_ns, review_end_ns, deadline_seconds,
-            probabilities: retained, timing, reviews_per_second, point,
-        }))
-    }
-
-    pub(crate) fn matches_source(&self, now_ns: u64, operating_end_ns: u64, deadline_seconds: Interval) -> bool {
-        self.source_ns == now_ns && self.operating_end_ns == operating_end_ns
-            && self.deadline_seconds == deadline_seconds
-    }
-
-    pub(crate) fn review_end_ns(&self) -> u64 {
-        self.review_end_ns
-    }
-
-    pub(crate) fn deadline_seconds(&self) -> Interval {
-        self.deadline_seconds
-    }
-
-    pub(crate) fn successor_remaining(&self, row: InventoryReviewTiming) -> Result<Interval> {
-        if self.deadline_seconds.lower != self.deadline_seconds.upper {
-            return Err("regional review law has no single source clock".into());
-        }
-        if row.at_deadline {
-            if row.support_seconds != self.deadline_seconds || row.expected_seconds != self.deadline_seconds {
-                return Err("original review deadline row does not match its committed clock".into());
-            }
-            return Ok(self.deadline_remaining());
-        }
-        self.regional_successor_remaining(row, self.source_remaining())
-    }
-
-    pub(crate) fn source_remaining(&self) -> Interval {
-        Interval::point((self.operating_end_ns - self.source_ns) as f64 / 1e9)
-    }
-
-    fn deadline_remaining(&self) -> Interval {
-        Interval::point((self.operating_end_ns - self.review_end_ns) as f64 / 1e9)
-    }
-
-    pub(crate) fn covers_source_remaining(&self, remaining: Interval) -> bool {
-        if remaining.upper != self.source_remaining().upper {
-            return false;
-        }
-        if self.review_end_ns == self.operating_end_ns {
-            return remaining == self.deadline_seconds;
-        }
-        if self.deadline_seconds.lower != self.deadline_seconds.upper {
-            // The deadline stays on the calendar while the source moves.
-            // The latest source must still be inside the shortest modeled window.
-            return Interval::point(remaining.lower).sub(self.deadline_remaining())
-                .is_ok_and(|elapsed| elapsed.lower >= self.deadline_seconds.lower);
-        }
-        remaining.lower >= self.deadline_seconds.upper
-    }
-
-    pub(crate) fn regional_successor_remaining(
-        &self, row: InventoryReviewTiming, remaining: Interval,
-    ) -> Result<Interval> {
-        if row.at_deadline && (self.review_end_ns == self.operating_end_ns
-            || self.deadline_seconds.lower != self.deadline_seconds.upper)
-        {
-            return Ok(self.deadline_remaining());
-        }
-        remaining.sub(row.support_seconds)?.clamp(0.0, remaining.upper)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct InventoryScoredOutcome {
-    probability: Interval,
-    signed_fill_lots: (i64, i64),
-    score: Interval,
-    fill_score: Option<usize>,
-    path_score: Option<Interval>,
-    /// Scored reward per lot of origin inventory beyond the holding term:
-    /// minus the running-risk price times the outcome's `risk_per_lot`.
-    reward_per_lot: f64,
-    point_probability: Option<f64>,
-    /// Point branches (probability, signed fill, scored point value, scored
-    /// reward per lot) of the outcome's point law, when it has one.
-    point_branches: Option<Vec<(f64, i64, f64, f64)>>,
-}
-
-/// One public trade executes at one price on one resting side.
-/// Sorted capacities carry suffix envelopes over all feasible price blocks.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct InventoryFillExecutionBand {
-    pub maximum_lots: i64,
-    pub net_per_lot: Interval,
-}
-
-/// Keep rewards retain their common realized fill coordinate.
-/// Residual orders and whole-row risk remain in the fixed enclosure.
-pub(crate) struct InventoryFillReward {
-    pub inventory_lots: i64,
-    pub mark_change_money: Interval,
-    pub execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
-    pub fee_slack_per_lot: Interval,
-    pub fixed: ValueVector,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct InventoryFillScore {
-    inventory_lots: i64,
-    mark_change_money: Interval,
-    execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
-    fee_slack_per_lot: Interval,
-    fixed: Interval,
-}
-
-impl InventoryFillReward {
-    fn scored(&self, constraints: &OperatingConstraints) -> Result<InventoryFillScore> {
-        for coefficient in [self.mark_change_money, self.fee_slack_per_lot] {
-            coefficient.validate()?;
-        }
-        if self.fee_slack_per_lot.lower < 0.0 {
-            return Err("invalid fill-conditioned reward coefficient".into());
-        }
-        for band in self.execution_bands.iter() {
-            band.net_per_lot.validate()?;
-            if band.maximum_lots <= 0 {
-                return Err("invalid fill-conditioned execution capacity".into());
-            }
-        }
-        if self.execution_bands.windows(2).any(|pair| {
-            pair[0].maximum_lots > pair[1].maximum_lots
-                || pair[0].net_per_lot.lower > pair[1].net_per_lot.lower
-                || pair[0].net_per_lot.upper < pair[1].net_per_lot.upper
-        }) {
-            return Err("invalid fill-conditioned execution suffix envelope".into());
-        }
-        Ok(InventoryFillScore {
-            inventory_lots: self.inventory_lots,
-            mark_change_money: self.mark_change_money,
-            execution_bands: Arc::clone(&self.execution_bands),
-            fee_slack_per_lot: self.fee_slack_per_lot,
-            fixed: constraints.score(&self.fixed)?,
-        })
-    }
-}
-
-impl InventoryFillScore {
-
-    fn evaluate(&self, fill: i64) -> Result<Interval> {
-        let after = i128::from(self.inventory_lots) + i128::from(fill);
-        let quantity = Interval::from_integer(i128::from(fill).abs());
-        let slack = quantity.mul(self.fee_slack_per_lot)?.upper;
-        let execution = if fill == 0 {
-            Interval::point(0.0)
-        } else {
-            let lots = fill.checked_abs().ok_or("fill-conditioned quantity overflow")?;
-            let index = self.execution_bands.partition_point(|band| band.maximum_lots < lots);
-            let band = self.execution_bands.get(index)
-                .ok_or("fill-conditioned quantity exceeds every execution price block")?;
-            quantity.mul(band.net_per_lot)?
-        };
-        Interval::from_integer(after).mul(self.mark_change_money)?
-            .add(execution)?
-            .add(Interval::new(-slack, slack)?)?
-            .add(self.fixed)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct InventoryReviewScores {
-    weights: [f64; 3],
-    law: Arc<InventoryReviewLaw>,
-    row_scores: Vec<Interval>,
-    row_ends: Vec<usize>,
-    outcomes: Vec<InventoryScoredOutcome>,
-    has_path_score: bool,
-    fill_scores: Vec<InventoryFillScore>,
-    fill_tails: Vec<Option<InventoryFillTails>>,
-}
-
-/// Conditional tails of a single order sharing one qualified FIFO process.
-/// Unknown Mark/fill dependence remains in the row's reward enclosure.
-#[derive(Debug, Clone)]
-pub(crate) struct InventoryFillTails {
-    pub side: i8,
-    pub maximum_lots: usize,
-    /// The kernel only appends. Published descriptors keep their own support
-    /// length while sharing the immutable values already in this sequence.
-    pub tails: Arc<RwLock<Vec<Interval>>>,
-}
-
-impl PartialEq for InventoryFillTails {
-    fn eq(&self, other: &Self) -> bool {
-        self.side == other.side && self.maximum_lots == other.maximum_lots
-            && Arc::ptr_eq(&self.tails, &other.tails)
-    }
-}
-
-impl InventoryFillTails {
-    fn jump_probability(&self, change: i64) -> Result<Interval> {
-        let quantity = i128::from(change) * i128::from(self.side);
-        if quantity < 0 || quantity > self.maximum_lots as i128 {
-            return Ok(Interval::point(0.0));
-        }
-        let tails = self.tails.read().map_err(|_| "FIFO tail cache is poisoned")?;
-        if tails.len() < self.maximum_lots {
-            return Err("FIFO jump exceeds its available tail prefix".into());
-        }
-        let quantity = usize::try_from(quantity).map_err(|_| "FIFO jump quantity overflow")?;
-        let current = if quantity == 0 { Interval::point(1.0) } else { tails[quantity - 1] };
-        // The descriptor fixes F=min(Q, service). Later appends belong to
-        // larger orders and cannot change this order's final atom at Q.
-        let next = if quantity == self.maximum_lots { Interval::point(0.0) } else { tails[quantity] };
-        current.sub(next)?.probability()
-    }
-}
-
-impl InventoryReviewScores {
-    fn validate(&self) -> Result<()> {
-        if self.row_scores.len() != self.law.probabilities.len()
-            || self.fill_tails.len() != self.row_scores.len()
-            || self.row_ends.len() != self.row_scores.len()
-            || self.row_ends.last().copied() != Some(self.outcomes.len())
-            || self.row_ends.first().is_none_or(|&end| end == 0)
-            || self.row_ends.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err("inventory review score dimension mismatch".into());
-        }
-        for score in &self.row_scores { score.validate()?; }
-        for law in self.fill_tails.iter().flatten() {
-            let tails = law.tails.read().map_err(|_| "FIFO tail cache is poisoned")?;
-            if !matches!(law.side, -1 | 1) || law.maximum_lots == 0
-                || law.maximum_lots > tails.len()
-            {
-                return Err("invalid FIFO continuation domain".into());
-            }
-            // The sole producer validates each tail before appending. Check
-            // this descriptor's endpoints without rescanning its shared prefix.
-            tails[0].probability()?;
-            tails[law.maximum_lots - 1].probability()?;
-        }
-        for outcome in &self.outcomes {
-            outcome.probability.validate()?;
-            outcome.score.validate()?;
-            if let Some(path) = outcome.path_score { path.validate()?; }
-            if outcome.probability.lower < 0.0 || outcome.probability.upper > 1.0
-                || outcome.signed_fill_lots.0 > outcome.signed_fill_lots.1
-                || outcome.fill_score.is_some_and(|index| index >= self.fill_scores.len())
-            {
-                return Err("invalid inventory scored outcome".into());
-            }
-        }
-        if self.weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
-            return Err("invalid candidate scalar shadow prices".into());
-        }
-        Ok(())
-    }
-
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum InventoryRate {
-    Vector(ValueVector),
-    ReviewedVector { value: ValueVector, review: InventoryReviewScores },
-    /// Branch rewards scored before mixing for candidate comparisons.
-    Scalar {
-        value: Interval,
-        review: InventoryReviewScores,
-    },
-}
-
-impl InventoryRate {
-    fn vector(&self) -> Result<&ValueVector> {
-        self.components().ok_or_else(|| "inventory propagation requires materialized reward components".into())
-    }
-
-    fn components(&self) -> Option<&ValueVector> {
-        match self {
-            Self::Vector(value) | Self::ReviewedVector { value, .. } => Some(value),
-            Self::Scalar { .. } => None,
-        }
-    }
-
-    fn score(&self, constraints: &OperatingConstraints) -> Result<Interval> {
-        match self {
-            Self::Vector(value) | Self::ReviewedVector { value, .. } => constraints.score(value),
-            Self::Scalar { value, review } => {
-                constraints.validate()?;
-                if review.weights != [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]] {
-                    return Err("candidate scalar shadow prices changed".into());
-                }
-                value.validate()?;
-                Ok(*value)
-            }
-        }
-    }
-
-    fn review(&self) -> Option<&InventoryReviewScores> {
-        match self {
-            Self::ReviewedVector { review, .. } | Self::Scalar { review, .. } => Some(review),
-            Self::Vector(_) => None,
-        }
-    }
-}
-
+/// One reference state (#407 K5): an inventory with no working order and
+/// no pending command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InventoryState {
     pub(crate) lots: i64,
-    jumps: Vec<InventoryJump>,
-    pub(crate) rate: InventoryRate,
+    /// Expected scored reward and expected seconds of waiting one review
+    /// here (`kernel::InventoryReview::wait_law`).
+    pub(crate) wait: (f64, f64),
     pub(crate) disposal: ValueVector,
+    /// The quote the published reference policy posts from here; None: Wait.
     pub(crate) reference_action: Option<ReferenceQuote>,
-    original_review: Option<Arc<InventoryOriginalReview>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct InventoryOriginalReview {
-    law: Arc<InventoryReviewLaw>,
-    /// Source-time domain used to value time-dependent successor obligations.
-    reward_source_remaining: Option<Interval>,
-    row_ends: Vec<usize>,
-    outcomes: Vec<InventoryReviewOutcome>,
-}
-
-/// Original-kernel residuals on the frozen publication market cut. This
-/// diagnostic includes a terminal deadline when this review reaches T. It
-/// does not certify the terminal region across future market states.
-#[derive(Debug, Clone, Serialize)]
-pub struct InventoryRenewalResidual {
-    pub policy_sha256: String,
-    pub provisional_inventory_values_sha256: String,
-    pub remaining_seconds: Interval,
-    pub review_end_ns: u64,
-    pub terminal_deadline_probability: Interval,
-    pub inventory_lots: (i64, i64),
-    pub expected_review_seconds: Interval,
-    pub residual: ValueVector,
-    pub residual_per_second: ValueVector,
-    /// Original-kernel selected Post versus waiting at the live inventory,
-    /// under the same provisional continuation and the same review clock.
-    pub live_post_advantage: Option<InventoryOriginalPostAdvantage>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct InventoryOriginalPostAdvantage {
-    pub inventory_lots: i64,
+/// The geometry of a published reference quote: what a later solve can value
+/// again under new laws (it is a physical action, not a value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteGeometry {
     pub side: i8,
     pub price_ticks: i64,
-    pub quote_lots: i64,
-    pub original_review_advantage_per_second: ValueVector,
+    pub lots: i64,
 }
 
-struct InventoryResidualEvaluation {
-    review_end_ns: u64,
-    terminal_deadline_probability: Interval,
-    expected_review_seconds: Interval,
-    residual: ValueVector,
-    residual_per_second: ValueVector,
-    live_original_value: Option<ValueVector>,
-}
-
-fn review_value_per_second(value: &ValueVector, duration: Interval) -> Result<ValueVector> {
-    Ok(ValueVector {
-        maker_notional: value.maker_notional.div_positive(duration)?,
-        profit: value.profit.div_positive(duration)?,
-        running_risk: value.running_risk.div_positive(duration)?,
-        resources: [value.resources[REQUESTS].div_positive(duration)?,
-            value.resources[CAPITAL_SECONDS].div_positive(duration)?],
-    })
-}
-
-/// A passive quote selected for one inventory coordinate by the Learner.
+/// A reference quote: a new Post from a no-order inventory.
 /// Prices are expressed in venue ticks and quantity in exchange lots.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReferenceQuote {
-    /// Inventory coordinate at which the quote was selected.
+    /// Inventory coordinate the quote is posted from.
     pub inventory_lots: i64,
     pub side: i8,
     pub price_ticks: i64,
     pub lots: i64,
-    /// Advantage over waiting using the final published inventory values, per second.
-    pub improvement_per_second: Interval,
-    /// Worst paired advantage against every evaluated alternative and waiting.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub ranking_margin_per_second: Option<Interval>,
-    /// The ask leg (price ticks, lots) when this bid rests together with an
-    /// ask through the same reviews (#485).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paired: Option<(i64, i64)>,
-}
-
-/// Conditional outcome at the next review cut under one reference action.
-/// Step rewards and order continuation are kept separate until valuation.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct InventoryReviewOutcome {
-    pub probability: Interval,
-    pub signed_fill_lots: (i64, i64),
-    /// Net fill support at any intermediate cut, when established by the
-    /// original execution branch. Includes both the origin and successor.
-    pub signed_fill_prefix_lots: Option<(i64, i64)>,
-    pub reward: ValueVector,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub order_residual: Option<ValueVector>,
-    pub path_score: Option<Interval>,
-    /// Whole-path wealth already includes every successor contribution.
-    pub path_value: Option<Arc<InventoryReviewPath>>,
-    /// Running risk per lot of origin inventory beyond the holding term:
-    /// 2u²E[∫Y_(s−) d[M]_s] for the net fill Y of this outcome during the
-    /// review (#576). The same outcome posted from origin q carries q times
-    /// this much more running risk than from zero inventory.
-    #[serde(skip)]
-    pub risk_per_lot: Option<Interval>,
-    /// Probability of this outcome given its row under the point
-    /// conditional law (#407 K2), when a point producer covers the row.
-    #[serde(skip)]
-    pub point_probability: Option<f64>,
-    /// The outcome's point conditional law of fills and rewards (#407
-    /// K2/K4), when a point producer covers it: branches over the fills the
-    /// outcome leaves open (a concurrent order's lot law), each with its
-    /// point reward. The order residual is added at scoring.
-    #[serde(skip)]
-    pub point_branches: Option<Vec<InventoryPointBranch>>,
-}
-
-/// One branch of an outcome's point law (#407 K2/K4).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct InventoryPointBranch {
-    /// Probability given the outcome; the branches of an outcome sum to 1.
-    pub probability: f64,
-    pub signed_fill_lots: i64,
-    /// Point reward of the step, without the order residual.
-    pub reward: ValueVector,
-    /// Point path-risk cross term per lot of origin inventory (#576).
-    pub risk_per_lot: f64,
-}
-
-impl InventoryReviewOutcome {
-    fn value_at_review(&self) -> Result<ValueVector> {
-        match &self.order_residual {
-            Some(residual) => self.reward.add(residual),
-            None => Ok(self.reward.clone()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct InventoryReviewPath {
-    pub conditional_evidence_sha256: Option<String>,
-    pub remaining_seconds: Interval,
-    pub per_second: ValueVector,
-    pub before_end_jumps: ValueVector,
-    /// Disposal and the initial request are included once.
-    pub fixed: ValueVector,
-}
-
-impl InventoryReviewPath {
-    pub(crate) fn evaluate(&self, remaining: Interval) -> Result<ValueVector> {
-        remaining.validate()?;
-        if remaining.lower < self.remaining_seconds.lower || remaining.upper > self.remaining_seconds.upper {
-            return Err("Unknown: unresolved command path does not cover the review region".into());
-        }
-        let value = self.per_second.scale(remaining)?.add(&self.fixed)?;
-        if remaining.upper == 0.0 {
-            return Ok(value);
-        }
-        let jumps = if remaining.lower == 0.0 {
-            self.before_end_jumps.hull(&ValueVector::zero())?
-        } else {
-            self.before_end_jumps.clone()
-        };
-        value.add(&jumps)
-    }
-}
-
-pub(crate) struct InventoryReviewRow {
-    pub probability: Interval,
-    pub outcomes: Vec<InventoryReviewOutcome>,
-    pub fill_reward: Option<InventoryFillReward>,
-    pub fill_tails: Option<InventoryFillTails>,
-}
-
-impl InventoryState {
-    pub(super) fn waiting(lots: i64, rate: ValueVector, disposal: ValueVector) -> Self {
-        Self { lots, jumps: Vec::new(), rate: InventoryRate::Vector(rate), disposal, reference_action: None, original_review: None }
-    }
-
-    pub(crate) fn bind_original_waiting_review(
-        &mut self, law: &Arc<InventoryReviewLaw>, rewards: Vec<ValueVector>, point_rewards: &[Option<ValueVector>],
-        work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        if rewards.len() != law.probabilities.len() || point_rewards.len() != rewards.len() {
-            return Err("waiting rewards differ from the original public review".into());
-        }
-        reserve_solver_buffers(work, &[
-            (rewards.len(), std::mem::size_of::<usize>()),
-            (rewards.len(), std::mem::size_of::<InventoryReviewOutcome>()),
-            (1, std::mem::size_of::<InventoryOriginalReview>() + 2 * std::mem::size_of::<usize>()),
-        ])?;
-        work.charge(rewards.len())?;
-        let row_ends = (1..=rewards.len()).collect();
-        let outcomes = rewards.into_iter().zip(point_rewards).map(|(reward, point)| InventoryReviewOutcome {
-            probability: Interval::point(1.0), signed_fill_lots: (0, 0), reward,
-            signed_fill_prefix_lots: Some((0, 0)),
-            order_residual: None,
-            path_score: None, path_value: None, risk_per_lot: None, point_probability: Some(1.0),
-            point_branches: point.clone().map(|reward| vec![InventoryPointBranch {
-                probability: 1.0, signed_fill_lots: 0, reward, risk_per_lot: 0.0,
-            }]),
-        }).collect();
-        self.original_review = Some(Arc::new(InventoryOriginalReview {
-            law: Arc::clone(law), reward_source_remaining: None, row_ends, outcomes,
-        }));
-        Ok(())
-    }
-
-    pub(crate) fn bind_waiting_review(
-        &mut self, law: &Arc<InventoryReviewLaw>, row_scores: Vec<Interval>, point_rewards: &[Option<ValueVector>],
-        constraints: &OperatingConstraints, work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        constraints.validate()?;
-        if point_rewards.len() != row_scores.len() {
-            return Err("waiting point rewards differ from the original public review".into());
-        }
-        reserve_solver_buffers(work, &[
-            (row_scores.len(), std::mem::size_of::<usize>()),
-            (row_scores.len(), std::mem::size_of::<InventoryScoredOutcome>()),
-            (row_scores.len(), std::mem::size_of::<Option<InventoryFillTails>>()),
-        ])?;
-        work.charge(row_scores.len())?;
-        let row_ends = (1..=row_scores.len()).collect();
-        let outcomes = row_scores.iter().zip(point_rewards).map(|(&score, point)| Ok(InventoryScoredOutcome {
-            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None, path_score: None,
-            reward_per_lot: 0.0,
-            point_probability: Some(1.0),
-            point_branches: point.as_ref().map(|reward| -> Result<_> {
-                Ok(vec![(1.0, 0, constraints.score(reward)?.midpoint(), 0.0)])
-            }).transpose()?,
-        })).collect::<Result<_>>()?;
-        let review = InventoryReviewScores {
-            weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-            law: Arc::clone(law), row_scores, row_ends, outcomes, has_path_score: false, fill_scores: Vec::new(),
-            fill_tails: vec![None; law.probabilities.len()],
-        };
-        review.validate()?;
-        self.rate = InventoryRate::ReviewedVector { value: self.rate.vector()?.clone(), review };
-        Ok(())
-    }
-
-    /// Freeze a renewal approximation at the current market cut. Each
-    /// transition uses expected occurrences per review divided by expected
-    /// review duration. All step rewards enter the running flow once.
-    pub(crate) fn from_review_scored(
-        lots: i64,
-        lattice: &std::ops::RangeInclusive<i64>,
-        rows: &[InventoryReviewRow],
-        law: &Arc<InventoryReviewLaw>,
-        reward_source_remaining: Interval,
-        disposal: ValueVector,
-        constraints: Option<&OperatingConstraints>,
-        work: &mut dyn SolverWork,
-    ) -> Result<Self> {
-        if rows.len() != law.probabilities.len()
-            || rows.iter().zip(&law.probabilities).any(|(row, probability)| row.probability != *probability)
-        {
-            return Err("inventory review rows differ from their shared public law".into());
-        }
-        for row in rows.iter().filter(|row| row.fill_tails.is_some()) {
-            let tails = row.fill_tails.as_ref().ok_or("missing FIFO continuation tails")?;
-            let maximum = i64::try_from(tails.maximum_lots).map_err(|_| "FIFO quantity support overflow")?;
-            let support = match tails.side {
-                1 => (0, maximum),
-                -1 => (-maximum, 0),
-                _ => return Err("invalid FIFO continuation side".into()),
-            };
-            if !matches!(row.outcomes.as_slice(), [outcome]
-                if outcome.probability == Interval::point(1.0) && outcome.signed_fill_lots == support)
-            {
-                return Err("FIFO continuation must cover the entire conditional order law".into());
-            }
-        }
-        let reviews_per_second = law.reviews_per_second;
-        let outcome_count = rows.iter().map(|row| row.outcomes.len()).sum::<usize>();
-        charge(work, outcome_count.saturating_add(rows.len()))?;
-        reserve_solver_items::<ValueVector>(work, outcome_count.checked_add(rows.len())
-            .and_then(|count| count.checked_mul(4)).ok_or("inventory allocation size overflow")?)?;
-        // Every conditional row and the outer public law require endpoint
-        // mixtures. Admit all reward columns before evaluating this candidate.
-        let columns = if constraints.is_some() { 1 } else { 3 + super::reward::RESOURCE_COUNT };
-        let mixture_work = std::iter::once(rows.len()).chain(rows.iter().map(|row| row.outcomes.len()))
-            .try_fold(0usize, |total, count| {
-                let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
-                count.checked_mul(2 * levels as usize + 10)
-                    .and_then(|units| units.checked_mul(columns))
-                    .and_then(|units| total.checked_add(units))
-                    .ok_or("inventory reward mixture work overflow")
-            })?;
-        work.charge(mixture_work)?;
-        let maximum_outcomes = rows.iter().map(|row| row.outcomes.len()).max().unwrap_or(0);
-        let mixture_capacity = maximum_outcomes.max(rows.len())
-            .saturating_mul(2);
-        reserve_solver_buffers(work, &[
-            (mixture_capacity, std::mem::size_of::<(Interval, f64)>()),
-            (mixture_capacity, std::mem::size_of::<f64>()),
-            (mixture_capacity, std::mem::size_of::<(Interval, Interval)>()),
-        ])?;
-        let mut scratch = MixtureScratch::default();
-        let point_scan = POINT_SCAN.with(std::cell::Cell::get);
-        let rate = if let Some(constraints) = constraints {
-            constraints.validate()?;
-            let fill_score_count = rows.iter().filter(|row| row.fill_reward.is_some()).count();
-            work.charge(fill_score_count)?;
-            for reward in rows.iter().filter_map(|row| row.fill_reward.as_ref()) {
-                work.charge(reward.execution_bands.len().saturating_mul(2))?;
-            }
-            reserve_solver_buffers(work, &[
-                (rows.len(), std::mem::size_of::<Interval>()),
-                (rows.len(), std::mem::size_of::<usize>()),
-                (rows.len(), std::mem::size_of::<Option<InventoryFillTails>>()),
-                (outcome_count, std::mem::size_of::<InventoryScoredOutcome>()),
-                (fill_score_count, std::mem::size_of::<InventoryFillScore>()),
-            ])?;
-            let mut scores = Vec::with_capacity(rows.len());
-            let mut row_ends = Vec::with_capacity(rows.len());
-            let mut outcomes = Vec::with_capacity(outcome_count);
-            let mut fill_scores = Vec::with_capacity(fill_score_count);
-            let mut has_path_score = false;
-            let mut branches = Vec::new();
-            for row in rows {
-                branches.clear();
-                let fill_score = if let Some(reward) = &row.fill_reward {
-                    if reward.inventory_lots != lots {
-                        return Err("fill-conditioned reward changes inventory origin".into());
-                    }
-                    let index = fill_scores.len();
-                    fill_scores.push(reward.scored(constraints)?);
-                    Some(index)
-                } else { None };
-                for outcome in &row.outcomes {
-                    let score = constraints.score(&outcome.value_at_review()?)?;
-                    has_path_score |= outcome.probability.upper > 0.0 && outcome.path_score.is_some();
-                    branches.push((outcome.probability, score));
-                    let reward_per_lot = match outcome.risk_per_lot {
-                        Some(risk) => -constraints.running_risk * point_of(risk),
-                        None => 0.0,
-                    };
-                    // The point value of each branch: its point step reward plus
-                    // the order residual, whose point stays at its enclosure
-                    // center (resting continuation, open).
-                    let point_branches = outcome.point_branches.as_ref().map(|branches| {
-                        work.charge(branches.len())?;
-                        branches.iter().map(|branch| {
-                            let value = match &outcome.order_residual {
-                                Some(residual) => branch.reward.add(residual)?,
-                                None => branch.reward.clone(),
-                            };
-                            Ok((branch.probability, branch.signed_fill_lots, constraints.score(&value)?.midpoint(),
-                                -constraints.running_risk * branch.risk_per_lot))
-                        }).collect::<Result<Vec<_>>>()
-                    }).transpose()?;
-                    outcomes.push(InventoryScoredOutcome {
-                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
-                        reward_per_lot,
-                        point_probability: outcome.point_probability,
-                        point_branches,
-                    });
-                }
-                scores.push(if point_scan { Interval::point(0.0) } else { scratch.interval(branches.iter().copied())? });
-                row_ends.push(outcomes.len());
-            }
-            if point_scan {
-                return Ok(Self { lots, jumps: Vec::new(), rate: InventoryRate::Scalar {
-                    value: Interval::point(0.0),
-                    review: InventoryReviewScores {
-                        weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-                        law: Arc::clone(law), row_scores: scores, row_ends, outcomes, has_path_score, fill_scores,
-                        fill_tails: rows.iter().map(|row| row.fill_tails.clone()).collect(),
-                    },
-                }, disposal, reference_action: None, original_review: None });
-            }
-            let separate = scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?;
-            let joint_rows = law.probabilities.iter().copied().zip(scores.iter().copied()).zip(&law.timing)
-                .map(|((p, score), timing)| (p, score, timing.expected_seconds)).collect::<Vec<_>>();
-            work.charge(joint_rows.len().saturating_mul(RATIO_PASSES))?;
-            let value = match scratch.ratio(&joint_rows) {
-                Ok(joint) => joint.clamp(separate.lower, separate.upper)?,
-                Err(_) => separate,
-            };
-            InventoryRate::Scalar {
-                value,
-                review: InventoryReviewScores {
-                    weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes, has_path_score, fill_scores,
-                    fill_tails: rows.iter().map(|row| row.fill_tails.clone()).collect(),
-                },
-            }
-        } else {
-            let mut rewards = Vec::with_capacity(rows.len());
-            reserve_solver_items::<(Interval, ValueVector)>(work, maximum_outcomes)?;
-            let mut conditional = Vec::new();
-            conditional.try_reserve_exact(maximum_outcomes)
-                .map_err(|_| "conditional review reward allocation failed")?;
-            for row in rows {
-                conditional.clear();
-                for outcome in &row.outcomes {
-                    conditional.push((outcome.probability, outcome.value_at_review()?));
-                }
-                let values = conditional.iter().map(|(probability, value)| (*probability, value));
-                rewards.push((row.probability, ValueVector::conditional_mixture_with(values, &mut scratch)?));
-            }
-            let separate = ValueVector::conditional_mixture_with(
-                rewards.iter().map(|(probability, reward)| (*probability, reward)), &mut scratch,
-            )?.scale(reviews_per_second)?;
-            work.charge(rewards.len().saturating_mul(RATIO_PASSES * 5))?;
-            let mut joint = |component: fn(&ValueVector) -> Interval, separate: Interval| -> Result<Interval> {
-                let rows = rewards.iter().zip(&law.timing)
-                    .map(|((p, reward), timing)| (*p, component(reward), timing.expected_seconds)).collect::<Vec<_>>();
-                Ok(match scratch.ratio(&rows) {
-                    Ok(joint) => joint.clamp(separate.lower, separate.upper)?,
-                    Err(_) => separate,
-                })
-            };
-            InventoryRate::Vector(ValueVector {
-                maker_notional: joint(|v| v.maker_notional, separate.maker_notional)?,
-                profit: joint(|v| v.profit, separate.profit)?,
-                running_risk: joint(|v| v.running_risk, separate.running_risk)?,
-                resources: [
-                    joint(|v| v.resources[REQUESTS], separate.resources[REQUESTS])?,
-                    joint(|v| v.resources[CAPITAL_SECONDS], separate.resources[CAPITAL_SECONDS])?,
-                ],
-            })
-        };
-
-        // Between consecutive support endpoints the support-only laws have
-        // the same required, optional and excluded branches.
-        let boundary_count = outcome_count.saturating_mul(2);
-        let boundary_levels = usize::BITS - boundary_count.leading_zeros();
-        work.charge(boundary_count.saturating_mul(boundary_levels as usize + 1))?;
-        reserve_solver_items::<(i128, i128)>(work, boundary_count.saturating_mul(4))?;
-        let mut boundaries = BTreeMap::<i128, i128>::new();
-        let live_outcomes = rows.iter().filter(|row| row.probability.upper > 0.0)
-            .flat_map(|row| &row.outcomes).filter(|outcome| outcome.probability.upper > 0.0);
-        for outcome in live_outcomes {
-            let (low, high) = outcome.signed_fill_lots;
-            let start = lots.checked_add(low).ok_or("reference inventory overflow")?;
-            let end = lots.checked_add(high).ok_or("reference inventory overflow")?;
-            if start > end || !lattice.contains(&start) || !lattice.contains(&end) {
-                return Err("Unknown: reference review exceeds inventory lattice".into());
-            }
-            *boundaries.entry(i128::from(low)).or_default() += 1;
-            *boundaries.entry(i128::from(high) + 1).or_default() -= 1;
-        }
-        let mut jumps = Vec::new();
-        reserve_solver_buffers(work, &[
-            (rows.len(), std::mem::size_of::<(Interval, Interval)>()),
-            (rows.len(), std::mem::size_of::<(Interval, f64)>()),
-            (rows.len(), std::mem::size_of::<f64>()),
-        ])?;
-        let mut events = Vec::with_capacity(rows.len());
-        let varying_tails = rows.iter().any(|row| row.fill_tails.is_some());
-        let sorting_levels = usize::BITS - rows.len().saturating_sub(1).leading_zeros();
-        let jump_work = rows.len().checked_mul(2 * sorting_levels as usize + 10)
-            .and_then(|count| count.checked_add(outcome_count))
-            .ok_or("inventory jump work overflow")?;
-        let mut ratio_rows = Vec::with_capacity(rows.len());
-        let mut rate_at = |change, work: &mut dyn SolverWork| -> Result<Interval> {
-            charge(work, jump_work.saturating_mul(RATIO_PASSES))?;
-            events.clear();
-            ratio_rows.clear();
-            for (row, timing) in rows.iter().zip(&law.timing) {
-                let mut probability = jump_probability(&row.outcomes, change)?;
-                if let Some(tails) = &row.fill_tails {
-                    let shared = tails.jump_probability(change)?;
-                    probability = probability.clamp(shared.lower, shared.upper)?;
-                }
-                events.push((row.probability, probability));
-                ratio_rows.push((row.probability, probability, timing.expected_seconds));
-            }
-            // Jumps per second: expected jumps per review over the expected
-            // review length, bounded jointly over the same review law.
-            let separate = scratch.interval(events.iter().copied())?.probability()?.mul(reviews_per_second)?;
-            let rate = match scratch.ratio(&ratio_rows) {
-                Ok(joint) => joint.clamp(separate.lower.max(0.0), separate.upper)?,
-                Err(_) => separate,
-            };
-            if rate.upper > 10.0 {
-                static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                    let rows = ratio_rows.iter().map(|(p, a, b)| format!(
-                        "p[{:.3e},{:.3e}] a[{:.3e},{:.3e}] b[{:.3e},{:.3e}]", p.lower, p.upper, a.lower, a.upper, b.lower, b.upper,
-                    )).collect::<Vec<_>>().join("; ");
-                    eprintln!("inventory jump rate {change}: [{:.3e},{:.3e}] separate [{:.3e},{:.3e}] rows {}",
-                        rate.lower, rate.upper, separate.lower, separate.upper, rows);
-                }
-            }
-            Ok(rate)
-        };
-        let mut active = 0i128;
-        let mut boundaries = boundaries.into_iter().peekable();
-        while let Some((start, delta)) = boundaries.next() {
-            active += delta;
-            let Some(&(end, _)) = boundaries.peek() else { break };
-            if active == 0 || (start == 0 && end == 1) {
-                continue;
-            }
-            let change = i64::try_from(start).map_err(|_| "reference inventory overflow")?;
-            // Support-only laws are constant between endpoints. Shared FIFO
-            // atoms vary at every quantity through T_k-T_(k+1).
-            let constant_rate = if varying_tails { None } else { Some(rate_at(change, work)?) };
-            if constant_rate.is_some_and(|intensity| intensity.upper == 0.0) {
-                continue;
-            }
-            let width = end - start - if start <= 0 && end > 0 { 1 } else { 0 };
-            let width = usize::try_from(width).map_err(|_| "reference fill support exceeds work budget")?;
-            charge(work, width)?;
-            reserve_solver_items::<InventoryJump>(work, jumps.len().saturating_add(width))?;
-            for offset in (start..end).filter(|&offset| offset != 0) {
-                let change = i64::try_from(offset).map_err(|_| "reference inventory overflow")?;
-                let intensity = match constant_rate {
-                    Some(intensity) => intensity,
-                    None => rate_at(change, work)?,
-                };
-                if intensity.upper == 0.0 { continue }
-                let rate_per_second = Interval::new(intensity.lower.max(0.0), intensity.upper)?;
-                let target_lots = i64::try_from(i128::from(lots) + offset)
-                    .map_err(|_| "reference inventory overflow")?;
-                jumps.push(InventoryJump { target_lots, rate_per_second });
-            }
-        }
-        // Retain original vectors only for materialized policy rows. The
-        // streamed scalar candidates keep their existing compact representation.
-        let original_review = if constraints.is_none() {
-            reserve_solver_buffers(work, &[
-                (rows.len(), std::mem::size_of::<usize>()),
-                (outcome_count, std::mem::size_of::<InventoryReviewOutcome>()),
-                (1, std::mem::size_of::<InventoryOriginalReview>() + 2 * std::mem::size_of::<usize>()),
-            ])?;
-            work.charge(outcome_count)?;
-            let mut outcomes = Vec::with_capacity(outcome_count);
-            let mut row_ends = Vec::with_capacity(rows.len());
-            for row in rows {
-                outcomes.extend(row.outcomes.iter().cloned());
-                row_ends.push(outcomes.len());
-            }
-            Some(Arc::new(InventoryOriginalReview {
-                law: Arc::clone(law), reward_source_remaining: Some(reward_source_remaining), row_ends, outcomes,
-            }))
-        } else { None };
-        Ok(Self { lots, jumps, rate, disposal, reference_action: None, original_review })
-    }
-}
-
-/// The simplex can put at most the feasible mass on outcomes permitting the
-/// jump, and must put at least the feasible mass on outcomes requiring it.
-fn jump_probability(outcomes: &[InventoryReviewOutcome], change: i64) -> Result<Interval> {
-    let zero = Interval::point(0.0);
-    let one = Interval::point(1.0);
-    let (mut required, mut optional, mut excluded) = (zero, zero, zero);
-    for outcome in outcomes {
-        let (low, high) = outcome.signed_fill_lots;
-        let bucket = if low == change && high == change {
-            &mut required
-        } else if (low..=high).contains(&change) {
-            &mut optional
-        } else {
-            &mut excluded
-        };
-        *bucket = bucket.add(outcome.probability)?;
-    }
-    // Conditional branch probabilities were validated when mixing the rewards.
-    let lower = required.lower.max(one.sub(optional.add(excluded)?)?.lower).max(0.0);
-    let upper = required.add(optional)?.upper.min(one.sub(excluded)?.upper).min(1.0);
-    Interval::new(lower, upper)
-}
-
-impl InventoryState {
-
-    fn validate_in(&self, lattice: &[InventoryState]) -> Result<()> {
-        match &self.rate {
-            InventoryRate::Vector(value) => value.validate()?,
-            InventoryRate::ReviewedVector { value, review } => {
-                value.validate()?;
-                review.validate()?;
-            }
-            InventoryRate::Scalar { value, review } => {
-                value.validate()?;
-                review.validate()?;
-            }
-        }
-        self.disposal.validate()?;
-        if self.jumps.windows(2).any(|pair| pair[0].target_lots >= pair[1].target_lots) {
-            return Err("inventory generator targets must be sorted and unique".into());
-        }
-        for jump in &self.jumps {
-            jump.rate_per_second.validate()?;
-            if jump.rate_per_second.lower < 0.0 || jump.rate_per_second.upper <= 0.0
-                || jump.target_lots == self.lots
-                || lattice.binary_search_by_key(&jump.target_lots, |row| row.lots).is_err()
-            {
-                return Err("invalid inventory generator jump".into());
-            }
-        }
-        Ok(())
-    }
-
+    /// Total advantage of the quote's cycle over waiting under the final
+    /// published inventory values (money, over the cycle; never per second).
+    pub advantage: f64,
+    /// The quote's regenerative cycle at this inventory (#407 K5).
+    pub(crate) cycle: Option<Arc<super::kernel::ReferenceCycle>>,
 }
 
 /// A settlement window with a frozen reference jump at its latest endpoint.
@@ -1155,6 +192,12 @@ pub struct InventoryFunding {
     pub settlement_ns: u64,
     pub remaining_seconds: f64,
     pub cash_by_state: Vec<Interval>,
+    /// The settlement's cash per long lot under the point law: the point
+    /// rate times the committed Official Mark (`reward::funding_cash_point`).
+    /// None when the rate evidence is an interval: the reference is then
+    /// Unknown, never the enclosure's center.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub point_cash_per_long_lot: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1187,6 +230,12 @@ impl TerminalWealthMoments {
 pub struct InventoryTerminal {
     pub lots: i64,
     pub disposal: ValueVector,
+    /// The point law's value of the same disposal (`terminal.rs`): present
+    /// only when the exit law gives every branch a point probability and a
+    /// point value at the cut's Official Mark. The reference reads this;
+    /// without it the disposal is Unknown, never the enclosure's center.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub point: Option<ValueVector>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub wealth: Option<TerminalWealthMoments>,
 }
@@ -1200,161 +249,16 @@ pub struct InventoryBoundary {
     /// Upper bound on place, amend, cancel and reduce requests through T,
     /// derived from fixed-window request caps and the time-accounting envelope.
     pub maximum_command_attempts: u128,
-    /// Absolute permitted time-envelope excess, in each reward's economic units.
-    pub time_value_tolerance: ValueVector,
     /// Complete certified Funding schedule for this operating horizon.
     pub funding: Vec<InventoryFunding>,
-    pub model_error: ValueVector,
 }
 
 pub struct InventoryPolicy {
     states: Vec<InventoryState>,
     maximum_solver_work: usize,
-    /// Absolute value tolerance of the finite-horizon recursion.
-    time_value_tolerance: ValueVector,
     funding: Vec<InventoryFunding>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FrozenInventoryPolicy {
-    rows: Vec<FrozenInventoryRow>,
-    /// Best bid and ask ticks at the solve cut; live execution keeps each
-    /// quote's distance from its own side's touch (#485).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    touch_ticks: Option<[i64; 2]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FrozenInventoryRow {
-    lots: i64,
-    action: FrozenInventoryAction,
-    /// SMDP advantage of the action over waiting, per second.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    improvement_per_second: f64,
-    rate: ValueVector,
-    jumps: Vec<InventoryJump>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) enum FrozenInventoryAction {
-    Wait,
-    Post { side: i8, price_ticks: i64, lots: i64 },
-    /// A bid and an ask resting together (#485).
-    Pair { bid_price_ticks: i64, bid_lots: i64, ask_price_ticks: i64, ask_lots: i64 },
-}
-
-/// Rows without an SMDP advantage serialize as before #579, so existing
-/// checkpoints keep their canonical bytes.
-fn is_zero(value: &f64) -> bool {
-    *value == 0.0
-}
-
-impl FrozenInventoryPolicy {
-    pub(crate) fn actions(&self) -> impl Iterator<Item = (i64, FrozenInventoryAction)> + '_ {
-        self.rows.iter().map(|row| (row.lots, row.action))
-    }
-
-    pub(crate) fn validate(&self, lattice: &[i64]) -> Result<()> {
-        if self.rows.is_empty() || self.rows.len() != lattice.len() {
-            return Err("frozen policy does not cover the inventory lattice".into());
-        }
-        for (row, &lots) in self.rows.iter().zip(lattice) {
-            if row.lots != lots {
-                return Err("frozen policy inventory differs from the solved lattice".into());
-            }
-            row.rate.validate()?;
-            if let FrozenInventoryAction::Post { side, price_ticks, lots } = row.action
-                && (!matches!(side, -1 | 1) || price_ticks <= 0 || lots <= 0)
-            {
-                return Err("invalid frozen reference quote".into());
-            }
-            if let FrozenInventoryAction::Pair { bid_price_ticks, bid_lots, ask_price_ticks, ask_lots } = row.action
-                && (bid_price_ticks <= 0 || bid_lots <= 0 || ask_price_ticks <= bid_price_ticks || ask_lots <= 0)
-            {
-                return Err("invalid frozen two-sided reference quote".into());
-            }
-            if row.jumps.windows(2).any(|pair| pair[0].target_lots >= pair[1].target_lots) {
-                return Err("frozen policy jump targets must be sorted and unique".into());
-            }
-            for jump in &row.jumps {
-                jump.rate_per_second.validate()?;
-                if jump.rate_per_second.lower < 0.0 || jump.rate_per_second.upper <= 0.0
-                    || jump.target_lots == row.lots || lattice.binary_search(&jump.target_lots).is_err()
-                {
-                    return Err("invalid frozen policy jump".into());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Bounds the score change between two frozen policies on a common schedule.
-    pub(crate) fn perturbation(
-        &self, updated: &[InventoryState], values: &InventoryValues,
-        source_boundary: &InventoryBoundary, updated_boundary: &InventoryBoundary,
-        constraints: &OperatingConstraints, work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        work.charge(self.rows.len())?;
-        self.validate(values.lots())?;
-        if updated.len() != self.rows.len() || !source_boundary.same_schedule(updated_boundary) {
-            return Err("frozen policy perturbation requires the source lattice".into());
-        }
-        let zero = Interval::point(0.0);
-        reserve_solver_items::<Interval>(work, values.bands.len())?;
-        let mut forcing = vec![zero; values.bands.len()];
-        for (index, (source, next)) in self.rows.iter().zip(updated).enumerate() {
-            if source.lots != next.lots {
-                return Err("candidate generator differs from the frozen inventory lattice".into());
-            }
-            next.validate_in(updated)?;
-            let flow = constraints.score(&next.rate.vector()?.sub(&source.rate)?)?;
-            let size = source.jumps.len().saturating_add(next.jumps.len());
-            work.charge(size)?;
-            let mut deltas = Vec::new();
-            reserve_solver_items::<(usize, Interval)>(work, size)?;
-            deltas.try_reserve_exact(size).map_err(|error| error.to_string())?;
-            visit_jump_rate_differences(&next.jumps, &source.jumps, |lots, change| {
-                let target = values.lots.binary_search(&lots)
-                    .map_err(|_| "frozen jump leaves the source lattice")?;
-                deltas.push((target, change));
-                Ok(())
-            })?;
-            for (bound, band) in forcing.iter_mut().zip(&values.bands) {
-                work.charge(deltas.len().saturating_add(1))?;
-                let residual = deltas.iter().try_fold(flow, |residual, &(target, change)| {
-                    let difference = constraints.score(&band[target].sub(&band[index])?)?;
-                    residual.add(change.mul(difference)?)
-                })?;
-                *bound = bound.hull(residual);
-            }
-        }
-        let mut error = zero;
-        if source_boundary.terminal != updated_boundary.terminal {
-            for (old, new) in source_boundary.terminal.iter().zip(&updated_boundary.terminal) {
-                work.charge(1)?;
-                error = error.hull(constraints.score(&new.disposal.sub(&old.disposal)?)?);
-            }
-        }
-        // Include zero at each cash boundary for horizons at or after settlement.
-        for (old, new) in source_boundary.funding.iter().zip(&updated_boundary.funding) {
-            if old.cash_by_state == new.cash_by_state {
-                continue;
-            }
-            let mut cash_change = zero;
-            for (&before, &after) in old.cash_by_state.iter().zip(&new.cash_by_state) {
-                work.charge(1)?;
-                cash_change = cash_change.hull(after.sub(before)?);
-            }
-            error = error.add(cash_change)?;
-        }
-        forcing.into_iter().zip(values.nodes.windows(2)).try_fold(error, |error, (rate, time)| {
-            let duration = Interval::point(time[1]).sub(Interval::point(time[0]))?;
-            error.add(rate.mul(Interval::new(0.0, duration.upper)?)?)
-        })
-    }
+    /// The point terminal disposal of each state (`InventoryTerminal::point`).
+    terminal_points: Vec<Option<ValueVector>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1363,198 +267,31 @@ pub struct InventoryValues {
     horizon: f64,
     lots: Vec<i64>,
     nodes: Vec<f64>,
-    /// Values exactly at nodes, after any settlement at the current cut.
-    points: Vec<Vec<ValueVector>>,
-    /// Enclosures on the open intervals between adjacent nodes.
-    bands: Vec<Vec<ValueVector>>,
-}
-
-/// Range extrema reused within a single decision over one published lattice.
-pub(super) struct InventoryQuery<'a> {
-    values: &'a InventoryValues,
-    tiles: HashMap<(bool, usize, usize, usize, usize), ValueVector>,
-    tile_limit: usize,
-}
-
-impl<'a> InventoryQuery<'a> {
-    pub(super) fn new(values: &'a InventoryValues) -> Self {
-        // One entry per source cell at most. A miss beyond this limit still
-        // combines cached descendants and the remaining source cells.
-        let tile_limit = values.points.len().saturating_add(values.bands.len())
-            .saturating_mul(values.lots.len());
-        Self { values, tiles: HashMap::new(), tile_limit }
-    }
-
-    #[cfg(test)]
-    pub(super) fn evaluate(&mut self, inventory: (i64, i64), remaining: Interval) -> Result<ValueVector> {
-        let mut work = usize::MAX;
-        self.evaluate_with_work(inventory, remaining, &mut work)
-    }
-
-    pub(super) fn evaluate_with_work(
-        &mut self, inventory: (i64, i64), remaining: Interval, work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
-        let (points, bands) = self.values.time_slices(remaining)?;
-        self.evaluate_slices_with_work(inventory, points, bands, work)
-    }
-
-    fn evaluate_slices_with_work(
-        &mut self, inventory: (i64, i64), points: Range<usize>, bands: Range<usize>, work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
-        let (start, end) = self.values.covered_indices(inventory)?;
-        let lots = start..end + 1;
-        let mut result = None;
-        for (is_band, times) in [(false, points), (true, bands)] {
-            if times.len().saturating_mul(lots.len()) <= 4 {
-                charge(work, times.len().saturating_mul(lots.len()))?;
-                let source = if is_band { &self.values.bands } else { &self.values.points };
-                if let Some(value) = rectangle_hull(source, times, lots.clone())? {
-                    include_hull(&mut result, &value)?;
-                }
-                continue;
-            }
-            for time in dyadic_blocks(times) {
-                for lot in dyadic_blocks(lots.clone()) {
-                    include_hull(&mut result, &self.tile(is_band, time.clone(), lot, work)?)?;
-                }
-            }
-        }
-        result.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
-    }
-
-    /// Split the successor query at each frozen cash jump. Review cash is
-    /// paired only with the successor slices that exclude that future cash.
-    fn successor_through_funding(
-        &mut self, inventory: (i64, i64), prefix_inventory: (i64, i64), next: Interval,
-        funding: &[InventoryFunding], source: Interval, work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
-        let (first, last) = self.values.covered_indices(prefix_inventory)?;
-        let mut settled = Interval::point(0.0);
-        let mut result = None;
-        let mut upper = next.upper;
-        for cash in funding.iter().rev() {
-            work.charge(1)?;
-            let boundary = cash.remaining_seconds;
-            if cash.earliest_ns < cash.settlement_ns
-                && ((source.lower <= cash.earliest_remaining_seconds && source.upper > boundary)
-                    || (next.lower <= cash.earliest_remaining_seconds && next.upper > boundary))
-            {
-                return Err("Unknown: original review overlaps an uncertain Funding boundary".into());
-            }
-            if upper > boundary {
-                let (mut points, bands) = self.values.time_slices(Interval::new(boundary, upper)?)?;
-                // The boundary node is post-settlement. Only the open band
-                // above it includes this cash in the frozen continuation.
-                points.start += 1;
-                let mut value = self.evaluate_slices_with_work(inventory, points, bands, work)?;
-                value.profit = value.profit.add(settled)?;
-                include_hull(&mut result, &value)?;
-                upper = boundary;
-            }
-            let mut payments = cash.cash_by_state.get(first..=last)
-                .ok_or("Unknown: Funding has no cash bounds for the branch's inventory at settlement")?
-                .iter().copied();
-            work.charge(last - first + 1)?;
-            let payment = payments.next().ok_or("empty Funding inventory support")?;
-            let mut payment = payments.fold(payment, Interval::hull);
-            if source.lower <= cash.earliest_remaining_seconds {
-                // Some source cuts are already on the settled side.
-                payment = payment.hull(Interval::point(0.0));
-            }
-            settled = settled.add(payment)?;
-        }
-        let mut value = self.evaluate_with_work(inventory, Interval::new(next.lower, upper)?, work)?;
-        value.profit = value.profit.add(settled)?;
-        include_hull(&mut result, &value)?;
-        result.ok_or_else(|| "Unknown: Funding successor lacks time coverage".into())
-    }
-
-    fn tile(
-        &mut self, is_band: bool, times: Range<usize>, lots: Range<usize>, work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
-        charge(work, 1)?;
-        let key = (is_band, times.start, times.end, lots.start, lots.end);
-        if let Some(value) = self.tiles.get(&key) {
-            return Ok(value.clone());
-        }
-        let area = times.len().saturating_mul(lots.len());
-        let value = if area <= 4 {
-            charge(work, area)?;
-            let source = if is_band { &self.values.bands } else { &self.values.points };
-            rectangle_hull(source, times, lots)?.ok_or("empty inventory query tile")?
-        } else if times.len() >= lots.len() {
-            let middle = times.start + times.len() / 2;
-            let left = self.tile(is_band, times.start..middle, lots.clone(), work)?;
-            left.hull(&self.tile(is_band, middle..times.end, lots, work)?)?
-        } else {
-            let middle = lots.start + lots.len() / 2;
-            let left = self.tile(is_band, times.clone(), lots.start..middle, work)?;
-            left.hull(&self.tile(is_band, times, middle..lots.end, work)?)?
-        };
-        // Descendant tiles remain reusable even after the bounded cache fills.
-        if area > 1 && self.tiles.len() < self.tile_limit {
-            if self.tiles.len() == self.tiles.capacity() {
-                let capacity = self.tiles.len().checked_add(1)
-                    .and_then(|count| count.checked_mul(4)).ok_or("inventory cache size overflow")?;
-                reserve_solver_items::<((bool, usize, usize, usize, usize), ValueVector)>(work, capacity)?;
-                self.tiles.try_reserve(1)
-                    .map_err(|error| format!("inventory cache allocation failed: {error}"))?;
-            }
-            self.tiles.insert(key, value.clone());
-        }
-        Ok(value)
-    }
-
-}
-
-fn dyadic_blocks(mut range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
-    std::iter::from_fn(move || {
-        let length = range.len();
-        if length == 0 {
-            return None;
-        }
-        let size = 1 << range.start.trailing_zeros().min(length.ilog2());
-        let start = range.start;
-        range.start += size;
-        Some(start..range.start)
-    })
-}
-
-fn include_hull(result: &mut Option<ValueVector>, value: &ValueVector) -> Result<()> {
-    *result = Some(match result.take() {
-        Some(previous) => previous.hull(value)?,
-        None => value.clone(),
-    });
-    Ok(())
-}
-
-fn rectangle_hull(
-    source: &[Vec<ValueVector>],
-    times: Range<usize>,
-    lots: Range<usize>,
-) -> Result<Option<ValueVector>> {
-    let mut result = None;
-    for row in &source[times] {
-        for value in &row[lots.clone()] {
-            include_hull(&mut result, value)?;
-        }
-    }
-    Ok(result)
-}
-
-fn charge(work: &mut dyn SolverWork, amount: usize) -> Result<()> {
-    work.charge(amount)
+    /// Point value scores at the nodes, after any settlement there; the
+    /// node at t = 0 is the point score of the terminal disposal.
+    scores: Vec<Vec<f64>>,
+    /// Per segment between adjacent nodes, the bound on every state's value
+    /// beyond the hull of its two node scores inside it: the numerical error
+    /// of the recursion (chord, affine extension, carried from earlier
+    /// segments).
+    errors: Vec<f64>,
+    /// Per node and state, the signed part of the value that is not its
+    /// affine limit, V − (g v + b + δ_∞): the only part the exponential
+    /// sojourn law shapes (zero at the terminal node, which is exact): each
+    /// state's sojourn error is within its size (`PointValueStrip::step_error`).
+    transient: Vec<Vec<f64>>,
+    /// Per node, the Funding cash per long lot settled exactly there (zero
+    /// elsewhere): the node's scores include it, so V just below the node
+    /// (less time left: the settlement has passed) is its score less this
+    /// cash on the state's lots (`PointValueStrip::value`).
+    settlements: Vec<f64>,
+    /// The least remaining time, seconds, of a clock these values serve:
+    /// the nodes cover the live decision's reads below every clock down to
+    /// this one (`finite_horizon_values`), and no further.
+    clock_floor: f64,
 }
 
 impl InventoryBoundary {
-    pub(crate) fn same_schedule(&self, other: &Self) -> bool {
-        self.terminal.iter().map(|row| row.lots).eq(other.terminal.iter().map(|row| row.lots))
-            && self.funding.iter().map(|cash| {
-                (cash.earliest_ns, cash.settlement_ns, cash.earliest_remaining_seconds, cash.remaining_seconds)
-            }).eq(other.funding.iter().map(|cash| {
-                (cash.earliest_ns, cash.settlement_ns, cash.earliest_remaining_seconds, cash.remaining_seconds)
-            }))
-    }
 
     pub(crate) fn same_cash_boundary(&self, other: &Self) -> bool {
         self.terminal == other.terminal && self.funding == other.funding
@@ -1570,7 +307,7 @@ impl InventoryBoundary {
         work: &mut dyn SolverWork,
     ) -> Result<InventoryPolicy> {
         self.validate()?;
-        charge(work, states.len())?;
+        work.charge(states.len())?;
         if states.is_empty() || !states.iter().map(|state| state.lots).eq(lattice.clone()) {
             return Err("Unknown: generated states do not cover the live inventory lattice".into());
         }
@@ -1582,7 +319,7 @@ impl InventoryBoundary {
             }
             Ok(index)
         }).collect::<Result<Vec<_>>>()?;
-        charge(work, indices.len().saturating_mul(self.funding.len()))?;
+        work.charge(indices.len().saturating_mul(self.funding.len()))?;
         let funding = self.funding.iter().map(|settlement| {
             let cash_by_state = indices.iter().map(|&index| {
                 settlement.cash_by_state.get(index).copied()
@@ -1594,24 +331,21 @@ impl InventoryBoundary {
                 settlement_ns: settlement.settlement_ns,
                 remaining_seconds: settlement.remaining_seconds,
                 cash_by_state,
+                point_cash_per_long_lot: settlement.point_cash_per_long_lot,
             })
         }).collect::<Result<Vec<_>>>()?;
         let policy = InventoryPolicy {
             states,
             maximum_solver_work: self.maximum_solver_work,
-            time_value_tolerance: self.time_value_tolerance.clone(),
             funding,
+            terminal_points: indices.iter().map(|&index| self.terminal[index].point.clone()).collect(),
         };
         policy.validate()?;
         Ok(policy)
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        self.model_error.validate()?;
-        validate_solver_settings(
-            self.maximum_solver_work, self.poisson_tail_tolerance,
-            &self.time_value_tolerance,
-        )?;
+        validate_solver_settings(self.maximum_solver_work, self.poisson_tail_tolerance)?;
         if self.terminal.is_empty()
             || self.terminal.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
         {
@@ -1648,447 +382,75 @@ impl InventoryBoundary {
 
 impl InventoryPolicy {
     fn validate(&self) -> Result<()> {
-        self.states.iter().try_for_each(|state| state.validate_in(&self.states))
-    }
-
-    pub(crate) fn reference_quote_presence(&self) -> impl Iterator<Item = bool> + '_ {
-        self.states.iter().map(|state| state.reference_action.is_some())
-    }
-
-    pub(crate) fn frozen_reference(&self, touch_ticks: Option<[i64; 2]>, work: &mut dyn SolverWork) -> Result<FrozenInventoryPolicy> {
-        work.charge(self.states.len())?;
-        reserve_solver_items::<FrozenInventoryRow>(work, self.states.len())?;
-        let mut rows = Vec::with_capacity(self.states.len());
-        for state in &self.states {
-            work.charge(state.jumps.len())?;
-            reserve_solver_items::<InventoryJump>(work, state.jumps.len())?;
-            let action = state.reference_action.as_ref().map_or(FrozenInventoryAction::Wait, |quote| match quote.paired {
-                Some((ask_price_ticks, ask_lots)) => FrozenInventoryAction::Pair {
-                    bid_price_ticks: quote.price_ticks, bid_lots: quote.lots, ask_price_ticks, ask_lots,
-                },
-                None => FrozenInventoryAction::Post { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots },
-            });
-            let improvement_per_second = state.reference_action.as_ref()
-                .map_or(0.0, |quote| quote.improvement_per_second.midpoint());
-            rows.push(FrozenInventoryRow {
-                lots: state.lots, action, improvement_per_second, rate: state.rate.vector()?.clone(), jumps: state.jumps.clone(),
-            });
-        }
-        Ok(FrozenInventoryPolicy { rows, touch_ticks })
-    }
-
-    /// Evaluate the selected policy against its retained original review law.
-    /// Coverage is restricted to this market cut and full review steps. A
-    /// whole-horizon certificate additionally needs future-state, endpoint,
-    /// Funding and zero-time coverage from the original operator.
-    pub(crate) fn renewal_residual(
-        &self, values: &InventoryValues, source_ns: u64, operating_end_ns: u64,
-        live_inventory_lots: i64, waiting_rows: &[Option<InventoryState>],
-        verified_identity: Option<(String, String)>, work: &mut dyn SolverWork,
-    ) -> Result<InventoryRenewalResidual> {
-        let duration_ns = operating_end_ns.checked_sub(source_ns)
-            .ok_or("Unknown: original review source follows the operating end")?;
-        let remaining = Interval::point(duration_ns as f64 / 1e9);
-        let cut = Some((source_ns, operating_end_ns));
-        self.validate_residual_lattice(&self.states, values, work)?;
-        let live = values.lots.binary_search(&live_inventory_lots).ok();
-        let selected = live.and_then(|index| {
-            let state = self.states.get(index)?;
-            let waiting = waiting_rows.get(index)?.as_ref()?;
-            Arc::ptr_eq(&state.original_review.as_ref()?.law, &waiting.original_review.as_ref()?.law)
-                .then_some((state.reference_action.as_ref()?, waiting))
-        });
-        let evaluated = self.evaluate_renewal_residual(
-            &self.states, values, remaining, cut, selected.map(|(quote, _)| quote.inventory_lots), work,
-        )?;
-        let (policy_sha256, provisional_inventory_values_sha256) = match verified_identity {
-            Some(identity) => identity,
-            None => {
-                let policy_sha256 = self.original_review_policy_sha256(values.horizon, work)?;
-                values.admit_fingerprint(work)?;
-                (policy_sha256, crate::joint::controller::fingerprint(values)?)
-            }
-        };
-        let live_post_advantage = selected.and_then(|(quote, waiting)| {
-            let selected_value = evaluated.live_original_value.as_ref()?;
-            let alternative = self.evaluate_renewal_residual(
-                std::slice::from_ref(waiting), values, remaining, cut, Some(waiting.lots), work,
-            ).ok()?;
-            let waiting_value = alternative.live_original_value?;
-            Some(InventoryOriginalPostAdvantage {
-                inventory_lots: waiting.lots,
-                side: quote.side,
-                price_ticks: quote.price_ticks,
-                quote_lots: quote.lots,
-                original_review_advantage_per_second: review_value_per_second(
-                    &selected_value.sub(&waiting_value).ok()?, alternative.expected_review_seconds,
-                ).ok()?,
-            })
-        });
-        Ok(InventoryRenewalResidual {
-            policy_sha256, provisional_inventory_values_sha256, remaining_seconds: remaining,
-            review_end_ns: evaluated.review_end_ns,
-            terminal_deadline_probability: evaluated.terminal_deadline_probability,
-            inventory_lots: (*values.lots.first().ok_or("empty residual inventory lattice")?,
-                *values.lots.last().ok_or("empty residual inventory lattice")?),
-            expected_review_seconds: evaluated.expected_review_seconds,
-            residual: evaluated.residual,
-            residual_per_second: evaluated.residual_per_second,
-            live_post_advantage,
-        })
-    }
-
-    fn validate_residual_lattice(
-        &self, states: &[InventoryState], values: &InventoryValues, work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        work.charge(states.len())?;
-        if states.iter().map(|state| state.lots).eq(values.lots.iter().copied()) {
-            Ok(())
-        } else {
-            Err("Unknown: original review residual lacks inventory coverage".into())
-        }
-    }
-
-    fn evaluate_renewal_residual(
-        &self, states: &[InventoryState], values: &InventoryValues, remaining: Interval, at_cut: Option<(u64, u64)>,
-        live_inventory_lots: Option<i64>,
-        work: &mut dyn SolverWork,
-    ) -> Result<InventoryResidualEvaluation> {
-        remaining.validate()?;
-        work.charge(states.len())?;
-        if remaining.lower <= 0.0 || remaining.upper > values.horizon {
-            return Err("Unknown: original review residual lacks time coverage".into());
-        }
-        let mut query = InventoryQuery::new(values);
-        let mut scratch = MixtureScratch::default();
-        let mut residual = None;
-        let mut residual_per_second = None;
-        let mut live_original_value = None;
-        let mut expected_review_seconds: Option<Interval> = None;
-        let mut review_end_ns = None;
-        let mut terminal_deadline_probability: Option<Interval> = None;
-        let funding_search_cost = (usize::BITS - self.funding.len().leading_zeros()) as usize;
-        work.charge(funding_search_cost)?;
-        let after_last_atom = self.funding.partition_point(|cash| match at_cut {
-            Some((source_ns, _)) => cash.settlement_ns > source_ns,
-            None => cash.remaining_seconds < remaining.upper,
-        });
-        let future_funding = &self.funding[..after_last_atom];
-        for state in states {
-            work.reserve(0)?;
-            let review = state.original_review.as_ref()
-                .ok_or("Unknown: selected policy lacks its original review rewards")?;
-            if review.reward_source_remaining.is_some_and(|covered| {
-                covered.lower > remaining.lower || covered.upper < remaining.upper
-            }) {
-                return Err("Unknown: original review successor obligations do not cover the source-time region".into());
-            }
-            let law = &review.law;
-            let terminal_deadline = law.review_end_ns == law.operating_end_ns;
-            if let Some((source_ns, operating_end_ns)) = at_cut {
-                if law.source_ns != source_ns || law.operating_end_ns != operating_end_ns
-                    || law.deadline_seconds.lower != law.deadline_seconds.upper
-                {
-                    return Err("Unknown: original review rewards and unresolved path values belong to a different operating cut".into());
-                }
-            } else if !law.covers_source_remaining(remaining) {
-                return Err("Unknown: original review clock does not cover the residual source-time region".into());
-            }
-            if review_end_ns.replace(law.review_end_ns).is_some_and(|prior| prior != law.review_end_ns) {
-                return Err("Unknown: selected policy does not share one original review deadline".into());
-            }
-            if review.row_ends.len() != law.probabilities.len()
-                || law.timing.len() != law.probabilities.len()
-                || review.row_ends.last().copied() != Some(review.outcomes.len())
-            {
-                return Err("selected policy original review rows disagree".into());
-            }
-            work.charge(review.row_ends.len())?;
-            let (_, maximum_outcomes) = review.row_ends.iter().try_fold((0usize, 0usize), |(start, maximum), &end| {
-                let count = end.checked_sub(start).filter(|_| end <= review.outcomes.len())
-                    .ok_or("selected policy original review rows are unordered")?;
-                Ok::<_, String>((end, maximum.max(count)))
-            })?;
-            let capacity = maximum_outcomes.max(law.probabilities.len());
-            reserve_solver_buffers(work, &[
-                (capacity, std::mem::size_of::<(Interval, ValueVector)>()),
-                (law.probabilities.len(), std::mem::size_of::<(Interval, ValueVector)>()),
-                (capacity.saturating_mul(2),
-                    std::mem::size_of::<(Interval, f64)>() + std::mem::size_of::<f64>()
-                        + std::mem::size_of::<(Interval, Interval)>()),
-            ])?;
-            let columns = 3 + super::reward::RESOURCE_COUNT;
-            let mut start = 0;
-            let counts = review.row_ends.iter().map(|&end| {
-                let count = end - start;
-                start = end;
-                count
-            }).chain(std::iter::once(law.probabilities.len()));
-            for count in counts {
-                let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
-                work.charge(count.checked_mul(2 * levels as usize + 10)
-                    .and_then(|units| units.checked_mul(columns + 1))
-                    .ok_or("original review residual work overflow")?)?;
-            }
-            let duration = scratch.interval(law.probabilities.iter().copied()
-                .zip(law.timing.iter().map(|row| row.expected_seconds)))?;
-            if duration.lower <= 0.0 {
-                return Err("Unknown: original review residual needs separate zero-time fact accounting".into());
-            }
-            let current = query.evaluate_with_work((state.lots, state.lots), remaining, work)?;
-            let mut public_values = Vec::with_capacity(law.probabilities.len());
-            let mut conditional_values = Vec::with_capacity(maximum_outcomes);
-            let mut start = 0;
-            let mut terminal_probability = Interval::point(0.0);
-            for ((&probability, &timing), &end) in law.probabilities.iter()
-                .zip(&law.timing).zip(&review.row_ends)
-            {
-                let outcomes = &review.outcomes[start..end];
-                start = end;
-                if probability.upper == 0.0 { continue }
-                if timing.at_deadline && terminal_deadline {
-                    terminal_probability = probability;
-                } else if timing.at_deadline && law.deadline_seconds.lower == law.deadline_seconds.upper
-                    && remaining.lower == law.deadline_seconds.upper
-                {
-                    // The fixed horizon reaches T only at the lower
-                    // endpoint of the source-time region.
-                    terminal_probability = probability.hull(Interval::point(0.0));
-                }
-                let next = if at_cut.is_some() {
-                    law.successor_remaining(timing)?
-                } else {
-                    law.regional_successor_remaining(timing, remaining)?
-                };
-                work.charge(funding_search_cost)?;
-                let first_atom = future_funding.partition_point(|cash| cash.earliest_remaining_seconds < next.lower);
-                let funding = &future_funding[first_atom..];
-                conditional_values.clear();
-                for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
-                    work.charge(1)?;
-                    let value = if let Some(path) = &outcome.path_value {
-                        // This branch already contains its complete remaining
-                        // path value, including unresolved execution obligations.
-                        path.evaluate(remaining)?
-                    } else {
-                        let inventory = (
-                            state.lots.checked_add(outcome.signed_fill_lots.0)
-                                .ok_or("original review inventory overflow")?,
-                            state.lots.checked_add(outcome.signed_fill_lots.1)
-                                .ok_or("original review inventory overflow")?,
-                        );
-                        let successor = if funding.is_empty() {
-                            query.evaluate_with_work(inventory, next, work)?
-                        } else {
-                            let (low, high) = outcome.signed_fill_prefix_lots
-                                .ok_or("Unknown: original review needs inventory-at-Funding evidence")?;
-                            if low > outcome.signed_fill_lots.0.min(0) || high < outcome.signed_fill_lots.1.max(0) {
-                                return Err("invalid original review fill prefix support".into());
-                            }
-                            let prefix_inventory = (
-                                state.lots.checked_add(low).ok_or("Funding prefix inventory overflow")?,
-                                state.lots.checked_add(high).ok_or("Funding prefix inventory overflow")?,
-                            );
-                            query.successor_through_funding(
-                                inventory, prefix_inventory, next, funding, remaining, work,
-                            )?
-                        };
-                        outcome.value_at_review()?.add(&successor)?
-                    };
-                    conditional_values.push((outcome.probability, value));
-                }
-                let value = ValueVector::conditional_mixture_with(
-                    conditional_values.iter().map(|(probability, value)| (*probability, value)), &mut scratch,
-                )?;
-                public_values.push((probability, value));
-            }
-            let value = ValueVector::conditional_mixture_with(
-                public_values.iter().map(|(probability, value)| (*probability, value)), &mut scratch,
-            )?;
-            // The provisional values are enclosures: the one-step image only
-            // needs them widened by how far it leaves them. Subtracting the
-            // two enclosures would count their common widths twice and feed
-            // them back into the next solve's values.
-            let delta = value.escape(&current)?;
-            if delta.profit.width() > 1e3 {
-                static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                    let widest = public_values.iter().map(|(p, v)| (p.upper, v.profit.width(), v.profit))
-                        .fold((0.0, 0.0, Interval::point(0.0)), |best, item| if item.1 > best.1 { item } else { best });
-                    eprintln!("renewal residual at {}: current profit {:?} original profit {:?} duration {:?} widest row p<={:.3e} profit {:?}",
-                        state.lots, current.profit, value.profit, duration, widest.0, widest.2);
-                }
-            }
-            let rate = review_value_per_second(&delta, duration)?;
-            if live_inventory_lots == Some(state.lots) {
-                live_original_value = Some(value);
-            }
-            include_hull(&mut residual, &delta)?;
-            include_hull(&mut residual_per_second, &rate)?;
-            expected_review_seconds = Some(expected_review_seconds.map_or(duration, |prior| prior.hull(duration)));
-            terminal_deadline_probability = Some(terminal_deadline_probability
-                .map_or(terminal_probability, |prior| prior.hull(terminal_probability)));
-        }
-        Ok(InventoryResidualEvaluation {
-            review_end_ns: review_end_ns.ok_or("empty original review deadline")?,
-            terminal_deadline_probability: terminal_deadline_probability.ok_or("empty original review residual")?,
-            expected_review_seconds: expected_review_seconds.ok_or("empty original review residual")?,
-            residual: residual.ok_or("empty original review residual")?,
-            residual_per_second: residual_per_second.ok_or("empty original review residual")?,
-            live_original_value,
-        })
-    }
-
-    pub(crate) fn original_review_policy_sha256(
-        &self, horizon: f64, work: &mut dyn SolverWork,
-    ) -> Result<String> {
-        work.charge(self.funding.len())?;
-        Self::original_review_rows_sha256(
-            &self.states, &("original-review-policy-v8", &self.funding, horizon), work,
-        )
-    }
-
-    fn original_review_rows_sha256(
-        states: &[InventoryState], identity: &impl Serialize, work: &mut dyn SolverWork,
-    ) -> Result<String> {
-        work.charge(states.len())?;
-        reserve_solver_items::<(i64, Option<(i8, i64, i64)>, &ValueVector, &Option<Arc<InventoryOriginalReview>>)>(work, states.len())?;
-        work.reserve(1 << 16)?;
-        for state in states {
-            let review = state.original_review.as_ref()
-                .ok_or("selected policy lost its original review identity")?;
-            work.charge(review.law.probabilities.len().checked_mul(2)
-                .and_then(|units| units.checked_add(review.outcomes.len()))
-                .ok_or("original review identity work overflow")?)?;
-        }
-        let geometry = states.iter().map(|state| (
-            state.lots,
-            state.reference_action.as_ref().map(|quote| (quote.side, quote.price_ticks, quote.lots)),
-            &state.disposal,
-            &state.original_review,
-        )).collect::<Vec<_>>();
-        crate::joint::controller::fingerprint(&(identity, geometry))
-    }
-
-}
-
-impl InventoryValues {
-    /// Bounds the score change from replacing a published inventory proxy over
-    /// the common horizon. Both grids include Funding point values separately
-    /// from their open time bands.
-    pub fn replacement_score_range(
-        &self, replacement: &Self, constraints: &OperatingConstraints, work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        let horizon = self.horizon.min(replacement.horizon);
-        work.charge(self.lots.len())?;
-        if self.lots != replacement.lots || horizon <= 0.0 {
-            return Err("inventory replacement lacks a common lattice and horizon".into());
-        }
-        // A stopped branch with no inventory continuation has zero change.
-        let mut change = Interval::point(0.0);
-        let mut include = |before: &[ValueVector], after: &[ValueVector]| -> Result<()> {
-            work.charge(self.lots.len())?;
-            if before.len() != self.lots.len() || after.len() != self.lots.len() {
-                return Err("inventory replacement slice has the wrong width".into());
-            }
-            for (prior, next) in before.iter().zip(after) {
-                change = change.hull(constraints.score(&next.sub(prior)?)?);
-            }
-            Ok(())
-        };
-        let (mut original_index, mut updated_index) = (0, 0);
-        let mut time = 0.0;
-        loop {
-            let point = |values: &Self, index: usize| {
-                if values.nodes[index] == time { index } else { index - 1 }
-            };
-            let original_point = point(self, original_index);
-            let updated_point = point(replacement, updated_index);
-            let original_slice = if self.nodes[original_index] == time {
-                &self.points[original_point]
-            } else {
-                &self.bands[original_point]
-            };
-            let updated_slice = if replacement.nodes[updated_index] == time {
-                &replacement.points[updated_point]
-            } else {
-                &replacement.bands[updated_point]
-            };
-            include(original_slice, updated_slice)?;
-            if time == horizon {
-                break;
-            }
-            let original_band = if self.nodes[original_index] == time { original_index } else { original_point };
-            let updated_band = if replacement.nodes[updated_index] == time { updated_index } else { updated_point };
-            include(&self.bands[original_band], &replacement.bands[updated_band])?;
-            let original_end = self.nodes[original_band + 1];
-            let updated_end = replacement.nodes[updated_band + 1];
-            time = original_end.min(updated_end).min(horizon);
-            original_index = original_band + 1;
-            updated_index = updated_band + 1;
-        }
-        Ok(change)
-    }
-
-    /// Admit traversal and the streaming hash buffer before serializing values.
-    pub(crate) fn admit_fingerprint(&self, work: &mut dyn SolverWork) -> Result<()> {
-        let cells = self.points.iter().chain(&self.bands).try_fold(0usize, |count, row| {
-            count.checked_add(row.len()).ok_or("inventory value identity work overflow")
-        })?;
-        work.charge(cells.checked_add(self.nodes.len())
-            .and_then(|units| units.checked_add(self.lots.len()))
-            .ok_or("inventory value identity work overflow")?)?;
-        work.reserve(1 << 16)
-    }
-
-    pub(super) fn require_reference_envelope(&self, reference: &ValueVector) -> Result<()> {
-        let contains = |outer: Interval, inner: Interval| {
-            outer.lower <= inner.lower && outer.upper >= inner.upper
-        };
-        for value in self.points.iter().chain(&self.bands).flatten() {
-            if reference.resources.len() != value.resources.len() {
-                return Err("Unknown: inventory value outside resting-order residual evidence: resource count".into());
-            }
-            let components = [
-                ("profit", reference.profit, value.profit),
-                ("maker_notional", reference.maker_notional, value.maker_notional),
-                ("running_risk", reference.running_risk, value.running_risk),
-                ("requests", reference.resources[0], value.resources[0]),
-                ("capital_seconds", reference.resources[1], value.resources[1]),
-            ];
-            if let Some((name, outer, inner)) = components.into_iter().find(|&(_, outer, inner)| !contains(outer, inner)) {
-                return Err(format!(
-                    "Unknown: inventory value outside resting-order residual evidence: {name} [{:e}, {:e}] not in [{:e}, {:e}]",
-                    inner.lower, inner.upper, outer.lower, outer.upper,
-                ));
-            }
+        if self.states.is_empty() || self.states.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
+            || self.states.iter().any(|state| !(state.wait.0.is_finite() && state.wait.1.is_finite() && state.wait.1 > 0.0))
+        {
+            return Err("invalid reference inventory states".into());
         }
         Ok(())
     }
 
+    /// The published reference quote of each inventory, in lattice order.
+    pub fn reference_quotes(&self) -> impl Iterator<Item = Option<&ReferenceQuote>> + '_ {
+        self.states.iter().map(|state| state.reference_action.as_ref())
+    }
+
+    /// The geometry of the published policy, in lattice order (None: Wait).
+    pub fn geometry(&self) -> Vec<Option<QuoteGeometry>> {
+        self.reference_quotes().map(|quote| quote.map(|quote| QuoteGeometry {
+            side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots,
+        })).collect()
+    }
+}
+
+impl InventoryValues {
     pub fn lots(&self) -> &[i64] {
         &self.lots
     }
 
-    pub(super) fn validate(&self, boundary: &InventoryBoundary, horizon: f64) -> Result<()> {
-        if self.horizon != horizon || self.nodes.first() != Some(&0.0) || self.nodes.last() != Some(&horizon)
+    /// Whether these values serve a clock with `remaining_seconds` left.
+    pub fn serves(&self, remaining_seconds: f64) -> bool {
+        remaining_seconds >= self.clock_floor && self.nodes.last().is_some_and(|&last| remaining_seconds <= last)
+    }
+
+    /// The published values hold the nodes from below the live decision's
+    /// read window to the publication clock (`finite_horizon_values`): every
+    /// node lies in [0, horizon], every Funding settlement inside that range
+    /// is a node with its own cash, and where the range reaches t = 0 its
+    /// first node is the point terminal disposal.
+    pub(super) fn validate(&self, boundary: &InventoryBoundary, horizon: f64, constraints: &OperatingConstraints) -> Result<()> {
+        let width = self.lots.len();
+        let (Some(&first), Some(&last)) = (self.nodes.first(), self.nodes.last()) else {
+            return Err("invalid published inventory values".into());
+        };
+        if self.horizon != horizon || first < 0.0 || last > horizon
+            || !(first <= self.clock_floor && self.clock_floor <= last)
             || self.nodes.iter().any(|time| !time.is_finite())
             || self.nodes.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.points.len() != self.nodes.len() || self.bands.len() + 1 != self.nodes.len()
+            || self.scores.len() != self.nodes.len() || self.errors.len() + 1 != self.nodes.len()
+            || self.transient.len() != self.nodes.len()
+            || self.settlements.len() != self.nodes.len()
+            || self.scores.iter().chain(&self.transient).any(|node| node.len() != width || node.iter().any(|value| !value.is_finite()))
+            || self.errors.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
-            || boundary.funding.iter().any(|cash| self.nodes.binary_search_by(|time| time.total_cmp(&cash.remaining_seconds)).is_err())
         { return Err("invalid published inventory values".into()); }
-        for band in self.points.iter().chain(&self.bands) {
-            if band.len() != self.lots.len() { return Err("invalid inventory band width".into()); }
-            for value in band { value.validate()?; }
+        // Settlements inside the range are nodes carrying their cash.
+        for cash in boundary.funding.iter().filter(|cash| first < cash.remaining_seconds && cash.remaining_seconds <= last) {
+            let node = self.nodes.binary_search_by(|time| time.total_cmp(&cash.remaining_seconds))
+                .map_err(|_| "published inventory values lack a Funding settlement node")?;
+            if self.settlements[node] == 0.0 && cash.point_cash_per_long_lot.is_some_and(|cash| cash != 0.0) {
+                return Err("published inventory values lack a Funding settlement's cash".into());
+            }
         }
-        let error = boundary.model_error.hull(&ValueVector::zero())?;
-        for (&lots, point) in self.lots.iter().zip(&self.points[0]) {
-            let index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
-                .map_err(|_| "published inventory exceeds authorized terminal disposal domain")?;
-            if *point != with_model_error(&boundary.terminal[index].disposal, &error)? {
-                return Err("published inventory changes authorized terminal disposal".into());
+        if first == 0.0 {
+            for (&lots, &score) in self.lots.iter().zip(&self.scores[0]) {
+                let index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
+                    .map_err(|_| "published inventory exceeds authorized terminal disposal domain")?;
+                // The node at t = 0 is the point law's terminal disposal.
+                if boundary.terminal[index].point.as_ref().and_then(|point| point_score(constraints, point)) != Some(score) {
+                    return Err("published inventory changes the point terminal disposal".into());
+                }
             }
         }
         Ok(())
@@ -2107,141 +469,31 @@ impl InventoryValues {
         self.covered_indices((*lattice.start(), *lattice.end())).map(|_| ())
     }
 
-    /// Inventory-only jump of one reference value at one clock. A transition
-    /// that keeps the same inventory reuses the very same enclosed operand.
-    pub fn same_time_difference(&self, origin: i64, target: i64, remaining_seconds: f64) -> Result<ValueVector> {
+    /// V(target) − V(origin) at one clock as a score, enclosing that
+    /// difference over the published node scores and segment errors that
+    /// cover the clock (a diagnostic read; the live decision reads
+    /// `point_strip`).
+    pub fn same_time_difference(&self, origin: i64, target: i64, remaining_seconds: f64) -> Result<Interval> {
         let (origin, _) = self.covered_indices((origin, origin))?;
         let (target, _) = self.covered_indices((target, target))?;
-        let (points, bands) = self.time_slices(Interval::point(remaining_seconds))?;
-        if origin == target {
-            return Ok(ValueVector::zero());
-        }
-        let mut delta = None;
-        for slice in self.points[points].iter().chain(&self.bands[bands]) {
-            include_hull(&mut delta, &slice[target].sub(&slice[origin])?)?;
-        }
-        delta.ok_or_else(|| "Unknown: same-time inventory jump lacks value coverage".into())
-    }
-
-    pub(super) fn time_slices(&self, remaining: Interval) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-        remaining.validate()?;
-        if remaining.lower < 0.0 || remaining.upper > self.horizon {
+        if !(0.0 <= remaining_seconds && remaining_seconds <= self.horizon) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
-        let first = self.nodes.partition_point(|&time| time < remaining.lower);
-        let last = self.nodes.partition_point(|&time| time <= remaining.upper);
-        let first_band = self.nodes.partition_point(|&time| time <= remaining.lower).saturating_sub(1);
-        let last_band = self.nodes.partition_point(|&time| time < remaining.upper).min(self.bands.len());
-        Ok((first..last, first_band..last_band))
-    }
-
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn jump_probability_matches_indicator_mixture() -> Result<()> {
-        let outcomes = [((1, 1), (0.125, 0.5)), ((1, 2), (0.125, 0.5)), ((0, 0), (0.25, 0.5))]
-            .into_iter().map(|(signed_fill_lots, (lower, upper))| {
-                Ok(InventoryReviewOutcome {
-                    signed_fill_lots,
-                    signed_fill_prefix_lots: None,
-                    probability: Interval::new(lower, upper)?,
-                    reward: ValueVector::zero(),
-                    order_residual: None,
-                    path_score: None, path_value: None, risk_per_lot: None, point_probability: None,
-                    point_branches: None,
-                })
-            }).collect::<Result<Vec<_>>>()?;
-        for change in -1..=3 {
-            let expected = MixtureScratch::default().interval(outcomes.iter().map(|outcome| {
-                let (low, high) = outcome.signed_fill_lots;
-                let indicator = Interval {
-                    lower: u8::from(low == change && high == change).into(),
-                    upper: u8::from((low..=high).contains(&change)).into(),
-                };
-                (outcome.probability, indicator)
-            }))?;
-            let actual = jump_probability(&outcomes, change)?;
-            assert!((actual.lower - expected.lower).abs() <= 1e-14);
-            assert!((actual.upper - expected.upper).abs() <= 1e-14);
+        if origin == target {
+            return Ok(Interval::point(0.0));
         }
-        let one = jump_probability(&outcomes, 1)?;
-        assert!(one.contains(0.125) && one.contains(0.75));
-        Ok(())
-    }
-
-    fn profit(value: f64) -> ValueVector {
-        ValueVector { profit: Interval::point(value), ..ValueVector::zero() }
-    }
-
-    #[test]
-    fn tiled_queries_match_scan_across_unaligned_ranges() -> Result<()> {
-        let rows = |count| (0..count).map(|time| {
-            (0..9).map(|lot| profit(f64::from((time * 11 - lot * 7) % 13))).collect()
-        }).collect();
-        let values = InventoryValues {
-            horizon: 8.0,
-            lots: (-4..=4).collect(),
-            nodes: (0..=8).map(f64::from).collect(),
-            points: rows(9),
-            bands: rows(8),
-        };
-        let mut query = InventoryQuery::new(&values);
-        for first in 0..=8 {
-            for last in first..=8 {
-                for start in [0.0, 0.5, 2.0, 3.5, 8.0] {
-                    for end in [0.0, 1.0, 4.5, 7.0, 8.0] {
-                        if end < start { continue; }
-                        let time = Interval::new(start, end)?;
-                        let (points, bands) = values.time_slices(time)?;
-                        let lots = first..last + 1;
-                        let point = rectangle_hull(&values.points, points, lots.clone())?;
-                        let band = rectangle_hull(&values.bands, bands, lots)?;
-                        let expected = match (point, band) {
-                            (Some(point), Some(band)) => point.hull(&band)?,
-                            (Some(value), None) | (None, Some(value)) => value,
-                            (None, None) => return Err("test query lacks time coverage".into()),
-                        };
-                        assert_eq!(query.evaluate((first as i64 - 4, last as i64 - 4), time)?, expected);
-                    }
-                }
-            }
+        let difference = |node: usize| self.scores[node][target] - self.scores[node][origin];
+        let at = self.nodes.partition_point(|&time| time < remaining_seconds);
+        if self.nodes.get(at) == Some(&remaining_seconds) {
+            return Ok(Interval::point(difference(at)));
         }
-        assert!(!query.tiles.is_empty());
-        assert!(query.tiles.len() <= query.tile_limit);
-        Ok(())
+        let segment = at.checked_sub(1).filter(|&segment| segment < self.errors.len())
+            .ok_or("Unknown: same-time inventory jump lacks value coverage")?;
+        let (left, right) = (difference(segment), difference(segment + 1));
+        let error = 2.0 * self.errors[segment];
+        Interval::new(left.min(right) - error, left.max(right) + error)
     }
-}
 
-/// A value enclosure widened by model error. Notional, running risk and
-/// resources are nonnegative by definition, so the symmetric error cannot
-/// take their enclosures below zero.
-fn with_model_error(value: &ValueVector, error: &ValueVector) -> Result<ValueVector> {
-    let mut value = value.add(error)?;
-    let floor = Interval::point(0.0);
-    value.maker_notional = value.maker_notional.max(floor);
-    value.running_risk = value.running_risk.max(floor);
-    for resource in &mut value.resources {
-        *resource = resource.max(floor);
-    }
-    Ok(value)
-}
-
-/// Point estimate of an enclosure: the center of a numerical or sampling
-/// interval. Its width is reported separately, not used as a value.
-fn point_of(value: Interval) -> f64 {
-    value.midpoint()
-}
-
-thread_local! {
-    /// Set while the SMDP scan streams candidates: a candidate then keeps
-    /// only its review law, outcomes and fill tails for its point law. The
-    /// interval flow and jump-rate mixtures are built only when a selected
-    /// action is materialized.
-    static POINT_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl InventoryValues {
@@ -2250,9 +502,16 @@ impl InventoryValues {
     /// decision (#407 K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. The
     /// finite-horizon publication adds a Funding node's cash before
     /// publishing that node, so the band above it already carries it.
+    ///
+    /// The strip also carries the error of reading V in this window (#407
+    /// K6): for each inventory, the published bound on V's distance from the
+    /// chord of each segment (the width of the band beyond its two points),
+    /// plus the distance of the window's nodes from the one chord across the
+    /// window. V is within that sum of an affine function of time over the
+    /// window, so reading it at the mean of a random time in the window
+    /// differs from its expectation over that time by at most twice the sum.
     pub(crate) fn point_strip(
-        &self, lots: std::ops::RangeInclusive<i64>, earliest: f64, latest: f64,
-        constraints: &OperatingConstraints, work: &mut dyn SolverWork,
+        &self, lots: std::ops::RangeInclusive<i64>, earliest: f64, latest: f64, work: &mut dyn SolverWork,
     ) -> Result<PointValueStrip> {
         if !(earliest.is_finite() && latest.is_finite() && 0.0 <= earliest && earliest <= latest && latest <= self.horizon) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
@@ -2262,32 +521,85 @@ impl InventoryValues {
         let last = self.nodes.partition_point(|&time| time < latest).min(self.nodes.len() - 1);
         let width = end - start + 1;
         let count = (last - first + 1).saturating_mul(width);
-        work.charge(count)?;
+        work.charge(count.saturating_mul(2))?;
         reserve_solver_items::<f64>(work, count)?;
         let mut scores = Vec::with_capacity(count);
         for node in first..=last {
-            for state in start..=end {
-                scores.push(constraints.score(&self.points[node][state])?.midpoint());
-            }
+            scores.extend_from_slice(&self.scores[node][start..=end]);
+        }
+        // Per state: the band's reach beyond its two points over the window
+        // (the numerical bound between nodes, no structure across states).
+        let segment = self.errors[first..last].iter().copied().fold(0.0, f64::max);
+        let segments = vec![segment; width];
+        // Per adjacent pair (n, n + 1): the bound D_n on the error of the
+        // difference V(n + 1) − V(n) read at the mean of a random time in
+        // the window (`PointValueStrip::step_error`).
+        let mut steps = Vec::with_capacity(width.saturating_sub(1));
+        for pair in 0..width.saturating_sub(1) {
+            let difference = |node: usize| scores[(node - first) * width + pair + 1] - scores[(node - first) * width + pair];
+            let chord = (first + 1..last).map(|node| {
+                let share = (self.nodes[node] - self.nodes[first]) / (self.nodes[last] - self.nodes[first]);
+                (difference(node) - difference(first) - share * (difference(last) - difference(first))).abs()
+            }).fold(0.0, f64::max);
+            // Each state's own sojourn bound |T|: the two states of a pair
+            // may hold different actions (a Wait and a quote), whose
+            // durations the exponential law misstates differently, so
+            // nothing is assumed to cancel between them.
+            let sojourn = self.transient[first..=last].iter()
+                .map(|node| node[start + pair + 1].abs() + node[start + pair].abs()).fold(0.0, f64::max);
+            steps.push(2.0 * (segments[pair] + segments[pair + 1] + chord) + sojourn);
+        }
+        if steps.iter().any(|step| !step.is_finite()) {
+            return Err("Unknown: inventory value error is not finite".into());
         }
         Ok(PointValueStrip {
             first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
+            settlements: self.settlements[first..=last].to_vec(), steps,
         })
     }
 }
 
 /// Point value scores of a window of inventories at the nodes that cover a
-/// window of remaining times (`InventoryValues::point_strip`). Inside a band
-/// the values are affine in t, so linear interpolation between its two ends
-/// is exact.
+/// window of remaining times (`InventoryValues::point_strip`), read
+/// linearly between adjacent nodes, with the error of such a read.
 pub(crate) struct PointValueStrip {
     first_lots: i64,
     width: usize,
     nodes: Vec<f64>,
     scores: Vec<f64>,
+    /// Funding cash per long lot settled at each node (`InventoryValues::settlements`).
+    settlements: Vec<f64>,
+    /// Per adjacent pair of states of the strip, the bound on the error of
+    /// their value difference (`step_error`).
+    steps: Vec<f64>,
 }
 
 impl PointValueStrip {
+    /// D: the bound on the error of a difference V(n + 1, t) − V(n, t) for
+    /// any adjacent pair of the inventories `lots` (clipped to the strip),
+    /// read at the mean of a random time in the window (#407 K6/K7). The
+    /// published V is V + e, e = (sojourn error) + (numerical error), each
+    /// state's sojourn error within its sojourn-shaped part |T(n)|
+    /// (`InventoryValues::transient`, the bound of each state on its own),
+    /// so
+    ///   |e(n + 1) − e(n)| ≤ |T(n + 1)| + |T(n)| + |e_num(n + 1)| + |e_num(n)|.
+    /// Neither part is assumed to cancel between the two states: they may
+    /// hold different actions, a Wait and a quote, whose sojourn laws the
+    /// exponential law misstates differently, and the numerical errors (the
+    /// band's reach beyond its points) have no structure across states.
+    /// The joint duration kernel of K3 replaces the sojourn part with the
+    /// exact law. Reading the difference at
+    /// the mean of a random time instead of its expectation adds the
+    /// distance of the difference from its chord over the window; each time
+    /// term counts twice (the expectation over the time and the read at its
+    /// mean).
+    pub(crate) fn step_error(&self, lots: std::ops::RangeInclusive<i64>) -> f64 {
+        let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
+        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
+        // Pairs (n, n + 1) with both inside [first, last].
+        self.steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max)
+    }
+
     pub(crate) fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
         let state = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
             .filter(|&state| state < self.width)
@@ -2303,272 +615,251 @@ impl PointValueStrip {
         }
         let (left_time, right_time) = (self.nodes[node - 1], self.nodes[node]);
         let left = score(node - 1);
-        Ok(left + (remaining - left_time) / (right_time - left_time) * (score(node) - left))
+        // Below a settlement node the settlement has passed: the node's
+        // left limit, its score less the cash on this state's lots.
+        let right = score(node) - self.settlements[node] * lots as f64;
+        Ok(left + (remaining - left_time) / (right_time - left_time) * (right - left))
     }
 }
 
-impl InventoryState {
-    /// The point review law of this action (#407 D): the expected review
-    /// reward, the expected review duration and the successor law, from the
-    /// same public rows, fill tails and fill rewards the interval valuation
-    /// used. `index` maps a lot coordinate to its lattice state.
-    pub(crate) fn point_review_law(
-        &self, constraints: &OperatingConstraints, index: &dyn Fn(i64) -> Option<usize>,
-    ) -> Result<super::smdp::ReviewLaw> {
-        let origin = index(self.lots).ok_or("SMDP state outside the lattice")?;
-        let mut successors: BTreeMap<usize, f64> = BTreeMap::new();
-        let mut add = |lots: i64, probability: f64| -> Result<()> {
-            let target = index(lots).ok_or("Unknown: SMDP successor outside the inventory lattice")?;
-            *successors.entry(target).or_insert(0.0) += probability;
-            Ok(())
-        };
-        let Some(review) = self.rate.review() else {
-            // A flow-only state (no retained review law): one unit of time
-            // under the uniformized jump rates.
-            let flow = point_of(self.rate.score(constraints)?);
-            let rates: Vec<(i64, f64)> = self.jumps.iter()
-                .map(|jump| (jump.target_lots, point_of(jump.rate_per_second).max(0.0))).collect();
-            let total: f64 = rates.iter().map(|(_, rate)| rate).sum();
-            let seconds = if total > 0.0 { 1.0 / total } else { 1.0 };
-            for (lots, rate) in rates {
-                if rate > 0.0 { add(lots, rate * seconds)?; }
-            }
-            if total == 0.0 { add(self.lots, 1.0)?; }
-            return Ok(super::smdp::ReviewLaw {
-                reward: flow * seconds, seconds, successors: successors.into_iter().collect(), reward_per_lot: 0.0,
-            });
-        };
-        let law = &review.law;
-        // The point conditional law of the same rows (#407 K1/K3) where the
-        // kernel produced one; otherwise the previous enclosure centers (open).
-        let point = law.point.as_ref();
-        let row_mass: Vec<f64> = match point {
-            Some(point) => point.iter().map(|&(probability, _)| probability).collect(),
-            None => law.probabilities.iter().map(|&p| point_of(p).max(0.0)).collect(),
-        };
-        let total_mass: f64 = row_mass.iter().sum();
-        if !(total_mass > 0.0) {
-            return Err("Unknown: SMDP review law has no probability mass".into());
-        }
-        let (mut seconds, mut reward, mut reward_per_lot) = (0.0, 0.0, 0.0);
-        let mut start = 0;
-        for (row, &end) in review.row_ends.iter().enumerate() {
-            let outcomes = &review.outcomes[start..end];
-            start = end;
-            let row_probability = row_mass[row] / total_mass;
-            if row_probability == 0.0 { continue; }
-            seconds += row_probability * match point {
-                Some(point) => point[row].1,
-                None => point_of(law.timing[row].expected_seconds),
-            };
-            if let Some(tails) = review.fill_tails.get(row).and_then(Option::as_ref) {
-                let [outcome] = outcomes else {
-                    return Err("FIFO continuation row lacks its single outcome".into());
-                };
-                let side = i64::from(tails.side);
-                let maximum = i64::try_from(tails.maximum_lots).map_err(|_| "FIFO quantity overflow")?;
-                let mut masses = Vec::with_capacity(tails.maximum_lots + 1);
-                for quantity in 0..=maximum {
-                    masses.push(point_of(tails.jump_probability(side * quantity)?).max(0.0));
-                }
-                let mass: f64 = masses.iter().sum();
-                if !(mass > 0.0) { return Err("Unknown: SMDP fill law has no probability mass".into()); }
-                let score = outcome.fill_score.map(|at| &review.fill_scores[at]);
-                reward_per_lot += row_probability * outcome.reward_per_lot;
-                for (quantity, probability) in (0..=maximum).zip(masses) {
-                    if probability == 0.0 { continue; }
-                    let probability = row_probability * probability / mass;
-                    let fill = side * quantity;
-                    let value = match score {
-                        Some(score) => point_of(score.evaluate(fill)?),
-                        None => point_of(outcome.score),
-                    };
-                    reward += probability * value;
-                    add(self.lots + fill, probability)?;
-                }
-                continue;
-            }
-            // The point outcome law (#407 K2) where the row has one; otherwise
-            // the previous enclosure centers (open).
-            let pointed = outcomes.iter().all(|outcome| outcome.point_probability.is_some());
-            let outcome_mass = |outcome: &InventoryScoredOutcome| match outcome.point_probability {
-                Some(probability) if pointed => probability,
-                _ => point_of(outcome.probability).max(0.0),
-            };
-            let mass: f64 = outcomes.iter().map(outcome_mass).sum();
-            if !(mass > 0.0) { return Err("Unknown: SMDP review row has no outcome mass".into()); }
-            for outcome in outcomes {
-                let probability = row_probability * outcome_mass(outcome) / mass;
-                if probability == 0.0 { continue; }
-                // The outcome's point law of fills and rewards (#407 K2/K4).
-                if let Some(branches) = &outcome.point_branches {
-                    for &(weight, fill, value, per_lot) in branches {
-                        let probability = probability * weight;
-                        if probability == 0.0 { continue; }
-                        reward += probability * value;
-                        reward_per_lot += probability * per_lot;
-                        add(self.lots + fill, probability)?;
-                    }
-                    continue;
-                }
-                let (low, high) = outcome.signed_fill_lots;
-                // A fill range without its conditional law: its center lot.
-                let fill = low + (high - low) / 2;
-                let value = match outcome.fill_score.map(|at| &review.fill_scores[at]) {
-                    Some(score) => point_of(score.evaluate(fill)?),
-                    None => point_of(outcome.score),
-                };
-                reward += probability * value;
-                reward_per_lot += probability * outcome.reward_per_lot;
-                add(self.lots + fill, probability)?;
-            }
-        }
-        if !(seconds > 0.0) {
-            return Err("Unknown: SMDP review has no positive expected duration".into());
-        }
-        let _ = origin;
-        Ok(super::smdp::ReviewLaw { reward, seconds, successors: successors.into_iter().collect(), reward_per_lot })
-    }
+/// The law of future economic command opportunities under the published
+/// reference policy (#407 K4/K7, the request-quota continuation of final
+/// design §4 and §17 C4): what the live decision's quota value W(n, τ),
+/// ∂W/∂τ = λ E[(A − (W(n, τ) − W(n − 1, τ)))⁺], needs as λ and A.
+///
+/// A closed class of the published policy that sends requests has a
+/// long-run request rate and a law of the advantage those requests buy.
+/// With π the stationary share of the class's actions that start at each
+/// state (`smdp::stationary`), and for a quoting state its cycle's expected
+/// requests ρ_i, seconds τ_i and total advantage over waiting through the
+/// same time A_i = R_i + P_i b − b_i − h_i τ_i (h_i the Wait reward per
+/// second there):
+///   rate = Σ π_i ρ_i / Σ π_i τ_i   (Wait states count their seconds),
+///   request i's share = π_i ρ_i / Σ π ρ,  its advantage per request A_i / ρ_i.
+/// A class without quotes sends nothing and is not listed. From a state
+/// outside every listed class the law is the mixture by `reach`, the
+/// probability of being absorbed into each listed class (the requests of
+/// the transient cycles on the way are not counted).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpportunityLaw {
+    /// Inventory of the first state; states are consecutive lots.
+    pub first_lots: i64,
+    pub classes: Vec<OpportunityClass>,
+    /// Per state, the probability of absorption into each listed class.
+    pub reach: Vec<Vec<f64>>,
 }
 
-impl InventoryState {
-    /// A bid and an ask resting together through the same public review
-    /// (#485). One public trade executes at one price on one resting side,
-    /// so on each public row at most one leg can fill. The pair's outcomes
-    /// on a row are the filling leg's outcomes, and the other leg adds its
-    /// own expected row value over waiting (its request, capital and resting
-    /// residual). A row on which both legs can fill has no such
-    /// decomposition and the pair is refused. `waiting` is the Wait state at
-    /// the same inventory on the same review; the legs carry their original
-    /// review rows (materialized without constraints).
-    pub(crate) fn paired(
-        bid: &Self, ask: &Self, waiting: &Self, lattice: &std::ops::RangeInclusive<i64>, work: &mut dyn SolverWork,
-    ) -> Result<Self> {
-        let (Some(bids), Some(asks), Some(waits)) = (&bid.original_review, &ask.original_review, &waiting.original_review) else {
-            return Err("Unknown: two-sided quote legs lack their original review rows".into());
-        };
-        let (Some(bid_quote), Some(ask_quote)) = (&bid.reference_action, &ask.reference_action) else {
-            return Err("two-sided quote legs lack their quotes".into());
-        };
-        let rows_count = bids.law.probabilities.len();
-        if bid_quote.side != 1 || ask_quote.side != -1 || bid_quote.paired.is_some() || ask_quote.paired.is_some()
-            || bid.lots != ask.lots || bid.lots != waiting.lots
-            || bid.disposal != ask.disposal || bid.disposal != waiting.disposal
-            || !Arc::ptr_eq(&bids.law, &asks.law) || !Arc::ptr_eq(&bids.law, &waits.law)
-            || [bids, asks, waits].iter().any(|review| review.row_ends.len() != rows_count)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpportunityClass {
+    /// Requests per second in the class, long run.
+    pub requests_per_second: f64,
+    /// (share of the class's requests, advantage per request in money) of
+    /// each quoting state; shares sum to one.
+    pub advantages: Vec<(f64, f64)>,
+}
+
+impl OpportunityLaw {
+    /// λ and the law of A from `inventory_lots`: the request rate and the
+    /// (probability, advantage per request) atoms of a future request.
+    /// None outside the lattice. λ = 0 with no atoms where the published
+    /// policy sends no request.
+    pub fn from_inventory(&self, inventory_lots: i64) -> Option<(f64, Vec<(f64, f64)>)> {
+        let state = usize::try_from(i128::from(inventory_lots) - i128::from(self.first_lots)).ok()?;
+        let reach = self.reach.get(state)?;
+        let rate: f64 = reach.iter().zip(&self.classes).map(|(reach, class)| reach * class.requests_per_second).sum();
+        let mut atoms = Vec::new();
+        if rate > 0.0 {
+            for (reach, class) in reach.iter().zip(&self.classes) {
+                let weight = reach * class.requests_per_second / rate;
+                atoms.extend(class.advantages.iter().map(|&(share, advantage)| (weight * share, advantage)));
+            }
+        }
+        Some((rate, atoms))
+    }
+
+    pub fn validate(&self, states: usize) -> Result<()> {
+        if self.reach.len() != states
+            || self.reach.iter().any(|reach| reach.len() != self.classes.len()
+                || reach.iter().any(|share| !(0.0..=1.0 + f64::EPSILON * states as f64).contains(share)))
+            || self.classes.iter().any(|class| !(class.requests_per_second.is_finite() && class.requests_per_second > 0.0)
+                || class.advantages.iter().any(|(share, advantage)| !(*share >= 0.0 && advantage.is_finite())))
         {
-            return Err("Unknown: two-sided quote legs do not share one public review".into());
+            return Err("invalid opportunity law".into());
         }
-        work.charge(bids.outcomes.len().saturating_add(asks.outcomes.len()).saturating_add(waits.outcomes.len()))?;
-        reserve_solver_items::<InventoryReviewRow>(work, rows_count)?;
-        reserve_solver_items::<InventoryReviewOutcome>(work, bids.outcomes.len().saturating_add(asks.outcomes.len()))?;
-        let fills = |outcomes: &[InventoryReviewOutcome]| outcomes.iter()
-            .any(|outcome| outcome.probability.upper > 0.0 && outcome.signed_fill_lots != (0, 0));
-        let mut rows = Vec::with_capacity(rows_count);
-        let (mut bid_start, mut ask_start, mut wait_start) = (0, 0, 0);
-        for (row, &probability) in bids.law.probabilities.iter().enumerate() {
-            let bid_rows = bids.outcomes.get(bid_start..bids.row_ends[row]).ok_or("invalid bid leg rows")?;
-            let ask_rows = asks.outcomes.get(ask_start..asks.row_ends[row]).ok_or("invalid ask leg rows")?;
-            let [wait_row] = waits.outcomes.get(wait_start..waits.row_ends[row]).ok_or("invalid waiting rows")? else {
-                return Err("waiting review row lacks its single outcome".into());
-            };
-            (bid_start, ask_start, wait_start) = (bids.row_ends[row], asks.row_ends[row], waits.row_ends[row]);
-            let (filling, other) = match (fills(bid_rows), fills(ask_rows)) {
-                (true, true) => return Err("Unknown: both legs of a two-sided quote can fill on one public row".into()),
-                (false, true) => (ask_rows, bid_rows),
-                _ => (bid_rows, ask_rows),
-            };
-            if filling.iter().chain(other).any(|outcome| outcome.path_value.is_some() || outcome.path_score.is_some()) {
-                return Err("Unknown: a two-sided quote leg has whole-path outcomes".into());
-            }
-            // The other leg's expected value on this row, by its point outcome
-            // law (#407 K2) where it has one, otherwise the enclosure centers.
-            let pointed = other.iter().all(|outcome| outcome.point_probability.is_some());
-            let outcome_mass = |outcome: &InventoryReviewOutcome| match outcome.point_probability {
-                Some(probability) if pointed => probability,
-                _ => point_of(outcome.probability).max(0.0),
-            };
-            let mass: f64 = other.iter().map(outcome_mass).sum();
-            if !(mass > 0.0) {
-                return Err("Unknown: two-sided quote leg has no row outcome mass".into());
-            }
-            let mut other_value = ValueVector::zero();
-            for outcome in other {
-                let weight = outcome_mass(outcome) / mass;
-                if weight > 0.0 {
-                    other_value = other_value.add(&outcome.value_at_review()?.scale(Interval::point(weight))?)?;
-                }
-            }
-            let extra = other_value.sub(&wait_row.value_at_review()?)?;
-            // The same extra under the point law (#407 K4): the other leg's
-            // point branch values over waiting's point reward, when both
-            // have one; otherwise the filling leg loses its point rewards.
-            let point_extra = (|| -> Option<ValueVector> {
-                let mut value = ValueVector::zero();
-                for outcome in other {
-                    let weight = outcome_mass(outcome) / mass;
-                    if weight == 0.0 { continue; }
-                    for branch in outcome.point_branches.as_ref()? {
-                        let branch_value = match &outcome.order_residual {
-                            Some(residual) => branch.reward.add(residual).ok()?,
-                            None => branch.reward.clone(),
-                        };
-                        value = value.add(&branch_value.scale(Interval::point(weight * branch.probability)).ok()?).ok()?;
-                    }
-                }
-                let [wait] = wait_row.point_branches.as_deref()? else { return None };
-                value.sub(&wait.reward).ok()
-            })();
-            let outcomes = filling.iter().map(|outcome| Ok(InventoryReviewOutcome {
-                reward: outcome.reward.add(&extra)?,
-                point_branches: match (&outcome.point_branches, &point_extra) {
-                    (Some(branches), Some(point_extra)) => Some(branches.iter().map(|branch| Ok(InventoryPointBranch {
-                        reward: branch.reward.add(point_extra)?,
-                        ..branch.clone()
-                    })).collect::<Result<Vec<_>>>()?),
-                    _ => None,
-                },
-                ..outcome.clone()
-            })).collect::<Result<Vec<_>>>()?;
-            rows.push(InventoryReviewRow { probability, outcomes, fill_reward: None, fill_tails: None });
-        }
-        let remaining = bids.reward_source_remaining.unwrap_or_else(|| bids.law.source_remaining());
-        let mut state = Self::from_review_scored(
-            bid.lots, lattice, &rows, &bids.law, remaining, bid.disposal.clone(), None, work,
-        )?;
-        state.reference_action = Some(ReferenceQuote {
-            paired: Some((ask_quote.price_ticks, ask_quote.lots)),
-            ..bid_quote.clone()
-        });
-        Ok(state)
+        Ok(())
     }
+}
+
+/// How the reference solve ended (#407 K5/K6, final design §9 and §10):
+/// a stage stopped by the solve's time or resource budget publishes what it
+/// had evaluated, and says so here. The values carry their own unresolved
+/// part in their bands (`InventoryValues`); this says where it came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceSolveReport {
+    /// Whether every legal quote of the surface was scanned.
+    pub scan_complete: bool,
+    /// Rounds of policy improvement whose policy was evaluated.
+    pub improvement_rounds: usize,
+    /// Why improvement stopped ("no state improves" at a fixed point).
+    pub improvement_stopped: String,
+    /// The first reason a chosen quote was not materialized, if any.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub materialization_stopped: Option<String>,
+    /// Set when a calendar evaluation reached its deadline before the
+    /// affine regime: its remaining nodes were extended by the affine
+    /// limit and the unresolved part published as their error.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub values_stopped: Option<String>,
+    /// Why the review has no queue service law, when it has none: no
+    /// reference cycle is valued and every state waits.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub queue_law_unavailable: Option<String>,
+    /// The stages that ended at their time or at the solver's resources
+    /// rather than at their own end (`SolvePlan`): the queue continuation
+    /// (deeper positions incomplete), the scan, the improvement, the
+    /// materialization, the calendar values.
+    pub budget_stops: Vec<String>,
+}
+
+impl ReferenceSolveReport {
+    pub fn validate(&self) -> Result<()> {
+        if self.improvement_stopped.is_empty() || self.budget_stops.iter().any(String::is_empty) {
+            return Err("invalid reference solve report".into());
+        }
+        Ok(())
+    }
+
+    /// Whether any stage ended at its time or the solver's resources.
+    pub fn stopped_by_budget(&self) -> bool {
+        !self.budget_stops.is_empty()
+    }
+}
+
+/// The time plan of one reference solve (#407 K5/K6, final design §9):
+/// its sequential stages in order, each with the work it is estimated to
+/// take, and the solve's deadline. A stage that begins gets the time left
+/// to the deadline in proportion to its estimate among those of itself and
+/// every later stage, so a stage that ends early leaves its time to the
+/// later ones and none takes the time of a later stage. A stage that is
+/// passed over (no reverted policy to value) gives its time to the rest.
+#[derive(Debug, Clone)]
+pub struct SolvePlan {
+    deadline: Option<std::time::Instant>,
+    stages: Vec<(&'static str, f64)>,
+    next: usize,
+}
+
+impl SolvePlan {
+    pub fn new(deadline: Option<std::time::Instant>, stages: Vec<(&'static str, f64)>) -> Result<Self> {
+        if stages.is_empty() || stages.iter().any(|(_, work)| !(work.is_finite() && *work >= 0.0))
+            || stages.iter().enumerate().any(|(at, (name, _))| stages[..at].iter().any(|(other, _)| other == name))
+        {
+            return Err("invalid reference solve plan".into());
+        }
+        Ok(Self { deadline, stages, next: 0 })
+    }
+
+    /// Begin `stage`, a stage at or after the next one: the time it ends.
+    pub fn begin(&mut self, stage: &str) -> Result<Option<std::time::Instant>> {
+        let at = self.stages[self.next..].iter().position(|(name, _)| *name == stage)
+            .map(|offset| self.next + offset).ok_or("reference solve stage out of its plan's order")?;
+        self.next = at + 1;
+        let total: f64 = self.stages[at..].iter().map(|(_, work)| work).sum();
+        let share = if total > 0.0 { self.stages[at].1 / total } else { 1.0 / (self.stages.len() - at) as f64 };
+        let now = std::time::Instant::now();
+        Ok(self.deadline.map(|deadline| now + deadline.saturating_duration_since(now).mul_f64(share)))
+    }
+
+    /// The stages and their estimated work, for the solve's log.
+    pub fn stages(&self) -> &[(&'static str, f64)] {
+        &self.stages
+    }
+}
+
+/// One published time on the finite calendar while its value is summed
+/// over the Poisson number of uniformized steps before it.
+struct CalendarNode {
+    time: f64,
+    mean: f64,
+    first: u64,
+    last: u64,
+    weight: f64,
+    total: f64,
+    sum: Vec<f64>,
 }
 
 impl InventoryPolicy {
-    /// Values of the fixed published policy on the finite calendar (#407):
-    /// a backward recursion from the authorized terminal disposal at t = 0,
-    /// with each Funding settlement paid at its own time on the inventory
-    /// held then, and review steps at the published point review laws.
+    /// Values of the fixed published policy on the finite calendar (#407 K6,
+    /// final design §10): from the authorized terminal disposal at t = 0,
+    /// each Funding settlement paid at its own time on the inventory held
+    /// then, under the published laws.
     ///
-    /// A review of mean length τ_i is a renewal whose next state follows
-    /// P_i·; on the calendar it moves at rates P_ij/τ_i and earns R_i/τ_i
-    /// per second. The recursion is the uniformized chain at the fastest
-    /// total jump rate, which is exact for those rates. Inside a segment
-    /// between nodes, once the per-step increments settle (their change
-    /// shrinking geometrically, so the rest of the segment cannot move the
-    /// values by more than the time-value tolerance), the remaining steps
-    /// are taken as one affine extension of those increments.
+    /// Sojourn law (declared approximation). A published law is one cycle
+    /// from a no-order inventory back to one: (R_i, τ_i, P_i·). Waiting does
+    /// not move the inventory and its reward accrues with time, so the law
+    /// of its duration does not enter. A quote's cycle moves the inventory
+    /// when its order stops resting; that time is a first passage over many
+    /// public events and is taken as exponential with the cycle's own mean,
+    /// its reward accruing at R_i/τ_i. With that sojourn law the calendar
+    /// value is the chain with rates P_ij/τ_i exactly: V(v) = Σ_n Pois(n; Λv) x_n,
+    /// x_{n+1} = x_n + [l + L x_n]/Λ, by uniformization at the fastest rate
+    /// Λ, restarted at each settlement. No step of 1/Λ is taken as a time.
     ///
-    /// Publishes the same nodes, points and bands as before: points hold the
-    /// scored value V(q, t) in `profit` (the disposal itself at t = 0), bands
-    /// enclose every recursion value inside each open segment. Also returns
-    /// the values at `now` seconds left, a node.
+    /// Far from a boundary. With (g, b) the gain and bias of the same laws
+    /// (`smdp::evaluate`), δ_n = x_n − (n/Λ) g − b obeys δ_{n+1} = P̃ δ_n with
+    /// P̃ stochastic: on a closed class its range can only shrink, and on
+    /// the transient states its distance to the absorption mean of the
+    /// class values can only shrink. Once (range/2 on every class) + (that
+    /// distance) is within binary64 precision of the values (the live
+    /// decision compares advantages far below one tick on one lot, so no
+    /// coarser resolution is imposed), every later value is
+    /// (n/Λ) g + b + δ_∞ within that bound, and the recursion stops there;
+    /// no ratio of increments is used. If its time (`deadline`) or the
+    /// solve's resources end first, the recursion stops the same way at the
+    /// step it reached: every later value is (n/Λ) g + b + δ_∞ within the
+    /// same bound, now larger than the tolerance, and that bound is
+    /// published as the error of every node it extends (final design §10:
+    /// the unresolved value difference is published, not dropped); a node
+    /// being summed keeps its exact head and takes its Poisson tail on the
+    /// limit. The reason is returned. In the affine regime V is affine in
+    /// time, and action differences inside a closed class do not depend on
+    /// the sojourn law at all (the limit of a semi-Markov value differs
+    /// from g v + b by a class constant).
+    ///
+    /// Sojourn error (published, not exact). The exponential sojourn is an
+    /// equivalent chain, not the cycle's law. Its error can only sit in the
+    /// part of V that is not the affine limit: within a closed class the
+    /// differences V_i − V_j of the semi-Markov value and of the chain both
+    /// tend to b_i − b_j. That part, V − (g v + b + δ_∞), is published
+    /// signed per node and state (`InventoryValues::transient`), apart from
+    /// the numerical error in the bands: each state's sojourn error is within
+    /// its size. The live decision compares actions; their reads at the
+    /// current inventory cancel exactly, and each read away from it is
+    /// bounded by the two states' own sizes (`PointValueStrip::step_error`).
+    /// The joint kernel replaces this once K3 provides a cycle's truncated
+    /// conditional expectations.
+    ///
+    /// Publishes nodes with the point value score of every state (the
+    /// terminal disposal's at t = 0) and, per segment, the bound on V beyond
+    /// the hull of its two node scores: V's distance from their chord (the
+    /// largest second difference of x over the steps either node's Poisson
+    /// mixture reaches, × (Λ Δt)²/8), the affine extension's bound and what
+    /// earlier segments carried. The live decision's read window has a node
+    /// every uniformized step. Also returns V and ∂V/∂t at `now` seconds
+    /// left, a node.
+    #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
-        &self, horizon: f64, now: f64, laws: &[&super::smdp::ReviewLaw], constraints: &OperatingConstraints,
-        work: &mut dyn SolverWork,
-    ) -> Result<(InventoryValues, Vec<f64>)> {
+        &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution,
+        constraints: &OperatingConstraints, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, Option<String>)> {
         let count = self.states.len();
-        if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count {
+        if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count
+            || !(0.0 <= earliest_clock && earliest_clock <= now)
+            || !(window.is_finite() && window > 0.0)
+        {
             return Err("invalid finite-horizon publication".into());
         }
         if self.funding.iter().any(|cash| cash.cash_by_state.len() != count) {
@@ -2583,154 +874,408 @@ impl InventoryPolicy {
                 .map(|&(target, probability)| (target, probability / law.seconds)).collect());
         }
         let fastest = jumps.iter().map(|row| row.iter().map(|(_, rate)| rate).sum::<f64>()).fold(0.0, f64::max);
-        let step = if fastest > 0.0 { 1.0 / fastest } else { horizon };
         let entries = count.saturating_add(jumps.iter().map(Vec::len).sum::<usize>());
-        let tolerance = self.time_value_tolerance.profit.upper;
-        let tolerance = if tolerance.is_finite() && tolerance > 0.0 { tolerance } else { 0.0 };
-        // Nodes: Funding times, the current clock, one longest review before
-        // it (so V(q', now − τ) of every published review lies in one
-        // segment), and the horizon. Each segment also gets a node where its
-        // increments settle: past it the values are affine in t, so linear
-        // interpolation between published points is exact there.
-        let longest = laws.iter().map(|law| law.seconds).fold(0.0, f64::max);
-        let mut targets: Vec<f64> = self.funding.iter().map(|cash| cash.remaining_seconds)
-            .chain([now, now - longest, horizon]).filter(|&time| 0.0 < time && time <= horizon).collect();
-        targets.sort_unstable_by(f64::total_cmp);
-        targets.dedup();
-        reserve_solver_items::<ValueVector>(work, count.saturating_mul(4 * targets.len() + 2))?;
-        reserve_solver_items::<f64>(work, count.saturating_mul(6))?;
-        let disposal: Vec<ValueVector> = self.states.iter().map(|state| state.disposal.clone()).collect();
-        let mut value = disposal.iter().map(|vector| constraints.score(vector).map(point_of)).collect::<Result<Vec<_>>>()?;
+        let mut stopped: Option<String> = None;
+        // Settlement boundaries, then the published times: the boundaries,
+        // the current clock and, below it, the live decision's window of
+        // reads (`window`: its review's longest row, then the queue
+        // continuation's longest mean fill time or the in-flight windows,
+        // `kernel::ReferenceCycle::window_seconds`) below every clock the
+        // publication serves, down to `earliest_clock`, the remaining time
+        // at the end of its validity.
+        let mut boundaries: Vec<f64> = self.funding.iter().map(|cash| cash.remaining_seconds)
+            .chain([horizon]).filter(|&time| 0.0 < time && time <= horizon).collect();
+        boundaries.sort_unstable_by(f64::total_cmp);
+        boundaries.dedup();
+        // The read window has a node every uniformized step 1/Λ: V is the
+        // Poisson mixture of the steps, so its distance from the chord of
+        // two nodes one step apart is at most the steps' largest second
+        // difference / 8, the finest resolution the recursion has. Where the
+        // memory admission refuses that many nodes the spacing doubles until
+        // it admits them (a coarser chord, with its own larger bound).
+        let low = (earliest_clock - window).max(0.0);
+        let mut spacing = if fastest > 0.0 { 1.0 / fastest } else { now - low };
+        let targets = loop {
+            let mut targets = boundaries.clone();
+            targets.push(now);
+            if spacing > 0.0 {
+                let mut time = now - spacing;
+                while time > low {
+                    targets.push(time);
+                    time -= spacing;
+                }
+                targets.push(low);
+            }
+            targets.retain(|&time| time > 0.0);
+            targets.sort_unstable_by(f64::total_cmp);
+            targets.dedup();
+            // Memory only: past its time the recursion still publishes, by
+            // the affine limit from the step it stands at.
+            let bytes = std::mem::size_of::<f64>()
+                .saturating_mul(count.saturating_mul(2 * targets.len() + 10).saturating_add(targets.len()));
+            match work.reserve_memory(bytes) {
+                Ok(()) => break targets,
+                Err(reason) if solver_resource_exhausted(&reason) && spacing > 0.0 && spacing < now - low => spacing *= 2.0,
+                Err(reason) => return Err(reason),
+            }
+        };
+        let disposal = self.states.iter().zip(&self.terminal_points).map(|(state, terminal)| terminal.as_ref()
+            .and_then(|terminal| point_score(constraints, terminal))
+            .ok_or_else(|| format!("Unknown: the terminal disposal of {} lots has no point law", state.lots)))
+            .collect::<Result<Vec<f64>>>()?;
+        let mut value = disposal.clone();
         // Funding settled exactly at the end is paid on every path with time left.
+        let lots: Vec<f64> = self.states.iter().map(|state| state.lots as f64).collect();
+        let settle = |cash: &InventoryFunding| -> Result<f64> {
+            cash.point_cash_per_long_lot.ok_or_else(|| "Unknown: a Funding settlement's cash has no point law".into())
+        };
         for cash in self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
-            for (value, &payment) in value.iter_mut().zip(&cash.cash_by_state) {
-                *value += point_of(payment);
+            let per_lot = settle(cash)?;
+            for (value, lots) in value.iter_mut().zip(&lots) {
+                *value += per_lot * lots;
             }
         }
-        fn scored(values: &[f64]) -> Vec<ValueVector> {
-            values.iter().map(|&value| {
-                let mut vector = ValueVector::zero();
-                vector.profit = Interval::point(value);
-                vector
-            }).collect()
-        }
-        // Close the band since the last published node and publish `value`.
-        fn publish(
-            time: f64, value: &[f64], low: &[f64], high: &[f64],
-            nodes: &mut Vec<f64>, points: &mut Vec<Vec<ValueVector>>, bands: &mut Vec<Vec<ValueVector>>,
-        ) -> Result<()> {
-            let left_point = points.last().ok_or("finite-horizon publication lost its last node")?;
-            let right_point = scored(value);
-            let band = (0..value.len()).map(|at| {
-                let mut vector = ValueVector::zero();
-                vector.profit = Interval::new(low[at], high[at])?;
-                vector.hull(&left_point[at])?.hull(&right_point[at])
-            }).collect::<Result<Vec<_>>>()?;
-            bands.push(band);
-            points.push(right_point);
-            nodes.push(time);
-            Ok(())
-        }
         let mut nodes = vec![0.0];
-        let mut points = vec![disposal];
-        let mut bands = Vec::with_capacity(2 * targets.len());
-        let mut now_values = None;
+        let mut transient = vec![vec![0.0; count]];
+        let mut settlements = vec![0.0];
+        let mut scores = vec![disposal];
+        let mut errors: Vec<f64> = Vec::with_capacity(targets.len());
+        // Publish `value` at `time`; `error` bounds every state's V beyond
+        // the hull of the two node values inside the segment that ends here.
+        let mut publish = |time: f64, value: &[f64], error: f64, sojourn: Vec<f64>, settled: f64| {
+            transient.push(sojourn);
+            settlements.push(settled);
+            scores.push(value.to_vec());
+            errors.push(error);
+            nodes.push(time);
+        };
+        // δ_∞ of the recursion at step n and the bound on every later
+        // deviation's distance from it: (range/2 on every closed class) +
+        // (the transient states' distance from the absorption mean).
+        let asymptote = |value: &[f64], n: u64| -> Result<(Vec<f64>, f64)> {
+            let elapsed = n as f64 / fastest;
+            let deviation: Vec<f64> = (0..count)
+                .map(|at| value[at] - elapsed * solution.gain[at] - solution.bias[at]).collect();
+            let classes = solution.anchors.len();
+            let (mut low, mut high) = (vec![f64::INFINITY; classes], vec![f64::NEG_INFINITY; classes]);
+            for (at, class) in solution.class.iter().enumerate() {
+                if let Some(class) = *class {
+                    low[class] = low[class].min(deviation[at]);
+                    high[class] = high[class].max(deviation[at]);
+                }
+            }
+            let middle: Vec<f64> = low.iter().zip(&high).map(|(low, high)| (low + high) / 2.0).collect();
+            let limit = super::smdp::harmonic(laws, solution, &middle)?;
+            let range = low.iter().zip(&high).map(|(low, high)| (high - low) / 2.0).fold(0.0, f64::max);
+            let distance = (0..count).filter(|&at| solution.class[at].is_none())
+                .map(|at| (deviation[at] - limit[at]).abs()).fold(0.0, f64::max);
+            Ok((limit, range + distance))
+        };
+        let (mut steps, mut unresolved, mut sojourn, mut extended) = (0u64, 0.0_f64, 0.0_f64, 0usize);
+        // The error of the value a segment starts from: an end value taken
+        // on the affine limit is within that limit's bound of the recursion,
+        // and δ_{n+1} = P̃ δ_n does not expand it, so every later value
+        // carries it, segment after segment.
+        let mut carried = 0.0_f64;
         let mut next = vec![0.0; count];
-        let (mut time, mut steps) = (0.0, 0usize);
-        for &node in &targets {
-            let (mut low, mut high) = (value.clone(), value.clone());
+        let mut start = 0.0;
+        for &end in &boundaries {
+            let inside: Vec<f64> = targets.iter().copied().filter(|&time| start < time && time <= end).collect();
+            let mut pending: Vec<CalendarNode> = inside.iter().map(|&time| {
+                let mean = fastest * (time - start);
+                let spread = 9.0 * mean.sqrt();
+                CalendarNode {
+                    time, mean, first: (mean - spread - 9.0).max(0.0).floor() as u64,
+                    last: (mean + spread + 30.0).ceil() as u64, weight: 1.0, total: 0.0, sum: Vec::new(),
+                }
+            }).collect();
+            pending.reverse();
+            let mut active: Vec<CalendarNode> = Vec::new();
+            // (time, values, chord error) of this segment's nodes, published
+            // once the segment's affine limit is known.
+            // (time, values, chord error, error of the values themselves).
+            let mut records: Vec<(f64, Vec<f64>, f64, f64)> = Vec::with_capacity(inside.len());
+            let mut limit: Option<(Vec<f64>, f64)> = None;
+            // `history[k]`: the largest second difference over the states of
+            // x at step k. V(t) is the Poisson mixture of the steps, so its
+            // second derivative in time is Λ² times a mixture of these, and
+            // between two published times it is bounded by their largest
+            // over the steps either time's mixture reaches: from the earlier
+            // node's first step to the later node's last.
+            let mut history: Vec<f64> = vec![0.0];
+            // The first step and mean step of the last node published in
+            // this segment (the segment's start: step 0).
+            let (mut previous_first, mut previous_mean) = (0u64, 0.0_f64);
+            let curvature_from = |history: &[f64], from: u64| history.get(from as usize..).unwrap_or(&[])
+                .iter().copied().fold(0.0_f64, f64::max);
+            let mut n = 0u64;
             let mut increment: Option<Vec<f64>> = None;
-            let mut previous_change: Option<f64> = None;
-            while time < node {
-                let full = node - time > step;
-                let delta = if full { step } else { node - time };
-                work.charge(entries)?;
+            if fastest == 0.0 {
+                // No inventory moves: the value is the segment's start plus
+                // the flow, exactly, at every published time.
+                for node in pending.drain(..).rev() {
+                    records.push((node.time, (0..count).map(|at| value[at] + flows[at] * (node.time - start)).collect(), 0.0, 0.0));
+                }
+            }
+            while !pending.is_empty() || !active.is_empty() {
+                while pending.last().is_some_and(|node| node.first <= n) {
+                    let mut node = pending.pop().ok_or("calendar node lost")?;
+                    node.sum = vec![0.0; count];
+                    active.push(node);
+                }
+                for node in &mut active {
+                    for (sum, &x) in node.sum.iter_mut().zip(&value) {
+                        *sum += node.weight * x;
+                    }
+                    node.total += node.weight;
+                    node.weight *= node.mean / (n + 1) as f64;
+                }
+                while active.first().is_some_and(|node| node.last <= n) {
+                    let node = active.remove(0);
+                    // The chord of this node and the previous one: V's
+                    // second derivative between them is at most Λ² times the
+                    // largest second difference their mixtures reach, so its
+                    // distance from the chord is at most that × (Λ Δt)² / 8.
+                    let span = node.mean - previous_mean;
+                    // The node sums the Poisson mixture over steps
+                    // first..=last only and renormalizes: the mass outside is
+                    // at most the Chernoff (lower) and Bernstein (upper) tail
+                    // bounds, and every omitted step's value is within the
+                    // values reached plus the largest step per step beyond,
+                    // so the read is off by at most twice that mass times it.
+                    let below = (node.mean - node.first as f64).max(0.0);
+                    let above = (node.last + 1) as f64 - node.mean;
+                    let tail = (-below * below / (2.0 * node.mean)).exp()
+                        + (-above * above / (2.0 * (node.mean + above / 3.0))).exp();
+                    let reach = value.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()))
+                        + increment.as_ref().map_or(0.0, |step| step.iter().fold(0.0_f64, |scale, step| scale.max(step.abs())))
+                            * (node.last - node.first + 1) as f64;
+                    let truncated = 2.0 * tail * reach;
+                    let error = curvature_from(&history, previous_first) * span * span / 8.0 + truncated;
+                    (previous_first, previous_mean) = (node.first, node.mean);
+                    unresolved = unresolved.max(error);
+                    records.push((node.time, node.sum.iter().map(|sum| sum / node.total).collect(), error, truncated));
+                }
+                if pending.is_empty() && active.is_empty() {
+                    break;
+                }
+                // The recursion's time or the solve's resources ended before
+                // the affine regime: extend every node not yet published from
+                // this step, with the bound as its error.
+                let out = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    Some("time budget".to_owned())
+                } else {
+                    match work.charge(entries) {
+                        Ok(()) => None,
+                        Err(reason) if solver_resource_exhausted(&reason) => Some(reason),
+                        Err(reason) => return Err(reason),
+                    }
+                };
+                if let Some(reason) = out {
+                    let (limit_now, error) = asymptote(&value, n)?;
+                    let reached = curvature_from(&history, previous_first);
+                    // A node being summed: steps first..=n are in its sum;
+                    // its weight is that of step n + 1. The tail from there
+                    // to its last step is taken on the limit, each step's
+                    // value within `error` of it.
+                    for node in active.drain(..) {
+                        let (mut weight, mut tail, mut tail_steps) = (node.weight, 0.0, 0.0);
+                        for step in n + 1..=node.last {
+                            tail += weight;
+                            tail_steps += weight * step as f64;
+                            weight *= node.mean / (step + 1) as f64;
+                        }
+                        let total = node.total + tail;
+                        let values: Vec<f64> = (0..count).map(|at| (node.sum[at]
+                            + tail * (solution.bias[at] + limit_now[at]) + tail_steps / fastest * solution.gain[at]) / total).collect();
+                        let span = node.mean.max(n as f64) - previous_mean;
+                        let node_error = reached * span * span / 2.0 + error;
+                        (previous_first, previous_mean) = (node.first, node.mean);
+                        unresolved = unresolved.max(node_error);
+                        extended += 1;
+                        records.push((node.time, values, node_error, error));
+                    }
+                    // The bend lies in the steps before n: only the first
+                    // node past n spans it; between later nodes the values
+                    // are affine within `error`.
+                    let mut bend = {
+                        let span = (n as f64 - previous_mean).max(0.0);
+                        curvature_from(&history, previous_first) * span * span / 2.0
+                    };
+                    for node in pending.drain(..).rev() {
+                        let elapsed = node.time - start;
+                        let node_error = error + std::mem::take(&mut bend);
+                        unresolved = unresolved.max(node_error);
+                        extended += 1;
+                        records.push((node.time, (0..count)
+                            .map(|at| elapsed * solution.gain[at] + solution.bias[at] + limit_now[at]).collect(), node_error, error));
+                    }
+                    stopped.get_or_insert_with(|| format!(
+                        "{reason} at step {n} of the segment ending {end:.0}s: later nodes extended by the affine limit within {error:.3e}"));
+                    limit = Some((limit_now, error));
+                    break;
+                }
+                // With nothing being summed: has the recursion reached its
+                // affine regime? Tested at doubling step counts.
+                if active.is_empty() && n.is_power_of_two() {
+                    let (limit_now, error) = asymptote(&value, n)?;
+                    // Below binary64 precision of the values themselves the
+                    // recursion cannot resolve more.
+                    let scale = value.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
+                    if error <= f64::EPSILON * scale {
+                        // Every later value is (n/Λ) g + b + δ_∞ within `error`.
+                        for node in pending.drain(..).rev() {
+                            let elapsed = node.time - start;
+                            // The bend lies in the steps before n; past n the
+                            // values are affine within `error`.
+                            let span = (n as f64 - previous_mean).max(0.0);
+                            let node_error = error + curvature_from(&history, previous_first) * span * span / 2.0;
+                            (previous_first, previous_mean) = (n, n as f64);
+                            unresolved = unresolved.max(node_error);
+                            extended += 1;
+                            records.push((node.time, (0..count)
+                                .map(|at| elapsed * solution.gain[at] + solution.bias[at] + limit_now[at]).collect(), node_error, error));
+                        }
+                        limit = Some((limit_now, error));
+                        break;
+                    }
+                }
                 steps += 1;
                 for at in 0..count {
                     let here = value[at];
                     let moved: f64 = jumps[at].iter().map(|&(target, rate)| rate * (value[target] - here)).sum();
-                    next[at] = here + delta * (flows[at] + moved);
+                    next[at] = here + (flows[at] + moved) / fastest;
                 }
-                let mut change = None;
-                if full {
-                    let current: Vec<f64> = next.iter().zip(&value).map(|(after, before)| after - before).collect();
-                    if let Some(previous) = &increment {
-                        change = Some(current.iter().zip(previous).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
-                    }
-                    increment = Some(current);
-                } else {
-                    increment = None;
+                let current: Vec<f64> = next.iter().zip(&value).map(|(after, before)| after - before).collect();
+                if let Some(previous) = &increment {
+                    history.push(current.iter().zip(previous).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
                 }
+                increment = Some(current);
                 std::mem::swap(&mut value, &mut next);
-                time = if full { time + delta } else { node };
-                for at in 0..count {
-                    low[at] = low[at].min(value[at]);
-                    high[at] = high[at].max(value[at]);
+                n += 1;
+            }
+            // The sojourn approximation (see above) shapes only the part of V
+            // that is not yet its affine limit, V − (g v + b + δ_∞), published
+            // signed at each node (`InventoryValues::transient`); the bands
+            // carry the numerical error: the chord, the bound on δ_∞ itself
+            // when the segment ended before settling, and what earlier
+            // segments carried.
+            let limit = match limit {
+                Some(limit) => Some(limit),
+                None if fastest > 0.0 => Some(asymptote(&value, n)?),
+                None => None,
+            };
+            let limit_error = limit.as_ref().map_or(0.0, |(_, error)| *error);
+            let transient_of = |time: f64, values: &[f64]| -> Vec<f64> {
+                match &limit {
+                    Some((limit, _)) => (0..count).map(|at| {
+                        values[at] - (time - start) * solution.gain[at] - solution.bias[at] - limit[at]
+                    }).collect(),
+                    None => vec![0.0; count],
                 }
-                let (Some(change), Some(increments)) = (change, &increment) else {
-                    previous_change = None;
-                    continue;
-                };
-                // Geometric settling with ratio ρ moves the rest of the
-                // segment by at most (steps left)·change·ρ/(1 − ρ).
-                let left = (node - time) / step;
-                let settled = if change == 0.0 {
-                    true
-                } else {
-                    previous_change.is_some_and(|previous| {
-                        let ratio = change / previous;
-                        ratio < 1.0 && left * change * ratio / (1.0 - ratio) <= tolerance
-                    })
-                };
-                previous_change = Some(change);
-                if settled && left > 0.0 {
-                    publish(time, &value, &low, &high, &mut nodes, &mut points, &mut bands)?;
-                    for (value, increment) in value.iter_mut().zip(increments) {
-                        *value += increment * left;
+            };
+            let mut ended = false;
+            let mut end_error = 0.0;
+            for (time, mut values, chord, value_error) in records {
+                let mut settled = 0.0;
+                let here = transient_of(time, &values);
+                sojourn = here.iter().fold(sojourn, |largest, &part| largest.max(part.abs()));
+                let error = chord + limit_error + carried;
+                unresolved = unresolved.max(error);
+                if time == end {
+                    end_error = value_error;
+                    // The boundary itself is after any settlement there.
+                    for cash in self.funding.iter().filter(|cash| cash.remaining_seconds == end) {
+                        let per_lot = settle(cash)?;
+                        settled += per_lot;
+                        for (value, lots) in values.iter_mut().zip(&lots) {
+                            *value += per_lot * lots;
+                        }
                     }
-                    time = node;
-                    // Affine in t: the endpoints enclose the open segment.
-                    for at in 0..count {
-                        low[at] = value[at].min(points[points.len() - 1][at].profit.lower);
-                        high[at] = value[at].max(points[points.len() - 1][at].profit.upper);
-                    }
+                    value.clone_from(&values);
+                    ended = true;
                 }
+                publish(time, &values, error, here, settled);
             }
-            // The node itself is after any settlement there.
-            for cash in self.funding.iter().filter(|cash| cash.remaining_seconds == node) {
-                for (value, &payment) in value.iter_mut().zip(&cash.cash_by_state) {
-                    *value += point_of(payment);
-                }
+            if !ended {
+                return Err("finite-horizon segment lost its end".into());
             }
-            publish(node, &value, &low, &high, &mut nodes, &mut points, &mut bands)?;
-            if node == now {
-                now_values = Some(value.clone());
-            }
+            carried += end_error;
+            start = end;
         }
-        eprintln!("inventory SMDP finite horizon: {} nodes, step {step:.4}s, {steps} steps over {horizon:.0}s", nodes.len());
-        let values = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(), nodes, points, bands };
-        Ok((values, now_values.ok_or("finite-horizon publication lacks the current node")?))
+        // The live decision reads only the window [low, now]: its errors are
+        // reported apart from the calendar's largest (a long segment far
+        // from the clock, between settlements, has a wide chord that no
+        // decision reads).
+        let read = nodes.partition_point(|&time| time < low);
+        let window_error = errors.get(read..).unwrap_or(&[]).iter().copied().fold(0.0_f64, f64::max);
+        let window_sojourn = transient.get(read..).unwrap_or(&[]).iter().flatten()
+            .fold(0.0_f64, |largest, part| largest.max(part.abs()));
+        eprintln!("inventory SMDP finite horizon: {} nodes ({extended} by the affine regime), uniformization rate {fastest:.4}/s, {steps} steps over {horizon:.0}s; numerical error (chord, extension, carried) {window_error:.3e} over the decision's read window [{low:.0}, {now:.0}] s, {unresolved:.3e} largest anywhere on the calendar, {carried:.3e} carried from earlier segments; sojourn-shaped part (not resolved: bounded per state, `step_error`) {window_sojourn:.3e} over the read window, {sojourn:.3e} anywhere",
+            nodes.len());
+        let at = nodes.iter().position(|&time| time == now).filter(|&at| at > 0)
+            .ok_or("finite-horizon publication lacks the current node")?;
+        let profit = |node: usize, state: usize| scores[node][state];
+        let at_now: Vec<f64> = (0..count).map(|state| profit(at, state)).collect();
+        let slope: Vec<f64> = (0..count)
+            .map(|state| (profit(at, state) - profit(at - 1, state)) / (nodes[at] - nodes[at - 1])).collect();
+        // Published: only the nodes the live decision can read, from the
+        // last node at or below `low` (the read window of the latest clock
+        // the publication serves) to the clock's own node (final design
+        // §16.3: immutable snapshots, no repeated full payloads). The rest of
+        // the calendar served this solve only (the advantages above, the
+        // values at its own clock) and is not kept.
+        let from = nodes.partition_point(|&time| time <= low).saturating_sub(1);
+        let values = InventoryValues {
+            horizon, lots: self.states.iter().map(|state| state.lots).collect(),
+            nodes: nodes[from..=at].to_vec(), scores: scores[from..=at].to_vec(), errors: errors[from..at].to_vec(),
+            transient: transient[from..=at].to_vec(), settlements: settlements[from..=at].to_vec(),
+            clock_floor: earliest_clock,
+        };
+        eprintln!("inventory SMDP published values: {} of {} nodes over [{:.0}, {now:.0}] s × {count} states",
+            values.nodes.len(), nodes.len(), values.nodes[0]);
+        Ok((values, at_now, slope, stopped))
     }
 
-    /// Reference policy improvement on the point review laws (#407 D):
-    /// Howard iteration of the average-reward SMDP anchored at zero
-    /// inventory. Every state may also exit to zero inventory at its
-    /// authorized terminal disposal, which keeps the policy unichain. The
-    /// published values are the finite-calendar evaluation of the policy
-    /// actually published: materialized quotes, Wait everywhere else.
-    pub(crate) fn improve_reference_smdp<T>(
+    /// Reference policy improvement and its published values (#407 K5/K6).
+    ///
+    /// Extension points (kept for the follow-up that evaluates a published
+    /// policy under new laws): the starting policy is chosen in one place
+    /// (`let mut policy: Vec<Option<usize>> = vec![None; count]`, Wait
+    /// everywhere), the improvement rounds in one loop, and the stop reason
+    /// is the one `stopped` value; the published geometry comes back through
+    /// `InventoryPolicy::geometry` and is carried in `LocalReview::policy`.
+    ///
+    /// States are inventories with no working order and no pending command.
+    /// The actions of a state are Wait (one review) and each scanned quote's
+    /// regenerative cycle (`kernel::ReferenceCycle`): Post, then the
+    /// published continuation policy until the order is gone, with every
+    /// reward, second and successor inventory of the cycle in one law. No
+    /// exit to zero inventory is offered and no return to an anchor is
+    /// required: a policy with several closed classes is evaluated class by
+    /// class (`smdp::evaluate`). Howard's improvement starts from Wait
+    /// everywhere and compares totals (the successors' gain, then
+    /// R + P b − g τ); it stops when no state improves beyond the
+    /// evaluation's own residuals, or at the round or time budget, and the
+    /// last evaluated policy is the one materialized, with the reason
+    /// logged. The published values are the finite-calendar evaluation of
+    /// the policy actually published (materialized quotes at their own
+    /// state's cycle, Wait everywhere else), with the gain and bias of that
+    /// same policy as its long-run reference.
+    pub(crate) fn improve_reference_smdp(
         mut self,
         horizon: f64,
         remaining: Interval,
         constraints: &OperatingConstraints,
+        plan: &mut SolvePlan,
         work: &mut dyn SolverWork,
-        model_error_for_policy: impl FnOnce(&Self, &InventoryValues, &[Option<InventoryState>], &mut dyn SolverWork) -> Result<(ValueVector, T)>,
-        mut scan: impl FnMut(
-            &InventoryState, Option<&InventoryState>, usize, &mut dyn SolverWork,
-        ) -> Result<(Vec<InventoryState>, Option<usize>)>,
-    ) -> Result<(Self, InventoryValues, Vec<bool>, T)> {
-        use super::smdp::ReviewLaw;
+        mut scan: impl FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)>,
+        mut legal: impl FnMut(i64, &ReferenceQuote, &mut dyn SolverWork) -> Result<bool>,
+    ) -> Result<(Self, InventoryValues, OpportunityLaw, ReferenceSolveReport)> {
+        use super::kernel::ReferenceCycle;
+        use super::smdp::{ReviewLaw, Solution};
         remaining.validate()?;
+        constraints.validate()?;
         if remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon {
             return Err("invalid inventory improvement domain".into());
         }
@@ -2741,449 +1286,381 @@ impl InventoryPolicy {
         let index = move |lots: i64| -> Option<usize> {
             usize::try_from(i128::from(lots) - i128::from(first)).ok().filter(|&at| at < count)
         };
-        let anchor = index(0).ok_or("Unknown: SMDP anchor (zero inventory) is outside the lattice")?;
-        // Actions per state: 0 the incumbent (wait), 1 exit at the disposal
-        // score, 2 + k the anchor's quote k translated to the state.
-        let mut laws: Vec<[ReviewLaw; 2]> = Vec::with_capacity(count);
-        for state in &self.states {
-            let incumbent = state.point_review_law(constraints, &index)?;
-            let exit = ReviewLaw {
-                reward: point_of(constraints.score(&state.disposal)?),
-                seconds: incumbent.seconds,
-                successors: vec![(anchor, 1.0)],
-                reward_per_lot: 0.0,
-            };
-            laws.push([incumbent, exit]);
-        }
+        // Quotes are scanned at zero inventory, which is also the preferred
+        // anchor of the class that holds it.
+        let anchor = index(0).ok_or("Unknown: zero inventory is outside the reference lattice")?;
+        let waits: Vec<ReviewLaw> = self.states.iter().enumerate()
+            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)] }).collect();
+        // Reward per second of holding each inventory with no order: its
+        // price drift, path risk and margin, from its own Wait law.
+        let holding: Vec<f64> = waits.iter().map(|wait| wait.reward / wait.seconds).collect();
+        let request_weight = constraints.resources[super::reward::REQUESTS];
+        let capital_weight = constraints.resources[super::reward::CAPITAL_SECONDS];
+        // The law of a cycle from state `at`: the cycle's own reward, the
+        // holding reward of each inventory it passes for the time it spends
+        // there, and the inventory it ends at. None when a fill would leave
+        // the lattice.
+        let cycle_law = |cycle: &ReferenceCycle, at: usize| -> Option<ReviewLaw> {
+            let mut reward = cycle.profit - request_weight * cycle.requests - capital_weight * cycle.capital_seconds;
+            let mut successors = Vec::with_capacity(cycle.reach.len() + 1);
+            let (mut above, mut rested) = (1.0, 0.0);
+            for filled in 0..=cycle.reach.len() {
+                let target = usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count)?;
+                let next = cycle.reach.get(filled).copied().unwrap_or(0.0);
+                if above - next > 0.0 {
+                    successors.push((target, above - next));
+                }
+                above = next;
+                if let Some(&rest) = cycle.rest.get(filled) {
+                    reward += holding[target] * (rest - rested);
+                    rested = rest;
+                }
+            }
+            let law = ReviewLaw { reward, seconds: cycle.seconds, successors };
+            law.validate(count).ok().map(|()| law)
+        };
         let incumbents_ms = started.elapsed().as_millis();
-        let time_left_ms = work.time_left().map(|left| left.as_millis());
-        // A quote's review law (fill probability, duration, fill sizes) does
-        // not depend on the inventory it is posted from; only the holding
-        // part of the reward does. Scan the quotes once, at the anchor, within
-        // half of the time left, and translate them to every state.
-        let scan_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
-        let mut anchor_quotes: Vec<(ReviewLaw, InventoryState)> = Vec::new();
+        // A quote's cycle (fills, duration, order rewards) does not depend
+        // on the inventory it is posted from; the holding reward, the lattice
+        // and each added lot's margin do. Scan the quotes once, at zero
+        // inventory, within the scan stage; `cycle_law` places them at
+        // every state, and a chosen quote is valued again at its own state.
+        // The scan stops at the end of its stage or when the solve's
+        // resources stop it, with the quotes it has.
+        let scan_end = plan.begin("quote scan")?;
+        let mut quotes: Vec<(Arc<ReferenceCycle>, ReferenceQuote)> = Vec::new();
         let (mut refused, mut first_refusal, mut scan_complete) = (0usize, None::<String>, true);
         let mut offset = Some(0);
         while let Some(start) = offset {
-            if start > 0 && scan_end.is_some_and(|end| std::time::Instant::now() >= end) {
+            if scan_end.is_some_and(|end| std::time::Instant::now() >= end) {
                 scan_complete = false;
                 break;
             }
-            POINT_SCAN.with(|flag| flag.set(true));
-            let scanned_chunk = scan(&self.states[anchor], None, start, work);
-            POINT_SCAN.with(|flag| flag.set(false));
-            let (choices, next) = scanned_chunk?;
+            let (choices, next) = match scan(self.states[anchor].lots, None, start, work) {
+                Ok(scanned) => scanned,
+                Err(reason) if solver_resource_exhausted(&reason) => {
+                    scan_complete = false;
+                    first_refusal.get_or_insert(reason);
+                    break;
+                }
+                Err(reason) => return Err(reason),
+            };
             if next.is_some_and(|next| next <= start) {
                 return Err("inventory surface scan did not advance".into());
             }
             offset = next;
             for choice in choices {
-                if choice.lots != self.states[anchor].lots || choice.disposal != self.states[anchor].disposal {
-                    return Err("reference action changes inventory or terminal disposal contract".into());
+                if choice.inventory_lots != self.states[anchor].lots {
+                    return Err("reference quote scanned at another inventory".into());
                 }
-                match choice.point_review_law(constraints, &index) {
-                    Ok(law) => anchor_quotes.push((law, choice)),
-                    Err(reason) => {
+                match choice.cycle.clone() {
+                    Some(cycle) => quotes.push((cycle, choice)),
+                    None => {
                         refused += 1;
-                        first_refusal.get_or_insert(reason);
+                        first_refusal.get_or_insert_with(|| "Unknown: reference quote has no regenerative cycle".into());
                     }
                 }
             }
         }
         let scan_ms = started.elapsed().as_millis();
-        // Lots of each state; the anchor is zero inventory.
-        let lots: Vec<f64> = self.states.iter().map(|state| state.lots as f64).collect();
-        // Holding reward per second of waiting, relative to the anchor.
-        let holding: Vec<f64> = laws.iter()
-            .map(|[wait, _]| wait.reward / wait.seconds - laws[anchor][0].reward / laws[anchor][0].seconds)
-            .collect();
-        // R + P b − g τ of anchor quote k translated to state `at`; None when
-        // a fill would leave the lattice. Translation adds the holding rate
-        // difference over the review and the path-risk cross term, linear in
-        // the state's inventory (#576).
-        let translated_score = |k: usize, at: usize, solution: &super::smdp::Solution| -> Option<f64> {
-            let law = &anchor_quotes[k].0;
-            let mut expected = 0.0;
-            for &(target, probability) in &law.successors {
-                if probability == 0.0 { continue; }
-                let target = (target + at).checked_sub(anchor).filter(|&target| target < count)?;
-                expected += probability * solution.bias[target];
-            }
-            Some(law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at] + expected
-                - solution.gain * law.seconds)
-        };
-        // Two-sided actions (#485): a bid k and an ask l resting through the
-        // same review. One public trade fills one resting side, so when no
-        // public row can fill both a bid and an ask, the pair's point law is
-        // the bid's plus the ask's minus waiting's: L_kl = L_k + L_l − L_wait
-        // (rewards, successor masses and cross terms; the reviews share one
-        // public law and so one mean duration). Pair choices are encoded
-        // after the single quotes as 2 + K + k·K + l.
-        let quotes = anchor_quotes.len();
-        let anchor_law = self.states[anchor].rate.review().map(|review| Arc::clone(&review.law));
-        let mut sides = Vec::with_capacity(quotes);
-        let mut bid_rows: Vec<bool> = Vec::new();
-        let mut ask_rows: Vec<bool> = Vec::new();
-        for (law, state) in &anchor_quotes {
-            work.charge(1)?;
-            let review = state.rate.review()
-                .filter(|review| anchor_law.as_ref().is_some_and(|shared| Arc::ptr_eq(&review.law, shared)));
-            let side = match (state.reference_action.as_ref(), review) {
-                (Some(quote), Some(review)) if law.seconds == laws[anchor][0].seconds => {
-                    let rows = if quote.side > 0 { &mut bid_rows } else { &mut ask_rows };
-                    rows.resize(review.row_ends.len(), false);
-                    let mut start = 0;
-                    for (row, &end) in review.row_ends.iter().enumerate() {
-                        rows[row] |= review.outcomes[start..end].iter()
-                            .any(|outcome| outcome.probability.upper > 0.0 && outcome.signed_fill_lots != (0, 0));
-                        start = end;
-                    }
-                    quote.side
-                }
-                _ => 0,
-            };
-            sides.push(side);
-        }
-        let pairs_enabled = !bid_rows.is_empty() && !ask_rows.is_empty()
-            && bid_rows.iter().zip(&ask_rows).all(|(&bid, &ask)| !(bid && ask));
-        if !pairs_enabled && !bid_rows.is_empty() && !ask_rows.is_empty() {
-            eprintln!("inventory SMDP: two-sided quotes refused, a public row can fill both sides");
-        }
-        let pair_law = |bid: usize, ask: usize| -> Option<ReviewLaw> {
-            if !pairs_enabled || sides[bid] != 1 || sides[ask] != -1 {
-                return None;
-            }
-            let (bid_law, ask_law, wait) = (&anchor_quotes[bid].0, &anchor_quotes[ask].0, &laws[anchor][0]);
-            let mut successors: BTreeMap<usize, f64> = BTreeMap::new();
-            for (law, sign) in [(bid_law, 1.0), (ask_law, 1.0), (wait, -1.0)] {
-                for &(target, probability) in &law.successors {
-                    if target != anchor {
-                        *successors.entry(target).or_insert(0.0) += sign * probability;
-                    }
-                }
-            }
-            if successors.values().any(|&probability| probability < 0.0) {
-                return None;
-            }
-            let moved: f64 = successors.values().sum();
-            successors.insert(anchor, (1.0 - moved).max(0.0));
-            let law = ReviewLaw {
-                reward: bid_law.reward + ask_law.reward - wait.reward,
-                seconds: bid_law.seconds,
-                successors: successors.into_iter().filter(|&(_, probability)| probability > 0.0).collect(),
-                reward_per_lot: bid_law.reward_per_lot + ask_law.reward_per_lot - wait.reward_per_lot,
-            };
-            law.validate(count).ok().map(|()| law)
-        };
-        let decode = |choice: usize| ((choice - 2 - quotes) / quotes, (choice - 2 - quotes) % quotes);
-        let translate = |law: &ReviewLaw, at: usize| ReviewLaw {
-            reward: law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at],
-            seconds: law.seconds,
-            successors: law.successors.iter().filter(|(_, p)| *p != 0.0)
-                .map(|&(target, p)| (target + at - anchor, p)).collect(),
-            reward_per_lot: law.reward_per_lot,
-        };
-        let law_of = |at: usize, choice: usize| -> ReviewLaw {
-            match choice {
-                0 | 1 => laws[at][choice].clone(),
-                k if k < 2 + quotes => translate(&anchor_quotes[k - 2].0, at),
-                k => {
-                    let (bid, ask) = decode(k);
-                    // Pairs are chosen only when their law exists.
-                    pair_law(bid, ask).map_or_else(|| laws[at][0].clone(), |law| translate(&law, at))
-                }
-            }
-        };
-        // R + P b − g τ of a pair at `at`: both legs' translated scores less
-        // waiting's, on reviews of one mean duration.
-        let pair_score = |bid: usize, ask: usize, at: usize, solution: &super::smdp::Solution| -> Option<f64> {
-            if laws[at][0].seconds != anchor_quotes[bid].0.seconds {
-                return None;
-            }
-            pair_law(bid, ask)?;
-            Some(translated_score(bid, at, solution)? + translated_score(ask, at, solution)?
-                - laws[at][0].score(solution))
-        };
         {
-            // The anchor's incumbent and its best few quotes, at b = 0.
-            let mut best: Vec<(f64, usize)> = anchor_quotes.iter().enumerate()
-                .map(|(k, (law, _))| (law.reward / law.seconds, k)).collect();
+            let mut best: Vec<(f64, usize)> = quotes.iter().enumerate()
+                .filter_map(|(k, (cycle, _))| cycle_law(cycle, anchor).map(|law| (law.reward, k))).collect();
             best.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let describe = |law: &ReviewLaw, state: Option<&InventoryState>| {
-                let quote = state.and_then(|state| state.reference_action.as_ref())
-                    .map(|quote| (quote.side, quote.price_ticks, quote.lots));
-                let moved: f64 = law.successors.iter().filter(|(target, _)| *target != anchor).map(|(_, p)| p).sum();
-                format!("{quote:?} R {:.6} tau {:.3}s fill-p {:.4}", law.reward, law.seconds, moved)
-            };
-            eprintln!("inventory SMDP anchor: wait {} | best {}", describe(&laws[anchor][0], None),
-                best.iter().take(3).map(|&(_, k)| describe(&anchor_quotes[k].0, Some(&anchor_quotes[k].1)))
-                    .collect::<Vec<_>>().join(" | "));
+            eprintln!("inventory SMDP anchor: wait R {:.6} tau {:.3}s | best cycles {}", waits[anchor].reward, waits[anchor].seconds,
+                best.iter().take(3).map(|&(reward, k)| {
+                    let (cycle, quote) = &quotes[k];
+                    let quote = (quote.side, quote.price_ticks, quote.lots);
+                    format!("{quote:?} R {reward:.6} tau {:.3}s fill-p {:.4}", cycle.seconds, cycle.reach.first().copied().unwrap_or(0.0))
+                }).collect::<Vec<_>>().join(" | "));
         }
-        eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, time left {time_left_ms:?} ms, anchor scan {} ms, {} quotes, complete {scan_complete}",
-            scan_ms - incumbents_ms, anchor_quotes.len());
-        // Howard policy iteration from wait at the anchor and exit elsewhere.
-        let solve_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
-        let mut policy: Vec<usize> = (0..count).map(|at| usize::from(at != anchor)).collect();
-        let evaluate_policy = |policy: &[usize]| {
-            let chosen: Vec<ReviewLaw> = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect();
+        eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, anchor scan {} ms, {} quote cycles, complete {scan_complete}",
+            scan_ms - incumbents_ms, quotes.len());
+        // Howard policy iteration from Wait everywhere (a legal policy that
+        // every state can evaluate): `policy[at]` is None for Wait or the
+        // scanned quote.
+        let law_of = |at: usize, choice: Option<usize>| -> Result<ReviewLaw> {
+            match choice {
+                None => Ok(waits[at].clone()),
+                Some(k) => cycle_law(&quotes[k].0, at).ok_or_else(|| "SMDP policy quote left the lattice".into()),
+            }
+        };
+        let evaluate_policy = |policy: &[Option<usize>]| -> Result<Solution> {
+            let chosen = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect::<Result<Vec<_>>>()?;
             super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor)
         };
+        // Improvement stops at the end of its stage, checked at every state
+        // of a round: a round that cannot finish is dropped and the last
+        // evaluated policy is the one published (final design §9).
+        let solve_end = plan.begin("policy improvement")?;
+        let mut policy: Vec<Option<usize>> = vec![None; count];
         let mut solution = evaluate_policy(&policy)?;
-        let mut rounds = 0usize;
-        while rounds < count && !solve_end.is_some_and(|end| std::time::Instant::now() >= end) {
-            rounds += 1;
-            let tolerance = solution.residual;
+        let (mut rounds, mut stopped) = (0usize, String::from("no state improves"));
+        let mut budget_stops: Vec<String> = Vec::new();
+        if !scan_complete {
+            budget_stops.push("quote scan".into());
+        }
+        let mut improvement_by_budget = false;
+        let mut legality: Vec<Option<bool>> = Vec::new();
+        if let Err(reason) = reserve_solver_items::<Option<bool>>(work, count.saturating_mul(quotes.len())) {
+            if !solver_resource_exhausted(&reason) {
+                return Err(reason);
+            }
+            stopped = reason;
+            improvement_by_budget = true;
+        } else {
+            legality = vec![None; count.saturating_mul(quotes.len())];
+        }
+        let out_of_time = || solve_end.is_some_and(|end| std::time::Instant::now() >= end);
+        'improve: while legality.len() == count.saturating_mul(quotes.len()) && !quotes.is_empty() {
+            if rounds >= count {
+                stopped = "round budget".into();
+                break;
+            }
+            if out_of_time() {
+                stopped = "time budget".into();
+                improvement_by_budget = true;
+                break;
+            }
+            let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
+            let gain_tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
+            let tolerance = solution.residual + solution.forward_error;
+            // (P_a g, R_a + P_a b − g_i τ_a) of an action at state `at`.
+            let totals = |law: &ReviewLaw, at: usize| (law.expected_gain(&solution), law.score(at, &solution));
             let mut next = policy.clone();
             for at in 0..count {
-                work.charge(1)?;
-                let score = |choice: usize| match choice {
-                    0 | 1 => Some(laws[at][choice].score(&solution)),
-                    k if k < 2 + quotes => translated_score(k - 2, at, &solution),
-                    k => {
-                        let (bid, ask) = decode(k);
-                        pair_score(bid, ask, at, &solution)
+                if out_of_time() {
+                    stopped = format!("time budget, in round {}", rounds + 1);
+                    improvement_by_budget = true;
+                    break 'improve;
+                }
+                if let Err(reason) = work.charge(quotes.len() + 1) {
+                    if !solver_resource_exhausted(&reason) {
+                        return Err(reason);
                     }
-                };
-                let incumbent = score(policy[at]).ok_or("SMDP incumbent left the lattice")?;
-                let (mut best, mut value) = (policy[at], incumbent);
-                // The best pair is the best bid with the best ask: the pair
-                // score separates into its legs' advantages over waiting.
-                let mut best_leg: [Option<(f64, usize)>; 2] = [None, None];
-                for choice in 0..quotes + 2 {
-                    let Some(candidate) = score(choice) else { continue };
-                    if candidate > value {
-                        (best, value) = (choice, candidate);
+                    stopped = reason;
+                    improvement_by_budget = true;
+                    break 'improve;
+                }
+                let incumbent = totals(&law_of(at, policy[at])?, at);
+                let mut best = (policy[at], incumbent);
+                // Only the quotes legal at this inventory are its actions
+                // (final design §9: the legal domain, fills and command laws
+                // are checked per target state), each judged once.
+                let mut candidates = vec![(None, Some(waits[at].clone()))];
+                for (k, (cycle, quote)) in quotes.iter().enumerate() {
+                    let slot = at * quotes.len() + k;
+                    if legality[slot].is_none() {
+                        legality[slot] = Some(match legal(self.states[at].lots, quote, work) {
+                            Ok(legal) => legal,
+                            Err(reason) if solver_resource_exhausted(&reason) => {
+                                stopped = reason;
+                                improvement_by_budget = true;
+                                break 'improve;
+                            }
+                            Err(reason) => return Err(reason),
+                        });
                     }
-                    if choice >= 2 && pairs_enabled && sides[choice - 2] != 0 {
-                        let leg = &mut best_leg[usize::from(sides[choice - 2] < 0)];
-                        if leg.is_none_or(|(score, _)| candidate > score) {
-                            *leg = Some((candidate, choice - 2));
-                        }
+                    if legality[slot] == Some(true) {
+                        candidates.push((Some(k), cycle_law(cycle, at)));
                     }
                 }
-                if let [Some((_, bid)), Some((_, ask))] = best_leg
-                    && let Some(candidate) = pair_score(bid, ask, at, &solution)
-                    && candidate > value
-                {
-                    (best, value) = (2 + quotes + bid * quotes + ask, candidate);
+                for (choice, law) in candidates {
+                    let Some(law) = law else { continue };
+                    let candidate = totals(&law, at);
+                    let better = candidate.0 > best.1.0 + gain_tolerance
+                        || (candidate.0 >= best.1.0 - gain_tolerance && candidate.1 > best.1.1);
+                    if better {
+                        best = (choice, candidate);
+                    }
                 }
-                if best != policy[at] && value > incumbent + tolerance {
-                    next[at] = best;
+                let improves = best.1.0 > incumbent.0 + gain_tolerance
+                    || (best.1.0 >= incumbent.0 - gain_tolerance && best.1.1 > incumbent.1 + tolerance);
+                if best.0 != policy[at] && improves {
+                    next[at] = best.0;
                 }
             }
             if next == policy {
                 break;
             }
-            // The average-reward comparison holds only for a policy that
-            // returns to the anchor within the mandate. Changed states that
-            // cannot reach the anchor, or reach it only after the remaining
-            // mandate in expectation, go back to their previous action;
-            // repeat until the improved policy is admissible.
-            let mut accepted = None;
-            loop {
-                // Breadth-first search backwards from the anchor.
-                let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); count];
-                for at in 0..count {
-                    for (target, probability) in law_of(at, next[at]).successors {
-                        if probability > 0.0 && target != at {
-                            predecessors[target].push(at);
-                        }
-                    }
+            match evaluate_policy(&next) {
+                Ok(evaluated) => {
+                    policy = next;
+                    solution = evaluated;
+                    rounds += 1;
                 }
-                let mut reaches = vec![false; count];
-                reaches[anchor] = true;
-                let mut frontier = vec![anchor];
-                while let Some(target) = frontier.pop() {
-                    for &at in &predecessors[target] {
-                        if !reaches[at] {
-                            reaches[at] = true;
-                            frontier.push(at);
-                        }
-                    }
-                }
-                let mut reverted = false;
-                for at in 0..count {
-                    if !reaches[at] && next[at] != policy[at] {
-                        next[at] = policy[at];
-                        reverted = true;
-                    }
-                }
-                if reverted {
-                    continue;
-                }
-                let Ok(evaluated) = evaluate_policy(&next) else { break };
-                for at in 0..count {
-                    if evaluated.return_seconds[at] > remaining.upper && next[at] != policy[at] {
-                        next[at] = policy[at];
-                        reverted = true;
-                    }
-                }
-                if !reverted {
-                    accepted = Some(evaluated);
+                // The step has no evaluation: the last evaluated policy stays.
+                Err(reason) => {
+                    stopped = format!("an improvement step had no evaluation: {reason}");
                     break;
                 }
             }
-            match accepted {
-                Some(evaluated) if next != policy => {
-                    policy = next;
-                    solution = evaluated;
-                }
-                _ => break,
-            }
         }
-        let chosen_quotes = policy.iter().filter(|&&choice| choice >= 2).count();
-        let chosen_pairs = policy.iter().filter(|&&choice| choice >= 2 + quotes).count();
-        let exits = (0..count).filter(|&at| at != anchor && policy[at] == 1).count();
-        eprintln!("inventory SMDP: {} anchor quotes refused {refused} {first_refusal:?}, {rounds} rounds, gain {:.6}/s residual {:.3e}, quotes {chosen_quotes} (pairs {chosen_pairs}) exits {exits}, bias at 0 ±1 {:?}, {} ms",
-            anchor_quotes.len(), solution.gain, solution.residual,
+        let chosen_quotes = policy.iter().flatten().count();
+        eprintln!("inventory SMDP: {} quote cycles, refused {refused} {first_refusal:?}, {rounds} rounds (stopped: {stopped}), {} closed classes, gain at 0 {:.6}/s, residual {:.3e}, gain residual {:.3e}, quotes {chosen_quotes}, bias at 0 ±1 {:?}, {} ms",
+            quotes.len(), solution.anchors.len(), solution.gain[anchor], solution.residual, solution.gain_residual,
             [anchor.checked_sub(1), Some(anchor), Some(anchor + 1).filter(|&at| at < count)].map(|at| at.map(|at| solution.bias[at])),
             started.elapsed().as_millis());
-        // Materialize the chosen quotes on their own states, nearest the
-        // anchor first, within half of the time then left. A state that is
-        // not reached, or whose quote cannot be valued there, keeps waiting.
-        let mut possibly_positive = vec![false; count];
-        let mut replaced: Vec<Option<InventoryState>> = Vec::new();
-        replaced.resize_with(count, || None);
+        // Materialize the chosen quotes on their own states, nearest zero
+        // inventory first, within the materialization stage. A state that
+        // is not reached, or whose quote has no cycle there, waits.
         let mut published_laws: Vec<Option<ReviewLaw>> = vec![None; count];
-        let materialize_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
-        let mut order: Vec<usize> = (0..count).filter(|&at| policy[at] >= 2).collect();
+        let materialize_end = plan.begin("materialization")?;
+        let mut materialization_by_budget = false;
+        let mut order: Vec<usize> = (0..count).filter(|&at| policy[at].is_some()).collect();
         order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
         let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
+        let mut window = waits.iter().map(|wait| wait.seconds).fold(0.0, f64::max);
         for at in order {
             if materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                first_failure.get_or_insert_with(|| "materialization time budget".into());
+                materialization_by_budget = true;
                 break;
             }
-            let legs = if policy[at] < 2 + quotes {
-                vec![policy[at] - 2]
-            } else {
-                let (bid, ask) = decode(policy[at]);
-                vec![bid, ask]
-            };
-            let mut completes = Vec::with_capacity(legs.len());
-            for k in legs {
-                let mut action = anchor_quotes[k].1.clone();
-                action.lots = self.states[at].lots;
-                action.disposal = self.states[at].disposal.clone();
-                match scan(&self.states[at], Some(&action), 0, work) {
-                    Ok((mut rows, None)) if rows.len() == 1 => {
-                        let mut complete = rows.pop().ok_or("selected reference reward is missing")?;
-                        if complete.lots != action.lots || complete.disposal != action.disposal {
-                            return Err("materialized reference changes the selected transition".into());
-                        }
-                        complete.reference_action = action.reference_action;
-                        completes.push(complete);
-                    }
-                    Ok(_) => {
-                        first_failure.get_or_insert_with(|| "selected reference did not materialize on its source cut".into());
-                        break;
-                    }
-                    Err(reason) => {
-                        first_failure.get_or_insert(reason);
-                        break;
-                    }
+            let Some(k) = policy[at] else { continue };
+            let lots = self.states[at].lots;
+            let quote = match scan(lots, Some(&quotes[k].1), 0, work) {
+                Ok((mut rows, None)) if rows.len() == 1 => rows.pop(),
+                Ok(_) => {
+                    first_failure.get_or_insert_with(|| "selected reference quote has no cycle at its own inventory".into());
+                    None
                 }
-            }
-            let complete = match completes.len() {
-                _ if completes.len() != if policy[at] < 2 + quotes { 1 } else { 2 } => None,
-                1 => completes.pop(),
-                _ => {
-                    let lattice = self.states[0].lots..=self.states[count - 1].lots;
-                    match InventoryState::paired(&completes[0], &completes[1], &self.states[at], &lattice, work) {
-                        Ok(pair) => Some(pair),
-                        Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
-                        Err(reason) => {
-                            first_failure.get_or_insert(reason);
-                            None
-                        }
-                    }
+                Err(reason) if solver_resource_exhausted(&reason) => {
+                    first_failure.get_or_insert(reason);
+                    materialization_by_budget = true;
+                    break;
+                }
+                Err(reason) => {
+                    first_failure.get_or_insert(reason);
+                    None
                 }
             };
-            let Some(mut complete) = complete else {
+            // The published action is valued by its own cycle at its own state.
+            let valued = quote.and_then(|quote| {
+                let cycle = quote.cycle.clone()?;
+                let law = cycle_law(&cycle, at)?;
+                Some((quote, cycle, law))
+            });
+            let Some((quote, cycle, law)) = valued else {
                 failed += 1;
                 continue;
             };
-            // The published action is valued by its own law at its own state.
-            let law = match complete.point_review_law(constraints, &index) {
-                Ok(law) => law,
-                Err(reason) => {
-                    failed += 1;
-                    first_failure.get_or_insert(reason);
-                    continue;
-                }
-            };
-            if let Some(quote) = &mut complete.reference_action {
-                quote.inventory_lots = complete.lots;
-                quote.ranking_margin_per_second = None;
+            if quote.inventory_lots != lots {
+                return Err("materialized reference quote changes its inventory".into());
             }
+            window = window.max(cycle.window_seconds);
             materialized += 1;
             published_laws[at] = Some(law);
-            let waiting = std::mem::replace(&mut self.states[at], complete);
-            replaced[at] = Some(waiting);
+            self.states[at].reference_action = Some(quote);
         }
         eprintln!("inventory SMDP materialized {materialized}/{chosen_quotes}, failed {failed} {first_failure:?}, {} ms",
             started.elapsed().as_millis());
-        // Re-evaluate the policy actually published (#485): materialized
-        // quotes, Wait where a chosen quote did not materialize, and exit
-        // where the improvement chose it as the average-reward closure.
-        {
-            let average: Vec<&ReviewLaw> = (0..count).map(|at| match &published_laws[at] {
-                Some(law) => law,
-                None if policy[at] == 1 => &laws[at][1],
-                None => &laws[at][0],
-            }).collect();
-            match super::smdp::evaluate(&average, anchor) {
-                Ok(published) => eprintln!("inventory SMDP published policy: gain {:.6}/s (improved {:.6}/s) residual {:.3e}",
-                    published.gain, solution.gain, published.residual),
-                Err(reason) => eprintln!("inventory SMDP published policy has no average-reward evaluation: {reason}"),
-            }
-        }
-        // Finite-calendar values of the published policy. The frozen policy
-        // executes no exit, so every state without a quote waits through to
-        // its terminal disposal. A quote whose advantage over waiting at the
-        // current clock is not positive under these values goes back to
-        // Wait, and the published policy is evaluated again.
+        // Finite-calendar values of the policy actually published, with its
+        // own gain and bias as the long-run reference. A quote whose total
+        // advantage over waiting at the current clock is not positive under
+        // these values goes back to Wait, and the published policy is
+        // evaluated again: the published policy and its values are one.
         let now = remaining.upper;
-        let advantage_of = |law: &ReviewLaw, at: usize, values: &[f64]| -> f64 {
-            let moved: f64 = law.successors.iter().map(|&(target, probability)| probability * (values[target] - values[at])).sum();
-            (law.reward + moved) / law.seconds
-        };
-        let mut values = loop {
+        let evaluate = |policy: &Self, published_laws: &[Option<ReviewLaw>], deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
-                .map(|at| published_laws[at].as_ref().unwrap_or(&laws[at][0])).collect();
-            let (values, at_now) = self.finite_horizon_values(horizon, now, &published, constraints, work)?;
-            let mut reverted = 0usize;
-            for at in 0..count {
-                let Some(law) = &published_laws[at] else { continue };
-                let advantage = advantage_of(law, at, &at_now) - advantage_of(&laws[at][0], at, &at_now);
-                if advantage > 0.0 {
-                    if let Some(quote) = &mut self.states[at].reference_action {
-                        quote.improvement_per_second = Interval::point(advantage);
-                    }
-                    possibly_positive[at] = true;
-                    continue;
-                }
-                let waiting = replaced[at].take().ok_or("reverted quote lost its waiting state")?;
-                self.states[at] = waiting;
-                published_laws[at] = None;
-                possibly_positive[at] = false;
-                reverted += 1;
-            }
-            if reverted == 0 {
-                break values;
-            }
-            eprintln!("inventory SMDP: {reverted} quotes without a positive finite-horizon advantage wait instead");
+                .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
+            let reference = super::smdp::evaluate(&published, anchor)?;
+            eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {:.6}/s), residual {:.3e}, forward error {:.3e}",
+                reference.anchors.len(), reference.gain[anchor], solution.gain[anchor], reference.residual, reference.forward_error);
+            let (values, at_now, slope, stopped) = policy.finite_horizon_values(
+                horizon, now, remaining.lower, window, &published, &reference, constraints, deadline, work,
+            )?;
+            Ok::<_, String>((values, at_now, slope, reference, stopped))
         };
-        let (model_error, provisional) = model_error_for_policy(&self, &values, &replaced, work)?;
-        let model_error = model_error.hull(&ValueVector::zero())?;
-        if model_error != ValueVector::zero() {
-            for row in values.points.iter_mut().chain(&mut values.bands) {
-                work.charge(row.len())?;
-                for value in row {
-                    *value = with_model_error(value, &model_error)?;
-                }
+        // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
+        // its own duration against the same values, less waiting's.
+        let advantages = |published_laws: &[Option<ReviewLaw>], at_now: &[f64], slope: &[f64]| -> Vec<Option<f64>> {
+            let total = |law: &ReviewLaw, at: usize| -> f64 {
+                law.reward - at_now[at]
+                    + law.successors.iter().map(|&(target, probability)| probability * (at_now[target] - slope[target] * law.seconds)).sum::<f64>()
+            };
+            (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
+        };
+        let (mut values, at_now, slope, mut reference, mut values_stopped) =
+            evaluate(&self, &published_laws, plan.begin("calendar values")?, work)?;
+        let mut advantage = advantages(&published_laws, &at_now, &slope);
+        let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|advantage| !(advantage > 0.0))).collect();
+        if !reverted.is_empty() {
+            // One judgement, one re-evaluation: the quotes without a
+            // positive total advantage wait, and the policy that is left is
+            // the one valued and published.
+            for &at in &reverted {
+                self.states[at].reference_action = None;
+                published_laws[at] = None;
+            }
+            eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
+            let (again, at_now, slope, again_reference, again_stopped) =
+                evaluate(&self, &published_laws, plan.begin("calendar values of the reverted policy")?, work)?;
+            values = again;
+            reference = again_reference;
+            values_stopped = again_stopped;
+            advantage = advantages(&published_laws, &at_now, &slope);
+        }
+        for (state, advantage) in self.states.iter_mut().zip(advantage) {
+            if let (Some(quote), Some(advantage)) = (&mut state.reference_action, advantage) {
+                quote.advantage = advantage;
             }
         }
-        Ok((self, values, possibly_positive, provisional))
+        // The opportunity law of the published policy (`OpportunityLaw`).
+        plan.begin("opportunity law")?;
+        let published: Vec<&ReviewLaw> = (0..count)
+            .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
+        let shares = super::smdp::stationary(&published, &reference)?;
+        work.charge(count.saturating_mul(reference.anchors.len().max(1)))?;
+        let mut opportunities = OpportunityLaw { first_lots: first, classes: Vec::new(), reach: vec![Vec::new(); count] };
+        for class in 0..reference.anchors.len() {
+            let members = (0..count).filter(|&at| reference.class[at] == Some(class));
+            let (mut requests, mut seconds) = (0.0, 0.0);
+            let mut advantages = Vec::new();
+            for at in members {
+                seconds += shares[at] * published[at].seconds;
+                let (Some(law), Some(cycle)) = (&published_laws[at],
+                    self.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_ref())) else { continue };
+                // The cycle's total against waiting through the same time.
+                let advantage = law.reward + law.expected_successor(&reference.bias) - reference.bias[at] - holding[at] * law.seconds;
+                requests += shares[at] * cycle.requests;
+                advantages.push((shares[at] * cycle.requests, advantage / cycle.requests));
+            }
+            if !(requests > 0.0 && seconds > 0.0) {
+                continue;
+            }
+            for (share, _) in &mut advantages {
+                *share /= requests;
+            }
+            // Absorption into this class from every state.
+            let indicator: Vec<f64> = (0..reference.anchors.len()).map(|other| f64::from(u8::from(other == class))).collect();
+            let reach = super::smdp::harmonic(&published, &reference, &indicator)?;
+            for (at, reach) in reach.into_iter().enumerate() {
+                opportunities.reach[at].push(reach.clamp(0.0, 1.0));
+            }
+            opportunities.classes.push(OpportunityClass { requests_per_second: requests / seconds, advantages });
+        }
+        opportunities.validate(count)?;
+        eprintln!("inventory SMDP opportunity law: {} quoting classes, requests per second {:?}",
+            opportunities.classes.len(), opportunities.classes.iter().map(|class| class.requests_per_second).collect::<Vec<_>>());
+        if improvement_by_budget {
+            budget_stops.push("policy improvement".into());
+        }
+        if materialization_by_budget {
+            budget_stops.push("materialization".into());
+        }
+        if values_stopped.is_some() {
+            budget_stops.push("calendar values".into());
+        }
+        let report = ReferenceSolveReport {
+            budget_stops,
+            scan_complete,
+            improvement_rounds: rounds,
+            improvement_stopped: stopped,
+            materialization_stopped: first_failure,
+            values_stopped,
+            queue_law_unavailable: None,
+        };
+        Ok((self, values, opportunities, report))
     }
 }

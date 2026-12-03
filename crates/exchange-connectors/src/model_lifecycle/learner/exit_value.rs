@@ -36,7 +36,12 @@ pub(super) fn rows(
     // closed affine law, cᵀΦ(L)e^{D(T−t)}h_t. Without a published response
     // there is no prediction coordinate: no row has a point value in it
     // (Unknown at the rows), nothing was credited and nothing is removed.
-    let basis_per_lot = match price_response
+    // The enclosure for the interval disposal, and the point in binary64
+    // from the point inputs for the point disposal (`TerminalExitRow::
+    // arriving_potential_point`): mid − M is a small difference of two
+    // prices of thousands of ticks, so its point is never read back from
+    // the enclosure.
+    let (basis_per_lot, basis_point_per_lot) = match price_response
         .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
     {
         Some(response) => {
@@ -57,10 +62,13 @@ pub(super) fn rows(
             let mut row = vec![0.0; operator.dimension()];
             operator.propagated_row(operator.horizon_row(), seconds, &mut row)?;
             let memory_ticks = operator.decayed(&row, &memory.h, &parameters.beta, 0.0)?;
-            Interval::from_integer(i128::from(doubled_mid)).scale(0.5)?.sub(touch.mark_ticks)?
-                .add(Interval::point(memory_ticks))?.mul(per_tick)?
+            let per_tick_point = contract.notional(units.tick, units.lot)? as f64 / 10_f64.powi(i32::from(contract.money_decimals));
+            let point = mm_core::control::inventory::rounding_point(touch.mark_ticks)
+                .map(|mark| (doubled_mid as f64 * 0.5 - mark + memory_ticks) * per_tick_point);
+            (Interval::from_integer(i128::from(doubled_mid)).scale(0.5)?.sub(touch.mark_ticks)?
+                .add(Interval::point(memory_ticks))?.mul(per_tick)?, point)
         }
-        None => Interval::point(0.0),
+        None => (Interval::point(0.0), Some(0.0)),
     };
     let cutoff = state
         .config
@@ -138,6 +146,11 @@ pub(super) fn rows(
                 Interval::point(0.0)
             } else {
                 basis_per_lot.mul(Interval::from_integer(i128::from(lots)))?
+            },
+            arriving_potential_point: if lots == 0 {
+                Some(0.0)
+            } else {
+                basis_point_per_lot.map(|basis| basis * lots as f64)
             },
             valuation,
         });

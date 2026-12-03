@@ -62,16 +62,6 @@ pub struct ValueVector {
     pub resources: ResourceVector,
 }
 impl ValueVector {
-    /// Mix borrowed branch values without constructing a temporary owned
-    /// branch vector. The iterator must be cloneable because every component
-    /// is enclosed with the same conditional probability set.
-    pub fn conditional_mixture_iter<'a, I>(branches: I) -> Result<Self>
-    where
-        I: Iterator<Item = (Interval, &'a Self)> + Clone,
-    {
-        Self::conditional_mixture_with(branches, &mut MixtureScratch::default())
-    }
-
     pub(super) fn conditional_mixture_with<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
     where
         I: Iterator<Item = (Interval, &'a Self)> + Clone,
@@ -151,16 +141,6 @@ impl ValueVector {
     }
     pub fn sub(&self, other: &Self) -> Result<Self> {
         self.combine(other, Interval::sub)
-    }
-    /// How far this enclosure leaves `enclosure`, per component: the
-    /// widening of `enclosure` that makes it contain this one, as a
-    /// zero-containing interval [min(0, lower − lower'), max(0, upper − upper')].
-    pub(super) fn escape(&self, enclosure: &Self) -> Result<Self> {
-        self.combine(enclosure, |inner, outer| {
-            let low = Interval::point(inner.lower).sub(Interval::point(outer.lower))?.lower.min(0.0);
-            let high = Interval::point(inner.upper).sub(Interval::point(outer.upper))?.upper.max(0.0);
-            Interval::new(low, high)
-        })
     }
     /// `Interval::mul` validates each component and the factor.
     pub fn scale(&self, factor: Interval) -> Result<Self> {
@@ -306,13 +286,6 @@ impl StepReward {
         self.position_lots += signed;
     }
 
-    /// A Funding settlement inside the step: the position held at the
-    /// settlement cut receives `cash_per_lot` (signed money per lot long),
-    /// once. External flows are not rewards and have no entry here.
-    pub fn settle_funding(&mut self, cash_per_lot: f64) {
-        self.profit += self.position_lots * cash_per_lot;
-    }
-
     pub fn finish(self) -> ValueVector {
         ValueVector {
             maker_notional: Interval::point(self.maker_notional),
@@ -323,17 +296,6 @@ impl StepReward {
     }
 }
 
-pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
-    conditional_interval_mixture_iter(branches.iter().copied())
-}
-
-pub(super) fn conditional_interval_mixture_iter<I>(branches: I) -> Result<Interval>
-where
-    I: Iterator<Item = (Interval, Interval)> + Clone,
-{
-    MixtureScratch::default().interval(branches)
-}
-
 #[derive(Default)]
 pub(super) struct MixtureScratch {
     endpoints: Vec<(Interval, f64)>,
@@ -341,83 +303,6 @@ pub(super) struct MixtureScratch {
 }
 
 impl MixtureScratch {
-
-    /// Range of the renewal-reward ratio E[a]/E[b] over one review law: the
-    /// row masses vary within their intervals (summing to one), each row's
-    /// reward a and duration b within theirs, b > 0. Bounding the mixtures
-    /// of a and b separately and dividing pairs a mass assignment that
-    /// maximizes the reward with another that minimizes the duration; the
-    /// ratio is bounded jointly instead. For each lambda,
-    /// max E[a - lambda b] <= 0 exactly when every ratio is at most lambda
-    /// (Dinkelbach). Bisection keeps rigorous brackets, to a relative width of
-    /// 1e-4 (the ratio's own interval is far wider): the upper end is a
-    /// lambda whose outward-rounded maximum is at most zero, the lower end
-    /// one whose outward-rounded minimum is at least zero.
-    pub(crate) fn ratio(&mut self, rows: &[(Interval, Interval, Interval)]) -> Result<Interval> {
-        let supported = || rows.iter().filter(|(p, _, _)| p.upper > 0.0);
-        if supported().clone().next().is_none() {
-            return Err("renewal ratio has no supported row".into());
-        }
-        let mut reward = 0.0_f64;
-        for (_, a, b) in supported() {
-            a.validate()?;
-            b.validate()?;
-            if b.lower < 0.0 {
-                return Err("renewal ratio needs nonnegative durations".into());
-            }
-            reward = reward.max(a.lower.abs().max(a.upper.abs()));
-        }
-        // |E[a]/E[b]| <= max|a| / min E[b]; rows may have zero duration as
-        // long as every admissible mass assignment has a positive mean.
-        let shortest = self.interval(rows.iter().map(|&(p, _, b)| (p, b)))?.lower;
-        if shortest <= 0.0 {
-            return Err("renewal ratio needs a positive expected duration".into());
-        }
-        let bound = Interval::point(reward).div_positive(Interval::point(shortest))?.scale(2.0)?
-            .upper.max(f64::MIN_POSITIVE);
-        // excess(lambda, upper side): the outward bound of max/min E[a - lambda b].
-        let mut excess = |lambda: f64, upper: bool| -> Result<f64> {
-            let mut branches = Vec::with_capacity(rows.len());
-            for &(p, a, b) in rows {
-                // For the maximum the largest reward and, at lambda >= 0, the
-                // shortest duration; mirrored for the minimum.
-                let (numerator, duration) = if upper {
-                    (a.upper, if lambda >= 0.0 { b.lower } else { b.upper })
-                } else {
-                    (a.lower, if lambda >= 0.0 { b.upper } else { b.lower })
-                };
-                let value = Interval::point(numerator)
-                    .sub(Interval::point(lambda).mul(Interval::point(duration))?)?;
-                branches.push((p, value));
-            }
-            let mixed = self.interval(branches.iter().copied())?;
-            Ok(if upper { mixed.upper } else { mixed.lower })
-        };
-        // Upper end: smallest lambda with max E[a - lambda b] <= 0.
-        let (mut below, mut above) = (-bound, bound);
-        if excess(above, true)? > 0.0 {
-            return Err("renewal ratio exceeds its reward scale".into());
-        }
-        for _ in 0..64 {
-            let middle = below + (above - below) * 0.5;
-            if middle <= below || middle >= above { break }
-            if excess(middle, true)? <= 0.0 { above = middle } else { below = middle }
-            if above - below <= 1e-4 * above.abs().max(below.abs()).max(f64::MIN_POSITIVE) { break }
-        }
-        let upper = above;
-        // Lower end: largest lambda with min E[a - lambda b] >= 0.
-        let (mut below, mut above) = (-bound, bound);
-        if excess(below, false)? < 0.0 {
-            return Err("renewal ratio falls below its reward scale".into());
-        }
-        for _ in 0..64 {
-            let middle = below + (above - below) * 0.5;
-            if middle <= below || middle >= above { break }
-            if excess(middle, false)? >= 0.0 { below = middle } else { above = middle }
-            if above - below <= 1e-4 * above.abs().max(below.abs()).max(f64::MIN_POSITIVE) { break }
-        }
-        Interval::new(below.min(upper), upper)
-    }
 
     pub(super) fn interval<I>(&mut self, branches: I) -> Result<Interval>
     where
