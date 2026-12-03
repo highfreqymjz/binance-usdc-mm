@@ -42,6 +42,13 @@
 
 **下一操作**：完成 M1 条件响应/公共基础执行与 K2、K3，再完成 K5/K6 真实续值，K7 继续按实际消费者验收；全部合格且维护者批准后才谈 release。
 
+**#411 退役与一次性部署准备（[#643](https://github.com/highfreqymjz/binance-usdc-mm/pull/643)，base main 366b883a）**
+
+- 已删：`docs/evidence/*.json`（无引用的旧拟合与已退役 Learner 证据）；`mm-report.py` 读取的 4 个已不存在的旧格成交字段。检查点/WAL 只接受当前 `STATE_VERSION`，无旧格式兼容解码。
+- 待他人接管后删：`select.rs` `EconomicQualification::QuotePresence`（只为 12-03 当夜旧 WAL 保留；#639 的改动删除它，#639 尚未合并）；`public_learning.minimum_records/holdout_fraction/window_receipts` 与 mandate 的 `evidence_window_seconds/minimum_window_fills`（§16.4 固定窗口/样本数嫌疑，归 public_learner 与 K9 写入者，接管后同步删 `mm-mkconfig.py` 字段）。#411 不能因本 PR 关闭。
+- 部署入口：[新实例一次性部署清单](OPERATIONS.md#新实例一次性部署清单新实例新-wal)（新实例、空 WAL，按 §16.4 顺序，每步条款与通过条件）；新增 `deploy/bin/mm-mkpolicy.py`，沿用已审授权，只换部署身份与批准的开始时刻、T、T_g，已进发布白名单。构建只用默认 `live-orders`（`offline-tools` 已不存在）。本机 Zig 交叉构建 x86_64/glibc 2.39 通过（a5da6f69 时 release `6531ea4c…`，glibc 需求上限 2.35）。
+- 部署前须维护者确认：旧实例 db2d8a9f 在 T 前停止、无关账切面，经营报告记 NotVerified，以交易所零责任核对与 `wal-verify` 为准；旧实例已消耗亏损额度在旧 WAL 中，不随新 WAL 保留（§16.1「新授权生效前保留已消耗额度」），处理方式由维护者定；经营开始时刻、T、T_g 由维护者给出。
+
 ## 审计仍未通过的实际消费者
 
 - M1/K1 条件价格响应 #624 开发中；K2 点队列仍依赖私有 share 且压缩为单点，公共基础规律不足；K3 条件联合点核及真实持时未验收。

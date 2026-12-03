@@ -147,7 +147,6 @@ pub enum Reason {
     ListenKeyFailed,
     TransportOther,
     // Reconnects requested by the service, and terminal worker loss.
-    ReconnectDeliveryDeadline,
     ReconnectBookInvalid,
     ReconnectPrivateApplyFailed,
     StreamWorkerExhausted,
@@ -391,10 +390,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ProtocolResubscribe, "protocol_resubscribe"),
     (Reason::ListenKeyFailed, "listen_key_failed"),
     (Reason::TransportOther, "transport_other"),
-    (
-        Reason::ReconnectDeliveryDeadline,
-        "reconnect_delivery_deadline",
-    ),
     (Reason::ReconnectBookInvalid, "reconnect_book_invalid"),
     (
         Reason::ReconnectPrivateApplyFailed,

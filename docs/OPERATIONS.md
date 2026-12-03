@@ -145,3 +145,108 @@ exchange-connectors --venue binance --environment "$ENVIRONMENT" --symbol "$SYMB
 WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最早可恢复切面。
 
 报告列出两处 WAL 链与核账身份、期间去重成交、交易所标记的 Maker 名义额、10⁻¹⁸ 结算单位的精确交易现金变化及其重算、已入账成交费用与 Funding、其他交易现金、外部资本流计数和净额、决策数与带命令的决策数。报告生成时核对请求合约和检查点的适配器绑定。费用和 Funding 使用实际入账金额。
+
+## 新实例一次性部署清单（新实例、新 WAL）
+
+R3 全部完成后只部署一次：旧实例关账留档，新实例在空目录、空 Core WAL 上启动。旧 WAL、检查点、学习状态和控制快照不迁入新实例，也没有兼容读取；旧实例目录原样保留作账务证据（§16.4「不得为清理删除实际未结责任、历史身份、WAL」）。资金/风险参数（50 USDC、5× 逐仓、7 天）沿用已审授权，本清单不改。每步写明条款与通过条件，任一步不通过即停止，不在主机上边跑边改。
+
+下文 `OLD` 为旧实例名（当前 `binance-SOLUSDC-live-db2d8a9f`），`NEW` 为新实例名，`SHA` 为新发布摘要，`HOST` 为目标主机 SSH 名。
+
+### 0. 放行前提（§15、§17 分阶段放行）
+
+- [ ] main 上 M0–M4 与 #411 的接管 PR 已合并，IMPLEMENTATION_STATUS 顶部无未结的「实际消费者未接管」项；#408 的同版取证项已列好分母和时间窗。通过：交接页与 #485 当前评论一致。
+- [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、经营开始时刻与 T/T_g、旧实例已消耗亏损额度不随新 WAL 保留的处理方式（见第 4 步）、旧实例经营报告状态、SOLUSDC 是否在 `fundingInfo` 列表中（见第 3 步）、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
+- [ ] 目标机 CPU 额度已恢复：`/proc/stat` 两次读数间 steal 接近 0，云控制台 CPU 积分余额足以覆盖预热。通过：记录读数与时间；额度不足就不启动（2026-12-03 的退出原因即额度耗尽）。
+
+### 1. 构建与并排安装（§16.3 持久化/状态身份；deploy/README.md「当前版本的不可变发布」）
+
+- [ ] 在干净的提交上构建（macOS 用 Zig 交叉；需 `rustup target add x86_64-unknown-linux-gnu` 与 `llvm-tools` 已装在该精确工具链下）：
+
+  ```sh
+  bash deploy/bin/mm-deploy.sh deploy "$HOST" /absolute/build-output --toolchain 1.99.1 \
+    --cross-zig --target x86_64-unknown-linux-gnu --glibc-version 2.39 --target-dir /absolute/linux-target
+  ```
+
+  不带 `--switch`：发布并排装到 `/opt/mm/releases/SHA`，旧服务不受影响。通过：输出 `installed releases/SHA`；`abi.json` 的 glibc 上限 ≤ 目标机 `getconf GNU_LIBC_VERSION`（2.39 是 2026-11 审计值，部署前再读一次）。
+- [ ] 发布只含清单白名单文件（`exchange-connectors`、启动/停止脚本、`mm-mkconfig.py`、`mm-mkpolicy.py`、`mm-report.py`、`mm-preflight.sh`、清单与安装器、两个 systemd 单元、`abi.json`、`build-provenance.json`）。通过：安装器的清单核验通过。
+
+### 2. 旧实例关账（§16.4 交接顺序 1–3）
+
+- [ ] 停止新增风险：`mm-real@OLD` 为 inactive；`mm-watchdog@OLD` 已完成应急计划（`watchdog-report.json` 无未结命令）。
+- [ ] 按身份向交易所只读核对零责任。凭据只经 systemd 的 EnvironmentFile 传入，操作者不读取 env 文件：
+
+  ```sh
+  for q in positions open-orders open-algo-orders; do
+    sudo systemd-run --quiet --wait --pipe -p User=mm -p EnvironmentFile=/etc/mm/OLD.env \
+      /opt/mm/releases/SHA/bin/exchange-connectors --venue binance --environment live --symbol SOLUSDC \
+      query "$q" --state-dir /var/lib/mm/OLD
+  done
+  ```
+
+  通过：持仓 0、普通与条件挂单均为空；否则先由旧 Watchdog 或有处置授权的流程清理，不进入下一步。
+- [ ] 核验旧账本（必过）：`wal-verify --wal /var/lib/mm/OLD/core.wal` 与 `wal-verify --wal /var/lib/mm/OLD/emergency/core.wal`。通过：两份 WAL 无撕裂尾、全部检查点锚点核验成功；从输出记录最新 Core 检查点的序号与链哈希、最后 WAL 序号。
+- [ ] 经营报告（视关账状态）：`operating-report` 只读取含开账与关账切面的检查点（关账切面只在开始时刻不早于 T 的平仓核账中形成）。
+  - 旧实例已过 T 并完成平仓核账：运行 `operating-report --config /var/lib/mm/OLD/config.json --checkpoint <含关账切面的 core.wal.ckpt*>`，记录期末净财富、已入账费用与 Funding、外部资本流和未结义务。
+  - 旧实例在 T 前停止（`binance-SOLUSDC-live-db2d8a9f` 于 2026-12-03 02:30 UTC 因 CPU 额度耗尽退出，属于此类）：没有关账切面，不运行该命令。按 §16.4 交接第 2 步「缺少可验证迁移时保留原证据，向交易所按身份核账」：保留旧目录全部证据；以上一项的交易所零责任核对为准；从 `wal-verify` 输出记录最新 Core 检查点序号与链哈希，从 `watchdog-report.json` 与 Runlog 摘要段记录末次核账的净财富、已入账费用与 Funding、未结义务计数（应为 0）；经营报告记为 NotVerified，原因写「期内停止，未形成关账切面」。
+- [ ] `sudo systemctl disable --now mm-watchdog@OLD.service mm-real@OLD.service`，再 `sudo chmod -R a-w /var/lib/mm/OLD` 留档。通过：`systemctl list-units 'mm-*@*'` 无 active 单元（同一账户与 IP 只允许一个请求作用域，`--exclusive-request-scopes`）。
+
+### 3. 切换发布与主机预检
+
+- [ ] `sudo bash /opt/mm/releases/SHA/bin/mm-release-install.sh --release /opt/mm/releases/SHA --switch`。通过：`current -> releases/SHA`，daemon-reload 完成，单元与发布中的模板一致。
+- [ ] `sudo /opt/mm/current/bin/mm-preflight.sh --required-free-gb N`。`N` 取旧实例实测：`du -s --block-size=1G /var/lib/mm/OLD` 中 WAL、检查点与学习状态的占用（§16.1 工程资源「实测」），不取经验值。通过：六项全部 PASS。
+- [ ] Funding 上下限（只读公共接口，在目标机执行，不带凭据、不经 EnvironmentFile；不从开发机访问交易所）：
+
+  ```sh
+  d=$(mktemp -d)
+  /opt/mm/current/bin/exchange-connectors --venue binance --environment live --symbol SOLUSDC \
+    query funding-info --state-dir "$d" > "$d/funding-info.json"
+  python3 -I -c 'import json,sys; e=json.load(open(sys.argv[1])); print(e["source"]["body_sha256"], [r for r in e["payload"] if r.get("symbol") == "SOLUSDC"])' "$d/funding-info.json"
+  ```
+
+  这是 `GET /fapi/v1/fundingInfo`（公共、无参数，只列出有调整的合约）。通过：记录响应摘要、接收时间，以及 SOLUSDC 行的 `adjustedFundingRateCap`、`adjustedFundingRateFloor`、`fundingIntervalHours`。SOLUSDC 不在列表中时不算失败：Funding 结算上下限不可得，参考期限截在下一次结算前（#646 的 Funding 支持依赖此项），在部署前报告中列为「维护者决定事项」。
+
+### 4. 新实例身份、空目录与配置（§16.1、§16.2；deploy/README.md「Live 实例配置」）
+
+- [ ] 实例名 `NEW=binance-SOLUSDC-live-${SHA:0:8}`，部署身份与实例名相同；不得与任何既有 `/var/lib/mm/*` 或旧配置的 `binding.deployment` 重名。
+- [ ] 建空目录并复制凭据文件（不读内容）：
+
+  ```sh
+  sudo install -d -m 0750 -o mm -g mm /var/lib/mm/NEW
+  sudo install -m 0600 -o mm -g mm /etc/mm/OLD.env /etc/mm/NEW.env
+  ```
+
+- [ ] 生成策略：沿用旧配置已审的账户、资本授权、亏损锚（`loss_reference_equity_product_atoms`）、保护权益与最大亏损、杠杆/保证金、退出和经营授权，以及账户起始时间 `inception_ms`；只换部署身份、经营开始时刻、T、T_g，三个时刻均为维护者给出的绝对纳秒（7 天经营期由维护者按开始时刻定 T）：
+
+  ```sh
+  sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \
+    --deployment NEW --operating-start-not-before-ns "$START_NS" \
+    --expires-ns "$T_NS" --disposal-cutoff-ns "$TG_NS" \
+    --account-product-access-confirmed --out /etc/mm/NEW.policy.json
+  sudo chgrp mm /etc/mm/NEW.policy.json
+  ```
+
+  策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now ≤ 开始 < T ≤ T_g 的输入，不推导任何时间、金额或比率。
+
+  **已用亏损额度不随新 WAL 带过去。** 已消耗亏损 `safety.consumed_loss` 只存在于旧 WAL 与检查点中；新 Core 的亏损财富按「亏损锚 + 新账本交易财富（开账后再减开账现金）」计算，新账本从 0 起，所以新实例的已用额度从 0 开始，旧实例期间已消耗的亏损（含 2026-12-03 当晚 49.78→49.68 USDC 的部分）不计入。§16.1 要求「新授权生效前保留已消耗额度」，这一项须在部署前报告中列出，由维护者决定是否以及如何调整授权（例如亏损锚或最大亏损），本清单和工具不自行改动。
+
+- [ ] 生成配置（签名只读查询，凭据同样经 EnvironmentFile）：
+
+  ```sh
+  sudo systemd-run --quiet --wait --pipe -p User=mm -p EnvironmentFile=/etc/mm/NEW.env \
+    python3 -I /opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol SOLUSDC \
+    --out /var/lib/mm/NEW --live-policy /etc/mm/NEW.policy.json \
+    --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
+  ```
+
+  `CLOCK_BOUND_MS` 取步骤 3 chrony 实测偏差上界。生成器核对账户实际为单向、逐仓、5×、关闭自动追加保证金，与策略不符即拒绝；完成前已调用 `validate-execution`。通过：输出 `config.json` 路径。
+- [ ] 空 WAL：`/var/lib/mm/NEW` 下没有 `core.wal`、`core.wal.ckpt*`、`trader-learning-v3.json.gz`、`emergency/`。`mm-real-run` 在 `core.wal` 不存在时不带 `--resume` 启动，Core 从交易所账户事实（`execution.recovery.inception_ms` 起）建账；Trader 的学习状态按「学习统计的持久化」第 3 种结果从新 WAL 首条记录起完整记录，`history_lost` 应为空。
+
+### 5. 启动授权（deploy/README.md「Execution 启动授权文件」）
+
+- [ ] 维护者批准后写 `/etc/mm/NEW.authorization.json`（root 所有、0640、组 mm）：`schema=mm-real-adaptive-authorization-v1`，`approved_by` 为维护者，`approved_at`/`expires_at` 覆盖 T_g，`config_sha256 = sha256sum /var/lib/mm/NEW/config.json`，`binary_sha256 = sha256sum /opt/mm/releases/SHA/bin/exchange-connectors`，`account_product_access_confirmed: true`，`scope` 与配置的 venue/environment/symbol/account/exit_policy 一致。通过：两个启动器的授权核验不报错（步骤 6 第一行日志）。
+
+### 6. 启动（谁负责：负责人会话在维护者同意后执行；Trader 是唯一写者和发送者）
+
+- [ ] `sudo systemctl enable --now mm-watchdog@NEW.service`，再 `bash deploy/bin/mm-deploy.sh start "$HOST" NEW`。Watchdog 等待主进程租约；Trader 在观察到 Watchdog 就绪、保护就绪和时钟覆盖前不增加风险（driver 的新增风险门）。
+- [ ] 启动后只读核对，不重启、不调试：`mm-deploy.sh status "$HOST" NEW` 的 cgroup CPU、内存、RSS；`exchange-connectors status --socket /var/lib/mm/NEW/status.sock` 的六个区域；`model_lifecycle.json` 的 `learning`（`history_lost` 空）与 `control-learner.json` 的 `execution_law_withheld`。通过：层级到达 FeedsHealthy；模型就绪由 Trader 进程内学习决定，不设固定预热时长。
+- [ ] 经营证据按 #408 与 §17「持续高频经营验收」记录，绑定 SHA、`config_sha256`、模型身份和 WAL 水位。出现故障先停止新增风险并报告维护者，不在主机上反复重启（突发型 2 vCPU 额度会被耗尽）。

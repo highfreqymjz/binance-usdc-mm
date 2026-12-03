@@ -2950,50 +2950,83 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64,
+    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
-    // The response operator of the installed law at the learned event marks
-    // (#407 K1), over the operating horizon: built here, on the Learner
-    // thread, and carried in memory with the evidence.
+    // The response of the installed law at the learned event marks (#407
+    // K1), over the operating horizon, or why none applies. The operator is
+    // built here, on the Learner thread, and carried in memory with the
+    // evidence. A response that cannot be formed, or whose forecast its own
+    // prospective score rejects at some interval length, leaves the rest of
+    // the Official Mark evidence standing and the point rows Unknown.
     let horizon_seconds = end.saturating_sub(state.clock_ns) as f64 / 1e9;
-    let mut price_response = official_mark.trade_impacts()
-        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds);
-    let operator = price_response.as_ref().map(|response| response.operator(&model.market.parameters)).transpose()?;
-    // Its prospective score over the Official-Mark intervals completed so
-    // far (#407 K1), kept by the public learner with its checkpoint.
-    if let Some(response) = price_response.as_mut() {
-        response.prospective = official_mark.response_score(&model.market.parameters_sha256);
-    }
+    let scores = official_mark.response_scores(&model.market.parameters_sha256);
+    let formed = official_mark.trade_impacts()
+        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds)
+        .and_then(|mut response| {
+            let operator = response.operator(&model.market.parameters)
+                .map_err(|reason| format!("conditional price response operator: {reason}"))?;
+            if !operator.defect.is_finite() {
+                return Err("conditional price response operator has no finite defect".into());
+            }
+            response.prospective = scores.clone();
+            if let Some(score) = scores.iter().find(|score| score.rejects(confidence, scores.len())) {
+                return Ok((response, operator.defect, Some(format!(
+                    "prospective score rejects the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds the zero forecast by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths tested at confidence {confidence}",
+                    score.receipts, score.seconds, score.excess_ticks_squared, score.excess_second_moment,
+                    score.effective_intervals, scores.len(),
+                ))));
+            }
+            // The numerical value at this cut's memory, against its own
+            // sampling error.
+            let numerical = state.market.as_ref().filter(|market| market.degraded.is_none())
+                .ok_or_else(|| -> String { "market coordinates unavailable".into() })
+                .and_then(|market| {
+                    let mut memory = market.memory.clone();
+                    memory.advance(&model.market.parameters, model.market.model_time(state.clock_ns)?)?;
+                    response.numerical_check(&model.market.parameters, &memory.h)
+                });
+            if let Err(reason) = numerical {
+                return Ok((response, operator.defect, Some(format!("conditional price response not numerically identified: {reason}"))));
+            }
+            Ok((response, operator.defect, None))
+        });
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
             eprintln!("official mark: variance {rate:?} ticks²/s");
-            eprintln!("conditional price response (per law channel: trades, mean g, attributed trades, of them in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: nodes, mean s, rms s, max |s|): {:?}; operator defect {:?} over {horizon_seconds} s",
-                price_response.as_ref().map(|response| response.impacts.iter()
-                    .map(|impact| (impact.events, impact.excitation_strength, impact.jump_events, impact.shared_node_events,
-                        impact.jump_ticks, impact.jump_standard_error(), impact.quote_offset_events, impact.quote_offset_seconds,
-                        impact.quote_offset_seconds_squared.sqrt(), impact.quote_offset_max_seconds))
-                    .collect::<Vec<_>>()),
-                operator.as_ref().map(|operator| operator.defect));
-            eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, trades, mean lots, P(touch changes), mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
-                price_response.as_ref().map(|response| response.classes.iter().map(|classes| classes.iter()
-                    .map(|class| (class.lower_lots, class.events, class.mean_lots, class.touch_change(),
-                        class.excitation_strength, class.jump_ticks,
-                        class.jump_ticks_squared, class.forecast_events, class.forecast_error_ticks,
-                        class.forecast_error_ticks_squared))
-                    .collect::<Vec<_>>()).collect::<Vec<_>>()));
-            eprintln!("conditional price response prospective score over Official-Mark intervals (intervals, mean error ticks, mean squared error ticks², mean squared realized mid change ticks²): {:?}",
-                price_response.as_ref().and_then(|response| response.prospective)
-                    .map(|score| (score.intervals, score.error_ticks, score.error_ticks_squared, score.realized_ticks_squared)));
+            match &formed {
+                Ok((response, defect, rejected)) => {
+                    if let Some(reason) = rejected {
+                        eprintln!("conditional price response not applied: {reason}");
+                    }
+                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error, quote-change receipt offset from the trade receipt: weight, mean s, rms s, max |s|): {:?}; operator defect {defect:e} over {horizon_seconds} s",
+                        response.impacts.iter().map(|impact| (impact.weight, impact.excitation_strength, impact.jump_weight,
+                            impact.effective_jump_events, impact.shared_node_weight, impact.jump_ticks, impact.jump_standard_error(),
+                            impact.quote_offset_weight, impact.quote_offset_seconds, impact.quote_offset_seconds_squared.sqrt(),
+                            impact.quote_offset_max_seconds)).collect::<Vec<_>>());
+                    eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, weight, mean lots, P(touch changes), mean g, attributed weight, its effective trades, mean mid jump ticks, its standard error, forecast weight, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
+                        response.classes.iter().map(|classes| classes.iter().map(|class| (class.lower_lots, class.weight,
+                            class.mean_lots, class.touch_change(), class.excitation_strength, class.jump_weight,
+                            class.effective_jump_events, class.jump_ticks, class.jump_standard_error(),
+                            class.forecast_weight, class.forecast_error_ticks, class.forecast_error_ticks_squared))
+                            .collect::<Vec<_>>()).collect::<Vec<_>>());
+                }
+                Err(reason) => eprintln!("conditional price response unavailable: {reason}"),
+            }
+            eprintln!("conditional price response prospective scores by interval length (Official Mark receipts, weight, effective intervals, mean seconds, mean realized² ticks², mean squared error ticks², excess over zero forecast ticks², mean squared excess ticks⁴, mean M̃ increment ticks, mean squared M̃ increment ticks², slope of the M̃ increment on the starting potential): {:?}",
+                scores.iter().map(|score| (score.receipts, score.weight, score.effective_intervals, score.seconds, score.realized_ticks_squared,
+                    score.error_ticks_squared, score.excess_ticks_squared, score.excess_second_moment,
+                    score.increment_ticks, score.increment_ticks_squared, score.increment_slope)).collect::<Vec<_>>());
         }
     }
-    let law = match &price_response {
-        Some(response) => fingerprint(&("local-conditional-price-response-v1", &law, response))?,
-        None => law,
+    let (price_response, price_response_unavailable) = match formed {
+        Ok((response, _, rejected)) => (Some(response), rejected),
+        Err(reason) => (None, Some(reason)),
     };
+    let law = fingerprint(&("local-conditional-price-response-v2", &law, &price_response, &price_response_unavailable))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -3010,22 +3043,35 @@ fn local_mark_risk(
             uncovered_review_ticks_squared: None,
         },
         price_response,
+        price_response_unavailable,
     })
 }
 
-/// Compare a forecast already committed before settlement to the public
-/// settled rate. A late history refresh can label the immediately prior
-/// schedule after the stream has advanced to the next one.
+/// Compare forecasts already committed before a settlement to the public
+/// settled rate, at every lead the forecast stream offers. For the target
+/// settlement the latest forecast in each power-of-two band of its lead
+/// (ms to the settlement) is kept; each becomes one pair when the settlement
+/// is published, in its band. A late history refresh can label the
+/// immediately prior target after the stream has advanced to the next one.
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastCalibration {
-    current: Option<CommittedFundingForecast>,
-    previous: Option<CommittedFundingForecast>,
+    current: Option<PendingFundingForecasts>,
+    previous: Option<PendingFundingForecasts>,
     matched: u64,
     skipped_unlabelled: u64,
+    /// The most recent pair, any band.
     latest: Option<FundingForecastPair>,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    scored: VecDeque<FundingForecastPair>,
+    /// Pairs by lead band ⌊log₂ lead ms⌋, oldest first.
+    scored: BTreeMap<u32, VecDeque<FundingForecastPair>>,
+}
+
+/// The forecasts committed for one target settlement, by lead band.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingFundingForecasts {
+    target_ms: u64,
+    bands: BTreeMap<u32, CommittedFundingForecast>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -3044,49 +3090,147 @@ struct FundingForecastPair {
     actual_less_forecast_rate: Interval,
 }
 
+/// The point law of the next settlement's rate, where it came from, and
+/// the current band's pairs that also give its support.
+struct FundingPoint<'a> {
+    rate: f64,
+    /// w of the shrinkage: 0 is the venue's forecast alone (the prior).
+    data_weight: f64,
+    band: u32,
+    samples: u64,
+    within: Option<f64>,
+    between: Option<f64>,
+    forecast: &'a mm_core::facts::FundingForecast,
+    history: &'a mm_core::facts::FundingHistory,
+    following_ms: u64,
+    cadence: u64,
+    absolute: Vec<f64>,
+    evidence: Vec<&'a FundingForecastPair>,
+}
+
 impl FundingForecastCalibration {
-    /// Conditional one-settlement prediction. The rank interval assumes
-    /// exchangeable forecast errors at the same lead and regular cadence.
-    fn prediction(
-        &self, state: &State, through: &Watermark, minimum: u64,
-    ) -> Option<mm_core::facts::LocalFundingPrediction> {
-        let forecast = state.funding_forecast.as_ref()?;
-        let history = state.funding_history.as_ref()?;
-        let last = history.latest_regular?;
-        let mut covered = self.latest.iter().chain(self.scored.iter().rev())
-            .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
-            .peekable();
-        if covered.peek()?.actual != last {
-            return None;
-        }
-        let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
-        let cadence = following_ms - forecast.next_funding_ms;
-        let lead = forecast.next_funding_ms.checked_sub(forecast.event_ms)?;
-        let mut errors = Vec::new();
-        let mut evidence = Vec::new();
+    /// Signed and absolute errors (settled − forecast) of one lead band's
+    /// pairs over consecutive regular settlements ending at the latest one,
+    /// newest first, with the pairs themselves.
+    fn band_errors<'a>(
+        &'a self, band: u32, through: &Watermark, history: &mm_core::facts::FundingHistory, cadence: u64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<&'a FundingForecastPair>) {
+        let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
+        let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
+        let Some(pairs) = self.scored.get(&band) else { return (signed, absolute, evidence) };
         let mut expected = last.settlement_ms;
-        for pair in covered {
+        for pair in pairs.iter().rev()
+            .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
+        {
             if pair.actual.settlement_ms != expected || expected < history.since_ms
                 || expected > history.requested_end_ms { break; }
-            let old = &pair.forecast.forecast;
-            let old_lead = old.next_funding_ms.checked_sub(old.event_ms)?;
-            if old_lead.checked_ilog2() == lead.checked_ilog2() {
-                errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
-                evidence.push(pair);
-            }
+            // Both rates rounded to binary64, then subtracted.
+            signed.push(pair.actual.rate() - pair.forecast.forecast.rate());
+            absolute.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
+            evidence.push(pair);
             expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
         }
-        // Absolute split-conformal score, 95% marginal prediction interval.
-        let rank = ((errors.len() + 1) * 95).div_ceil(100);
-        if errors.len() < usize::try_from(minimum).ok()? || rank > errors.len() { return None; }
-        errors.sort_by(f64::total_cmp);
-        let radius = errors[rank - 1];
-        let rate = forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?;
+        (signed, absolute, evidence)
+    }
+
+    /// The point law of the next settlement's rate (#407 K4/K6, final design
+    /// §12/§16.2: the prior keeps its information), computed once per solve
+    /// and read by `prediction` and `excluded_settlement`. The venue's own
+    /// current forecast is the prior center and the forecast's bias at a
+    /// lead band has prior mean 0 (declared structural assumption: the
+    /// venue's forecast is unbiased). With a band's matched signed errors
+    /// (n_b of them, mean ē_b, sample variance σ_b², n_b ≥ 2) and the prior
+    /// variance of a band's bias τ² estimated across those bands from
+    /// E[ē_b²] = τ² + σ_b²/n_b (each band's own variance: the error's
+    /// variance changes with the lead), the posterior mean is
+    ///   forecast + w·ē,   w = n / (n + σ²/τ²)
+    /// for the current band, the normal–normal shrinkage. w = 0 (the prior
+    /// alone) with fewer than two samples in the band, without a band to
+    /// estimate τ², or when τ² is estimated at zero.
+    fn point<'a>(&'a self, state: &'a State, through: &Watermark) -> Option<FundingPoint<'a>> {
+        let forecast = state.funding_forecast.as_ref()?;
+        let history = state.funding_history.as_ref()?;
+        let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
+        let cadence = following_ms - forecast.next_funding_ms;
+        let band = forecast.lead_ms()?.checked_ilog2()?;
+        let mean = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
+        let variance = |errors: &[f64]| {
+            let center = mean(errors);
+            errors.iter().map(|error| (error - center).powi(2)).sum::<f64>() / (errors.len() - 1) as f64
+        };
+        let mut moments = Vec::new();
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for &each in self.scored.keys() {
+            let errors = self.band_errors(each, through, history, cadence);
+            if errors.0.len() >= 2 {
+                moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
+            }
+            if each == band {
+                own = errors;
+            }
+        }
+        let between = (!moments.is_empty()).then(|| (moments.iter().sum::<f64>() / moments.len() as f64).max(0.0));
+        let within = (own.0.len() >= 2).then(|| variance(&own.0));
+        let weight = match (within, between) {
+            (Some(within), Some(between)) if between > 0.0 =>
+                own.0.len() as f64 / (own.0.len() as f64 + within / between),
+            _ => 0.0,
+        };
+        let bias = if own.0.is_empty() { 0.0 } else { mean(&own.0) };
+        let rate = forecast.rate() + weight * bias;
+        rate.is_finite().then_some(FundingPoint {
+            rate, data_weight: weight, band, samples: own.0.len() as u64, within, between,
+            forecast, history, following_ms, cadence, absolute: own.1, evidence: own.2,
+        })
+    }
+
+    /// The first settlement `scope` leaves unvalued, for an exit remainder
+    /// held through it: the point law (for the next settlement the venue's
+    /// forecast is its own; for the one after, declared, the same posterior:
+    /// the venue publishes no forecast that far) times the cut's Official
+    /// Mark, and the regular settlement after it.
+    fn excluded_settlement(
+        state: &State, scope: &mm_core::control::snapshot::HorizonFundingEvidence, point: &FundingPoint<'_>,
+    ) -> Option<exit_value::ExcludedSettlement> {
+        let contract = &state.config.contract;
+        let mark = state.official_mark.as_ref()?;
+        let mark_money = contract.notional(mark.price_atoms, contract.units().lot).ok()? as f64
+            / 10_f64.powi(i32::from(contract.money_decimals));
+        Some(exit_value::ExcludedSettlement {
+            cash_per_long_lot: mm_core::control::reward::funding_cash_point(point.rate, mark_money)?,
+            following_ns: scope.first_excluded_earliest_ns.checked_add(point.cadence.checked_mul(1_000_000)?),
+        })
+    }
+
+    /// Conditional one-settlement prediction: the point law and its
+    /// support. The support is the 95% split-conformal interval of the
+    /// band's absolute errors around the current forecast (exchangeable
+    /// errors at the same lead band and regular cadence) once the band holds
+    /// the samples its rank needs, otherwise the venue's published rate
+    /// floor and cap for the symbol, each hulled with the point. Without
+    /// either there is no support and no prediction.
+    fn prediction(through: &Watermark, point: &FundingPoint<'_>) -> Option<mm_core::facts::LocalFundingPrediction> {
+        let (forecast, history) = (point.forecast, point.history);
+        let mut absolute = point.absolute.clone();
+        let rank = ((absolute.len() + 1) * 95).div_ceil(100);
+        let support = if !absolute.is_empty() && rank <= absolute.len() {
+            absolute.sort_by(f64::total_cmp);
+            let radius = absolute[rank - 1];
+            forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
+        } else {
+            let (floor, cap) = history.adjusted_rate_bounds?;
+            let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
+            Interval::from_integer(floor).div_positive(scale).ok()?
+                .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
+        };
+        let rate = support.hull(Interval::point(point.rate));
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: forecast.next_funding_ms,
-            following_ms,
-            rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-v2",
-                through, history, forecast, evidence, rate)).ok()?,
+            following_ms: point.following_ms,
+            rate, point_rate: point.rate, point_data_weight: point.data_weight,
+            evidence_sha256: fingerprint(&("venue-forecast-prior-shrunk-band-bias-conformal-95-v6",
+                through, history, forecast, point.band, point.samples, point.data_weight, point.within, point.between,
+                &point.evidence, rate, point.rate)).ok()?,
         })
     }
 
@@ -3094,24 +3238,26 @@ impl FundingForecastCalibration {
         let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) };
         if let Some(forecast) = &after.funding_forecast
             && before.funding_forecast.as_ref() != Some(forecast)
-            && forecast.event_ms < forecast.next_funding_ms
+            && let Some(band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)
             && after.model.as_deref().is_some_and(|m| after.current_inventory_funding(m, after.clock_ns).is_ok())
             && after.funding_history.as_ref().and_then(|h| h.latest_regular)
                 .is_none_or(|last| last.settlement_ms < forecast.next_funding_ms)
             && self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < forecast.next_funding_ms)
         {
-            if self.current.as_ref().is_some_and(|current| {
-                current.forecast.next_funding_ms != forecast.next_funding_ms
-            }) {
+            if self.current.as_ref().is_some_and(|current| current.target_ms != forecast.next_funding_ms) {
                 let prior = self.current.take();
                 // A schedule correction can return to the previous target.
-                // Replace that target's own old forecast without counting it.
-                let evicted = std::mem::replace(&mut self.previous, prior);
-                if evicted.is_some_and(|old| old.forecast.next_funding_ms != forecast.next_funding_ms) {
-                    self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+                // Replace that target's own old forecasts without counting them.
+                match std::mem::replace(&mut self.previous, prior) {
+                    Some(old) if old.target_ms == forecast.next_funding_ms => self.current = Some(old),
+                    Some(_) => self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1),
+                    None => {}
                 }
             }
-            self.current = Some(CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
+            let pending = self.current.get_or_insert_with(|| PendingFundingForecasts {
+                target_ms: forecast.next_funding_ms, bands: BTreeMap::new(),
+            });
+            pending.bands.insert(band, CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
         }
         let Some(history) = after.funding_history.as_ref().filter(|history| {
             history.complete && before.funding_history.as_ref() != Some(*history)
@@ -3119,25 +3265,52 @@ impl FundingForecastCalibration {
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
-        let Some(forecast) = [self.current.as_ref(), self.previous.as_ref()].into_iter().flatten()
-            .find(|entry| entry.through.sequence < sequence && entry.forecast.next_funding_ms == actual.settlement_ms)
+        let Some(pending) = [&mut self.current, &mut self.previous].into_iter()
+            .find(|entry| entry.as_ref().is_some_and(|pending| pending.target_ms == actual.settlement_ms))
+            .and_then(Option::take)
         else { return Ok(()) };
-        let actual_rate = Interval::from_integer(actual.rate_atoms)
-            .div_positive(Interval::from_integer(1_000_000_000_000_000_000))?;
-        let actual_less_forecast_rate = actual_rate.sub(forecast.forecast.rate_interval()?)?;
-        if let Some(previous) = self.latest.take() {
-            if self.scored.len() >= 256 { self.scored.pop_front(); }
-            self.scored.push_back(previous);
-        }
-        self.latest = Some(FundingForecastPair {
-            forecast: (*forecast).clone(), actual_through: watermark(), actual, actual_less_forecast_rate,
-        });
-        for entry in [&mut self.current, &mut self.previous] {
-            if entry.as_ref().is_some_and(|entry| entry.forecast.next_funding_ms == actual.settlement_ms) {
-                *entry = None;
+        let actual_rate = actual.rate_interval()?;
+        let mut paired = false;
+        let mut bands_paired = BTreeSet::new();
+        for (band, forecast) in pending.bands {
+            if forecast.through.sequence >= sequence {
+                continue;
             }
+            let pair = FundingForecastPair {
+                actual_less_forecast_rate: actual_rate.sub(forecast.forecast.rate_interval()?)?,
+                forecast, actual_through: watermark(), actual,
+            };
+            bands_paired.insert(band);
+            self.scored.entry(band).or_default().push_back(pair.clone());
+            self.latest = Some(pair);
+            paired = true;
         }
-        self.matched = self.matched.saturating_add(1);
+        if paired {
+            self.matched = self.matched.saturating_add(1);
+        }
+        // Retain only the pairs a prediction can still use (`band_errors`):
+        // each band's consecutive regular settlements ending at this one,
+        // inside the committed Funding history. A band without a pair at
+        // this settlement can never start its run at the latest one again,
+        // and a pair older than a gap in its run or than the history cannot
+        // join it. The retained history is the venue history's own span.
+        let cadence = history.following_regular_settlement_ms(actual.settlement_ms)
+            .and_then(|following| following.checked_sub(actual.settlement_ms));
+        self.scored.retain(|band, _| bands_paired.contains(band));
+        for pairs in self.scored.values_mut() {
+            let mut expected = actual.settlement_ms;
+            let mut keep = 0;
+            for pair in pairs.iter().rev() {
+                if pair.actual.settlement_ms != expected || expected < history.since_ms { break; }
+                keep += 1;
+                match cadence.and_then(|cadence| expected.checked_sub(cadence)) {
+                    Some(previous) => expected = previous,
+                    None => break,
+                }
+            }
+            let drop = pairs.len() - keep;
+            pairs.drain(..drop);
+        }
         Ok(())
     }
 }
@@ -3201,8 +3374,9 @@ pub(super) struct LearnerState {
     markout_schedule: Option<mm_core::learning::MarkoutSchedule>,
     windows: OperatingWindows,
     inventory_exits: InventoryExitStatistics,
-    #[serde(default)]
     funding_forecast_calibration: FundingForecastCalibration,
+    /// The public displayed-depth law of the terminal disposal (#407 K4/K6).
+    exit_depth: exit_value::ExitDepthLaw,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3320,6 +3494,12 @@ impl LearnerState {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Track at least `lots` in the disposal depth law (#407 K4/K6): the
+    /// funded domain a solve on a copy of these statistics needed.
+    pub(super) fn require_exit_depth(&mut self, lots: usize) {
+        self.exit_depth.require(lots);
     }
 
     /// Apply a reconciliation the solver made on a copy of these statistics
@@ -3451,6 +3631,7 @@ impl LearnerState {
         }
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after)?;
+        self.exit_depth.observe(after);
         TerminalDisposalObservation::observe(&mut self.terminal_disposal, sequence, hash, previous, before, after, event);
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
             self.latest_zero_time_observation = Some(observation);
@@ -3726,6 +3907,11 @@ struct Status<'a> {
     funding_forecast_pairs: u64,
     funding_forecasts_evicted_before_label: u64,
     latest_funding_forecast_pair: Option<&'a FundingForecastPair>,
+    /// The disposal depth law's learned forgetting rate (1/s) and the
+    /// prospective scores of its forecasts at the operating end, per
+    /// reducing side [sell, buy] (#407 K4/K6).
+    exit_depth_forgetting_rate: f64,
+    exit_depth_scores: [exit_value::DepthScore; 2],
     inventory_exits: &'a InventoryExitStatistics,
     inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
     inventory_replacement: Option<&'a InventoryReplacementObservation>,
@@ -3796,6 +3982,8 @@ pub(super) struct ControlSolver {
     /// host has yet to apply it to the observing statistics.
     command_reconciliation: Option<CommandReconciliation>,
     reconciliation_unapplied: bool,
+    /// The funded domain's largest |q| the last solve needed tracked.
+    exit_depth_required: Option<usize>,
     /// The last policy improvement was stopped by its own need (`deadline`)
     /// on these inputs (`SolveJob::inputs_epoch`) with this budget left
     /// (ns): it is not tried again until the inputs change or more budget
@@ -3804,6 +3992,13 @@ pub(super) struct ControlSolver {
 }
 
 impl ControlSolver {
+    /// The lots the disposal depth law must track for the funded
+    /// continuation this solve built, for the host to apply to the
+    /// observing statistics (`LearnerState::require_exit_depth`).
+    pub(super) fn take_exit_depth_required(&mut self) -> Option<usize> {
+        self.exit_depth_required.take()
+    }
+
     /// The reconciliation this solve made on its copy of the statistics,
     /// for the host to apply to the observing ones.
     pub(super) fn take_reconciliation(&mut self) -> Option<CommandReconciliation> {
@@ -4148,6 +4343,16 @@ impl ControlSolver {
             // The continuation, its model and the release all stand at the
             // snapshot's cut: the event thread hands over confirmed cuts only.
             let solve_cut = current.position.clone();
+            // The disposal depth law tracks the inventories this funded
+            // continuation can hold (#407 K4/K6), not the model's support.
+            // This solve runs on a copy: the host applies the requirement to
+            // the observing statistics (`take_exit_depth_required`).
+            if let Some((_, _, state)) = solve_cut.as_ref()
+                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns, m.support.maximum_inventory_lots)
+                && let Ok(lots) = usize::try_from(lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()))
+            {
+                self.exit_depth_required = Some(lots);
+            }
             // The reference in force already answers this cut: it values this
             // model under these constraint prices and this authorization, no
             // decision asked for evidence past its own, its renewal is not
@@ -4170,23 +4375,55 @@ impl ControlSolver {
                 });
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                let funding_prediction = current.funding_forecast_calibration.prediction(
-                    state, &through, authorization.minimum_window_fills,
-                );
+                // The next settlement's point law, once for the horizon and
+                // for an exit remainder held through an unvalued settlement.
+                let funding_point = current.funding_forecast_calibration.point(state, &through);
+                let funding_prediction = funding_point.as_ref()
+                    .and_then(|point| FundingForecastCalibration::prediction(&through, point));
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
                         Some(ticks_squared_per_second.upper),
                     _ => None,
                 });
-                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                // The point variance rate of the Official Mark: the local
+                // renewal estimate's own point (its interval encloses only
+                // the numerical evaluation); the other clocks bound it.
+                let mark_variance_point = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
+                    mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
+                        Some(ticks_squared_per_second.midpoint().max(0.0)),
+                    _ => None,
+                });
+                // The first settlement the continuation does not value, as an
+                // exit remainder meets it: its point cash and the settlement
+                // after it (#407 K4/K6).
+                let excluded = funding.as_ref().ok().zip(funding_point.as_ref())
+                    .and_then(|(scope, point)| FundingForecastCalibration::excluded_settlement(state, scope, point));
+                let solver = mm_core::control::snapshot::ContinuationSolverSettings::for_review(
+                    authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
+                        .map_err(|_| "control publication exceeds address space")?,
+                )?;
+                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
+                    // The disposal law's work, on the solve's own budget
+                    // and deadline (the operating end, halved as for the
+                    // reference solve).
+                    let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
+                        solver.maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
+                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, scope.operating_end_ns),
+                    )?;
                     exit_value::rows(
-                        state, m, &through, scope, authorization, mark_variation,
-                        official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
-                    ));
+                        state, m, &through, scope, mark_variance_point,
+                        // A response the evidence declares not applicable
+                        // values nothing at the terminal cut either.
+                        official_mark.as_ref().ok()
+                            .filter(|evidence| evidence.price_response_unavailable.is_none())
+                            .and_then(|evidence| evidence.price_response.as_ref()),
+                        &current.exit_depth, excluded.as_ref(), &mut work,
+                    )
+                });
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;
                     order_value::structural_evidence(state, m, &through, funding, rows, authorization, mark_variation)
@@ -4196,10 +4433,7 @@ impl ControlSolver {
                     terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
                     orders,
                     funding,
-                    solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review(
-                        authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
-                            .map_err(|_| "control publication exceeds address space")?,
-                    )?,
+                    solver,
                 };
                 state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
@@ -4668,6 +4902,8 @@ impl ControlSolver {
                 funding_forecast_pairs: current.funding_forecast_calibration.matched,
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
                 latest_funding_forecast_pair: current.funding_forecast_calibration.latest.as_ref(),
+                exit_depth_forgetting_rate: current.exit_depth.rate(),
+                exit_depth_scores: current.exit_depth.score(),
                 inventory_exits: &current.inventory_exits,
                 inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
                     current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence >= observation.wal_sequence)

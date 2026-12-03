@@ -133,13 +133,6 @@ impl MarketState {
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.degraded = Some(reason.into());
     }
-    /// Current intensities of every channel (1/s) at the memory's clock.
-    pub fn rates(&self, law: &MarketLaw) -> Result<Vec<f64>> {
-        if self.degraded.is_some() || self.features.iter().any(|f| !f.is_finite()) {
-            return Err("market covariates unavailable".into());
-        }
-        self.memory.rates(&law.parameters, &self.features)
-    }
 }
 
 /// Signed depth imbalance over `levels` price levels per side of the
@@ -235,6 +228,12 @@ pub struct Touch {
 impl Touch {
     pub fn spread_ticks(&self) -> i64 {
         self.ask_ticks - self.bid_ticks
+    }
+    /// The external touch mid in ticks: the price the conditional response
+    /// (`joint::response`) is learned on and the prediction price
+    /// M̃ = mid + Ψ(L; h) starts from.
+    pub fn mid_ticks(&self) -> f64 {
+        (self.bid_ticks as f64 + self.ask_ticks as f64) / 2.0
     }
     /// The touch of a canonical book with own displayed quantity removed.
     pub fn of_book(

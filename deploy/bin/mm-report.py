@@ -175,9 +175,10 @@ def learning_summary(run, config):
         return result
 
     return {
-        "control": worker(control, ("joint_fill_labels", "pending_fill_labels", "published_fill_cells",
-                                   "published_model", "published_snapshot", "last_inventory_solve_ns",
-                                   "exit_evidence", "last_refusal")),
+        "control": worker(control, ("execution_fills", "pending_markouts", "unresolved_attempts",
+                                   "interrupted_command_outcomes", "published_model", "published_snapshot",
+                                   "inventory_exits", "execution_law_withheld",
+                                   "statistics_began_without_history", "last_refusal")),
         "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",

@@ -398,16 +398,18 @@ pub(in crate::model_lifecycle) struct Learning {
     realized_ticks_squared: f64,
     /// Conditional event marks of the public aggressive trades (#407 K1).
     trade_impacts: TradeImpacts,
-    /// The last qualified Official Mark receipt as the start of a response
-    /// interval. Transient: a restart opens a new interval.
+    /// The open response interval of each level and the last receipt of the
+    /// run. Transient: a restart opens new intervals.
     #[serde(skip)]
-    response_anchor: Option<ResponseAnchor>,
-    /// Prospective score of the memory response under the market law
-    /// `response_scored_sha256`: (n, Σ e, Σ e², Σ y²) over the completed
-    /// intervals, e = realized mid change y − cᵀΦ(v)h of the response
-    /// installed when the interval began. Restarts with the market law.
+    response_open: Vec<OpenInterval>,
+    #[serde(skip)]
+    response_last_ns: Option<u64>,
+    /// Prospective score of the response under the market law
+    /// `response_scored_sha256`, by level. Restarts with the market law.
     response_scored_sha256: Option<String>,
-    response_score: [f64; 4],
+    response_levels: Vec<ResponseLevel>,
+    /// Receipt clock the level sums were last discounted to.
+    response_discounted_ns: Option<u64>,
     last_missing: Option<String>,
 }
 
@@ -469,12 +471,22 @@ pub(in crate::model_lifecycle) struct Learning {
 ///
 /// Prospective error. Before a J joins its category's sums it is compared
 /// with the category's mean so far (the forecast the law would have made of
-/// it): (m, Σ e, Σ e²) of e = J − mean are kept beside the sums. The first J
-/// of a category has no forecast and is not scored.
+/// it): (Σw, Σw e, Σw e²) of e = J − mean are kept beside the sums. A J
+/// whose category holds less than one unit of attributed weight has no
+/// forecast and is not scored.
 ///
-/// A trade whose successor is not observed on the same run (a coverage
-/// break, a model change) has no J and contributes nothing. The sums restart
-/// when the market observation basis (channels, mark scales, decays) changes.
+/// Forgetting. Every sum is a discounted one: before a trade or quote is
+/// observed all sums decay by exp(−κ·Δt) over the receipt time since the
+/// last discount (the Σw² used for the effective sample size by its
+/// square), with κ the forgetting rate the public Hawkes estimator learns
+/// from the forward likelihood of this same trade stream. Without a learned
+/// κ nothing decays. The sample means are discounted means, so a category
+/// is a class while any of its weight remains.
+///
+/// A node the quote stream does not pass on the same run (a coverage
+/// break, a model change) gets no mark; its trades still count as service.
+/// The sums restart when the market observation basis (channels, mark
+/// scales, decays) changes.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct TradeImpacts {
@@ -493,24 +505,63 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     #[serde(skip)]
     trade_ms: Option<u64>,
     market_basis_sha256: Option<String>,
-    /// [aggressor sell, aggressor buy][class category] = (n, Σ g, Σ nq lots,
-    /// n_J, Σ J, Σ J², m, Σ e, Σ e², n_touch, n_changed, n_shared), J and e in
-    /// ticks; categories are `ClassKey`'s: nq = 0, the law's bins in order,
-    /// its tail.
-    sums: [Vec<[f64; 12]>; 2],
-    /// [aggressor sell, aggressor buy] = (n, Σ d, Σ d², max |d|) of the
+    /// [aggressor sell, aggressor buy][class category] = `Sum` entries, J
+    /// and e in ticks; categories are `ClassKey`'s: nq = 0, the law's bins in
+    /// order, its tail.
+    sums: [Vec<[f64; SUMS]>; 2],
+    /// [aggressor sell, aggressor buy] = (Σw, Σw d, Σw d², max |d|) of the
     /// receipt offset d (seconds) of the quote change of an attributed node
-    /// from its last trade.
+    /// from its last trade; the maximum is over every node since the sums
+    /// started and does not decay.
     quote_offsets: [[f64; 4]; 2],
+    /// Receipt clock the sums were last discounted to.
+    discounted_ns: Option<u64>,
+    /// The forgetting rate of the batch being observed. Transient.
+    #[serde(skip)]
+    forgetting_rate: Option<f64>,
 }
+
+/// Entries of one category's discounted sums (`TradeImpacts::sums`). w is
+/// a trade's weight: 1 at its receipt, decaying with the forgetting rate.
+/// Every trade with nq is counted at its receipt (the service quantity
+/// law); its marks join when its node is attributed, with the weight the
+/// trade has by then, so a mark never weighs more than its trade.
+const SUMS: usize = 14;
+/// Σw, Σw² of the classed trades.
+const WEIGHT: usize = 0;
+const WEIGHT_SQUARED: usize = 1;
+/// Σw g, Σw (nq − the category's lower bound) lots.
+const STRENGTH: usize = 2;
+const LOTS: usize = 3;
+/// Σw, Σw² of the attributed trades; Σw J, Σw J².
+const JUMP_WEIGHT: usize = 4;
+const JUMP_WEIGHT_SQUARED: usize = 5;
+const JUMP: usize = 6;
+const JUMP_SQUARED: usize = 7;
+/// Σw of the scored forecasts, Σw e, Σw e².
+const SCORED: usize = 8;
+const ERROR: usize = 9;
+const ERROR_SQUARED: usize = 10;
+/// Σw of the trades with a touch outcome, of those whose node changed the
+/// touch, of those whose node held another trade.
+const TOUCHED: usize = 11;
+const CHANGED: usize = 12;
+const SHARED: usize = 13;
 
 /// The start of one covered interval between two consecutive Official Mark
 /// receipts, for the prospective score of the memory response
 /// (`ResponseScore`): the Hawkes memory and the external touch mid at the
 /// receipt, and the operator of the response installed in Core at that
 /// receipt, which makes the forecast of the interval. Transient.
+///
+/// Intervals of 1, 2, 4, … consecutive receipts are scored (`ResponseLevel`
+/// m spans 2^m): a level exists once the one below it has completed an
+/// interval no longer than half the response horizon L, so the lengths run
+/// as far as the covered runs and L allow and no length is chosen.
 #[derive(Clone)]
 struct ResponseAnchor {
+    /// L of the response installed at the receipt, seconds.
+    maximum_seconds: f64,
     receive_ns: u64,
     epoch: u64,
     connection: Option<u32>,
@@ -519,6 +570,65 @@ struct ResponseAnchor {
     beta: Vec<f64>,
     memory: Vec<Vec<f64>>,
     doubled_mid_ticks: i64,
+}
+
+/// The open interval of one level and the receipts it has spanned.
+#[derive(Clone)]
+struct OpenInterval {
+    start: ResponseAnchor,
+    receipts: u64,
+}
+
+/// Sums over the completed intervals of one length (`ResponseScore`).
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponseLevel {
+    /// Σw and Σw² of the intervals; every sum below is weighted alike.
+    weight: f64,
+    weight_squared: f64,
+    seconds: f64,
+    /// Σ y², Σ (y − f)².
+    realized_squared: f64,
+    error_squared: f64,
+    /// Σ δ, Σ δ² of δ = (y − f)² − y².
+    excess: f64,
+    excess_squared: f64,
+    /// Σ m, Σ m², Σ m·a, Σ a².
+    increment: f64,
+    increment_squared: f64,
+    increment_potential: f64,
+    potential_squared: f64,
+}
+
+impl ResponseLevel {
+    fn finite(&self) -> bool {
+        [self.weight, self.weight_squared, self.seconds, self.realized_squared, self.error_squared, self.excess, self.excess_squared,
+            self.increment, self.increment_squared, self.increment_potential, self.potential_squared]
+            .iter().all(|value| value.is_finite())
+    }
+
+    fn score(&self, level: usize) -> Option<mm_core::joint::response::ResponseScore> {
+        if !(self.weight > 0.0 && self.weight_squared > 0.0) {
+            return None;
+        }
+        let n = self.weight;
+        let effective = mm_core::joint::response::effective_observations(self.weight, self.weight_squared);
+        let excess = self.excess / n;
+        Some(mm_core::joint::response::ResponseScore {
+            receipts: 1u64.checked_shl(u32::try_from(level).ok()?)?,
+            weight: n,
+            effective_intervals: effective,
+            seconds: self.seconds / n,
+            realized_ticks_squared: self.realized_squared / n,
+            error_ticks_squared: self.error_squared / n,
+            excess_ticks_squared: excess,
+            excess_second_moment: self.excess_squared / n,
+            increment_ticks: self.increment / n,
+            increment_ticks_squared: self.increment_squared / n,
+            increment_slope: (self.potential_squared > 0.0).then(|| self.increment_potential / self.potential_squared)
+                .filter(|slope| slope.is_finite()),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -541,20 +651,60 @@ impl TradeImpacts {
         self.trade_ms = None;
     }
 
-    fn sum(&mut self, side: usize, category: usize) -> &mut [f64; 12] {
+    fn sum(&mut self, side: usize, category: usize) -> &mut [f64; SUMS] {
         let sums = &mut self.sums[side];
         if sums.len() <= category {
-            sums.resize(category + 1, [0.0; 12]);
+            sums.resize(category + 1, [0.0; SUMS]);
         }
         &mut sums[category]
     }
 
+    /// Discount every sum to the receipt time `receive_ns` (`Forgetting`).
+    /// Receipts of the two streams interleave out of order by little: a
+    /// receipt before the last discount decays nothing.
+    fn discount(&mut self, receive_ns: u64, forgetting_rate: Option<f64>) {
+        self.forgetting_rate = forgetting_rate.filter(|rate| rate.is_finite() && *rate > 0.0);
+        if let (Some(rate), Some(last)) = (self.forgetting_rate, self.discounted_ns)
+            && let Some(elapsed) = receive_ns.checked_sub(last).filter(|ns| *ns > 0)
+        {
+            let decay = (-rate * elapsed as f64 / 1e9).exp();
+            for sum in self.sums.iter_mut().flatten() {
+                for (index, value) in sum.iter_mut().enumerate() {
+                    *value *= if matches!(index, WEIGHT_SQUARED | JUMP_WEIGHT_SQUARED) { decay * decay } else { decay };
+                }
+                // A weight whose square has left the normal range of binary64
+                // no longer has an effective count: the category's trades are
+                // forgotten together rather than kept with Σw > 0, Σw² = 0.
+                if (sum[WEIGHT] > 0.0 && sum[WEIGHT_SQUARED] < f64::MIN_POSITIVE)
+                    || (sum[JUMP_WEIGHT] > 0.0 && sum[JUMP_WEIGHT_SQUARED] < f64::MIN_POSITIVE)
+                {
+                    *sum = [0.0; SUMS];
+                }
+            }
+            for offsets in &mut self.quote_offsets {
+                for value in &mut offsets[..3] {
+                    *value *= decay;
+                }
+            }
+        }
+        self.discounted_ns = Some(self.discounted_ns.map_or(receive_ns, |last| last.max(receive_ns)));
+    }
+
+    /// The weight now of a trade received at `receive_ns`.
+    fn weight_of(&self, receive_ns: u64) -> f64 {
+        match (self.forgetting_rate, self.discounted_ns.and_then(|now| now.checked_sub(receive_ns))) {
+            (Some(rate), Some(age)) => (-rate * age as f64 / 1e9).exp(),
+            _ => 1.0,
+        }
+    }
+
     /// One committed bookTicker at exchange time `ms`.
-    fn observe_quote(&mut self, ticker: &mm_core::facts::Ticker, ms: Option<u64>, tick: i64) {
+    fn observe_quote(&mut self, ticker: &mm_core::facts::Ticker, ms: Option<u64>, tick: i64, forgetting_rate: Option<f64>) {
         let Some(ms) = ms.filter(|ms| tick > 0 && self.quote_ms.is_none_or(|last| *ms >= last)) else {
             self.interrupt();
             return;
         };
+        self.discount(ticker.receive_ns, forgetting_rate);
         let (bid, ask) = (ticker.bid / tick, ticker.ask / tick);
         self.quote_ms = Some(ms);
         match self.quotes.back_mut() {
@@ -569,7 +719,9 @@ impl TradeImpacts {
         self.settle();
     }
 
-    fn observe_trade(&mut self, state: &State, trade: &mm_core::facts::PublicTrade, ms: Option<u64>) {
+    fn observe_trade(
+        &mut self, state: &State, trade: &mm_core::facts::PublicTrade, ms: Option<u64>, forgetting_rate: Option<f64>,
+    ) {
         let observed = (|| -> Result<(String, (OpenTrade, f64, f64))> {
             let model = state.model.as_ref().filter(|_| state.model_fault.is_none() && state.model_unavailable.is_none())
                 .ok_or("no installed model")?;
@@ -581,11 +733,16 @@ impl TradeImpacts {
             // (`MarketState::observe_trade`); the class is keyed separately.
             let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
             let keyed = mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?;
-            let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(
-                &law.parameters.channels[channel].marks, lots,
-            ));
+            let marks = &law.parameters.channels[channel].marks;
+            let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(marks, lots));
+            // nq above the lower bound of its category.
+            let excess = match (keyed, category) {
+                (Some(lots), Some(index)) => mm_core::joint::response::ClassKey::categories(marks)
+                    .iter().find(|(_, category)| *category == index).map_or(0, |(lower, _)| lots - lower),
+                _ => 0,
+            };
             Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, ms, receive_ns: trade.receive_ns },
-                keyed.unwrap_or(0) as f64, strength)))
+                excess as f64, strength)))
         })();
         let Ok((basis, (current, lots, strength))) = observed else {
             self.interrupt();
@@ -594,12 +751,15 @@ impl TradeImpacts {
         if self.market_basis_sha256.as_ref() != Some(&basis) {
             *self = Self { market_basis_sha256: Some(basis), ..Self::default() };
         }
+        self.discount(trade.receive_ns, forgetting_rate);
         // The service quantity law counts every trade with nq at once.
         if let Some(category) = current.category {
+            let weight = self.weight_of(current.receive_ns);
             let sum = self.sum(current.side, category);
-            sum[0] += 1.0;
-            sum[1] += strength;
-            sum[2] += lots;
+            sum[WEIGHT] += weight;
+            sum[WEIGHT_SQUARED] += weight * weight;
+            sum[STRENGTH] += weight * strength;
+            sum[LOTS] += weight * lots;
         }
         self.trade_ms = Some(current.ms);
         self.open.push_back(current);
@@ -623,23 +783,34 @@ impl TradeImpacts {
             let shared = node.len() > 1;
             if changed && let Some(last) = node.last() {
                 let offset = (at.3 as f64 - last.receive_ns as f64) / 1e9;
+                let weight = self.weight_of(last.receive_ns);
                 let held = &mut self.quote_offsets[last.side];
-                *held = [held[0] + 1.0, held[1] + offset, held[2] + offset * offset, held[3].max(offset.abs())];
+                *held = [held[0] + weight, held[1] + weight * offset, held[2] + weight * offset * offset, held[3].max(offset.abs())];
             }
             for (index, trade) in node.iter().enumerate() {
                 let jump = if index + 1 == node.len() { jump } else { 0.0 };
                 let Some(category) = trade.category else { continue };
+                let weight = self.weight_of(trade.receive_ns);
                 let sum = self.sum(trade.side, category);
                 // Score the forecast this J had before it enters the mean.
-                let scored = if sum[3] >= 1.0 {
-                    let error = jump - sum[4] / sum[3];
-                    [sum[6] + 1.0, sum[7] + error, sum[8] + error * error]
-                } else {
-                    [sum[6], sum[7], sum[8]]
-                };
-                let next = [sum[0], sum[1], sum[2], sum[3] + 1.0, sum[4] + jump, sum[5] + jump * jump,
-                    scored[0], scored[1], scored[2], sum[9] + 1.0, sum[10] + f64::from(u8::from(changed)),
-                    sum[11] + f64::from(u8::from(shared))];
+                let mut next = *sum;
+                if sum[JUMP_WEIGHT] >= 1.0 {
+                    let error = jump - sum[JUMP] / sum[JUMP_WEIGHT];
+                    next[SCORED] += weight;
+                    next[ERROR] += weight * error;
+                    next[ERROR_SQUARED] += weight * error * error;
+                }
+                next[JUMP_WEIGHT] += weight;
+                next[JUMP_WEIGHT_SQUARED] += weight * weight;
+                next[JUMP] += weight * jump;
+                next[JUMP_SQUARED] += weight * jump * jump;
+                next[TOUCHED] += weight;
+                if changed {
+                    next[CHANGED] += weight;
+                }
+                if shared {
+                    next[SHARED] += weight;
+                }
                 if next.iter().all(|value| value.is_finite()) {
                     *sum = next;
                 }
@@ -654,51 +825,64 @@ impl TradeImpacts {
     }
 
     fn finite(&self) -> bool {
-        self.sums.iter().flatten().flatten().all(|value| value.is_finite())
+        self.sums.iter().flatten().flatten().chain(self.quote_offsets.iter().flatten()).all(|value| value.is_finite())
     }
 
-    /// The marks of one aggressor side over all its classed trades and by
-    /// class of `marks`; None without a trade. A category without trades is
-    /// no class; a class without an attributed mark or touch outcome makes
+    /// The discounted marks of one aggressor side over all its classed
+    /// trades and by class of `marks`; None with less than one unit of
+    /// weight or of attributed weight. Every category holding weight is a
+    /// class, its weight its frequency, so the classes hold exactly the sums
+    /// of the side; one without an attributed mark or touch outcome makes
     /// the whole side Unknown: nothing joins a neighbouring category.
     fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw)
         -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
     {
         let sums = &self.sums[side];
-        let mut total = [0.0; 12];
+        let mut total = [0.0; SUMS];
         let mut classes = Vec::new();
         for (lower_lots, index) in mm_core::joint::response::ClassKey::categories(marks) {
-            let sum = sums.get(index).copied().unwrap_or([0.0; 12]);
-            if sum[0] < 1.0 {
+            let sum = sums.get(index).copied().unwrap_or([0.0; SUMS]);
+            if !(sum[WEIGHT] > 0.0) {
                 continue;
             }
-            if sum[3] < 1.0 || sum[9] < 1.0 {
+            if !(sum[JUMP_WEIGHT] > 0.0 && sum[TOUCHED] > 0.0) {
                 return None;
             }
             for (total, value) in total.iter_mut().zip(sum) {
                 *total += value;
             }
-            let [n, strength, lots, jumps, jump, squared, scored, error, error_squared, touched, changed, _] = sum;
+            let scored = sum[SCORED];
             classes.push(mm_core::joint::response::QuantityImpact {
-                lower_lots, events: n as u64, mean_lots: lots / n, excitation_strength: strength / n,
-                jump_events: jumps as u64, jump_ticks: jump / jumps, jump_ticks_squared: squared / jumps,
-                touch_events: touched as u64, touch_changed_events: changed as u64,
-                forecast_events: scored as u64,
-                forecast_error_ticks: if scored > 0.0 { error / scored } else { 0.0 },
-                forecast_error_ticks_squared: if scored > 0.0 { error_squared / scored } else { 0.0 },
+                lower_lots,
+                weight: sum[WEIGHT],
+                mean_lots: lower_lots as f64 + sum[LOTS] / sum[WEIGHT],
+                excitation_strength: sum[STRENGTH] / sum[WEIGHT],
+                jump_weight: sum[JUMP_WEIGHT],
+                effective_jump_events: mm_core::joint::response::effective_observations(
+                    sum[JUMP_WEIGHT], sum[JUMP_WEIGHT_SQUARED],
+                ),
+                jump_ticks: sum[JUMP] / sum[JUMP_WEIGHT],
+                jump_ticks_squared: sum[JUMP_SQUARED] / sum[JUMP_WEIGHT],
+                touch_weight: sum[TOUCHED],
+                touch_changed_weight: sum[CHANGED],
+                forecast_weight: scored,
+                forecast_error_ticks: if scored > 0.0 { sum[ERROR] / scored } else { 0.0 },
+                forecast_error_ticks_squared: if scored > 0.0 { sum[ERROR_SQUARED] / scored } else { 0.0 },
             });
         }
-        let [n, strength, _, jumps, jump, squared, .., shared] = total;
         let [offsets, offset, offset_squared, offset_max] = self.quote_offsets[side];
-        (n >= 1.0 && jumps >= 1.0).then(|| (
+        (total[WEIGHT] >= 1.0 && total[JUMP_WEIGHT] >= 1.0 && total[JUMP_WEIGHT_SQUARED] > 0.0).then(|| (
             mm_core::joint::response::EventImpact {
-                events: n as u64,
-                excitation_strength: strength / n,
-                jump_events: jumps as u64,
-                jump_ticks: jump / jumps,
-                jump_ticks_squared: squared / jumps,
-                shared_node_events: shared as u64,
-                quote_offset_events: offsets as u64,
+                weight: total[WEIGHT],
+                excitation_strength: total[STRENGTH] / total[WEIGHT],
+                jump_weight: total[JUMP_WEIGHT],
+                effective_jump_events: mm_core::joint::response::effective_observations(
+                    total[JUMP_WEIGHT], total[JUMP_WEIGHT_SQUARED],
+                ),
+                jump_ticks: total[JUMP] / total[JUMP_WEIGHT],
+                jump_ticks_squared: total[JUMP_SQUARED] / total[JUMP_WEIGHT],
+                shared_node_weight: total[SHARED],
+                quote_offset_weight: offsets,
                 quote_offset_seconds: if offsets > 0.0 { offset / offsets } else { 0.0 },
                 quote_offset_seconds_squared: if offsets > 0.0 { offset_squared / offsets } else { 0.0 },
                 quote_offset_max_seconds: offset_max,
@@ -708,20 +892,22 @@ impl TradeImpacts {
     }
 
     /// The response inputs of `market` over `maximum_seconds`, in its
-    /// channel order. None (unavailable) while a channel of the law is not
-    /// an aggressor channel with at least one attributed change, or the
-    /// sums belong to another observation basis: nothing is filled in.
+    /// channel order, or why there are none: a channel of the law that is
+    /// not an aggressor channel or holds less than one unit of attributed
+    /// weight, or sums of another observation basis. Nothing is filled in.
     pub(in crate::model_lifecycle) fn response(
         &self, market: &MarketLaw, basis: &str, maximum_seconds: f64,
-    ) -> Option<mm_core::joint::response::PriceResponse> {
+    ) -> Result<mm_core::joint::response::PriceResponse> {
         if self.market_basis_sha256.as_deref() != Some(basis) {
-            return None;
+            return Err("no attributed price change observed under this market observation basis".into());
         }
         let (impacts, classes) = market.parameters.channels.iter().enumerate().map(|(channel, law)| {
-            let aggressor = market.aggressor_of_channel(channel).ok()?;
-            self.impact(usize::from(aggressor > 0), &law.marks)
-        }).collect::<Option<(Vec<_>, Vec<_>)>>()?;
-        mm_core::joint::response::PriceResponse::new(market.parameters_sha256.clone(), impacts, classes, maximum_seconds).ok()
+            let aggressor = market.aggressor_of_channel(channel)?;
+            self.impact(usize::from(aggressor > 0), &law.marks).ok_or_else(|| -> String {
+                format!("aggressor {aggressor} trades hold less than one unit of attributed price-change weight")
+            })
+        }).collect::<Result<(Vec<_>, Vec<_>)>>()?;
+        mm_core::joint::response::PriceResponse::new(market.parameters_sha256.clone(), impacts, classes, maximum_seconds)
     }
 }
 
@@ -866,7 +1052,8 @@ impl Learning {
         if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
             return;
         }
-        self.response_anchor = None;
+        self.response_open.clear();
+        self.response_last_ns = None;
         if let Some(previous) = self.previous.take() {
             self.coverage_breaks = self.coverage_breaks.saturating_add(1);
             if let Some(frozen) = &mut self.frozen
@@ -879,8 +1066,9 @@ impl Learning {
     }
 
     /// Each public aggressive trade of a covered batch contributes its
-    /// event marks once, and each bookTicker the mid they are read on. A batch excluded from training ends the run.
-    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>) {
+    /// event marks once, and each bookTicker the mid they are read on. A
+    /// batch excluded from training ends the run.
+    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>, forgetting_rate: Option<f64>) {
         if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return }
         if batch.training_exclusion.is_some() || batch.causal_gap.is_some() {
             self.trade_impacts.interrupt();
@@ -892,9 +1080,11 @@ impl Learning {
         }).flatten();
         for fact in &batch.frame.facts {
             match fact {
-                mm_core::input::Fact::PublicTrade(trade) => self.trade_impacts.observe_trade(batch.applied_state, trade, ms),
+                mm_core::input::Fact::PublicTrade(trade) => {
+                    self.trade_impacts.observe_trade(batch.applied_state, trade, ms, forgetting_rate);
+                }
                 mm_core::input::Fact::Ticker(ticker) => self.trade_impacts.observe_quote(
-                    ticker, ms, batch.applied_state.config.contract.units().tick,
+                    ticker, ms, batch.applied_state.config.contract.units().tick, forgetting_rate,
                 ),
                 _ => {}
             }
@@ -910,34 +1100,50 @@ impl Learning {
         &self.trade_impacts
     }
 
-    /// The prospective score of the memory response under the law
-    /// `market_parameters_sha256`; None before its first scored interval.
-    pub(in crate::model_lifecycle) fn response_score(&self, market_parameters_sha256: &str)
-        -> Option<mm_core::joint::response::ResponseScore>
+    /// The prospective scores of the response under the law
+    /// `market_parameters_sha256`, by interval length; empty before its
+    /// first scored interval.
+    pub(in crate::model_lifecycle) fn response_scores(&self, market_parameters_sha256: &str)
+        -> Vec<mm_core::joint::response::ResponseScore>
     {
-        let [n, error, squared, realized] = self.response_score;
-        (self.response_scored_sha256.as_deref() == Some(market_parameters_sha256) && n >= 1.0).then(|| {
-            mm_core::joint::response::ResponseScore {
-                intervals: n as u64, error_ticks: error / n, error_ticks_squared: squared / n,
-                realized_ticks_squared: realized / n,
-            }
-        })
+        if self.response_scored_sha256.as_deref() != Some(market_parameters_sha256) {
+            return Vec::new();
+        }
+        self.response_levels.iter().enumerate().filter_map(|(level, sums)| sums.score(level)).collect()
     }
 
-    /// A qualified Official Mark receipt closes the response interval its
-    /// predecessor opened (same connection run and market law, within the
-    /// covered age): the realized mid change is scored against the forecast
-    /// of the response that was installed when the interval began, once. It
-    /// then opens the next interval with the response installed now. A
-    /// receipt without memory, touch or an installed response for the
-    /// installed law opens none.
-    fn observe_response_interval(&mut self, batch: &LearningReceipt<'_>, current: &Observation, policy: &PublicLearning) {
+    /// A qualified Official Mark receipt, within the covered age of its
+    /// predecessor on the same connection run and market law, advances the
+    /// open interval of every level; a level whose interval has spanned its
+    /// 2^m receipts closes it: the realized mid change is scored, once,
+    /// against the response that was installed when the interval began, and
+    /// the level reopens at this receipt. A receipt without memory, touch
+    /// or an installed response for the installed law ends every interval.
+    fn observe_response_interval(
+        &mut self, batch: &LearningReceipt<'_>, current: &Observation, policy: &PublicLearning,
+        forgetting_rate: Option<f64>,
+    ) {
         let state = batch.applied_state;
+        if let (Some(rate), Some(last)) = (forgetting_rate.filter(|rate| rate.is_finite() && *rate > 0.0), self.response_discounted_ns)
+            && let Some(elapsed) = current.receive_ns.checked_sub(last).filter(|ns| *ns > 0)
+        {
+            let decay = (-rate * elapsed as f64 / 1e9).exp();
+            for sums in &mut self.response_levels {
+                for value in [&mut sums.weight, &mut sums.seconds, &mut sums.realized_squared, &mut sums.error_squared,
+                    &mut sums.excess, &mut sums.excess_squared, &mut sums.increment, &mut sums.increment_squared,
+                    &mut sums.increment_potential, &mut sums.potential_squared]
+                {
+                    *value *= decay;
+                }
+                sums.weight_squared *= decay * decay;
+            }
+        }
+        self.response_discounted_ns = Some(self.response_discounted_ns.map_or(current.receive_ns, |last| last.max(current.receive_ns)));
         let anchor = (|| -> Result<ResponseAnchor> {
             let model = state.model.as_ref().ok_or("no installed model")?;
             let market = state.market.as_ref().filter(|market| market.degraded.is_none())
                 .ok_or("market coordinates unavailable")?;
-            let response = state.control.as_ref().and_then(|control| control.active_continuation().price_response())
+            let response = state.control.as_ref().and_then(|control| control.active_continuation().scored_price_response())
                 .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
                 .ok_or("no installed conditional price response")?;
             let mut memory = market.memory.clone();
@@ -945,6 +1151,7 @@ impl Learning {
                 mm_core::control::model::model_time(model.market.time_origin_ns, current.receive_ns)?)?;
             let touch = state.external_touch()?;
             Ok(ResponseAnchor {
+                maximum_seconds: response.maximum_seconds,
                 receive_ns: current.receive_ns, epoch: current.epoch, connection: current.connection,
                 market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operator: response.operator(&model.market.parameters)?,
@@ -952,30 +1159,78 @@ impl Learning {
                 doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
             })
         })().ok();
-        if let (Some(start), Some(end)) = (&self.response_anchor, &anchor)
-            && start.epoch == end.epoch && start.connection == end.connection
-            && start.market_parameters_sha256 == end.market_parameters_sha256
-            && let Some(duration) = end.receive_ns.checked_sub(start.receive_ns)
-                .filter(|&ns| ns > 0 && ns <= policy.maximum_market_age_ns)
-        {
-            let mut row = vec![0.0; start.operator.dimension()];
-            let forecast = start.operator.response_row(duration as f64 / 1e9, &mut row)
-                .and_then(|()| start.operator.decayed(&row, &start.memory, &start.beta, 0.0));
-            if let Ok(forecast) = forecast {
-                if self.response_scored_sha256.as_deref() != Some(start.market_parameters_sha256.as_str()) {
-                    self.response_scored_sha256 = Some(start.market_parameters_sha256.clone());
-                    self.response_score = [0.0; 4];
+        let Some(end) = anchor else {
+            self.response_open.clear();
+            self.response_last_ns = None;
+            return;
+        };
+        let continues = self.response_last_ns.is_some_and(|last| end.receive_ns.checked_sub(last)
+            .is_some_and(|ns| ns > 0 && ns <= policy.maximum_market_age_ns))
+            && self.response_open.first().is_some_and(|open| open.start.epoch == end.epoch
+                && open.start.connection == end.connection
+                && open.start.market_parameters_sha256 == end.market_parameters_sha256);
+        self.response_last_ns = Some(end.receive_ns);
+        if !continues {
+            self.response_open.clear();
+            self.response_open.push(OpenInterval { start: end, receipts: 0 });
+            return;
+        }
+        if self.response_scored_sha256.as_deref() != Some(end.market_parameters_sha256.as_str()) {
+            self.response_scored_sha256 = Some(end.market_parameters_sha256.clone());
+            self.response_levels.clear();
+        }
+        let mut row = vec![0.0; end.operator.dimension()];
+        let mut level = 0;
+        while level < self.response_open.len() {
+            let open = &mut self.response_open[level];
+            open.receipts += 1;
+            if open.receipts < 1u64.checked_shl(level as u32).unwrap_or(u64::MAX) {
+                level += 1;
+                continue;
+            }
+            let start = std::mem::replace(open, OpenInterval { start: end.clone(), receipts: 0 }).start;
+            let seconds = end.receive_ns.saturating_sub(start.receive_ns) as f64 / 1e9;
+            let scored = (|| -> Result<[f64; 3]> {
+                start.operator.response_row(seconds, &mut row)?;
+                let forecast = start.operator.decayed(&row, &start.memory, &start.beta, 0.0)?;
+                // Both potentials under the response of the interval's start.
+                let potential = start.operator.decayed(start.operator.horizon_row(), &start.memory, &start.beta, 0.0)?;
+                let after = start.operator.decayed(start.operator.horizon_row(), &end.memory, &start.beta, 0.0)?;
+                Ok([forecast, potential, after])
+            })();
+            if let Ok([forecast, potential, after]) = scored {
+                if self.response_levels.len() <= level {
+                    self.response_levels.resize_with(level + 1, Default::default);
                 }
                 let realized = (end.doubled_mid_ticks - start.doubled_mid_ticks) as f64 / 2.0;
-                let error = realized - forecast;
-                let [n, sum, squared, scale] = self.response_score;
-                let next = [n + 1.0, sum + error, squared + error * error, scale + realized * realized];
-                if next.iter().all(|value| value.is_finite()) {
-                    self.response_score = next;
+                let error_squared = (realized - forecast) * (realized - forecast);
+                let excess = error_squared - realized * realized;
+                let increment = realized + after - potential;
+                let sums = &self.response_levels[level];
+                let next = ResponseLevel {
+                    weight: sums.weight + 1.0,
+                    weight_squared: sums.weight_squared + 1.0,
+                    seconds: sums.seconds + seconds,
+                    realized_squared: sums.realized_squared + realized * realized,
+                    error_squared: sums.error_squared + error_squared,
+                    excess: sums.excess + excess,
+                    excess_squared: sums.excess_squared + excess * excess,
+                    increment: sums.increment + increment,
+                    increment_squared: sums.increment_squared + increment * increment,
+                    increment_potential: sums.increment_potential + increment * potential,
+                    potential_squared: sums.potential_squared + potential * potential,
+                };
+                if next.finite() {
+                    self.response_levels[level] = next;
                 }
             }
+            // The next length exists once this one fits twice in L.
+            if level + 1 == self.response_open.len() && 2.0 * seconds <= start.maximum_seconds {
+                self.response_open.push(OpenInterval { start: end.clone(), receipts: 0 });
+                break;
+            }
+            level += 1;
         }
-        self.response_anchor = anchor;
     }
 
     pub(super) fn expire_preceding_receipt(&mut self, sequence: u64, receive_ns: u64, maximum_age_ns: u64) {
@@ -1006,7 +1261,8 @@ impl Learning {
     }
 
     pub(super) fn consume(&mut self, batch: &LearningReceipt<'_>,
-        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning) -> Result<()>
+        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning,
+        forgetting_rate: Option<f64>) -> Result<()>
     {
         if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return Ok(()) }
         if !batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
@@ -1018,7 +1274,7 @@ impl Learning {
         // The bounded sufficient state commits as one observation. Numerical
         // failure leaves the last complete increment available for recovery.
         let mut next = self.clone();
-        next.consume_increment(batch, coordinates, policy)?;
+        next.consume_increment(batch, coordinates, policy, forgetting_rate)?;
         next.last_observation_sequence = Some(batch.record_sequence);
         next.validate()?;
         *self = next;
@@ -1026,7 +1282,8 @@ impl Learning {
     }
 
     fn consume_increment(&mut self, batch: &LearningReceipt<'_>,
-        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning) -> Result<()>
+        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning,
+        forgetting_rate: Option<f64>) -> Result<()>
     {
         let Some(mark) = batch.frame.facts.iter().find_map(|fact| match fact {
             mm_core::input::Fact::OfficialMark(mark) => Some(mark), _ => None,
@@ -1056,7 +1313,7 @@ impl Learning {
                 epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
         if let Ok(current) = &qualified {
-            self.observe_response_interval(batch, current, policy);
+            self.observe_response_interval(batch, current, policy, forgetting_rate);
         }
         let current = match qualified {
             Ok(current) => current,
@@ -1167,7 +1424,7 @@ impl Learning {
             || !self.observed_seconds.is_finite() || self.observed_seconds < 0.0
             || !self.realized_ticks_squared.is_finite() || self.realized_ticks_squared < 0.0
             || !self.trade_impacts.finite()
-            || self.response_score.iter().any(|value| !value.is_finite())
+            || self.response_levels.iter().any(|level| !level.finite())
             || self.moments.triangular.iter().flatten()
                 .chain(self.moments.transformed.iter().flatten())
                 .chain(self.moments.residual_cross.iter().flatten()).any(|value| !value.is_finite())

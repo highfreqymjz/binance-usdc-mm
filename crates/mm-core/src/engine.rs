@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 157;
+pub const STATE_VERSION: u32 = 160;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1874,6 +1874,10 @@ impl State {
         if frame.identity != self.config.contract.identity {
             return Err("input belongs to another account/product".into());
         }
+        self.public_seen(frame)
+    }
+    /// `public_duplicate` of a frame already validated for this instrument.
+    fn public_seen(&self, frame: &crate::input::Frame) -> Result<bool> {
         if let Some(epoch) = self.source_epochs.get(&frame.source) {
             if frame.epoch < *epoch {
                 return Err("canonical source epoch regression".into());
@@ -2335,15 +2339,6 @@ impl State {
         &self, action: &Action, now_ns: u64, maximum_age_ns: u64,
     ) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
         self.reduction_depth_for_position(action, now_ns, maximum_age_ns, self.ledger.position)
-    }
-
-    /// Mark a reference inventory with the same venue order rules as protection.
-    /// The inventory reference starts with no working orders.
-    pub fn reference_exit_depth(&self, lots: i64, maximum_age_ns: u64) -> Result<TerminalDisposalDepth> {
-        let position = lots.checked_mul(self.config.contract.units().lot).ok_or("reference inventory overflow")?;
-        let (action, _) = self.reduce_for_available(self.clock_ns, -position.signum() as i8,
-            position.checked_abs().ok_or("reference inventory overflow")?).map_err(str::to_owned)?;
-        self.reduction_depth_for_position(&action, self.clock_ns, maximum_age_ns, position).map(|(depth, _)| depth)
     }
 
     fn reduction_depth_for_position(&self, action: &Action, now_ns: u64, maximum_age_ns: u64,
@@ -3725,7 +3720,7 @@ impl State {
     }
     /// `ExecutionBelief::condition` on the authoritative order and command
     /// facts (final design §5).
-    fn refresh_execution(&mut self, now_ns: u64) -> Result<()> {
+    fn refresh_execution(&mut self) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
             inputs.orders.ptr_eq(&self.orders)
@@ -3733,7 +3728,6 @@ impl State {
                 && inputs.tick == units.tick
                 && inputs.lot == units.lot
         }) {
-            self.execution.updated_ns = now_ns;
             return Ok(());
         }
         let mut facts = Vec::with_capacity(self.active_order_ids().len());
@@ -3775,7 +3769,7 @@ impl State {
         let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
             .map_or(1.0, |law| law.ahead_odds);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, now_ns, removal_odds)?;
+            .condition(facts, &self.book, units.tick, units.lot, removal_odds)?;
         self.execution_inputs = Some(ExecutionInputs {
             orders: self.orders.clone(),
             book: self.book.clone(),
@@ -4338,8 +4332,13 @@ impl State {
                 prediction.rate.validate()?;
                 first_excluded = following;
                 operating_end_ns = operating_end_ns.min(following - 1);
+                if !prediction.rate.contains(prediction.point_rate) {
+                    return Err("Funding point rate outside its prediction support".into());
+                }
                 settlements.push(crate::control::snapshot::HorizonFundingSettlement {
                     earliest_ns, latest_ns, rate: prediction.rate.hull(forecast.rate_interval()?),
+                    point_rate: prediction.point_rate,
+                    point_data_weight: prediction.point_data_weight,
                     rate_evidence_sha256: prediction.evidence_sha256.clone(),
                 });
             } else {
@@ -4704,7 +4703,7 @@ impl State {
                 self.prepare(&record.plan, now_ns, deadline)?;
                 if working_transition_cut.is_some() {
                     // Bind the order belief after incorporating this command's own preparation.
-                    self.refresh_execution(now_ns)?;
+                    self.refresh_execution()?;
                 }
                 for command in &record.plan.commands {
                     if let Action::Cancel { key } = &command.action {
@@ -6256,8 +6255,26 @@ impl State {
     /// state derived from the committed facts, once (final design §4 K0,
     /// §16.3: each real event updates the state once).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
+        // A public frame that this record applies (not a duplicate or a
+        // repetition): its source sequence advances.
+        let public_frame = match event {
+            Event::EvidenceApplied { frame, applied_ns, public_transport: true } => Some((
+                frame, *applied_ns, self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence),
+            )),
+            _ => None,
+        };
         self.apply_inner(event)?;
-        self.derive_committed()
+        self.derive_committed()?;
+        // Replaces the per-frame HealthSystem record: a pure function of this
+        // event and the committed state after its derivation (it reads the
+        // covariates' coverage), so replay derives it.
+        if let Some((frame, applied_ns, before)) = public_frame
+            && self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != before
+            && let Some(health) = crate::health::after_public_frame(self, frame.receive_ns, applied_ns)
+        {
+            self.system_health = Some(health);
+        }
+        Ok(())
     }
     /// One event's transitions, with the frames of its ledger rows. Nested
     /// events of the same record enter here or at `apply_scoped`; neither
@@ -6366,7 +6383,7 @@ impl State {
         // The execution belief follows the authoritative order and command
         // facts within the same transaction (final design §5).
         if self.model.is_some() {
-            self.refresh_execution(self.clock_ns)?;
+            self.refresh_execution()?;
         } else {
             self.execution_inputs = None;
         }
@@ -6378,6 +6395,201 @@ impl State {
         self.working_transition_cut_cache.take();
     }
 
+    /// The facts of one evidence frame already validated for this
+    /// instrument and not yet seen (`public_seen`): one entry for
+    /// `EvidenceFrame` and `EvidenceApplied`, so each frame is validated once.
+    fn apply_frame(&mut self, frame: &crate::input::Frame, joint_frame: bool) -> Result<()> {
+        if self
+            .source_epochs
+            .get(&frame.source)
+            .is_some_and(|epoch| *epoch > frame.epoch)
+        {
+            return Err("canonical source epoch regression".into());
+        }
+        if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
+            if frame.sequence == *sequence && frame.evidence_hash == *hash {
+                return Ok(());
+            }
+            if frame.sequence <= *sequence {
+                return Err("duplicate/conflicting or backward input source".into());
+            }
+        } else if self.source_sequences.len() >= self.config.maximum_sources {
+            return Err("input-source capacity exceeded".into());
+        }
+        self.source_epochs.insert(frame.source.clone(), frame.epoch);
+        self.clock(frame.receive_ns)?;
+        for fact in &frame.facts {
+            use crate::input::Fact;
+            let event = match fact {
+                Fact::PublicObservation(observation) => {
+                    self.public_sources
+                        .entry(frame.source.clone())
+                        .or_default()
+                        .observe(observation, frame.receive_ns)?;
+                    // The exchange time of a depth or trade frame
+                    // orders its facts for the queue beliefs (final
+                    // design §6); receive order across streams does not.
+                    match observation.stream {
+                        crate::input::PublicStream::DepthDelta => self.execution.depth_ms = observation.transaction_ms,
+                        crate::input::PublicStream::DepthSnapshot => {
+                            self.execution.depth_ms = observation.transaction_ms;
+                            self.execution.depth_rebased = true;
+                        }
+                        crate::input::PublicStream::AggregateTrade if !observation.historical =>
+                            self.execution.print_ms = observation.transaction_ms,
+                        _ => {}
+                    }
+                    continue;
+                }
+                Fact::AuthorityObservation(value) => {
+                    Event::AuthorityObservation(value.clone())
+                }
+                Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
+                Fact::FundingHistory(value) => {
+                    if frame.source != "recovery/history"
+                        || frame.facts.len() != 1
+                        || value.requested_end_ms != frame.sequence
+                        || value.since_ms > value.requested_end_ms
+                        || [&value.regular, &value.special].into_iter().flatten().any(|range| {
+                            range.settlements == 0 || range.minimum_rate_atoms > range.maximum_rate_atoms
+                        })
+                        || value.latest_regular.is_some_and(|settlement| {
+                            !(value.since_ms..=value.requested_end_ms).contains(&settlement.settlement_ms)
+                                || value.regular.as_ref().is_none_or(|range| {
+                                    !(range.minimum_rate_atoms..=range.maximum_rate_atoms).contains(&settlement.rate_atoms)
+                                })
+                        })
+                    {
+                        return Err("invalid funding history recovery evidence".into());
+                    }
+                    self.funding_history = Some(value.clone());
+                    continue;
+                }
+                Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
+                Fact::OfficialMark(mark) => {
+                    if mark.receive_ns != frame.receive_ns {
+                        return Err("official mark frame clock mismatch".into());
+                    }
+                    Event::OfficialMark(mark.clone())
+                }
+                Fact::PublicTrade(trade) => {
+                    if trade.receive_ns != frame.receive_ns {
+                        return Err("public trade frame clock mismatch".into());
+                    }
+                    Event::PublicTrade(trade.clone())
+                }
+                Fact::HistoricalPublicTrade(trade) => {
+                    if trade.receive_ns != frame.receive_ns {
+                        return Err("historical public trade frame clock mismatch".into());
+                    }
+                    Event::HistoricalPublicTrade(trade.clone())
+                }
+                Fact::Ticker(ticker) => {
+                    if ticker.receive_ns != frame.receive_ns {
+                        return Err("ticker frame clock mismatch".into());
+                    }
+                    Event::Ticker(ticker.clone())
+                }
+                Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
+                Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
+                Fact::BookDelta(d) => Event::BookDelta(d.clone()),
+                Fact::BookInvalid(reason) => Event::BookInvalid {
+                    reason: reason.clone(),
+                },
+                Fact::Fill { order_id, generation, trade } => Event::Fill {
+                    order_id: *order_id,
+                    generation: *generation,
+                    trade: trade.clone(),
+                },
+                Fact::Receipt(r) => Event::Receipt(r.clone()),
+                Fact::OrderTerminal {
+                    order,
+                    total,
+                    filled,
+                    status,
+                    receipt,
+                } => {
+                    if let Err(reason) = self.record_terminal_report(
+                        TerminalReport {
+                            order: order.clone(),
+                            total: *total,
+                            filled: *filled,
+                            status: status.clone(),
+                            receipt: receipt.clone(),
+                            evidence: frame.evidence_hash.clone(),
+                        },
+                        joint_frame,
+                    ) {
+                        // Individual executions in this same batch
+                        // remain authoritative even if its cumulative
+                        // claim conflicts with an earlier report. The
+                        // WAL retains both reports for reconciliation.
+                        self.position_confirmed = false;
+                        self.health = None;
+                        self.safety.health = None;
+                        self.halted.insert("account_refresh_required".into());
+                        self.apply_inner(&Event::ModelFault {
+                            reason: format!("terminal evidence conflict: {reason}"),
+                        })?;
+                    }
+                    continue;
+                }
+                Fact::Cash {
+                    id,
+                    delta,
+                    residual,
+                    capital,
+                    ..
+                } => Event::Cash {
+                    id: id.clone(),
+                    delta: *delta,
+                    residual: *residual,
+                    capital: *capital,
+                },
+                Fact::Health(h) => {
+                    if h.observed_ns != frame.receive_ns {
+                        return Err("health frame clock mismatch".into());
+                    }
+                    Event::Health(h.clone())
+                }
+                Fact::SystemHealth(h) => Event::HealthSystem {
+                    health: h.clone(),
+                    receive_ns: frame.receive_ns,
+                },
+                Fact::RequestCounters { time, counters } => Event::RequestCounters {
+                    time: *time,
+                    counters: counters.clone(),
+                },
+                Fact::Deadman {
+                    generation,
+                    countdown_ms,
+                } => Event::DeadmanConfirmed {
+                    now_ns: frame.receive_ns,
+                    generation: *generation,
+                    countdown_ms: *countdown_ms,
+                },
+            };
+            self.apply_scoped(&event, joint_frame)?;
+        }
+        if self.market.is_some()
+            && self.model_unavailable.is_none()
+            && self.has_model_input_gap()
+        {
+            self.apply_inner(&Event::ModelUnavailable {
+                reason:
+                    "identified public history gap; the market memory is re-formed on recovery"
+                        .into(),
+                now_ns: frame.receive_ns,
+            })?;
+        }
+        self.source_receive_ns
+            .insert(frame.source.clone(), frame.receive_ns);
+        self.source_sequences.insert(
+            frame.source.clone(),
+            (frame.sequence, frame.evidence_hash.clone()),
+        );
+        Ok(())
+    }
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::Restart | Event::AuthorizeHandback { .. }) {
@@ -6804,11 +7016,7 @@ impl State {
                     .ok_or("model outage counter overflow")?;
                 self.model_unavailable = Some(reason.clone());
             }
-            Event::EvidenceApplied {
-                frame,
-                applied_ns,
-                public_transport,
-            } => {
+            Event::EvidenceApplied { frame, applied_ns, .. } => {
                 if self.public_duplicate(frame)? {
                     return Ok(());
                 }
@@ -6825,227 +7033,21 @@ impl State {
                 {
                     return Err("backward source receive timestamp".into());
                 }
-                let repeated = self
-                    .source_sequences
-                    .get(&frame.source)
-                    .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
                 self.clock_ns = frame.receive_ns;
-                self.apply_scoped(&Event::EvidenceFrame(Arc::clone(frame)), false)?;
-                // The public market state follows the committed facts of this
-                // frame: trades excite the memory, depth refreshes the
-                // covariates, and lost coverage degrades it (final design §2).
-                // The health below reads the covariates' coverage.
-                if !repeated {
-                    self.refresh_market()?;
-                }
+                self.apply_frame(frame, false)?;
+                // The market covariates and the public health follow the
+                // committed facts at `applied_ns`, once (`apply_committed`).
                 self.clock_ns = *applied_ns;
-                // Replaces the per-frame HealthSystem record: a pure function
-                // of this event and the committed state, so replay derives it.
-                if *public_transport
-                    && !repeated
-                    && let Some(health) =
-                        crate::health::after_public_frame(self, frame.receive_ns, *applied_ns)
-                {
-                    self.system_health = Some(health);
-                }
             }
             Event::EvidenceFrame(frame) => {
                 frame.validate(self.config.maximum_frame_facts)?;
                 if frame.identity != self.config.contract.identity {
                     return Err("input belongs to another account/product".into());
                 }
-                if self.public_duplicate(frame)? {
+                if self.public_seen(frame)? {
                     return Ok(());
                 }
-                if self
-                    .source_epochs
-                    .get(&frame.source)
-                    .is_some_and(|epoch| *epoch > frame.epoch)
-                {
-                    return Err("canonical source epoch regression".into());
-                }
-                if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
-                    if frame.sequence == *sequence && frame.evidence_hash == *hash {
-                        return Ok(());
-                    }
-                    if frame.sequence <= *sequence {
-                        return Err("duplicate/conflicting or backward input source".into());
-                    }
-                } else if self.source_sequences.len() >= self.config.maximum_sources {
-                    return Err("input-source capacity exceeded".into());
-                }
-                self.source_epochs.insert(frame.source.clone(), frame.epoch);
-                self.clock(frame.receive_ns)?;
-                for fact in &frame.facts {
-                    use crate::input::Fact;
-                    let event = match fact {
-                        Fact::PublicObservation(observation) => {
-                            self.public_sources
-                                .entry(frame.source.clone())
-                                .or_default()
-                                .observe(observation, frame.receive_ns)?;
-                            // The exchange time of a depth or trade frame
-                            // orders its facts for the queue beliefs (final
-                            // design §6); receive order across streams does not.
-                            match observation.stream {
-                                crate::input::PublicStream::DepthDelta => self.execution.depth_ms = observation.transaction_ms,
-                                crate::input::PublicStream::DepthSnapshot => {
-                                    self.execution.depth_ms = observation.transaction_ms;
-                                    self.execution.depth_rebased = true;
-                                }
-                                crate::input::PublicStream::AggregateTrade if !observation.historical =>
-                                    self.execution.print_ms = observation.transaction_ms,
-                                _ => {}
-                            }
-                            continue;
-                        }
-                        Fact::AuthorityObservation(value) => {
-                            Event::AuthorityObservation(value.clone())
-                        }
-                        Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
-                        Fact::FundingHistory(value) => {
-                            if frame.source != "recovery/history"
-                                || frame.facts.len() != 1
-                                || value.requested_end_ms != frame.sequence
-                                || value.since_ms > value.requested_end_ms
-                                || [&value.regular, &value.special].into_iter().flatten().any(|range| {
-                                    range.settlements == 0 || range.minimum_rate_atoms > range.maximum_rate_atoms
-                                })
-                                || value.latest_regular.is_some_and(|settlement| {
-                                    !(value.since_ms..=value.requested_end_ms).contains(&settlement.settlement_ms)
-                                        || value.regular.as_ref().is_none_or(|range| {
-                                            !(range.minimum_rate_atoms..=range.maximum_rate_atoms).contains(&settlement.rate_atoms)
-                                        })
-                                })
-                            {
-                                return Err("invalid funding history recovery evidence".into());
-                            }
-                            self.funding_history = Some(value.clone());
-                            continue;
-                        }
-                        Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
-                        Fact::OfficialMark(mark) => {
-                            if mark.receive_ns != frame.receive_ns {
-                                return Err("official mark frame clock mismatch".into());
-                            }
-                            Event::OfficialMark(mark.clone())
-                        }
-                        Fact::PublicTrade(trade) => {
-                            if trade.receive_ns != frame.receive_ns {
-                                return Err("public trade frame clock mismatch".into());
-                            }
-                            Event::PublicTrade(trade.clone())
-                        }
-                        Fact::HistoricalPublicTrade(trade) => {
-                            if trade.receive_ns != frame.receive_ns {
-                                return Err("historical public trade frame clock mismatch".into());
-                            }
-                            Event::HistoricalPublicTrade(trade.clone())
-                        }
-                        Fact::Ticker(ticker) => {
-                            if ticker.receive_ns != frame.receive_ns {
-                                return Err("ticker frame clock mismatch".into());
-                            }
-                            Event::Ticker(ticker.clone())
-                        }
-                        Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
-                        Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
-                        Fact::BookDelta(d) => Event::BookDelta(d.clone()),
-                        Fact::BookInvalid(reason) => Event::BookInvalid {
-                            reason: reason.clone(),
-                        },
-                        Fact::Fill { order_id, generation, trade } => Event::Fill {
-                            order_id: *order_id,
-                            generation: *generation,
-                            trade: trade.clone(),
-                        },
-                        Fact::Receipt(r) => Event::Receipt(r.clone()),
-                        Fact::OrderTerminal {
-                            order,
-                            total,
-                            filled,
-                            status,
-                            receipt,
-                        } => {
-                            if let Err(reason) = self.record_terminal_report(
-                                TerminalReport {
-                                    order: order.clone(),
-                                    total: *total,
-                                    filled: *filled,
-                                    status: status.clone(),
-                                    receipt: receipt.clone(),
-                                    evidence: frame.evidence_hash.clone(),
-                                },
-                                joint_frame,
-                            ) {
-                                // Individual executions in this same batch
-                                // remain authoritative even if its cumulative
-                                // claim conflicts with an earlier report. The
-                                // WAL retains both reports for reconciliation.
-                                self.position_confirmed = false;
-                                self.health = None;
-                                self.safety.health = None;
-                                self.halted.insert("account_refresh_required".into());
-                                self.apply_inner(&Event::ModelFault {
-                                    reason: format!("terminal evidence conflict: {reason}"),
-                                })?;
-                            }
-                            continue;
-                        }
-                        Fact::Cash {
-                            id,
-                            delta,
-                            residual,
-                            capital,
-                            ..
-                        } => Event::Cash {
-                            id: id.clone(),
-                            delta: *delta,
-                            residual: *residual,
-                            capital: *capital,
-                        },
-                        Fact::Health(h) => {
-                            if h.observed_ns != frame.receive_ns {
-                                return Err("health frame clock mismatch".into());
-                            }
-                            Event::Health(h.clone())
-                        }
-                        Fact::SystemHealth(h) => Event::HealthSystem {
-                            health: h.clone(),
-                            receive_ns: frame.receive_ns,
-                        },
-                        Fact::RequestCounters { time, counters } => Event::RequestCounters {
-                            time: *time,
-                            counters: counters.clone(),
-                        },
-                        Fact::Deadman {
-                            generation,
-                            countdown_ms,
-                        } => Event::DeadmanConfirmed {
-                            now_ns: frame.receive_ns,
-                            generation: *generation,
-                            countdown_ms: *countdown_ms,
-                        },
-                    };
-                    self.apply_scoped(&event, joint_frame)?;
-                }
-                if self.market.is_some()
-                    && self.model_unavailable.is_none()
-                    && self.has_model_input_gap()
-                {
-                    self.apply_inner(&Event::ModelUnavailable {
-                        reason:
-                            "identified public history gap; the market memory is re-formed on recovery"
-                                .into(),
-                        now_ns: frame.receive_ns,
-                    })?;
-                }
-                self.source_receive_ns
-                    .insert(frame.source.clone(), frame.receive_ns);
-                self.source_sequences.insert(
-                    frame.source.clone(),
-                    (frame.sequence, frame.evidence_hash.clone()),
-                );
+                self.apply_frame(frame, joint_frame)?;
             }
             Event::ReferencePrice(price) => {
                 if !price.valid()
@@ -7487,12 +7489,19 @@ impl State {
                         if market.degraded.is_none() && self.model_unavailable.is_none() =>
                     {
                         let p = &model.market.parameters;
+                        // The state's memory sits at its last excitation;
+                        // it is carried decayed to the retirement.
+                        let mut memory = market.memory.clone();
+                        let time = model.model_time(*now_ns)?;
+                        if time > memory.time {
+                            memory.advance(p, time)?;
+                        }
                         Some(CarriedMemory {
                             beta: p.beta.clone(),
                             channels: p.channels.iter().map(|c| (c.kind, c.mark_scale)).collect(),
                             time_origin_ns: model.market.time_origin_ns,
-                            h: market.memory.h.clone(),
-                            at_ns: model.deadline_ns(market.memory.time)?,
+                            at_ns: *now_ns,
+                            h: memory.h,
                             formed_ns,
                             trades: market.trades,
                             last_trade_receive_ns: market.last_trade_receive_ns,
