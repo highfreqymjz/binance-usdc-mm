@@ -102,6 +102,21 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 持久化核对 Core 检查点与同切面的 Trader 学习状态、链哈希、参数与标签水位。重启先认证检查点，然后消费可核对的必要 WAL 后缀。统计缺口按来源与时间段显式标识。丢失恢复证据时保留真实账务、已用额度和在途义务，按账户事实核对。每条成交和迟到费用按身份仅入账一次。
 
+**接管与交还后的学习状态。** Watchdog 分叉应急账本时从主账本最新 Core 检查点 C 之后开始（应急 WAL 首条记录为 C+1，并在分叉头 H 写一份自己的 Core 检查点）；应急进程不学习、不写学习检查点，并按自己的检查点保留数回收应急 WAL。交还把应急账本提升为主 WAL 后，Trader 启动时按以下顺序恢复学习状态，并在生命周期状态的 `learning` 段写明结果：
+
+1. 连续恢复：账本上仍有学习检查点同切面 L 的 Core 检查点，且 L 之后的记录都在。统计从 L 逐条观察到账本头，包括应急期间的成交、撤单、费用与两次 `Restart`。`continued_from = L`，`unobserved` 为空。
+2. 带缺口续接：L 之后的记录或 L 处的 Core 状态已不在账本上。统计从 L 的检查点接到账本上最早的、晚于 L 的 Core 检查点 G，再逐条观察到账本头。`unobserved = {after: L, through: G, reason}`；L+1..G 的记录不进入统计，L 时仍未成熟的标签按重启处理：未到期 markout 记为 unavailable，在途命令、未终结订单曝光、队列代际、未平库存片段和未结束经营窗口均按中断删失，不记零成交、拒单或确认延迟。
+3. 没有可续接的学习检查点（文件缺失、身份不符、内容与 Core 已验证切面矛盾）：从账本保留的 WAL 重建，重建也失败才在账本头空起步。`history_lost` 写明原因。此时 `control-learner.json` 的 `execution_law_withheld` 列出统计少于已安装模型执行证据的计数，已安装模型的执行律保持不变，直到统计不少于它。
+
+交还操作须满足（主机脚本不在仓库内，按此核对）：
+
+- 保留实例状态目录下的 `trader-learning-v2.json.gz`，不随旧主 WAL 一起删除或移走。删除它即落入第 3 种结果。
+- 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
+- 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
+- 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
+
+运行中观察失败不再清空统计：后台线程重读学习检查点，在该检查点是本写者保留的 Core 检查点切面或近期链切面时，从它接到当前账本头，失败记录所在的区间记入 `unobserved`；无法认证时才空起步并写 `history_lost`。
+
 ## 经营切换与当班核对
 
 人工解除统一使用 `clear-halt` 的三个子命令。`compliance --state-dir DIR --sha256 SHA256` 核对被复核文件的精确摘要并封存该文件。`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 要求停机、取得 WAL 写锁并匹配已记录的冷却终点，合规停机文件存在时拒绝解除。`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅允许解除 `external_algo_order` 或 `margin_call`，要求停机和重复确认原因，解除后重新核账。冷却及人工停机解除写入 Core WAL、Runlog 和告警。

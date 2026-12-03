@@ -23,7 +23,7 @@ use mm_core::{
     risk::OperatingAuthorization,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -516,6 +516,19 @@ struct ExecutionStatistics {
     /// Trade share of queue-ahead depletion of own resting generations.
     #[serde(default, skip_serializing_if = "QueueServiceStatistics::is_empty")]
     queue_service: QueueServiceStatistics,
+    /// Commands sent and unanswered when the process that timed them
+    /// stopped (a restart, or the end of a span these statistics did not
+    /// observe). Their later resolution is the outcome of an interrupted
+    /// exposure, not a sample of the command law (final design §12): it is
+    /// counted in `interrupted_command_outcomes` and nowhere else.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    interrupted_commands: BTreeSet<u64>,
+    #[serde(default)]
+    interrupted_command_outcomes: u64,
+    /// Posts counted in `attempts_total` whose outcome was interrupted: they
+    /// leave the rejection law's trials.
+    #[serde(default)]
+    interrupted_attempts: u64,
 }
 
 /// Diagnostic projection of existing schedule outcomes. The ledger supplies
@@ -711,6 +724,38 @@ impl ExecutionStatistics {
         }
     }
 
+    /// The process that sent the open commands stopped, or the records up
+    /// to `state` were not observed. A command sent and unanswered at
+    /// `state` was timed by the interrupted process; an order or attempt
+    /// these statistics still follow but `state` no longer holds ended in the
+    /// unobserved span. Neither is a zero, a rejection or a latency sample.
+    fn interrupt(&mut self, state: &State) {
+        use mm_core::engine::CommandStatus;
+        self.interrupted_commands.retain(|id| state.commands.contains_key(id));
+        for (id, intent) in state.commands.iter() {
+            if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown) {
+                self.interrupted_commands.insert(*id);
+            }
+        }
+        let mut interrupted = 0u64;
+        self.attempts.retain(|id, (_, attempted_ns)| {
+            let unsent = state.commands.get(id).is_some_and(|intent| {
+                matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
+            });
+            if !unsent && *attempted_ns > 0 {
+                interrupted += 1;
+            }
+            unsent
+        });
+        self.interrupted_attempts = self.interrupted_attempts.saturating_add(interrupted);
+        self.tracks.retain(|id, _| state.orders.get(id).is_some_and(|order| !order.order.terminal));
+    }
+
+    /// Posts whose outcome these statistics observed or still await.
+    fn attempts(&self) -> u64 {
+        self.attempts_total.saturating_sub(self.interrupted_attempts)
+    }
+
     fn consume(&mut self, record: &serde_json::Value, state: &State) {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
@@ -718,6 +763,12 @@ impl ExecutionStatistics {
             "command" | "command_effect_time" => {
                 let status = record["status"].as_str().unwrap_or("");
                 let timing_revision = kind == "command_effect_time";
+                if record["command_id"].as_u64().is_some_and(|id| self.interrupted_commands.contains(&id)) {
+                    if !timing_revision && matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
+                        self.interrupted_command_outcomes = self.interrupted_command_outcomes.saturating_add(1);
+                    }
+                    return;
+                }
                 if (status == "Confirmed" || (!timing_revision && status == "Rejected"))
                     && record["attempted_ns"].as_u64().is_some()
                 {
@@ -881,6 +932,28 @@ impl ExecutionStatistics {
             _ => {}
         }
     }
+    /// What `evidence`, the own-order evidence of a law already in force,
+    /// holds that these statistics do not. Every count is cumulative over one
+    /// ledger, so statistics that continue that law's history hold at least
+    /// as much of each; fewer means part of that history is missing here
+    /// (rebuilt from a shorter retained WAL, or restarted empty).
+    /// Interrupted posts leave the law's trials but were attempted: every
+    /// attempt counts here.
+    fn missing_from(&self, evidence: &ExecutionEvidence) -> Option<String> {
+        let (generations, depleted_lots) = evidence.queue_service
+            .map_or((0, 0), |service| (service.generations, service.depleted_lots));
+        [
+            ("attempts", self.attempts_total, evidence.attempts),
+            ("rejections", self.rejections, evidence.rejections),
+            ("fills", self.fills, evidence.fills),
+            ("cancels", self.cancels, evidence.cancels),
+            ("tracked orders", self.tracked_orders, evidence.tracked_orders),
+            ("queue generations", self.queue_service.generations, generations),
+            ("depleted queue lots", self.queue_service.depleted_lots, depleted_lots),
+        ].into_iter().find(|(_, held, installed)| held < installed)
+            .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
+    }
+
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
         let (service_fraction_point, service_fraction) = self.queue_service.law()?;
         let exposure = market.touch_exposure_seconds;
@@ -898,10 +971,10 @@ impl ExecutionStatistics {
                 binomial_fraction(market.touch_shift_up[0], market.touch_shifts[0])?,
                 binomial_fraction(market.touch_shift_up[1], market.touch_shifts[1])?,
             ],
-            post_rejection: Some(binomial_fraction(self.rejections, self.attempts_total)?),
+            post_rejection: Some(binomial_fraction(self.rejections, self.attempts())?),
             confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
             evidence: ExecutionEvidence {
-                attempts: self.attempts_total,
+                attempts: self.attempts(),
                 fills: self.fills,
                 partial_fills: self.partial_fills,
                 cancels: self.cancels,
@@ -2115,6 +2188,19 @@ struct OperatingWindows {
 
 const CONSTRAINTS: [&str; 3] = ["running_risk_rate", "request_rate", "capital_occupancy"];
 
+impl OperatingWindows {
+    /// Records were not observed: the open window lacks their requests,
+    /// Mark changes and held margin, so it is dropped unfinished and the
+    /// next record opens a new one. Completed windows and the multipliers
+    /// they moved stay.
+    fn interrupt(&mut self) {
+        self.window_start_ns = None;
+        self.start_wealth = None;
+        self.last_clock_ns = None;
+        self.last_mark = None;
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct CompletedWindow {
     start_ns: u64,
@@ -2581,6 +2667,66 @@ impl LearnerState {
         Ok(())
     }
 
+    /// Continue statistics saved at `saved` from the later Core cut `cut`,
+    /// whose state is `state`, when the records between them are not
+    /// available to observe. Sufficient statistics of matured labels stay as
+    /// they are; everything still open at `saved` is closed the way a restart
+    /// closes it (final design §12: an interrupted exposure is truncated or
+    /// censored, never a zero): pending markouts become unavailable, open
+    /// queue generations and the open inventory episode are censored, sent
+    /// commands are interrupted, the open operating window is dropped.
+    pub(super) fn resume_after_gap(
+        &mut self,
+        config: &ConfigFile,
+        saved: (u64, [u8; 32]),
+        cut: (u64, [u8; 32]),
+        state: &Arc<State>,
+    ) -> Result<()> {
+        if cut.0 <= saved.0 {
+            return Err("an unobserved span must end after the saved learning cut".into());
+        }
+        let maximum_horizon_error_ns = config.public_learning.as_ref()
+            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
+        // The snapshot a pending refresh named may have been replaced unseen.
+        self.continuation_refresh = None;
+        self.resume_at(saved.0, saved.1, state)?;
+        self.memory_continuity_interrupted = true;
+        let interruption = Event::Restart;
+        let records = mm_core::learning::execution_increments(
+            state, &interruption, state, &mut self.pending_markouts, &mut self.markout_schedule,
+            maximum_horizon_error_ns,
+        );
+        for record in &records {
+            self.execution.consume(record, state);
+        }
+        self.execution.queue_service.observe(state, &interruption, state);
+        self.execution.interrupt(state);
+        self.statistics.observe(state, state, &interruption);
+        self.inventory_exits.observe(state, state, &interruption);
+        self.windows.interrupt();
+        TerminalDisposalObservation::observe(
+            &mut self.terminal_disposal, cut.0, cut.1, Some(saved), state, state, &interruption,
+        );
+        self.previous = Some(cut);
+        Ok(())
+    }
+
+    /// Statistics saved at record `saved` that continue this deployment's
+    /// history hold at least the own-order evidence of a model the Core
+    /// installed from an evidence cut at or before it.
+    pub(super) fn continues_installed(&self, saved: u64, installed: &Model) -> Result<()> {
+        let evidence = &installed.execution.evidence;
+        if evidence.through.sequence > saved {
+            return Ok(());
+        }
+        match self.execution.missing_from(evidence) {
+            Some(missing) => Err(format!(
+                "learning checkpoint holds less own-order evidence than the installed model ({missing})"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// The cut of a continuation refresh a Decision requested, if pending.
     pub(super) fn continuation_refresh_through(&self) -> Option<&Watermark> {
         self.continuation_refresh.as_ref().map(|request| &request.through)
@@ -2639,6 +2785,9 @@ impl LearnerState {
             execution.consume(record, after);
         }
         execution.queue_service.observe(before, event, after);
+        if matches!(event, Event::Restart) {
+            execution.interrupt(after);
+        }
         execution.settle_markout_fees(before, after);
         if let Some(request) = self.continuation_refresh.as_mut() {
             let applies = if let Some(snapshot) = after.control.as_ref()
@@ -2941,6 +3090,8 @@ struct Status<'a> {
     command_effect_counts: [[u64; 5]; 3],
     amendments_terminated: u64,
     unresolved_attempts: u64,
+    interrupted_attempts: u64,
+    interrupted_command_outcomes: u64,
     windows_completed: usize,
     markout_window_started_ns: Option<u64>,
     markout_evicted_fill_through_ns: Option<u64>,
@@ -2962,6 +3113,9 @@ struct Status<'a> {
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
+    /// The own-order evidence the model in force holds and the statistics do
+    /// not: while set, that model keeps its execution law.
+    execution_law_withheld: Option<String>,
     last_refusal: Option<&'a str>,
 }
 
@@ -3178,7 +3332,17 @@ impl ControlSolver {
             && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-            match current.execution.law(&current.statistics, through.clone()) {
+            // K0: a result from incomplete statistics does not replace the
+            // law in force. The model this pass would replace keeps its
+            // execution law, evidence and evidence cut until the statistics
+            // hold at least the own-order evidence that law was formed on.
+            let incomplete = previous_model
+                .and_then(|previous| current.execution.missing_from(&previous.execution.evidence));
+            let execution = match (&incomplete, previous_model) {
+                (Some(_), Some(previous)) => Ok(previous.execution.clone()),
+                _ => current.execution.law(&current.statistics, through.clone()),
+            };
+            match execution {
                 Ok(execution) => {
                     // Every touch law is an anytime enclosure (its threshold
                     // spends the coverage over all counts at once), so an
@@ -3651,6 +3815,8 @@ impl ControlSolver {
                 }),
                 amendments_terminated: current.execution.amendments_terminated,
                 unresolved_attempts: current.execution.unresolved_attempts,
+                interrupted_attempts: current.execution.interrupted_attempts,
+                interrupted_command_outcomes: current.execution.interrupted_command_outcomes,
                 windows_completed: current.windows.completed.len(),
                 markout_window_started_ns: current.execution.markout_window.started_ns,
                 markout_evicted_fill_through_ns: current.execution.markout_window.evicted_fill_through_ns,
@@ -3688,6 +3854,8 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
+                execution_law_withheld: model.as_ref()
+                    .and_then(|(model, _)| current.execution.missing_from(&model.execution.evidence)),
                 last_refusal: current.last_refusal.as_deref(),
             },
         )?;
