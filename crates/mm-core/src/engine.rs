@@ -3182,7 +3182,7 @@ impl State {
         let held_loss = contract.notional(move_atoms, held)?;
         let endpoint_loss = if position >= 0 { [held_loss, 0] } else { [0, held_loss] };
         Ok(FundedExposureBase {
-            wealth, current_loss: loss, stress, lower_mark, upper_mark, held,
+            wealth, current_loss: loss, stress, lower_mark, upper_mark, position, held,
             endpoint_loss, endpoint_price_loss: endpoint_loss,
         })
     }
@@ -10743,6 +10743,8 @@ struct FundedExposureBase {
     stress: Option<crate::risk::OperatingStress>,
     lower_mark: i64,
     upper_mark: i64,
+    /// The signed position the base holds; `held` is its size.
+    position: i64,
     held: i64,
     endpoint_loss: [i128; 2],
     endpoint_price_loss: [i128; 2],
@@ -10821,9 +10823,21 @@ impl FundedExposureBase {
         let additional_funding = endpoint_price_loss[0].max(endpoint_price_loss[1])
             .checked_add(disposal_fee).ok_or("stress funding overflow")?;
         funding.reserve_fee(additional_funding)?;
-        if stress.is_some_and(|scenario| loss > scenario.maximum_incremental_loss_product_atoms)
+        // Every reachable inventory lies between the held position and zero:
+        // no fill adds exposure, and neither the reachable inventory nor the
+        // stressed loss exceeds the held position's own. Such obligations
+        // are admitted when the held position alone is past the stress
+        // bound (a mark move after a fill can put it there), since they can
+        // only move the account back inside it. Tokyo 00:33 UTC: short 116
+        // lots at the 5 USDC stress bound, every buy refused, the position
+        // held until the price came back.
+        let reducing = self.position != 0
+            && low >= self.position.min(0)
+            && high <= self.position.max(0);
+        if (stress.is_some_and(|scenario| loss > scenario.maximum_incremental_loss_product_atoms)
             || stressed_wealth < mandate.protected_product_atoms
-            || equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required)
+            || equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required))
+            && !reducing
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
