@@ -1010,6 +1010,18 @@ pub struct ReferenceSolveReport {
     pub windows_measured_at_ns: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub windows_market_parameters_sha256: Option<String>,
+    /// The calendar's precision (`kernel::CalendarRequest::cell_target`):
+    /// requested, reached (the largest cell's variation), and the largest
+    /// value error it gave at the clock next to the inventory (the values
+    /// the gate's adjacent differences read). Far from every boundary, carried
+    /// from the solve that measured them. The next solve chooses its
+    /// request from these (`engine`, hysteresis).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub calendar_cell_target: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub calendar_cells_reached: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub calendar_value_error: Option<f64>,
     /// The stages that ended at their time or at the solver's resources
     /// rather than at their own end (`SolvePlan`): the queue continuation
     /// (deeper positions incomplete), the scan, the improvement, the
@@ -2062,6 +2074,9 @@ impl InventoryPolicy {
             boundary_windows: measured_windows,
             windows_measured_at_ns: None,
             windows_market_parameters_sha256: None,
+            calendar_cell_target: None,
+            calendar_cells_reached: None,
+            calendar_value_error: None,
         };
         Ok((self, values, opportunities, report, choices))
     }

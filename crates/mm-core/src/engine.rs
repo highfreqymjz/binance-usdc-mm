@@ -3085,7 +3085,45 @@ impl State {
             .collect();
         let terminal_range = terminal_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - terminal_scores.iter().copied().fold(f64::INFINITY, f64::min);
-        let cell_target = if terminal_range.is_finite() && terminal_range > resolution { resolution / terminal_range } else { 1.0 };
+        // The calendar's precision (`kernel::CalendarRequest::cell_target`),
+        // from what the error gate needs and what the last solve measured,
+        // with hysteresis so the node count does not swing between solves:
+        // - the gate orders an advantage of one tick on one lot when the
+        //   error of a difference, about twice each value's error and twice
+        //   the band (`PointValueStrip::step_error`), is below it: each value
+        //   within a quarter of it. A value's error scales with the cells'
+        //   variation (each cycle read moves by it times the values read), so
+        //   the variation the gate needs is the last solve's reached one
+        //   times that quarter over the value error it gave;
+        // - a solve that reached its request, with its queue stage complete,
+        //   tightens towards that need by at most one halving; one that did
+        //   not holds at what it reached (the budget's precision, published
+        //   as reached), never asking for less than the gate needs;
+        // - without a measurement under the same market law, the variation
+        //   that moves a value by one tick on one lot across the terminal
+        //   disposal's range.
+        let first_target = if terminal_range.is_finite() && terminal_range > resolution { resolution / terminal_range } else { 1.0 };
+        let measured = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { solve, queue_law: Some(law), .. }
+                if solve.windows_market_parameters_sha256.as_deref() == Some(law.market_parameters_sha256.as_str()) =>
+                match (solve.calendar_cell_target, solve.calendar_cells_reached, solve.calendar_value_error) {
+                    (Some(target), Some(reached), Some(error)) => {
+                        let complete = !solve.budget_stops.iter().any(|stop| stop == "calendar nodes" || stop == "queue continuation")
+                            && solve.stages.iter().find(|stage| stage.stage == "queue continuation").is_none_or(|stage| stage.completed >= 1.0);
+                        Some((target, reached, error, complete))
+                    }
+                    _ => None,
+                },
+            _ => None,
+        });
+        let cell_target = match measured {
+            Some((target, reached, error, complete)) if target > 0.0 && reached >= 0.0 => {
+                let needed = if error > 0.0 && reached > 0.0 { reached * (resolution / 4.0) / error } else { target };
+                let chosen = if reached <= target && complete { needed.max(target / 2.0) } else { needed.max(reached) };
+                chosen.clamp(f64::MIN_POSITIVE, 1.0)
+            }
+            _ => first_target,
+        };
         plan.reestimate("queue continuation", queue_stage_work(first_nodes.len(), need))?;
         // One public review of this cut: every Wait law and every cycle.
         // First without a calendar (the continuation to the displayed depth
@@ -3153,6 +3191,8 @@ impl State {
                 }
             }
         }
+        let calendar_precision = queue_law.as_ref().ok().filter(|_| far_window.is_none())
+            .map(|law| (cell_target, law.calendar.cells().iter().copied().fold(0.0_f64, f64::max)));
         let queue_by_budget = queue_law.as_ref().is_ok_and(|law| law.continuation_ended_by_budget());
         let calendar_by_budget = queue_law.as_ref().is_ok_and(|law| law.calendar_ended_by_budget());
         let (queue_law, queue_law_unavailable) = match queue_law {
@@ -3379,6 +3419,22 @@ impl State {
         solve.queue_law_unavailable = queue_law_unavailable;
         // Which measurement the boundary windows are: carried from the source
         // far from every boundary, or this solve's own.
+        // The calendar's precision as requested and reached (far from every
+        // boundary, the source's, with its value error).
+        match calendar_precision {
+            Some((target, reached)) => {
+                solve.calendar_cell_target = Some(target);
+                solve.calendar_cells_reached = Some(reached);
+                solve.calendar_value_error = (inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1))
+                    .filter_map(|lots| values.at_clock(lots).ok().map(|(_, error)| error))
+                    .reduce(f64::max);
+            }
+            None => {
+                solve.calendar_cell_target = source_solve.as_ref().and_then(|source| source.calendar_cell_target);
+                solve.calendar_cells_reached = source_solve.as_ref().and_then(|source| source.calendar_cells_reached);
+                solve.calendar_value_error = source_solve.as_ref().and_then(|source| source.calendar_value_error);
+            }
+        }
         if solve.far_from_boundary {
             solve.windows_measured_at_ns = source_solve.as_ref().and_then(|source| source.windows_measured_at_ns);
             solve.windows_market_parameters_sha256 = source_solve.as_ref().and_then(|source| source.windows_market_parameters_sha256.clone());
