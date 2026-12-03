@@ -3118,6 +3118,18 @@ pub(crate) struct CycleTruncation {
     /// `recede_moves` are nondecreasing in v.)
     pub terminal_filled_lots: f64,
     pub terminal_price_moves: f64,
+    /// Upper bounds, per order still out (running), on its terminal
+    /// flight at any authorization end from this node to the next, each a
+    /// conditional expectation from the order's state: |money| of its fills
+    /// (every remaining lot's edge and the |price changes| to it, the
+    /// largest over the states the cycle reads: `TruncationError`'s state
+    /// money), seconds in flight (the Cancel answer law's last step, and a
+    /// never-answered Cancel the longest whole Keep holding), and margin ×
+    /// time (all its lots' margin over those seconds). Its Cancel requests
+    /// are at most one.
+    pub terminal_order_money: f64,
+    pub terminal_order_seconds: f64,
+    pub terminal_order_capital_seconds: f64,
     /// Upper bounds on this node's errors, each over the node's entries
     /// together, the terminal ones included (`TruncationError`).
     pub error: TruncationError,
@@ -3627,6 +3639,9 @@ fn truncated_cycle(
     // their fills after it are left out of the flights.
     let unanswered_at_last = if last == 0 { 1.0 } else { alive(windows[last])? };
     let whole_rest = whole.iter().map(|lot| lot.rest_seconds.abs()).fold(0.0, f64::max);
+    // A terminal flight's seconds, at most: to the Cancel law's last answer
+    // step, and for a never-answered Cancel the Keep law's whole holding.
+    let order_seconds = knots.last().copied().unwrap_or(0.0) + never * whole_rest;
     // Each lot's |C|⁺ of the whole Keep law, for the never-answered share.
     let whole_abs: Vec<f64> = (0..=count)
         .map(|k| if k == 0 { Ok(0.0) } else { table.lot_abs(queue + k as i64).map(|(fill, _)| fill) }).collect::<Result<_>>()?;
@@ -3639,6 +3654,8 @@ fn truncated_cycle(
             terminal: vec![0.0; count + 1], terminal_profit: 0.0, terminal_requests: 0.0,
             terminal_capital_seconds: 0.0, terminal_holding: vec![0.0; count + 1],
             filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0, terminal_filled_lots: 0.0, terminal_price_moves: 0.0,
+            terminal_order_money: state_money, terminal_order_seconds: order_seconds,
+            terminal_order_capital_seconds: margins.iter().sum::<f64>() * order_seconds,
             error: TruncationError::default(),
         };
         cut.ended[0] += 1.0 - live;
