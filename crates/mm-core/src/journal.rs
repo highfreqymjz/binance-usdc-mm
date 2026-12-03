@@ -1543,10 +1543,16 @@ impl Journal {
     /// watermark. Latching a halt here means no Risk record is ever refused
     /// for budget before the halt is durable. False without reserves.
     pub fn risk_headroom_exhausted(&self) -> bool {
+        self.risk_headroom_within(0)
+    }
+    /// The same after `further` more bytes: whether that much growth would
+    /// reach the point where a halt is latched.
+    pub fn risk_headroom_within(&self, further: u64) -> bool {
         self.maximum_bytes.is_some_and(|limit| {
             self.soft_bytes > 0
                 && self
                     .used()
+                    .saturating_add(further)
                     .saturating_add(self.max_record as u64)
                     .saturating_add(FRAMING)
                     .saturating_add(if self.segment_bytes.is_some() {

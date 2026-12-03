@@ -243,6 +243,16 @@ pub(crate) fn wait_for_background_work() -> MutexGuard<'static, ()> {
     BACKGROUND_WORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Where a replay of committed history off the event thread (the
+/// observation thread reading the WAL, statistics being formed again)
+/// yields to authoritative processing: it waits while the host reports
+/// resource pressure, as routine background work does.
+pub(crate) fn wait_for_replay() {
+    while resource_pressure::routine_work_should_wait() {
+        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
+    }
+}
+
 impl Lifecycle {
     /// `learning`: the in-process learning host, attached to the engine
     /// before any record of this run was applied.
@@ -433,6 +443,22 @@ impl Lifecycle {
                     eprintln!("learning host tick took {} ms", host_started.elapsed().as_millis());
                 }
                 self.status.learning = Some(learning.status().clone());
+                // Statistics that stopped, were formed again or could not be
+                // are a transition the run log records, not only a status line.
+                if let Some(detail) = learning.take_alarm() {
+                    notes.push(Note {
+                        phase: self.status.phase,
+                        detail: format!("learning: {detail}"),
+                        model_sha256: self.status.model_sha256.clone(),
+                    });
+                }
+                // Without its observation thread nothing is learned,
+                // published or solved again in this process: the service
+                // stops with that reason rather than quote until the
+                // installed control runs out.
+                if learning.stopped() {
+                    return Err("learning observation thread stopped".into());
+                }
                 release
             }
             None => Ok(None),
@@ -828,7 +854,13 @@ impl Lifecycle {
         self.writer.publish(&self.status);
     }
     /// The learning statistics at a Core checkpoint cut.
-    pub(crate) fn learning_checkpoint(&self, cut: (u64, [u8; 32])) -> Result<Option<host::LearningCheckpoint>> {
-        self.learning.as_ref().map_or(Ok(None), |learning| learning.checkpoint(cut))
+    pub(crate) fn learning_checkpoint(&self, cut: (u64, [u8; 32])) -> Option<host::LearningCheckpoint> {
+        self.learning.as_ref().map(|learning| learning.checkpoint(cut))
+    }
+
+    /// The last record whose WAL segment learning lets go (`u64::MAX`
+    /// without learning).
+    pub(crate) fn learning_reclaim_through(&self) -> u64 {
+        self.learning.as_ref().map_or(u64::MAX, host::Host::reclaim_through)
     }
 }
