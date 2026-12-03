@@ -1,8 +1,6 @@
 pub mod batch;
 
-use super::numeric::{
-    nonnegative_add_upper, positive_mass, sigmoid, stability_certificate,
-};
+use super::numeric::{StabilityWorkspace, nonnegative_add_upper, positive_mass_of, sigmoid};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,7 +38,6 @@ impl MarkLaw {
             })
     }
     pub fn validate(&self) -> Result<()> {
-        let mut mass = vec![self.tail_probability];
         if self.tail_start <= 0
             || !self.tail_success.is_finite()
             || self.tail_success <= 0.0
@@ -58,9 +55,9 @@ impl MarkLaw {
             {
                 return Err("overlapping/invalid mark bins".into());
             }
-            mass.push(b.probability);
         }
-        if (positive_mass(&mass)? - 1.0).abs() > 1e-10 {
+        let mass = std::iter::once(self.tail_probability).chain(self.bins.iter().map(|b| b.probability));
+        if (positive_mass_of(mass)? - 1.0).abs() > 1e-10 {
             return Err("mark law is not normalized".into());
         }
         Ok(())
@@ -235,7 +232,29 @@ pub struct Parameters {
 }
 impl Parameters {
 
+    /// Dimensions, domains and mark laws, and the certificate of the
+    /// integrated dominating kernel under the acceptance rule of published
+    /// laws (`StabilityWorkspace::certify`).
     pub fn validate(&self, margin: f64, iterations: usize) -> Result<()> {
+        let mut workspace = StabilityWorkspace::default();
+        self.integrate_into(&mut workspace)?;
+        workspace.certify(margin, iterations)?;
+        Ok(())
+    }
+    /// The same checks for a law that follows another by an online step,
+    /// certified by the incremental search in the caller's reused storage.
+    /// What this accepts `validate` accepts.
+    pub fn validate_incremental(
+        &self,
+        margin: f64,
+        iterations: usize,
+        workspace: &mut StabilityWorkspace,
+    ) -> Result<()> {
+        self.integrate_into(workspace)?;
+        workspace.certify_incremental(margin, iterations)?;
+        Ok(())
+    }
+    fn integrate_into(&self, workspace: &mut StabilityWorkspace) -> Result<()> {
         let n = self.channels.len();
         if n == 0
             || self.beta.is_empty()
@@ -266,22 +285,23 @@ impl Parameters {
                 return Err("invalid excitation tensor".into());
             }
         }
-        stability_certificate(&self.integrated()?, margin, iterations)?;
+        let matrix = workspace.matrix_mut(n);
+        for (target, row) in matrix.chunks_exact_mut(n).zip(&self.excitation) {
+            for (entry, a) in target.iter_mut().zip(row) {
+                *entry = Self::integrated_entry(a)?;
+            }
+        }
         Ok(())
+    }
+    fn integrated_entry(a: &[f64]) -> Result<f64> {
+        a.iter().try_fold(0.0, |sum, &v| nonnegative_add_upper(sum, v))
     }
     /// Upper enclosure of the integrated dominating kernel, not a rounded
     /// point estimate. The full excitation tensor must be covered by M2.
     pub fn integrated(&self) -> Result<Vec<Vec<f64>>> {
         self.excitation
             .iter()
-            .map(|r| {
-                r.iter()
-                    .map(|a| {
-                        a.iter()
-                            .try_fold(0.0, |sum, &v| nonnegative_add_upper(sum, v))
-                    })
-                    .collect()
-            })
+            .map(|r| r.iter().map(|a| Self::integrated_entry(a)).collect())
             .collect()
     }
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {
