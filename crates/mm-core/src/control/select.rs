@@ -1804,6 +1804,19 @@ fn score_live_candidates(
     for (order, _) in &orders {
         occupied[usize::from(order.side > 0)] = true;
     }
+    // The largest quantity a quote may rest with. A quote that adds to the
+    // held position rests with the smallest quantity the venue admits at
+    // its price; one that reduces it may rest with up to the position. The
+    // point values of two quantities at one price differ by about 1e-6 USDC
+    // a lot, far inside the valuation's own error, so their argmax is the
+    // largest quantity whenever the point edge is positive: on Tokyo
+    // (02:00 UTC) quotes went from 8 to 115 lots on advantages of 1e-4 USDC,
+    // the account was filled to the stress bound against the move and lost
+    // 0.17 USDC in twenty minutes. Until own fills identify how value
+    // scales with quantity, price is what the valuation chooses.
+    let clip = |side: i8, minimum: i64| -> i64 {
+        if i64::from(side) * lots < 0 { minimum.max(lots.saturating_abs()) } else { minimum }
+    };
     let (post_rows, _) = post_rows(inputs, model, occupied, work)?;
     let first_side: i8 = if lots > 0 { -1 } else { 1 };
     for side in [first_side, -first_side] {
@@ -1821,7 +1834,7 @@ fn score_live_candidates(
                 coverage.prices_uncovered += 1;
                 continue;
             }
-            let maximum = row.max_lots.min(room);
+            let maximum = row.max_lots.min(room).min(clip(side, row.minimum));
             if !reaches(side, row.price) || maximum < row.minimum {
                 coverage.prices_bounded += 1;
                 continue;
@@ -1886,6 +1899,8 @@ fn score_live_candidates(
             }
             let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
             let minimum = inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total);
+            let maximum_total = maximum_total.min(order.filled_lots.saturating_add(
+                clip(order.side, minimum.saturating_sub(order.filled_lots))));
             if maximum_total < minimum { continue; }
             let queue = match entry_queue(order.side, price) {
                 Ok(queue) => queue,
