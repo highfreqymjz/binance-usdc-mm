@@ -93,7 +93,10 @@ pub struct EventImpact {
     /// (`joint::online::ConditionalClassLaw`): each classed trade whose
     /// class already held weight was forecast by the law before it learned
     /// from it. Σw of those trades, and their mean log-probability under the
-    /// conditional law and under the class frequencies alone.
+    /// conditional law and under the class frequencies alone. The classes'
+    /// tilts are those of the conditional law only while its mean is at
+    /// least the frequencies'; otherwise they are 0 and the class law in
+    /// force is the frequency law.
     pub class_forecast_weight: f64,
     pub class_log_likelihood: f64,
     pub class_frequency_log_likelihood: f64,
