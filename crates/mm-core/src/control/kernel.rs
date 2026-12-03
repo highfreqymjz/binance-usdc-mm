@@ -611,11 +611,13 @@ impl InventoryReview {
     /// The point queue service law of this review (#407 K6), published with
     /// the reference so the live decision only reads it: the aggregate-trade
     /// rows that can serve a resting order, with their point probability,
-    /// point time and point Official Mark change, and the review's expected
-    /// point duration.
+    /// point time and point Official Mark change, the review's expected
+    /// point duration, and the queue continuation of a resting order on
+    /// each side solved on these rows (`queue_continuation`).
     pub(crate) fn queue_service_law(&self, work: &mut dyn SolverWork) -> Result<QueueServiceLaw> {
         let rows = self.live_point_rows(work)?;
         let expected_seconds = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
+        let continuation = queue_continuation(&rows, &self.touch, &self.kernel.quantity_laws, work)?;
         let law = QueueServiceLaw {
             market_parameters_sha256: self.market_parameters_sha256.clone(),
             expected_seconds,
@@ -626,9 +628,279 @@ impl InventoryReview {
                 channel: row.channel?,
                 mark_change_ticks: row.mark_change_ticks,
             })).collect(),
+            continuation: Some(continuation),
         };
         law.validate()?;
         Ok(law)
+    }
+
+    /// The point quantity law of each aggregate-trade channel of this
+    /// review's market law, as probability mass (#407 K2/K6).
+    pub(super) fn service_pmfs(&self) -> Vec<ServicePmf> {
+        self.kernel.quantity_laws.iter().map(AggregateQuantityLaw::point_pmf).collect()
+    }
+}
+
+/// The queue continuation of a resting order on each side (#407 K6, final
+/// design §6/§10), solved once per published reference on the rows of its
+/// point review law, so the live decision only reads it.
+///
+/// The rows are the law of one service event at the reference touch. A row
+/// whose touch after differs from the reference touch moves the book out of
+/// the law's domain: there the order is cancelled (one request, charged by
+/// the reader). A same-price aggregate trade on the order's side serves the
+/// queue: its quantity S, from the channel's point quantity law, first
+/// consumes the queue ahead and then fills the order, a' = max(a − S, 0).
+/// Every other row (the other side's trades, nothing by the review horizon)
+/// leaves the order where it is. The law publishes no cancellation of the
+/// queue ahead beyond what the point queue position already removes
+/// (`ExecutionLaw::service_fraction_point`), so none is added here.
+///
+/// Lot j of an order whose ⌈queue ahead⌉ is a fills at the first event that
+/// brings the served volume to x = a + j, and lots fill in queue order, so
+/// the order's continuation decomposes over these positions x. Under the
+/// policy that keeps the order until it is filled or the touch changes,
+/// with π the row masses, p₀ the mass of rows that leave it where it is
+/// (with mark change M₀ and time E₀ summed over them), and per serving
+/// channel c its mass π_c, mark change m_c, time e_c, tail T_c(x) = P(S ≥ x)
+/// and convolution (p_c ∗ f)(x) = Σ_{k<x} P(S = k) f(x − k):
+///   W(x)(1 − p₀) = Σ_c π_c [T_c(x) + (p_c ∗ W)(x)]                 fill probability
+///   C(x)(1 − p₀) = M₀ W(x) + Σ_c [m_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ C)(x)]
+///   F(x)(1 − p₀) = E₀ W(x) + Σ_c [e_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ F)(x)]
+///   D(x)(1 − p₀) = Σ_r π_r τ_r + Σ_c π_c (p_c ∗ D)(x)
+/// C is E[Official Mark change from the start to the filling event; filled],
+/// in ticks; F is E[time of the fill; filled]; D the expected seconds the lot
+/// rests (until it fills or the order is cancelled). Positions are solved
+/// in increasing x until W, C and F are below binary64 precision of their
+/// scale; then D is D(∞) = Σ π_r τ_r / P(touch change) to that relative
+/// precision, since D(∞) − D(x) = W(x) D(∞), and every lot further back is
+/// these values to within the same precision (W is nonincreasing in x). The law's
+/// duration bounds the policy: after N events the order still rests with
+/// probability (1 − P(touch change))^N ≤ ε (binary64), and no event lasts
+/// longer than its row's time support.
+fn queue_continuation(
+    rows: &[LivePointRow], touch: &Touch, quantity_laws: &[AggregateQuantityLaw], work: &mut dyn SolverWork,
+) -> Result<QueueContinuationLaw> {
+    work.charge(rows.len().saturating_mul(3))?;
+    let moved = |row: &LivePointRow| row.bid_after_ticks != touch.bid_ticks || row.ask_after_ticks != touch.ask_ticks;
+    let terminal: f64 = rows.iter().filter(|row| moved(row)).map(|row| row.probability).sum();
+    if !(terminal.is_finite() && terminal > 0.0) {
+        return Err("Unknown: the queue service law has no touch change that ends a resting order".into());
+    }
+    let resting_seconds: f64 = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
+    let longest_event = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
+    let beyond_rest = resting_seconds / terminal;
+    let events = if terminal >= 1.0 { 1.0 } else { (f64::EPSILON.ln() / (-terminal).ln_1p()).ceil().max(1.0) };
+    let pmfs: Vec<ServicePmf> = quantity_laws.iter().map(AggregateQuantityLaw::point_pmf).collect();
+    let mut longest_fill = 0.0_f64;
+    let mut sides = Vec::with_capacity(2);
+    for side in [-1_i8, 1] {
+        // (channel, mass, mass × mark change, mass × time) of the serving rows.
+        let mut channels: Vec<(usize, f64, f64, f64)> = Vec::new();
+        let (mut idle_mark, mut idle_seconds) = (0.0, 0.0);
+        for row in rows.iter().filter(|row| !moved(row)) {
+            match (row.aggressor, row.channel) {
+                (Some(aggressor), Some(channel)) if aggressor == -side => {
+                    if channel >= quantity_laws.len() {
+                        return Err("queue service channel outside the market law".into());
+                    }
+                    match channels.iter_mut().find(|entry| entry.0 == channel) {
+                        Some(entry) => {
+                            entry.1 += row.probability;
+                            entry.2 += row.probability * row.mark_change_ticks;
+                            entry.3 += row.probability * row.elapsed_seconds;
+                        }
+                        None => channels.push((channel, row.probability, row.probability * row.mark_change_ticks,
+                            row.probability * row.elapsed_seconds)),
+                    }
+                }
+                _ => {
+                    idle_mark += row.probability * row.mark_change_ticks;
+                    idle_seconds += row.probability * row.elapsed_seconds;
+                }
+            }
+        }
+        // 1 − p₀: the touch changes or the order's side is served.
+        let stay = terminal + channels.iter().map(|entry| entry.1).sum::<f64>();
+        let mut series: Vec<[Series; 4]> = channels.iter().map(|&(channel, ..)| {
+            let ratio = pmfs[channel].ratio();
+            [Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, beyond_rest)]
+        }).collect();
+        let mut table = QueueContinuation {
+            fill: Vec::new(), mark_change_ticks: Vec::new(), fill_seconds: Vec::new(), rest_seconds: Vec::new(),
+            rest_seconds_beyond: beyond_rest,
+        };
+        let per_position = channels.iter().map(|&(channel, ..)| pmfs[channel].work()).sum::<usize>()
+            .saturating_mul(4).saturating_add(4);
+        let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
+        let mut x: i64 = 0;
+        loop {
+            x = x.checked_add(1).ok_or("queue continuation position overflow")?;
+            work.charge(per_position)?;
+            reserve_solver_items::<f64>(work, 4usize.saturating_add(series.len().saturating_mul(12)))?;
+            let (mut fill, mut mark, mut seconds, mut rest) = (0.0, 0.0, 0.0, resting_seconds);
+            for (&(channel, mass, mass_mark, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
+                let pmf = &pmfs[channel];
+                let reached = quantity_laws[channel].point_tail(x) + pmf.convolve(w, x, x - 1)?;
+                fill += mass * reached;
+                mark += mass_mark * reached + mass * pmf.convolve(c, x, x - 1)?;
+                seconds += mass_seconds * reached + mass * pmf.convolve(f, x, x - 1)?;
+                rest += mass * pmf.convolve(d, x, x - 1)?;
+            }
+            let fill = (fill / stay).clamp(0.0, 1.0);
+            let mark = (idle_mark * fill + mark) / stay;
+            let seconds = (idle_seconds * fill + seconds) / stay;
+            let rest = rest / stay;
+            if ![fill, mark, seconds, rest].iter().all(|value| value.is_finite()) {
+                return Err("Unknown: queue continuation is not finite".into());
+            }
+            for [w, c, f, d] in &mut series {
+                w.push(fill);
+                c.push(mark);
+                f.push(seconds);
+                d.push(rest);
+            }
+            table.fill.push(fill);
+            table.mark_change_ticks.push(mark);
+            table.fill_seconds.push(seconds);
+            table.rest_seconds.push(rest);
+            mark_scale = mark_scale.max(mark.abs());
+            time_scale = time_scale.max(seconds);
+            if fill > 0.0 {
+                longest_fill = longest_fill.max(seconds / fill);
+            }
+            // D(∞) − D(x) = W(x) D(∞): the time a filled lot no longer rests
+            // is the stationary time to the touch change, so once W is below
+            // precision D is D(∞) to the same relative precision.
+            if fill <= f64::EPSILON && mark.abs() <= f64::EPSILON * mark_scale && seconds <= f64::EPSILON * time_scale {
+                break;
+            }
+        }
+        sides.push(table);
+    }
+    let [ask, bid]: [QueueContinuation; 2] = sides.try_into().map_err(|_| "queue continuation lost a side")?;
+    let law = QueueContinuationLaw {
+        sides: [ask, bid],
+        duration_seconds: (events * longest_event).max(longest_fill),
+    };
+    law.validate()?;
+    Ok(law)
+}
+
+/// The point probability mass of one aggregate trade's quantity S ≥ 1 in
+/// lots (#407 K2/K6): the mass behind `AggregateQuantityLaw::point_tail`,
+/// uniform within each bin and geometric past the tail start.
+#[derive(Debug, Clone)]
+pub(super) struct ServicePmf {
+    /// (lower, upper, mass of each lot) of each bin.
+    bins: Vec<(i64, i64, f64)>,
+    /// (start, mass at start, ratio) of the geometric tail.
+    tail: Option<(i64, f64, f64)>,
+}
+
+impl ServicePmf {
+    /// The ratio of the geometric tail; a `Series` convolved with this law
+    /// carries its geometric running sums at this ratio.
+    pub(super) fn ratio(&self) -> f64 {
+        self.tail.map_or(0.0, |(_, _, ratio)| ratio)
+    }
+
+    /// Work of one `convolve`.
+    pub(super) fn work(&self) -> usize {
+        self.bins.len().saturating_add(1)
+    }
+
+    /// Σ_{k=1}^{min(x−1, last)} P(S = k) f(x − k): each bin from the prefix
+    /// sums of f, the geometric tail from its geometric running sums.
+    pub(super) fn convolve(&self, f: &Series, x: i64, last: i64) -> Result<f64> {
+        if f.ratio != self.ratio() {
+            return Err("queue series does not carry the quantity law's geometric ratio".into());
+        }
+        let last = last.min(x.saturating_sub(1));
+        if last < 1 {
+            return Ok(0.0);
+        }
+        let mut total = 0.0;
+        for &(lower, upper, mass) in &self.bins {
+            let high = upper.min(last);
+            if lower <= high {
+                total += mass * f.range(x - high, x - lower);
+            }
+        }
+        if let Some((start, mass, _)) = self.tail.filter(|&(start, ..)| start <= last) {
+            // Σ_{k=start}^{last} mass r^{k−start} f(x − k) = mass Σ_{i=x−last}^{x−start} r^{x−start−i} f(i).
+            total += mass * f.geometric_range(x - last, x - start);
+        }
+        Ok(total)
+    }
+}
+
+/// A function on queue positions x = 1, 2, … held up to its last entry and
+/// constant (`beyond`) past it, with its prefix sums and its geometric
+/// running sums G(y) = Σ_{i≤y} r^{y−i} f(i), so a convolution with a
+/// `ServicePmf` of ratio r costs one term per bin.
+#[derive(Debug, Clone)]
+pub(super) struct Series {
+    ratio: f64,
+    beyond: f64,
+    values: Vec<f64>,
+    prefix: Vec<f64>,
+    geometric: Vec<f64>,
+}
+
+impl Series {
+    pub(super) fn new(ratio: f64, beyond: f64) -> Self {
+        Self { ratio, beyond, values: Vec::new(), prefix: vec![0.0], geometric: vec![0.0] }
+    }
+
+    pub(super) fn push(&mut self, value: f64) {
+        let last = self.values.len();
+        self.prefix.push(self.prefix[last] + value);
+        self.geometric.push(self.ratio * self.geometric[last] + value);
+        self.values.push(value);
+    }
+
+    pub(super) fn len(&self) -> i64 {
+        self.values.len() as i64
+    }
+
+    fn prefix_at(&self, y: i64) -> f64 {
+        let held = self.len();
+        if y <= 0 {
+            0.0
+        } else if y <= held {
+            self.prefix[y as usize]
+        } else {
+            self.prefix[held as usize] + self.beyond * (y - held) as f64
+        }
+    }
+
+    fn geometric_at(&self, y: i64) -> f64 {
+        let held = self.len();
+        if y <= 0 {
+            0.0
+        } else if y <= held {
+            self.geometric[y as usize]
+        } else {
+            let decay = self.ratio.powf((y - held) as f64);
+            let constant = if self.ratio < 1.0 { (1.0 - decay) / (1.0 - self.ratio) } else { (y - held) as f64 };
+            decay * self.geometric[held as usize] + self.beyond * constant
+        }
+    }
+
+    /// Σ_{i=a}^{b} f(i), a ≥ 1.
+    fn range(&self, a: i64, b: i64) -> f64 {
+        let a = a.max(1);
+        if b < a { 0.0 } else { self.prefix_at(b) - self.prefix_at(a - 1) }
+    }
+
+    /// Σ_{i=a}^{b} r^{b−i} f(i), a ≥ 1.
+    fn geometric_range(&self, a: i64, b: i64) -> f64 {
+        let a = a.max(1);
+        if b < a {
+            return 0.0;
+        }
+        self.geometric_at(b) - self.ratio.powf((b - a + 1) as f64) * self.geometric_at(a - 1)
     }
 }
 
@@ -652,13 +924,15 @@ pub(super) struct LivePointRow {
 }
 
 /// The point queue service law of the published reference review (#407
-/// K6): what one further review serves a resting order that is at or
-/// inside its own side's touch. The live decision values the unfilled
-/// remainder of an order with it (`select.rs`, the queue value U): the
-/// order is kept through one more review of this law and cancelled if it
-/// still rests, a realizable policy, so U lower-bounds the queue value of
-/// the re-deciding Trader. Each row's fill of k lots is P(S ≥ ⌈a + k⌉) of
-/// the row's aggregate quantity law over the point queue ahead a.
+/// K6): what the following service events do to a resting order that is
+/// at or inside its own side's touch. The live decision values the
+/// unfilled remainder of an order with it (`select.rs`, the queue value U):
+/// a resting remainder by the queue continuation (`queue_continuation`),
+/// kept until it fills or the touch changes, or cancelled at once when
+/// that is worth more; the old generation of an in-flight Amend
+/// through one more review of the serving rows at its command survival.
+/// Each serving row's fill of lot k is P(S ≥ ⌈a⌉ + k) of the row's
+/// aggregate quantity law over the point queue ahead a.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueServiceLaw {
@@ -667,6 +941,86 @@ pub struct QueueServiceLaw {
     /// Point expected duration of the whole review, seconds.
     pub expected_seconds: f64,
     pub rows: Vec<QueueServiceRow>,
+    /// The queue continuation solved on this review. Absent in snapshots
+    /// published before it existed: such a law values no resting remainder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<QueueContinuationLaw>,
+}
+
+/// The queue continuation of a resting order on each side
+/// (`queue_continuation`): per queue position x = ⌈a⌉ + j of its lot j.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueContinuationLaw {
+    /// Index 0: an ask (served by buy aggressors); 1: a bid.
+    pub sides: [QueueContinuation; 2],
+    /// Bound on the policy's length from its start, seconds: it covers every
+    /// conditional mean fill time and, but for binary64 precision, the
+    /// time at which the order is cancelled.
+    pub duration_seconds: f64,
+}
+
+/// One side of a `QueueContinuationLaw`; entry i holds position x = i + 1.
+/// Past the last entry, `fill`, `mark_change_ticks` and `fill_seconds` are 0
+/// and `rest_seconds` is `rest_seconds_beyond`, to binary64 precision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueContinuation {
+    /// W(x): probability that the lot fills.
+    pub fill: Vec<f64>,
+    /// C(x): E[Official Mark change from the start to its fill; filled], ticks.
+    pub mark_change_ticks: Vec<f64>,
+    /// F(x): E[seconds from the start to its fill; filled].
+    pub fill_seconds: Vec<f64>,
+    /// D(x): expected seconds the lot rests.
+    pub rest_seconds: Vec<f64>,
+    pub rest_seconds_beyond: f64,
+}
+
+impl QueueContinuation {
+    /// (W, C, F, D) at position x ≥ 1.
+    pub(super) fn at(&self, x: i64) -> (f64, f64, f64, f64) {
+        match usize::try_from(x - 1).ok().filter(|&index| index < self.fill.len()) {
+            Some(index) => (self.fill[index], self.mark_change_ticks[index], self.fill_seconds[index], self.rest_seconds[index]),
+            None => (0.0, 0.0, 0.0, self.rest_seconds_beyond),
+        }
+    }
+
+    /// The table as `Series` carrying the geometric ratio of a quantity
+    /// law, in the order (W, C, F, D).
+    pub(super) fn series(&self, ratio: f64) -> [Series; 4] {
+        let build = |values: &[f64], beyond: f64| {
+            let mut series = Series::new(ratio, beyond);
+            for &value in values {
+                series.push(value);
+            }
+            series
+        };
+        [build(&self.fill, 0.0), build(&self.mark_change_ticks, 0.0), build(&self.fill_seconds, 0.0),
+            build(&self.rest_seconds, self.rest_seconds_beyond)]
+    }
+
+    fn validate(&self) -> Result<()> {
+        let count = self.fill.len();
+        if self.mark_change_ticks.len() != count || self.fill_seconds.len() != count || self.rest_seconds.len() != count
+            || self.fill.iter().any(|fill| !(fill.is_finite() && (0.0..=1.0).contains(fill)))
+            || self.mark_change_ticks.iter().any(|mark| !mark.is_finite())
+            || self.fill_seconds.iter().chain(&self.rest_seconds).chain([&self.rest_seconds_beyond])
+                .any(|seconds| !(seconds.is_finite() && *seconds >= 0.0))
+        {
+            return Err("invalid queue continuation".into());
+        }
+        Ok(())
+    }
+}
+
+impl QueueContinuationLaw {
+    pub fn validate(&self) -> Result<()> {
+        if !(self.duration_seconds.is_finite() && self.duration_seconds > 0.0) {
+            return Err("invalid queue continuation duration".into());
+        }
+        self.sides.iter().try_for_each(QueueContinuation::validate)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -694,7 +1048,7 @@ impl QueueServiceLaw {
         {
             return Err("invalid queue service law".into());
         }
-        Ok(())
+        self.continuation.as_ref().map_or(Ok(()), QueueContinuationLaw::validate)
     }
 }
 
@@ -2676,6 +3030,26 @@ impl AggregateQuantityLaw {
             weight += self.marks.tail_probability * (1.0 - self.marks.tail_success).powf(exponent as f64);
         }
         if total > 0.0 { (weight / total).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// The probability mass behind `point_tail`: P(S ≥ t) = Σ_{k≥t} P(S = k)
+    /// for t ≥ 2, and S ≥ 1 (bins start at 1 or later, the tail past them).
+    fn point_pmf(&self) -> ServicePmf {
+        let total = self.marks.tail_probability + self.marks.bins.iter().map(|bin| bin.probability).sum::<f64>();
+        if !(total > 0.0) {
+            // `point_tail` is then 0 from 2 on: S = 1.
+            return ServicePmf { bins: vec![(1, 1, 1.0)], tail: None };
+        }
+        let bins = self.marks.bins.iter().filter(|bin| bin.probability > 0.0).map(|bin| {
+            let size = (i128::from(bin.upper) - i128::from(bin.lower) + 1) as f64;
+            (bin.lower, bin.upper, bin.probability / size / total)
+        }).collect();
+        let tail = (self.marks.tail_probability > 0.0).then(|| (
+            self.marks.tail_start,
+            self.marks.tail_probability * self.marks.tail_success / total,
+            1.0 - self.marks.tail_success,
+        ));
+        ServicePmf { bins, tail }
     }
 }
 

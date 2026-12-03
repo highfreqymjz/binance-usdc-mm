@@ -2928,8 +2928,9 @@ impl State {
             work.charge(wait_coverage.len())?;
             let stationary_wait = self.stationary_wait_covered(model, continuation, constraints, &wait_coverage)?;
             // The live decision reads the queue value of unfilled remainders
-            // from this review's point service law (#407 K6/K7). Without one
-            // it values no resting remainder and reports that as Unknown.
+            // from this review's point service law and the queue continuation
+            // solved on it here (#407 K6/K7). Without one it values no resting
+            // remainder and reports that as Unknown.
             let queue_law = match reference_review.as_ref().map(|review| review.queue_service_law(&mut work)) {
                 Some(Ok(law)) => Some(std::sync::Arc::new(law)),
                 Some(Err(reason)) if crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
