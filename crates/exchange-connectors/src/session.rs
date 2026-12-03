@@ -63,6 +63,9 @@ pub struct Session {
     /// The bound fee schedule expired during this run
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
     fee_schedule_expired: Option<String>,
+    /// Immediate pings on the private stream worker (`stream::PingNow`);
+    /// set by the daemon that runs the worker.
+    private_ping: Option<crate::stream::PingNow>,
 }
 /// One decision the session took or refused, for the run log.
 #[derive(Clone, Debug, Serialize)]
@@ -285,7 +288,18 @@ impl Session {
             clear_clock_halt_on_reconcile: false,
             clear_watchdog_halt_on_reconcile: false,
             fee_schedule_expired: None,
+            private_ping: None,
         })
+    }
+    pub(crate) fn bind_private_ping(&mut self, ping: crate::stream::PingNow) {
+        self.private_ping = Some(ping);
+    }
+    /// Asks the private stream worker to ping now: the next private
+    /// transport frame is then its pong, one round trip away.
+    pub(crate) fn request_private_ping(&self) {
+        if let Some(ping) = &self.private_ping {
+            ping.request();
+        }
     }
     pub(crate) fn defer_economic_review(&mut self) {
         self.defer_economic_review = true;

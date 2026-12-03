@@ -1252,6 +1252,9 @@ impl Recovery {
                             .get("private/transport")
                             .map_or(0, |(n, _)| *n),
                     );
+                    // The frame the commit waits for: a pong one round
+                    // trip away instead of the next scheduled ping's.
+                    session.request_private_ping();
                 }
                 if !done {
                     return Ok(());
@@ -1663,6 +1666,7 @@ impl Refresh {
                             .get("private/transport")
                             .map_or(0, |(n, _)| *n),
                     );
+                    session.request_private_ping();
                 }
                 if !done {
                     return Ok(RefreshProgress::Pending);
