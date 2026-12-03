@@ -92,6 +92,11 @@ pub struct Publication {
     /// neither copies nor re-encodes it beyond its WAL record.
     pub snapshot: Option<Arc<ControlSnapshot>>,
     pub snapshot_sha256: Option<String>,
+    /// The journal JSON of `model` and of `snapshot`, encoded here on the
+    /// learning thread (`mm_core::engine::EncodedValue`): the event thread
+    /// installs them without building or encoding their JSON.
+    pub model_encoded: mm_core::engine::EncodedValue,
+    pub snapshot_encoded: Option<mm_core::engine::EncodedValue>,
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
@@ -3605,6 +3610,8 @@ impl ControlSolver {
                     model_sha256: sha.clone(),
                     adapter_binding: adapter_binding.clone(),
                     snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
+                    model_encoded: mm_core::engine::EncodedValue::of(m)?,
+                    snapshot_encoded: snapshot.as_ref().map(mm_core::engine::EncodedValue::of).transpose()?,
                     snapshot: snapshot.map(Arc::new),
                 };
                 last_publication = Some(Arc::new(publication));

@@ -1262,6 +1262,17 @@ pub(crate) fn run_stoppable(
     );
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    // What ends this thread's idle park (#409 K0): a queued stream record,
+    // a finished decision, a durable order attempt, a venue response.
+    let service_waker = crate::wake::Waker::current();
+    session.bind_waker(service_waker.clone());
+    if let Some(driver) = &mut driver {
+        driver.set_waker(service_waker.clone());
+    }
+    engine.set_journal_durable_waker({
+        let waker = service_waker.clone();
+        Arc::new(move || waker.wake())
+    });
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
@@ -1284,6 +1295,7 @@ pub(crate) fn run_stoppable(
             continue;
         }
         let tx = tx.clone();
+        let waker = service_waker.clone();
         let options = stream::Options {
             reference_market: config.binding.contract.identity.reference_market.as_ref().map(|r| r.symbol.clone()),
             broker: broker.clone(),
@@ -1326,7 +1338,10 @@ pub(crate) fn run_stoppable(
                 let connection = r.connection;
                 let disconnect = r.kind.ends_with("disconnect");
                 match tx.try_send(Ok(r)) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        waker.unpark();
+                        Ok(())
+                    }
                     Err(mpsc::TrySendError::Full(_)) => {
                         // The service learns of the lost records from
                         // this flag, ahead of the queued backlog.
@@ -1349,6 +1364,9 @@ pub(crate) fn run_stoppable(
             if let Err(reason) = result {
                 let _ = tx.send(Err((private, reason)));
             }
+            // Also when the worker ends without one: the service sees the
+            // closed queue at once.
+            waker.unpark();
         }));
     }
     drop(tx);
@@ -1971,19 +1989,25 @@ pub(crate) fn run_stoppable(
                 last_counts = now_counts;
             }
             let committing = Instant::now();
-            let admission_flushing = engine.journal_flush_in_progress()?;
-            if !admission_flushing {
-                // What is still pending here is deferrable (public evidence,
-                // health, read-only service records): its fsync runs on the
-                // flush thread. Synced inline it blocked this thread about
-                // 60 times a second on Tokyo (IO pressure ~11%). Anything a
-                // send, fill or checkpoint needs is made durable on its own.
-                engine.flush_pending_async()?;
-            }
+            // Only what takes or replaces the journal's files waits for a
+            // turn without a flush in flight: beginning a checkpoint (its
+            // commit would otherwise wait on this thread for that flush and
+            // then for its own) and completing one (segment reclamation).
+            // The model tick, the decision and the control install do not:
+            // their records are staged in memory and written by the
+            // durability worker, and with an fsync of 70–150 ms a flush is
+            // in flight on most turns.
+            let journal_flushing = engine.journal_flush_in_progress()?;
+            // What is still pending here is deferrable (public evidence,
+            // health, read-only service records) or a background record (a
+            // decision, a control install): its fsync runs on the
+            // durability worker, one range at a time. Synced inline it
+            // blocked this thread about 60 times a second on Tokyo (IO
+            // pressure ~11%). Anything a send, fill or checkpoint needs is
+            // made durable on its own.
+            engine.flush_pending_async()?;
             latency.record_since(Stage::WalCommit, committing);
-            // An order write not yet at its socket is checked once against
-            // what this batch committed; a record alone never revokes it.
-            if !admission_flushing && checkpoint_cut {
+            if !journal_flushing && checkpoint_cut {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
                 // The writer makes the journal durable and takes the state;
@@ -2036,7 +2060,7 @@ pub(crate) fn run_stoppable(
                     }
                 }
             }
-            let written = if admission_flushing {
+            let written = if journal_flushing {
                 None
             } else {
                 checkpoint_job.as_ref().and_then(|(receiver, _, _, _)| {
@@ -2197,7 +2221,7 @@ pub(crate) fn run_stoppable(
             // Install the learning host's release before this turn's timer
             // can add derived health or no-message evidence.
             // Protection and account gating remain on the writer.
-            if !admission_flushing && serving && let Some(lifecycle) = &mut lifecycle {
+            if serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
                 let lifecycle_started = std::time::Instant::now();
                 let notes = lifecycle.tick(&mut engine, &mut session, at)?;
@@ -2207,7 +2231,7 @@ pub(crate) fn run_stoppable(
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }
-            if !admission_flushing && let Some(ceiling) = quiet {
+            if let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
                 emit_decision_notes(&runlog, &mut session);
                 reviewed?;
@@ -2235,7 +2259,7 @@ pub(crate) fn run_stoppable(
             {
                 driver.prepare_timed_disposal(&mut engine, ceiling)?;
             }
-            if !admission_flushing && let Some(ceiling) = quiet
+            if let Some(ceiling) = quiet
                 && engine.state().config.mandate.disposal_cutoff_ns.is_some_and(|cutoff| {
                     engine.state().clock_ns <= cutoff && cutoff < ceiling
                 })
@@ -2269,6 +2293,13 @@ pub(crate) fn run_stoppable(
             if let Some(Ok(step)) = &tick {
                 crate::runlog::note_step(&runlog, step, engine.state());
             }
+            // A venue response was applied (ACK, rejection, cancel result):
+            // the next command of the plan and the decision the changed
+            // orders call for start in the next turn, which follows at once
+            // instead of after the idle park (K7 refill).
+            if matches!(&tick, Some(Ok(crate::session::Step::Sent(_)))) {
+                service_waker.wake();
+            }
             if let Some(Err(reason)) = tick {
                 runlog.emit(
                     Log::new(Category::Trip, Reason::HaltDriverFailure)
@@ -2289,34 +2320,47 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
-            let admission_flushing = engine.journal_flush_in_progress()?;
-            if !admission_flushing {
-                latency.record_fsyncs(engine.journal_fsyncs());
-            }
+            latency.record_fsyncs(engine.journal_fsyncs());
             latency.flush_if_due(&runlog);
             if let Some(driver) = &mut driver {
                 if driver.unsent_dispatch() {
+                    // The last check of an order write still held back
+                    // (K8): its attempt durable, then the hard facts as
+                    // this turn left them. A write that passes leaves when
+                    // the turn ends; the records staged after its attempt
+                    // (public evidence, health, later decisions) follow on
+                    // the durability worker and are not waited for, the
+                    // attempt and everything before it being durable.
                     driver.revalidate_pending(&mut engine, &session)?;
-                    if driver.dispatch_needs_commit() {
-                        engine.commit_pending()?;
-                    }
+                    engine.flush_pending_async()?;
                 }
                 driver.finish_mutation_turn();
-                if driver.unsent_dispatch() { std::thread::yield_now(); }
+                driver.hand_off(IDLE_PARK);
             }
             if drained == 0 && buffered.is_none() {
                 // A bounded park avoids an idle spin while preserving
-                // deadline turns; evidence wakes it at once. At 100 us the
-                // idle loop ran ~10^4 turns/s, each rebuilding the status
-                // snapshot and statting the stop file: 0.31 vCPU with no
-                // model on the Tokyo host (perf, 2026-11-26), more than its
-                // sustained CPU baseline. Every deadline the loop serves
-                // (reviews >= 0.25 s, health and lease TTLs in seconds) is
-                // far coarser than IDLE_PARK.
-                match rx.recv_timeout(IDLE_PARK) {
-                    Ok(record) => buffered = Some(record),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // deadline turns. A stream record, a finished decision, a
+                // durable attempt or a venue response ends it at once
+                // (`wake::Waker`). At 100 us the idle loop ran ~10^4
+                // turns/s, each rebuilding the status snapshot and statting
+                // the stop file: 0.31 vCPU with no model on the Tokyo host
+                // (perf, 2026-11-26), more than its sustained CPU baseline.
+                // Every deadline the loop serves (health and lease TTLs in
+                // seconds) is far coarser than IDLE_PARK.
+                let mut disconnected = false;
+                service_waker.park(IDLE_PARK, || match rx.try_recv() {
+                    Ok(record) => {
+                        buffered = Some(record);
+                        true
+                    }
+                    Err(mpsc::TryRecvError::Empty) => false,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        true
+                    }
+                });
+                if disconnected {
+                    break;
                 }
             }
         }
@@ -2405,7 +2449,9 @@ pub(crate) fn run_stoppable(
 /// Longest one turn drains ingress before it serves the clock, the driver and
 /// the deadlines again.
 const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
-/// Longest idle park of the service loop between turns without evidence.
+/// Longest idle park of the service loop between turns without evidence,
+/// and the longest it holds its next turn for a released order write to
+/// reach its socket (`Driver::hand_off`).
 const IDLE_PARK: Duration = Duration::from_millis(5);
 /// Shortest interval between two published status snapshots.
 const STATUS_INTERVAL: Duration = Duration::from_millis(50);

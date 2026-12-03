@@ -473,6 +473,8 @@ impl Lifecycle {
             model_sha256,
             snapshot,
             snapshot_sha256,
+            model_encoded,
+            snapshot_encoded,
             adapter_binding,
         } = publication;
         if adapter_binding != &self.adapter_binding {
@@ -595,26 +597,33 @@ impl Lifecycle {
                         );
                         return Ok(());
                     }
+                    // The published snapshot comes with its journal
+                    // encoding; the installed one, kept under a re-verified
+                    // model, is encoded here (it was published earlier).
                     let control = if let Some(snapshot) = published_snapshot {
                         let sha = snapshot_sha256.clone().ok_or("published snapshot lacks an identity")?;
-                        Some((mm_core::control::snapshot::ControlSnapshot::clone(snapshot), sha))
+                        let encoded = snapshot_encoded.clone().ok_or("published snapshot lacks its journal encoding")?;
+                        Some((mm_core::control::snapshot::ControlSnapshot::clone(snapshot), sha, encoded))
                     } else if &current == model_sha256 && let Some(snapshot) = installed_control {
-                        Some((snapshot.clone(), snapshot.sha256()?))
+                        Some((snapshot.clone(), snapshot.sha256()?, mm_core::engine::EncodedValue::of(snapshot)?))
                     } else {
                         None
                     };
                     let switch_started = std::time::Instant::now();
-                    let switched = engine.switch_model(model.clone(), control.as_ref().map(|(snapshot, _)| snapshot.clone()), now_ns);
+                    let switched = engine.switch_model(
+                        model.clone(), model_encoded,
+                        control.as_ref().map(|(snapshot, _, encoded)| (snapshot.clone(), encoded)), now_ns,
+                    );
                     eprintln!("model switch: {} ms (control {})", switch_started.elapsed().as_millis(), control.is_some());
                     match switched {
                         Ok(_) => {
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
-                            if let Some((snapshot, _)) = &control {
+                            if let Some((snapshot, _, _)) = &control {
                                 self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
                             }
                             self.status.model_sha256 = Some(model_sha256.clone());
-                            self.status.control_sha256 = control.as_ref().map(|(_, sha)| sha.clone());
+                            self.status.control_sha256 = control.as_ref().map(|(_, sha, _)| sha.clone());
                             self.status.refusal = None;
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
@@ -694,7 +703,8 @@ impl Lifecycle {
                 return Ok(());
             }
             let install_started = std::time::Instant::now();
-            let installed = engine.install_control(Arc::clone(snapshot), now_ns);
+            let encoded = snapshot_encoded.as_ref().ok_or("published snapshot lacks its journal encoding")?;
+            let installed = engine.install_control(Arc::clone(snapshot), encoded, now_ns);
             eprintln!("control install: {} ms ({})", install_started.elapsed().as_millis(),
                 installed.as_ref().map_or_else(|reason| format!("refused: {reason}"), |_| "ok".into()));
             match installed {

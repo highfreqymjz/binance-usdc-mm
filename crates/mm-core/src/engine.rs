@@ -8097,6 +8097,29 @@ enum CommitMode {
     Standard,
     AsyncAttempt,
     CancelAudit,
+    /// The record's journal payload, already encoded (`EncodedValue`): staged
+    /// like a background record without building or encoding its JSON
+    /// value on this thread.
+    Prepared(String),
+}
+
+/// The journal JSON of one value inside an event, in the form the Core
+/// journal writes it (`wire`: the value's `serde_json::Value`, compactly
+/// encoded). Whoever produces a large published value (the learning thread
+/// its model and control snapshot, the decision worker its record) encodes
+/// it once on its own thread; the event thread then links the record into
+/// the chain by copying and hashing these bytes. The record written is byte
+/// for byte the one `wire` would have produced on the event thread. Unlike
+/// `Encoded` it is not the whole event: the time the event is applied at
+/// is known only on the event thread.
+#[derive(Debug, Clone)]
+pub struct EncodedValue(Arc<str>);
+
+impl EncodedValue {
+    pub fn of<T: Serialize>(value: &T) -> Result<Self> {
+        let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+        Ok(Self(serde_json::to_string(&value).map_err(|e| e.to_string())?.into()))
+    }
 }
 
 type PublicationHashes = BTreeMap<u64, [u8; 32]>;
@@ -9681,20 +9704,32 @@ impl Engine {
             };
             return self.committed(event, next, sequence, started, phases, mark, &["encoded"]);
         }
-        let payload = wire(Some(&self.state), &event)?;
+        let payload = match &mode {
+            CommitMode::Prepared(prepared) => {
+                // The prepared payload is the record `wire` encodes; a
+                // debug build proves it on every such commit.
+                #[cfg(debug_assertions)]
+                if serde_json::to_string(&wire(Some(&self.state), &event)?).map_err(|e| e.to_string())? != *prepared {
+                    return Err("prepared journal payload differs from the event's wire form".into());
+                }
+                serde_json::Value::Null
+            }
+            _ => wire(Some(&self.state), &event)?,
+        };
         lap(3);
         let sequence = match mode {
             CommitMode::AsyncAttempt => self.journal.append_async(&payload, class)?,
             CommitMode::CancelAudit => self.journal.stage_cancel_audit(&payload)?,
-            // A control install and a decision change no venue state and
-            // send nothing themselves. Their write and fsync run on the
-            // durability worker; a send the decision planned stages its own
-            // attempt, whose durable append waits for that flush first and
-            // covers the decision. Synced here each decision held the event
-            // thread for an fsync (70–150 ms on Tokyo), most of them Keep or
-            // Wait with nothing to send.
+            // A control install, a model switch on the same memory basis
+            // and a decision change no venue state and send nothing
+            // themselves. Their write and fsync run on the durability
+            // worker; a send the decision planned stages its own attempt,
+            // whose range on that worker covers the decision. Synced here
+            // each decision held the event thread for an fsync (70–150 ms
+            // on Tokyo), most of them Keep or Wait with nothing to send.
+            CommitMode::Prepared(prepared) => self.journal.append_background_encoded(&prepared, class)?,
             CommitMode::Standard
-                if matches!(&event, Event::InstallControl { .. } | Event::Decision { .. }) =>
+                if matches!(&event, Event::InstallControl { .. } | Event::SwitchModel { .. } | Event::Decision { .. }) =>
             {
                 self.journal.append_background(&payload, class)?
             }
@@ -9703,7 +9738,12 @@ impl Engine {
             }
             CommitMode::Standard => self.journal.append_class(&payload, class)?,
         };
-        let head: Vec<&str> = payload.as_object().map(|map| map.keys().take(3).map(String::as_str).collect()).unwrap_or_default();
+        let head: Vec<&str> = match &event {
+            Event::InstallControl { .. } => vec!["InstallControl"],
+            Event::SwitchModel { .. } => vec!["SwitchModel"],
+            Event::Decision { .. } => vec!["Decision"],
+            _ => payload.as_object().map(|map| map.keys().take(3).map(String::as_str).collect()).unwrap_or_default(),
+        };
         self.committed(event, next, sequence, started, phases, mark, &head)
     }
     /// The record joined the chain at `sequence`: the state it produced
@@ -9828,6 +9868,11 @@ impl Engine {
     pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
         self.journal.flush_in_progress()
     }
+    /// Call `waker` after every fsync of the journal's durability worker
+    /// (`Journal::set_durable_waker`).
+    pub fn set_journal_durable_waker(&mut self, waker: crate::journal::DurableWaker) {
+        self.journal.set_durable_waker(waker);
+    }
     /// `memory_cut`: the state sequence of the Core cut the model's memory
     /// initialization is bound to (`state_sequence_at`).
     pub fn install_model(&mut self, model: Model, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
@@ -9876,20 +9921,45 @@ impl Engine {
             now_ns,
         })
     }
-    pub fn install_control(&mut self, snapshot: Arc<ControlSnapshot>, now_ns: u64) -> Result<u64> {
-        self.apply(Event::InstallControl {
-            snapshot,
-            cuts_verified: false,
-            now_ns,
-        })
+    /// Install the control snapshot. `encoded` is its journal JSON, encoded
+    /// by its publisher (`EncodedValue::of` of this same snapshot).
+    pub fn install_control(
+        &mut self, snapshot: Arc<ControlSnapshot>, encoded: &EncodedValue, now_ns: u64,
+    ) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        // `commit_from` marks the publication cuts verified before the
+        // record is written, so the record always carries the flag.
+        let payload = format!(
+            r#"{{"InstallControl":{{"cuts_verified":true,"now_ns":{now_ns},"snapshot":{}}}}}"#, encoded.0,
+        );
+        self.commit_from(
+            Event::InstallControl { snapshot, cuts_verified: false, now_ns }, None, CommitMode::Prepared(payload),
+        )
     }
-    pub fn switch_model(&mut self, model: Model, snapshot: Option<ControlSnapshot>, now_ns: u64) -> Result<u64> {
-        self.apply(Event::SwitchModel {
+    /// Switch to a model on the same memory basis, with its control
+    /// snapshot if any. Each comes with its journal JSON, encoded by its
+    /// publisher.
+    pub fn switch_model(
+        &mut self, model: Model, model_encoded: &EncodedValue,
+        snapshot: Option<(ControlSnapshot, &EncodedValue)>, now_ns: u64,
+    ) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        let payload = format!(
+            r#"{{"SwitchModel":{{"cuts_verified":true,"model":{},"now_ns":{now_ns},"snapshot":{}}}}}"#,
+            model_encoded.0, snapshot.as_ref().map_or("null", |(_, encoded)| &encoded.0),
+        );
+        self.commit_from(Event::SwitchModel {
             model: Box::new(model),
-            snapshot: snapshot.map(Box::new),
+            snapshot: snapshot.map(|(snapshot, _)| Box::new(snapshot)),
             cuts_verified: false,
             now_ns,
-        })
+        }, None, CommitMode::Prepared(payload))
+    }
+    /// Commit a decision record whose journal JSON its evaluator encoded.
+    pub fn apply_decision_encoded(&mut self, record: DecisionRecord, encoded: &EncodedValue, now_ns: u64) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        let payload = format!(r#"{{"Decision":{{"now_ns":{now_ns},"record":{}}}}}"#, encoded.0);
+        self.commit_from(Event::Decision { record: Box::new(record), now_ns }, None, CommitMode::Prepared(payload))
     }
     /// Coverage returned after an outage: re-form the market memory.
     pub fn recover_market(&mut self, now_ns: u64) -> Result<u64> {
