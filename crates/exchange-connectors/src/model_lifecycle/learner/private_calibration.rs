@@ -359,16 +359,16 @@ impl ChannelClock {
 }
 
 /// One matured decision command of an operation: when it matured, the
-/// seconds from its decision cut to its resolution (the answer that proved
-/// its effect when that came within the request timeout, else the record
-/// that settled it: a query by its identity, the reconciliation, or the
-/// Core giving it up), and the seconds to that direct answer (None: none
-/// within the timeout).
+/// Seconds from its decision cut to the observed end of follow-up, and
+/// whether an answer proved the outcome by then. A direct answer has its
+/// own time within the request timeout.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnAnswer {
     at_ns: u64,
     resolved: f64,
+    #[serde(default)]
+    answered: Option<bool>,
     #[serde(deserialize_with = "Option::deserialize")]
     direct: Option<f64>,
 }
@@ -382,10 +382,8 @@ struct OwnAnswer {
 /// operation is settled within s of its decision cut: answered by the
 /// venue within the request timeout T (the actual HTTP timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
-/// its identity (final design §11, §16.3: a timeout is followed by a query,
-/// never by a repeated order). Nothing is left "never answered": an order's
-/// unknown obligation is carried until it is settled (§6), and R is its
-/// time law.
+/// its identity (final design §11, §16.3). An abandoned observation keeps
+/// unresolved mass in R. The unknown obligation is carried until settled.
 ///
 /// Base law (final design §6, cold start): the observed response clock of
 /// other real requests on the same order-entry channel, here the round
@@ -441,10 +439,9 @@ struct OwnAnswer {
 /// law gives the response clock only; the outcome keeps the support of the
 /// venue's rules).
 ///
-/// Round trip, not effect time (final design §6): an answer proves the
-/// effect by the time it is back (or by the venue's own effect time where
-/// that came with it), and the one-way effect time is not observed. The law
-/// is the law of "proven effective by t".
+/// An outcome proof settles the resolution clock at receipt, even when it
+/// also provides an earlier bound on effect time. Only a direct write
+/// response can supply an observed order-entry round trip.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CommandCalibration {
@@ -728,16 +725,15 @@ impl CommandCalibration {
         let Some(local_ns) = attempted.checked_sub(decided) else { return };
         let seconds = |ns: u64| ns as f64 / 1e9;
         let at_ns = record["clock_ns"].as_u64().unwrap_or(0);
-        let effect = record["effect_delay_ns"][0].as_u64().zip(record["effect_delay_ns"][1].as_u64())
-            .filter(|(lower, upper)| lower <= upper).map(|(_, upper)| upper);
-        let answered = record["confirmation_receive_ns"].as_u64().and_then(|received| received.checked_sub(attempted));
-        // (answered, seconds from the attempt by which it is proven).
-        let (answer, proven) = match record["status"].as_str() {
-            Some("Confirmed") => (true, effect.or(answered).map(seconds)),
-            Some("Rejected") => (true, answered.map(seconds)),
-            Some("Abandoned") => (false, at_ns.checked_sub(attempted).map(seconds)),
+        let answer = match record["status"].as_str() {
+            Some("Confirmed" | "Rejected") => true,
+            Some("Abandoned") => false,
             _ => return,
         };
+        let follow_up_ns = record["confirmation_receive_ns"].as_u64()
+            .filter(|_| answer)
+            .unwrap_or(at_ns);
+        let Some(follow_up) = follow_up_ns.checked_sub(attempted).map(seconds) else { return };
         if operation == 1 && answer {
             bernoulli(&mut self.cancel_rejection, at_ns, record["status"].as_str() == Some("Rejected"));
         }
@@ -749,34 +745,29 @@ impl CommandCalibration {
             }
         }
         self.local.insert(seconds(local_ns));
-        // A direct answer comes within the request timeout; anything later
-        // settled the command by a query, a reconciliation or the Core
-        // giving it up.
+        // A terminal private observation can stop tracking the write before
+        // the HTTP result is observed. Its elapsed time censors that clock.
         let timeout = self.request_timeout_ns.map(seconds);
-        let direct = proven.filter(|proven| answer && timeout.is_none_or(|timeout| *proven <= timeout));
-        let settled = seconds(at_ns.saturating_sub(decided));
+        let direct = record["direct_response_receive_ns"].as_u64()
+            .filter(|_| answer)
+            .and_then(|received| received.checked_sub(attempted))
+            .map(seconds)
+            .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
+        let local_seconds = seconds(local_ns);
         self.own[operation].push(OwnAnswer {
             at_ns,
-            resolved: direct.map_or(settled, |direct| (seconds(local_ns) + direct).min(settled)),
-            direct: direct.map(|direct| seconds(local_ns) + direct),
+            resolved: local_seconds + follow_up,
+            answered: Some(answer),
+            direct: direct.map(|delay| local_seconds + delay),
         });
-        // The answer clock's label: answered at its proof, or censored at
-        // the timeout (or where it was given up).
-        let (answer, proven) = match (direct, timeout) {
-            (Some(direct), _) => (true, direct),
-            (None, Some(timeout)) => (false, proven.map_or(timeout, |proven| proven.min(timeout))),
-            (None, None) => match proven {
-                Some(proven) if !answer => (false, proven),
-                _ => return,
-            },
-        };
+        let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
         if self.channel.is_empty() {
             self.hazard_forward[operation].without_base = self.hazard_forward[operation].without_base.saturating_add(1);
             return;
         }
-        let answer = f64::from(u8::from(answer));
+        let answer = f64::from(u8::from(direct.is_some()));
         // One label of the ratio, scored before it is taken.
-        let cumulative = -self.channel.survival(proven).ln();
+        let cumulative = -self.channel.survival(exposure).ln();
         let ratio = Self::ratio(&self.hazard[operation]);
         let forward = &mut self.hazard_forward[operation];
         forward.labels = forward.labels.saturating_add(1);
@@ -917,7 +908,8 @@ impl CommandCalibration {
             if let Some(seconds) = answer.direct.filter(|seconds| seconds.is_finite()) {
                 direct.push((seconds, mass));
             }
-            if answer.resolved.is_finite() {
+            // Older checkpoints establish this only for a recorded direct answer.
+            if answer.answered.unwrap_or(answer.direct.is_some()) && answer.resolved.is_finite() {
                 resolved.push((answer.resolved, mass));
             }
         }
@@ -1231,11 +1223,19 @@ struct DecisionLabel {
     action: LabelAction,
     command_id: Option<u64>,
     order_id: u64,
+    #[serde(default)]
+    generation: Option<u64>,
+    #[serde(default)]
+    amend_generation: Option<u64>,
     side: i8,
     price_ticks: i64,
     lots: i64,
     /// The common endpoint: the cut plus the decision horizon.
     endpoint_ns: u64,
+    /// The reference captured as the committed clock first reaches that
+    /// endpoint, while private fills can still be awaiting attribution.
+    #[serde(default)]
+    endpoint_reference_ticks: Option<f64>,
     corrected: Forecast,
     base: Forecast,
     reference_ticks: f64,
@@ -1260,6 +1260,10 @@ struct DecisionLabel {
 #[serde(deny_unknown_fields)]
 struct OtherSide {
     order_id: u64,
+    #[serde(default)]
+    generation: Option<u64>,
+    #[serde(default)]
+    price_ticks: Option<i64>,
     probability: f64,
     joint_probability: f64,
     joint_lots: f64,
@@ -1285,6 +1289,8 @@ struct LabelVersion {
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
     order_id: u64,
+    #[serde(default)]
+    generation: Option<u64>,
     native_trade_id: u64,
     trade_id: u64,
     lots: i64,
@@ -1380,6 +1386,10 @@ pub(super) struct LabelCounts {
     /// native trade id, or of no label's step at all.
     fills_before_cut: u64,
     fills_without_identity: u64,
+    #[serde(default)]
+    fills_without_generation: u64,
+    #[serde(default)]
+    unidentified_generation_labels: u64,
     fills_outside_labels: u64,
     /// Front-of-queue steps ended by a print of known ordinary quantity S
     /// at the order's price: under the base hypothesis F = min(Q, S).
@@ -1505,7 +1515,9 @@ impl DecisionLabels {
     /// open residual blocks close: the path past the gap is not theirs.
     fn interrupt(&mut self, state: &State) {
         for label in std::mem::take(&mut self.labels) {
-            if label.closed.is_some_and(|closed| closed.fills_final) {
+            if label.generation.is_some() && label.other.is_none_or(|other| other.generation.is_some())
+                && label.closed.is_some_and(|closed| closed.fills_final)
+            {
                 self.mature(label, None, state);
             } else {
                 self.counts.interrupted = self.counts.interrupted.saturating_add(1);
@@ -1521,8 +1533,23 @@ impl DecisionLabels {
     }
 
     /// An own fill, attributed by identity to the label of its step.
-    fn fill(&mut self, order_id: u64, trade: &mm_core::ledger::Trade, lot: i64) {
+    fn fill(&mut self, order_id: u64, generation: Option<u64>, trade: &mm_core::ledger::Trade, lot: i64) {
         let native = trade.native_trade_id;
+        let Some(generation) = generation else {
+            self.counts.fills_without_generation = self.counts.fills_without_generation.saturating_add(1);
+            let before = self.labels.len();
+            self.labels.retain(|label| {
+                label.order_id != order_id && label.other.is_none_or(|other| other.order_id != order_id)
+            });
+            self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels
+                .saturating_add((before - self.labels.len()) as u64);
+            if let Some(native_trade_id) = native.filter(|id| self.last_print_id.is_none_or(|printed| *id > printed)) {
+                self.unplaced_fills.push(UnplacedFill {
+                    order_id, generation: None, native_trade_id, trade_id: trade.id, lots: trade.quantity / lot,
+                });
+            }
+            return;
+        };
         // The private stream is in order: past this fill, no earlier one of
         // any order is still to come.
         if let Some(id) = native {
@@ -1538,7 +1565,9 @@ impl DecisionLabels {
         let lots = trade.quantity / lot;
         // The opposite order of a two-sided step: the same step's identity
         // rules, counted on that label's other side.
-        for label in self.labels.iter_mut().filter(|label| label.other.is_some_and(|other| other.order_id == order_id)) {
+        for label in self.labels.iter_mut().filter(|label| {
+            label.other.is_some_and(|other| other.order_id == order_id && other.generation == Some(generation))
+        }) {
             let in_step = match (&label.closed, native) {
                 (Some(Closed { end: StepEnd::Print { first, last }, .. }), Some(id)) => (*first..=*last).contains(&id),
                 (Some(_), _) => false,
@@ -1549,7 +1578,10 @@ impl DecisionLabels {
                 other.filled_lots = other.filled_lots.saturating_add(lots);
             }
         }
-        for label in self.labels.iter_mut().filter(|label| label.order_id == order_id) {
+        for label in self.labels.iter_mut().filter(|label| {
+            label.order_id == order_id
+                && (label.generation == Some(generation) || label.amend_generation == Some(generation))
+        }) {
             match (&label.closed, native) {
                 (Some(Closed { end: StepEnd::Print { first, last }, .. }), Some(id)) if (*first..=*last).contains(&id) => {}
                 (Some(_), _) => continue,
@@ -1568,7 +1600,7 @@ impl DecisionLabels {
         // ends may open before that print arrives.
         match native {
             Some(native_trade_id) if self.last_print_id.is_none_or(|printed| native_trade_id > printed) => {
-                self.unplaced_fills.push(UnplacedFill { order_id, native_trade_id, trade_id: trade.id, lots });
+                self.unplaced_fills.push(UnplacedFill { order_id, generation: Some(generation), native_trade_id, trade_id: trade.id, lots });
             }
             _ => self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1),
         }
@@ -1584,7 +1616,10 @@ impl DecisionLabels {
         });
         let mut index = 0;
         while index < self.labels.len() {
-            if self.labels[index].closed.is_none() && commanded(self.labels[index].order_id) {
+            let label = &self.labels[index];
+            if label.closed.is_none() && (commanded(label.order_id)
+                || label.other.is_some_and(|other| commanded(other.order_id)))
+            {
                 let label = self.drop_label(index);
                 self.counts.truncated_by_own_action = self.counts.truncated_by_own_action.saturating_add(1);
                 self.counts.truncated_filled_lots = self.counts.truncated_filled_lots.saturating_add(label.filled_lots);
@@ -1628,12 +1663,19 @@ impl DecisionLabels {
             }
             return;
         };
-        let order_id = match command.map(|command| &command.action) {
-            Some(Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. }) => key.id,
-            _ => match frozen.order_id {
-                Some(order_id) => order_id,
-                None => return,
-            },
+        // The preceding state supplies resting generations only for its own cut.
+        if record.sequence != before.sequence {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        }
+        let (order_id, generation, amend_generation) = match command.map(|command| &command.action) {
+            Some(Action::Amend { key, new_generation, .. }) => (key.id, key.generation, Some(*new_generation)),
+            Some(Action::Post { key, .. } | Action::Cancel { key }) => (key.id, key.generation, None),
+            _ => {
+                let Some(order_id) = frozen.order_id else { return };
+                let Some(order) = before.orders.get(&order_id) else { return };
+                (order_id, order.generation, None)
+            }
         };
         if self.labels.iter().any(|label| label.order_id == order_id && label.closed.is_none()) {
             self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
@@ -1646,6 +1688,7 @@ impl DecisionLabels {
         }
         if !(corrected.realizable(frozen.lots) && base.realizable(frozen.lots)) {
             self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
+            return;
         }
         let other = frozen.other_side.as_ref().map(|other| {
             // Fréchet: max(0, P_b + P_a − 1) ≤ P(both) ≤ min(P_b, P_a), and
@@ -1658,7 +1701,11 @@ impl DecisionLabels {
                 self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
             }
             OtherSide {
-                order_id: other.order_id, probability: theirs, joint_probability: joint, joint_lots: other.joint_lots,
+                order_id: other.order_id, generation: before.orders.get(&other.order_id).map(|order| order.generation),
+                price_ticks: before.execution.orders.values()
+                    .find(|order| order.order_id == other.order_id && order.resting)
+                    .map(|order| order.price_ticks),
+                probability: theirs, joint_probability: joint, joint_lots: other.joint_lots,
                 filled_lots: 0,
             }
         });
@@ -1688,16 +1735,20 @@ impl DecisionLabels {
             action,
             command_id: command.map(|command| command.id),
             order_id,
+            generation: Some(generation),
+            amend_generation,
             side: frozen.side,
             price_ticks: frozen.price_ticks,
             lots: frozen.lots,
             endpoint_ns: decided_ns.saturating_add(horizon_ns as u64),
+            endpoint_reference_ticks: None,
             corrected,
             base,
             reference_ticks: frozen.reference_ticks,
             fee_money_per_lot: frozen.fee_money_per_lot,
             other,
-            front: before.execution.orders.values().any(|order| order.order_id == order_id && order.resting
+            front: before.execution.orders.values().any(|order| order.order_id == order_id
+                && order.generation == generation && order.resting
                 && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
             prints_through: self.last_print_id,
             filled_lots: 0,
@@ -1729,14 +1780,14 @@ impl DecisionLabels {
         let (mut printed, mut identified) = (false, true);
         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
         match event {
-            Event::Fill { order_id, trade, .. } if new_fill(trade) => self.fill(*order_id, trade, units.lot),
+            Event::Fill { order_id, generation, trade } if new_fill(trade) => self.fill(*order_id, *generation, trade, units.lot),
             _ => {}
         }
         let mut seen = BTreeSet::new();
         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
             match fact {
-                Fact::Fill { order_id, trade, .. } if seen.insert(trade.id) && new_fill(trade) => {
-                    self.fill(*order_id, trade, units.lot);
+                Fact::Fill { order_id, generation, trade } if seen.insert(trade.id) && new_fill(trade) => {
+                    self.fill(*order_id, *generation, trade, units.lot);
                 }
                 Fact::PublicTrade(trade) => {
                     printed = true;
@@ -1762,8 +1813,9 @@ impl DecisionLabels {
         let public = frame.is_some_and(|frame| !frame.source.starts_with("private/") && !frame.source.ends_with("/transport"));
         let touch_shift = public && before.last_ticker.as_ref().zip(after.last_ticker.as_ref())
             .is_some_and(|(previous, current)| previous.bid != current.bid || previous.ask != current.ask);
-        let resting = |order_id: u64| after.execution.orders.values()
-            .any(|order| order.order_id == order_id && order.resting && order.remaining_lots > 0);
+        let resting = |label: &DecisionLabel| after.execution.orders.values()
+            .any(|order| order.order_id == label.order_id && order.resting && order.remaining_lots > 0
+                && (label.generation == Some(order.generation) || label.amend_generation == Some(order.generation)));
         // The order is over: terminal, or not held and no command of the
         // label can still create it.
         let ended = |order_id: u64, command_id: Option<u64>| match after.orders.get(&order_id) {
@@ -1776,6 +1828,14 @@ impl DecisionLabels {
         let mut index = 0;
         while index < self.labels.len() {
             let label = &mut self.labels[index];
+            if before.clock_ns < label.endpoint_ns && label.endpoint_ns <= after.clock_ns {
+                label.endpoint_reference_ticks = Self::reference_at(before, after, label.endpoint_ns, units.tick);
+            }
+            if label.generation.is_none() || label.other.is_some_and(|other| other.generation.is_none()) {
+                self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
+                self.drop_label(index);
+                continue;
+            }
             // The command's own answer.
             if label.closed.is_none()
                 && let Some(intent) = label.command_id.and_then(|id| after.commands.get(&id))
@@ -1811,14 +1871,27 @@ impl DecisionLabels {
                 };
                 if let Some(end) = end {
                     let price_atoms = label.price_ticks.saturating_mul(units.tick);
-                    // A print can fill the order only against it, at its
-                    // price or through it.
-                    let reachable = served.iter().any(|&(price, aggressor, _)| aggressor == -label.side
-                        && if label.side > 0 { price <= price_atoms } else { price >= price_atoms });
+                    let reachable = |side: i8, limit: i64| served.iter().any(|&(price, aggressor, _)| {
+                        aggressor == -side && if side > 0 { price <= limit } else { price >= limit }
+                    });
+                    let own_reachable = reachable(label.side, price_atoms);
+                    let other_reachable = label.other.is_some_and(|other| {
+                        other.price_ticks.is_none_or(|price| reachable(-label.side, price.saturating_mul(units.tick)))
+                    });
                     if let StepEnd::Print { first, last } = end {
-                        let (order_id, mut taken) = (label.order_id, Vec::new());
+                        let uncertain = self.unplaced_fills.iter().any(|fill| {
+                            fill.generation.is_none() && (first..=last).contains(&fill.native_trade_id)
+                                && (fill.order_id == label.order_id || label.other.is_some_and(|other| other.order_id == fill.order_id))
+                        });
+                        if uncertain {
+                            self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
+                            self.drop_label(index);
+                            continue;
+                        }
+                        let mut taken = Vec::new();
                         self.unplaced_fills.retain(|fill| {
-                            let carried = fill.order_id == order_id && (first..=last).contains(&fill.native_trade_id);
+                            let carried = fill.order_id == label.order_id && (first..=last).contains(&fill.native_trade_id)
+                                && (fill.generation == label.generation || fill.generation == label.amend_generation);
                             if carried {
                                 taken.push(*fill);
                             }
@@ -1831,10 +1904,10 @@ impl DecisionLabels {
                     }
                     label.closed = Some(Closed {
                         end,
-                        fills_final: !(matches!(end, StepEnd::Print { .. }) && reachable),
+                        fills_final: !(matches!(end, StepEnd::Print { .. }) && (own_reachable || other_reachable)),
                         served_lots: served.iter().find(|entry| entry.0 == price_atoms && entry.1 == -label.side)
                             .map_or(Some(0), |entry| entry.2),
-                        resting: resting(label.order_id),
+                        resting: resting(label),
                     });
                 }
             }
@@ -1842,8 +1915,11 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             };
-            // Past the order's end no fill of it is still to come.
-            if !closed.fills_final && ended(label.order_id, label.command_id) {
+            // Without a private print watermark, all covered orders must
+            // settle before the joint label can be scored.
+            if !closed.fills_final && ended(label.order_id, label.command_id)
+                && label.other.is_none_or(|other| ended(other.order_id, None))
+            {
                 closed.fills_final = true;
             }
             if !closed.fills_final {
@@ -1854,10 +1930,9 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             }
-            let reference = (label.filled_lots > 0)
-                .then(|| Self::reference_at(before, after, label.endpoint_ns, units.tick)).flatten();
             let label = self.drop_label(index);
-            self.mature(label, reference, after);
+            let endpoint_reference_ticks = label.endpoint_reference_ticks;
+            self.mature(label, endpoint_reference_ticks, after);
         }
         // The trade stream is past these fills: no later print carries them.
         if let Some(printed) = self.last_print_id.filter(|_| printed) {

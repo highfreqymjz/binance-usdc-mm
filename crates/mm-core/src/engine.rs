@@ -52,10 +52,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 pub const STATE_VERSION: u32 = 171;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
-/// Halts an operator may release offline (`Event::ClearOperatorHalt`):
-/// Binance `ALGO_UPDATE`-family events (orders this system never places
-/// and the open-order reads cannot see) and `MARGIN_CALL`. No other halt.
-pub const OPERATOR_CLEARED_HALTS: [&str; 2] = ["external_algo_order", "margin_call"];
+/// Halt latched when a venue write response reports an account restriction.
+pub const ACCOUNT_RESTRICTED_HALT: &str = "account_restricted";
+/// Halts an operator may release offline (cf. `Event::ClearOperatorHalt`).
+pub const OPERATOR_CLEARED_HALTS: [&str; 3] = ["external_algo_order", "margin_call", ACCOUNT_RESTRICTED_HALT];
 fn check_operator_note(note: &str, what: &str) -> Result<()> {
     if note.trim().is_empty()
         || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS

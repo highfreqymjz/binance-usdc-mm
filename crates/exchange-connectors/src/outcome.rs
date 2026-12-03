@@ -85,10 +85,9 @@ const NOT_REDUCING: &[&str] = &["binance:-2022", "binance:-2024", "binance:-4118
 /// command's outcome (final design §2: as a locked apiTradingStatus).
 const BINANCE_ACCOUNT_RESTRICTED: &[i64] = &[-2017, -4109, -4192, -4402];
 
-/// The halt an account-restricted write answer sets
-/// (`execution::settle`); a complete reconciliation, whose account refresh
-/// refuses a locked apiTradingStatus, clears it.
-pub const ACCOUNT_RESTRICTED_HALT: &str = "account_restricted";
+/// The halt an account-restricted write answer sets. The operator verifies
+/// that the restriction ended and releases it before a fresh reconciliation.
+pub use mm_core::engine::ACCOUNT_RESTRICTED_HALT;
 
 /// The account-restriction code a complete write response carries, if any.
 pub fn account_restriction(response: &Response) -> Option<i64> {

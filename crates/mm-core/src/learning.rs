@@ -48,6 +48,10 @@ pub fn execution_increments(before: &State, event: &Event, after: &State) -> Vec
             _ => continue,
         };
         let confirmation_receive_ns = command_result_receive_ns(event, *id);
+        let direct_response_receive_ns = match event {
+            Event::ReceiptObserved { receipt, receive_ns } if receipt.command_id == *id => Some(*receive_ns),
+            _ => None,
+        };
         let effect_delay_ns = intent.receipt.as_ref()
             .filter(|receipt| receipt.outcome.confirms_command())
             .zip(intent.attempted_ns.zip(confirmation_receive_ns))
@@ -71,6 +75,7 @@ pub fn execution_increments(before: &State, event: &Event, after: &State) -> Vec
             "certificate": intent.decision_certificate,
             "attempted_ns": intent.attempted_ns,
             "confirmation_receive_ns": confirmation_receive_ns,
+            "direct_response_receive_ns": direct_response_receive_ns,
             "effect_delay_ns": effect_delay_ns,
         }));
     }
