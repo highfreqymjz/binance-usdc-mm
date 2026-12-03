@@ -9848,6 +9848,13 @@ impl Engine {
         let (_, state_sequence, hash) = recent_wal_cut(&self.appended, sequence)?;
         (hash == chain_hash).then_some(*state_sequence)
     }
+    /// The chain hash at the cut of a Core checkpoint this writer wrote or
+    /// resumed from and still retains: a cut of its own chain that outlives
+    /// the recent index of `state_sequence_at`.
+    pub fn retained_checkpoint_hash(&self, sequence: u64) -> Option<[u8; 32]> {
+        self.verified.iter().find(|checkpoint| checkpoint.sequence == sequence)
+            .and_then(|checkpoint| checkpoint.checked.map(|anchor| anchor.hash))
+    }
     /// Retained journal-to-state mappings used by first-model installation.
     pub fn installation_cut_coverage(&self) -> (usize, Option<u64>) {
         (self.appended.len(), self.appended.front().map(|(sequence, _, _)| *sequence))
@@ -10198,37 +10205,37 @@ impl Engine {
         Err("causal history cut is not retained in the Core WAL".into())
     }
     /// Observe the retained successors of the Core checkpoint written at
-    /// `anchor`, through `through`. `start` sees the checkpoint state first.
-    /// Fails before any visit when no verified checkpoint has that cut.
+    /// record `anchor`, through `through`. `start` sees the checkpoint's chain
+    /// hash and state first: a consumer with its own durable cut there
+    /// compares the hash and refuses another chain. Fails before any visit
+    /// when no verified checkpoint has that cut.
     pub fn inspect_history_after_checkpoint<F>(
         path: &Path,
         max_record: usize,
-        anchor: (u64, [u8; 32]),
+        anchor: u64,
         through: u64,
         decoded_events: &DecodedWalEvents,
-        start: impl FnOnce(&Arc<State>) -> Result<()>,
+        start: impl FnOnce([u8; 32], &Arc<State>) -> Result<()>,
         visit: F,
     ) -> Result<(State, [u8; 32])>
     where
         F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
     {
         let candidate = crate::checkpoint::list(path)?.into_iter()
-            .find(|(sequence, _)| *sequence == anchor.0)
+            .find(|(sequence, _)| *sequence == anchor)
             .map(|(_, candidate)| candidate)
             .ok_or("no Core checkpoint at the requested cut")?;
         let checkpoint = crate::checkpoint::load_checked(&candidate).map_err(|reason| reason.to_string())?;
-        if checkpoint.chain_hash()? != anchor.1 {
-            return Err("Core checkpoint at the requested cut belongs to another chain".into());
-        }
+        let hash = checkpoint.chain_hash()?;
         let bookmark = checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?;
         let state = Arc::new(checkpoint.state);
         state.pending_command_index();
         state.active_order_ids();
         state.unsettled_terminal_ids();
-        start(&state)?;
+        start(hash, &state)?;
         let mut at = Some(bookmark);
         Self::inspect_history_after_bookmarks(
-            path, max_record, Arc::unwrap_or_clone(state), anchor, through, &mut at, decoded_events, |_| true, visit,
+            path, max_record, Arc::unwrap_or_clone(state), (anchor, hash), through, &mut at, decoded_events, |_| true, visit,
         )
     }
     /// Resume from a verified cut and observe selected successors.

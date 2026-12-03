@@ -157,7 +157,10 @@ pub(crate) fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
 /// A certificate belongs to one matrix under one (margin, terms). The
 /// incremental search keeps the last matrix it certified and answers again
 /// without work only while a queried matrix equals that matrix entry by
-/// entry; any other matrix is searched anew. Nothing else carries a certificate over.
+/// entry; any other matrix is searched anew. `certify_as_reference` does the
+/// same for `certify` and the reference matrix (the law in force). Nothing
+/// else carries a certificate over, so every answer is a function of the
+/// queried matrix and the reference alone, whatever was asked before.
 #[derive(Debug, Clone, Default)]
 pub struct StabilityWorkspace {
     order: usize,
@@ -173,6 +176,11 @@ pub struct StabilityWorkspace {
     certified: Vec<f64>,
     /// (margin bits, terms, bound) of the certificate of `certified`.
     certified_for: Option<(u64, usize, f64)>,
+    /// The matrix of the law in force, for `certify_as_reference`, and the
+    /// last matrix `certify` accepted there with its (margin bits, terms).
+    reference: Vec<f64>,
+    certified_reference: Vec<f64>,
+    certified_reference_for: Option<(u64, usize)>,
 }
 
 impl StabilityWorkspace {
@@ -184,9 +192,11 @@ impl StabilityWorkspace {
         &mut self.matrix
     }
 
-    /// The witness of the certificate the last accepting search returned.
-    pub fn witness(&self) -> &[f64] {
-        &self.witness
+    /// The row-major n×n matrix of the law in force, zeroed, to fill.
+    pub fn reference_mut(&mut self, order: usize) -> &mut [f64] {
+        self.reference.clear();
+        self.reference.resize(order * order, 0.0);
+        &mut self.reference
     }
 
     fn threshold(&self, margin: f64, terms: usize) -> Result<f64> {
@@ -329,6 +339,28 @@ impl StabilityWorkspace {
         self.certified.clone_from(&self.matrix);
         self.certified_for = Some((margin.to_bits(), terms, bound));
         Ok(bound)
+    }
+}
+
+impl StabilityWorkspace {
+    /// Whether the stored matrix equals the reference matrix entry by entry
+    /// and `certify` accepts it. A law in force was accepted by `certify`
+    /// (on publication, installation or restoration, or as an accepted
+    /// step), so a candidate with its matrix is decided by that same rule;
+    /// the sequential search runs once per such matrix.
+    pub fn certify_as_reference(&mut self, margin: f64, terms: usize) -> Result<bool> {
+        if self.reference != self.matrix {
+            return Ok(false);
+        }
+        if self.certified_reference_for == Some((margin.to_bits(), terms))
+            && self.certified_reference == self.matrix
+        {
+            return Ok(true);
+        }
+        self.certify(margin, terms)?;
+        self.certified_reference.clone_from(&self.matrix);
+        self.certified_reference_for = Some((margin.to_bits(), terms));
+        Ok(true)
     }
 }
 
