@@ -684,6 +684,7 @@ impl InventoryValues {
         // difference V(n + 1) − V(n) read at the mean of a random time in
         // the window (`PointValueStrip::step_error`).
         let mut steps = Vec::with_capacity(width.saturating_sub(1));
+        let mut numerical = Vec::with_capacity(width.saturating_sub(1));
         for pair in 0..width.saturating_sub(1) {
             let difference = |node: usize| scores[(node - first) * width + pair + 1] - scores[(node - first) * width + pair];
             let chord_at = |node: usize, value: f64| {
@@ -700,11 +701,22 @@ impl InventoryValues {
             // nothing is assumed to cancel between the two states of a pair.
             let own = self.value_errors[first..=last].iter()
                 .map(|node| node[start + pair + 1] + node[start + pair]).fold(0.0, f64::max);
-            // Each state's reference error once (`InventoryValues::reference_error`).
+            // The numerical part (R3 §8, §188: the error of computing the
+            // declared model): each state's reference error once
+            // (`InventoryValues::reference_error`: the forward error of the
+            // long-run solve, κ·u included), and the rounding of the scores
+            // read and of their difference (a few units in the last place of
+            // the largest score of the pair over the window).
             let reference = self.reference_error[start + pair] + self.reference_error[start + pair + 1];
-            steps.push(2.0 * (segments[pair] + segments[pair + 1] + chord) + own + reference);
+            let largest = (first..=last).map(|node| scores[(node - first) * width + pair].abs()
+                .max(scores[(node - first) * width + pair + 1].abs())).fold(0.0_f64, f64::max);
+            numerical.push(reference + 4.0 * f64::EPSILON * largest);
+            // The ranking part (model compression and approximation, not
+            // numerical): the band, the chord and each state's value error
+            // (the calendar's cells and truncation, the transient bound).
+            steps.push(2.0 * (segments[pair] + segments[pair + 1] + chord) + own);
         }
-        if steps.iter().any(|step| !step.is_finite()) {
+        if steps.iter().chain(&numerical).any(|step| !step.is_finite()) {
             return Err("Unknown: inventory value error is not finite".into());
         }
         // Far from every boundary, a pair across closed classes carries the
@@ -713,7 +725,7 @@ impl InventoryValues {
             .map(|pair| self.far.as_ref().is_some_and(|far| !far.comparable(start + pair, start + pair + 1))).collect();
         Ok(PointValueStrip {
             first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
-            settlements: self.settlements[first..=last].to_vec(), steps, cross,
+            settlements: self.settlements[first..=last].to_vec(), steps, numerical, cross,
         })
     }
 }
@@ -728,9 +740,11 @@ pub(crate) struct PointValueStrip {
     scores: Vec<f64>,
     /// Funding cash per long lot settled at each node (`InventoryValues::settlements`).
     settlements: Vec<f64>,
-    /// Per adjacent pair of states of the strip, the bound on the error of
-    /// their value difference (`step_error`).
+    /// Per adjacent pair of states of the strip, the bound on the ranking
+    /// error of their value difference, and on its numerical error
+    /// (`step_error`).
     steps: Vec<f64>,
+    numerical: Vec<f64>,
     /// Per adjacent pair, whether its difference crosses closed classes far
     /// from every boundary (`FarValues`): not known.
     cross: Vec<bool>,
@@ -750,11 +764,19 @@ impl PointValueStrip {
     /// distance of the difference from its chord over the window; each time
     /// term counts twice (the expectation over the time and the read at its
     /// mean).
-    pub(crate) fn step_error(&self, lots: std::ops::RangeInclusive<i64>) -> f64 {
+    ///
+    /// Returned as (numerical, ranking) (R3 §8): the numerical part bounds
+    /// the error of computing the declared model (the long-run solve's
+    /// forward error and the rounding of the scores); the ranking part the
+    /// model's compression and approximations (the calendar's cells and
+    /// truncation, the transient after a boundary, the band and the chord).
+    /// Only the numerical part can make two actions indistinguishable.
+    pub(crate) fn step_error(&self, lots: std::ops::RangeInclusive<i64>) -> (f64, f64) {
         let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
         let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
         // Pairs (n, n + 1) with both inside [first, last].
-        self.steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max)
+        let largest = |values: &[f64]| values.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max);
+        (largest(&self.numerical), largest(&self.steps))
     }
 
     /// Whether a difference between adjacent inventories of `lots` (clipped
