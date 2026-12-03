@@ -142,17 +142,6 @@ impl ValueVector {
     }
 }
 
-pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
-    conditional_interval_mixture_iter(branches.iter().copied())
-}
-
-pub(super) fn conditional_interval_mixture_iter<I>(branches: I) -> Result<Interval>
-where
-    I: Iterator<Item = (Interval, Interval)> + Clone,
-{
-    MixtureScratch::default().interval(branches)
-}
-
 #[derive(Default)]
 pub(super) struct MixtureScratch {
     endpoints: Vec<(Interval, f64)>,

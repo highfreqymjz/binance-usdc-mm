@@ -626,22 +626,15 @@ pub(crate) fn reference_review(
         .ok_or("reference review deadline precedes its source")? as f64 / 1e9;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
-        mark_support_ticks: inputs.mark_domain_ticks,
         law: &model.market,
         execution: &model.execution,
         memory_h: &inputs.memory_h,
-        memory_error_by_decay: &inputs.memory_error_by_decay,
         features: &inputs.features,
-        inventory_lots: inputs.inventory_lots,
         touch: inputs.touch.clone(),
         // The reference state has no working order and no pending command.
-        orders: Vec::new(),
         horizon_seconds,
         money_per_lot_tick: inputs.money_per_lot_tick,
-        maker_fee_rate: inputs.maker_fee_rate,
         mark_variation: continuation.mark_variation()?,
-        capital_money: 0.0,
-        requests: 0.0,
         price_response: continuation.price_response(),
     };
     kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_end_ns, work)
@@ -1505,28 +1498,16 @@ fn score_live_candidates(
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
-    let mark_atoms = inputs.touch.margin_mark_atoms;
-    let money_scale = 10_f64.powi(i32::from(inputs.contract.money_decimals));
-    let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
-        .map_err(|_| "live waiting exposure overflow")?;
-    let waiting_capital = inputs.contract.required_margin(inputs.contract.notional(mark_atoms, quantity)?)? as f64 / money_scale;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
-        mark_support_ticks: inputs.mark_domain_ticks,
         law: &model.market,
         execution: &model.execution,
         memory_h: &inputs.memory_h,
-        memory_error_by_decay: &inputs.memory_error_by_decay,
         features: &inputs.features,
-        inventory_lots: lots,
         touch: inputs.touch.clone(),
-        orders: Vec::new(),
         horizon_seconds: horizon,
         money_per_lot_tick: inputs.money_per_lot_tick,
-        maker_fee_rate: inputs.maker_fee_rate,
         mark_variation: continuation.mark_variation()?,
-        capital_money: waiting_capital,
-        requests: 0.0,
         price_response: continuation.price_response(),
     };
     // The public first-arrival law of this cut, shared by every action.
