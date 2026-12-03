@@ -1269,6 +1269,9 @@ pub(crate) fn run_stoppable(
     // the backlog bound): set by the workers and the service.
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
+    // Immediate private pings requested by the account recovery.
+    let private_ping = stream::PingNow::new();
+    session.bind_private_ping(private_ping.clone());
     // Receive stamps read by the public and private stream workers and not
     // yet handed to this thread (see `stream::Options::inflight`).
     let inflight = [
@@ -1308,6 +1311,7 @@ pub(crate) fn run_stoppable(
             stop: stop.clone(),
             tuning: config.stream_tuning(),
             inflight: Some(inflight[usize::from(private)].clone()),
+            ping_now: private.then(|| private_ping.clone()),
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {

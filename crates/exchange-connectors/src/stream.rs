@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeSet},
     sync::{
         Arc,
+        Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -46,6 +47,45 @@ impl Restart {
             .load(Ordering::Relaxed)
             .checked_sub(1)
             .and_then(|c| u32::try_from(c).ok())
+    }
+}
+/// Asks a stream worker to ping its connections now instead of at its next
+/// interval. The account recovery waits, after its REST reads, for a private
+/// frame that proves the stream alive after them; on a quiet account that
+/// frame is the pong to the next client ping, up to one `ping_interval`
+/// away. Requesting the ping when the reads end makes the wait one round
+/// trip instead.
+#[derive(Clone, Default)]
+pub struct PingNow(Arc<PingNowState>);
+#[derive(Default)]
+struct PingNowState {
+    requested: AtomicBool,
+    /// Wakes the worker's poll; absent until the worker binds it.
+    waker: Mutex<Option<Arc<mio::Waker>>>,
+}
+/// Poll token of the `PingNow` waker; socket tokens start at 1.
+const PING_NOW_TOKEN: mio::Token = mio::Token(0);
+impl PingNow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Requests one immediate ping and wakes the worker.
+    pub fn request(&self) {
+        self.0.requested.store(true, Ordering::SeqCst);
+        if let Ok(waker) = self.0.waker.lock()
+            && let Some(waker) = waker.as_ref()
+        {
+            let _ = waker.wake();
+        }
+    }
+    /// Whether a ping was requested since the last call.
+    fn take(&self) -> bool {
+        self.0.requested.swap(false, Ordering::SeqCst)
+    }
+    fn bind(&self, poll: &mio::Poll) -> Result<()> {
+        let waker = mio::Waker::new(poll.registry(), PING_NOW_TOKEN).map_err(|e| e.to_string())?;
+        *self.0.waker.lock().map_err(|_| "ping waker poisoned")? = Some(Arc::new(waker));
+        Ok(())
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -93,6 +133,8 @@ pub struct Options {
     /// or after an in-flight stamp, so a frame stamped before a silence
     /// claim cannot arrive after it.
     pub inflight: Option<Arc<AtomicU64>>,
+    /// Immediate ping requests (see `PingNow`).
+    pub ping_now: Option<PingNow>,
 }
 /// Liveness and read-loop bounds of one stream worker.
 #[derive(Clone, Copy, Debug)]
@@ -390,6 +432,9 @@ pub fn run_with_clock(
     };
     let elapsed = || time.now().saturating_duration_since(started);
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
+    if let Some(ping_now) = &options.ping_now {
+        ping_now.bind(&poll)?;
+    }
     let mut unstable = 0u32;
     let mut attempt = 0u32;
     loop {
@@ -679,8 +724,11 @@ pub fn run_with_clock(
                 // The public book is ready once the REST snapshot above has
                 // been emitted (a failed snapshot already ended the attempt);
                 // Binance streams are named in the URL, nothing to subscribe.
+                let ping_now = options.ping_now.as_ref().is_some_and(PingNow::take);
                 for link in &mut links {
-                    if now.saturating_duration_since(link.last_ping) > tuning.ping_interval {
+                    if ping_now
+                        || now.saturating_duration_since(link.last_ping) > tuning.ping_interval
+                    {
                         // A ping the writer did not admit in time was never
                         // sent: skip it and try again next interval. The
                         // silence timeout still ends a dead connection. On
