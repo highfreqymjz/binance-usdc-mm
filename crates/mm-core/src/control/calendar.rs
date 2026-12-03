@@ -19,19 +19,25 @@
 //!   two nodes), so the affine part g·σ of every value is booked exactly;
 //!   they cost their mass times each value's movement off its affine line
 //!   over the cell and the spread of the gains read;
-//! - a value read between two calendar times is interpolated, within the
-//!   range of its two neighbours, their errors and the step's amplitude
-//!   (`amplitude`: how far a fresh cycle can move V within one step);
+//! - a value read between two calendar times is interpolated on its
+//!   deviation d = V − g t − b from the affine line (exact for the affine
+//!   part), within the range of the two neighbours' deviations, their
+//!   errors and the step's amplitude (`amplitude`: how far a fresh cycle
+//!   can move d within one step);
 //! - every value read carries the error published with it;
 //! - the truncation law's own error (`TruncationError`) at every node read;
-//! - past the cycles' last node read, the running mass left times the
-//!   largest value range.
+//! - past the cycles' last node (read, or computed before the budget
+//!   stopped the queue stage), the running mass left times the largest
+//!   value range and one flight's per-order bound.
 //! Far from a boundary the values are affine in time (the cycles have ended
-//! and every value is a convex combination of earlier ones): a segment
-//! whose deviation from g t + b has a range within binary64 precision over
-//! the longest lag read is extended on that line, the range its error. At
-//! the solve's deadline the same extension is taken from where the
-//! recursion stands, its range the published error.
+//! and every value is a convex combination of earlier ones). The deviation
+//! is tracked over consecutive windows of the longest lag read: once a
+//! whole window's range is no wider than the window before it, the segment
+//! is extended on g t + b + the window's middle deviation, its error the
+//! window's half range, the window's largest value error, and the drift of
+//! the two windows' mean deviations carried to the extension's end. At the
+//! solve's deadline the extension is taken from where the recursion stands,
+//! within the largest value range.
 
 use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
 use super::kernel::{CycleTruncation, ReferenceCycle};
@@ -106,9 +112,11 @@ pub(crate) struct CalendarOutput {
 ///   |Δprofit| + Δprice_moves + Δrecede_moves, the price part of profit
 ///   moving by at most those), ν_r Δrequests, ν_c Δcapital_seconds and
 ///   max|h| Σ_k Δholding_k;
-/// - `terminal`: the change of the terminal flight's own reward, the
-///   running mass that moves times the per-order bound of a flight
-///   (its fills' money, one Cancel, its margin and its holding).
+/// - `terminal`: the change of the terminal flight's own reward: the
+///   running mass that moves changes which flights there are, each by at
+///   most the per-order bound of a flight (`per_order`); a flight that
+///   stays running changes inside the cell too (its fills shrink with the
+///   time left, not monotone), each by at most twice that bound.
 struct CellBound {
     ended: f64,
     running: f64,
@@ -126,17 +134,23 @@ fn cell_bound(low: &CycleTruncation, high: &CycleTruncation, request_weight: f64
         + capital_weight.abs() * (high.capital_seconds - low.capital_seconds).max(0.0)
         + holding * high.holding.iter().zip(&low.holding).map(|(high, low)| (high - low).max(0.0)).sum::<f64>();
     let running = ended + filled;
-    // The terminal flight of an order still running at any time of the cell
-    // earns at most `terminal_order_money` from its fills, pays at most one
-    // Cancel, `terminal_order_capital_seconds` of margin and
-    // `terminal_order_seconds` of holding (`kernel::CycleTruncation`, each an
-    // upper bound from that order's state over the whole cell). Only the
-    // running mass that moves inside the cell changes which flights there
-    // are and from which state (#660 review B3).
-    let per_order = low.terminal_order_money + request_weight.abs() + capital_weight.abs() * low.terminal_order_capital_seconds
-        + holding * low.terminal_order_seconds;
-    let terminal = running * per_order;
+    // The running mass that moves inside the cell changes which flights
+    // there are and from which state; the mass running at `low` that stays
+    // running keeps its flight, whose value still changes with the time
+    // left, by at most two flights' bounds (#660 review B3).
+    let held = low.running.iter().sum::<f64>();
+    let terminal = (running + 2.0 * held) * per_order(low, request_weight, capital_weight, holding);
     CellBound { ended, running, reward, terminal }
+}
+
+/// The bound on the reward of the terminal flight of one order still
+/// running at a node: it earns at most `terminal_order_money` from its
+/// fills, pays at most one Cancel, `terminal_order_capital_seconds` of
+/// margin and `terminal_order_seconds` of holding (`kernel::CycleTruncation`,
+/// each an upper bound from that order's state over the whole cell).
+fn per_order(node: &CycleTruncation, request_weight: f64, capital_weight: f64, holding: f64) -> f64 {
+    node.terminal_order_money + request_weight.abs() + capital_weight.abs() * node.terminal_order_capital_seconds
+        + holding * node.terminal_order_seconds
 }
 
 /// The history of computed calendar times kept for the reads of later
@@ -148,12 +162,13 @@ struct History {
 }
 
 impl History {
-    /// The value of state `at` at `time` and its error: interpolated between
-    /// the two calendar times around it, its error their larger error, the
-    /// distance between their values, and `amplitude(at, step)`, the bound
-    /// on how far V moves beyond its two ends inside one step
-    /// (`Amplitude`). None before the kept history.
-    fn read(&self, at: usize, time: f64, amplitude: &dyn Fn(usize, f64) -> f64) -> Option<(f64, f64)> {
+    /// The value of state `at` at `time` and its error: its deviation
+    /// d = V − g t − b interpolated between the two calendar times around
+    /// it (the affine part read exactly), its error their larger error, the
+    /// distance between their deviations, and `amplitude(at, step)`, the
+    /// bound on how far d moves beyond its two ends inside one step
+    /// (`amplitude`). None before the kept history.
+    fn read(&self, inputs: &CalendarInputs<'_>, at: usize, time: f64, amplitude: &dyn Fn(usize, f64) -> f64) -> Option<(f64, f64)> {
         let index = self.times.partition_point(|&kept| kept < time);
         if index < self.times.len() && self.times[index] == time {
             return Some((self.values[index][at], self.errors[index][at]));
@@ -164,22 +179,92 @@ impl History {
         let (low, high) = (index - 1, index);
         let step = self.times[high] - self.times[low];
         let share = (time - self.times[low]) / step;
-        let (left, right) = (self.values[low][at], self.values[high][at]);
-        Some((left + share * (right - left),
+        let deviation = |row: usize| self.values[row][at] - inputs.gain[at] * self.times[row] - inputs.bias[at];
+        let (left, right) = (deviation(low), deviation(high));
+        Some((inputs.gain[at] * time + inputs.bias[at] + left + share * (right - left),
             self.errors[low][at].max(self.errors[high][at]) + (right - left).abs() + amplitude(at, step)))
+    }
+
+    /// The range of every state's deviation d = V − g t − b over the kept
+    /// times: the window a cycle started now reads.
+    fn deviation_range(&self, inputs: &CalendarInputs<'_>) -> f64 {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (time, values) in self.times.iter().zip(&self.values) {
+            for (at, value) in values.iter().enumerate() {
+                let deviation = value - inputs.gain[at] * time - inputs.bias[at];
+                low = low.min(deviation);
+                high = high.max(deviation);
+            }
+        }
+        if low <= high { high - low } else { 0.0 }
     }
 }
 
-/// How far a state's value V(t′) can move beyond the range of its values at
-/// the two calendar times t_i < t′ < t_{i+1} around it, the step Δt = t_{i+1} − t_i
-/// (#660 review B4): a state that waits is linear in time (zero); a quoting
-/// state's value starts a fresh cycle at t′, which within Δt of elapsed time
-/// earns at most its holding reward, pays at most its requests, and moves
-/// (ends or fills) with at most the mass `ended + filled_lots` of its
-/// truncation at the first node at or above Δt; a moved mass reads a value
-/// anywhere in the range computed so far.
+/// The deviation d = V − g t − b tracked over one window of the longest
+/// lag (#660 review N2): every value in a later window is a convex
+/// combination of values one lag back, so once a whole window's range is
+/// no wider than the window before it, the deviation stays within the
+/// window's range, its values' errors, and the drift of the windows' mean
+/// deviations (a gain of the review law off the recursion's own growth).
+struct Window {
+    start: f64,
+    low: Vec<f64>,
+    high: Vec<f64>,
+    sum: Vec<f64>,
+    samples: usize,
+    /// The largest value error recorded.
+    error: f64,
+    /// Per second, the largest change of a state's mean deviation from the
+    /// window before.
+    drift: Option<f64>,
+}
+
+impl Window {
+    fn new(start: f64, count: usize) -> Self {
+        Self { start, low: vec![f64::INFINITY; count], high: vec![f64::NEG_INFINITY; count], sum: vec![0.0; count],
+            samples: 0, error: 0.0, drift: None }
+    }
+
+    fn record(&mut self, inputs: &CalendarInputs<'_>, time: f64, values: &[f64], errors: &[f64]) {
+        for (at, value) in values.iter().enumerate() {
+            let deviation = value - inputs.gain[at] * time - inputs.bias[at];
+            self.low[at] = self.low[at].min(deviation);
+            self.high[at] = self.high[at].max(deviation);
+            self.sum[at] += deviation;
+        }
+        self.samples += 1;
+        self.error = errors.iter().fold(self.error, |largest, &error| largest.max(error));
+    }
+
+    /// The widest range of a state's deviation.
+    fn width(&self) -> f64 {
+        self.low.iter().zip(&self.high).map(|(low, high)| high - low).fold(0.0_f64, f64::max)
+    }
+
+    fn middle(&self) -> Vec<f64> {
+        self.low.iter().zip(&self.high).map(|(low, high)| (low + high) / 2.0).collect()
+    }
+
+    fn drift_from(&self, before: &Window, lag: f64) -> f64 {
+        let mean = |window: &Window, at: usize| window.sum[at] / window.samples.max(1) as f64;
+        (0..self.sum.len()).map(|at| (mean(self, at) - mean(before, at)).abs()).fold(0.0_f64, f64::max) / lag
+    }
+}
+
+/// How far a state's deviation d(t′) = V(t′) − g t′ − b can move beyond the
+/// range of its deviations at the two calendar times t_i < t′ < t_{i+1}
+/// around it, the step Δt = t_{i+1} − t_i (#660 review N1): a state that
+/// waits is linear in time (zero); a quoting state's value starts a fresh
+/// cycle at t′, which within Δt of elapsed time earns at most its holding
+/// reward, pays at most its requests, and moves (ends or fills) with at
+/// most the mass `ended + filled_lots` of its truncation at the first node
+/// at or above Δt; a moved mass reads a deviation anywhere in the read
+/// window's range (`deviation_range`), shifted by at most the largest
+/// |g|·Δt, and changes its terminal flight by at most one flight's bound.
+#[allow(clippy::too_many_arguments)]
 fn amplitude(
-    inputs: &CalendarInputs<'_>, nodes: &[f64], at: usize, step: f64, holding_bound: f64, value_range: f64,
+    inputs: &CalendarInputs<'_>, nodes: &[f64], at: usize, step: f64, holding_bound: f64, gain_bound: f64,
+    deviation_range: f64, value_range: f64,
 ) -> f64 {
     match &inputs.actions[at] {
         CalendarAction::Wait => 0.0,
@@ -187,7 +272,9 @@ fn amplitude(
             let index = nodes.partition_point(|&node| node < step);
             let Some(node) = cycle.truncated.get(index).or(cycle.truncated.last()) else { return value_range };
             let moved = node.ended.iter().sum::<f64>() + node.filled_lots;
-            holding_bound * step + inputs.request_weight.abs() * node.requests + value_range * moved
+            holding_bound * step + inputs.request_weight.abs() * node.requests
+                + moved * (deviation_range + gain_bound * step
+                    + per_order(node, inputs.request_weight, inputs.capital_weight, holding_bound))
         }
     }
 }
@@ -221,7 +308,12 @@ pub(crate) fn calendar_values(
             return Err("Unknown: a published quote's cycle has no truncation on the calendar nodes".into());
         }
     }
+    if nodes.is_empty() && inputs.actions.iter().any(|action| matches!(action, CalendarAction::Quote(_))) {
+        // The queue stage stopped before its first node (#660 review N3).
+        return Err("Unknown: a published quote's cycle has no calendar node (the queue stage stopped before the first)".into());
+    }
     let holding_bound = inputs.holding.iter().fold(0.0_f64, |largest, rate| largest.max(rate.abs()));
+    let gain_bound = inputs.gain.iter().fold(0.0_f64, |largest, gain| largest.max(gain.abs()));
     // The calendar times: from 0, each segment between settlements (and the
     // horizon) at the step, the truncation nodes inside the first segment
     // (where a cycle still running is closed at the authorization end), the
@@ -255,8 +347,9 @@ pub(crate) fn calendar_values(
         CalendarAction::Wait => 0.0,
     }).fold(0.0_f64, f64::max);
     // The first node past which every cycle's running mass is within binary64
-    // precision: the ends after it are counted at the largest value range
-    // (`left_over`).
+    // precision, or the last node the queue stage computed: the ends after
+    // it are counted at the largest value range and one flight's bound
+    // (`left_over`, #660 review N3).
     let last_read = (0..nodes.len()).find(|&h| running_after(h) <= f64::EPSILON).unwrap_or(nodes.len().saturating_sub(1));
     let lag = nodes.get(last_read).copied().unwrap_or(0.0);
     let left_over = if nodes.is_empty() { 0.0 } else { running_after(last_read) };
@@ -292,8 +385,10 @@ pub(crate) fn calendar_values(
     // the resources lasts to `now`; one taken because the segment settled
     // lasts to the segment's end (`until_boundary`).
     let mut extension: Option<(Vec<f64>, f64, bool)> = None;
-    let mut deviation_low = vec![f64::INFINITY; count];
-    let mut deviation_high = vec![f64::NEG_INFINITY; count];
+    // The deviation tracked over consecutive windows of the longest lag
+    // inside a segment, from one lag after its start (#660 review N2).
+    let mut window: Option<Window> = None;
+    let mut last_window: Option<Window> = None;
     let mut segment_start = 0.0;
     // The range of every value computed so far: a read before the kept
     // history is within it.
@@ -303,7 +398,7 @@ pub(crate) fn calendar_values(
         if index > 0 {
             if boundaries.iter().any(|&end| end == previous_time) {
                 segment_start = previous_time;
-                (deviation_low, deviation_high) = (vec![f64::INFINITY; count], vec![f64::NEG_INFINITY; count]);
+                (window, last_window) = (None, None);
                 // A segment's own extension ends at its settlement: the
                 // settlement is paid on the inventory held then.
                 if extension.as_ref().is_some_and(|(_, _, until_boundary)| *until_boundary) {
@@ -327,35 +422,19 @@ pub(crate) fn calendar_values(
                     Err(reason) => return Err(reason),
                 }
             };
-            let tracked = deviation_low.iter().zip(&deviation_high).all(|(low, high)| low <= high);
-            let range = if tracked {
-                deviation_low.iter().zip(&deviation_high).map(|(low, high)| (high - low) / 2.0).fold(0.0_f64, f64::max)
-            } else { f64::INFINITY };
-            let carried = errors.iter().copied().fold(0.0_f64, f64::max);
-            let scale = values.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
-            let middle = |low: &[f64], high: &[f64]| -> Vec<f64> {
-                (0..count).map(|at| (low[at] + high[at]) / 2.0).collect()
-            };
             if let Some(reason) = out {
-                // From here the values follow g t + b + the deviation's
-                // middle, within its range over the segment so far (or, not
-                // yet tracked, the deviation now and the largest value
-                // range); a later settlement is paid on an inventory anywhere
-                // in the lattice.
-                let (deviation, bound) = if tracked {
-                    (middle(&deviation_low, &deviation_high), range + carried)
-                } else {
-                    ((0..count).map(|at| values[at] - inputs.gain[at] * previous_time - inputs.bias[at]).collect(),
-                        carried + (ceiling - floor))
-                };
+                // From here the values follow g t + b + the deviation now,
+                // within the largest value range (nothing shows the deviation
+                // has stopped moving) and, where two whole windows were
+                // compared, their drift carried to `now`; a later settlement
+                // is paid on an inventory anywhere in the lattice.
+                let carried = errors.iter().copied().fold(0.0_f64, f64::max);
+                let drift = last_window.as_ref().and_then(|window| window.drift).unwrap_or(0.0);
+                let bound = carried + (ceiling - floor) + drift * (now - previous_time);
+                let deviation = (0..count).map(|at| values[at] - inputs.gain[at] * previous_time - inputs.bias[at]).collect();
                 output.stopped.get_or_insert_with(|| format!(
                     "{reason} at {previous_time:.0} s left: later calendar times extended on the affine line within {bound:.3e}"));
                 extension = Some((deviation, bound, false));
-            } else if extension.is_none() && tracked && range <= f64::EPSILON * scale {
-                // Settled: every cycle read has ended within the segment, so
-                // each value is a convex combination of earlier ones and the
-                // deviation's range can only shrink (`calendar_values`).
-                extension = Some((middle(&deviation_low, &deviation_high), range + carried, true));
             }
             if let Some((deviation, bound, until_boundary)) = &mut extension {
                 let settled = settled_at(time);
@@ -386,6 +465,9 @@ pub(crate) fn calendar_values(
                     output.completed += 1.0;
                 }
             } else {
+                // The read window's deviation range (`amplitude`).
+                work.charge(history.times.len().saturating_mul(count))?;
+                let deviation_range = history.deviation_range(inputs);
                 let mut next = vec![0.0; count];
                 let mut next_errors = vec![0.0; count];
                 for at in 0..count {
@@ -397,7 +479,7 @@ pub(crate) fn calendar_values(
                         CalendarAction::Quote(cycle) => quote_value(
                             inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
                             last_read, left_over, holding_bound, ceiling - floor, &index_of,
-                            &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, ceiling - floor),
+                            &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_range, ceiling - floor),
                         )?,
                     };
                     next[at] = value;
@@ -417,10 +499,23 @@ pub(crate) fn calendar_values(
                 values = next;
                 errors = next_errors;
                 if time - segment_start >= lag {
-                    for at in 0..count {
-                        let deviation = values[at] - inputs.gain[at] * time - inputs.bias[at];
-                        deviation_low[at] = deviation_low[at].min(deviation);
-                        deviation_high[at] = deviation_high[at].max(deviation);
+                    // Track the deviation; at a whole window's end, extend
+                    // the segment when its range is no wider than the window
+                    // before it (`Window`).
+                    let current = window.get_or_insert_with(|| Window::new(time, count));
+                    current.record(inputs, time, &values, &errors);
+                    if time - current.start >= lag {
+                        let mut closed = window.take().ok_or("calendar window lost")?;
+                        if let Some(before) = &last_window {
+                            closed.drift = Some(closed.drift_from(before, lag));
+                            if closed.width() <= before.width() {
+                                let end = boundaries.iter().copied().find(|&end| end >= time).unwrap_or(horizon).min(now);
+                                let bound = closed.width() / 2.0 + closed.error
+                                    + closed.drift.unwrap_or(0.0) * (end - time);
+                                extension = Some((closed.middle(), bound, true));
+                            }
+                        }
+                        last_window = Some(closed);
                     }
                 }
             }
@@ -440,12 +535,20 @@ pub(crate) fn calendar_values(
             history.errors.pop_front();
         }
         if index >= from && index <= at_now {
-            if let (Some(prior), Some(&previous)) = (output.value_errors.last(), output.nodes.last()) {
-                // Inside the segment V stays within the hull of its two node
-                // values, their errors, and the step's amplitude (`amplitude`).
+            if let (Some(prior), Some(prior_scores), Some(&previous)) = (output.value_errors.last(), output.scores.last(), output.nodes.last()) {
+                // Inside the segment V stays within its chord (exact for the
+                // affine part), the distance of the two node deviations (the
+                // right one at its left limit, before a settlement there),
+                // their errors, and the step's amplitude (`amplitude`).
                 let step = time - previous;
-                let segment = (0..count).map(|at| errors[at].max(prior[at])
-                    + amplitude(inputs, &nodes, at, step, holding_bound, ceiling - floor)).fold(0.0_f64, f64::max);
+                let settled = settled_at(time);
+                let deviation_range = history.deviation_range(inputs);
+                let segment = (0..count).map(|at| {
+                    let left = prior_scores[at] - inputs.gain[at] * previous;
+                    let right = values[at] - settled * inputs.lots[at] as f64 - inputs.gain[at] * time;
+                    errors[at].max(prior[at]) + (right - left).abs()
+                        + amplitude(inputs, &nodes, at, step, holding_bound, gain_bound, deviation_range, ceiling - floor)
+                }).fold(0.0_f64, f64::max);
                 output.errors.push(segment);
             }
             output.nodes.push(time);
@@ -494,13 +597,12 @@ fn quote_value(
     // the current time's previous value inside the step being computed.
     let read = |to: usize, when: f64| -> (f64, f64) {
         if when >= previous_time {
-            // Inside the step being computed: the previous time's value on
-            // its affine line, within the step's own movement.
+            // Inside the step being computed: the previous time's deviation
+            // on the affine line, within the step's amplitude.
             let step = time - previous_time;
-            return (values[to] + inputs.gain[to] * (when - previous_time),
-                errors[to] + (inputs.gain[to] * step).abs() + amplitude(to, step));
+            return (values[to] + inputs.gain[to] * (when - previous_time), errors[to] + amplitude(to, step));
         }
-        history.read(to, when, amplitude).unwrap_or((values[to], errors[to] + value_range))
+        history.read(inputs, to, when, amplitude).unwrap_or((values[to], errors[to] + value_range))
     };
     let (mut value, mut error) = (0.0, 0.0);
     // The node at or below the elapsed time `time` (the cycle started at
@@ -557,9 +659,11 @@ fn quote_value(
                 + (inputs.gain[to] - gain_mean).abs() * (cell_end - cell_start));
         }
     }
-    // Ends past the last node read: their mass at the largest value range.
-    if node > last_read + 1 {
-        error += left_over * value_range;
+    // Ends past the last node read (or the last the queue stage computed):
+    // their mass at the largest value range, and the flights of the orders
+    // still running there (#660 review N3).
+    if nodes.get(last_read).is_some_and(|&last| time > last) {
+        error += left_over * (value_range + per_order(&cycle.truncated[last_read], inputs.request_weight, inputs.capital_weight, holding_bound));
     }
     // Still running at `time` (the elapsed time since the Post): closed at
     // the authorization end through the terminal flight, then G.
