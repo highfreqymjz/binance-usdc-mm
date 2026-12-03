@@ -36,6 +36,10 @@ pub struct KernelOrder {
     /// exact on whole lots. None where the queue has no law.
     #[serde(deserialize_with = "Option::deserialize")]
     pub ahead_point: Option<super::execution::QueueBelief>,
+    /// Others' displayed lots at its price at the cut, ahead of it or
+    /// behind: the level its lots ahead leave from
+    /// (`QueueRemovalLaw::ahead_rate`). None where the depth is not covered.
+    pub level_lots: Option<i64>,
     pub resting_age: RestingAge,
 }
 
@@ -693,11 +697,12 @@ impl InventoryReview {
     /// memory only.
     ///
     /// `removal` is the released law of the queue ahead leaving without a
-    /// trade, `own_lots` the largest own order (its lots never cancel) and
+    /// trade, `own_lots` the largest own order (its lots never cancel),
+    /// `level_lots` the others' displayed lots at the touch and
     /// `position_limits` the deepest queue position, per ask (0) and bid
     /// (1), that the continuation has to cover: the displayed depth.
     pub(crate) fn queue_service_law(
-        &self, removal: &super::model::QueueRemovalLaw, own_lots: i64, position_limits: [i64; 2],
+        &self, removal: &super::model::QueueRemovalLaw, own_lots: i64, level_lots: [i64; 2], position_limits: [i64; 2],
         work: &mut dyn SolverWork,
     ) -> Result<QueueServiceLaw> {
         let rows = self.live_point_rows(work)?;
@@ -726,7 +731,10 @@ impl InventoryReview {
             })).collect(),
             events,
             removal: QueueContinuationRemoval {
-                ahead_rates: [removal.ahead_rate(-1), removal.ahead_rate(1)],
+                // `per_lot_second` is by bid (0), ask (1).
+                per_lot_rates: [removal.per_lot_second[1], removal.per_lot_second[0]],
+                ahead_odds: removal.ahead_odds,
+                level_lots,
                 own_lots,
                 position_limits,
             },
@@ -825,17 +833,22 @@ impl InventoryReview {
 /// that changes the touch ends it like a touch shift.
 ///
 /// Between those events the queue ahead also leaves without a trade
-/// (final design §6): every external lot ahead at rate κ, the released
-/// `QueueRemovalLaw::ahead_rate` of the order's side. The own lots ahead of
-/// lot j never cancel, so at position x its cancellable lots are x − j. One
-/// table per own lot index is not affordable (positions × order lots), so
-/// the table takes n(x) = max(x − Q̄, 0) with Q̄ the largest own order: exact
-/// for lot Q̄, and for lot j < Q̄ it leaves out the removal of at most Q̄ − j
-/// external lots nearest to the order; it never moves a lot by a removal
-/// of own lots. A removal is a single-lot jump x → x − 1 that competes with
-/// the review step as two exponential clocks (rates κ n(x) and 1/τ̄, τ̄ the
-/// step's mean time; an equivalent-CTMC statement of the step, final design
-/// §10): with g(x) = κ τ̄ n(x) the next jump is a removal with probability
+/// (final design §6): every external lot ahead at the released rate
+/// r(n) = ωκL/(ωn + L − n) of the order's side with n ahead among the L
+/// others of its level (`QueueRemovalLaw::ahead_rate`). The table does not
+/// follow the lots behind a position: it takes the level as the others
+/// displayed at the touch when the law was published, L = max(that, n),
+/// a declared approximation that is exact at ω = 1, where r = κ. The own
+/// lots ahead of lot j never cancel, so at position x its cancellable lots
+/// are x − j. One table per own lot index is not affordable (positions ×
+/// order lots), so the table takes n(x) = max(x − Q̄, 0) with Q̄ the largest
+/// own order: exact for lot Q̄, and for lot j < Q̄ it leaves out the removal
+/// of at most Q̄ − j external lots nearest to the order; it never moves a
+/// lot by a removal of own lots. A removal is a single-lot jump x → x − 1
+/// that competes with the review step as two exponential clocks (rates
+/// n(x) r(n(x)) and 1/τ̄, τ̄ the step's mean time; an equivalent-CTMC
+/// statement of the step, final design §10): with g(x) = τ̄ n(x) r(n(x))
+/// the next jump is a removal with probability
 /// g/(1 + g) and a review step otherwise, and either lasts τ̄/(1 + g) in
 /// expectation, the rows' own times scaled by 1/(1 + g). A removal carries
 /// no price change of its own: the change accrues on the review rows.
@@ -938,7 +951,8 @@ fn queue_continuation(
             .saturating_mul(5).saturating_add(ending.len().saturating_mul(2)).saturating_add(4);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let side_index = usize::from(side > 0);
-        let removal_rate = removal.ahead_rates[side_index];
+        let removal_rate = removal.per_lot_rates[side_index];
+        let (odds, level) = (removal.ahead_odds, removal.level_lots[side_index]);
         let position_limit = removal.position_limits[side_index].max(1);
         // (W, C, F, D) at the position before.
         let mut before = (0.0, 0.0, 0.0, 0.0);
@@ -972,8 +986,17 @@ fn queue_continuation(
                 mark += mass * impacts[channel].tail(x) + mass_carried * reached;
                 row_seconds += mass_seconds * reached;
             }
-            // g(x) = κ τ̄ max(x − Q̄, 0): zero at x = 1, where nothing is before.
-            let removals = removal_rate * resting_seconds * (x - removal.own_lots).max(0) as f64;
+            // g(x) = τ̄ n r(n), n = max(x − Q̄, 0) the external lots ahead,
+            // r(n) = ωκL/(ωn + L − n) the rate of each with L = max(level, n)
+            // others at the level (`QueueRemovalLaw::ahead_rate`): zero at
+            // x = 1, where nothing is before.
+            let ahead = (x - removal.own_lots).max(0) as f64;
+            let others = (level as f64).max(ahead);
+            let removals = if ahead > 0.0 {
+                resting_seconds * ahead * removal_rate * odds * others / (odds * ahead + others - ahead)
+            } else {
+                0.0
+            };
             let leave = stay - empty + removals;
             let fill = ((fill + removals * before.0) / leave).clamp(0.0, 1.0);
             let mark = ((idle_mark + empty_mark) * fill + mark + removals * before.1) / leave;
@@ -1334,9 +1357,14 @@ pub struct QueueServiceLaw {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueContinuationRemoval {
-    /// Rate at which one external lot ahead of a resting ask (0) or bid (1)
-    /// leaves without a trade, 1/s (`QueueRemovalLaw::ahead_rate`).
-    pub ahead_rates: [f64; 2],
+    /// κ: removals per displayed lot and second at the best ask (0) and
+    /// bid (1), 1/s (`QueueRemovalLaw::per_lot_second`).
+    pub per_lot_rates: [f64; 2],
+    /// ω (`QueueRemovalLaw::ahead_odds`).
+    pub ahead_odds: f64,
+    /// Others' displayed lots at the best ask (0) and bid (1) when the law
+    /// was published: the level a position's lots ahead leave from.
+    pub level_lots: [i64; 2],
     /// The largest own order, lots: the Q̄ of the continuation.
     pub own_lots: i64,
     /// The deepest queue position the table has to cover on each side.
@@ -1345,7 +1373,9 @@ pub struct QueueContinuationRemoval {
 
 impl QueueContinuationRemoval {
     fn validate(&self) -> Result<()> {
-        if self.ahead_rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
+        if self.per_lot_rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
+            || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
+            || self.level_lots.iter().any(|lots| *lots < 0)
             || self.own_lots < 1 || self.position_limits.iter().any(|limit| *limit < 0)
         {
             return Err("invalid queue continuation removal".into());
@@ -1763,16 +1793,21 @@ fn serving_channel(row: &StepRow, touch: &Touch, order: &KernelOrder) -> Option<
 }
 
 /// The queue ahead of `order` when a trade arrives `seconds` after the cut
-/// (final design §6: removals first, then the service of the event): every
-/// lot of the queue law at the cut has left without a trade by then with
-/// probability 1 − e^{−κt}, κ the released rate of the order's side
-/// (`QueueRemovalLaw::ahead_rate`), exactly: each atom a becomes
-/// Binomial(a, e^{−κt}). None (Unknown) when the queue or its removal has
-/// no released law.
+/// (final design §6: removals first, then the service of the event): with a
+/// ahead among the L others of its level at the cut, every lot ahead has
+/// left without a trade by then with probability 1 − e^{−r t}, r the
+/// released rate of a lot ahead (`QueueRemovalLaw::ahead_rate`, constant
+/// while the level's lots behind keep their rate), exactly: each atom a
+/// becomes Binomial(a, e^{−r(a) t}). None (Unknown) when the queue, its
+/// level or its removal has no released law.
 fn queue_law(execution: &ExecutionLaw, order: &KernelOrder, seconds: f64) -> Option<QueueLaw> {
     let removal = execution.queue_removal.as_ref()?;
-    let survival = (-removal.ahead_rate(order.side) * seconds).exp();
-    (survival.is_finite() && seconds >= 0.0).then(|| order.ahead_point.as_ref().map(|queue| QueueLaw::new(&queue.thinned(survival))))?
+    let (queue, level) = (order.ahead_point.as_ref()?, order.level_lots?);
+    if !(seconds.is_finite() && seconds >= 0.0) {
+        return None;
+    }
+    let thinned = queue.thinned(|ahead| (-removal.ahead_rate(order.side, ahead, level) * seconds).exp());
+    Some(QueueLaw::new(&thinned))
 }
 
 /// The law of the queue ahead at one event on whole lots, exact, with the
@@ -2737,6 +2772,13 @@ impl PointPrices {
         let response = operator.horizon_row().to_vec();
         let base_ticks = operator.decayed(&response, input.memory_h, &beta, 0.0).ok()?;
         let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
+        // The trade rows of every review carry every channel's marks, so a
+        // class with mass but no attributed mark or touch outcome leaves the
+        // point rows without a price (Unknown). The published response
+        // still serves what reads only the event marks (the operator Ψ).
+        if source.classes.iter().flatten().any(|class| !class.marked()) {
+            return None;
+        }
         // The class law conditioned on the visible state at the cut.
         let service = input.law.parameters.channels.iter().zip(&source.classes).enumerate()
             .map(|(index, (channel, classes))| ServicePmf::joint(
@@ -2753,10 +2795,8 @@ impl PointPrices {
         for (channel, law) in service.iter().enumerate() {
             let excitation = operator.excited(&response, channel, &beta).ok()?;
             for changed in [false, true] {
-                let outcome = |lots: i64| source.class_of(channel, lots).map_or(0.0, |class| {
-                    let change = class.touch_change();
-                    if changed { change } else { 1.0 - change }
-                });
+                let outcome = |lots: i64| source.class_of(channel, lots).and_then(|class| class.touch_change())
+                    .map_or(0.0, |change| if changed { change } else { 1.0 - change });
                 let conditional = law.weighted(outcome);
                 let mass = conditional.tail(0);
                 let scale = if mass > 0.0 { 1.0 / mass } else { 0.0 };
@@ -3323,6 +3363,13 @@ impl InventoryReviewKernel {
                 }
             }
             rows = split;
+        } else if rows.iter().any(|row| matches!(row.event, EventTag::AggregateTrade { .. }) && row.probability.upper > 0.0) {
+            // Without the published joint law a trade row cannot be split by
+            // its touch outcome, and the touch shifts leave out the changes
+            // of trade milliseconds (they belong to the trade's node): an
+            // unsplit row would keep every order past a change the law
+            // counts nowhere. No path values such a review.
+            return Err("Unknown: no published joint law splits the review's trade rows by their touch outcome".into());
         }
         // The rows enclose the law: their total mass must contain 1.
         validate_mixture_mass_iter(rows.iter().map(|row| (row.probability, ())))?;
@@ -3973,6 +4020,7 @@ mod tests {
             remaining_lots: 2, total_lots: 2,
             ahead_lots: Interval::point(0.0),
             ahead_point: None,
+            level_lots: None,
             resting_age: RestingAge::Entry,
         });
         let fills = vec![

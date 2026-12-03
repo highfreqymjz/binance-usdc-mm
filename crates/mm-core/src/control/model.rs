@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 34;
+pub const MODEL_SCHEMA_VERSION: u32 = 35;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -489,18 +489,22 @@ pub struct ExecutionEvidence {
 /// form of the design's uniform (hypergeometric) allocation and a testable
 /// hypothesis, not a fact.
 ///
-/// Calibration (own orders only): the odds ω that a removed lot is ahead of
-/// an own order relative to that uniform allocation, from the removals
-/// ahead of own resting generations that their fills and the prints
-/// identify. ω = 1 without own evidence: the base law itself.
+/// Calibration (own orders only): ω, the rate at which an external lot
+/// ahead of an own order leaves relative to one behind it. This one ω is
+/// the odds of the removal allocation of the queue belief (Fisher's
+/// noncentral hypergeometric law, `QueueBelief::remove`), the rate ratio of
+/// the forward law (`ahead_rate`) and the parameter the labels estimate
+/// (`AheadRemovals`), from the removals ahead of own resting generations
+/// that their fills and the prints identify. ω = 1 without own evidence:
+/// the base law itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueRemovalLaw {
     /// Removals per displayed lot and second at the best bid (0) and the
     /// best ask (1), 1/s.
     pub per_lot_second: [f64; 2],
-    /// Odds that a removed lot is ahead of an own order, relative to the
-    /// uniform allocation.
+    /// ω: the removal rate of a lot ahead of an own order over that of a lot
+    /// behind it.
     pub ahead_odds: f64,
     pub evidence: QueueRemovalEvidence,
 }
@@ -516,17 +520,30 @@ pub struct QueueRemovalEvidence {
     /// and those that ended unreached (left-censored).
     pub reached_generations: u64,
     pub unreached_generations: u64,
-    /// Removals ahead over those generations (the expected count of the
-    /// censored ones) and the count the uniform allocation expects.
-    pub ahead_removed_lots: f64,
-    pub uniform_ahead_removed_lots: f64,
+    /// Generations with removal information (a positive expected count and
+    /// slope), and the weighted least-squares sums of θ = ln ω over them:
+    /// Σ s·y/μ and Σ s²/μ (`QueueRemovalCalibration` in the Learner).
+    pub informative_generations: u64,
+    pub odds_score: f64,
+    pub odds_information: f64,
 }
 
 impl QueueRemovalLaw {
     /// The rate at which one lot ahead of an own order on `side` (+1 a
-    /// bid, −1 an ask) leaves without a trade, 1/s.
-    pub fn ahead_rate(&self, side: i8) -> f64 {
-        self.per_lot_second[usize::from(side < 0)] * self.ahead_odds
+    /// bid, −1 an ask) leaves without a trade, 1/s, with `ahead` external
+    /// lots ahead among `level` others displayed at its price. The base
+    /// rate κ is per displayed lot, so the level loses κL per second; a lot
+    /// ahead leaves at ω times the rate r of one behind, κL = r(ωa + L − a),
+    /// and so at ωκL/(ωa + L − a): the lots ahead never leave faster than
+    /// the whole level. κ at ω = 1, or with nothing behind (L = a).
+    pub fn ahead_rate(&self, side: i8, ahead: i64, level: i64) -> f64 {
+        let ahead = ahead.max(0) as f64;
+        let level = (level.max(0) as f64).max(ahead);
+        let rate = self.per_lot_second[usize::from(side < 0)];
+        if level <= 0.0 {
+            return rate * self.ahead_odds;
+        }
+        rate * self.ahead_odds * level / (self.ahead_odds * ahead + level - ahead)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -534,8 +551,9 @@ impl QueueRemovalLaw {
         if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
             || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
             || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
-                .chain([&evidence.ahead_removed_lots, &evidence.uniform_ahead_removed_lots])
+                .chain([&evidence.odds_information])
                 .any(|value| !(value.is_finite() && *value >= 0.0))
+            || !evidence.odds_score.is_finite()
             || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
         {
             return Err("invalid queue removal law".into());

@@ -370,6 +370,7 @@ fn refusal(command_id: u64, evidence: String) -> Receipt {
         filled: 0,
         terminal: false,
         effective_ms: None,
+        placed_ms: None,
         evidence,
     }
 }

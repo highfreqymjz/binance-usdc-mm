@@ -28,6 +28,12 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
         Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH") => true,
         _ => return Err("unsupported status".into()),
     };
+    let filled = decimal(&v["executedQty"], u.quantity_decimals)?;
+    // The order record states when the order entered the book: a query
+    // gives its creation time (`time`); a placement response gives only the
+    // time of its last change (`updateTime`), which is its entry while
+    // nothing of it has executed.
+    let placed_ms = v["time"].as_u64().or_else(|| v["updateTime"].as_u64().filter(|_| filled == 0));
     let order = Order {
         client_id: v["clientOrderId"].as_str().map(str::to_owned),
         exchange_order_id: v["orderId"].as_u64().ok_or("missing order id")?.to_string(),
@@ -39,8 +45,10 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
             _ => return Err("invalid status side".into()),
         },
         total: decimal(&v["origQty"], u.quantity_decimals)?,
-        filled: decimal(&v["executedQty"], u.quantity_decimals)?,
+        filled,
         terminal,
+        placed_ms,
+        updated_ms: v["updateTime"].as_u64(),
         evidence_hash: h,
     };
     if order.total <= 0 || order.filled < 0 || order.filled > order.total {
@@ -156,6 +164,18 @@ fn matched_receipt(
     {
         return Err("no observable amendment change; correlated amend event required".into());
     }
+    // A generation took effect when it entered the book, and the order
+    // record states that exchange time, so a generation whose private event
+    // is late or never arrives still has its effect time (final design §6).
+    // A new order's record gives its entry. An amendment's gives the time of
+    // the record's last change: the amendment itself while nothing has
+    // executed since the fills the Core has booked, a later fill otherwise
+    // (then no time).
+    let placed_ms = match intent.command.action {
+        Action::Post { .. } => order.placed_ms,
+        Action::Amend { .. } => order.updated_ms.filter(|_| order.filled == managed.order.filled),
+        _ => None,
+    };
     Ok(Receipt {
         command_id,
         outcome: ReceiptOutcome::Accepted,
@@ -163,6 +183,7 @@ fn matched_receipt(
         filled: order.filled,
         terminal: order.terminal,
         effective_ms: None,
+        placed_ms,
         evidence: order.evidence_hash.clone(),
     })
 }

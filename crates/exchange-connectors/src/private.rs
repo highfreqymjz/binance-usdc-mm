@@ -46,6 +46,13 @@ pub struct Order {
     pub total: i64,
     pub filled: i64,
     pub terminal: bool,
+    /// Exchange time (ms) the order was placed in the book, where the venue
+    /// states it in the order record (a REST order); a private order event
+    /// carries its own transaction time instead (`OrderUpdate`).
+    pub placed_ms: Option<u64>,
+    /// Exchange time (ms) of the order record's last change (`updateTime`),
+    /// where the venue states it (a REST order).
+    pub updated_ms: Option<u64>,
     pub evidence_hash: String,
 }
 /// What an `ORDER_TRADE_UPDATE` says of its order beyond the order state
@@ -264,6 +271,8 @@ pub fn decode(
                     string(&o.status),
                     Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED")
                 ),
+                placed_ms: None,
+                updated_ms: None,
                 evidence_hash: h.clone(),
             });
             if string(&o.execution) == Some("TRADE") {

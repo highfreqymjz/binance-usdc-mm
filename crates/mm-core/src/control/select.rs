@@ -675,6 +675,7 @@ fn command_transition_with_depth(
             // A new generation joins the back of its level: the others'
             // displayed lots there are ahead of it (final design §6).
             ahead_point: others_depth_lots(inputs, side, price).map(super::execution::QueueBelief::point),
+            level_lots: others_depth_lots(inputs, side, price),
             resting_age: RestingAge::Entry,
         })
     };
@@ -1100,8 +1101,10 @@ struct LiveScan<'a> {
     remaining: f64,
     /// The released law of the queue ahead leaving without a trade.
     removal: Option<&'a super::model::QueueRemovalLaw>,
-    /// The Core's queue beliefs of the resting orders (`QueueRef::Held`).
-    beliefs: Vec<super::execution::QueueBelief>,
+    /// The Core's queue beliefs of the resting orders (`QueueRef::Held`),
+    /// with the others' displayed lots of each one's level at the cut (None
+    /// where neither the book nor its track covers it).
+    beliefs: Vec<(super::execution::QueueBelief, Option<i64>)>,
     /// The exact queue law of an order at a time after the cut, by (queue,
     /// side, seconds).
     queues: std::cell::RefCell<std::collections::HashMap<(QueueRef, i8, u64), std::rc::Rc<kernel::QueueLaw>>>,
@@ -1117,25 +1120,30 @@ type RowCache = std::collections::HashMap<(usize, i64, bool), Vec<f64>>;
 
 impl LiveScan<'_> {
     /// The queue ahead of `order` `seconds` after the cut, exact on whole
-    /// lots: every lot ahead at the cut has left without a trade by then
-    /// with probability 1 − e^{−κt}, κ the released rate of the order's
-    /// side, each atom a becoming Binomial(a, e^{−κt}) (final design §6:
-    /// removals first, then the service of the event).
+    /// lots: with a ahead among the L others of its level, every lot ahead
+    /// at the cut has left without a trade by then with probability
+    /// 1 − e^{−r(a)t}, r the released rate of a lot ahead
+    /// (`QueueRemovalLaw::ahead_rate`), each atom a becoming
+    /// Binomial(a, e^{−r(a)t}) (final design §6: removals first, then the
+    /// service of the event). A new order joins the back: its level is
+    /// what is ahead of it.
     fn queue_at(&self, order: &ScanOrder, seconds: f64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<kernel::QueueLaw>> {
         let key = (order.queue, order.side, seconds.to_bits());
         if let Some(law) = self.queues.borrow().get(&key) {
             return Ok(std::rc::Rc::clone(law));
         }
         let removal = self.removal.ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
-        let survival = (-removal.ahead_rate(order.side) * seconds).exp();
-        if !(survival.is_finite() && seconds >= 0.0) {
+        if !(seconds.is_finite() && seconds >= 0.0) {
             return Err("Unknown: queue removal over the row is not finite".into());
         }
-        let belief = match order.queue {
-            QueueRef::Back(lots) => super::execution::QueueBelief::point(lots),
-            QueueRef::Held(index) => self.beliefs.get(index).ok_or("queue belief outside the scan")?.clone(),
+        let (belief, level) = match order.queue {
+            QueueRef::Back(lots) => (super::execution::QueueBelief::point(lots), lots),
+            QueueRef::Held(index) => {
+                let (belief, level) = self.beliefs.get(index).ok_or("queue belief outside the scan")?;
+                (belief.clone(), level.ok_or("Unknown: the level of a resting order is not covered")?)
+            }
         };
-        let thinned = belief.thinned(survival);
+        let thinned = belief.thinned(|ahead| (-removal.ahead_rate(order.side, ahead, level) * seconds).exp());
         work.charge(thinned.atoms().len().saturating_mul(2).saturating_add(belief.atoms().len()))?;
         reserve_solver_items::<f64>(work, thinned.atoms().len().saturating_mul(4))?;
         let law = std::rc::Rc::new(kernel::QueueLaw::new(&thinned));
@@ -1919,7 +1927,9 @@ fn score_live_candidates(
         continuation,
         pmfs: review.service_pmfs()?,
         removal: model.execution.queue_removal.as_ref(),
-        beliefs: resting.iter().filter_map(|order| order.queue_ahead.clone()).collect(),
+        beliefs: resting.iter().filter_map(|order| order.queue_ahead.clone().map(|belief| (belief,
+            others_depth_lots(inputs, order.side, order.price_ticks)
+                .or(order.queue_track.as_ref().and_then(|track| track.others_level_lots))))).collect(),
         queues: Default::default(),
         service_tails: Default::default(),
         values: strip,
