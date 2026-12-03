@@ -57,6 +57,17 @@ pub fn execution_increments(
     let clock = after.clock_ns;
     let pending_before = pending.len();
     match event {
+        Event::AuthorityObservation(observation)
+            if observation.endpoint == "/fapi/v1/time"
+                && observation.accounting_time_policy.is_some()
+                && before.authority_sources.get(&observation.endpoint) != Some(observation) =>
+        {
+            if let Some(elapsed_ns) = observation.request_started_ns
+                .and_then(|started| observation.receive_ns.checked_sub(started))
+            {
+                out.push(json!({"kind": "order_channel_round_trip", "elapsed_ns": elapsed_ns}));
+            }
+        }
         Event::Restart | Event::ClockDiscontinuity { .. } | Event::ModelUnavailable { .. } => {
             let reason = match event {
                 Event::Restart => "restart_without_certified_physical_time_and_market_continuity",

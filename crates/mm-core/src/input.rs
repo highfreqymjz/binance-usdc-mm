@@ -109,6 +109,9 @@ pub struct AuthorityObservation {
     pub evidence_hash: String,
     pub contract_sha256: String,
     pub receive_ns: u64,
+    /// Monotonic transport start measured by the write driver's clock check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_started_ns: Option<u64>,
     pub wall_time_ns: Option<u64>,
     pub valid_until_ns: Option<u64>,
     pub clock_offset_ms: Option<(i64, i64)>,

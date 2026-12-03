@@ -98,7 +98,7 @@ impl Life {
     }
 }
 
-/// How one order generation stands at a node of the review: three disjoint
+/// How one order generation stands at a node of the review: disjoint
 /// outcomes of the same command whose masses sum to one, so the node keeps
 /// the command, the generation's fills and the successor order state on one
 /// conditional branch each (final design §6: no product of marginals).
@@ -114,6 +114,8 @@ pub(super) struct Standing {
     /// Post, an effective Cancel, the old generation of an applied Amend, or
     /// an order the venue terminated instead of amending.
     pub gone: f64,
+    /// A Post on the modeled rejection branch without a rejection receipt yet.
+    pub rejection_pending: f64,
 }
 
 /// The bound that sets the upper end of the rejection share of a new Post
@@ -128,8 +130,8 @@ pub enum PostRejectionBound {
     /// cut is crossed only after a public book event, so the share is at
     /// most the probability that the Post is still unanswered when the
     /// cut's row ends (its first public event, or the review horizon):
-    /// Σ_r min(π_r, 1 − F(a_r)), for exhaustive rows, where a_r is the
-    /// lower end of row r's time support.
+    /// Split the rows by their lower time endpoints and bound the mass
+    /// that shares the same unanswered tail of the clock.
     /// A structural hypothesis, not an observation of own commands, tested
     /// on every real rejection (`PostRejectionTest`); refuted, it is not
     /// used again.
@@ -173,42 +175,73 @@ pub struct PostRejectionSupport {
 /// The rejection share of a Post sent at the cut (`age` = 0) over the
 /// rows of the cut's review, each `(π_r, a_r)`: its probability and the
 /// lower end of its time support, seconds. The point law when the
-/// matured own Posts give one; otherwise [0, Σ_r min(π_r, 1 − F(a_r))]
-/// for exhaustive rows under
-/// `BookEventBeforeAnswer` while `test` has not refuted it and the Post
-/// answer law has a point at every a_r; otherwise [0, 1].
+/// matured own Posts give one; otherwise an interval from the row masses
+/// and the shared answer clock under
+/// `BookEventBeforeAnswer` only with an affirmative qualification. The
+/// caller must establish that the rejection causes in scope imply the
+/// event, accounting for coverage and delay. Historical diagnostics
+/// without counterexamples do not qualify this bound.
 ///
 /// Every row counts, the one without an event by the review horizon too
 /// (an event may still precede an answer later than the horizon). The
 /// row's event cannot occur before its lower time a. Its joint unanswered
 /// mass is bounded by both the row mass and the marginal unanswered mass
 /// at a. This does not assume independence between the row and the
-/// command clock. Omitted row mass contributes in full. F counts only
-/// accepted confirmations, so a rejected
-/// Post reads as unanswered: never smaller than the true unanswered
-/// mass. A Post already in flight at the cut is not covered: its share
+/// command clock. All rows whose lower endpoint is at least s share the
+/// same unanswered mass just before s. Keep equal timestamps in that tail
+/// because the clock and review can discretize time.
+/// Omitted row mass contributes in full. The clock reads the lower
+/// empirical CDF of definitive answers, or accepted confirmations when
+/// only the historical clock is available. A Post already in flight at
+/// the cut is not covered: its share
 /// is conditioned on its age.
 pub fn post_rejection_support(
-    execution: &ExecutionLaw, rows: impl IntoIterator<Item = (f64, f64)>, test: &PostRejectionTest,
+    execution: &ExecutionLaw, rows: impl IntoIterator<Item = (f64, f64)>, qualified: Option<&PostRejectionTest>,
 ) -> PostRejectionSupport {
-    if let Some(share) = super::kernel::point_post_rejection(execution) {
-        return PostRejectionSupport { share: Interval { lower: share, upper: share }, bound: None };
-    }
-    let before_answer = execution.confirmation_latency.as_ref().filter(|_| test.refuted.is_none()).and_then(|law| {
+    let rows: Vec<_> = rows.into_iter().collect();
+    let structural = || -> Option<f64> {
+        let law = execution.confirmation_latency.as_ref()?;
+        if !qualified.is_some_and(|test| test.refuted.is_none() && test.untested == 0) {
+            return None;
+        }
+        law.post_answered_point(0.0)?;
         let mut row_mass = 0.0;
         let mut upper = 0.0;
-        let mut row_count = 0;
-        for (probability, lower) in rows {
-            let answered = law.confirmed_point(CommandOperation::Post, lower)?;
-            if !(0.0..=1.0).contains(&probability) || !(0.0..=1.0).contains(&answered) {
+        let mut supported = Vec::new();
+        for &(probability, lower) in &rows {
+            if !(0.0..=1.0).contains(&probability) || !lower.is_finite() || lower < 0.0 {
+                return None;
+            }
+            let answered = if lower == 0.0 {
+                0.0
+            } else {
+                law.post_answered_point(lower.next_down())?
+            };
+            if !(0.0..=1.0).contains(&answered) {
                 return None;
             }
             row_mass += probability;
             upper += probability.min(1.0 - answered);
-            row_count += 1;
+            supported.push((lower, probability, 1.0 - answered));
         }
-        (row_mass > 0.0 && row_mass <= 1.0 + row_count as f64 * f64::EPSILON)
-            .then_some(upper + (1.0 - row_mass).max(0.0))
+        if !(row_mass > 0.0 && row_mass <= 1.0 + supported.len() as f64 * f64::EPSILON) {
+            return None;
+        }
+        supported.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+        let mut earlier = 0.0;
+        for (_, probability, unanswered) in supported {
+            upper = upper.min(earlier + unanswered);
+            earlier += probability;
+        }
+        Some((upper + (1.0 - row_mass).max(0.0)).clamp(0.0, 1.0))
+    };
+    if let Some(share) = execution.confirmation_latency.as_ref().and_then(|law| law.post_rejection_interval()) {
+        return PostRejectionSupport { share, bound: None };
+    }
+    let before_answer = execution.confirmation_latency.as_ref()
+        .filter(|_| qualified.is_some_and(|test| test.refuted.is_none() && test.untested == 0)).and_then(|law| {
+        let _ = law;
+        structural()
     });
     match before_answer {
         Some(mass) if mass.is_finite() => PostRejectionSupport {
@@ -263,7 +296,7 @@ mod rejection_support_tests {
         // All early rows can have the late answer and all late rows the
         // early answer. The compatible unanswered mass is then 0.5.
         let support = post_rejection_support(
-            &execution, [(0.5, 1.0), (0.5, 2.0)], &PostRejectionTest::default(),
+            &execution, [(0.5, 1.0), (0.5, 2.0)], Some(&PostRejectionTest::default()),
         );
         assert_eq!(support.share, Interval { lower: 0.0, upper: 0.5 });
         assert_eq!(support.bound, Some(PostRejectionBound::BookEventBeforeAnswer));
@@ -273,11 +306,11 @@ mod rejection_support_tests {
     fn cold_start_accounts_for_missing_or_invalid_row_mass() {
         let execution = cold_start_execution();
         let test = PostRejectionTest::default();
-        assert_eq!(post_rejection_support(&execution, [(0.5, 2.0)], &test).share.upper, 0.5);
+        assert_eq!(post_rejection_support(&execution, [(0.5, 2.0)], Some(&test)).share.upper, 0.5);
         for support in [
-            post_rejection_support(&execution, [], &test),
-            post_rejection_support(&execution, [(0.7, 2.0), (0.7, 2.0)], &test),
-            post_rejection_support(&execution, [(-0.1, 2.0), (1.0, 2.0)], &test),
+            post_rejection_support(&execution, [], Some(&test)),
+            post_rejection_support(&execution, [(0.7, 2.0), (0.7, 2.0)], Some(&test)),
+            post_rejection_support(&execution, [(-0.1, 2.0), (1.0, 2.0)], Some(&test)),
         ] {
             assert_eq!(support.share, Interval { lower: 0.0, upper: 1.0 });
             assert_eq!(support.bound, Some(PostRejectionBound::VenueRule));
@@ -295,24 +328,39 @@ mod rejection_support_tests {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CommandClock<'a> {
     latency: Option<&'a ConfirmationLatencyLaw>,
-    rejection: Option<f64>,
+    rejection: PostRejectionSupport,
 }
 
 impl<'a> CommandClock<'a> {
     pub(super) fn of(execution: &'a ExecutionLaw) -> Self {
         Self {
             latency: execution.confirmation_latency.as_ref(),
-            rejection: super::kernel::point_post_rejection(execution),
+            rejection: post_rejection_support(execution, [], None),
         }
+    }
+
+    pub(super) fn post_rejection(&self) -> PostRejectionSupport {
+        self.rejection
+    }
+
+    /// Definitive rejection receipts over the same cohort as the outcome.
+    /// An untimed refusal still reserves capital; its tail has no finite
+    /// bound from the sampled receipt clock.
+    pub(super) fn closed_post_refusals(&self) -> Result<&'a [super::model::ConfirmationLatencyPoint]> {
+        let share = self.rejection.share;
+        if share.lower != share.upper {
+            return Err("Unknown: Post rejection is not identified by the decision cohort".into());
+        }
+        let receipts = self.law()?.post_rejected_answers.as_deref().unwrap_or_default();
+        let timed = receipts.last().map_or(0.0, |point| point.point);
+        if share.lower != timed {
+            return Err("Unknown: the Post rejection receipt law leaves an untimed obligation".into());
+        }
+        Ok(receipts)
     }
 
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
         self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
-    }
-
-    /// The share of Posts the venue accepts: one less the rejection share.
-    pub(super) fn accepted(&self) -> Result<f64> {
-        Ok(1.0 - self.rejection.ok_or("Unknown: no point Post rejection law before the first own attempt")?)
     }
 
     /// The steps of the Cancel and Amend answer laws: an order whose
@@ -343,6 +391,7 @@ impl<'a> CommandClock<'a> {
             life, age,
             &|operation| self.law()?.confirmed_point(operation, at).ok_or_else(missing),
             &|| self.law()?.terminated_point(at).ok_or_else(missing),
+            &|| Ok(self.law()?.post_rejected_point(at)),
         )
     }
 
@@ -360,18 +409,18 @@ impl<'a> CommandClock<'a> {
             life, age,
             &|operation| self.law()?.confirmed_point_over(operation, reached).ok_or_else(missing),
             &|| Ok(self.law()?.terminated_point_over(reached)),
+            &|| Ok(self.law()?.post_rejected_point_over(reached)),
         )
     }
 
     /// The node from the answered shares by the node (`answered`, and
     /// `terminated` for the amendments the venue terminated), conditioned on
     /// no answer by `age`. Unknown where the evidence holds no point for a
-    /// needed share, where the law says the command was answered by `age`
-    /// with certainty, and for an aged Post when Posts are rejected: the
-    /// time of a rejection's answer is not retained, so the share of
-    /// rejections still to come at `age` has no law.
+    /// needed share or where the law says the command was answered by
+    /// `age` with certainty.
     fn node(
         &self, life: Life, age: f64, answered: &dyn Fn(CommandOperation) -> Result<f64>, terminated: &dyn Fn() -> Result<f64>,
+        rejected: &dyn Fn() -> Result<Option<f64>>,
     ) -> Result<Standing> {
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         let answered_by_age = |operation: CommandOperation| -> Result<f64> {
@@ -384,29 +433,34 @@ impl<'a> CommandClock<'a> {
             }
         };
         let standing = match life {
-            Life::Resting => Standing { live: 1.0, pending: 0.0, gone: 0.0 },
+            Life::Resting => Standing { live: 1.0, pending: 0.0, gone: 0.0, rejection_pending: 0.0 },
             Life::Posted => {
-                // Each command law is the one its own matured commands
-                // identify (#407 K2); R3 names no base law for a command's
-                // outcome or latency, so before the first sample it is
-                // Unknown (K8).
-                let rejection = self.rejection
-                    .ok_or("Unknown: no point Post rejection law before the first own attempt")?;
-                if age > 0.0 && rejection > 0.0 {
-                    return Err("Unknown: the answer time of rejected Posts is not retained, so a Post \
-                        unanswered at this age has no rejection law".into());
-                }
-                let accepted = answered(CommandOperation::Post)?;
-                let before = answered_by_age(CommandOperation::Post)?;
-                let open = open(before)?;
-                let live = ((accepted - before) / open).clamp(0.0, 1.0);
-                let pending = (((1.0 - rejection) - accepted) / open).clamp(0.0, 1.0 - live);
-                Standing { live, pending, gone: 1.0 - live - pending }
+                // This point evaluator requires resolved Post outcomes from
+                // the same cohort as the accepted and rejected answer curves.
+                let share = self.rejection.share;
+                let rejection = (share.lower == share.upper).then_some(share.lower)
+                    .ok_or("Unknown: Post rejection is not identified by the decision cohort")?;
+                let (accepted, accepted_before) = if rejection == 1.0 {
+                    (0.0, 0.0)
+                } else {
+                    (answered(CommandOperation::Post)?, answered_by_age(CommandOperation::Post)?)
+                };
+                let refused_before = if age > 0.0 && rejection > 0.0 {
+                    self.law()?.post_rejected_point(age).ok_or_else(missing)?.min(rejection)
+                } else {
+                    0.0
+                };
+                let open = open(accepted_before + refused_before)?;
+                let live = ((accepted - accepted_before) / open).clamp(0.0, 1.0);
+                let pending = ((1.0 - rejection - accepted) / open).clamp(0.0, 1.0 - live);
+                let refusal = (1.0 - live - pending).max(0.0);
+                let gone = ((rejected()?.unwrap_or(0.0).min(rejection) - refused_before) / open).clamp(0.0, refusal);
+                Standing { live, pending, gone, rejection_pending: refusal - gone }
             }
             Life::Cancelling => {
                 let effective = answered(CommandOperation::Cancel)?;
                 let live = ((1.0 - effective) / open(answered_by_age(CommandOperation::Cancel)?)?).clamp(0.0, 1.0);
-                Standing { live, pending: 0.0, gone: 1.0 - live }
+                Standing { live, pending: 0.0, gone: 1.0 - live, rejection_pending: 0.0 }
             }
             Life::Amended | Life::AmendInFlight => {
                 let applied = answered(CommandOperation::Amend)?;
@@ -422,9 +476,9 @@ impl<'a> CommandClock<'a> {
                 let terminated = ((terminated - before.1) / open).clamp(0.0, 1.0 - applied);
                 let in_flight = 1.0 - applied - terminated;
                 if life == Life::Amended {
-                    Standing { live: applied, pending: in_flight, gone: terminated }
+                    Standing { live: applied, pending: in_flight, gone: terminated, rejection_pending: 0.0 }
                 } else {
-                    Standing { live: in_flight, pending: 0.0, gone: applied + terminated }
+                    Standing { live: in_flight, pending: 0.0, gone: applied + terminated, rejection_pending: 0.0 }
                 }
             }
         };
@@ -435,10 +489,11 @@ impl<'a> CommandClock<'a> {
     /// yet in the book (`reference_cycle` starts its cycle at the Post):
     /// (E[min(s_P, v); accepted], the last retained answer time of an
     /// accepted Post, the accepted share with no answer by then), from the
-    /// Post answer law. Unknown without it.
-    pub(super) fn post_delay(&self, v: f64) -> Result<(f64, f64, f64)> {
+    /// Post answer law, with `accepted` the share the venue accepts (the
+    /// lower end of the rejection support, `post_rejection_support`).
+    /// Unknown without it.
+    pub(super) fn post_delay(&self, v: f64, accepted: f64) -> Result<(f64, f64, f64)> {
         let law = self.law()?;
-        let accepted = self.accepted()?;
         let points = &law.operations[0];
         let last = points.last().map_or(0.0, |point| point.seconds);
         let (mut integral, mut from, mut answered) = (0.0, 0.0, 0.0);
@@ -454,11 +509,31 @@ impl<'a> CommandClock<'a> {
         Ok((integral, last, unanswered))
     }
 
+    /// The accepted Posts' answer law: (time, mass) of each step of the
+    /// share answered (over all attempts), and the accepted share never
+    /// answered, with `accepted` as in `post_delay`.
+    pub(super) fn post_answers(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
+        let law = self.law()?;
+        let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
+        for point in &law.operations[0] {
+            let now = point.point.min(accepted);
+            if now > answered {
+                steps.push((point.seconds, now - answered));
+                answered = now;
+            }
+        }
+        Ok((steps, (accepted - answered).max(0.0)))
+    }
+
     /// The published discretization of the Post (0), Cancel (1) and Amend
     /// (2) answer laws and of the terminated amendments (3)
     /// (`ConfirmationLatencyLaw::discretization`).
     pub(super) fn discretization(&self) -> Result<[f64; 4]> {
         Ok(self.law()?.discretization)
+    }
+
+    pub(super) fn post_rejected_discretization(&self) -> Result<f64> {
+        Ok(self.law()?.post_rejected_answer_discretization)
     }
 
     /// Retained points of the largest answer law: the work of one

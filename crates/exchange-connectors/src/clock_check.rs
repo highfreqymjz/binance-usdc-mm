@@ -366,6 +366,7 @@ impl ClockCheck {
                 evidence_hash: crate::hash(&response.body),
                 contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
                 receive_ns: measured.receive_ns,
+                request_started_ns: Some(measured.request_started_ns),
                 wall_time_ns: Some(wall_time_ns),
                 valid_until_ns: valid_until,
                 clock_offset_ms: Some(offset),

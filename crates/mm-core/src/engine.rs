@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 168;
+pub const STATE_VERSION: u32 = 169;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -460,6 +460,12 @@ impl ReceiptOutcome {
 pub struct Receipt {
     pub command_id: u64,
     pub outcome: ReceiptOutcome,
+    /// The connector's classified venue rule for a non-executed command,
+    /// when the response identifies one. Kept separately from the evidence
+    /// digest so models can distinguish GTX-crossing refusals from account,
+    /// filter, and transport rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_rule: Option<String>,
     /// Authoritative cumulative order evidence in quantity atoms.
     pub total: i64,
     pub filled: i64,
@@ -1736,7 +1742,11 @@ impl State {
     /// Test `PostRejectionBound::BookEventBeforeAnswer` on a real Post
     /// rejection (`PostRejectionTest`): a public book event of the
     /// instrument committed after the decision cut.
-    fn test_post_rejection(&mut self, command_id: u64, intent: &Intent) {
+    fn test_post_rejection(&mut self, command_id: u64, intent: &Intent, rejection_rule: Option<&str>) {
+        if rejection_rule != Some("binance:-5022") {
+            self.post_rejection_test.untested = self.post_rejection_test.untested.saturating_add(1);
+            return;
+        }
         let test = &mut self.post_rejection_test;
         let Some(cut_ns) = intent.decision_certificate.as_ref().map(|certificate| certificate.checked_ns) else {
             test.untested += 1;
@@ -2917,11 +2927,24 @@ impl State {
         // kept of it (per price only some sizes), which the scan and the
         // improvement value (`select::quote_surface_size`).
         let surface_inputs = self.reference_surface_inputs(inputs.clone(), model, &lattice, continuation);
-        let (surface, posts) = crate::control::select::quote_surface_size(&surface_inputs, model);
+        let rejection = crate::control::fill::post_rejection_support(&model.execution, [], None).share;
+        let bootstrap_wait = source.is_none() && rejection.lower != rejection.upper;
+        let (surface, posts) = if bootstrap_wait {
+            (0.0, 0.0)
+        } else {
+            crate::control::select::quote_surface_size(&surface_inputs, model)
+        };
         let states = count as f64;
         let fills = own_lots.max(1) as f64;
         let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|_| review.queue_continuation_work(in_flight_seconds, calendar_seconds.len(), position_limits)).unwrap_or(0.0);
+            .and_then(|removal| review.queue_continuation_work(
+                in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
+            )).unwrap_or(0.0);
+        // A reference cycle per post (`InventoryReview::reference_cycle_work`),
+        // at the largest order behind the displayed depth.
+        let cycle_work = review.reference_cycle_work(
+            &model.execution, in_flight_seconds, &calendar_seconds, own_lots, position_limits[0].max(position_limits[1]),
+        ).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
         let calendar = segments * states * states * (fills + 1.0);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
@@ -2951,7 +2974,7 @@ impl State {
         }
         if improve {
             stages.extend([
-                ("quote scan", posts * (rows + fills)),
+                ("quote scan", posts * (rows + fills + cycle_work)),
                 ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
                 ("materialization", 2.0 * states * (rows + fills)),
                 ("calendar values", calendar),
@@ -2971,7 +2994,14 @@ impl State {
         // An empty surface has nothing to enumerate and no share of time:
         // it is enumerated on the solve's own budget. Otherwise the stage's
         // work is a share of the same budget, charged back to it.
+        // The point regenerative solver cannot materialize a Post on an
+        // interval. Preserve the budget for publishing the initial Wait
+        // values and the queue continuation consumed by Live.
         let enumerated = match candidates_end.filter(|_| surface > 0.0) {
+            _ if bootstrap_wait => {
+                eprintln!("inventory reference: bootstrapping Wait; point Post cycles are unvalued on rejection support {rejection:?}");
+                Ok((Vec::new(), [false; 2]))
+            }
             Some(end) => {
                 let before = work.remaining();
                 let mut limited = ResourceLimitedWork::new(
@@ -3051,7 +3081,7 @@ impl State {
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
-                in_flight_seconds, removal, own_lots, level_lots, position_limits, &calendar_seconds, queue_end, &mut work,
+                in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
@@ -7229,6 +7259,9 @@ impl State {
                     || value
                         .clock_offset_ms
                         .is_some_and(|(lower, upper)| lower > upper)
+                    || value.request_started_ns.is_some_and(|start| {
+                        value.endpoint != "/fapi/v1/time" || start > value.receive_ns
+                    })
                     || value.rate_limits.iter().any(|(key, limit)| {
                         !(key.starts_with("x-mbx-used-weight-")
                             || key.starts_with("x-mbx-order-count-"))
@@ -8094,6 +8127,11 @@ impl State {
                 {
                     return Err("receipt cumulative quantity outside order total".into());
                 }
+                if receipt.rejection_rule.as_ref().is_some_and(|rule| {
+                    rule.is_empty() || receipt.outcome != ReceiptOutcome::Rejected
+                }) {
+                    return Err("rejection rule must accompany a rejected command".into());
+                }
                 let intent = self
                     .commands
                     .get(&receipt.command_id)
@@ -8327,7 +8365,7 @@ impl State {
                 item.receipt = Some(receipt.clone());
                 self.remove_pending_command(receipt.command_id);
                 if receipt.outcome == ReceiptOutcome::Rejected && matches!(intent.command.action, Action::Post { .. }) {
-                    self.test_post_rejection(receipt.command_id, &intent);
+                    self.test_post_rejection(receipt.command_id, &intent, receipt.rejection_rule.as_deref());
                 }
                 self.requests.budget.resolve(
                     &format!("core/{}", receipt.command_id),

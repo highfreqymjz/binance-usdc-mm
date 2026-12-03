@@ -647,8 +647,8 @@ pub struct ConfirmationLatencyPoint {
 /// at those times held to the next one; `discretization` is, per law, the
 /// largest share of attempts answered strictly between two retained times
 /// (or before the first), so sup |published − empirical| ≤ that value.
-/// A venue applies a command before its answer is received, so the law is
-/// the law of "effective by that time" this evidence gives.
+/// The retained points describe receipt times. For a confirmed command the
+/// receipt bounds when the venue applied it, but does not identify that time.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
@@ -662,6 +662,39 @@ pub struct ConfirmationLatencyLaw {
     /// sup |published − empirical CDF| of Post, Cancel, Amend and the
     /// terminated amendments.
     pub discretization: [f64; 4],
+    /// Received definitive Post answers, including rejections. A missing
+    /// timestamp contributes to unresolved mass in this projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_answers: Vec<ConfirmationLatencyPoint>,
+    /// Largest share of Post answers omitted between retained clock points.
+    #[serde(default, skip_serializing_if = "zero_latency_error")]
+    pub post_answer_discretization: f64,
+    /// Received rejected Post answers, over the same cohort as
+    /// `post_answers`. None identifies an older release without this split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_rejected_answers: Option<Vec<ConfirmationLatencyPoint>>,
+    #[serde(default, skip_serializing_if = "zero_latency_error")]
+    pub post_rejected_answer_discretization: f64,
+    /// Accepted, rejected, and abandoned without a definitive outcome,
+    /// using the same retained decision attempts as the Post receipt CDFs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_outcomes: Option<[u64; 3]>,
+    /// Rejected Post answers by rule class in the same retained cohort.
+    /// Order is GTX-crossing (-5022), other classified rule, and missing
+    /// rule. Only the first class may use the GTX/book-event structural
+    /// bound. Missing rules retain the venue-wide support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_rejection_rules: Option<[u64; 3]>,
+    /// Empirical RTT on the write driver's clock-check channel. Used as a
+    /// structural answer-clock proxy before own Post evidence exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_channel_answers: Vec<ConfirmationLatencyPoint>,
+    #[serde(default, skip_serializing_if = "zero_latency_error")]
+    pub order_channel_answer_discretization: f64,
+}
+
+fn zero_latency_error(error: &f64) -> bool {
+    *error == 0.0
 }
 
 impl ConfirmationLatencyLaw {
@@ -731,6 +764,7 @@ impl ConfirmationLatencyLaw {
     /// nodes of an integral against it.
     pub fn step_seconds(&self) -> Vec<f64> {
         let mut seconds: Vec<f64> = self.operations.iter().chain(std::iter::once(&self.amend_terminated))
+            .chain(&self.post_rejected_answers)
             .flatten().map(|point| point.seconds).filter(|seconds| seconds.is_finite()).collect();
         seconds.sort_by(f64::total_cmp);
         seconds.dedup();
@@ -747,6 +781,50 @@ impl ConfirmationLatencyLaw {
         Self::point_cdf(points, seconds)
     }
 
+    /// Lower empirical CDF of definitive Post answers, including refusals.
+    /// Before own timed data, the same-channel RTT is a structural proxy.
+    pub fn post_answered_point(&self, seconds: f64) -> Option<f64> {
+        if let Some(rejected) = &self.post_rejected_answers {
+            // Both projections only lose mass between their own retained
+            // times, so either lower empirical CDF is valid.
+            let all = Self::point_cdf(&self.post_answers, seconds)?;
+            let split = Self::point_cdf(&self.operations[0], seconds)?
+                + Self::point_cdf(rejected, seconds)?;
+            return Some(all.max(split.min(1.0)));
+        }
+        if !self.post_answers.is_empty() {
+            return Self::point_cdf(&self.post_answers, seconds);
+        }
+        if !self.operations[0].is_empty() {
+            return self.confirmed_point(CommandOperation::Post, seconds);
+        }
+        if self.order_channel_answers.is_empty() {
+            return None;
+        }
+        Self::point_cdf(&self.order_channel_answers, seconds)
+    }
+
+    /// Rejection frequency support in the retained decision cohort. Untimed
+    /// definitive outcomes count here, but abandoned commands can lie on
+    /// either side of the interval.
+    pub(super) fn post_rejection_interval(&self) -> Option<Interval> {
+        let [accepted, rejected, unresolved] = self.post_outcomes?;
+        let total = accepted.checked_add(rejected)?.checked_add(unresolved)?;
+        let rejected_or_unresolved = rejected.checked_add(unresolved)?;
+        (total > 0).then(|| Interval {
+            lower: rejected as f64 / total as f64,
+            upper: rejected_or_unresolved as f64 / total as f64,
+        })
+    }
+
+    pub(super) fn post_rejected_point(&self, seconds: f64) -> Option<f64> {
+        Self::point_cdf(self.post_rejected_answers.as_deref()?, seconds)
+    }
+
+    pub(super) fn post_rejected_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
+        Some(Self::point_cdf_over(self.post_rejected_answers.as_deref()?, reached))
+    }
+
     /// Point P(the venue terminated an amendment and answered within
     /// `seconds` of the cut) (#407 K2), zero when none was terminated.
     pub fn terminated_point(&self, seconds: f64) -> Option<f64> {
@@ -756,11 +834,23 @@ impl ConfirmationLatencyLaw {
     /// The largest number of retained points of one law: the work of a
     /// pass over a law.
     pub fn points(&self) -> usize {
-        self.operations.iter().chain(std::iter::once(&self.amend_terminated)).map(Vec::len).max().unwrap_or(0)
+        self.operations.iter().chain(std::iter::once(&self.amend_terminated))
+            .chain(&self.post_rejected_answers).map(Vec::len).max().unwrap_or(0)
     }
 
     pub fn validate(&self) -> Result<()> {
-        for points in self.operations.iter().chain(std::iter::once(&self.amend_terminated)) {
+        if self.post_outcomes.is_some() && (self.post_rejected_answers.is_none() || self.post_rejection_interval().is_none()) {
+            return Err("Post outcome cohort lacks its rejection clock or valid counts".into());
+        }
+        match (self.post_outcomes, self.post_rejection_rules) {
+            (Some([_, rejected, _]), Some([gtx, other, unclassified]))
+                if gtx.checked_add(other).and_then(|sum| sum.checked_add(unclassified)) == Some(rejected) => {}
+            (None, None) => {}
+            _ => return Err("Post rejection rule classes disagree with the outcome cohort".into()),
+        }
+        for points in self.operations.iter().chain([
+            &self.amend_terminated, &self.post_answers, &self.order_channel_answers,
+        ]).chain(&self.post_rejected_answers) {
             for point in points {
                 if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
                     return Err("confirmation latency point outside its support".into());
@@ -770,8 +860,27 @@ impl ConfirmationLatencyLaw {
                 return Err("confirmation latency law is unsorted or not monotone".into());
             }
         }
+        if let Some([accepted, rejected, unresolved]) = self.post_outcomes {
+            let total = (accepted as u128 + rejected as u128 + unresolved as u128) as f64;
+            let last = |points: &[ConfirmationLatencyPoint]| points.last().map_or(0.0, |point| point.point);
+            let accepted_receipts = last(&self.operations[0]);
+            let rejected_receipts = last(self.post_rejected_answers.as_deref().unwrap_or_default());
+            let all_receipts = last(&self.post_answers);
+            let tolerance = super::reward::branch_mass_tolerance(2);
+            if accepted_receipts > accepted as f64 / total + tolerance
+                || rejected_receipts > rejected as f64 / total + tolerance
+                || (all_receipts - accepted_receipts - rejected_receipts).abs() > tolerance
+            {
+                return Err("Post receipt clocks disagree with the outcome cohort".into());
+            }
+        }
         if self.discretization.iter().any(|error| !(0.0..=1.0).contains(error)) {
             return Err("confirmation latency discretization outside the unit interval".into());
+        }
+        if [self.post_answer_discretization, self.post_rejected_answer_discretization, self.order_channel_answer_discretization]
+            .iter().any(|error| !(0.0..=1.0).contains(error))
+        {
+            return Err("Post answer discretization outside the unit interval".into());
         }
         Ok(())
     }

@@ -813,6 +813,7 @@ pub(super) struct ExecutionInputs {
     /// (`QueueRemovalCalibration`).
     queue_removal: (u64, u64, u64, u64, u64),
     confirmations: [u64; 3],
+    order_channel_samples: u64,
 }
 
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
@@ -831,6 +832,8 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
 /// times as the law's published discretization.
 fn confirmation_latency_law(
     samples: &[VecDeque<(Option<f64>, bool)>; 3],
+    post_answers: &VecDeque<(Option<f64>, Option<bool>, Option<String>)>,
+    order_channel_samples: &VecDeque<f64>,
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
     let cdf_points = |answered: &mut Vec<f64>, total: usize| -> (Vec<ConfirmationLatencyPoint>, f64) {
@@ -867,11 +870,48 @@ fn confirmation_latency_law(
     };
     let timed = |seconds: &Option<f64>| seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
     let mut law = ConfirmationLatencyLaw::default();
+    let mut answered: Vec<f64> = post_answers.iter().filter(|(_, rejected, _)| rejected.is_some())
+        .filter_map(|(seconds, _, _)| timed(seconds)).collect();
+    (law.post_answers, law.post_answer_discretization) = cdf_points(&mut answered, post_answers.len());
+    if !post_answers.is_empty() {
+        let mut outcomes = [0; 3];
+        let mut rejection_rules = [0; 3];
+        for (_, rejected, rule) in post_answers {
+            outcomes[match rejected {
+                Some(false) => 0,
+                Some(true) => 1,
+                None => 2,
+            }] += 1;
+            if *rejected == Some(true) {
+                rejection_rules[match rule.as_deref() {
+                    Some("binance:-5022") => 0,
+                    Some(_) => 1,
+                    None => 2,
+                }] += 1;
+            }
+        }
+        law.post_outcomes = Some(outcomes);
+        law.post_rejection_rules = Some(rejection_rules);
+        let mut accepted: Vec<f64> = post_answers.iter().filter(|(_, rejected, _)| *rejected == Some(false))
+            .filter_map(|(seconds, _, _)| timed(seconds)).collect();
+        (law.operations[0], law.discretization[0]) = cdf_points(&mut accepted, post_answers.len());
+        let mut rejected: Vec<f64> = post_answers.iter().filter(|(_, rejected, _)| *rejected == Some(true))
+            .filter_map(|(seconds, _, _)| timed(seconds)).collect();
+        let (points, error) = cdf_points(&mut rejected, post_answers.len());
+        law.post_rejected_answers = Some(points);
+        law.post_rejected_answer_discretization = error;
+    }
+    if post_answers.is_empty() && samples[0].is_empty() {
+        let mut samples: Vec<_> = order_channel_samples.iter().copied().collect();
+        (law.order_channel_answers, law.order_channel_answer_discretization) =
+            cdf_points(&mut samples, order_channel_samples.len());
+    }
     let amends = &samples[2];
     let mut terminated: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
         .filter_map(|(seconds, _)| timed(seconds)).collect();
     (law.amend_terminated, law.discretization[3]) = cdf_points(&mut terminated, amends.len());
-    for (operation, observations) in samples.iter().enumerate() {
+    let first_operation = usize::from(!post_answers.is_empty());
+    for (operation, observations) in samples.iter().enumerate().skip(first_operation) {
         let mut confirmed: Vec<f64> = observations.iter().filter(|(_, terminated)| !*terminated)
             .filter_map(|(seconds, _)| timed(seconds)).collect();
         (law.operations[operation], law.discretization[operation]) = cdf_points(&mut confirmed, observations.len());
@@ -941,6 +981,13 @@ struct ExecutionStatistics {
     /// were kept hold None for a termination: it counts as unanswered.
     #[serde(default)]
     decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    // None for an abandoned command with no definitive outcome.
+    decision_post_answers: VecDeque<(Option<f64>, Option<bool>, Option<String>)>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    order_channel_round_trips: VecDeque<f64>,
+    #[serde(skip)]
+    order_channel_samples: u64,
     /// Samples ever added to `decision_confirmations` in this run, per
     /// operation. The window slides at its capacity, so its length does not
     /// identify its content; this count does (`law_inputs`).
@@ -1314,6 +1361,12 @@ impl ExecutionStatistics {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
+            "order_channel_round_trip" => {
+                if let Some(elapsed_ns) = record["elapsed_ns"].as_u64() {
+                    retain_execution_sample(&mut self.order_channel_round_trips, elapsed_ns as f64 / 1e9);
+                    self.order_channel_samples = self.order_channel_samples.saturating_add(1);
+                }
+            }
             "command" | "command_effect_time" => {
                 let status = record["status"].as_str().unwrap_or("");
                 let timing_revision = kind == "command_effect_time";
@@ -1365,9 +1418,24 @@ impl ExecutionStatistics {
                     {
                         let terminated = status == "Confirmed"
                             && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                        let seconds = (status == "Confirmed").then(|| record["confirmation_receive_ns"].as_u64()
+                        let answer_seconds = (status != "Abandoned").then(|| record["confirmation_receive_ns"].as_u64()
                             .and_then(|received| received.checked_sub(decided))
                             .map(|elapsed| elapsed as f64 / 1e9)).flatten();
+                        if operation == 0 {
+                            if self.decision_post_answers.len() >= MAX_FILL_OUTCOMES {
+                                self.decision_post_answers.pop_front();
+                            }
+                            let rejected = match status {
+                                "Confirmed" => Some(false),
+                                "Rejected" => Some(true),
+                                _ => None,
+                            };
+                            let rejection_rule = (rejected == Some(true))
+                                .then(|| record["receipt"]["rejection_rule"].as_str().map(str::to_owned))
+                                .flatten();
+                            self.decision_post_answers.push_back((answer_seconds, rejected, rejection_rule));
+                        }
+                        let seconds = answer_seconds.filter(|_| status == "Confirmed");
                         let samples = &mut self.decision_confirmations[operation];
                         while samples.len() >= MAX_FILL_OUTCOMES {
                             samples.pop_front();
@@ -1516,6 +1584,7 @@ impl ExecutionStatistics {
                 self.queue_removal.odds_score.to_bits(), self.queue_removal.odds_information.to_bits(),
             ),
             confirmations: self.decision_confirmation_samples,
+            order_channel_samples: self.order_channel_samples,
         }
     }
 
@@ -1565,7 +1634,9 @@ impl ExecutionStatistics {
         }
         Ok(ExecutionLaw {
             queue_removal,
-            confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
+            confirmation_latency: Some(confirmation_latency_law(
+                &self.decision_confirmations, &self.decision_post_answers, &self.order_channel_round_trips,
+            )?),
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
