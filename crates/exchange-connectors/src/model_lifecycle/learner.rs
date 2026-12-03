@@ -3973,12 +3973,24 @@ impl ControlSolver {
                 // after it (#407 K4/K6).
                 let excluded = funding.as_ref().ok().zip(funding_point.as_ref())
                     .and_then(|(scope, point)| FundingForecastCalibration::excluded_settlement(state, scope, point));
-                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                let solver = mm_core::control::snapshot::ContinuationSolverSettings::for_review(
+                    authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
+                        .map_err(|_| "control publication exceeds address space")?,
+                )?;
+                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
+                    // The disposal law's work, on the solve's own budget
+                    // and deadline (the operating end, halved as for the
+                    // reference solve).
+                    let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
+                        solver.maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
+                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, scope.operating_end_ns),
+                    )?;
                     exit_value::rows(
                         state, m, &through, scope, mark_variance_point,
                         official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
-                        &current.exit_depth, excluded.as_ref(),
-                    ));
+                        &current.exit_depth, excluded.as_ref(), &mut work,
+                    )
+                });
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;
                     order_value::structural_evidence(state, m, &through, funding, rows, authorization, mark_variation)
@@ -3988,10 +4000,7 @@ impl ControlSolver {
                     terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
                     orders,
                     funding,
-                    solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review(
-                        authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
-                            .map_err(|_| "control publication exceeds address space")?,
-                    )?,
+                    solver,
                 };
                 state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,

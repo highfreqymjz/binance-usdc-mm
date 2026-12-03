@@ -22,6 +22,7 @@ pub(super) fn rows(
     price_response: Option<&mm_core::joint::response::PriceResponse>,
     depth: &ExitDepthLaw,
     excluded: Option<&ExcludedSettlement>,
+    work: &mut dyn mm_core::control::inventory::SolverWork,
 ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
     let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
     let opening_mark = state.official_mark_support_money_per_lot(model)?;
@@ -84,7 +85,7 @@ pub(super) fn rows(
             after_seconds: seconds(settlement.following_ns.map_or(cutoff, |following| cutoff.min(following.saturating_sub(1)))),
         }),
     };
-    let disposal = DisposalLaw::at_cut(state, depth, mark_variance_point, &horizon)?;
+    let disposal = DisposalLaw::at_cut(state, depth, mark_variance_point, &horizon, work)?;
     let mut bounded = 0u64;
     let count = usize::try_from(lattice.end().abs_diff(*lattice.start()))
         .map_err(|_| "exit lattice exceeds address space")?.saturating_add(2);
@@ -173,6 +174,58 @@ pub(super) fn rows(
         },
         rows,
     ))
+}
+
+/// The lower-triangular Toeplitz operator of one draw on the remaining lots
+/// m = 1..=K: the polynomial p(x) = Σ_{d<K} P(D = d) x^d, products
+/// truncated at degree K (a remainder never grows).
+struct DrawOperator<'a> {
+    mass: &'a [f64],
+}
+
+impl DrawOperator<'_> {
+    fn new(mass: &[f64]) -> DrawOperator<'_> {
+        DrawOperator { mass }
+    }
+
+    /// a·b truncated at degree K.
+    fn product(a: &[f64], b: &[f64], work: &mut dyn mm_core::control::inventory::SolverWork) -> Result<Vec<f64>> {
+        let k = a.len();
+        work.charge(k.saturating_mul(k + 1) / 2)?;
+        let mut out = vec![0.0; k];
+        for (i, &x) in a.iter().enumerate() {
+            if x == 0.0 { continue; }
+            for (o, &y) in out[i..].iter_mut().zip(b) {
+                *o += x * y;
+            }
+        }
+        Ok(out)
+    }
+
+    /// (p^n, Σ_{i<n} p^i) by binary doubling:
+    /// (p^{a+b}, S_{a+b}) = (p^a p^b, S_a + p^a S_b).
+    fn power_and_sum(&self, n: u64, work: &mut dyn mm_core::control::inventory::SolverWork) -> Result<(Vec<f64>, Vec<f64>)> {
+        let k = self.mass.len();
+        let mut one = vec![0.0; k];
+        if let Some(first) = one.first_mut() { *first = 1.0; }
+        let (mut power, mut sum) = (one.clone(), vec![0.0; k]);
+        let (mut base_power, mut base_sum) = (self.mass.to_vec(), one);
+        let mut rest = n;
+        while rest > 0 {
+            if rest & 1 == 1 {
+                let shifted = Self::product(&power, &base_sum, work)?;
+                sum.iter_mut().zip(&shifted).for_each(|(s, x)| *s += x);
+                power = Self::product(&power, &base_power, work)?;
+            }
+            rest >>= 1;
+            if rest > 0 {
+                let shifted = Self::product(&base_power, &base_sum, work)?;
+                base_sum.iter_mut().zip(&shifted).for_each(|(s, x)| *s += x);
+                base_power = Self::product(&base_power, &base_power, work)?;
+            }
+        }
+        Ok((power, sum))
+    }
 }
 
 /// The next regular settlement the continuation does not value, as a
@@ -685,9 +738,18 @@ impl ExitDepthLaw {
 /// relative to marking the lots at the closing Mark. The value at the
 /// operating end is V_{n_W}(m): the first wait τ, then the draws; whatever
 /// is still held at W meets the bound, with its probability
-/// U_r(m) = Σ_{d<m} P_d U_{r−1}(m − d), U_0 = 1. The recursion stops early
-/// once max_m U_r(m) is below binary64 precision: the draws left cannot
-/// change the value at that precision.
+/// U_r(m) = Σ_{d<m} P_d U_{r−1}(m − d), U_0 = 1.
+///
+/// Computation. State 0 has value 0, so on m = 1..=K the draw is the
+/// lower-triangular Toeplitz operator (A V)(m) = Σ_{j≤m} P_{m−j} V(j): A is
+/// the polynomial p(x) = Σ_{d<K} P_d x^d truncated at degree K, and its
+/// powers are the truncated powers of p. With s(m) the step reward,
+///   V_n = Σ_{i<n} A^i s + A^n V_0,   U_n = A^n 1,
+/// and (p^n, Σ_{i<n} p^i) follow by binary doubling (`DrawOperator`):
+/// O(K² log n) operations instead of O(n K²). At K = 345 and W = 8 h,
+/// τ = 10 ms (n ≈ 2.9·10⁶, 22 doublings) that is about 22 × 4 truncated
+/// products of K²/2 ≈ 6·10⁴ multiply-adds, ≈ 5·10⁶ per side, plus O(K²)
+/// to apply them; all charged to the solve's work budget.
 pub(super) struct DisposalLaw {
     /// Money of one lot moving one tick.
     tick_money: f64,
@@ -720,7 +782,10 @@ struct SideLaw {
 }
 
 impl DisposalLaw {
-    fn at_cut(state: &State, law: &ExitDepthLaw, variance: Option<f64>, horizon: &DisposalHorizon) -> Result<Self> {
+    fn at_cut(
+        state: &State, law: &ExitDepthLaw, variance: Option<f64>, horizon: &DisposalHorizon,
+        work: &mut dyn mm_core::control::inventory::SolverWork,
+    ) -> Result<Self> {
         let contract = &state.config.contract;
         let units = contract.units();
         let scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -779,7 +844,10 @@ impl DisposalLaw {
                 }
                 let sign = if index == 0 { 1.0 } else { -1.0 };
                 let tau = (side.changes > 0.0).then(|| total / side.changes);
-                let remainder = match (tau, variance, boundary_ticks[index]) {
+                // A side whose recursion the solve budget cannot afford has
+                // no remainder law: only its rows with partial mass are
+                // Unknown, not the whole table.
+                let remainder = (|| -> Result<Option<Vec<[f64; 4]>>> { Ok(match (tau, variance, boundary_ticks[index]) {
                     (Some(tau), Some(v), Some(worst)) if tau > 0.0 => {
                         let (window, funding) = match &horizon.crossing {
                             Some(crossing) if horizon.free_seconds < crossing.after_seconds
@@ -793,35 +861,41 @@ impl DisposalLaw {
                         let hold = |m: usize, t: f64| [u * u * (m * m) as f64 * v * t, margin[m] * t];
                         let draws = (window / tau).floor();
                         let rest = (window - draws * tau).max(0.0);
-                        let mut values: Vec<[f64; 4]> = (0..=tracked).map(|m| {
-                            if m == 0 { return [0.0; 4]; }
+                        // Per m = 1..=K (index m − 1): the reward of one step
+                        // (hold for τ, then the draw's sweep) and the terminal
+                        // value at W (hold the rest, then the bound).
+                        let mut step = vec![[0.0; 3]; tracked];
+                        let mut terminal = vec![[0.0; 3]; tracked];
+                        let mut partial = 0.0;
+                        work.charge(tracked.saturating_mul(4))?;
+                        for m in 1..=tracked {
+                            if m > 1 {
+                                partial += sweep((m - 1) as f64, mass[m - 1], partial_cost[m - 1]);
+                            }
+                            let covered = 1.0 - mass[..m].iter().sum::<f64>();
+                            let [risk, capital] = hold(m, tau);
+                            step[m - 1] = [sweep(m as f64, covered, covered_cost[m]) + partial, risk, capital];
                             let [risk, capital] = hold(m, rest);
                             let notional = m as f64 * (mid_money - sign * u * worst);
-                            [sign * m as f64 * basis_money - u * m as f64 * worst - taker_rate * notional, risk, capital, 1.0]
-                        }).collect();
-                        let mut left = 0.0;
-                        while left < draws && values.iter().map(|value| value[3]).fold(0.0, f64::max) > f64::EPSILON {
-                            let mut next = vec![[0.0; 4]; tracked + 1];
-                            for m in 1..=tracked {
-                                let [risk, capital] = hold(m, tau);
-                                let covered = 1.0 - mass[..m].iter().sum::<f64>();
-                                let mut value = [
-                                    sweep(m as f64, covered, covered_cost[m]) + mass[0] * values[m][0],
-                                    risk + mass[0] * values[m][1],
-                                    capital + mass[0] * values[m][2],
-                                    mass[0] * values[m][3],
-                                ];
-                                for d in 1..m {
-                                    let after = values[m - d];
-                                    value[0] += sweep(d as f64, mass[d], partial_cost[d]) + mass[d] * after[0];
-                                    value[1] += mass[d] * after[1];
-                                    value[2] += mass[d] * after[2];
-                                    value[3] += mass[d] * after[3];
+                            terminal[m - 1] = [sign * m as f64 * basis_money - u * m as f64 * worst - taker_rate * notional, risk, capital];
+                        }
+                        // V_n = S_n·step + A^n·terminal, U_n = A^n·1 with A the
+                        // lower-triangular Toeplitz operator of p(x) = Σ_{d<K} P_d x^d
+                        // (`DrawOperator`), n = ⌊W/τ⌋ draws.
+                        let draws = if draws >= u64::MAX as f64 { u64::MAX } else { draws as u64 };
+                        let (power, sum) = DrawOperator::new(&mass[..tracked]).power_and_sum(draws, work)?;
+                        work.charge(tracked.saturating_mul(tracked).saturating_mul(4))?;
+                        let mut values = vec![[0.0; 4]; tracked + 1];
+                        for m in 1..=tracked {
+                            let mut value = [0.0; 4];
+                            for j in 1..=m {
+                                let (s, a) = (sum[m - j], power[m - j]);
+                                for c in 0..3 {
+                                    value[c] += s * step[j - 1][c] + a * terminal[j - 1][c];
                                 }
-                                next[m] = value;
+                                value[3] += a;
                             }
-                            values = next;
-                            left += 1.0;
+                            values[m] = value;
                         }
                         for (m, value) in values.iter_mut().enumerate() {
                             value[0] += sign * m as f64 * funding;
@@ -829,7 +903,10 @@ impl DisposalLaw {
                         Some(values)
                     }
                     _ => None,
-                };
+                }) })().unwrap_or_else(|reason| {
+                    eprintln!("terminal disposal: no remainder law for side {index} within the solve budget: {reason}");
+                    None
+                });
                 *slot = Some(SideLaw { seconds: effective.seconds, total, covered_cost, partial_cost, valid: effective.valid, remainder });
             }
         }
