@@ -4564,9 +4564,13 @@ impl State {
                     }
                     match &command.action {
                         Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
+                            // A Cancel is also admitted as the protection of
+                            // an order whose queue has no law at this cut.
+                            let protective = matches!(command.action, Action::Cancel { .. })
+                                && record.decision.protective_cancel_matches(chosen);
                             if working_transition_cut.is_none()
                                 || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
-                                || !record.decision.economic_admission_matches(chosen)
+                                || !(record.decision.economic_admission_matches(chosen) || protective)
                             {
                                 return Err("economic command lacks a positive live advantage estimate".into());
                             }

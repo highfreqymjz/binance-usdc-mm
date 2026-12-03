@@ -414,36 +414,43 @@ pub(in crate::model_lifecycle) struct Learning {
 /// Conditional marks of the public aggregate trades, by aggressor, from the
 /// observed stream (final design §5 K1: the d and G of the response).
 ///
-/// Price mark (final design §5: a trade and the quote change it causes are
-/// one event node, never two). The trade and quote streams arrive in no
-/// common order, but both carry the exchange transaction time. The change
-/// attributed to trade n at exchange time T_n is the BBO-mid change inside
-/// its own millisecond,
-///   J_n = mid(last bookTicker with T ≤ T_n) − mid(last bookTicker with T < T_n),
-/// half ticks kept exact. It is formed once the quote stream has passed T_n
-/// (a bookTicker with T > T_n has arrived), so a quote that reaches us
-/// before or after the trade is attributed the same way. Mid changes at
-/// other exchange times belong to no trade: they are the touch shifts of the
-/// execution statistics, which leave out the changes at a trade's
-/// millisecond, so no change is counted on both. Two trades in one
-/// millisecond share one quote change that cannot be split: neither gets a
-/// J. A trade or quote without its exchange time ends the run.
-/// d = E[J | aggressor] is the sample mean. The mid is that of the
-/// bookTicker stream, own quotes included.
+/// Event node (final design §5: a trade and the quote change it causes are
+/// one event, never two). The trade and quote streams arrive in no common
+/// order, but both carry the exchange transaction time. The node of trade n
+/// is every trade of its aggressor in its exchange millisecond T_n (a sweep
+/// prints several); its quote outcome is the bookTicker change inside that
+/// millisecond, from the last quote with T < T_n to the last with T ≤ T_n.
+/// It is formed once the quote stream has passed T_n, so a quote that
+/// reaches us before or after the trades is attributed the same way.
+/// - Price mark: the node's mid change is attributed once, to its last
+///   trade; its other trades carry zero (a structural assumption: the
+///   quotes do not order the trades of a node). The J of a run sum to the
+///   mid changes at trade milliseconds, each counted once.
+/// - Touch outcome: every trade of the node shares whether the best bid or
+///   ask changed in its millisecond. That change is a transition of the
+///   node, not a touch shift: the execution statistics leave those
+///   milliseconds out of their touch-shift counts, and the kernel takes it
+///   from these frequencies (`QuantityImpact::touch_change`).
+/// A millisecond with trades of both aggressors has one quote change that
+/// cannot be split between them, and so has one with a trade lacking its
+/// ordinary quantity: none of its trades gets a mark or an outcome (each
+/// with nq still counts as service). A trade or quote without its exchange
+/// time ends the run. The mid is that of the bookTicker stream.
+/// d = E[J | aggressor] is the sample mean over attributed trades.
 ///
 /// Memory mark. g_n = q/(q + mark_scale) of the installed law's channel,
 /// the strength with which trade n excites the Hawkes memory; ḡ is its
 /// sample mean over the same events, the conditional expected memory jump
 /// per event (in units of β).
 ///
-/// Quantity. Both marks are kept by the class key of the trade
-/// (`mm_core::joint::response::ClassKey`: its ordinary quantity nq under
-/// the installed law's mark categories, with a category of nq = 0), so the
-/// published law is the joint one of the service quantity, price mark and
-/// memory mark: the frequency of each category, E[nq | aggressor, category],
-/// E[J | aggressor, category] and E[g | aggressor, category]. A trade
-/// without nq, or with a quantity outside every category, has no class and
-/// contributes nothing.
+/// Quantity. Every trade with an ordinary quantity nq counts toward the
+/// frequency of its class (`mm_core::joint::response::ClassKey`: nq under the
+/// installed law's mark categories, with a category of nq = 0), whether or
+/// not its node is attributed: the class frequencies are the service
+/// quantity law, unselected. The marks and the touch outcome are kept by
+/// the same class, so the published law is the joint one of the service
+/// quantity, the price and memory marks and the touch transition. A trade
+/// without nq, or with a quantity outside every category, has no class.
 ///
 /// Prospective error. Before a J joins its category's sums it is compared
 /// with the category's mean so far (the forecast the law would have made of
@@ -461,20 +468,20 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// restart starts a new covered run.
     #[serde(skip)]
     open: std::collections::VecDeque<OpenTrade>,
-    /// (exchange ms, bid + ask in ticks) of the bookTicker mid at each
-    /// millisecond it changed in, back to one entry before the oldest open
-    /// trade.
+    /// (exchange ms, bid, ask) of the bookTicker at each millisecond it
+    /// changed in, back to one entry before the oldest open trade.
     #[serde(skip)]
-    mids: std::collections::VecDeque<(u64, i64)>,
+    quotes: std::collections::VecDeque<(u64, i64, i64)>,
     #[serde(skip)]
     quote_ms: Option<u64>,
     #[serde(skip)]
     trade_ms: Option<u64>,
     market_basis_sha256: Option<String>,
-    /// [aggressor sell, aggressor buy][mark category] =
-    /// (n, Σ g, Σ J, Σ J², m, Σ e, Σ e², Σ nq lots), J and e in ticks;
-    /// categories are `ClassKey`'s: nq = 0, the law's bins in order, its tail.
-    sums: [Vec<[f64; 8]>; 2],
+    /// [aggressor sell, aggressor buy][class category] = (n, Σ g, Σ nq lots,
+    /// n_J, Σ J, Σ J², m, Σ e, Σ e², n_touch, n_changed, n_shared), J and e in
+    /// ticks; categories are `ClassKey`'s: nq = 0, the law's bins in order,
+    /// its tail.
+    sums: [Vec<[f64; 12]>; 2],
 }
 
 /// The start of one covered interval between two consecutive Official Mark
@@ -497,44 +504,47 @@ struct ResponseAnchor {
 #[derive(Clone, Copy)]
 struct OpenTrade {
     side: usize,
-    /// Class category of the ordinary quantity; None without one.
+    /// Class category of the ordinary quantity; None for a trade without
+    /// one, which leaves its node without a mark or outcome.
     category: Option<usize>,
-    /// The ordinary quantity, lots.
-    lots: f64,
-    strength: f64,
     /// Exchange transaction time of the trade, ms.
     ms: u64,
-    /// Another trade shares its millisecond.
-    shared: bool,
 }
 
 impl TradeImpacts {
     fn interrupt(&mut self) {
         self.open.clear();
-        self.mids.clear();
+        self.quotes.clear();
         self.quote_ms = None;
         self.trade_ms = None;
     }
 
+    fn sum(&mut self, side: usize, category: usize) -> &mut [f64; 12] {
+        let sums = &mut self.sums[side];
+        if sums.len() <= category {
+            sums.resize(category + 1, [0.0; 12]);
+        }
+        &mut sums[category]
+    }
+
     /// One committed bookTicker at exchange time `ms`.
-    fn observe_quote(&mut self, state: &State, ticker: &mm_core::facts::Ticker, ms: Option<u64>) {
-        let tick = state.config.contract.units().tick;
-        let doubled = ticker.bid.checked_add(ticker.ask).filter(|_| tick > 0).map(|sum| sum / tick);
-        let (Some(ms), Some(doubled)) = (ms.filter(|ms| self.quote_ms.is_none_or(|last| *ms >= last)), doubled) else {
+    fn observe_quote(&mut self, ticker: &mm_core::facts::Ticker, ms: Option<u64>, tick: i64) {
+        let Some(ms) = ms.filter(|ms| tick > 0 && self.quote_ms.is_none_or(|last| *ms >= last)) else {
             self.interrupt();
             return;
         };
+        let (bid, ask) = (ticker.bid / tick, ticker.ask / tick);
         self.quote_ms = Some(ms);
-        match self.mids.back_mut() {
-            Some(last) if last.0 == ms => last.1 = doubled,
-            Some(last) if last.1 == doubled => {}
-            _ => self.mids.push_back((ms, doubled)),
+        match self.quotes.back_mut() {
+            Some(last) if last.0 == ms => (last.1, last.2) = (bid, ask),
+            Some(last) if (last.1, last.2) == (bid, ask) => {}
+            _ => self.quotes.push_back((ms, bid, ask)),
         }
         self.settle();
     }
 
     fn observe_trade(&mut self, state: &State, trade: &mm_core::facts::PublicTrade, ms: Option<u64>) {
-        let observed = (|| -> Result<(String, OpenTrade)> {
+        let observed = (|| -> Result<(String, (OpenTrade, f64, f64))> {
             let model = state.model.as_ref().filter(|_| state.model_fault.is_none() && state.model_unavailable.is_none())
                 .ok_or("no installed model")?;
             let law = &model.market;
@@ -543,70 +553,72 @@ impl TradeImpacts {
             let channel = law.channel_for_aggressor(trade.side)?;
             // The memory is excited by the trade's total quantity
             // (`MarketState::observe_trade`); the class is keyed separately.
-            let keyed = mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?;
             let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
+            let keyed = mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?;
             let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(
                 &law.parameters.channels[channel].marks, lots,
             ));
-            Ok((model.market_basis_sha256()?, OpenTrade {
-                side: usize::from(trade.side > 0), category, lots: keyed.unwrap_or(0) as f64, strength, ms, shared: false,
-            }))
+            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, ms },
+                keyed.unwrap_or(0) as f64, strength)))
         })();
-        let Ok((basis, mut current)) = observed else {
+        let Ok((basis, (current, lots, strength))) = observed else {
             self.interrupt();
             return;
         };
         if self.market_basis_sha256.as_ref() != Some(&basis) {
             *self = Self { market_basis_sha256: Some(basis), ..Self::default() };
         }
-        // Trades of one millisecond share its quote change.
-        if self.trade_ms == Some(current.ms) {
-            current.shared = true;
-            if let Some(previous) = self.open.back_mut().filter(|previous| previous.ms == current.ms) {
-                previous.shared = true;
-            }
+        // The service quantity law counts every trade with nq at once.
+        if let Some(category) = current.category {
+            let sum = self.sum(current.side, category);
+            sum[0] += 1.0;
+            sum[1] += strength;
+            sum[2] += lots;
         }
         self.trade_ms = Some(current.ms);
         self.open.push_back(current);
         self.settle();
     }
 
-    /// Attribute its millisecond's mid change to every open trade the quote
-    /// stream has passed, and drop the quotes no later trade can need.
+    /// Attribute each node the quote stream has passed, and drop the quotes
+    /// no later node can need.
     fn settle(&mut self) {
-        while let Some(trade) = self.open.front().copied().filter(|trade| self.quote_ms.is_some_and(|quote| quote > trade.ms)) {
-            self.open.pop_front();
-            let before = self.mids.iter().rev().find(|mid| mid.0 < trade.ms).map(|mid| mid.1);
-            let at = self.mids.iter().rev().find(|mid| mid.0 <= trade.ms).map(|mid| mid.1);
-            if let (Some(before), Some(at), Some(category), false) = (before, at, trade.category, trade.shared) {
-                self.add(trade, category, (at - before) as f64 / 2.0);
+        while let Some(ms) = self.open.front().map(|trade| trade.ms).filter(|ms| self.quote_ms.is_some_and(|quote| quote > *ms)) {
+            let count = self.open.iter().take_while(|trade| trade.ms == ms).count();
+            let node: Vec<OpenTrade> = self.open.drain(..count).collect();
+            let before = self.quotes.iter().rev().find(|quote| quote.0 < ms).copied();
+            let at = self.quotes.iter().rev().find(|quote| quote.0 <= ms).copied();
+            // One aggressor, and every trade classed: otherwise the node's
+            // quote change has no identifiable owner.
+            let attributable = node.iter().all(|trade| trade.side == node[0].side && trade.category.is_some());
+            let (Some(before), Some(at), true) = (before, at, attributable) else { continue };
+            let jump = ((at.1 + at.2) - (before.1 + before.2)) as f64 / 2.0;
+            let changed = (at.1, at.2) != (before.1, before.2);
+            let shared = node.len() > 1;
+            for (index, trade) in node.iter().enumerate() {
+                let jump = if index + 1 == node.len() { jump } else { 0.0 };
+                let Some(category) = trade.category else { continue };
+                let sum = self.sum(trade.side, category);
+                // Score the forecast this J had before it enters the mean.
+                let scored = if sum[3] >= 1.0 {
+                    let error = jump - sum[4] / sum[3];
+                    [sum[6] + 1.0, sum[7] + error, sum[8] + error * error]
+                } else {
+                    [sum[6], sum[7], sum[8]]
+                };
+                let next = [sum[0], sum[1], sum[2], sum[3] + 1.0, sum[4] + jump, sum[5] + jump * jump,
+                    scored[0], scored[1], scored[2], sum[9] + 1.0, sum[10] + f64::from(u8::from(changed)),
+                    sum[11] + f64::from(u8::from(shared))];
+                if next.iter().all(|value| value.is_finite()) {
+                    *sum = next;
+                }
             }
         }
         // The trade stream is ordered in exchange time: no later trade is
         // earlier than the oldest open one, or than the last one seen.
         let needed = self.open.front().map(|trade| trade.ms).or(self.trade_ms);
-        while self.mids.len() > 1 && needed.is_none_or(|needed| self.mids[1].0 < needed) {
-            self.mids.pop_front();
-        }
-    }
-
-    fn add(&mut self, trade: OpenTrade, category: usize, jump: f64) {
-        let sums = &mut self.sums[trade.side];
-        if sums.len() <= category {
-            sums.resize(category + 1, [0.0; 8]);
-        }
-        let sum = &mut sums[category];
-        // Score the forecast this J had before it enters the mean.
-        let scored = if sum[0] >= 1.0 {
-            let error = jump - sum[2] / sum[0];
-            [sum[4] + 1.0, sum[5] + error, sum[6] + error * error]
-        } else {
-            [sum[4], sum[5], sum[6]]
-        };
-        let next = [sum[0] + 1.0, sum[1] + trade.strength, sum[2] + jump, sum[3] + jump * jump,
-            scored[0], scored[1], scored[2], sum[7] + trade.lots];
-        if next.iter().all(|value| value.is_finite()) {
-            *sum = next;
+        while self.quotes.len() > 1 && needed.is_none_or(|needed| self.quotes[1].0 < needed) {
+            self.quotes.pop_front();
         }
     }
 
@@ -614,42 +626,48 @@ impl TradeImpacts {
         self.sums.iter().flatten().flatten().all(|value| value.is_finite())
     }
 
-    /// The sample means of one aggressor side over all its keyed events and
-    /// by class of `marks`; None without an event. A category without an
-    /// observed event is no class: nothing joins a neighbouring one.
+    /// The marks of one aggressor side over all its classed trades and by
+    /// class of `marks`; None without a trade. A category without trades is
+    /// no class; a class without an attributed mark or touch outcome makes
+    /// the whole side Unknown: nothing joins a neighbouring category.
     fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw)
         -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
     {
         let sums = &self.sums[side];
-        let mut total = [0.0; 8];
-        let mut classes: Vec<(i64, [f64; 8])> = Vec::new();
-        for (lower, index) in mm_core::joint::response::ClassKey::categories(marks) {
-            let sum = sums.get(index).copied().unwrap_or([0.0; 8]);
+        let mut total = [0.0; 12];
+        let mut classes = Vec::new();
+        for (lower_lots, index) in mm_core::joint::response::ClassKey::categories(marks) {
+            let sum = sums.get(index).copied().unwrap_or([0.0; 12]);
+            if sum[0] < 1.0 {
+                continue;
+            }
+            if sum[3] < 1.0 || sum[9] < 1.0 {
+                return None;
+            }
             for (total, value) in total.iter_mut().zip(sum) {
                 *total += value;
             }
-            if sum[0] >= 1.0 {
-                classes.push((lower, sum));
-            }
+            let [n, strength, lots, jumps, jump, squared, scored, error, error_squared, touched, changed, _] = sum;
+            classes.push(mm_core::joint::response::QuantityImpact {
+                lower_lots, events: n as u64, mean_lots: lots / n, excitation_strength: strength / n,
+                jump_events: jumps as u64, jump_ticks: jump / jumps, jump_ticks_squared: squared / jumps,
+                touch_events: touched as u64, touch_changed_events: changed as u64,
+                forecast_events: scored as u64,
+                forecast_error_ticks: if scored > 0.0 { error / scored } else { 0.0 },
+                forecast_error_ticks_squared: if scored > 0.0 { error_squared / scored } else { 0.0 },
+            });
         }
-        let [n, strength, jump, squared, ..] = total;
-        (n >= 1.0 && !classes.is_empty()).then(|| (
+        let [n, strength, _, jumps, jump, squared, .., shared] = total;
+        (n >= 1.0 && jumps >= 1.0).then(|| (
             mm_core::joint::response::EventImpact {
                 events: n as u64,
                 excitation_strength: strength / n,
-                jump_ticks: jump / n,
-                jump_ticks_squared: squared / n,
+                jump_events: jumps as u64,
+                jump_ticks: jump / jumps,
+                jump_ticks_squared: squared / jumps,
+                shared_node_events: shared as u64,
             },
-            classes.into_iter().map(|(lower_lots, [n, strength, jump, squared, scored, error, error_squared, lots])| {
-                mm_core::joint::response::QuantityImpact {
-                    lower_lots, events: n as u64, mean_lots: lots / n,
-                    excitation_strength: strength / n, jump_ticks: jump / n,
-                    jump_ticks_squared: squared / n,
-                    forecast_events: scored as u64,
-                    forecast_error_ticks: if scored > 0.0 { error / scored } else { 0.0 },
-                    forecast_error_ticks_squared: if scored > 0.0 { error_squared / scored } else { 0.0 },
-                }
-            }).collect(),
+            classes,
         ))
     }
 
@@ -839,7 +857,9 @@ impl Learning {
         for fact in &batch.frame.facts {
             match fact {
                 mm_core::input::Fact::PublicTrade(trade) => self.trade_impacts.observe_trade(batch.applied_state, trade, ms),
-                mm_core::input::Fact::Ticker(ticker) => self.trade_impacts.observe_quote(batch.applied_state, ticker, ms),
+                mm_core::input::Fact::Ticker(ticker) => self.trade_impacts.observe_quote(
+                    ticker, ms, batch.applied_state.config.contract.units().tick,
+                ),
                 _ => {}
             }
         }

@@ -146,7 +146,9 @@ impl RestingState {
                 .ok_or("merged resting states differ in their orders")?;
             order.ahead_lots = order.ahead_lots.hull(peer.ahead_lots);
             // A merged state keeps a queue law only where both agree on it.
-            order.ahead_point = order.ahead_point.filter(|law| Some(*law) == peer.ahead_point);
+            if order.ahead_point != peer.ahead_point {
+                order.ahead_point = None;
+            }
         }
         for (k, error) in self.memory_error_by_decay.iter_mut().enumerate() {
             let mut widest = 0.0_f64;
@@ -399,7 +401,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             let upper = if inside { 0.0 } else { order.ahead_lots.upper };
             order.ahead_lots = Interval { lower: 0.0, upper };
             if inside {
-                order.ahead_point = Some(super::execution::QueueMoments::point(0));
+                order.ahead_point = Some(super::execution::QueueBelief::point(0));
             }
         }
     }
@@ -783,7 +785,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         filled.ahead_lots = if lots > 0 { Interval::point(0.0) }
                             else { Interval::new(0.0, filled.ahead_lots.upper)? };
                         if lots > 0 {
-                            filled.ahead_point = Some(super::execution::QueueMoments::point(0));
+                            filled.ahead_point = Some(super::execution::QueueBelief::point(0));
                         }
                         successor.orders.retain(|peer| peer.remaining_lots > 0);
                         let kept: Vec<OrderKey> = successor.orders.iter().map(|peer| peer.key.clone()).collect();

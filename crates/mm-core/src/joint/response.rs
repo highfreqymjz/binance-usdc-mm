@@ -42,62 +42,89 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
 /// Learned conditional marks of the events of one channel, from the
-/// observed public stream: sample means over `events` real events.
+/// observed public stream: sample means over its events.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventImpact {
+    /// Aggregate trades of the channel with an ordinary quantity.
     pub events: u64,
-    /// ḡ: mean of g(quantity) = q/(q + mark_scale) over the events.
+    /// ḡ: mean of g(quantity) = q/(q + mark_scale) over those trades.
     pub excitation_strength: f64,
-    /// d: mean BBO-mid change attributed to one event, ticks.
+    /// Trades with an attributed price mark.
+    pub jump_events: u64,
+    /// d: mean BBO-mid change attributed to one trade, ticks.
     pub jump_ticks: f64,
     /// Mean squared attributed change, ticks² (sampling error of `jump_ticks`).
     pub jump_ticks_squared: f64,
+    /// Attributed trades whose millisecond held another trade of the same
+    /// aggressor: the share of the node attribution (`QuantityImpact`).
+    pub shared_node_events: u64,
 }
 
 impl EventImpact {
-    /// Standard error of `jump_ticks`, treating the events as independent
-    /// draws. None with fewer than two events.
+    /// Standard error of `jump_ticks`, treating the attributed trades as
+    /// independent draws. None with fewer than two.
     pub fn jump_standard_error(&self) -> Option<f64> {
-        if self.events < 2 {
+        if self.jump_events < 2 {
             return None;
         }
-        let n = self.events as f64;
+        let n = self.jump_events as f64;
         let variance = (self.jump_ticks_squared - self.jump_ticks * self.jump_ticks).max(0.0) * n / (n - 1.0);
         Some((variance / n).sqrt())
     }
 }
 
-/// The same sample means over the events of one channel whose keyed
-/// quantity (`ClassKey`) lies in one class: a category of the law's
-/// quantity marks applied to the trade's ordinary quantity, or the class of
-/// no ordinary quantity (`lower_lots` = 0). Only a category with observed
-/// events is a class: the frequency of its events is its probability, so
-/// the classes are the joint law of the service quantity of an aggregate
-/// trade and its price and memory marks. A category without events has no
-/// class and no value; nothing is taken from a neighbouring category or
-/// from the law of the total quantity.
+/// The marks of the aggregate trades of one channel whose keyed quantity
+/// (`ClassKey`) lies in one class: a category of the law's quantity marks
+/// applied to the trade's ordinary quantity, or the class of no ordinary
+/// quantity (`lower_lots` = 0). Only a category with observed trades is a
+/// class: the frequency of its trades is its probability, so the classes
+/// are the joint law of the service quantity of an aggregate trade, its
+/// price and memory marks and whether the touch changed with it. A class
+/// lacking any of these has no value; nothing is taken from a neighbouring
+/// category or from the law of the total quantity.
+///
+/// One event node (final design §5): the trades of one aggressor in one
+/// exchange millisecond (a sweep) and the BBO change of that millisecond.
+/// The node's mid change is attributed once, to its last trade; its other
+/// trades carry a change of zero (a structural assumption: the trades of a
+/// node are not ordered by the quotes). Every trade of a node shares its
+/// touch outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuantityImpact {
     pub lower_lots: i64,
+    /// Trades of the class, every one with an ordinary quantity.
     pub events: u64,
     /// E[S | channel, S in the class], lots.
     pub mean_lots: f64,
     /// E[g(q) | channel, S in the class], g of the trade's total quantity q
     /// (the quantity that excites the memory).
     pub excitation_strength: f64,
-    /// E[J | channel, S in the class], ticks.
+    /// Trades of the class with an attributed price mark.
+    pub jump_events: u64,
+    /// E[J | channel, S in the class], ticks, over those.
     pub jump_ticks: f64,
     /// Mean squared attributed change of the class, ticks².
     pub jump_ticks_squared: f64,
-    /// Prospective score of the class mean: each observed J was first
-    /// compared with the mean of the J observed before it in its own mark
+    /// Trades of the class whose node's touch outcome was observed, and
+    /// those among them whose node changed the best bid or ask.
+    pub touch_events: u64,
+    pub touch_changed_events: u64,
+    /// Prospective score of the class mean: each attributed J was first
+    /// compared with the mean of the J attributed before it in its own
     /// category, then added to that mean. Forecasts scored, mean error
     /// J − forecast (ticks) and mean squared error (ticks²).
     pub forecast_events: u64,
     pub forecast_error_ticks: f64,
     pub forecast_error_ticks_squared: f64,
+}
+
+impl QuantityImpact {
+    /// P(the touch changes with the trade | channel, S in the class).
+    pub fn touch_change(&self) -> f64 {
+        self.touch_changed_events as f64 / self.touch_events as f64
+    }
 }
 
 /// Prospective score of the memory response Ψ(v; h) against realized BBO-mid
@@ -235,20 +262,25 @@ impl PriceResponse {
             || !self.market_parameters_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             || self.impacts.is_empty()
             || !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0)
-            || self.impacts.iter().any(|impact| impact.events == 0
+            || self.impacts.iter().any(|impact| impact.events == 0 || impact.jump_events == 0
+                || impact.jump_events > impact.events || impact.shared_node_events > impact.jump_events
                 || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
                 || !impact.jump_ticks.is_finite()
                 || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
             || self.classes.len() != self.impacts.len()
             || self.classes.iter().zip(&self.impacts).any(|(classes, impact)| classes.is_empty()
                 || classes.iter().map(|class| class.events).sum::<u64>() != impact.events
+                || classes.iter().map(|class| class.jump_events).sum::<u64>() != impact.jump_events
                 || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
                 || classes.iter().any(|class| class.lower_lots < 0 || class.events == 0
+                    || class.jump_events == 0 || class.jump_events > class.events
+                    || class.touch_events == 0 || class.touch_events > class.events
+                    || class.touch_changed_events > class.touch_events
                     || !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64)
                     || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
                     || !class.jump_ticks.is_finite()
                     || !(class.jump_ticks_squared.is_finite() && class.jump_ticks_squared >= 0.0)
-                    || class.forecast_events > class.events
+                    || class.forecast_events > class.jump_events
                     || !class.forecast_error_ticks.is_finite()
                     || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
             || self.prospective.is_some_and(|score| score.intervals == 0
@@ -578,7 +610,10 @@ mod tests {
     }
 
     fn impact(strength: f64, jump: f64) -> EventImpact {
-        EventImpact { events: 10, excitation_strength: strength, jump_ticks: jump, jump_ticks_squared: jump * jump }
+        EventImpact {
+            events: 10, excitation_strength: strength, jump_events: 10, jump_ticks: jump, jump_ticks_squared: jump * jump,
+            shared_node_events: 0,
+        }
     }
 
     /// One channel, one decay: D = −β(1 − ḡa), c = d·a, so

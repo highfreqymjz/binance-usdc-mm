@@ -2982,14 +2982,16 @@ fn local_mark_risk(
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
             eprintln!("official mark: variance {rate:?} ticks²/s");
-            eprintln!("conditional price response (per law channel: events, mean g, mean mid jump ticks, its standard error): {:?}; operator defect {:?} over {horizon_seconds} s",
+            eprintln!("conditional price response (per law channel: trades, mean g, attributed trades, of them in shared millisecond nodes, mean mid jump ticks, its standard error): {:?}; operator defect {:?} over {horizon_seconds} s",
                 price_response.as_ref().map(|response| response.impacts.iter()
-                    .map(|impact| (impact.events, impact.excitation_strength, impact.jump_ticks, impact.jump_standard_error()))
+                    .map(|impact| (impact.events, impact.excitation_strength, impact.jump_events, impact.shared_node_events,
+                        impact.jump_ticks, impact.jump_standard_error()))
                     .collect::<Vec<_>>()),
                 operator.as_ref().map(|operator| operator.defect));
-            eprintln!("conditional price response by quantity class (per law channel: from lots, events, mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
+            eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, trades, mean lots, P(touch changes), mean g, mean mid jump ticks, mean jump² ticks², forecasts scored, mean forecast error ticks, mean squared forecast error ticks²): {:?}",
                 price_response.as_ref().map(|response| response.classes.iter().map(|classes| classes.iter()
-                    .map(|class| (class.lower_lots, class.events, class.excitation_strength, class.jump_ticks,
+                    .map(|class| (class.lower_lots, class.events, class.mean_lots, class.touch_change(),
+                        class.excitation_strength, class.jump_ticks,
                         class.jump_ticks_squared, class.forecast_events, class.forecast_error_ticks,
                         class.forecast_error_ticks_squared))
                     .collect::<Vec<_>>()).collect::<Vec<_>>()));

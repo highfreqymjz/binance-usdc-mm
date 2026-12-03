@@ -577,10 +577,7 @@ impl QueueEntry {
         let unattributed = before_level - after_level - earlier - later_lots;
         let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
         let (mut atoms, mut exposure, mut ahead) = (Vec::new(), 0.0, 0.0);
-        for (split, weight) in QueueMoments::point(unattributed.abs()).thinned(position).atoms() {
-            if weight <= 0.0 {
-                continue;
-            }
+        for (split, weight) in binomial(unattributed.abs(), position) {
             let split = split.clamp(0, unattributed.abs());
             let (at_effect, removed_after) = if unattributed >= 0 {
                 ((before_level - earlier - split).max(0), unattributed - split)
@@ -670,10 +667,7 @@ impl QueueWindow {
         let position = if span > 0.0 { (weighted / printed as f64 / span).clamp(0.0, 1.0) } else { 1.0 };
         let mut atoms = Vec::new();
         let mut exposure = 0.0;
-        for (earlier, weight) in QueueMoments::point(removed).thinned(position).atoms() {
-            if weight <= 0.0 {
-                continue;
-            }
+        for (earlier, weight) in binomial(removed, position) {
             let earlier = earlier.clamp(0, removed);
             let mut belief = self.before.clone();
             let mut added = remove(&mut belief, earlier, self.level_before_lots)?;
@@ -724,16 +718,27 @@ impl QueueBelief {
         self.atoms.iter().map(|&(lots, mass)| lots as f64 * mass).sum()
     }
 
-    /// E[A], E[A(A − 1)], E[A(A − 1)(A − 2)].
-    pub fn moments(&self) -> QueueMoments {
-        let mut factorial = [0.0; 3];
-        for &(lots, mass) in &self.atoms {
-            let a = lots as f64;
-            factorial[0] += mass * a;
-            factorial[1] += mass * a * (a - 1.0);
-            factorial[2] += mass * a * (a - 1.0) * (a - 2.0);
+    /// The largest lots with mass.
+    pub fn deepest(&self) -> i64 {
+        self.atoms.last().map_or(0, |atom| atom.0)
+    }
+
+    /// Every lot ahead stays with probability `survival`, independently:
+    /// each atom a becomes Binomial(a, survival), exactly (final design §6:
+    /// removals before the service of the event). Mass below binary64
+    /// precision of each binomial's mode is dropped, nothing else.
+    pub fn thinned(&self, survival: f64) -> Self {
+        let survival = survival.clamp(0.0, 1.0);
+        if survival >= 1.0 {
+            return self.clone();
         }
-        QueueMoments { factorial }
+        let mut atoms = Vec::new();
+        for &(lots, weight) in &self.atoms {
+            atoms.extend(binomial(lots, survival).into_iter().map(|(kept, mass)| (kept, weight * mass)));
+        }
+        let mut belief = Self { atoms };
+        belief.settle();
+        belief
     }
 
     /// Merge equal lots, drop mass below binary64 precision and normalize.
@@ -841,78 +846,42 @@ impl QueueBelief {
     }
 }
 
-/// The first three factorial moments of a queue ahead, E[A], E[A(A − 1)]
-/// and E[A(A − 1)(A − 2)], in lots: what the economic kernel reads of a
-/// queue belief (final design §6). Independent removal of each lot ahead
-/// with survival s multiplies them by s, s² and s³ exactly, and a two-node
-/// Gauss rule matches all three.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueueMoments {
-    pub factorial: [f64; 3],
-}
-
-/// A queue ahead as at most four whole-lot atoms (lots, probability).
-pub type QueueAtoms = [(i64, f64); 4];
-
-impl QueueMoments {
-    /// A known queue of `lots`.
-    pub fn point(lots: i64) -> Self {
-        let a = lots.max(0) as f64;
-        Self { factorial: [a, a * (a - 1.0).max(0.0), a * (a - 1.0).max(0.0) * (a - 2.0).max(0.0)] }
+/// Binomial(n, p) on whole lots: (k, P(K = k)), from its mode outward
+/// until a term is below binary64 precision of the mode, normalized. The
+/// terms follow P(k + 1)/P(k) = (n − k)p / ((k + 1)(1 − p)).
+pub fn binomial(n: i64, p: f64) -> Vec<(i64, f64)> {
+    let n = n.max(0);
+    let p = p.clamp(0.0, 1.0);
+    if n == 0 || p <= 0.0 {
+        return vec![(0, 1.0)];
     }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.factorial.iter().any(|moment| !(moment.is_finite() && *moment >= 0.0)) {
-            return Err("invalid queue moments".into());
-        }
-        Ok(())
+    if p >= 1.0 {
+        return vec![(n, 1.0)];
     }
-
-    /// Every lot ahead stays with probability `survival`, independently.
-    pub fn thinned(self, survival: f64) -> Self {
-        let s = survival.clamp(0.0, 1.0);
-        Self { factorial: [self.factorial[0] * s, self.factorial[1] * s * s, self.factorial[2] * s * s * s] }
+    let odds = p / (1.0 - p);
+    let ratio = |k: i64| (n - k) as f64 * odds / (k + 1) as f64;
+    let mode = (((n + 1) as f64 * p).floor() as i64).clamp(0, n);
+    let mut terms = vec![(mode, 1.0)];
+    let (mut value, mut k) = (1.0, mode);
+    while k < n {
+        value *= ratio(k);
+        k += 1;
+        if value <= f64::EPSILON { break; }
+        terms.push((k, value));
     }
-
-    /// The Gauss nodes laid on whole lots: each node's weight is shared
-    /// between the two lots around it in proportion to its distance from
-    /// them, which keeps the mean and every function linear between whole
-    /// lots. Unused entries carry zero weight.
-    pub fn atoms(self) -> QueueAtoms {
-        let mut atoms = [(0_i64, 0.0_f64); 4];
-        for (index, (position, weight)) in self.nodes().into_iter().enumerate() {
-            let below = position.floor();
-            let share = position - below;
-            let lots = if below < (i64::MAX / 4) as f64 { below as i64 } else { i64::MAX / 4 };
-            atoms[2 * index] = (lots, weight * (1.0 - share));
-            atoms[2 * index + 1] = (lots + 1, weight * share);
-        }
-        atoms
+    (value, k) = (1.0, mode);
+    while k > 0 {
+        value /= ratio(k - 1);
+        k -= 1;
+        if value <= f64::EPSILON { break; }
+        terms.push((k, value));
     }
-
-    /// The two-node Gauss rule of the distribution: nodes x and weights w
-    /// with Σ w x^n = E[A^n], n = 0..=3, so every cubic in A is integrated
-    /// exactly. With standardized skewness γ the nodes are
-    /// μ + σ(γ/2 ∓ √(1 + γ²/4)) with weights proportional to the other
-    /// node's distance from the mean. A degenerate law is one node.
-    pub fn nodes(self) -> [(f64, f64); 2] {
-        let [first, second, third] = self.factorial;
-        let mean = first;
-        let raw_second = second + first;
-        let raw_third = third + 3.0 * second + first;
-        let variance = raw_second - mean * mean;
-        if !(variance > f64::EPSILON * raw_second.max(1.0)) {
-            return [(mean.max(0.0), 1.0), (mean.max(0.0), 0.0)];
-        }
-        let deviation = variance.sqrt();
-        let central_third = raw_third - 3.0 * mean * raw_second + 2.0 * mean * mean * mean;
-        let skewness = central_third / (variance * deviation);
-        let root = (1.0 + skewness * skewness / 4.0).sqrt();
-        let (low, high) = (skewness / 2.0 - root, skewness / 2.0 + root);
-        [((mean + deviation * low).max(0.0), high / (2.0 * root)),
-            ((mean + deviation * high).max(0.0), -low / (2.0 * root))]
+    terms.sort_unstable_by_key(|term| term.0);
+    let total: f64 = terms.iter().map(|term| term.1).sum();
+    for term in &mut terms {
+        term.1 /= total;
     }
+    terms
 }
 
 /// Displayed size at the order's own price. A Binance aggregate trade is
