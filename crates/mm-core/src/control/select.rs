@@ -739,8 +739,14 @@ pub(crate) fn reference_quotes(
         work.charge(1)?;
         // The reference has no own order: the lots ahead of a new Post are
         // the others' displayed lots at its price.
+        // A refused quote stays in the batch without a cycle: the scan counts
+        // it refused (the first reason is logged below).
+        let refused = |quotes: &mut Vec<super::inventory::ReferenceQuote>| quotes.push(super::inventory::ReferenceQuote {
+            inventory_lots: lots, side, price_ticks, lots: quote_lots, advantage: 0.0, cycle: None,
+        });
         let Some(ahead) = others_depth_lots(inputs, side, price_ticks) else {
             first_refusal.get_or_insert_with(|| "Unknown: the reference quote's price has no queue coverage".into());
+            refused(&mut quotes);
             continue;
         };
         match review.reference_cycle(
@@ -753,12 +759,25 @@ pub(crate) fn reference_quotes(
             Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
             Err(reason) => {
                 first_refusal.get_or_insert(reason);
+                refused(&mut quotes);
             }
+        }
+    }
+    // Quotes refused in a batch are reported (the first reason, once a
+    // minute): a batch of several returns only the quotes with a cycle.
+    let with_cycle = quotes.iter().filter(|quote| quote.cycle.is_some()).count();
+    if let Some(reason) = first_refusal.as_ref().filter(|_| with_cycle < candidates.len()) {
+        static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        if now.saturating_sub(LAST_LOG_SECONDS.load(std::sync::atomic::Ordering::Relaxed)) >= 60 {
+            LAST_LOG_SECONDS.store(now, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("inventory reference: {} of {} quotes refused at {lots} lots; first: {reason}",
+                candidates.len() - with_cycle, candidates.len());
         }
     }
     // A single quote without a cycle says why.
     match (candidates, first_refusal) {
-        ([_], Some(reason)) if quotes.is_empty() => Err(reason),
+        ([_], Some(reason)) if with_cycle == 0 => Err(reason),
         _ => Ok(quotes),
     }
 }

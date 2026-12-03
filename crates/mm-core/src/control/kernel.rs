@@ -2017,6 +2017,21 @@ fn queue_continuation(
         for table in series.iter_mut().flatten() {
             table.shrink();
         }
+        // Per node, the mass of its reads of the tables in each cell between
+        // nodes h and h + 1 (the cell next to v_g holds the node's reads of
+        // itself): the rows that leave the lot and the serving trades. The
+        // events that end the order, and those after v, read no table.
+        let calendar_cells: Vec<Vec<f64>> = calendar_nodes.iter().enumerate().map(|(index, node)| {
+            let g = index + 1;
+            let mut cells = vec![0.0; g];
+            for group in &node.groups {
+                let reading = group.leave.0 + group.serve.iter().map(|entry| entry[0]).sum::<f64>();
+                for (h, share) in group.split {
+                    cells[h.min(g - 1)] += share * reading;
+                }
+            }
+            cells
+        }).collect();
         // The removal tails left out of the reads: a read of a table of
         // magnitude at most S errs by at most its tail times S, and through
         // the equations, each keeping at least `least_own` of itself, by
@@ -2032,22 +2047,14 @@ fn queue_continuation(
             // A node's misplaced mass, read at every position through the
             // same equations.
             resolution_bound: resolution.iter().map(|mass| mass / least_own).collect(),
+            calendar_cells,
         });
     }
     let [ask, bid]: [QueueContinuation; 2] = sides.try_into().map_err(|_| "queue continuation lost a side")?;
     if !(longest_fill.is_finite() && longest_fill >= 0.0) {
         return Err("Unknown: queue continuation duration is not finite".into());
     }
-    let calendar_cells = (1..=months).map(|g| {
-        let mut cells = vec![0.0; g];
-        for piece in &pieces[g - 1] {
-            let remaining = cal[g] - piece.seconds;
-            let at = cal[..=g].partition_point(|&node| node <= remaining).saturating_sub(1).min(g - 1);
-            cells[at] += piece.mass;
-        }
-        cells
-    }).collect();
-    Ok(QueueContinuationLaw { sides: [ask, bid], fill_seconds: longest_fill, windows, ended_by_budget, calendar: cal, calendar_cells })
+    Ok(QueueContinuationLaw { sides: [ask, bid], fill_seconds: longest_fill, windows, ended_by_budget, calendar: cal })
 }
 
 /// The law of K ~ Binomial(n, p), the lots ahead removed before an event
@@ -2712,11 +2719,6 @@ pub struct QueueContinuationLaw {
     pub ended_by_budget: bool,
     /// The calendar nodes, seconds, increasing from 0 (no node).
     pub(super) calendar: Vec<f64>,
-    /// Per node g ≥ 1 (index g − 1) and cell h = 0..g − 1: the mass of the
-    /// node's pieces whose remaining time v_g − t lies between nodes h and
-    /// h + 1, where the recursion reads the tables linearly
-    /// (`truncated_cycle`'s reading error).
-    pub(super) calendar_cells: Vec<Vec<f64>>,
 }
 
 /// The exposure of an order whose command is in flight, as a mixture of the
@@ -2760,6 +2762,7 @@ impl QueueContinuationLaw {
             calendar_base: side.calendar_base,
             removal_bound: side.removal_bound,
             resolution_bound: Vec::new(),
+            calendar_cells: Vec::new(),
         };
         Self {
             sides: [strip(&self.sides[0]), strip(&self.sides[1])],
@@ -2767,7 +2770,6 @@ impl QueueContinuationLaw {
             windows: self.windows.clone(),
             ended_by_budget: self.ended_by_budget,
             calendar: vec![0.0],
-            calendar_cells: Vec::new(),
         }
     }
 
@@ -2851,6 +2853,10 @@ pub(super) struct QueueContinuation {
     /// Per calendar node, the error per unit of a table's magnitude from the
     /// mass its pieces may misplace (`InventoryReview::calendar_pieces`).
     pub(super) resolution_bound: Vec<f64>,
+    /// Per calendar node g ≥ 1 (index g − 1) and cell h = 0..g − 1: the
+    /// mass of the node's reads of the tables at a remaining time between
+    /// nodes h and h + 1 (`truncated_cycle`'s reading error).
+    pub(super) calendar_cells: Vec<Vec<f64>>,
 }
 
 /// One lot's Keep law truncated at a calendar node (`queue_continuation`):
@@ -3617,7 +3623,7 @@ fn truncated_cycle(
     // at most what |C|⁺ and |C^R|⁺ add over it (every price change counted
     // absolute), so their reads err by at most twice that increment, the
     // increment itself within the |·|⁺ tables' own errors. Over node g's
-    // reads (masses `QueueContinuationLaw::calendar_cells`, the cell next to
+    // reads (masses `QueueContinuation::calendar_cells`, the cell next to
     // v_g the node itself) that is
     //   ε_g (1 − c_{g−1}) = Σ_h c_h (Δ_h + ε_h) + Σ_{h < g−1} c_h ε_{h+1},
     // with Δ_h the cell's largest increment over the positions the cycle
@@ -3646,10 +3652,16 @@ fn truncated_cycle(
     let tails = table.removal_bound;
     let mut reading = vec![[0.0_f64; CALENDAR]; months + 1];
     for g in 1..=months {
-        let cells = solved.calendar_cells.get(g - 1).ok_or("truncated cycle lost its calendar cells")?;
+        let cells = table.calendar_cells.get(g - 1).ok_or("truncated cycle lost its calendar cells")?;
         let own = 1.0 - cells[g - 1];
         if !(own > 0.0) {
-            return Err("Unknown: a calendar node reads only itself".into());
+            // Every read of the node is of itself: no contraction carries
+            // the error, so it is the most a table of that magnitude can
+            // err by (twice it, for a signed one).
+            for kind in 0..CALENDAR {
+                reading[g][kind] = 2.0 * magnitude[kind];
+            }
+            continue;
         }
         let recursion = |reading: &[[f64; CALENDAR]], kind: usize, increment: &dyn Fn(usize) -> f64| -> f64 {
             let mut sum = 0.0;
