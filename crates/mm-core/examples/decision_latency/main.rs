@@ -195,11 +195,12 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
             // 1500 lots, plus a floor of other quote changes in its node.
             let touch_changed = ((sl / count / 1_500.0 + 0.05).min(0.9) * count).round() as u64;
             touched += touch_changed;
+            // Every trade of the tape weighs one: weights are counts.
             channel_classes.push(QuantityImpact {
-                lower_lots: *lower, events: *n, mean_lots: sl / count, excitation_strength: sg / count,
-                jump_events: *n, jump_ticks: sj / count, jump_ticks_squared: sj2 / count,
-                touch_events: *n, touch_changed_events: touch_changed,
-                forecast_events: *n, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.04,
+                lower_lots: *lower, weight: count, mean_lots: sl / count, excitation_strength: sg / count,
+                jump_weight: count, effective_jump_events: count, jump_ticks: sj / count, jump_ticks_squared: sj2 / count,
+                touch_weight: count, touch_changed_weight: touch_changed as f64,
+                forecast_weight: count, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.04,
             });
             events += n;
             g += sg;
@@ -212,10 +213,10 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
         }
         let count = events as f64;
         impacts.push(EventImpact {
-            events, excitation_strength: g / count, jump_events: events, jump_ticks: jump / count,
-            jump_ticks_squared: jump2 / count, shared_node_events: 0,
+            weight: count, excitation_strength: g / count, jump_weight: count, effective_jump_events: count,
+            jump_ticks: jump / count, jump_ticks_squared: jump2 / count, shared_node_weight: 0.0,
             // Quote changes received about 2 ms after the trade of their node.
-            quote_offset_events: touched, quote_offset_seconds: 0.002, quote_offset_seconds_squared: 0.000_005,
+            quote_offset_weight: touched as f64, quote_offset_seconds: 0.002, quote_offset_seconds_squared: 0.000_005,
             quote_offset_max_seconds: 0.02,
         });
         classes.push(channel_classes);
@@ -255,6 +256,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
             uncovered_review_ticks_squared: None,
         },
         price_response: Some(response.clone()),
+        price_response_unavailable: None,
     };
     // The disposal depth law learns record by record from the public book:
     // one record a second for the last hour.
