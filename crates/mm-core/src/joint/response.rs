@@ -113,6 +113,47 @@ pub struct ResponseScore {
     pub realized_ticks_squared: f64,
 }
 
+/// The class key of the response: the one place that says which quantity of
+/// an aggregate trade its price and memory marks are conditioned on and how
+/// that quantity maps to a class. Today the key is the trade's total
+/// quantity q in lots under the mark categories of the channel's law (its
+/// offset-0 quantity bins in order, then its geometric tail). The learner
+/// keys its sums with `quantity_lots` and `category`, publishes classes from
+/// `categories`, and every consumer reads a class only through
+/// `PriceResponse::class_of` at a lot of the quantity law it weights; a
+/// different key (the ordinary quantity nq of the queue service law, with
+/// its own zero class) replaces this type and that law together.
+pub struct ClassKey;
+
+impl ClassKey {
+    /// The keyed quantity of `trade`, lots.
+    pub fn quantity_lots(trade: &crate::facts::PublicTrade, lot: i64) -> Result<i64> {
+        if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 {
+            return Err("aggregate trade quantity is not a lot multiple".into());
+        }
+        Ok(trade.quantity / lot)
+    }
+
+    /// The category of a keyed quantity under `marks`; None outside every
+    /// category.
+    pub fn category(marks: &super::hawkes::MarkLaw, lots: i64) -> Option<usize> {
+        marks.bins.iter().position(|bin| bin.offset == 0 && bin.lower <= lots && lots <= bin.upper)
+            .or_else(|| (lots >= marks.tail_start && marks.tail_offset == 0).then_some(marks.bins.len()))
+    }
+
+    /// (lower bound in lots, category) of every category of `marks`, in
+    /// increasing quantity.
+    pub fn categories(marks: &super::hawkes::MarkLaw) -> Vec<(i64, usize)> {
+        let mut categories: Vec<(i64, usize)> = marks.bins.iter().enumerate()
+            .filter(|(_, bin)| bin.offset == 0).map(|(index, bin)| (bin.lower, index)).collect();
+        if marks.tail_offset == 0 {
+            categories.push((marks.tail_start, marks.bins.len()));
+        }
+        categories.sort_unstable();
+        categories
+    }
+}
+
 /// The published inputs of the response operator of one market law. The
 /// operator itself is a function of these and the law's A and β: it is
 /// built once per publication (on the Learner thread, `operator`), carried
@@ -203,9 +244,9 @@ impl PriceResponse {
         Ok(())
     }
 
-    /// The class of `channel` holding quantity `lots`: the last class
-    /// starting at or below it (the first one for a quantity below every
-    /// category of the law).
+    /// The class of `channel` holding the keyed quantity `lots`
+    /// (`ClassKey`): the last class starting at or below it (the first one
+    /// for a quantity below every category of the law).
     pub fn class_of(&self, channel: usize, lots: i64) -> Option<&QuantityImpact> {
         let classes = self.classes.get(channel)?;
         classes.iter().rev().find(|class| class.lower_lots <= lots).or(classes.first())

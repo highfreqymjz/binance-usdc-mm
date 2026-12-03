@@ -429,9 +429,9 @@ pub(in crate::model_lifecycle) struct Learning {
 /// sample mean over the same events, the conditional expected memory jump
 /// per event (in units of β).
 ///
-/// Quantity. Both marks are kept by the mark category of the trade's
-/// quantity under the installed law (its quantity bins in order, then its
-/// geometric tail), so the published law is the joint one of quantity,
+/// Quantity. Both marks are kept by the class key of the trade
+/// (`mm_core::joint::response::ClassKey`: today its total quantity under
+/// the installed law's mark categories), so the published law is the joint one of quantity,
 /// price mark and memory mark: E[J | aggressor, category] and
 /// E[g | aggressor, category]. A quantity outside every category has no
 /// class and contributes nothing.
@@ -500,12 +500,13 @@ impl TradeImpacts {
                 return Err("aggregate trade quantity is not a lot multiple".into());
             }
             let channel = law.channel_for_aggressor(trade.side)?;
-            let lots = trade.quantity / lot;
-            let strength = law.parameters.channels[channel].excitation_strength(lots)?;
-            let marks = &law.parameters.channels[channel].marks;
-            let category = marks.bins.iter()
-                .position(|bin| bin.offset == 0 && bin.lower <= lots && lots <= bin.upper)
-                .or_else(|| (lots >= marks.tail_start && marks.tail_offset == 0).then_some(marks.bins.len()));
+            // The memory is excited by the trade's total quantity
+            // (`MarketState::observe_trade`); the class is keyed separately.
+            let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
+            let category = mm_core::joint::response::ClassKey::category(
+                &law.parameters.channels[channel].marks,
+                mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?,
+            );
             let touch = state.external_touch()?;
             Ok((model.market_basis_sha256()?, OpenTrade {
                 side: usize::from(trade.side > 0), category, strength,
@@ -557,12 +558,7 @@ impl TradeImpacts {
         -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
     {
         let sums = &self.sums[side];
-        let mut categories: Vec<(i64, usize)> = marks.bins.iter().enumerate()
-            .filter(|(_, bin)| bin.offset == 0).map(|(index, bin)| (bin.lower, index)).collect();
-        if marks.tail_offset == 0 {
-            categories.push((marks.tail_start, marks.bins.len()));
-        }
-        categories.sort_unstable();
+        let categories = mm_core::joint::response::ClassKey::categories(marks);
         let mut total = [0.0; 7];
         let mut classes: Vec<(i64, [f64; 7])> = Vec::new();
         let mut leading = None;

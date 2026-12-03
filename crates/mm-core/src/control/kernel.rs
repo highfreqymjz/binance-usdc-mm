@@ -2362,6 +2362,9 @@ struct PointPrices {
     /// Ψ(L; h_t), ticks.
     base_ticks: f64,
     /// Per channel, the point quantity law weighted by d_i(S) + ḡ_i(S)·e_i.
+    /// The only place a class meets a quantity law: each lot of the law is
+    /// read as the keyed quantity of `joint::response::ClassKey`, so the
+    /// law weighted here and the key must describe the same quantity.
     impact: Vec<ServicePmf>,
 }
 
