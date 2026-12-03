@@ -1289,6 +1289,8 @@ pub(crate) fn run_stoppable(
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     ];
+    // The contract the stream workers decode frames for.
+    let stream_binding = Arc::new(config.binding.clone());
     for private in [false, true] {
         startup_interrupted |= startup_stop();
         if startup_interrupted {
@@ -1297,12 +1299,11 @@ pub(crate) fn run_stoppable(
         let tx = tx.clone();
         let waker = service_waker.clone();
         let options = stream::Options {
-            reference_market: config.binding.contract.identity.reference_market.as_ref().map(|r| r.symbol.clone()),
+            binding: stream_binding.clone(),
             broker: broker.clone(),
             gate: gate.clone(),
             venue: config.binding.venue,
             environment: config.binding.environment,
-            symbol: config.binding.contract.identity.instrument.clone(),
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
             duration,
@@ -1327,14 +1328,9 @@ pub(crate) fn run_stoppable(
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
-            let result = options.venue.execution_adapter().run_stream(options, &mut |mut r| {
-                // The service reads public and private frames from
-                // `raw` and journals them without the parsed copy:
-                // drop it here, off the service thread, so a queued
-                // record holds only its raw frame.
-                if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
-                    r.payload = serde_json::Value::Null;
-                }
+            let result = options.venue.execution_adapter().run_stream(options, &mut |r| {
+                // A queued record holds the frame as the worker decoded it
+                // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
                 let disconnect = r.kind.ends_with("disconnect");
                 match tx.try_send(Ok(r)) {
@@ -1836,13 +1832,15 @@ pub(crate) fn run_stoppable(
                                 "{} connection {} ended: {}",
                                 record.kind,
                                 record.connection,
-                                record.payload["reason"].as_str().unwrap_or("unspecified")
+                                match &record.body {
+                                    stream::Body::Ended(reason) => reason.as_str(),
+                                    _ => "unspecified",
+                                }
                             );
                             if let Some(driver) = &mut driver {
                                 driver.reset_recovery(&mut engine)?;
                             }
                         }
-                        let raw = record.raw.as_deref().map(str::as_bytes);
                         let applying = Instant::now();
                         let applied = match record.kind.as_str() {
                             "private_ready" | "private_heartbeat" => session
@@ -1853,48 +1851,34 @@ pub(crate) fn run_stoppable(
                                 .map(|_| ()),
                             "disconnect" => session.disconnect(&mut engine, false),
                             "private_disconnect" => session.disconnect(&mut engine, true),
-                            "public" => {
-                                if let Some(raw) = raw {
-                                    session
-                                        .public_sampled_provenance_at(
-                                            &mut engine,
-                                            raw,
-                                            record.receive_ns,
-                                            now,
-                                            Some(record.connection),
-                                            record.wall_time_ns,
-                                            record.sampled_receive_ns,
-                                        )
-                                        .map(|_| ())
-                                } else {
-                                    Ok(())
-                                }
-                            }
-                            "canonical" => {
-                                let frame: mm_core::input::Frame =
-                                    serde_json::from_value(record.payload.clone())
-                                        .map_err(|_| "invalid canonical stream frame")?;
-                                if frame.receive_ns != record.receive_ns {
-                                    return Err("canonical stream receive clock mismatch".into());
-                                }
-                                session.canonical(&mut engine, frame, now).map(|_| ())
-                            }
-                            "private" => {
-                                if let Some(raw) = raw {
-                                    session
-                                        .private_provenance_at(
-                                            &mut engine,
-                                            raw,
-                                            record.receive_ns,
-                                            now,
-                                            record.wall_time_ns,
-                                            Some(record.connection),
-                                        )
-                                        .map(|_| ())
-                                } else {
-                                    Err("private raw evidence missing".into())
-                                }
-                            }
+                            // A venue frame arrives decoded by its stream
+                            // worker and is handed to the Core as it is.
+                            "public" => match record.body {
+                                stream::Body::Public(frame) => session
+                                    .public_decoded_at(
+                                        &mut engine,
+                                        *frame,
+                                        now,
+                                        Some(record.connection),
+                                        record.wall_time_ns,
+                                        record.sampled_receive_ns,
+                                    )
+                                    .map(|_| ()),
+                                _ => Err("public record without its frame".into()),
+                            },
+                            "private" => match record.body {
+                                stream::Body::Private(evidence) => session
+                                    .private_decoded_at(
+                                        &mut engine,
+                                        *evidence,
+                                        record.receive_ns,
+                                        now,
+                                        record.wall_time_ns,
+                                        Some(record.connection),
+                                    )
+                                    .map(|_| ()),
+                                _ => Err("private record without its evidence".into()),
+                            },
                             _ => Err("unknown stream record kind".into()),
                         };
                         latency.record_since(Stage::SessionApply, applying);

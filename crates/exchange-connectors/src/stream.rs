@@ -3,10 +3,15 @@
 use crate::{
     Environment, Result, Venue,
     auth::Credentials,
-    network,
+    execution::Binding,
+    hash, network,
+    private::{self, PrivateEvidence},
+    protocol::{
+        self,
+        market::{PublicFrame, Scope},
+    },
     rest::{Client, Query},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     collections::{BTreeSet},
@@ -88,7 +93,6 @@ impl PingNow {
         Ok(())
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     pub venue: Venue,
     pub environment: Environment,
@@ -96,22 +100,33 @@ pub struct Record {
     pub connection: u32,
     pub receive_ns: u64,
     /// Monotonic time sampled before the worker enforces record order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_receive_ns: Option<u64>,
-    #[serde(default)]
     pub wall_time_ns: Option<u64>,
     pub kind: String,
-    pub payload: serde_json::Value,
-    #[serde(default)]
-    pub raw: Option<String>,
+    pub body: Body,
+}
+/// What a record carries besides its kind. A venue frame is decoded here,
+/// on the worker, once: the service receives the typed frame and never the
+/// frame's bytes.
+pub enum Body {
+    /// Transport evidence only: a heartbeat or a ready private subscription.
+    Transport,
+    /// Why the connection ended (`disconnect`, `private_disconnect`).
+    Ended(String),
+    /// A public event or the depth snapshot (`public`).
+    Public(Box<PublicFrame>),
+    /// A user data event (`private`). `Err`: the frame is not valid
+    /// evidence; the service halts on it as on any refused private frame.
+    Private(Box<Result<PrivateEvidence>>),
 }
 pub struct Options {
-    pub reference_market: Option<String>,
+    /// The contract the session decodes for. Its instrument names the
+    /// streams and every record.
+    pub binding: Arc<Binding>,
     pub broker: Arc<crate::broker::Broker>,
     pub gate: Arc<AtomicBool>,
     pub venue: Venue,
     pub environment: Environment,
-    pub symbol: String,
     pub timeout_ms: u64,
     pub maximum_bytes: usize,
     pub duration: Option<Duration>,
@@ -212,16 +227,6 @@ pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 
 pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
 /// Disconnect reason of a planned rotation.
 pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection rotation";
-/// Whether a frame ends its subscription: a rejected subscription, or the
-/// Binance `listenKeyExpired` event, after which "no more user data event
-/// will be updated ... until a new valid listenKey used". The connection is
-/// then replaced; its `private_disconnect` forces account reconciliation.
-/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-User-Data-Stream-Expired>
-pub fn subscription_ended(v: &serde_json::Value) -> bool {
-    let data = v.get("data").unwrap_or(v);
-    data["e"] == "listenKeyExpired"
-        || matches!(v["event"].as_str(), Some("error" | "subscribed_failed"))
-}
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
@@ -375,6 +380,23 @@ pub fn run_with_clock(
     if client.venue != options.venue || client.environment != options.environment {
         return Err("stream client does not match the session venue".into());
     }
+    options.binding.validate()?;
+    if options.binding.venue != options.venue || options.binding.environment != options.environment
+    {
+        return Err("stream binding does not match the session venue".into());
+    }
+    let symbol = options.binding.contract.identity.instrument.as_str();
+    let reference_market = options
+        .binding
+        .contract
+        .identity
+        .reference_market
+        .as_ref()
+        .map(|reference| reference.symbol.as_str());
+    let scope = Scope::new(
+        &options.binding.contract.identity,
+        *options.binding.contract.units(),
+    );
     if private != credentials.is_some() {
         return Err("a private session, and only a private session, takes credentials".into());
     }
@@ -406,16 +428,11 @@ pub fn run_with_clock(
         last_ns.set(ns);
         Ok(ns)
     };
-    let mut emit = |connection: u32,
-                    kind: &str,
-                    payload: serde_json::Value,
-                    raw: Option<String>,
-                    receive_ns: u64|
-     -> Result<()> {
+    let mut emit = |connection: u32, kind: &str, body: Body, receive_ns: u64| -> Result<()> {
         callback(Record {
             venue: cli.venue,
             environment: cli.environment,
-            symbol: cli.symbol.clone(),
+            symbol: symbol.to_owned(),
             connection,
             receive_ns,
             sampled_receive_ns: sampled_receive_ns.get(),
@@ -426,8 +443,7 @@ pub fn run_with_clock(
                 kind
             }
             .into(),
-            payload,
-            raw,
+            body,
         })
     };
     let elapsed = || time.now().saturating_duration_since(started);
@@ -486,8 +502,7 @@ pub fn run_with_clock(
                 listen_key = Some(key);
                 vec![route]
             } else {
-                cli.venue
-                    .public_websocket_routes(&cli.symbol, cli.reference_market.as_deref())?
+                cli.venue.public_websocket_routes(symbol, reference_market)?
             };
             // One session is every route of this worker: any route failing
             // ends them all, and the next attempt starts from a fresh snapshot.
@@ -532,7 +547,7 @@ pub fn run_with_clock(
                 // reads include the updates buffered since.
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
-                let result = snapshot(&client, &cli.symbol);
+                let result = snapshot(&client, symbol);
                 crate::broker::finish(
                     ticket,
                     result.as_ref().is_ok_and(|r| r.complete),
@@ -550,23 +565,21 @@ pub fn run_with_clock(
                     return Err("Binance snapshot unavailable".into());
                 }
                 ready_at = Some(time.now());
+                // The snapshot is decoded here like any public frame.
+                let body = std::str::from_utf8(&snapshot.body).map_err(|_| "invalid snapshot")?;
+                let envelope =
+                    protocol::market::Envelope::parse(body).map_err(|_| "invalid snapshot")?;
+                let receive_ns = clock(false)?;
                 emit(
                     attempt,
                     "public",
-                    serde_json::from_slice(&snapshot.body).map_err(|_| "invalid snapshot")?,
-                    Some(String::from_utf8(snapshot.body).map_err(|_| "invalid snapshot UTF-8")?),
-                    clock(false)?,
+                    Body::Public(Box::new(scope.frame(&snapshot.body, &envelope, receive_ns))),
+                    receive_ns,
                 )?;
             }
             if private {
                 ready_at = Some(time.now());
-                emit(
-                    attempt,
-                    "private_ready",
-                    serde_json::json!({"authenticated":true}),
-                    None,
-                    clock(false)?,
-                )?;
+                emit(attempt, "private_ready", Body::Transport, clock(false)?)?;
             }
             let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
             let mut last_renew = time.now();
@@ -651,32 +664,52 @@ pub fn run_with_clock(
                         read += 1;
                         link.last_message = time.now();
                         match message {
+                            // The one decode of a frame: from its bytes to the
+                            // typed frame the service commits.
+                            tungstenite::Message::Text(raw) if private => {
+                                let evidence = match protocol::private::Frame::parse(raw.as_str()) {
+                                    Ok(frame) => {
+                                        if frame.subscription_ended() {
+                                            return Err("subscription expired or rejected".into());
+                                        }
+                                        private::decode(
+                                            &options.binding,
+                                            &frame,
+                                            hash(raw.as_bytes()),
+                                        )
+                                    }
+                                    // JSON, but not a user data event.
+                                    Err(e) if e.is_data() => Err("invalid private JSON".into()),
+                                    Err(_) => return Err("invalid websocket JSON".into()),
+                                };
+                                emit(
+                                    attempt,
+                                    "private",
+                                    Body::Private(Box::new(evidence)),
+                                    receive_ns,
+                                )?;
+                            }
                             tungstenite::Message::Text(raw) => {
-                                let v: serde_json::Value = serde_json::from_str(raw.as_str())
+                                let envelope = protocol::market::Envelope::parse(raw.as_str())
                                     .map_err(|_| "invalid websocket JSON")?;
-                                if subscription_ended(&v) {
+                                if envelope.subscription_ended() {
                                     return Err("subscription expired or rejected".into());
                                 }
-                                if !private {
-                                    if matches!(
-                                        v["event"].as_str(),
-                                        Some("unsubscribed" | "unsubscribed_failed")
-                                    ) {
-                                        return Err("public subscription withdrawn".into());
-                                    }
-                                    // Acknowledgements, notices and the heartbeat feed
-                                    // prove the connection alive and say nothing about
-                                    // the book: they are transport evidence only.
-                                    if v.get("event").is_some() || v["feed"] == "heartbeat" {
-                                        emit(attempt, "public_heartbeat", v, None, receive_ns)?;
-                                        continue;
-                                    }
+                                if envelope.subscription_withdrawn() {
+                                    return Err("public subscription withdrawn".into());
+                                }
+                                if envelope.transport_only() {
+                                    emit(attempt, "public_heartbeat", Body::Transport, receive_ns)?;
+                                    continue;
                                 }
                                 emit(
                                     attempt,
-                                    if private { "private" } else { "public" },
-                                    v,
-                                    Some(raw.to_string()),
+                                    "public",
+                                    Body::Public(Box::new(scope.frame(
+                                        raw.as_bytes(),
+                                        &envelope,
+                                        receive_ns,
+                                    ))),
                                     receive_ns,
                                 )?;
                             }
@@ -706,8 +739,7 @@ pub fn run_with_clock(
                                     } else {
                                         "public_heartbeat"
                                     },
-                                    serde_json::json!({"alive":true}),
-                                    None,
+                                    Body::Transport,
                                     receive_ns,
                                 )?;
                             }
@@ -772,8 +804,7 @@ pub fn run_with_clock(
                 emit(
                     attempt,
                     "disconnect",
-                    serde_json::json!({"reason":reason}),
-                    None,
+                    Body::Ended(reason.clone()),
                     clock(false)?,
                 )?;
                 // A compliance halt (WebSocket or REST) ends the worker at once.

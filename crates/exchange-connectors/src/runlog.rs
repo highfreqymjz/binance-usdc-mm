@@ -1767,11 +1767,10 @@ impl Connections {
         let private = record.kind.starts_with("private");
         let slot = usize::from(private);
         if matches!(record.kind.as_str(), "disconnect" | "private_disconnect") {
-            let reason = record
-                .payload
-                .get("reason")
-                .and_then(|r| r.as_str())
-                .unwrap_or_default();
+            let reason = match &record.body {
+                crate::stream::Body::Ended(reason) => reason.as_str(),
+                _ => "",
+            };
             log.emit(
                 Event::new(Category::Connection, Reason::from_disconnect(reason))
                     .stream(private)

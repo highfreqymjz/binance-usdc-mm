@@ -1,42 +1,6 @@
 //! USDⓈ-M wire contracts. No account mutations or networking.
 pub use mm_core::{Result, Units, atoms, wide_atoms};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct DepthSnapshot {
-    #[serde(rename = "lastUpdateId")]
-    pub last_update_id: u64,
-    pub bids: Vec<[String; 2]>,
-    pub asks: Vec<[String; 2]>,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct DepthDelta {
-    pub e: String,
-    pub s: String,
-    #[serde(rename = "U")]
-    pub first: u64,
-    pub u: u64,
-    pub pu: u64,
-    #[serde(rename = "E")]
-    pub event_ms: u64,
-    #[serde(rename = "T")]
-    pub transaction_ms: u64,
-    pub b: Vec<[String; 2]>,
-    pub a: Vec<[String; 2]>,
-}
-impl DepthDelta {
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        Self::from_payload(raw.get("data").unwrap_or(&raw))
-    }
-    pub(crate) fn from_payload(payload: &serde_json::Value) -> Result<Self> {
-        let e = Self::deserialize(payload).map_err(|e| e.to_string())?;
-        if e.e != "depthUpdate" || e.first > e.u {
-            return Err("invalid depth event".into());
-        }
-        Ok(e)
-    }
-}
 fn encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -87,4 +51,4 @@ pub mod account;
 
 pub mod market;
 
-pub use market::{AggTrade, Mark};
+pub mod wire;
