@@ -8,14 +8,11 @@ pub use mm_core::{
     control::{interval::Interval, model::{Model, Watermark}},
     engine::State,
     joint::controller::fingerprint,
-    risk::OperatingAuthorization,
 };
 // The Learner's own reporting methods have no caller here.
 #[allow(dead_code)]
 #[path = "../../../exchange-connectors/src/model_lifecycle/learner/exit_value.rs"]
 mod exit_value;
-#[path = "../../../exchange-connectors/src/model_lifecycle/learner/order_value.rs"]
-mod order_value;
 
 /// The exit rows with the public disposal depth law learned from
 /// `observations` record by record, after the solve required its funded
@@ -41,13 +38,4 @@ pub fn exit_rows(
     )?;
     let rows = exit_value::rows(state, model, through, funding, mark_variance_point, price_response, &depth, None, &mut work)?;
     Ok((rows, started.elapsed().as_secs_f64()))
-}
-
-pub fn order_evidence(
-    state: &State, model: &Model, through: &Watermark,
-    funding: &mm_core::control::snapshot::HorizonFundingEvidence,
-    rows: &[mm_core::control::terminal::TerminalExitRow], mandate: &OperatingAuthorization,
-    mark_variation: Option<f64>,
-) -> Result<mm_core::control::snapshot::OrderContinuationEvidence> {
-    order_value::structural_evidence(state, model, through, funding, rows, mandate, mark_variation)
 }

@@ -16,15 +16,19 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired]
 //!
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
 //! sent 29 ms before the cut and unanswered; `thin`: the disposal depth law
 //! learns from thin books (5–400 lots a side); `t1d`/`t1h`: the cut lies 1
-//! day or 1 hour before the 7-day mandate end T (default 7 days). Funding
-//! settles every 8 hours on the UTC grid with the venue forecast as the
-//! cold-start prior; the clock proof lasts the Trader's 300 s check
+//! day or 1 hour before the 7-day mandate end T (default 7 days); `f30`:
+//! the cut lies 30 minutes before a Funding settlement (default 188.5
+//! minutes). Funding settles every 8 hours on the UTC grid with the venue
+//! forecast as the cold-start prior; `paired`: instead, every settlement
+//! up to T has a local prediction of ±0.01 % around the forecast from 30
+//! paired samples (an assumption: no live source yet). The clock proof
+//! lasts the Trader's 300 s check
 //! interval plus admission and timeout. Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
 //!
@@ -249,7 +253,7 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
 /// Mark risk, the production structural exit and order evidence, the
 /// Funding horizon, `local_continuation_from_facts`, then the reference
 /// solve `solve_inventory_reference`.
-fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool)
+fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool, paired: bool)
     -> Result<mm_core::control::snapshot::ControlSnapshot>
 {
     use mm_core::control::{interval::Interval, mark_risk::*, snapshot::*};
@@ -259,20 +263,31 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     let started = std::time::Instant::now();
     // The cold-start Funding prior (#646): the venue's own forecast is the
     // point of the next settlement, its support the adjusted rate bounds.
+    // `paired`: a local prediction for every settlement up to T instead.
     let forecast = state.funding_forecast.as_ref().ok_or("no Funding forecast")?;
     let history = state.funding_history.as_ref().ok_or("no Funding history")?;
     let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)
         .ok_or("no following regular settlement")?;
+    let cadence_ms = following_ms - forecast.next_funding_ms;
     let (floor, cap) = history.adjusted_rate_bounds.ok_or("no adjusted rate bounds")?;
     let scale = 1e18;
     let point_rate = forecast.rate_interval()?.midpoint();
-    let prediction = mm_core::facts::LocalFundingPrediction {
-        target_ms: forecast.next_funding_ms, following_ms,
-        rate: Interval { lower: floor as f64 / scale, upper: cap as f64 / scale }.hull(Interval::point(point_rate)),
-        point_rate, point_data_weight: 0.0,
-        evidence_sha256: mm_core::joint::controller::fingerprint(&("bench-venue-forecast-prior", forecast, history))?,
-    };
-    let funding = state.funding_horizon_from_facts(model, &through, Some(&prediction))?;
+    let end_ms = state.config.mandate.expires_ns.unwrap_or(now_ns) / 1_000_000;
+    let mut predictions = Vec::new();
+    let mut target_ms = forecast.next_funding_ms;
+    while target_ms <= end_ms + cadence_ms && (paired || predictions.is_empty()) {
+        let rate = if predictions.is_empty() && !paired {
+            Interval { lower: floor as f64 / scale, upper: cap as f64 / scale }.hull(Interval::point(point_rate))
+        } else {
+            Interval { lower: point_rate - 1e-4, upper: point_rate + 1e-4 }
+        };
+        predictions.push(mm_core::facts::LocalFundingPrediction {
+            target_ms, rate, point_rate, point_data_weight: if paired { 30.0 } else { 0.0 },
+            evidence_sha256: mm_core::joint::controller::fingerprint(&("bench-funding-prediction", forecast, history, target_ms, paired))?,
+        });
+        target_ms += cadence_ms;
+    }
+    let funding = state.funding_horizon_from_facts(model, &through, &predictions)?;
     eprintln!("operating horizon: {:.1} s to the finite-horizon end ({} Funding settlements inside), T in {:.1} h",
         funding.operating_end_ns.saturating_sub(now_ns) as f64 / 1e9, funding.settlements.len(),
         state.config.mandate.expires_ns.unwrap_or(0).saturating_sub(now_ns) as f64 / 3.6e12);
@@ -333,11 +348,9 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         Some(&response), solver_settings.maximum_solver_work, resource_pressure::check_solver_memory)?;
     eprintln!("exit_value::rows: {:.3} ms, {} rows, peak RSS {:.1} MiB (before {:.1} MiB)",
         rows_seconds * 1e3, terminal.1.len(), peak_rss_mib(), rss_before);
-    let orders = learner::order_evidence(state, model, &through, &funding, &terminal.1, authorization, Some(rate.upper))?;
     let inputs = ContinuationInputs {
         official_mark: Ok(mark),
         terminal: Ok((terminal.0.clone(), terminal.1.as_slice())),
-        orders: Ok(orders),
         funding: Ok(funding),
         solver: ContinuationSolverSettings::for_review(authorization, &state.config.contract, 256 << 20)?,
     };
@@ -353,16 +366,15 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     let valid_until_ns = model.expires_ns.min(continuation.valid_until_ns).min(continuation.operating_end_ns)
         .min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
     let solve_started = std::time::Instant::now();
-    let mut residual = None;
-    let result = state.solve_inventory_reference(
+    let (certified, values) = state.solve_inventory_reference(
         now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
-        valid_until_ns, solve_started, resource_pressure::check_solver_memory, &mut residual, None,
+        valid_until_ns, solve_started, resource_pressure::check_solver_memory, None, true,
     )?;
     eprintln!("reference solve: {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
-    let mm_core::engine::InventoryReferenceResult::Solved(certified, values, coverage) = result else {
-        return Err("reference solve returned a frozen perturbation".into());
-    };
     let certified = certified.ok_or("reference solve has no publication certificate")?;
+    if let ContinuationApproximation::LocalReview { solve, .. } = &certified.approximation {
+        eprintln!("reference solve report: {}", serde_json::to_string(solve).map_err(|error| error.to_string())?);
+    }
     Ok(ControlSnapshot {
         sha256_cache: Default::default(),
         schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -377,7 +389,6 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         review_seconds: authorization.review_seconds,
         continuation: std::sync::Arc::new(certified),
         inventory_values: values.into(),
-        stationary_wait_coverage: coverage.into(),
         constraints,
         transport: None,
     })
@@ -526,7 +537,11 @@ fn watermark(sequence: u64) -> mm_core::control::model::Watermark {
 }
 
 fn run() -> Result<()> {
-    let now_ns: u64 = 1_796_043_090_000_000_000;
+    let words: Vec<String> = std::env::args().skip(3).collect();
+    // The cut: 188.5 minutes before a Funding settlement, or 30 minutes
+    // with `f30`.
+    let now_ns: u64 = if words.iter().any(|word| word == "f30") { 1_796_052_600_000_000_000 } else { 1_796_043_090_000_000_000 };
+    let paired = words.iter().any(|word| word == "paired");
     // Inventory at the cut, lots (second argument; flat by default).
     let inventory: i64 = std::env::args().nth(2).map_or(Ok(0), |n| n.parse()).map_err(|_| "inventory must be lots")?;
     // `resting` (third argument): a confirmed bid of 60 lots at the touch and
@@ -535,7 +550,6 @@ fn run() -> Result<()> {
     // cut and not yet answered.
     // `thin`: the disposal depth law learns from thin books (5–400 lots a
     // side in 1–20 levels, a new book each record) instead of this cut's.
-    let words: Vec<String> = std::env::args().skip(3).collect();
     let resting = words.iter().any(|word| word == "resting" || word == "inflight");
     let inflight = words.iter().any(|word| word == "inflight");
     let thin = words.iter().any(|word| word == "thin");
@@ -592,15 +606,17 @@ fn run() -> Result<()> {
     market.memory_initialization_bound = Some(stationary_memory_bound(&market, &watermark(1), 0.99, formed_ns)?);
 
     // Execution law with the shape the Learner publishes from own lifecycles
-    // (Tokyo order of magnitude: confirmations in 3–60 ms).
-    let latency_points = |scale: f64| -> Vec<mm_core::control::model::ConfirmationLatencyPoint> {
-        (1..=20).map(|k| {
-            let seconds = scale * f64::from(k);
-            let cdf = 0.97 * (1.0 - (-f64::from(k) / 4.0).exp());
+    // (Tokyo order of magnitude: confirmations in 3–60 ms). With n = 2000
+    // attempts the Learner keeps the answered times at the CDF levels
+    // i/⌈√n⌉: 97% answered, exponential answer times of mean 12 ms.
+    const ATTEMPTS: u64 = 2000;
+    let levels = (ATTEMPTS as f64).sqrt().ceil();
+    let latency_points = || -> Vec<mm_core::control::model::ConfirmationLatencyPoint> {
+        (1..=(0.97 * levels).floor() as u32).map(|i| {
+            let point = f64::from(i) / levels;
             mm_core::control::model::ConfirmationLatencyPoint {
-                seconds,
-                confirmed: mm_core::control::interval::Interval { lower: (cdf - 0.03).max(0.0), upper: (cdf + 0.03).min(1.0) },
-                point: Some(cdf),
+                seconds: -0.012 * (1.0 - point / 0.97).max(f64::MIN_POSITIVE).ln(),
+                point,
             }
         }).collect()
     };
@@ -617,16 +633,13 @@ fn run() -> Result<()> {
                 informative_generations: 300, odds_score: 0.0, odds_information: 100.0,
             },
         }),
-        touch_shift_rates: [mm_core::control::interval::Interval { lower: 0.3, upper: 0.5 }; 2],
-        touch_shift_up_fraction: [mm_core::control::interval::Interval { lower: 0.4, upper: 0.6 }; 2],
-        post_rejection: Some(mm_core::control::interval::Interval { lower: 0.01, upper: 0.04 }),
         confirmation_latency: Some(mm_core::control::model::ConfirmationLatencyLaw {
-            operations: [latency_points(0.003), latency_points(0.003), latency_points(0.003)],
-            amend_termination: Some(mm_core::control::interval::Interval { lower: 0.0, upper: 0.02 }),
-            amend_terminated: Some(Vec::new()),
+            operations: [latency_points(), latency_points(), latency_points()],
+            amend_terminated: Vec::new(),
+            discretization: [1.0 / levels, 1.0 / levels, 1.0 / levels, 0.0],
         }),
         evidence: mm_core::control::model::ExecutionEvidence {
-            attempts: 2000, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
+            attempts: ATTEMPTS, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
             exposure_seconds: 20_000.0, touch_shifts: [6000, 6000], touch_shift_up: [3000, 3000],
             touch_exposure_seconds: 15_000.0, tracked_orders: 2000, through: watermark(1),
         },
@@ -807,7 +820,18 @@ fn run() -> Result<()> {
     });
     // The control snapshot, by the production Learner path at this cut.
     let state = verified(&state, None)?;
-    let snapshot = control_snapshot(&state, now_ns, &tail, thin)?;
+    let snapshot = control_snapshot(&state, now_ns, &tail, thin, paired)?;
+    // The snapshot as the Learner publishes it: encoded once on its thread
+    // (`Encoded::of`) and written to the WAL at each renewal.
+    let before = peak_rss_mib();
+    let encoding_started = std::time::Instant::now();
+    let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
+    eprintln!("snapshot encoding: {} bytes in {:.2} ms, peak RSS {:.1} MiB (before {before:.1} MiB); covered {:.1} s",
+        encoded.json().len(), encoding_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib(),
+        encoded.active_valid_until_ns().saturating_sub(now_ns) as f64 / 1e9);
+    let snapshot = std::sync::Arc::clone(encoded.value());
+    drop(encoded);
+    let snapshot = std::sync::Arc::unwrap_or_clone(snapshot);
     let state = verified(&state, Some(snapshot))?;
     let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
