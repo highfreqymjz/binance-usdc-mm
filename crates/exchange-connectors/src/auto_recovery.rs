@@ -85,7 +85,9 @@ pub struct Policy {
 #[serde(deny_unknown_fields)]
 pub struct LightPolicy {
     /// A full reconciliation is due this long after the last clean one
-    /// completed; light refreshes stop renewing health from then on.
+    /// completed. Light refreshes keep renewing health while the due one
+    /// is attempted (and retried after a transport or time-bound failure),
+    /// up to `full_valid_ms`.
     pub full_refresh_ms: u64,
     /// Full cycles start at most once per this period, whatever triggers
     /// them (schedule, account event, a light refresh's difference, a
@@ -451,9 +453,17 @@ impl Recovery {
             let now = io.now_ns().unwrap_or(entered.1);
             self.stage_trace.push((entered.0, entered.1, now.saturating_sub(entered.1)));
         }
+        // A cycle that failed on its transport or its time bound read
+        // nothing about the account and committed nothing: the account is
+        // exactly as proven as before it. It is retried; existing health
+        // runs to its own expiry and light refreshes continue within
+        // `full_valid_ms`. Tripping here cleared health and unconfirmed
+        // the position for up to `full_spacing_ms` (60 s on Tokyo) each
+        // time a full cycle ran a few ms past its bound.
         if let Err(reason) = &result
             && reason != crate::service::READ_PENDING
             && !crate::driver::budget_refused(reason)
+            && !crate::driver::recovery_cycle_failed(reason)
         {
             eprintln!("account refresh required: read step failed: {reason}");
             engine.apply(Event::Trip {
@@ -1334,8 +1344,10 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
 ///
 /// A light refresh proves only the current state. It renews health only
 /// while: light refreshes are configured; the kernel's last reconciliation
-/// was a full one without issues, completed less than `full_refresh_ms`
-/// ago and, with one cycle to spare, less than `full_valid_ms` ago; no
+/// was a full one without issues, completed, with one cycle to spare, less
+/// than `full_valid_ms` ago (`full_refresh_due` says when the next full one
+/// is scheduled; a due full cycle that fails on its transport or time bound
+/// does not stop light refreshes before `full_valid_ms`); no
 /// halt a full reconciliation clears is latched (`reconciliation_required`,
 /// `account_refresh_required`, private stream gap, loss, unanchored or
 /// missing snapshot, account modes unproven, recovery not converging, and
@@ -1343,6 +1355,19 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
 /// stream is ready. A private stream gap therefore never renews health by
 /// a light refresh: every gap latches one of those halts until a full
 /// reconciliation clears it.
+/// Whether the scheduled full reconciliation is due: the last clean one
+/// completed `full_refresh_ms` ago or more (or there is none).
+pub fn full_refresh_due(state: &mm_core::engine::State, policy: &Policy, now_ns: u64) -> bool {
+    let Some(light) = policy.light.as_ref() else { return true };
+    state
+        .recovery
+        .as_ref()
+        .filter(|r| r.issues.is_empty())
+        .is_none_or(|report| {
+            now_ns.saturating_sub(report.completed_ns)
+                >= light.full_refresh_ms.saturating_mul(1_000_000)
+        })
+}
 pub fn refresh_refusal(
     state: &mm_core::engine::State,
     session: &Session,
@@ -1368,8 +1393,8 @@ pub fn refresh_refusal(
         .ok_or("no clean full reconciliation")?;
     let ms = |v: u64| v.saturating_mul(1_000_000);
     let age = now_ns.saturating_sub(report.completed_ns);
-    if now_ns < report.completed_ns || age >= ms(light.full_refresh_ms) {
-        return Err("a full reconciliation is due".into());
+    if now_ns < report.completed_ns {
+        return Err("the last full reconciliation is not in the past".into());
     }
     if age.saturating_add(ms(policy.maximum_cycle_ms)) >= ms(light.full_valid_ms) {
         return Err("the last full reconciliation is too old for a light refresh".into());

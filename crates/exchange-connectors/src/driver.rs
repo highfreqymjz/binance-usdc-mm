@@ -859,6 +859,14 @@ impl Driver {
         let Some(light) = &self.config.recovery.light else {
             return Ok((due && self.backoff.ready(now)).then_some(Cycle::Full));
         };
+        let spacing = light
+            .full_spacing_ms
+            .checked_mul(1_000_000)
+            .ok_or("full spacing overflow")?;
+        let full_ready = self
+            .last_full_started_ns
+            .is_none_or(|started| now.saturating_sub(started) >= spacing)
+            && self.backoff.ready(now);
         if !self.full_required
             && crate::auto_recovery::refresh_refusal(
                 engine.state(),
@@ -868,6 +876,14 @@ impl Driver {
             )
             .is_ok()
         {
+            // The scheduled full cycle, once it may start; until then (and
+            // while a failed one waits for its retry) light refreshes keep
+            // renewing health within `full_valid_ms`.
+            if full_ready
+                && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now)
+            {
+                return Ok(Some(Cycle::Full));
+            }
             // At most one per `refresh_ms` (the request budget is sized on
             // it), whatever cleared health in between.
             let refresh = self
@@ -881,14 +897,7 @@ impl Driver {
                 .is_none_or(|started| now.saturating_sub(started) >= refresh);
             return Ok((due && spaced).then_some(Cycle::Light));
         }
-        let spacing = light
-            .full_spacing_ms
-            .checked_mul(1_000_000)
-            .ok_or("full spacing overflow")?;
-        let spaced = self
-            .last_full_started_ns
-            .is_none_or(|started| now.saturating_sub(started) >= spacing);
-        Ok((spaced && self.backoff.ready(now)).then_some(Cycle::Full))
+        Ok(full_ready.then_some(Cycle::Full))
     }
     /// Whether the next full cycle reads the commission rate: always without
     /// light refreshes; with them, when no full cycle of this run proved it
@@ -1526,9 +1535,10 @@ impl Driver {
                         // growing delay as an account change, and bounded
                         // by the same halt; a fatal stop here would leave
                         // resting orders to the venue countdown.
+                        // Nothing was learned about the account: whether a
+                        // full cycle is required is as it was before.
                         self.reads.abandon(engine)?;
                         self.last_recovery_ns = 0;
-                        self.full_required = true;
                         let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
                         self.note_recovery_failed(engine, &reason);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
