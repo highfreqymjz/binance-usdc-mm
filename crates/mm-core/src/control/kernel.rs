@@ -811,9 +811,10 @@ impl InventoryReview {
             })));
         }
         law.validate()?;
-        // With a calendar the reference's solve holds the calendar tables
-        // too; the live decision keeps the same tables without them.
-        self.solve_queue_continuation(&law, law.removal.position_limits, deadline, law.calendar.0.is_some(), work)?;
+        // The tables without the calendar's, to the displayed depth. The
+        // calendar's are solved for a cycle's own positions when it is read
+        // (`queue_continuation_calendar`).
+        self.solve_queue_continuation(&law, law.removal.position_limits, deadline, false, work)?;
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
         Ok(law)
@@ -846,7 +847,9 @@ impl InventoryReview {
 
     /// `queue_continuation_covering` with the calendar tables of the law's
     /// calendar (`QueueCalendar`), for the reference's cycles: held in the
-    /// calendar's own slot. Without a calendar it is the plain one.
+    /// calendar's own slot, to the positions `need` only (a node at x reads
+    /// the positions up to x, never deeper ones). Without a calendar it is
+    /// the plain one.
     pub(crate) fn queue_continuation_calendar(
         &self, law: &QueueServiceLaw, need: [i64; 2], work: &mut dyn SolverWork,
     ) -> Result<std::sync::Arc<QueueContinuationLaw>> {
@@ -878,7 +881,10 @@ impl InventoryReview {
         }
         let mut removal = law.removal;
         for side in 0..2 {
-            removal.position_limits[side] = removal.position_limits[side].max(need[side])
+            // The calendar's tables run to the positions asked for; the
+            // others to the displayed depth at least.
+            let floor = if calendar { 0 } else { removal.position_limits[side] };
+            removal.position_limits[side] = floor.max(need[side])
                 .max(held.as_ref().map_or(0, |solved| solved.sides[side].positions as i64));
         }
         let started = std::time::Instant::now();
@@ -906,13 +912,6 @@ impl InventoryReview {
                 solved.sides[0].ends, solved.sides[1].ends, solved.windows.len() - 1, law.in_flight_seconds,
                 seconds.len(), started.elapsed().as_secs_f64() * 1e3);
         }
-        if calendar {
-            // The same tables without the calendar's serve the live decision:
-            // a copy of them, held beside the calendar's.
-            reserve_solver_items::<f64>(work, solved.main_entries().saturating_mul(4))?;
-            law.continuation.attempt(removal.position_limits);
-            law.continuation.install(std::sync::Arc::new(solved.without_calendar()));
-        }
         Ok(slot.install(std::sync::Arc::new(solved)))
     }
 
@@ -932,14 +931,16 @@ impl InventoryReview {
         self.rows.len()
     }
 
-    /// The work the queue continuation of `queue_service_law` charges, as
-    /// an upper bound: every position up to the limits at the work of one
-    /// position with every measure serving, its convolutions and its reads.
-    /// A read covers the removal mixture's width (`binomial_window`), the
-    /// widest at the deepest position and the review's longest event; the
-    /// groups read are each row in the step, in each window, and at each
-    /// calendar node its pieces (at most the rows and two cuts per row).
-    /// None without the joint law.
+    /// The work a queue continuation charges (`queue_continuation`), as an
+    /// estimate of its own charges: with `months` = 0 the tables without a
+    /// calendar of `queue_service_law` to `position_limits`; with `months`
+    /// calendar nodes the calendar's tables of `queue_continuation_calendar`
+    /// to the positions a cycle reads (`position_limits` = its `need`).
+    /// Per position its convolutions, the whole and window groups' reads
+    /// over their removal mixtures (`binomial_window`, each row at its own
+    /// time), and per calendar node its pieces' gathering and each
+    /// bracket's reads; the positions in doubling ranges, each at its
+    /// deepest. None without the joint law.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_continuation_work(
         &self, in_flight_seconds: f64, months: usize, position_limits: [i64; 2], removal: &super::model::QueueRemovalLaw,
@@ -2343,7 +2344,8 @@ fn queue_continuation(
             // where the published law has to reach, or where the solver
             // budget does: past that they have no value (incomplete), not a
             // failed publication.
-            if removal_rate > 0.0 && (x >= position_limit || work.remaining() < per_position.saturating_mul(2)) {
+            // A calendar's tables run to the positions asked for alone.
+            if (removal_rate > 0.0 || months > 0) && (x >= position_limit || work.remaining() < per_position.saturating_mul(2)) {
                 complete = false;
                 break;
             }
@@ -3073,45 +3075,6 @@ pub(super) struct InFlight {
 }
 
 impl QueueContinuationLaw {
-    /// Entries held by the tables before the calendar's (W … the windows),
-    /// every serving measure's copy: the size of `without_calendar`.
-    fn main_entries(&self) -> usize {
-        self.sides.iter().map(|side| side.channels.iter()
-            .map(|(_, tables)| tables[..side.calendar_base].iter().map(|table| table.len().max(0) as usize).sum::<usize>())
-            .sum::<usize>()).sum()
-    }
-
-    /// The same law without its calendar tables.
-    fn without_calendar(&self) -> Self {
-        // The |·|⁺ tables serve the calendar only: the live copy holds them
-        // empty (each read as 0, and never read).
-        let keep = |index: usize, table: &Series| if index == ABS_MARK || index == ABS_RECEDE_MARK
-            || (index >= WINDOWS && (index - WINDOWS) % WINDOW_TABLES == 2)
-        {
-            Series::new(table.ratio, 0.0)
-        } else {
-            table.clone()
-        };
-        let strip = |side: &QueueContinuation| QueueContinuation {
-            channels: side.channels.iter().map(|(measure, tables)| {
-                (*measure, tables[..side.calendar_base].iter().enumerate().map(|(index, table)| keep(index, table)).collect())
-            }).collect(),
-            positions: side.positions,
-            complete: side.complete,
-            beyond: side.beyond[..side.calendar_base].to_vec(),
-            ends: side.ends,
-            calendar_base: side.calendar_base,
-            removal_bound: side.removal_bound,
-            resolution_bound: Vec::new(),
-        };
-        Self {
-            sides: [strip(&self.sides[0]), strip(&self.sides[1])],
-            fill_seconds: self.fill_seconds,
-            windows: self.windows.clone(),
-            ended_by_budget: self.ended_by_budget,
-            calendar: vec![0.0],
-        }
-    }
 
     /// The exposure of an order that is still live `elapsed` seconds after
     /// its command, whose survival `alive` is a nonincreasing step function
@@ -3591,7 +3554,7 @@ pub(crate) struct CycleTruncation {
 /// `terminal_holding`, `money` over `profit` and `terminal_profit`,
 /// `capital_seconds` over `capital_seconds` and `terminal_capital_seconds`.
 /// A value read from the node errs by at most
-///   money + ν_c·capital_seconds + max_k |h(q + s k)|·seconds + max |V|·mass
+///   money + ν_c·capital_seconds + max_k |h(q + s k)|·seconds + (max V − min V)·mass
 /// (h the holding reward rates, V the values the masses weight), the part
 /// of the published V error (`InventoryValues`) that the sojourn law held.
 /// It is the sum of (`truncated_cycle`):
@@ -3620,8 +3583,11 @@ pub(crate) struct CycleTruncation {
 ///    rejections (their answer time is not retained) and the Post law's
 ///    discretization; the capital of an order not yet in the book over
 ///    E[min(s_P, v)].
-/// 6. capped, each of the four, at what the quantities themselves allow
-///    (the true and the computed mass of each law, and so on).
+/// 6. `mass` is a total variation: the law read at v (the ends by v, then
+///    the terminal flight's ends) against the computed one, both of mass
+///    one, so at most one, and a value read over them errs by at most
+///    (max V − min V)·mass; `money` prices it at the states' money span;
+///    each of the four capped at what the quantities themselves allow.
 /// Every mass term is priced at the money any state can still add, as an
 /// absolute value: the lots' edge and the uncut tables' |C|⁺, |C_R|⁺ and
 /// the longest window's |K^C|⁺ over the positions read (each a conditional
@@ -4275,14 +4241,12 @@ fn truncated_cycle(
         }
         let margin_total: f64 = margins.iter().sum();
         let mut error = TruncationError::default();
-        // A term's mass (Σ |error| over the entries it moves) moves at most
-        // that much probability between states, each worth at most
-        // `state_money` and holding at most its margin to v.
+        // Each term: Σ |error| over the law's entries it moves (`moved`, twice
+        // the probability it moves between states) and over the holdings.
+        let mut moved = 0.0_f64;
         let mut add = |mass: f64, seconds: f64| {
-            error.mass += mass;
+            moved += mass;
             error.seconds += seconds;
-            error.money += mass * state_money;
-            error.capital_seconds += margin_total * (seconds + mass * v);
         };
         // (1) The cell booking: the published law against the same law
         // booked at the cells' left ends; masses and seconds are monotone in
@@ -4298,13 +4262,25 @@ fn truncated_cycle(
         // filled end within A's at the last lot; a change cell's masses
         // within the errors of their four reads, Σ_j at most twice each
         // node's sum; the price changes C and C^R through their own errors.
-        let cells = |field: fn(&CalendarLot) -> f64| (1..=g).map(|h| summed(h, field) + summed(h - 1, field)).sum::<f64>() * 2.0 * live;
+        // A change in a cell that ends at least the flights' settling time
+        // θ_s before v (every Cancel answer step and in-flight window past)
+        // leads to the same states at v, whichever such cell: those cells'
+        // masses enter by their sum, the table at the last of them, so
+        // within that node's errors alone (not each cell's).
+        let settling = knots.last().copied().unwrap_or(0.0).max(windows[last]);
+        let settled = (1..=g).filter(|&h| v - solved.calendar[h] >= settling).last().unwrap_or(0);
+        let cells = |field: fn(&CalendarLot) -> f64| (summed(settled, field)
+            + (settled + 1..=g).map(|h| summed(h, field) + summed(h - 1, field)).sum::<f64>()) * 2.0 * live;
+        let every_cell = |field: fn(&CalendarLot) -> f64| (1..=g).map(|h| summed(h, field) + summed(h - 1, field)).sum::<f64>() * 2.0 * live;
         let changes = cells(|lot| lot.improve) + cells(|lot| lot.recede);
         let resting_error = summed(g, |lot| lot.fill + lot.improve + lot.recede);
         let last_fill = errors[g].last().map_or(0.0, |lot| lot.fill);
+        // The holdings of changed orders differ with the cell (the
+        // never-answered share's), so every cell's errors count there.
         add(
             2.0 * (live * (2.0 * resting_error + last_fill) + changes),
-            2.0 * (live * 2.0 * summed(g, |lot| lot.rest_seconds) + changes * v),
+            2.0 * (live * 2.0 * summed(g, |lot| lot.rest_seconds)
+                + (every_cell(|lot| lot.improve) + every_cell(|lot| lot.recede)) * v),
         );
         let mark_money = 2.0 * money_per_tick.abs() * (live * summed(g, |lot| lot.mark) + cells(|lot| lot.recede_mark));
         // (3) The Cancel flights: each read of the answered share within the
@@ -4338,17 +4314,22 @@ fn truncated_cycle(
         // E[min(s_P, v)].
         let touched = post_touch.coupling(g)? + (1.0 - live) + discretization[0];
         add(2.0 * touched, 2.0 * v * touched);
-        error.capital_seconds += margin_total * clock.post_delay(v)?.0;
-        error.money += mark_money;
-        // (6) No sum of terms exceeds what the quantities themselves allow:
-        // Σ |true − computed| over a law's entries is at most the true mass
-        // (one, and the terminal law the running mass) plus the computed;
-        // the true holding to v at most v and the terminal flight's at most
-        // its seconds (`terminal_order_seconds`); the true money of either
-        // part at most `state_money` (an expected sum of absolute changes);
-        // the true capital the margin over those seconds.
+        // (6) The law read at v (the ends by v, then the terminal flight's
+        // ends) and the computed one both have mass one, so a value V read
+        // over them errs by at most (max V − min V) times their total
+        // variation, half of Σ |error| over the entries, and that is at most
+        // one: `mass`. The states' money spans at most 2 `state_money` (an
+        // expected sum of absolute changes from any state), their capital
+        // the margin to v, both over that moved probability.
+        error.mass = (moved / 2.0).min(1.0);
+        error.money = 2.0 * state_money * error.mass + mark_money;
+        error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v)?.0;
+        // (7) And no sum exceeds what the quantities themselves allow: the
+        // true holding to v at most v and the terminal flight's at most its
+        // seconds (`terminal_order_seconds`); the true money of either part
+        // at most `state_money`; the true capital the margin over those
+        // seconds.
         let absolute = |entries: &[f64]| entries.iter().map(|entry| entry.abs()).sum::<f64>();
-        error.mass = error.mass.min(2.0 + absolute(&cut.running) + absolute(&cut.ended) + absolute(&cut.terminal));
         error.seconds = error.seconds.min(v + order_seconds + absolute(&cut.holding) + absolute(&cut.terminal_holding));
         error.money = error.money.min(2.0 * state_money + cut.profit.abs() + cut.terminal_profit.abs());
         error.capital_seconds = error.capital_seconds.min(margin_total * (v + order_seconds)
