@@ -396,18 +396,18 @@ pub(in crate::model_lifecycle) struct Learning {
     coverage_breaks: u64,
     observed_seconds: f64,
     realized_ticks_squared: f64,
-    /// Drift sample: Σdt, ΣdM and ΣdM² over the same covered increments
-    /// (accumulated since this field existed; zero means no drift evidence).
-    #[serde(default)]
-    drift_sample: [f64; RESPONSES],
     /// Conditional event marks of the public aggressive trades (#407 K1).
     trade_impacts: TradeImpacts,
     /// The last qualified Official Mark receipt as the start of a response
-    /// interval, and the intervals completed. Transient.
+    /// interval. Transient: a restart opens a new interval.
     #[serde(skip)]
     response_anchor: Option<ResponseAnchor>,
-    #[serde(skip)]
-    response_intervals: std::collections::VecDeque<ResponseInterval>,
+    /// Prospective score of the memory response under the market law
+    /// `response_scored_sha256`: (n, Σ e, Σ e², Σ y²) over the completed
+    /// intervals, e = realized mid change y − cᵀΦ(v)h of the response
+    /// installed when the interval began. Restarts with the market law.
+    response_scored_sha256: Option<String>,
+    response_score: [f64; 4],
     last_missing: Option<String>,
 }
 
@@ -458,28 +458,19 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     sums: [Vec<[f64; 7]>; 2],
 }
 
-/// One covered interval between two consecutive Official Mark receipts, for
-/// the prospective score of the memory response (`ResponseScore`): the
-/// Hawkes memory and the external touch mid at its start, the realized mid
-/// change over it. Held in memory only, the most recent
-/// `PublicLearning::minimum_records` of them (the cadence bound of the
-/// Official Mark laws); the Learner thread scores each once.
-#[derive(Clone)]
-pub(in crate::model_lifecycle) struct ResponseInterval {
-    pub start_sequence: u64,
-    pub end_sequence: u64,
-    pub seconds: f64,
-    pub memory: Vec<Vec<f64>>,
-    pub change_ticks: f64,
-}
-
+/// The start of one covered interval between two consecutive Official Mark
+/// receipts, for the prospective score of the memory response
+/// (`ResponseScore`): the Hawkes memory and the external touch mid at the
+/// receipt, and the operator of the response installed in Core at that
+/// receipt, which makes the forecast of the interval. Transient.
 #[derive(Clone)]
 struct ResponseAnchor {
-    sequence: u64,
     receive_ns: u64,
     epoch: u64,
     connection: Option<u32>,
-    market_basis_sha256: String,
+    market_parameters_sha256: String,
+    operator: std::sync::Arc<mm_core::joint::response::ResponseOperator>,
+    beta: Vec<f64>,
     memory: Vec<Vec<f64>>,
     doubled_mid_ticks: i64,
 }
@@ -666,21 +657,6 @@ pub(super) struct Status<'a> {
 
 impl Learning {
     /// Local renewal-reward estimate at a committed discrete receipt cut.
-    /// Sample drift of the covered increments per second, with the
-    /// Chebyshev interval of the ratio estimator at `confidence`: treating
-    /// increments as martingale differences, Var(ΣdM) ≤ ΣdM², so
-    /// |ΣdM/Σdt − μ| ≤ √(ΣdM²)/Σdt/√(1 − confidence) with that probability.
-    pub(in crate::model_lifecycle) fn drift_per_second(&self, confidence: f64) -> Option<Interval> {
-        let [seconds, change, squared] = self.drift_sample;
-        if !(seconds > 0.0 && squared >= 0.0 && confidence > 0.0 && confidence < 1.0) {
-            return None;
-        }
-        let center = change / seconds;
-        let half = (squared.sqrt() / seconds / (1.0 - confidence).sqrt()).next_up();
-        let drift = Interval::new((center - half).next_down(), (center + half).next_up()).ok()?;
-        (drift.lower.is_finite() && drift.upper.is_finite()).then_some(drift)
-    }
-
     pub(in crate::model_lifecycle) fn local_rate(
         &self, state: &State, market: &MarketLaw, through: &mm_core::control::model::Watermark,
     ) -> Result<(Interval, String)> {
@@ -820,46 +796,70 @@ impl Learning {
         &self.trade_impacts
     }
 
-    pub(in crate::model_lifecycle) fn response_intervals(&self) -> impl Iterator<Item = &ResponseInterval> {
-        self.response_intervals.iter()
+    /// The prospective score of the memory response under the law
+    /// `market_parameters_sha256`; None before its first scored interval.
+    pub(in crate::model_lifecycle) fn response_score(&self, market_parameters_sha256: &str)
+        -> Option<mm_core::joint::response::ResponseScore>
+    {
+        let [n, error, squared, realized] = self.response_score;
+        (self.response_scored_sha256.as_deref() == Some(market_parameters_sha256) && n >= 1.0).then(|| {
+            mm_core::joint::response::ResponseScore {
+                intervals: n as u64, error_ticks: error / n, error_ticks_squared: squared / n,
+                realized_ticks_squared: realized / n,
+            }
+        })
     }
 
     /// A qualified Official Mark receipt closes the response interval its
-    /// predecessor opened (same connection run and observation basis, within
-    /// the covered age) and opens the next. A receipt whose memory or touch
-    /// is unavailable opens none.
+    /// predecessor opened (same connection run and market law, within the
+    /// covered age): the realized mid change is scored against the forecast
+    /// of the response that was installed when the interval began, once. It
+    /// then opens the next interval with the response installed now. A
+    /// receipt without memory, touch or an installed response for the
+    /// installed law opens none.
     fn observe_response_interval(&mut self, batch: &LearningReceipt<'_>, current: &Observation, policy: &PublicLearning) {
         let state = batch.applied_state;
         let anchor = (|| -> Result<ResponseAnchor> {
             let model = state.model.as_ref().ok_or("no installed model")?;
             let market = state.market.as_ref().filter(|market| market.degraded.is_none())
                 .ok_or("market coordinates unavailable")?;
+            let response = state.control.as_ref().and_then(|control| control.active_continuation().price_response())
+                .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
+                .ok_or("no installed conditional price response")?;
             let mut memory = market.memory.clone();
             memory.advance(&model.market.parameters,
                 mm_core::control::model::model_time(model.market.time_origin_ns, current.receive_ns)?)?;
             let touch = state.external_touch()?;
             Ok(ResponseAnchor {
-                sequence: batch.record_sequence, receive_ns: current.receive_ns,
-                epoch: current.epoch, connection: current.connection,
-                market_basis_sha256: current.market_basis_sha256.clone(), memory: memory.h,
+                receive_ns: current.receive_ns, epoch: current.epoch, connection: current.connection,
+                market_parameters_sha256: model.market.parameters_sha256.clone(),
+                operator: response.operator(&model.market.parameters)?,
+                beta: model.market.parameters.beta.clone(), memory: memory.h,
                 doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
             })
         })().ok();
         if let (Some(start), Some(end)) = (&self.response_anchor, &anchor)
             && start.epoch == end.epoch && start.connection == end.connection
-            && start.market_basis_sha256 == end.market_basis_sha256
+            && start.market_parameters_sha256 == end.market_parameters_sha256
             && let Some(duration) = end.receive_ns.checked_sub(start.receive_ns)
                 .filter(|&ns| ns > 0 && ns <= policy.maximum_market_age_ns)
         {
-            let capacity = usize::try_from(policy.minimum_records).unwrap_or(usize::MAX).max(1);
-            while self.response_intervals.len() >= capacity {
-                self.response_intervals.pop_front();
+            let mut row = vec![0.0; start.operator.dimension()];
+            let forecast = start.operator.response_row(duration as f64 / 1e9, &mut row)
+                .and_then(|()| start.operator.decayed(&row, &start.memory, &start.beta, 0.0));
+            if let Ok(forecast) = forecast {
+                if self.response_scored_sha256.as_deref() != Some(start.market_parameters_sha256.as_str()) {
+                    self.response_scored_sha256 = Some(start.market_parameters_sha256.clone());
+                    self.response_score = [0.0; 4];
+                }
+                let realized = (end.doubled_mid_ticks - start.doubled_mid_ticks) as f64 / 2.0;
+                let error = realized - forecast;
+                let [n, sum, squared, scale] = self.response_score;
+                let next = [n + 1.0, sum + error, squared + error * error, scale + realized * realized];
+                if next.iter().all(|value| value.is_finite()) {
+                    self.response_score = next;
+                }
             }
-            self.response_intervals.push_back(ResponseInterval {
-                start_sequence: start.sequence, end_sequence: end.sequence,
-                seconds: duration as f64 / 1e9, memory: start.memory.clone(),
-                change_ticks: (end.doubled_mid_ticks - start.doubled_mid_ticks) as f64 / 2.0,
-            });
         }
         self.response_anchor = anchor;
     }
@@ -989,12 +989,7 @@ impl Learning {
                 self.covered_increments = self.covered_increments.checked_add(1).ok_or("Official-Mark increment count overflow")?;
                 self.observed_seconds += observed[0];
                 self.realized_ticks_squared += observed[2];
-                for (sum, value) in self.drift_sample.iter_mut().zip(observed) {
-                    *sum += value;
-                }
-                if !self.observed_seconds.is_finite() || !self.realized_ticks_squared.is_finite()
-                    || self.drift_sample.iter().any(|sum| !sum.is_finite())
-                {
+                if !self.observed_seconds.is_finite() || !self.realized_ticks_squared.is_finite() {
                     return Err("Official-Mark realized statistics overflow".into());
                 }
                 self.last_missing = None;
@@ -1058,6 +1053,7 @@ impl Learning {
             || !self.observed_seconds.is_finite() || self.observed_seconds < 0.0
             || !self.realized_ticks_squared.is_finite() || self.realized_ticks_squared < 0.0
             || !self.trade_impacts.finite()
+            || self.response_score.iter().any(|value| !value.is_finite())
             || self.moments.triangular.iter().flatten()
                 .chain(self.moments.transformed.iter().flatten())
                 .chain(self.moments.residual_cross.iter().flatten()).any(|value| !value.is_finite())

@@ -32,7 +32,10 @@
 //! there is no cancellation. `defect` reports max |DΦ(v) − e^{Dv} + I| over
 //! the nodes, the residual of the identity the integral satisfies.
 //! A response at any v ≤ the largest node is composed from the cached nodes
-//! by Φ(a + b) = Φ(b) + Φ(a)e^{Db} with vector–matrix products only.
+//! by Φ(a + b) = Φ(b) + Φ(a)e^{Db} with vector–matrix products only. The
+//! decision path reads only the last node, cᵀΦ(L) (`horizon_row`); a
+//! composed row serves the prospective score of the response on the
+//! Official Mark clock.
 use super::hawkes::Parameters;
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -138,7 +141,7 @@ pub struct PriceResponse {
 }
 
 #[derive(Clone, Default)]
-struct CachedOperator(OnceLock<Arc<ResponseOperator>>);
+struct CachedOperator(OnceLock<std::result::Result<Arc<ResponseOperator>, String>>);
 
 impl PartialEq for CachedOperator {
     fn eq(&self, _: &Self) -> bool {
@@ -149,8 +152,9 @@ impl PartialEq for CachedOperator {
 impl std::fmt::Debug for CachedOperator {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0.get() {
-            Some(operator) => write!(formatter, "ResponseOperator({} nodes, defect {:e})",
+            Some(Ok(operator)) => write!(formatter, "ResponseOperator({} nodes, defect {:e})",
                 operator.nodes.len(), operator.defect),
+            Some(Err(reason)) => write!(formatter, "ResponseOperator(unavailable: {reason})"),
             None => formatter.write_str("ResponseOperator(absent)"),
         }
     }
@@ -209,16 +213,11 @@ impl PriceResponse {
 
     /// The operator of these inputs under `law`, which must be the law
     /// `market_parameters_sha256` names (the caller holds that identity).
-    /// Built at most once per value.
+    /// Built at most once per value; a failed build is kept as well.
     pub fn operator(&self, law: &Parameters) -> Result<Arc<ResponseOperator>> {
-        if let Some(operator) = self.operator.0.get() {
-            return Ok(Arc::clone(operator));
-        }
-        let built = Arc::new(ResponseOperator::build(law, &self.impacts, self.maximum_seconds)?);
-        Ok(match self.operator.0.set(Arc::clone(&built)) {
-            Ok(()) => built,
-            Err(_) => self.operator.0.get().cloned().unwrap_or(built),
-        })
+        self.operator.0.get_or_init(|| {
+            ResponseOperator::build(law, &self.impacts, self.maximum_seconds).map(Arc::new)
+        }).clone()
     }
 }
 
@@ -379,9 +378,9 @@ impl ResponseOperator {
         self.dimension
     }
 
-    /// Scalar operations of one `response_row`, for work accounting.
-    pub fn work(&self) -> usize {
-        (self.nodes.len() + 64).saturating_mul(self.dimension * self.dimension)
+    /// cᵀΦ(L) at the horizon L the operator was built for: its last node.
+    pub fn horizon_row(&self) -> &[f64] {
+        self.nodes.last().map_or(&[], |node| node.response.as_slice())
     }
 
     /// cᵀΦ(seconds) into `out` (ticks·s per unit of memory, by coordinate).

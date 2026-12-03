@@ -2523,11 +2523,10 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
+    state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
-    let drift = official_mark.drift_per_second(confidence);
     // The response operator of the installed law at the learned event marks
     // (#407 K1), over the operating horizon: built here, on the Learner
     // thread, and carried in memory with the evidence.
@@ -2535,68 +2534,16 @@ fn local_mark_risk(
     let mut price_response = official_mark.trade_impacts()
         .response(&model.market, &model.market_basis_sha256()?, horizon_seconds);
     let operator = price_response.as_ref().map(|response| response.operator(&model.market.parameters)).transpose()?;
-    // Prospective score of the memory response (#407 K1): the response
-    // published at the previous cut forecasts the mid change of every
-    // covered Official-Mark interval that began after that cut; each
-    // interval is scored once, before this cut's response replaces it.
-    {
-        struct Forecast {
-            response: mm_core::joint::response::PriceResponse,
-            operator: std::sync::Arc<mm_core::joint::response::ResponseOperator>,
-            published_sequence: u64,
-            scored_sequence: u64,
-            /// (n, Σ e, Σ e², Σ y²).
-            sums: [f64; 4],
-        }
-        static FORECAST: std::sync::Mutex<Option<Forecast>> = std::sync::Mutex::new(None);
-        let mut held = FORECAST.lock().map_err(|_| "conditional price response score lock poisoned")?;
-        let mut carried = ([0.0; 4], through.sequence);
-        if let Some(forecast) = held.as_mut()
-            .filter(|forecast| forecast.response.market_parameters_sha256 == model.market.parameters_sha256)
-        {
-            let mut row = vec![0.0; forecast.operator.dimension()];
-            for interval in official_mark.response_intervals() {
-                if interval.start_sequence <= forecast.published_sequence
-                    || interval.end_sequence <= forecast.scored_sequence
-                    || interval.end_sequence > through.sequence
-                    || forecast.operator.response_row(interval.seconds, &mut row).is_err()
-                {
-                    continue;
-                }
-                let Ok(predicted) = forecast.operator.decayed(&row, &interval.memory, &model.market.parameters.beta, 0.0) else { continue };
-                let error = interval.change_ticks - predicted;
-                let next = [forecast.sums[0] + 1.0, forecast.sums[1] + error, forecast.sums[2] + error * error,
-                    forecast.sums[3] + interval.change_ticks * interval.change_ticks];
-                if next.iter().all(|value| value.is_finite()) {
-                    forecast.sums = next;
-                }
-                forecast.scored_sequence = forecast.scored_sequence.max(interval.end_sequence);
-            }
-            carried = (forecast.sums, forecast.scored_sequence.max(through.sequence));
-        }
-        if let (Some(response), Some(operator)) = (price_response.as_mut(), operator.as_ref()) {
-            let [n, error, squared, realized] = carried.0;
-            response.prospective = (n >= 1.0).then(|| mm_core::joint::response::ResponseScore {
-                intervals: n as u64, error_ticks: error / n, error_ticks_squared: squared / n,
-                realized_ticks_squared: realized / n,
-            });
-            // A publication at the same or an earlier cut keeps the forecast
-            // already standing: it has scored nothing yet.
-            if held.as_ref().is_none_or(|forecast| forecast.published_sequence < through.sequence
-                || forecast.response.market_parameters_sha256 != model.market.parameters_sha256)
-            {
-                *held = Some(Forecast {
-                    response: response.clone(), operator: std::sync::Arc::clone(operator),
-                    published_sequence: through.sequence, scored_sequence: carried.1, sums: carried.0,
-                });
-            }
-        }
+    // Its prospective score over the Official-Mark intervals completed so
+    // far (#407 K1), kept by the public learner with its checkpoint.
+    if let Some(response) = price_response.as_mut() {
+        response.prospective = official_mark.response_score(&model.market.parameters_sha256);
     }
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("official mark: variance {rate:?} ticks²/s drift {drift:?} ticks/s at confidence {confidence}");
+            eprintln!("official mark: variance {rate:?} ticks²/s");
             eprintln!("conditional price response (per law channel: events, mean g, mean mid jump ticks, its standard error): {:?}; operator defect {:?} over {horizon_seconds} s",
                 price_response.as_ref().map(|response| response.impacts.iter()
                     .map(|impact| (impact.events, impact.excitation_strength, impact.jump_ticks, impact.jump_standard_error()))
@@ -2613,10 +2560,6 @@ fn local_mark_risk(
                     .map(|score| (score.intervals, score.error_ticks, score.error_ticks_squared, score.realized_ticks_squared)));
         }
     }
-    let law = match drift {
-        Some(drift) => fingerprint(&("local-mark-drift-v1", &law, drift, confidence))?,
-        None => law,
-    };
     let law = match &price_response {
         Some(response) => fingerprint(&("local-conditional-price-response-v1", &law, response))?,
         None => law,
@@ -2635,7 +2578,6 @@ fn local_mark_risk(
             clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
-            drift_ticks_per_second: drift,
         },
         price_response,
     })
@@ -3736,7 +3678,7 @@ impl ControlSolver {
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>

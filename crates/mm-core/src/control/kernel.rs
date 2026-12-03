@@ -70,8 +70,6 @@ pub struct KernelInput<'a> {
     /// Venue requests the action spends at the cut.
     pub requests: f64,
     /// Conditional price response of the market law (K1), when published.
-    /// Every row of the step is valued to the step's own deadline, the
-    /// common endpoint H = cut + `horizon_seconds`.
     pub price_response: Option<&'a crate::joint::response::PriceResponse>,
 }
 
@@ -138,48 +136,31 @@ pub(super) struct PointRow {
 }
 
 /// Point conditional price of one review row in the prediction coordinate
-/// M̃ = BBO mid + Ψ(W; h) (design K1, K4 potential transformation with
-/// α = M̃ − Official Mark), ticks. h is the Hawkes memory and W the review
-/// horizon `KernelInput::horizon_seconds`: the rows of one step share the
-/// endpoint H = t + W, the step's deadline, by which every row has stopped
-/// (design K3: a common H, every stopping time ≤ H). The response is not
-/// extrapolated past the review that consumes it; what follows H belongs
-/// to the successor's own review.
+/// M̃ = BBO mid + Ψ(L; h) (design K1; K4 potential transformation with
+/// α = M̃ − Official Mark and Φ = u·q·α), ticks. h is the Hawkes memory and
+/// L the horizon of the published response,
+/// `PriceResponse::maximum_seconds`: one L for every cut, so α is a function
+/// of the state alone and Φ(s′) of one step is the Φ(s) of the next (the
+/// telescoping of design §8). cᵀΦ(L) is read once per cut.
 ///
-/// `reference_ticks` is M̃ at the cut: mid_t + Ψ(W; h_t).
-/// `change_ticks` is E[mid_H | row] less M̃ at the cut:
-///   aggregate trade of channel i at v:  d_i + Ψ(W−v; e^{−Bv}h_t + βḡ_i e_i) − Ψ(W; h_t),
-///   touch shift at v:                   Δmid + Ψ(W−v; e^{−Bv}h_t) − Ψ(W; h_t),
-///   nothing by the horizon v:           Ψ(W−v; e^{−Bv}h_t) − Ψ(W; h_t),
-/// with d_i, ḡ_i the learned event marks (`joint::response::EventImpact`)
-/// and v the row's point (conditional mean) time.
+/// With h′ = e^{−Bv}h_t the memory after v seconds without an event:
+///   aggregate trade of quantity S on channel i:
+///       d_i(S) + ḡ_i(S)·e_i + Ψ(L; h′) − Ψ(L; h_t),   e_i = Σ_k β_k [cᵀΦ(L)]_(i,k),
+///   touch shift:           Δmid + Ψ(L; h′) − Ψ(L; h_t),
+///   nothing by the horizon:        Ψ(L; h′) − Ψ(L; h_t),
+/// d_i(S), ḡ_i(S) the learned marks of the trade's quantity class
+/// (`joint::response::QuantityImpact`), v the row's point time.
+/// `carried_ticks` is the part no quantity changes (for a row that is not a
+/// trade, its whole change); `change_ticks` is the row's mean, over the
+/// quantity law for a trade row. With I_i(x) = E[d_i(S) + ḡ_i(S)e_i; S ≥ x]
+/// and T_i(x) = P(S ≥ x) of the channel (`InventoryReview::point_service`),
+///   E[change · 1{S ≥ x}] = I_i(x) + `carried_ticks`·T_i(x).
 /// A position q held through the row earns u·q·change; a fill of side s at
-/// p earns u·s·(reference + change − p): the transformed step reward
-/// D′ = D + Φ(s′) − Φ(s), Φ = u·q·α, whose position term is a martingale
-/// increment under the model up to the baseline-driven drift
-/// Σ_i μ_i(d_i + ḡ_i e_i), which the rows carry once through their own
-/// probabilities. The next cut's potential is Ψ(W′; h′) at its own review
-/// horizon W′, not the Ψ(W−v; h′) credited here.
-///
-/// Quantity of the aggregate trade (design K1 joint marks, K4 C_k). The
-/// trade's own jump d_i(S) and memory strength ḡ_i(S) depend on its quantity
-/// S through its mark category, so given S the change of a trade row is
-///   d_i(S) + ḡ_i(S)·`excitation_ticks` + `carried_ticks`,
-/// with `excitation_ticks` = Σ_k β_k [cᵀΦ(W−v)]_(i,k) the response to a unit
-/// of excitation strength and `carried_ticks` = Ψ(W−v; e^{−Bv}h_t) − Ψ(W; h_t)
-/// the part no quantity changes. `change_ticks` of a trade row is its mean
-/// over the quantity law. E[change · 1{S ≥ x}] is then
-///   D_i(x) + `excitation_ticks`·G_i(x) + `carried_ticks`·T_i(x),
-/// D_i(x) = E[d_i(S); S ≥ x], G_i(x) = E[ḡ_i(S); S ≥ x], T_i(x) = P(S ≥ x)
-/// (`InventoryReview::point_service_marks`, `point_service_tail`): the two
-/// row scalars and three functions of the channel that every row shares.
+/// p earns u·s·(M̃_t + change − p), M̃_t = `InventoryReview::point_reference_ticks`:
+/// the transformed step reward D′ = D + Φ(s′) − Φ(s).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PointPrice {
     pub change_ticks: f64,
-    pub reference_ticks: f64,
-    /// Zero for a row that is not an aggregate trade.
-    pub excitation_ticks: f64,
-    /// For a row that is not an aggregate trade: its whole change.
     pub carried_ticks: f64,
 }
 
@@ -426,22 +407,14 @@ impl InventoryReview {
         let mut rows = kernel.review_rows(input, deadline_seconds.lower, work)?;
         // The Official Mark law bounds each row's second moment E[dM^2];
         // |E[dM]| <= sqrt(E[dM^2]) (Cauchy-Schwarz) bounds the row's expected
-        // Mark change inside the valuation domain. With drift evidence the
-        // expected change is also the drift interval over the row's time
-        // (§3.4: α(u) with its uncertainty). Like the second moment these
-        // are the law's estimates, not pathwise bounds.
+        // Mark change inside the valuation domain. Like the second moment
+        // this is the law's estimate, not a pathwise bound.
         for row in rows.iter_mut() {
             let second = input.mark_variation.for_review(row.time_support_seconds)?;
             if second.upper.is_finite() && second.upper >= 0.0 {
                 let mean = Interval::point(second.upper).sqrt()?.upper;
                 row.mark_change_ticks = row.mark_change_ticks.clamp(-mean, mean)
                     .unwrap_or(Interval::new(-mean, mean)?);
-            }
-            if let Some(drift) = input.mark_variation.drift_ticks_per_second {
-                let expected = drift.mul(row.time_support_seconds)?;
-                if let Ok(narrowed) = row.mark_change_ticks.clamp(expected.lower, expected.upper) {
-                    row.mark_change_ticks = narrowed;
-                }
             }
         }
         if deadline_seconds.lower != deadline_seconds.upper {
@@ -628,9 +601,7 @@ impl InventoryReview {
                 support_upper_seconds: row.time_support_seconds.upper,
                 aggressor,
                 channel: row.aggregate_channel.filter(|_| aggressor.is_some()),
-                mark_change_ticks: price.change_ticks,
-                fill_reference_ticks: price.reference_ticks,
-                excitation_ticks: price.excitation_ticks,
+                price_change_ticks: price.change_ticks,
                 carried_ticks: price.carried_ticks,
                 mark_variance_ticks: variance,
                 bid_after_ticks: row.bid_after_ticks,
@@ -647,36 +618,27 @@ impl InventoryReview {
         Ok(rows)
     }
 
-    /// P(S ≥ ⌈threshold⌉) of one aggregate trade's quantity on `channel`
-    /// under the point quantity law: the same-price FIFO tail of an order
-    /// whose point queue ahead plus own lots is `threshold` (#407 K2).
-    pub(super) fn point_service_tail(&self, channel: usize, threshold: f64) -> Result<f64> {
+    /// (T(x), I(x)) at x = ⌈threshold⌉ on `channel`: P(S ≥ x) and
+    /// E[d(S) + ḡ(S)e; S ≥ x] (ticks) of one aggregate trade's quantity
+    /// (#407 K1/K4), from one evaluation of the threshold. With a row's
+    /// `carried_ticks` k they give E[ΔM̃ · 1{S ≥ x}] = I + k·T.
+    pub(super) fn point_service(&self, channel: usize, threshold: f64) -> Result<(f64, f64)> {
         let quantities = self.kernel.quantity_laws.get(channel).ok_or("point service channel outside the market law")?;
-        let threshold = threshold.ceil();
-        if !(threshold.is_finite() && threshold < i64::MAX as f64) {
-            return Err("Unknown: point service threshold outside the quantity law".into());
-        }
-        Ok(quantities.point_tail(threshold as i64))
+        let x = service_threshold(threshold, 0)?;
+        Ok((quantities.point_tail(x), self.impact_pmf(channel)?.tail(x.max(1))))
     }
 
-    /// [D(x), G(x)] at x = ⌈threshold⌉ on `channel`: E[d(S); S ≥ x] (ticks)
-    /// and E[ḡ(S); S ≥ x] of one aggregate trade's quantity, the class marks
-    /// of the published response over the point quantity law (#407 K1/K4).
-    /// With a row's two scalars they give its E[ΔM̃ · 1{S ≥ x}].
-    pub(super) fn point_service_marks(&self, channel: usize, threshold: f64) -> Result<[f64; 2]> {
-        let [jump, strength] = self.impact_pmfs(channel)?;
-        let threshold = threshold.ceil();
-        if !(threshold.is_finite() && threshold < i64::MAX as f64) {
-            return Err("Unknown: point service threshold outside the quantity law".into());
-        }
-        Ok([jump.tail((threshold as i64).max(1)), strength.tail((threshold as i64).max(1))])
-    }
-
-    /// The quantity law of `channel` weighted by the class jump and by the
-    /// class strength, for convolutions over the trade's quantity.
-    pub(super) fn impact_pmfs(&self, channel: usize) -> Result<&[ServicePmf; 2]> {
-        self.kernel.point_prices.as_ref().and_then(|prices| prices.quantity.get(channel))
+    /// The quantity law of `channel` weighted by the class mark
+    /// d(S) + ḡ(S)e, for convolutions over the trade's quantity.
+    pub(super) fn impact_pmf(&self, channel: usize) -> Result<&ServicePmf> {
+        self.kernel.point_prices.as_ref().and_then(|prices| prices.impact.get(channel))
             .ok_or_else(|| "Unknown: no conditional price response by quantity for this channel".into())
+    }
+
+    /// M̃ at the cut: mid + Ψ(L; h), ticks.
+    pub(super) fn point_reference_ticks(&self) -> Result<f64> {
+        self.kernel.point_prices.as_ref().map(|prices| prices.reference_ticks)
+            .ok_or_else(|| "Unknown: no conditional price response at this cut".into())
     }
 
     pub(super) fn market_parameters_sha256(&self) -> &str {
@@ -697,8 +659,7 @@ impl InventoryReview {
             probability: row.probability,
             elapsed_seconds: row.elapsed_seconds,
             support_upper_seconds: row.support_upper_seconds,
-            mark_change_ticks: row.mark_change_ticks,
-            excitation_ticks: row.excitation_ticks,
+            price_change_ticks: row.price_change_ticks,
             carried_ticks: row.carried_ticks,
             trade: row.aggressor.zip(row.channel),
             touch_changed: row.bid_after_ticks != self.touch.bid_ticks || row.ask_after_ticks != self.touch.ask_ticks,
@@ -711,8 +672,7 @@ impl InventoryReview {
                 elapsed_seconds: row.elapsed_seconds,
                 aggressor: row.aggressor?,
                 channel: row.channel?,
-                mark_change_ticks: row.mark_change_ticks,
-                excitation_ticks: row.excitation_ticks,
+                price_change_ticks: row.price_change_ticks,
                 carried_ticks: row.carried_ticks,
             })).collect(),
             events,
@@ -744,7 +704,7 @@ impl InventoryReview {
         let started = std::time::Instant::now();
         let budget = work.remaining();
         let impacts = &self.kernel.point_prices.as_ref()
-            .ok_or("Unknown: the queue continuation has no conditional price response by quantity")?.quantity;
+            .ok_or("Unknown: the queue continuation has no conditional price response by quantity")?.impact;
         let solved = queue_continuation(&law.events, &self.kernel.quantity_laws, impacts, work)?;
         let charged = budget.saturating_sub(work.remaining());
         static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -789,12 +749,12 @@ impl InventoryReview {
 /// channel c its mass π_c, mark change m_c, time e_c, tail T_c(x) = P(S ≥ x)
 /// and convolution (p_c ∗ f)(x) = Σ_{k<x} P(S = k) f(x − k):
 ///   W(x)(1 − p₀) = Σ_c π_c [T_c(x) + (p_c ∗ W)(x)]                 fill probability
-///   C(x)(1 − p₀) = M₀ W(x) + Σ_c [π_c (D_c + d_c ∗ W)(x) + ε_c (G_c + g_c ∗ W)(x)
-///                                  + κ_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ C)(x)]
+///   C(x)(1 − p₀) = M₀ W(x) + Σ_c [π_c (I_c + i_c ∗ W)(x) + κ_c (T_c + p_c ∗ W)(x)
+///                                  + π_c (p_c ∗ C)(x)]
 /// where the change of a serving row r given its quantity S is
-/// d_c(S) + ḡ_c(S) e_r + k_r (`PointPrice`), ε_c = Σ_r π_r e_r, κ_c = Σ_r π_r k_r,
-/// d_c and g_c are the quantity law weighted by the class marks and
-/// D_c, G_c their tails: the filling event contributes E[change; S ≥ x]
+/// d_c(S) + ḡ_c(S) e_c + k_r (`PointPrice`), κ_c = Σ_r π_r k_r, i_c is the
+/// quantity law weighted by the class mark d_c(S) + ḡ_c(S) e_c and I_c its
+/// tail: the filling event contributes E[change; S ≥ x]
 /// and an event that leaves the lot at x − S carries E[change; S = k] into
 /// the later fill, both by the trade's quantity.
 ///   F(x)(1 − p₀) = E₀ W(x) + Σ_c [e_c (T_c + p_c ∗ W)(x) + π_c (p_c ∗ F)(x)]
@@ -810,7 +770,7 @@ impl InventoryReview {
 /// probability (1 − P(touch change))^N ≤ ε (binary64), and no event lasts
 /// longer than its row's time support.
 fn queue_continuation(
-    rows: &[QueueEventRow], quantity_laws: &[AggregateQuantityLaw], impacts: &[[ServicePmf; 2]],
+    rows: &[QueueEventRow], quantity_laws: &[AggregateQuantityLaw], impacts: &[ServicePmf],
     work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
     if impacts.len() != quantity_laws.len() {
@@ -829,8 +789,8 @@ fn queue_continuation(
     let mut longest_fill = 0.0_f64;
     let mut sides = Vec::with_capacity(2);
     for side in [-1_i8, 1] {
-        // (channel, mass, mass × e, mass × k, mass × time) of the serving rows.
-        let mut channels: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+        // (channel, mass, mass × k, mass × time) of the serving rows.
+        let mut channels: Vec<(usize, f64, f64, f64)> = Vec::new();
         let (mut idle_mark, mut idle_seconds) = (0.0, 0.0);
         for row in rows.iter().filter(|row| !row.touch_changed) {
             match row.trade {
@@ -841,16 +801,15 @@ fn queue_continuation(
                     match channels.iter_mut().find(|entry| entry.0 == channel) {
                         Some(entry) => {
                             entry.1 += row.probability;
-                            entry.2 += row.probability * row.excitation_ticks;
-                            entry.3 += row.probability * row.carried_ticks;
-                            entry.4 += row.probability * row.elapsed_seconds;
+                            entry.2 += row.probability * row.carried_ticks;
+                            entry.3 += row.probability * row.elapsed_seconds;
                         }
-                        None => channels.push((channel, row.probability, row.probability * row.excitation_ticks,
+                        None => channels.push((channel, row.probability,
                             row.probability * row.carried_ticks, row.probability * row.elapsed_seconds)),
                     }
                 }
                 _ => {
-                    idle_mark += row.probability * row.mark_change_ticks;
+                    idle_mark += row.probability * row.price_change_ticks;
                     idle_seconds += row.probability * row.elapsed_seconds;
                 }
             }
@@ -862,7 +821,7 @@ fn queue_continuation(
             [Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, 0.0), Series::new(ratio, beyond_rest)]
         }).collect();
         let per_position = channels.iter().map(|&(channel, ..)| pmfs[channel].work()).sum::<usize>()
-            .saturating_mul(6).saturating_add(4);
+            .saturating_mul(5).saturating_add(4);
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut x: i64 = 0;
         loop {
@@ -870,13 +829,12 @@ fn queue_continuation(
             work.charge(per_position)?;
             reserve_solver_items::<f64>(work, series.len().saturating_mul(12))?;
             let (mut fill, mut mark, mut seconds, mut rest) = (0.0, 0.0, 0.0, resting_seconds);
-            for (&(channel, mass, mass_excitation, mass_carried, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
+            for (&(channel, mass, mass_carried, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
                 let pmf = &pmfs[channel];
-                let [jump, strength] = &impacts[channel];
+                let impact = &impacts[channel];
                 let reached = quantity_laws[channel].point_tail(x) + pmf.convolve(w, x, x - 1)?;
                 fill += mass * reached;
-                mark += mass * (jump.tail(x) + jump.convolve(w, x, x - 1)?)
-                    + mass_excitation * (strength.tail(x) + strength.convolve(w, x, x - 1)?)
+                mark += mass * (impact.tail(x) + impact.convolve(w, x, x - 1)?)
                     + mass_carried * reached + mass * pmf.convolve(c, x, x - 1)?;
                 seconds += mass_seconds * reached + mass * pmf.convolve(f, x, x - 1)?;
                 rest += mass * pmf.convolve(d, x, x - 1)?;
@@ -1095,15 +1053,8 @@ pub(super) struct LivePointRow {
     /// The aggressor of a same-price aggregate trade row.
     pub aggressor: Option<i8>,
     pub channel: Option<usize>,
-    /// Point conditional change of the prediction price over the row
-    /// (`PointPrice::change_ticks`).
-    pub mark_change_ticks: f64,
-    /// The prediction price at the cut, which a fill in the row is valued
-    /// from: reference + change − price (`PointPrice::reference_ticks`).
-    pub fill_reference_ticks: f64,
-    /// `PointPrice::excitation_ticks` and `PointPrice::carried_ticks`: with
-    /// the channel's D, G and T, E[change · 1{S ≥ x}] of a trade row.
-    pub excitation_ticks: f64,
+    /// `PointPrice::change_ticks` and `PointPrice::carried_ticks`.
+    pub price_change_ticks: f64,
     pub carried_ticks: f64,
     /// Point Official Mark variance over the row, ticks².
     pub mark_variance_ticks: f64,
@@ -1155,9 +1106,8 @@ pub struct QueueEventRow {
     pub elapsed_seconds: f64,
     /// Upper end of the row's time support, seconds.
     pub support_upper_seconds: f64,
-    pub mark_change_ticks: f64,
-    /// `PointPrice::excitation_ticks` and `carried_ticks` of the row.
-    pub excitation_ticks: f64,
+    /// `PointPrice::change_ticks` and `carried_ticks` of the row.
+    pub price_change_ticks: f64,
     pub carried_ticks: f64,
     /// (aggressor, channel) of a same-price aggregate trade row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1256,9 +1206,8 @@ pub struct QueueServiceRow {
     /// The trade's aggressor: it serves resting orders of side −aggressor.
     pub aggressor: i8,
     pub channel: usize,
-    pub mark_change_ticks: f64,
-    /// `PointPrice::excitation_ticks` and `carried_ticks` of the row.
-    pub excitation_ticks: f64,
+    /// `PointPrice::change_ticks` and `carried_ticks` of the row.
+    pub price_change_ticks: f64,
     pub carried_ticks: f64,
 }
 
@@ -1272,15 +1221,13 @@ impl QueueServiceLaw {
             || self.rows.iter().any(|row| !matches!(row.aggressor, -1 | 1)
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
-                || !row.mark_change_ticks.is_finite()
-                || !row.excitation_ticks.is_finite() || !row.carried_ticks.is_finite())
+                || !row.price_change_ticks.is_finite() || !row.carried_ticks.is_finite())
             || !(event_mass <= 1.0 + self.events.len() as f64 * f64::EPSILON)
             || self.events.iter().any(|row| row.trade.is_some_and(|(aggressor, _)| !matches!(aggressor, -1 | 1))
                 || !(row.probability.is_finite() && row.probability >= 0.0)
                 || !(row.elapsed_seconds.is_finite() && row.elapsed_seconds >= 0.0)
                 || !(row.support_upper_seconds.is_finite() && row.support_upper_seconds >= row.elapsed_seconds)
-                || !row.mark_change_ticks.is_finite()
-                || !row.excitation_ticks.is_finite() || !row.carried_ticks.is_finite())
+                || !row.price_change_ticks.is_finite() || !row.carried_ticks.is_finite())
         {
             return Err("invalid queue service law".into());
         }
@@ -1314,13 +1261,13 @@ pub(crate) fn gross_capital_money(
 }
 
 fn mix_command_forecast(
-    branches: &[(Interval, [Interval; 4])], scratch: &mut MixtureScratch,
+    branches: &[(Interval, [Interval; 3])], scratch: &mut MixtureScratch,
     work: &mut dyn SolverWork,
-) -> Result<[Interval; 4]> {
+) -> Result<[Interval; 3]> {
     let count = branches.len();
     let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
     let units = count.saturating_mul(2 * levels as usize + 10)
-        .saturating_mul(4);
+        .saturating_mul(3);
     work.charge(units)?;
     // Each column reuses the same endpoint and suffix buffers. Vec growth can
     // reserve up to twice the required length when a larger mixture arrives.
@@ -1332,21 +1279,19 @@ fn mix_command_forecast(
     let moment = |index: usize, scratch: &mut MixtureScratch| {
         scratch.interval(branches.iter().map(|(mass, moments)| (*mass, moments[index])))
     };
-    Ok([moment(0, scratch)?, moment(1, scratch)?, moment(2, scratch)?, moment(3, scratch)?])
+    Ok([moment(0, scratch)?, moment(1, scratch)?, moment(2, scratch)?])
 }
 
-fn command_fill_moments(minimum: i64, maximum: i64, mark_change: Interval) -> Result<[Interval; 4]> {
+fn command_fill_moments(minimum: i64, maximum: i64) -> Result<[Interval; 3]> {
     let probability = Interval::new(f64::from(u8::from(minimum > 0)), f64::from(u8::from(maximum > 0)))?;
     let lots = Interval::from_integer(i128::from(minimum)).hull(Interval::from_integer(i128::from(maximum)));
-    Ok([probability, lots, lots.mul(lots)?, lots.mul(mark_change)?])
+    Ok([probability, lots, lots.mul(lots)?])
 }
 
 struct CommandForecastBranch {
     probability: Interval,
     minimum: i64,
     maximum: i64,
-    mark_change: Interval,
-    exact_zero_mark_change: bool,
 }
 
 #[derive(Default)]
@@ -1360,7 +1305,7 @@ impl CommandForecast {
         if self.rows.is_empty() {
             return Ok(None);
         }
-        reserve_solver_items::<(Interval, [Interval; 4])>(work, self.rows.len())?;
+        reserve_solver_items::<(Interval, [Interval; 3])>(work, self.rows.len())?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(self.rows.len()).map_err(|_| "command forecast row allocation failed")?;
         let mut outcomes = Vec::new();
@@ -1370,24 +1315,18 @@ impl CommandForecast {
             let branches = &self.branches[start..end];
             work.charge(branches.len())?;
             if outcomes.capacity() < branches.len() {
-                reserve_solver_items::<(Interval, [Interval; 4])>(work, branches.len())?;
+                reserve_solver_items::<(Interval, [Interval; 3])>(work, branches.len())?;
                 outcomes.try_reserve_exact(branches.len()).map_err(|_| "command forecast outcome allocation failed")?;
             }
             for branch in branches {
-                let mark_change = if branch.maximum == 0 || branch.exact_zero_mark_change {
-                    Interval::point(0.0)
-                } else {
-                    // The exchange Mark can differ from its floored value by one tick.
-                    branch.mark_change.add(Interval::new(-1.0, 1.0)?)?
-                };
-                outcomes.push((branch.probability, command_fill_moments(branch.minimum, branch.maximum, mark_change)?));
+                outcomes.push((branch.probability, command_fill_moments(branch.minimum, branch.maximum)?));
             }
             rows.push((probability, mix_command_forecast(&outcomes, &mut scratch, work)?));
             outcomes.clear();
             start = end;
         }
-        let [probability, lots, lots_squared, lot_mark_ticks] = mix_command_forecast(&rows, &mut scratch, work)?;
-        Ok(Some(FillMoments { probability, lots, lots_squared, lot_mark_ticks: Some(lot_mark_ticks) }))
+        let [probability, lots, lots_squared] = mix_command_forecast(&rows, &mut scratch, work)?;
+        Ok(Some(FillMoments { probability, lots, lots_squared }))
     }
 
     fn reserve_row(&mut self, additional: usize, work: &mut dyn SolverWork) -> Result<()> {
@@ -1457,16 +1396,14 @@ fn structural_command_cell(
             let upper = tail.upper.min(live_upper).clamp(0.0, 1.0);
             if lots == 1 { any_fill = any_fill.add(Interval::point(upper))?; }
             if upper <= 0.0 { break; }
-            for mark_direction in [-1, 0, 1] {
-                settled_fills.push(CommandFillOutcome {
-                    shape: CommandFillShape {
-                        lots, terminal: lots == target.remaining_lots, amended_generation,
-                        mark_direction, prior_generation_lots: None,
-                    },
-                    probability: Interval::new(0.0, upper)?,
-                    maker_fee_millibp, fee_rounding_scale,
-                });
-            }
+            settled_fills.push(CommandFillOutcome {
+                shape: CommandFillShape {
+                    lots, terminal: lots == target.remaining_lots, amended_generation,
+                    prior_generation_lots: None,
+                },
+                probability: Interval::new(0.0, upper)?,
+                maker_fee_millibp, fee_rounding_scale,
+            });
         }
         Ok(())
     };
@@ -1524,43 +1461,66 @@ pub(super) fn point_post_rejection(execution: &ExecutionLaw) -> Option<f64> {
         .then(|| evidence.rejections as f64 / evidence.attempts as f64)
 }
 
-/// The point lot law of one resting order generation on one review row
-/// (#407 K2): on a same-price aggregate against it at or inside the touch,
-/// P(F = k) = T_k − T_{k+1}, T_k = P(S ≥ ⌈ρA + k⌉), from the point quantity
-/// law and the learned trade share ρ of the queue bound A ahead (final
-/// design §6); on any other row it cannot fill. Returns P(F = k) for
-/// k = 1..=Q, or None (Unknown) when a needed ρ has no point.
-fn point_fill_law(
-    quantity_laws: &[AggregateQuantityLaw], row: &StepRow, touch: &Touch, target: &KernelOrder,
-    execution: &ExecutionLaw, work: &mut dyn SolverWork,
-) -> Result<Option<Vec<f64>>> {
-    let quantity = usize::try_from(target.remaining_lots).map_err(|_| "point fill quantity overflow")?;
-    work.charge(quantity.saturating_add(1))?;
-    reserve_solver_items::<f64>(work, quantity.saturating_mul(2))?;
-    let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
-    let channel = match (row.event, row.aggregate_channel) {
+/// The channel of `row`'s aggregate trade when it serves `order`: a
+/// same-price aggregate of the opposite aggressor while the order is at or
+/// inside its touch.
+fn serving_channel(row: &StepRow, touch: &Touch, order: &KernelOrder) -> Option<usize> {
+    let at_touch = if order.side > 0 { order.price_ticks >= touch.bid_ticks } else { order.price_ticks <= touch.ask_ticks };
+    match (row.event, row.aggregate_channel) {
         (EventTag::AggregateTrade { aggressor }, Some(channel))
-            if i64::from(aggressor) == -i64::from(target.side) && at_touch => Some(channel),
+            if i64::from(aggressor) == -i64::from(order.side) && at_touch => Some(channel),
         _ => None,
-    };
-    let mut tails = vec![0.0; quantity];
-    if let Some(channel) = channel {
-        let Some(share) = execution.service_fraction_point else { return Ok(None) };
-        let quantities = quantity_laws.get(channel).ok_or("point fill channel outside the market law")?;
-        let ahead = target.ahead_lots;
-        let queue = (share * ahead.upper).max(ahead.lower);
-        for (index, tail) in tails.iter_mut().enumerate() {
-            let threshold = (queue + (index + 1) as f64).ceil();
-            if !(threshold < i64::MAX as f64) {
-                return Ok(None);
-            }
-            *tail = quantities.point_tail(threshold as i64);
-        }
     }
-    Ok(Some((0..quantity).map(|index| {
-        let next = tails.get(index + 1).copied().unwrap_or(0.0);
-        (tails[index] - next).max(0.0)
-    }).collect()))
+}
+
+/// The point queue ahead of `order`: the learned trade share ρ of its queue
+/// bound (final design §6). None (Unknown) without a point ρ.
+fn point_queue_ahead(execution: &ExecutionLaw, order: &KernelOrder) -> Option<f64> {
+    execution.service_fraction_point.map(|share| (share * order.ahead_lots.upper).max(order.ahead_lots.lower))
+}
+
+/// ⌈queue + lots⌉: the served volume at which lot `lots` of an order with
+/// point queue `queue` ahead fills.
+fn service_threshold(queue: f64, lots: i64) -> Result<i64> {
+    let threshold = (queue + lots as f64).ceil();
+    if !(threshold.is_finite() && threshold < i64::MAX as f64) {
+        return Err("Unknown: point service threshold outside the quantity law".into());
+    }
+    Ok(threshold as i64)
+}
+
+/// The same-price FIFO law of one order of `quantity` lots at point queue
+/// `queue` ahead under one aggregate trade (#407 K2/K4): for k = 0..=Q,
+/// P(K = k) and, with the row's price law, E[ΔM̃ | K = k]. Both come from
+/// the same T_k = P(S ≥ ⌈queue + k⌉) and C_k = I(⌈queue + k⌉) + carried·T_k,
+/// each threshold evaluated once: P(K = k) = T_k − T_{k+1} and
+/// E[ΔM̃ | K = k] = (C_k − C_{k+1})/(T_k − T_{k+1}), with T_0 = 1, C_0 the
+/// row's mean change and T_{Q+1} = C_{Q+1} = 0. A count without mass keeps
+/// the row mean; it weighs nothing.
+fn service_branches(
+    quantities: &AggregateQuantityLaw, price: Option<(&ServicePmf, PointPrice)>, queue: f64, quantity: i64,
+) -> Result<Vec<(f64, Option<f64>)>> {
+    let count = usize::try_from(quantity).map_err(|_| "point fill quantity overflow")?;
+    let mut tails = Vec::with_capacity(count + 2);
+    let mut changes = Vec::with_capacity(count + 2);
+    tails.push(1.0);
+    changes.push(price.map(|(_, price)| price.change_ticks));
+    for lots in 1..=quantity {
+        let x = service_threshold(queue, lots)?;
+        let tail = quantities.point_tail(x);
+        tails.push(tail);
+        changes.push(price.map(|(impact, price)| impact.tail(x.max(1)) + price.carried_ticks * tail));
+    }
+    tails.push(0.0);
+    changes.push(price.map(|_| 0.0));
+    Ok((0..=count).map(|k| {
+        let mass = (tails[k] - tails[k + 1]).max(0.0);
+        let change = changes[k].zip(changes[k + 1]).zip(price).map(|((here, next), (_, price))| {
+            let change = (here - next) / mass;
+            if mass > 0.0 && change.is_finite() { change } else { price.change_ticks }
+        });
+        (mass, change)
+    }).collect())
 }
 
 /// The point structural command law of one review row (#407 K2), the point
@@ -1594,7 +1554,8 @@ struct PointCommandCell {
     /// E[ΔM̃ | F = k] of each generation, k = 1..=Q, and E[ΔM̃ | the target
     /// rests unfilled through the row] (over both generations of an Amend
     /// by their masses): the branch's change by the quantity of the row's
-    /// aggregate trade. Empty / None without the row's price law.
+    /// aggregate trade. Empty / None when the row serves no generation of
+    /// the target or has no price law.
     fill_changes: Vec<f64>,
     amended_fill_changes: Vec<f64>,
     outstanding_change: Option<f64>,
@@ -1610,34 +1571,40 @@ impl PointCommandCell {
         use super::model::CommandOperation;
         let Some(point) = row.point else { return Ok(None) };
         let elapsed = point.elapsed_seconds;
-        // (mass, mass × change) of the unfilled target over its generations.
+        // One generation of the target, live with probability `live`:
+        // (P(F = k), k = 1..=Q; P(it rests unfilled); E[ΔM̃ | F = k]). The
+        // unfilled mass and change accumulate over the generations of an
+        // Amend; a generation the row does not serve has no quantity
+        // condition and leaves the outcome's change to the row.
         let mut unfilled = (0.0, 0.0);
-        let mut changes = |target: &KernelOrder, live: f64, work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            let (Some(prices), Some(price)) = (prices, point.price) else { return Ok(Vec::new()) };
-            let reached = match (row.event, row.aggregate_channel) {
-                (EventTag::AggregateTrade { aggressor }, Some(channel))
-                    if i64::from(aggressor) == -i64::from(target.side)
-                        && if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks } =>
-                    execution.service_fraction_point.map(|share| (channel, (share * target.ahead_lots.upper).max(target.ahead_lots.lower))),
-                _ => None,
+        let mut served = false;
+        let mut law = |target: &KernelOrder, live: f64, work: &mut dyn SolverWork|
+            -> Result<Option<(Vec<f64>, f64, Vec<f64>)>>
+        {
+            let quantity = usize::try_from(target.remaining_lots).map_err(|_| "point fill quantity overflow")?;
+            work.charge(quantity.saturating_add(1))?;
+            reserve_solver_items::<f64>(work, quantity.saturating_mul(2))?;
+            let Some(channel) = serving_channel(row, touch, target) else {
+                if let Some(price) = point.price {
+                    unfilled.0 += live;
+                    unfilled.1 += live * price.change_ticks;
+                }
+                return Ok(Some((vec![0.0; quantity], live, Vec::new())));
             };
-            let Some((channel, queue)) = reached else {
-                // The row does not serve this order: no quantity condition.
-                unfilled.0 += live;
-                unfilled.1 += live * price.change_ticks;
-                return Ok(vec![price.change_ticks; usize::try_from(target.remaining_lots).unwrap_or(0)]);
-            };
-            work.charge(target.remaining_lots.unsigned_abs() as usize + 1)?;
-            let by_fill = prices.changes_by_fill(channel, &price, queue, target.remaining_lots)?;
-            let (mass, change) = by_fill[0];
-            unfilled.0 += live * mass;
-            unfilled.1 += live * mass * change;
-            Ok(by_fill[1..].iter().map(|&(_, change)| change).collect())
-        };
-        let law = |target: &KernelOrder, live: f64, work: &mut dyn SolverWork| -> Result<Option<(Vec<f64>, f64)>> {
-            let Some(fills) = point_fill_law(quantity_laws, row, touch, target, execution, work)? else { return Ok(None) };
-            let any: f64 = fills.iter().sum();
-            Ok(Some((fills.into_iter().map(|mass| live * mass).collect(), live * (1.0 - any).max(0.0))))
+            let Some(queue) = point_queue_ahead(execution, target) else { return Ok(None) };
+            let quantities = quantity_laws.get(channel).ok_or("point fill channel outside the market law")?;
+            let price = prices.and_then(|prices| prices.impact.get(channel)).zip(point.price);
+            let branches = service_branches(quantities, price, queue, target.remaining_lots)?;
+            if let (mass, Some(change)) = branches[0] {
+                served = true;
+                unfilled.0 += live * mass;
+                unfilled.1 += live * mass * change;
+            }
+            Ok(Some((
+                branches[1..].iter().map(|&(mass, _)| live * mass).collect(),
+                live * branches[0].0,
+                branches[1..].iter().filter_map(|&(_, change)| change).collect(),
+            )))
         };
         let latency = execution.confirmation_latency.as_ref();
         let cell = match operation {
@@ -1647,15 +1614,13 @@ impl PointCommandCell {
                 // the design gives no public prior for it (§229: no p0 from a
                 // support midpoint), so the point stays Unknown.
                 let Some(rejected) = point_post_rejection(execution) else { return Ok(None) };
-                let Some((fills, outstanding)) = law(target, 1.0 - rejected, work)? else { return Ok(None) };
-                let fill_changes = changes(target, 1.0 - rejected, work)?;
+                let Some((fills, outstanding, fill_changes)) = law(target, 1.0 - rejected, work)? else { return Ok(None) };
                 Self { applied: 0.0, rejected, terminated: 0.0, outstanding, fills, amended_fills: Vec::new(),
                     fill_changes, amended_fill_changes: Vec::new(), outstanding_change: None }
             }
             CommandOperation::Cancel => {
                 let Some(effective) = latency.and_then(|law| law.confirmed_point(operation, elapsed)) else { return Ok(None) };
-                let Some((fills, outstanding)) = law(order, 1.0 - effective, work)? else { return Ok(None) };
-                let fill_changes = changes(order, 1.0 - effective, work)?;
+                let Some((fills, outstanding, fill_changes)) = law(order, 1.0 - effective, work)? else { return Ok(None) };
                 Self { applied: effective, rejected: 0.0, terminated: 0.0, outstanding, fills, amended_fills: Vec::new(),
                     fill_changes, amended_fill_changes: Vec::new(), outstanding_change: None }
             }
@@ -1665,24 +1630,20 @@ impl PointCommandCell {
                 let (Some(amended), Some(terminated)) =
                     (latency.confirmed_point(operation, elapsed), latency.terminated_point(elapsed)) else { return Ok(None) };
                 let in_flight = (1.0 - amended - terminated).max(0.0);
-                let Some((fills, old_outstanding)) = law(order, in_flight, work)? else { return Ok(None) };
-                let Some((amended_fills, new_outstanding)) = law(new, amended, work)? else { return Ok(None) };
-                let fill_changes = changes(order, in_flight, work)?;
-                let amended_fill_changes = changes(new, amended, work)?;
+                let Some((fills, old_outstanding, fill_changes)) = law(order, in_flight, work)? else { return Ok(None) };
+                let Some((amended_fills, new_outstanding, amended_fill_changes)) = law(new, amended, work)? else { return Ok(None) };
                 Self {
                     applied: 0.0, rejected: 0.0, terminated, outstanding: old_outstanding + new_outstanding,
                     fills, amended_fills, fill_changes, amended_fill_changes, outstanding_change: None,
                 }
             }
         };
-        let outstanding_change = (unfilled.0 > 0.0).then(|| unfilled.1 / unfilled.0).filter(|change: &f64| change.is_finite());
+        let outstanding_change = (served && unfilled.0 > 0.0).then(|| unfilled.1 / unfilled.0)
+            .filter(|change: &f64| change.is_finite());
         Ok(Some(Self { outstanding_change, ..cell }))
     }
 
-    /// The point mass of one structural command outcome. The three Mark
-    /// direction outcomes of a lot count share its mass equally; their point
-    /// rewards are identical (the Mark change conditional on the row's public
-    /// event, #407 K4), so the split does not change the point law.
+    /// The point mass of one structural command outcome.
     fn probability(&self, effect: &super::model::CommandEffect<'_>) -> Option<f64> {
         use super::model::CommandEffect;
         Some(match effect {
@@ -1694,7 +1655,7 @@ impl PointCommandCell {
             CommandEffect::SettledFill(fill) if fill.shape.prior_generation_lots.is_none() => {
                 let fills = if fill.shape.amended_generation { &self.amended_fills } else { &self.fills };
                 usize::try_from(fill.shape.lots).ok().and_then(|lots| lots.checked_sub(1))
-                    .and_then(|index| fills.get(index)).copied()? / 3.0
+                    .and_then(|index| fills.get(index)).copied()?
             }
             CommandEffect::SettledFill(_) => return None,
         })
@@ -1748,8 +1709,9 @@ pub(super) fn point_capital_money(
 /// settled by the finite-horizon values at its own time, not in a row.
 pub(super) struct PointRowReward {
     origin: i64,
-    mark_ticks: f64,
-    mark_change: f64,
+    /// M̃ at the cut and the row's mean change of it (`PointPrice`), ticks.
+    reference_ticks: f64,
+    price_change: f64,
     variance: f64,
     elapsed: f64,
     money_per_lot_tick: f64,
@@ -1761,23 +1723,23 @@ pub(super) struct PointRowReward {
 impl PointRowReward {
     #[allow(clippy::too_many_arguments)]
     fn with(
-        row: &StepRow, origin: i64, variation: super::mark_risk::MarkVariation,
+        row: &StepRow, origin: i64, reference_ticks: Option<f64>, variation: super::mark_risk::MarkVariation,
         money_per_lot_tick: f64, maker_fee_rate: f64, requests: f64, capital_money: f64,
     ) -> Option<Self> {
         let point = row.point?;
         let price = point.price?;
         Some(Self {
-            origin, mark_ticks: price.reference_ticks,
-            mark_change: price.change_ticks,
+            origin, reference_ticks: reference_ticks?,
+            price_change: price.change_ticks,
             variance: variation.point_variance(point.elapsed_seconds)?,
             elapsed: point.elapsed_seconds,
             money_per_lot_tick, maker_fee_rate, requests, capital_money,
-        }).filter(|reward| capital_money.is_finite() && reward.mark_change.is_finite() && reward.variance.is_finite())
+        }).filter(|reward| capital_money.is_finite() && reward.price_change.is_finite() && reward.variance.is_finite())
     }
 
-    fn new(input: &KernelInput<'_>, row: &StepRow, capital_money: f64) -> Option<Self> {
+    fn new(input: &KernelInput<'_>, row: &StepRow, reference_ticks: Option<f64>, capital_money: f64) -> Option<Self> {
         Self::with(
-            row, input.inventory_lots, input.mark_variation,
+            row, input.inventory_lots, reference_ticks, input.mark_variation,
             input.money_per_lot_tick, input.maker_fee_rate, input.requests, capital_money,
         )
     }
@@ -1785,7 +1747,7 @@ impl PointRowReward {
     /// A waiting row of an inventory-only review: no request, no fees.
     fn of_review(review: &InventoryReview, row: &StepRow, origin: i64, capital_money: f64) -> Option<Self> {
         Self::with(
-            row, origin, review.mark_variation,
+            row, origin, review.kernel.point_prices.as_ref().map(|prices| prices.reference_ticks), review.mark_variation,
             review.money_per_lot_tick, 0.0, 0.0, capital_money,
         )
     }
@@ -1793,7 +1755,7 @@ impl PointRowReward {
     /// `fills`: (side, lots, price ticks) of each own execution in the row,
     /// at the row's mean change.
     fn reward(&self, fills: &[(i8, i64, i64)]) -> ValueVector {
-        self.reward_given(fills, self.mark_change)
+        self.reward_given(fills, self.price_change)
     }
 
     /// The same reward in a branch whose fills fix the quantity range of the
@@ -1805,7 +1767,7 @@ impl PointRowReward {
         for &(side, lots, price) in fills {
             let signed = f64::from(side) * lots as f64;
             net += signed;
-            edge += signed * (self.mark_ticks - price as f64);
+            edge += signed * (self.reference_ticks - price as f64);
             notional += lots as f64 * price as f64;
         }
         let origin = self.origin as f64;
@@ -2033,7 +1995,7 @@ pub(super) fn command_inventory_state(
             quantity_laws, row, &input.touch, command.operation, order, requested, input.execution,
             point_prices, work,
         )?;
-        let point_reward = PointRowReward::new(input, row, point_capital);
+        let point_reward = PointRowReward::new(input, row, point_prices.map(|prices| prices.reference_ticks), point_capital);
         // Conditioning on a private outcome can change the review duration:
         // its successor time must stay inside the review law.
         let elapsed = row.time_support_seconds;
@@ -2084,32 +2046,20 @@ pub(super) fn command_inventory_state(
                 other_law.push((quote.remaining_lots, above));
             }
         }
-        // The same fill law at its point (#407 K2), as for a point Post at
-        // its queue position; None without a point service share.
-        let other_point: Option<Vec<f64>> = match reached_other {
-            None => Some(vec![1.0]),
-            Some((quote, channel)) => input.execution.service_fraction_point.map(|share| {
-                let quantities = &quantity_laws[channel];
-                let queue = (share * quote.ahead_lots.upper).max(quote.ahead_lots.lower);
-                let tail = |lots: i64| if lots == 0 { 1.0 } else if lots > quote.remaining_lots { 0.0 } else {
-                    quantities.point_tail((queue + lots as f64).ceil() as i64)
-                };
-                (0..=quote.remaining_lots).map(|lots| (tail(lots) - tail(lots + 1)).max(0.0)).collect()
-            }),
-        };
-        // E[ΔM̃ | the reached concurrent order fills j lots], j = 0..=Q: the
-        // same quantity condition as its fill law (#407 K4).
-        let other_changes: Option<Vec<f64>> = match (reached_other, point_prices, row.point.and_then(|point| point.price)) {
-            (Some((quote, channel)), Some(prices), Some(price)) => match input.execution.service_fraction_point {
-                Some(share) => {
+        // The same fill law at its point (#407 K2/K4), as for a point Post
+        // at its queue position: P(K = j) and E[ΔM̃ | K = j], j = 0..=Q, from
+        // one call. None without a point service share.
+        let other_branches: Option<Vec<(f64, Option<f64>)>> = match reached_other {
+            None => Some(vec![(1.0, None)]),
+            Some((quote, channel)) => match point_queue_ahead(input.execution, quote) {
+                Some(queue) => {
                     work.charge(quote.remaining_lots.unsigned_abs() as usize + 1)?;
-                    let queue = (share * quote.ahead_lots.upper).max(quote.ahead_lots.lower);
-                    Some(prices.changes_by_fill(channel, &price, queue, quote.remaining_lots)?
-                        .into_iter().map(|(_, change)| change).collect())
+                    let price = point_prices.and_then(|prices| prices.impact.get(channel))
+                        .zip(row.point.and_then(|point| point.price));
+                    Some(service_branches(&quantity_laws[channel], price, queue, quote.remaining_lots)?)
                 }
                 None => None,
             },
-            _ => None,
         };
         let support_count = cell.probabilities.len().saturating_add(cell.settled_fills.len());
         // Counting and evaluating both scan zero-mass entries as well.
@@ -2139,19 +2089,7 @@ pub(super) fn command_inventory_state(
                         lots.scale(f64::from(quote.side))?.mul(review_mark.sub(price)?)?, other_lots, Some(other_lots))
                 }
             };
-            let exact_zero_mark_change = matches!(&effect, CommandEffect::SettledFill(fill)
-                if fill.shape.mark_direction == 0);
-            let mark_change = if let CommandEffect::SettledFill(fill) = &effect {
-                let support = row.mark_change_ticks;
-                match fill.shape.mark_direction {
-                    -1 => Interval::new(support.lower, support.upper.min(0.0)),
-                    0 => support.clamp(0.0, 0.0),
-                    1 => Interval::new(support.lower.max(0.0), support.upper),
-                    _ => return Err("invalid command fill Mark direction".into()),
-                }.map_err(|_| "Unknown: command fill Mark direction outside the market row support")?
-            } else {
-                row.mark_change_ticks
-            };
+            let mark_change = row.mark_change_ticks;
             // The target's own execution in this outcome, for its point reward.
             let point_target: Option<Option<(i8, i64, i64)>> = match &effect {
                 CommandEffect::SettledFill(fill) if fill.shape.prior_generation_lots.is_none() => {
@@ -2168,12 +2106,14 @@ pub(super) fn command_inventory_state(
                     .filter(|&(_, lots, _)| lots > 0);
                 let fills: Vec<(i8, i64, i64)> = target.into_iter().chain(other).collect();
                 // The branch's change given the quantity range of the row's
-                // aggregate that its fills fix: the target's when the row
-                // serves it, else the reached concurrent order's, else the
-                // row's mean (no order of the branch is served by the row).
-                let change = point_cell.as_ref().and_then(|cell| cell.change(&effect))
-                    .or_else(|| other_changes.as_ref()
-                        .and_then(|changes| usize::try_from(other_lots).ok().and_then(|lots| changes.get(lots)).copied()));
+                // aggregate that its fills fix: the reached concurrent
+                // order's when the row serves one (the target is then on
+                // the other side and unserved), else the target's, else the
+                // row's mean (the row serves no order of the branch).
+                let change = other_branches.as_ref()
+                    .and_then(|branches| usize::try_from(other_lots).ok().and_then(|lots| branches.get(lots)))
+                    .and_then(|&(_, change)| change)
+                    .or_else(|| point_cell.as_ref().and_then(|cell| cell.change(&effect)));
                 vec![InventoryPointBranch {
                     probability: 1.0,
                     signed_fill_lots: fills.iter().map(|&(side, lots, _)| i64::from(side) * lots).sum(),
@@ -2227,7 +2167,6 @@ pub(super) fn command_inventory_state(
                     if let Some(data) = &mut forecast_data {
                         data.branches.push(CommandForecastBranch {
                             probability, minimum: 0, maximum,
-                            mark_change: row.mark_change_ticks, exact_zero_mark_change: false,
                         });
                     }
                     work.reserve(std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>())?;
@@ -2290,7 +2229,7 @@ pub(super) fn command_inventory_state(
             }
             if let Some(data) = &mut forecast_data {
                 data.branches.push(CommandForecastBranch {
-                    probability, minimum, maximum, mark_change, exact_zero_mark_change,
+                    probability, minimum, maximum,
                 });
             }
             let target = if order.side > 0 { (minimum, maximum) } else { (-maximum, -minimum) };
@@ -2365,7 +2304,7 @@ pub(super) fn command_inventory_state(
         let mut outcomes = Vec::with_capacity(outcome_count);
         for (at, &(other_lots, other_probability)) in other_law.iter().enumerate() {
             if other_probability.upper <= 0.0 { continue; }
-            let point = other_point.as_ref().and_then(|masses| masses.get(at).copied());
+            let point = other_branches.as_ref().and_then(|branches| branches.get(at)).map(|&(mass, _)| mass);
             for (probability, effect) in cell.outcomes() {
                 let probability = if reached_other.is_some() {
                     probability.mul(other_probability)?.probability()?
@@ -2405,125 +2344,75 @@ pub(super) struct InventoryReviewKernel {
     /// Point hazards of the same step, when the evidence identifies them.
     point: Option<PointHazards>,
     point_cache: std::collections::HashMap<(u64, u64), PointIntegrals>,
-    /// Conditional price response at this cut's memory (K1).
+    /// Conditional price response at this cut's memory (K1), and the
+    /// published response it was read from (None: none was supplied).
     point_prices: Option<PointPrices>,
+    price_response: Option<crate::joint::response::PriceResponse>,
 }
 
-/// The cached response operator read at one cut: Ψ(W; h_t) and the pieces
-/// each row combines. No matrix exponential is formed here: `price` composes
-/// one response row from the operator's cached nodes per review row.
+/// The published response read at one cut: cᵀΦ(L) once, Ψ(L; h_t), and
+/// each channel's quantity law weighted by its class mark. No row forms a
+/// response of its own.
 struct PointPrices {
-    source: crate::joint::response::PriceResponse,
-    operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
+    /// cᵀΦ(L), by memory coordinate (channel·K + decay).
+    response: Vec<f64>,
     beta: Vec<f64>,
-    /// W, seconds.
-    seconds: f64,
-    mid_ticks: f64,
-    /// Ψ(W; h_t), ticks.
+    /// M̃ at the cut: mid + Ψ(L; h_t), ticks.
+    reference_ticks: f64,
+    /// Ψ(L; h_t), ticks.
     base_ticks: f64,
-    /// Per channel, the quantity law weighted by the class jump d_i(S) and
-    /// by the class strength ḡ_i(S).
-    quantity: Vec<[ServicePmf; 2]>,
-    /// Per channel, the point quantity law itself.
-    plain: Vec<ServicePmf>,
+    /// Per channel, the point quantity law weighted by d_i(S) + ḡ_i(S)·e_i.
+    impact: Vec<ServicePmf>,
 }
 
 impl PointPrices {
-    /// None (Unknown) without a response published for this market law
-    /// whose cached nodes cover the review horizon.
-    fn new(input: &KernelInput<'_>) -> Option<Self> {
+    /// None (Unknown) without a response published for this market law.
+    fn new(input: &KernelInput<'_>, quantity_laws: &[AggregateQuantityLaw]) -> Option<Self> {
         let source = input.price_response?;
         if source.market_parameters_sha256 != input.law.parameters_sha256 {
             return None;
         }
-        let seconds = input.horizon_seconds;
         let operator = source.operator(&input.law.parameters).ok()?;
         let beta = input.law.parameters.beta.clone();
-        let mut row = vec![0.0; operator.dimension()];
-        operator.response_row(seconds, &mut row).ok()?;
-        let base_ticks = operator.decayed(&row, input.memory_h, &beta, 0.0).ok()?;
+        // The row at L was formed with the operator, on the Learner thread.
+        let response = operator.horizon_row().to_vec();
+        let base_ticks = operator.decayed(&response, input.memory_h, &beta, 0.0).ok()?;
         let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
-        let (quantity, plain) = input.law.parameters.channels.iter().enumerate().map(|(channel, law)| {
-            let pmf = AggregateQuantityLaw::new(&law.marks).ok()?.point_pmf();
+        let impact = quantity_laws.iter().enumerate().map(|(channel, law)| {
+            let excitation = operator.excited(&response, channel, &beta).ok()?;
             source.class_of(channel, 1)?;
-            let class = |lots: i64| source.class_of(channel, lots).copied();
-            Some(([
-                pmf.weighted(|lots| class(lots).map_or(0.0, |class| class.jump_ticks)),
-                pmf.weighted(|lots| class(lots).map_or(0.0, |class| class.excitation_strength)),
-            ], pmf))
-        }).collect::<Option<(Vec<_>, Vec<_>)>>()?;
-        base_ticks.is_finite().then(|| Self {
-            source: source.clone(), operator, beta, seconds, mid_ticks, base_ticks, quantity, plain,
-        })
+            Some(law.point_pmf().weighted(|lots| source.class_of(channel, lots)
+                .map_or(0.0, |class| class.jump_ticks + class.excitation_strength * excitation)))
+        }).collect::<Option<Vec<_>>>()?;
+        base_ticks.is_finite().then(|| Self { response, beta, reference_ticks: mid_ticks + base_ticks, base_ticks, impact })
     }
 
-    fn matches(&self, input: &KernelInput<'_>) -> bool {
-        input.price_response == Some(&self.source) && input.horizon_seconds == self.seconds
-    }
-
-    /// E[ΔM̃ | lower ≤ S < upper] of a trade row on `channel` (`upper` None:
-    /// no upper limit), from the same T, D, G as the live scan:
-    /// (C(lower) − C(upper)) / (T(lower) − T(upper)), C = D + e·G + k·T.
-    /// With the mass of that quantity range; None when it has none.
-    fn change_within(&self, channel: usize, price: &PointPrice, lower: i64, upper: Option<i64>) -> Option<(f64, f64)> {
-        let [jump, strength] = self.quantity.get(channel)?;
-        let plain = self.plain.get(channel)?;
-        let at = |x: i64| {
-            let x = x.max(1);
-            let tail = plain.tail(x);
-            (tail, jump.tail(x) + price.excitation_ticks * strength.tail(x) + price.carried_ticks * tail)
-        };
-        let (tail, change) = at(lower);
-        let (upper_tail, upper_change) = upper.map_or((0.0, 0.0), at);
-        let mass = tail - upper_tail;
-        (mass > 0.0).then(|| (mass, (change - upper_change) / mass)).filter(|(_, change)| change.is_finite())
-    }
-
-    /// E[ΔM̃ | K = k] for k = 0..=Q of a resting order on `row`, K its
-    /// same-price FIFO fill at point queue `queue` ahead (lot k fills when
-    /// S ≥ ⌈queue + k⌉), with P(K = k): K = k < Q is ⌈queue + k⌉ ≤ S <
-    /// ⌈queue + k + 1⌉, K = Q is S ≥ ⌈queue + Q⌉ and K = 0 is S < ⌈queue + 1⌉
-    /// (#407 K4: the branch's own conditional change, not the row mean). A
-    /// count without mass keeps the row mean; it weighs nothing.
-    fn changes_by_fill(&self, channel: usize, price: &PointPrice, queue: f64, quantity: i64) -> Result<Vec<(f64, f64)>> {
-        let threshold = |lots: i64| -> Result<i64> {
-            let threshold = (queue + lots as f64).ceil();
-            if !(threshold.is_finite() && threshold < i64::MAX as f64) {
-                return Err("Unknown: point service threshold outside the quantity law".into());
+    fn price(&self, memory_h: &[Vec<f64>], touch: &Touch, row: &StepRow, elapsed: f64) -> Result<PointPrice> {
+        let decays = self.beta.len();
+        let mut carried = -self.base_ticks;
+        for (k, &decay) in self.beta.iter().enumerate() {
+            let factor = (-decay * elapsed).exp();
+            for (j, channel) in memory_h.iter().enumerate() {
+                carried += self.response[j * decays + k] * factor * channel[k];
             }
-            Ok(threshold as i64)
-        };
-        (0..=quantity).map(|lots| {
-            let lower = if lots == 0 { 1 } else { threshold(lots)? };
-            let upper = if lots == quantity { None } else { Some(threshold(lots + 1)?) };
-            Ok(self.change_within(channel, price, lower, upper).unwrap_or((0.0, price.change_ticks)))
-        }).collect()
-    }
-
-    fn price(
-        &self, memory_h: &[Vec<f64>], touch: &Touch, row: &StepRow, elapsed: f64, scratch: &mut Vec<f64>,
-    ) -> Result<PointPrice> {
-        scratch.resize(self.operator.dimension(), 0.0);
-        self.operator.response_row((self.seconds - elapsed).max(0.0), scratch)?;
-        let memory = self.operator.decayed(scratch, memory_h, &self.beta, elapsed)? - self.base_ticks;
-        let (excitation_ticks, carried_ticks, change_ticks) = match (row.event, row.aggregate_channel) {
+        }
+        let (carried_ticks, change_ticks) = match (row.event, row.aggregate_channel) {
             (EventTag::AggregateTrade { .. }, Some(channel)) => {
-                let [jump, strength] = self.quantity.get(channel).ok_or("price response lacks the row's channel")?;
-                let excitation = self.operator.excited(scratch, channel, &self.beta)?;
-                // The mean over the quantity law: the measures at S ≥ 1.
-                (excitation, memory, jump.tail(1) + strength.tail(1) * excitation + memory)
+                let impact = self.impact.get(channel).ok_or("price response lacks the row's channel")?;
+                // The mean over the quantity law: the measure at S ≥ 1.
+                (carried, impact.tail(1) + carried)
             }
             (EventTag::AggregateTrade { .. }, None) => return Err("aggregate trade row lacks its channel".into()),
             (EventTag::TouchShift { .. }, _) => {
                 let shift = ((row.bid_after_ticks + row.ask_after_ticks) - (touch.bid_ticks + touch.ask_ticks)) as f64 / 2.0;
-                (0.0, shift + memory, shift + memory)
+                (shift + carried, shift + carried)
             }
-            (EventTag::Horizon, _) => (0.0, memory, memory),
+            (EventTag::Horizon, _) => (carried, carried),
         };
-        if !(change_ticks.is_finite() && excitation_ticks.is_finite() && carried_ticks.is_finite()) {
+        if !(change_ticks.is_finite() && carried_ticks.is_finite()) {
             return Err("conditional price response overflow".into());
         }
-        Ok(PointPrice { change_ticks, reference_ticks: self.mid_ticks + self.base_ticks, excitation_ticks, carried_ticks })
+        Ok(PointPrice { change_ticks, carried_ticks })
     }
 }
 
@@ -2615,6 +2504,8 @@ impl InventoryReviewKernel {
                 }
             }
         }
+        let quantity_laws = p.channels.iter().map(|channel| AggregateQuantityLaw::new(&channel.marks))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             hazards: Hazards {
                 baseline,
@@ -2633,11 +2524,11 @@ impl InventoryReviewKernel {
             excitation: p.excitation.clone(),
             cache: std::collections::HashMap::new(),
             boundaries: std::collections::HashMap::new(),
-            quantity_laws: p.channels.iter().map(|channel| AggregateQuantityLaw::new(&channel.marks))
-                .collect::<Result<Vec<_>>>()?,
+            point_prices: PointPrices::new(input, &quantity_laws),
+            price_response: input.price_response.cloned(),
+            quantity_laws,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
-            point_prices: PointPrices::new(input),
         })
     }
     /// Whether `input` shares this kernel's market state and laws.
@@ -2656,10 +2547,7 @@ impl InventoryReviewKernel {
             && p.excitation == self.excitation
             && p.channels.iter().map(|channel| &channel.marks)
                 .eq(self.quantity_laws.iter().map(|law| &law.marks))
-            && match &self.point_prices {
-                Some(prices) => prices.matches(input),
-                None => PointPrices::new(input).is_none(),
-            }
+            && input.price_response == self.price_response.as_ref()
     }
     fn cache_integrals(
         &mut self, a: f64, b: f64, work: &mut dyn SolverWork,
@@ -3002,12 +2890,11 @@ impl InventoryReviewKernel {
         });
         // The conditional price of every point row at this cut's memory.
         if let Some(prices) = &self.point_prices {
-            work.charge(rows.len().saturating_mul(prices.operator.work()))?;
-            let mut scratch = Vec::new();
-            for index in 0..rows.len() {
-                let Some(elapsed) = rows[index].point.map(|point| point.elapsed_seconds) else { continue };
-                let price = prices.price(&self.memory_h, &input.touch, &rows[index], elapsed, &mut scratch)?;
-                if let Some(point) = rows[index].point.as_mut() {
+            work.charge(rows.len().saturating_mul(prices.response.len()))?;
+            for row in rows.iter_mut() {
+                let Some(elapsed) = row.point.map(|point| point.elapsed_seconds) else { continue };
+                let price = prices.price(&self.memory_h, &input.touch, row, elapsed)?;
+                if let Some(point) = row.point.as_mut() {
                     point.price = Some(price);
                 }
             }

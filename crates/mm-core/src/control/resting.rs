@@ -692,6 +692,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             horizon_seconds: latest,
             capital_money: 0.0,
             requests: 0.0,
+            // The resting enclosure reads no point price of these rows.
+            price_response: None,
             ..self.cut.clone()
         };
         let mut kernel = InventoryReviewKernel::new(&input, work)?;
@@ -873,13 +875,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 return Err("unbounded Official Mark second moment".into());
             }
             let mean = Interval::point(second.upper).sqrt()?.upper;
-            let mut change = Interval::new(-mean, mean)?;
-            if let Some(drift) = self.cut.mark_variation.drift_ticks_per_second {
-                let expected = drift.mul(elapsed)?;
-                if let Ok(narrowed) = change.clamp(expected.lower, expected.upper) {
-                    change = narrowed;
-                }
-            }
+            let change = Interval::new(-mean, mean)?;
             // The cut Mark at the venue's precision.
             self.cut.touch.mark_ticks.add(change)?.clamp(support.lower, support.upper)
         })();

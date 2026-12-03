@@ -465,7 +465,7 @@ impl LocalContinuation {
 
     /// The conditional price response published with the Official Mark
     /// evidence (K1); None: the point rows have no price law.
-    pub(crate) fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
+    pub fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
         self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
     }
 
