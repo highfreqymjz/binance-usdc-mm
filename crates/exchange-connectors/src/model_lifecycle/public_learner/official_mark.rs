@@ -889,6 +889,14 @@ impl TradeImpacts {
     fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw, features: usize)
         -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
     {
+        // The class law in force is the one with the larger discounted
+        // forward log-likelihood (a proper score, design §12: forgetting
+        // and selection by prospective error): over the same trades, both
+        // forecasts start from the same class weights, so the difference is
+        // what the tilt adds or loses. The conditional law keeps learning
+        // and keeps being scored while the frequencies are in force, so it
+        // returns once its own score is the larger again.
+        let conditional = self.class_scores[side][1] >= self.class_scores[side][2];
         let sums = &self.sums[side];
         let mut total = [0.0; SUMS];
         let mut classes = Vec::new();
@@ -905,9 +913,10 @@ impl TradeImpacts {
             }
             let scored = sum[SCORED];
             // θ of the class; the law's prior value 0 before it learned
-            // under these covariates.
+            // under these covariates, and 0 while the frequencies forecast
+            // better (`conditional`).
             let tilt = self.class_laws[side].as_ref()
-                .filter(|law| law.features == features && index < law.categories)
+                .filter(|law| conditional && law.features == features && index < law.categories)
                 .map_or_else(|| vec![0.0; features], |law| law.tilt(index).to_vec());
             classes.push(mm_core::joint::response::QuantityImpact {
                 lower_lots,
