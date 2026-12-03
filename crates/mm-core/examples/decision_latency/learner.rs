@@ -10,6 +10,8 @@ pub use mm_core::{
     joint::controller::fingerprint,
     risk::OperatingAuthorization,
 };
+// The Learner's own reporting methods have no caller here.
+#[allow(dead_code)]
 #[path = "../../../exchange-connectors/src/model_lifecycle/learner/exit_value.rs"]
 mod exit_value;
 #[path = "../../../exchange-connectors/src/model_lifecycle/learner/order_value.rs"]
