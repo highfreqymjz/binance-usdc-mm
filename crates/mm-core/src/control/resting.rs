@@ -692,6 +692,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             horizon_seconds: latest,
             capital_money: 0.0,
             requests: 0.0,
+            // The resting enclosure reads no point price of these rows.
+            price_response: None,
             ..self.cut.clone()
         };
         let mut kernel = InventoryReviewKernel::new(&input, work)?;
@@ -873,30 +875,11 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 return Err("unbounded Official Mark second moment".into());
             }
             let mean = Interval::point(second.upper).sqrt()?.upper;
-            let mut change = Interval::new(-mean, mean)?;
-            if let Some(drift) = self.cut.mark_variation.drift_ticks_per_second {
-                let expected = drift.mul(elapsed)?;
-                if let Ok(narrowed) = change.clamp(expected.lower, expected.upper) {
-                    change = narrowed;
-                }
-            }
+            let change = Interval::new(-mean, mean)?;
             // The cut Mark at the venue's precision.
             self.cut.touch.mark_ticks.add(change)?.clamp(support.lower, support.upper)
         })();
         estimate.unwrap_or(support)
-    }
-
-    /// Expected Mark at the marking of a fill of a resting order of `side`:
-    /// the cut Mark plus the Official Mark change measured after public
-    /// trades that fill that side (E[ΔM | fill], adverse selection
-    /// included). Without that evidence, the unconditional expected Mark.
-    fn fill_mark(&self, side: i8, elapsed: Interval) -> Interval {
-        let support = self.cut.mark_support_ticks;
-        let Some(markout) = self.cut.mark_variation.fill_markout(side, elapsed) else {
-            return self.expected_mark(elapsed);
-        };
-        self.cut.touch.mark_ticks.add(markout).and_then(|value| value.clamp(support.lower, support.upper))
-            .unwrap_or_else(|_| self.expected_mark(elapsed))
     }
 
     /// Fill of `lots` relative to marking them at the Mark expected
@@ -909,7 +892,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         let quantity = Interval::from_integer(i128::from(lots));
         let price = Interval::from_integer(i128::from(order.price_ticks));
-        let edge = self.fill_mark(order.side, elapsed).sub(price)?.scale(f64::from(order.side))?;
+        let edge = self.expected_mark(elapsed).sub(price)?.scale(f64::from(order.side))?;
         let notional = quantity.mul(price)?.scale(self.cut.money_per_lot_tick)?;
         let slack = quantity.scale(self.fee_quantum)?.upper;
         reward.maker_notional = notional;
