@@ -4026,6 +4026,13 @@ struct Status<'a> {
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
+    /// How the published reference's solve ended: its stop reason, scan and
+    /// materialization coverage, conditioning, and the ordering check of an
+    /// evaluation (`ReferenceSolveReport`).
+    reference_solve: Option<&'a mm_core::control::inventory::ReferenceSolveReport>,
+    /// Reference solves with no result at all, by kind, and the last reason.
+    reference_solve_failures: &'a BTreeMap<&'static str, u64>,
+    last_reference_solve_failure: Option<&'a str>,
     /// The own-order evidence the model in force holds and the statistics do
     /// not: while set, that model keeps its execution law.
     execution_law_withheld: Option<&'a str>,
@@ -4079,6 +4086,13 @@ pub(super) struct ControlSolver {
     /// (ns): it is not tried again until the inputs change or more budget
     /// is left. Cleared when an improvement completes.
     improvement_overran: Option<(u64, u64)>,
+    /// The last evaluation of the published policy left a state whose
+    /// ordering it could not prove (`ReferenceSolveReport::improvement_wanted`).
+    ordering_unproven: bool,
+    /// Reference solves that returned no result at all, by kind
+    /// (`evaluation`, `improvement`), and the last one's reason.
+    reference_failures: BTreeMap<&'static str, u64>,
+    last_reference_failure: Option<String>,
     /// The last solve built a reference some stage of which ended at its
     /// time or at the solver's resources (`ReferenceSolveReport`): its CPU
     /// bounds a complete pass's need only from below.
@@ -4086,6 +4100,12 @@ pub(super) struct ControlSolver {
 }
 
 impl ControlSolver {
+    /// Whether the last evaluation of the published policy could not prove
+    /// its ordering: improvement has economic value (#407 K5).
+    pub(super) fn ordering_unproven(&self) -> bool {
+        self.ordering_unproven
+    }
+
     /// Whether the last solve's reference was stopped by its budget.
     pub(super) fn take_reference_stopped_by_budget(&mut self) -> bool {
         std::mem::take(&mut self.reference_stopped_by_budget)
@@ -4118,6 +4138,9 @@ impl ControlSolver {
         inputs_epoch: u64,
     ) -> Result<Option<Arc<Publication>>> {
         let mut improvement_overran = self.improvement_overran.take();
+        let mut ordering_unproven = self.ordering_unproven;
+        let mut reference_failures = std::mem::take(&mut self.reference_failures);
+        let mut last_reference_failure = self.last_reference_failure.take();
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
@@ -4653,36 +4676,42 @@ impl ControlSolver {
                         }
                         Ok(Some(reused))
                     };
-                    // Before the renewal, a model, evidence or priced-domain
-                    // change is bridged by evaluating the published policy at
-                    // this cut (again from its source when it was transported
-                    // before). Once the renewal or a refresh is due, the time
-                    // budget is left to the full solve.
-                    let early_source = transport_source.filter(|previous| {
-                        !previous.renewal_due(now_ns) && current.continuation_refresh.is_none()
-                    });
-                    if let Some(previous) = early_source
-                        && let Some(reused) = reuse_reference(previous)?
-                    {
-                        snapshot = Some(reused);
-                    }
-                    let improvement_due = refresh && m.evidence_covered_by(&evidence_through);
+                    // The source reference a solve at this cut starts from: the
+                    // published one under this authorization, on its own lattice
+                    // (the engine checks the lattice). Its published policy is
+                    // evaluated under this cut's laws first (K5: fixed-policy
+                    // evaluation serves the next fast-path reference), and
+                    // improvement, when it runs, starts from that policy.
+                    let source = last_snapshot.filter(|previous| {
+                        previous.authorization_sha256 == authorization_sha256
+                            && matches!(&previous.continuation.approximation,
+                                mm_core::control::snapshot::ContinuationApproximation::LocalReview { .. })
+                    }).map(|previous| previous.continuation.as_ref());
+                    // Improvement is due at the renewal, when the reference
+                    // cannot be kept, when a decision asked for evidence past
+                    // its own, or when the last evaluation could not prove the
+                    // published ordering (`ReferenceSolveReport::improvement_wanted`:
+                    // improvement has economic value there).
+                    let improvement_due = (refresh || ordering_unproven) && m.evidence_covered_by(&evidence_through);
+                    // Before that, a model, evidence or priced-domain change is
+                    // answered by evaluating the published policy at this cut.
+                    let evaluation_due = !improvement_due && source.is_some() && transport_source.is_some();
                     // Policy improvement is worth starting only if it can
                     // finish before the solver's own deadline: the CPU its
                     // last completed run took, at the rate the host delivers
                     // now, against what is left of the solver's budget (the
                     // same `ResourceLimitedWork::budget` its deadline is set
-                    // from). When it cannot, the published reference is
-                    // transported to this cut or kept instead, within that
-                    // reference's own validity. Only a pass left
-                    // without any reference attempts the improvement anyway,
-                    // inside its deadline, unless the last attempt was
-                    // stopped for want of CPU and the host delivers no more
-                    // now (`background::stopped_shortage`, in `try_unit`).
-                    // An improvement its own need overran (`deadline`: the CPU
-                    // it received was the whole budget) is not tried again on
-                    // the same inputs unless more budget is left now: it would
-                    // overrun again. The published reference is still reused.
+                    // from). When it cannot, the published policy is evaluated
+                    // at this cut instead (or, without a source to evaluate,
+                    // transported), within that reference's own validity. Only
+                    // a pass left without any reference attempts the
+                    // improvement anyway, inside its deadline, unless the last
+                    // attempt was stopped for want of CPU and the host delivers
+                    // no more now (`background::stopped_shortage`, in
+                    // `try_unit`). An improvement its own need overran
+                    // (`deadline`: the CPU it received was the whole budget) is
+                    // not tried again on the same inputs unless more budget is
+                    // left now: it would overrun again.
                     let improvement_budget = mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns);
                     let left_ns = u64::try_from(improvement_budget.saturating_sub(solve_started.elapsed()).as_nanos())
                         .unwrap_or(u64::MAX);
@@ -4696,53 +4725,71 @@ impl ControlSolver {
                         super::background::need(super::background::Kind::FullReference, left_ns)
                             .and_then(|need| super::background::shortage(Some(need)))
                     };
-                    // The published reference is reused at this cut at most
-                    // once per pass, whatever asked for it.
-                    let mut reuse_tried = early_source.is_some();
-                    if improvement_refused.is_some() && !reuse_tried
-                        && let Some(previous) = transport_source
-                    {
-                        reuse_tried = true;
-                        if let Some(reused) = reuse_reference(previous)? {
-                            snapshot = Some(reused);
-                        }
+                    if let Some(cause) = improvement_refused {
+                        super::background::note_deferred(super::background::Kind::FullReference, cause);
                     }
-                    let solve_slot = match improvement_refused {
-                        Some(cause) if snapshot.is_some() || overran_before => {
-                            super::background::note_deferred(super::background::Kind::FullReference, cause);
-                            None
-                        }
-                        _ if improvement_due => super::background::try_unit(super::background::Kind::FullReference, None),
-                        _ => None,
+                    // The unit this pass solves in: improvement, or the
+                    // evaluation of the published policy.
+                    let solve_slot = if improvement_due && improvement_refused.is_none() {
+                        super::background::try_unit(super::background::Kind::FullReference, None).map(|unit| (unit, true))
+                    } else if (evaluation_due || improvement_due) && source.is_some() {
+                        super::background::try_unit(super::background::Kind::ReferenceEvaluation, None).map(|unit| (unit, false))
+                    } else {
+                        None
                     };
-                    let inventory_values = if let Some((_slot, unit)) = solve_slot {
+                    let inventory_values = if let Some(((_slot, unit), improve)) = solve_slot {
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
-                            valid_until_ns, solve_started, super::resource_pressure::check_solver_memory,
+                            valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, source, improve,
                         ));
+                        let report = result.as_ref().ok()
+                            .and_then(|(certified, _)| certified.as_ref())
+                            .and_then(|certified| match &certified.approximation {
+                                mm_core::control::snapshot::ContinuationApproximation::LocalReview { solve, .. } => Some(Arc::clone(solve)),
+                                _ => None,
+                            });
                         // A reference some stage of which its time or the
                         // solver's resources ended is published, and is an
                         // overrun all the same: the same inputs with no more
                         // budget would end there again.
-                        let stopped_by_budget = result.as_ref().ok()
-                            .and_then(|(certified, _)| certified.as_ref())
-                            .is_some_and(|certified| matches!(&certified.approximation,
-                                mm_core::control::snapshot::ContinuationApproximation::LocalReview { solve, .. }
-                                    if solve.stopped_by_budget()));
+                        let stopped_by_budget = report.as_ref().is_some_and(|solve| solve.stopped_by_budget());
                         self.reference_stopped_by_budget = stopped_by_budget;
-                        if stopped_by_budget {
-                            improvement_overran = Some((inputs_epoch, left_ns));
-                        } else if result.is_err() {
-                            // The solver's own deadline, by its own budget.
-                            if unit.overran(solve_started, improvement_budget) == Some(super::background::Shortage::Deadline) {
-                                improvement_overran = Some((inputs_epoch, left_ns));
+                        // Only an evaluation sets the unproven ordering; an
+                        // improvement that ran to its end answers it on these
+                        // inputs, whichever result was kept (the evaluated one
+                        // carries that evaluation's own check), so it is not
+                        // asked again until a later evaluation finds one.
+                        if improve {
+                            if result.is_ok() && !stopped_by_budget {
+                                ordering_unproven = false;
                             }
-                        } else {
-                            improvement_overran = None;
+                        } else if let Some(solve) = &report {
+                            ordering_unproven = solve.improvement_wanted();
+                        }
+                        if improve {
+                            if stopped_by_budget {
+                                improvement_overran = Some((inputs_epoch, left_ns));
+                            } else if result.is_err() {
+                                // The solver's own deadline, by its own budget.
+                                if unit.overran(solve_started, improvement_budget) == Some(super::background::Shortage::Deadline) {
+                                    improvement_overran = Some((inputs_epoch, left_ns));
+                                }
+                            } else {
+                                improvement_overran = None;
+                            }
+                        } else if result.is_err() {
+                            let _ = unit.overran(solve_started, improvement_budget);
                         }
                         match result {
                             Ok(solved) => Some(solved),
+                            // A whole solve without a published result (a
+                            // stage's deadline inside the SMDP, an evaluation
+                            // refused): counted apart from the stages a
+                            // published reference reports.
                             Err(reason) => {
+                                let kind = if improve { "improvement" } else { "evaluation" };
+                                *reference_failures.entry(kind).or_default() += 1;
+                                last_reference_failure = Some(format!("{kind}: {reason}"));
                                 current.last_refusal = Some(format!("inventory continuation: {reason}"));
                                 None
                             }
@@ -4782,7 +4829,11 @@ impl ControlSolver {
                             current.last_refusal = Some("Unknown: renewal continuation has no publication certificate".into());
                         }
                     }
-                    if !published_at_cut && !reuse_tried
+                    // Without a published solve at this cut (no source to
+                    // evaluate, no budget, or the solve refused) the published
+                    // reference is transported to this cut where it still
+                    // applies.
+                    if !published_at_cut
                         && let Some(previous) = transport_source
                         && let Some(reused) = reuse_reference(previous)?
                     {
@@ -4934,6 +4985,13 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
+                reference_solve_failures: &reference_failures,
+                last_reference_solve_failure: last_reference_failure.as_deref(),
+                reference_solve: last_publication.as_ref().and_then(|p| p.snapshot.as_deref())
+                    .and_then(|snapshot| match &snapshot.continuation.approximation {
+                        mm_core::control::snapshot::ContinuationApproximation::LocalReview { solve, .. } => Some(solve.as_ref()),
+                        _ => None,
+                    }),
                 execution_law_withheld: withheld.as_ref().map(|(_, missing)| missing.as_str()),
                 statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
@@ -4943,6 +5001,9 @@ impl ControlSolver {
         Ok(())
         })();
         self.improvement_overran = improvement_overran;
+        self.ordering_unproven = ordering_unproven;
+        self.reference_failures = reference_failures;
+        self.last_reference_failure = last_reference_failure;
         self.model = model;
         self.pending_memory_cut = pending_memory_cut;
         self.execution_evaluated_cut = execution_evaluated_cut;

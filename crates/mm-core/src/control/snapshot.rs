@@ -10,7 +10,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 60;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 61;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -133,6 +133,11 @@ pub enum ContinuationApproximation {
         /// state of the terminal lattice (None: Wait): what a later solve
         /// evaluates under its own laws or starts its improvement from.
         policy: std::sync::Arc<[Option<super::inventory::QuoteGeometry>]>,
+        /// Per state of the same lattice, the published action's law at the
+        /// solve's cut and its runner-up (`inventory::ReferenceChoice`): what
+        /// a later solve evaluates under its own laws to measure projection
+        /// errors and check the ordering.
+        choices: std::sync::Arc<[super::inventory::ReferenceChoice]>,
         /// How the solve ended: the stages its budget stopped and why.
         solve: std::sync::Arc<super::inventory::ReferenceSolveReport>,
     },
@@ -213,7 +218,7 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview {
-                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, policy, solve,
+                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, policy, choices, solve,
             } => {
                 solve.validate()?;
                 match queue_law {
@@ -223,6 +228,12 @@ impl LocalContinuation {
                     _ => return Err("a local review needs its queue service law or the reason it has none".into()),
                 }
                 opportunities.validate(self.inventory_boundary.terminal.len())?;
+                let states = self.inventory_boundary.terminal.len();
+                if choices.len() != states || choices.iter().any(|choice| choice.law.validate(states).is_err()
+                    || choice.runner_up.as_ref().is_some_and(|runner| runner.law.validate(states).is_err() || !runner.margin.is_finite()))
+                {
+                    return Err("invalid published reference choices".into());
+                }
                 if policy.len() != self.inventory_boundary.terminal.len()
                     || policy.iter().flatten().any(|quote| !matches!(quote.side, -1 | 1) || quote.price_ticks <= 0 || quote.lots <= 0)
                 {

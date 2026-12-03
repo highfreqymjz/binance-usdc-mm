@@ -848,7 +848,7 @@ pub struct ReferenceStatus {
     pub judge_total_ns: u64,
     pub judge_maximum_ns: u64,
     /// Passes started, by what made them due: `first`, a changed input by
-    /// its name, `unreleased_model`, `renewal`, `price_domain`, `unserved`, `awaited_input`.
+    /// its name, `unreleased_model`, `ordering`, `renewal`, `price_domain`, `unserved`, `awaited_input`.
     pub passes_started: BTreeMap<String, u64>,
     /// Core time with no applicable installed control at judged cuts.
     pub unserved_episodes: u64,
@@ -898,6 +898,11 @@ enum Outcome {
         /// ended at its time or the solver's resources.
         improved_reference: bool,
         reference_stopped_by_budget: bool,
+        /// Whether the pass evaluated the published policy under its cut's
+        /// laws (`Kind::ReferenceEvaluation`), and whether that evaluation
+        /// left a state whose ordering it could not prove.
+        evaluated_reference: bool,
+        ordering_unproven: bool,
         /// `ControlSolver::touch_shifts_evaluated` after the pass.
         touch_evaluated: Option<u64>,
         /// `ControlSolver::unreleased_model` after the pass.
@@ -943,6 +948,7 @@ fn work(
             Job::Solve(generation, job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
                 let improvements = background::units(Kind::FullReference);
+                let evaluations = background::units(Kind::ReferenceEvaluation);
                 let SolveJob { inputs_epoch, mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
@@ -955,6 +961,8 @@ fn work(
                     refusal: statistics.last_refusal().map(str::to_owned),
                     measured,
                     improved_reference: background::units(Kind::FullReference) != improvements,
+                    evaluated_reference: background::units(Kind::ReferenceEvaluation) != evaluations,
+                    ordering_unproven: solver.ordering_unproven(),
                     reference_stopped_by_budget: solver.take_reference_stopped_by_budget(),
                     touch_evaluated: solver.touch_shifts_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
@@ -1035,10 +1043,12 @@ pub struct LearningStatus {
 /// are observed either way), so at most one is ever pending.
 #[derive(Default)]
 struct SolveRequests {
-    /// CPU time of the last pass that ran to its end and built a reference:
-    /// what a useful pass needs (model, continuation, the reference's policy
-    /// improvement and the values of the policy it publishes).
-    pass_cpu_ns: Option<u64>,
+    /// CPU time of the last pass that ran to its end and evaluated the
+    /// published policy without improving it, and of the last that improved
+    /// it: what each kind of pass needs, counted apart (an evaluation pass is
+    /// far cheaper and does not measure an improvement's need).
+    evaluation_cpu_ns: Option<u64>,
+    improvement_cpu_ns: Option<u64>,
     /// The need and validity the last admitted solve was judged on.
     admitted_on: Option<Need>,
     /// Sequence of the pending request's cut and when the oldest request
@@ -1164,6 +1174,10 @@ struct Driver {
     requests: SolveRequests,
     /// See `SolveJob::inputs_epoch`.
     inputs_epoch: u64,
+    /// The last pass's evaluation left a state whose ordering it could not
+    /// prove, and the inputs epoch an `ordering` pass was started on.
+    ordering_unproven: bool,
+    ordering_tried: Option<u64>,
     status_written: Option<Instant>,
     decided: bool,
     status: LearningStatus,
@@ -1420,6 +1434,7 @@ impl Driver {
             }
             Outcome::Solved {
                 publication, refusal, awaits, measured, improved_reference, reference_stopped_by_budget,
+                evaluated_reference, ordering_unproven,
                 touch_evaluated, unreleased_model, reconciliation, exit_depth_required,
             } => {
                 self.solving = false;
@@ -1440,18 +1455,22 @@ impl Driver {
                     self.status.reference.maximum_renewal_pass_ns =
                         self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
                 }
-                // What a useful pass needs is measured by one that ran to
-                // its end and built a reference: every reference is built by
-                // policy improvement and the evaluation of the policy it
-                // publishes. A pass that found the reference in force serving
-                // built nothing, and one stopped for a resource or whose
-                // reference a stage's time or resources ended only bounds
-                // the need from below.
-                if measured.stopped.is_none() && improved_reference && !reference_stopped_by_budget
-                    && measured.cpu_ns.is_some()
-                {
-                    self.requests.pass_cpu_ns = measured.cpu_ns;
+                // What a pass needs is measured by one of its kind that ran to
+                // its end: an evaluation of the published policy (K5: the
+                // fixed-policy evaluation), or an improvement (which includes
+                // the evaluation before it). A pass that found the reference
+                // in force serving built nothing, and one stopped for a
+                // resource or whose reference a stage's time or resources
+                // ended only bounds the need from below.
+                let complete = measured.stopped.is_none() && !reference_stopped_by_budget && measured.cpu_ns.is_some();
+                if complete && improved_reference {
+                    self.requests.improvement_cpu_ns = measured.cpu_ns;
+                } else if complete && evaluated_reference {
+                    self.requests.evaluation_cpu_ns = measured.cpu_ns;
                 }
+                // An evaluation that could not prove the published ordering
+                // asks for one improvement on its inputs (`ordering` trigger).
+                self.ordering_unproven = ordering_unproven && evaluated_reference;
                 // Statistics formed again since that solve began are not
                 // the ones it reconciled: their own first solve does.
                 let reconciliation = reconciliation
@@ -1536,6 +1555,8 @@ impl Driver {
                 self.touch_evaluated = None;
                 self.unreleased_model = None;
                 self.unreleased_model_tried = None;
+                self.ordering_unproven = false;
+                self.ordering_tried = None;
                 self.forming = Forming::Idle;
                 self.status.resynchronizations += 1;
                 self.status.formed = format!("{reason}; {}", formed.note);
@@ -1616,6 +1637,12 @@ impl Driver {
                     .or_else(|| (awaiting && last.reference != reference).then_some("awaited_input"))
                     .or_else(|| (!awaiting && self.unreleased_model.is_some()
                         && self.unreleased_model != self.unreleased_model_tried).then_some("unreleased_model"))
+                    // The last evaluation could not prove the ordering of the
+                    // published policy over its runner-ups (K5: an estimated
+                    // difference within the two actions' errors proves
+                    // nothing): improvement has economic value, once per inputs.
+                    .or_else(|| (!awaiting && self.ordering_unproven
+                        && self.ordering_tried != Some(self.inputs_epoch)).then_some("ordering"))
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
                         Reference::Serving => None,
                         Reference::RenewalDue => Some("renewal"),
@@ -1632,7 +1659,8 @@ impl Driver {
             } else if let Some(trigger) = trigger {
                 // A pass renews or replaces a reference that still applies only
                 // if it can return before the solver's own deadline: the CPU
-                // the last completed pass that built a reference took, at
+                // the last completed pass of the same kind (evaluation or
+                // improvement) took, at
                 // the rate the host delivers now, against the solver's budget
                 // for the window of the installed control (the window the
                 // solver publishes with, and the same budget function its
@@ -1647,14 +1675,19 @@ impl Driver {
                 // published policy evaluated there, and is not held back by
                 // that; whether it also improves is the solver's own
                 // admission.
-                let need = installed.as_ref().ok().zip(self.requests.pass_cpu_ns).map(|(control, cpu_ns)| Need {
+                // A pass for the renewal, for no applicable control, for an
+                // unproven ordering or the first one improves the reference;
+                // the others evaluate the published policy.
+                let improves = matches!(trigger, "first" | "renewal" | "unserved" | "ordering");
+                let pass_cpu_ns = if improves { self.requests.improvement_cpu_ns } else { self.requests.evaluation_cpu_ns };
+                let need = installed.as_ref().ok().zip(pass_cpu_ns).map(|(control, cpu_ns)| Need {
                     cpu_ns,
                     budget_ns: u64::try_from(mm_core::control::inventory::ResourceLimitedWork::budget(
                         control.published_at_ns, control.valid_until_ns,
                     ).as_nanos()).unwrap_or(u64::MAX),
                 });
                 if let Some(cause) = background::shortage(need).or_else(|| {
-                    (trigger == "renewal" || (trigger == "unserved" && installed.is_err()))
+                    (trigger == "renewal" || trigger == "ordering" || (trigger == "unserved" && installed.is_err()))
                         .then(|| background::stopped_shortage(Kind::FullReference)).flatten()
                 }) {
                     // Nothing is copied or queued: the statistics keep observing
@@ -1699,6 +1732,9 @@ impl Driver {
                     self.solving = true;
                     self.solved = Some(Solved { cut, dependencies, reference });
                     self.unreleased_model_tried = self.unreleased_model.clone();
+                    if trigger == "ordering" {
+                        self.ordering_tried = Some(self.inputs_epoch);
+                    }
                     self.awaiting = None;
                 }
             } else {
@@ -1922,6 +1958,8 @@ impl Host {
             watched_control: None,
             requests: SolveRequests::default(),
             inputs_epoch: 0,
+            ordering_unproven: false,
+            ordering_tried: None,
             status_written: None,
             decided: false,
             status: status.clone(),

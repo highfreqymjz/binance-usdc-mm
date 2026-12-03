@@ -30,18 +30,29 @@ impl SolverWork for usize {
 
 /// The caller supplies resource observations from the running deployment.
 /// Each buffer admission uses current headroom, including live readers holding prior publications.
+///
+/// The deadline is read on a schedule amortized over the work, not on every
+/// charge (reading the clock per unit of work cost more than the work in
+/// the live search) and not every fixed number of charges: after each read
+/// the next one is due once the work done reaches, at the rate measured so
+/// far (work charged per nanosecond since the budget began), the work of
+/// half the time then left, at the slower of the rate since the budget
+/// began and the rate over the last interval. Reads therefore come closer together as the
+/// deadline nears, their number grows only with the logarithm of the
+/// budget over the time of one charge, and a rate that drops (CPU stolen,
+/// preempted) is seen at the next read.
 pub struct ResourceLimitedWork {
     remaining: usize,
     deadline: std::time::Instant,
     check: fn(usize) -> Result<()>,
-    /// Charges since the clock was last read: reading it on every unit of
-    /// work cost more than the work itself in the live search.
-    unclocked: u32,
+    started: std::time::Instant,
+    /// Work charged (and buffers admitted, one unit each) since `started`,
+    /// and the total at which the deadline is read next.
+    charged: u64,
+    next_read: u64,
+    /// The last read: when, and the work charged by then.
+    last_read: Option<(std::time::Instant, u64)>,
 }
-
-/// Work charges between deadline reads; each charge is at most a few
-/// arithmetic operations, so the overshoot is microseconds.
-const CHARGES_PER_CLOCK: u32 = 64;
 
 impl ResourceLimitedWork {
     /// Wall time a background solve may spend on a result that is used from
@@ -56,12 +67,47 @@ impl ResourceLimitedWork {
 
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
-        Ok(Self { remaining: maximum, deadline, check, unclocked: 0 })
+        Ok(Self { remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None })
+    }
+
+    /// Count `units` of work and read the deadline when it is due.
+    fn clock(&mut self, units: usize) -> Result<()> {
+        self.charged = self.charged.saturating_add(u64::try_from(units).unwrap_or(u64::MAX));
+        if self.charged < self.next_read {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= self.deadline {
+            return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
+        }
+        let left = self.deadline.saturating_duration_since(now).as_nanos();
+        // The work of half the time left at the slower of two measured
+        // rates: since the budget began, and over the last interval between
+        // reads (a rate that fell recently, CPU stolen or preempted, is not
+        // averaged away by a faster start). Without a measurable rate yet,
+        // the next charge reads the clock again.
+        let rate = |from: std::time::Instant, work: u64| -> Option<(u128, u128)> {
+            let nanos = now.saturating_duration_since(from).as_nanos();
+            (nanos != 0).then(|| (u128::from(self.charged.saturating_sub(work)), nanos))
+        };
+        let cumulative = rate(self.started, 0);
+        let recent = self.last_read.and_then(|(at, work)| rate(at, work));
+        let slower = match (cumulative, recent) {
+            // work₁/ns₁ ≤ work₂/ns₂ ⇔ work₁·ns₂ ≤ work₂·ns₁.
+            (Some(a), Some(b)) => Some(if a.0 * b.1 <= b.0 * a.1 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        let ahead = slower.map_or(0, |(work, nanos)| work * left / (2 * nanos));
+        self.next_read = self.charged.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX).max(1));
+        self.last_read = Some((now, self.charged));
+        Ok(())
     }
 
     pub(super) fn limit_duration(&mut self, started: std::time::Instant, duration: std::time::Duration) -> Result<()> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         self.deadline = self.deadline.min(deadline);
+        // The read schedule was set for the old deadline.
+        self.next_read = self.charged;
         self.check_time()
     }
 
@@ -80,17 +126,12 @@ impl SolverWork for ResourceLimitedWork {
     fn remaining(&self) -> usize { self.remaining }
     fn constrain(&mut self, maximum: usize) { self.remaining = self.remaining.min(maximum); }
     fn charge(&mut self, amount: usize) -> Result<()> {
-        self.unclocked += 1;
-        if self.unclocked >= CHARGES_PER_CLOCK {
-            self.unclocked = 0;
-            self.check_time()?;
-        }
+        self.clock(amount)?;
         self.remaining.charge(amount)
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        self.check_time()?;
-        self.reserve_memory(additional_bytes)?;
-        self.check_time()
+        self.clock(1)?;
+        self.reserve_memory(additional_bytes)
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
         (self.check)(additional_bytes)
@@ -253,6 +294,7 @@ pub struct InventoryBoundary {
     pub funding: Vec<InventoryFunding>,
 }
 
+#[derive(Clone)]
 pub struct InventoryPolicy {
     states: Vec<InventoryState>,
     maximum_solver_work: usize,
@@ -289,6 +331,15 @@ pub struct InventoryValues {
     /// the nodes cover the live decision's reads below every clock down to
     /// this one (`finite_horizon_values`), and no further.
     clock_floor: f64,
+    /// Per state, the numerical error of its value that the calendar
+    /// recursion does not carry (#407 K5, final design §9), as a total (USDC
+    /// score, never per second): the forward error of the published
+    /// policy's long-run reference (g, b), whose bias the affine regime
+    /// extends. `PointValueStrip` counts it once per state, beside the band
+    /// and sojourn parts. The drift of an action's total between two cuts is
+    /// not an error of these values (they are computed under this cut's
+    /// laws) and is not here (`OrderingCheck`).
+    reference_error: Vec<f64>,
 }
 
 impl InventoryBoundary {
@@ -432,6 +483,8 @@ impl InventoryValues {
             || self.settlements.len() != self.nodes.len()
             || self.scores.iter().chain(&self.transient).any(|node| node.len() != width || node.iter().any(|value| !value.is_finite()))
             || self.errors.iter().any(|error| !(error.is_finite() && *error >= 0.0))
+            || self.reference_error.len() != width
+            || self.reference_error.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
         { return Err("invalid published inventory values".into()); }
@@ -463,6 +516,19 @@ impl InventoryValues {
             return Err("Unknown: successor inventory interval has uncovered lattice points".into());
         }
         Ok((start, end))
+    }
+
+    /// The value score of the state `lots` at the publication clock (the
+    /// last node), with the bound on its error there: its reference error,
+    /// its sojourn-shaped part, and the numerical error the recursion carries
+    /// to that node (the affine limit's bound and what earlier segments
+    /// carried, inside the last segment's published error, which also holds
+    /// its chord: a bound, not tight at the node).
+    pub fn at_clock(&self, lots: i64) -> Result<(f64, f64)> {
+        let (state, _) = self.covered_indices((lots, lots))?;
+        let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
+        let carried = self.errors.last().copied().unwrap_or(0.0);
+        Ok((self.scores[node][state], self.reference_error[state] + self.transient[node][state].abs() + carried))
     }
 
     pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
@@ -547,7 +613,9 @@ impl InventoryValues {
             // nothing is assumed to cancel between them.
             let sojourn = self.transient[first..=last].iter()
                 .map(|node| node[start + pair + 1].abs() + node[start + pair].abs()).fold(0.0, f64::max);
-            steps.push(2.0 * (segments[pair] + segments[pair + 1] + chord) + sojourn);
+            // Each state's reference error once (`InventoryValues::reference_error`).
+            let reference = self.reference_error[start + pair] + self.reference_error[start + pair + 1];
+            steps.push(2.0 * (segments[pair] + segments[pair + 1] + chord) + sojourn + reference);
         }
         if steps.iter().any(|step| !step.is_finite()) {
             return Err("Unknown: inventory value error is not finite".into());
@@ -692,6 +760,107 @@ impl OpportunityLaw {
     }
 }
 
+/// Why the policy stage of a reference solve ended (#407 K5, final design
+/// §9 and §17: unreachable, ill-conditioned, budget and stop reasons are
+/// reported apart, never as a string to parse).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SolveStop {
+    /// Policy iteration reached a policy no state improves on beyond the
+    /// evaluation's own residuals.
+    NoStateImproves,
+    /// The published policy was evaluated under this cut's laws and no
+    /// improvement was run (the fixed-policy evaluation of K5).
+    EvaluatedOnly,
+    /// As many rounds as states without a fixed point.
+    RoundBudget,
+    /// The improvement stage's time ended in this round (1-based); the
+    /// last evaluated policy stands.
+    TimeBudget { round: usize },
+    /// The solver's work or memory admission ended the stage.
+    Resources { reason: String },
+    /// The improved policy of a round had no evaluation (a singular or
+    /// non-finite system); the last evaluated policy stands.
+    StepUnevaluable { reason: String },
+    /// The improved policy of a round was ill-conditioned (κ₁ u ≥ 1, see
+    /// `smdp`); the last evaluated policy stands.
+    IllConditioned { condition: f64 },
+}
+
+impl SolveStop {
+    /// A stop at the solve's time or resources rather than at its own end.
+    pub fn by_budget(&self) -> bool {
+        matches!(self, Self::RoundBudget | Self::TimeBudget { .. } | Self::Resources { .. })
+    }
+}
+
+/// The second-best legal action of a state in the last improvement round
+/// that compared its candidates: its geometry (None: Wait), its law, and
+/// the total by which the published action led it there (USDC, the score
+/// R + P b − g_i τ of both under the same evaluation; never per second).
+/// `by_gain`: the published action led on the successors' gain P g, a
+/// long-run difference, rather than on the score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerUp {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub geometry: Option<QuoteGeometry>,
+    pub law: super::smdp::ReviewLaw,
+    pub margin: f64,
+    pub by_gain: bool,
+}
+
+/// One state of a published reference: the law its published action had
+/// at the solve's cut (Wait: its review law of waiting), and its runner-up
+/// when one was compared. A later solve evaluates both under its own laws
+/// (`improve_reference_smdp`, `WarmStart`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceChoice {
+    pub law: super::smdp::ReviewLaw,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub runner_up: Option<RunnerUp>,
+}
+
+/// What a published reference gives a later solve on the same lattice: its
+/// policy geometry and, per state, its choice (`ReferenceChoice`).
+pub struct WarmStart<'a> {
+    pub policy: &'a [Option<QuoteGeometry>],
+    pub choices: &'a [ReferenceChoice],
+}
+
+/// The ordering of each state's published action over its runner-up,
+/// checked under this solve's laws (#407 K5, final design §9: "if the
+/// action-difference error bounds are ε_a, ε_b, only an estimated
+/// difference beyond their sum proves the ordering"). For an action x at
+/// state i, ε_x = the numerical error of its total (the evaluation's
+/// residual plus its forward error) + its measured drift: the change of
+/// its total between the source reference's laws and this cut's, under
+/// this evaluation's (g, b).
+///
+/// This is not a proof in the sense of §9. The drift is measured between
+/// two cuts, not a bound on the error of compressing the market to its
+/// representative state, and the numerical part rests on an estimate of
+/// κ₁ (Hager's, a lower bound on ‖A⁻¹‖₁). No bound on that compression
+/// error exists yet. A state counted as `proven` is one whose published
+/// action still leads by more than these measured errors; the check only
+/// decides whether improvement is wanted before the renewal, and nothing
+/// is sent on it. States whose source quote is no longer legal or valued
+/// here, or went back to Wait, are not proven.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderingCheck {
+    /// States whose published action leads its runner-up by more than the
+    /// sum of the two measured errors, or that have no other action.
+    pub proven: usize,
+    /// The inventories (lots) of the states where it does not, or whose
+    /// runner-up could not be valued here: improvement has economic value
+    /// there.
+    pub unproven: Vec<i64>,
+    /// Largest measured drift of a published action or runner-up (USDC total).
+    pub largest_projection_error: f64,
+}
+
 /// How the reference solve ended (#407 K5/K6, final design §9 and §10):
 /// a stage stopped by the solve's time or resource budget publishes what it
 /// had evaluated, and says so here. The values carry their own unresolved
@@ -699,12 +868,38 @@ impl OpportunityLaw {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceSolveReport {
-    /// Whether every legal quote of the surface was scanned.
+    /// Whether every legal quote of the surface was scanned, and the scan's
+    /// coverage: quotes with a cycle, and quotes refused one.
     pub scan_complete: bool,
+    pub scanned_quotes: usize,
+    pub refused_quotes: usize,
+    /// States whose starting action came from the source reference
+    /// (`WarmStart`); the others started at Wait.
+    pub warm_started_states: usize,
     /// Rounds of policy improvement whose policy was evaluated.
     pub improvement_rounds: usize,
-    /// Why improvement stopped ("no state improves" at a fixed point).
-    pub improvement_stopped: String,
+    /// Why the policy stage ended.
+    pub improvement_stopped: SolveStop,
+    /// Chosen quotes valued at their own inventory, and those that could not
+    /// be (they wait).
+    pub materialized: usize,
+    pub materialize_failed: usize,
+    /// The published policy's evaluation: closed classes, residuals,
+    /// forward error and the largest estimated κ₁ of its reduced matrices.
+    pub classes: usize,
+    pub residual: f64,
+    pub gain_residual: f64,
+    pub forward_error: f64,
+    pub condition: f64,
+    /// The ordering check of a warm-started solve (`OrderingCheck`); None
+    /// without a source reference.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ordering: Option<OrderingCheck>,
+    /// Why the evaluation of the source policy that preceded this
+    /// improvement had no result (improvement then started from the source
+    /// policy itself, or from Wait where that has no evaluation).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub evaluation_failed: Option<String>,
     /// The first reason a chosen quote was not materialized, if any.
     #[serde(deserialize_with = "Option::deserialize")]
     pub materialization_stopped: Option<String>,
@@ -726,10 +921,21 @@ pub struct ReferenceSolveReport {
 
 impl ReferenceSolveReport {
     pub fn validate(&self) -> Result<()> {
-        if self.improvement_stopped.is_empty() || self.budget_stops.iter().any(String::is_empty) {
+        if self.budget_stops.iter().any(String::is_empty)
+            || [self.residual, self.gain_residual, self.forward_error].iter().any(|value| !(value.is_finite() && *value >= 0.0))
+            || !(self.condition.is_finite() && self.condition >= 1.0)
+            || self.ordering.as_ref().is_some_and(|ordering| !(ordering.largest_projection_error.is_finite()
+                && ordering.largest_projection_error >= 0.0))
+        {
             return Err("invalid reference solve report".into());
         }
         Ok(())
+    }
+
+    /// Whether a warm-started solve left a state whose ordering is not
+    /// proven: improvement there has economic value.
+    pub fn improvement_wanted(&self) -> bool {
+        self.ordering.as_ref().is_some_and(|ordering| !ordering.unproven.is_empty())
     }
 
     /// Whether any stage ended at its time or the solver's resources.
@@ -952,7 +1158,7 @@ impl InventoryPolicy {
         // δ_∞ of the recursion at step n and the bound on every later
         // deviation's distance from it: (range/2 on every closed class) +
         // (the transient states' distance from the absorption mean).
-        let asymptote = |value: &[f64], n: u64| -> Result<(Vec<f64>, f64)> {
+        let asymptote = |value: &[f64], n: u64, work: &mut dyn SolverWork| -> Result<(Vec<f64>, f64)> {
             let elapsed = n as f64 / fastest;
             let deviation: Vec<f64> = (0..count)
                 .map(|at| value[at] - elapsed * solution.gain[at] - solution.bias[at]).collect();
@@ -965,7 +1171,7 @@ impl InventoryPolicy {
                 }
             }
             let middle: Vec<f64> = low.iter().zip(&high).map(|(low, high)| (low + high) / 2.0).collect();
-            let limit = super::smdp::harmonic(laws, solution, &middle)?;
+            let limit = super::smdp::harmonic(laws, solution, &middle, work)?;
             let range = low.iter().zip(&high).map(|(low, high)| (high - low) / 2.0).fold(0.0, f64::max);
             let distance = (0..count).filter(|&at| solution.class[at].is_none())
                 .map(|at| (deviation[at] - limit[at]).abs()).fold(0.0, f64::max);
@@ -1072,7 +1278,7 @@ impl InventoryPolicy {
                     }
                 };
                 if let Some(reason) = out {
-                    let (limit_now, error) = asymptote(&value, n)?;
+                    let (limit_now, error) = asymptote(&value, n, work)?;
                     let reached = curvature_from(&history, previous_first);
                     // A node being summed: steps first..=n are in its sum;
                     // its weight is that of step n + 1. The tail from there
@@ -1118,7 +1324,7 @@ impl InventoryPolicy {
                 // With nothing being summed: has the recursion reached its
                 // affine regime? Tested at doubling step counts.
                 if active.is_empty() && n.is_power_of_two() {
-                    let (limit_now, error) = asymptote(&value, n)?;
+                    let (limit_now, error) = asymptote(&value, n, work)?;
                     // Below binary64 precision of the values themselves the
                     // recursion cannot resolve more.
                     let scale = value.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
@@ -1162,7 +1368,7 @@ impl InventoryPolicy {
             // segments carried.
             let limit = match limit {
                 Some(limit) => Some(limit),
-                None if fastest > 0.0 => Some(asymptote(&value, n)?),
+                None if fastest > 0.0 => Some(asymptote(&value, n, work)?),
                 None => None,
             };
             let limit_error = limit.as_ref().map_or(0.0, |(_, error)| *error);
@@ -1231,37 +1437,46 @@ impl InventoryPolicy {
             nodes: nodes[from..=at].to_vec(), scores: scores[from..=at].to_vec(), errors: errors[from..at].to_vec(),
             transient: transient[from..=at].to_vec(), settlements: settlements[from..=at].to_vec(),
             clock_floor: earliest_clock,
+            // Set by the caller from the reference it publishes these with.
+            reference_error: vec![0.0; count],
         };
         eprintln!("inventory SMDP published values: {} of {} nodes over [{:.0}, {now:.0}] s × {count} states",
             values.nodes.len(), nodes.len(), values.nodes[0]);
         Ok((values, at_now, slope, stopped))
     }
 
-    /// Reference policy improvement and its published values (#407 K5/K6).
-    ///
-    /// Extension points (kept for the follow-up that evaluates a published
-    /// policy under new laws): the starting policy is chosen in one place
-    /// (`let mut policy: Vec<Option<usize>> = vec![None; count]`, Wait
-    /// everywhere), the improvement rounds in one loop, and the stop reason
-    /// is the one `stopped` value; the published geometry comes back through
-    /// `InventoryPolicy::geometry` and is carried in `LocalReview::policy`.
+    /// The reference policy and its published values (#407 K5/K6).
     ///
     /// States are inventories with no working order and no pending command.
-    /// The actions of a state are Wait (one review) and each scanned quote's
+    /// The actions of a state are Wait (one review) and each legal quote's
     /// regenerative cycle (`kernel::ReferenceCycle`): Post, then the
     /// published continuation policy until the order is gone, with every
     /// reward, second and successor inventory of the cycle in one law. No
     /// exit to zero inventory is offered and no return to an anchor is
     /// required: a policy with several closed classes is evaluated class by
-    /// class (`smdp::evaluate`). Howard's improvement starts from Wait
-    /// everywhere and compares totals (the successors' gain, then
-    /// R + P b − g τ); it stops when no state improves beyond the
-    /// evaluation's own residuals, or at the round or time budget, and the
-    /// last evaluated policy is the one materialized, with the reason
-    /// logged. The published values are the finite-calendar evaluation of
-    /// the policy actually published (materialized quotes at their own
-    /// state's cycle, Wait everywhere else), with the gain and bias of that
-    /// same policy as its long-run reference.
+    /// class (`smdp::evaluate`).
+    ///
+    /// Two modes (final design §9, 后台最小估值):
+    /// - `improve == false`, evaluation: the source reference's published
+    ///   policy (`WarmStart`), each quote valued again at its own inventory
+    ///   under this cut's laws, is evaluated as it stands: no scan and no
+    ///   improvement. Its runner-ups are valued too, and the ordering of
+    ///   every state is checked (`OrderingCheck`).
+    /// - `improve == true`: the quote surface is scanned at zero inventory
+    ///   and Howard's improvement runs from the source policy where its
+    ///   quotes are legal here (else from Wait), comparing totals (the
+    ///   successors' gain, then R + P b − g τ). It stops when no state
+    ///   improves beyond the evaluation's own residuals, or at the round,
+    ///   time or resource budget (`SolveStop`), and the last evaluated policy
+    ///   is materialized at its own states.
+    ///
+    /// Either way the published values are the finite-calendar evaluation of
+    /// the policy actually published, with its own gain and bias as the
+    /// long-run reference; a quote without a positive total advantage over
+    /// waiting goes back to Wait and the policy that is left is evaluated
+    /// again. Returns, with the values and the opportunity law, the solve's
+    /// report and the published choice of every state (`ReferenceChoice`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn improve_reference_smdp(
         mut self,
         horizon: f64,
@@ -1271,9 +1486,11 @@ impl InventoryPolicy {
         work: &mut dyn SolverWork,
         mut scan: impl FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)>,
         mut legal: impl FnMut(i64, &ReferenceQuote, &mut dyn SolverWork) -> Result<bool>,
-    ) -> Result<(Self, InventoryValues, OpportunityLaw, ReferenceSolveReport)> {
+        start: Option<&WarmStart<'_>>,
+        improve: bool,
+    ) -> Result<(Self, InventoryValues, OpportunityLaw, ReferenceSolveReport, Vec<ReferenceChoice>)> {
         use super::kernel::ReferenceCycle;
-        use super::smdp::{ReviewLaw, Solution};
+        use super::smdp::{ReviewLaw, SmdpFailure, Solution};
         remaining.validate()?;
         constraints.validate()?;
         if remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon {
@@ -1282,6 +1499,18 @@ impl InventoryPolicy {
         work.constrain(self.maximum_solver_work);
         let started = std::time::Instant::now();
         let count = self.states.len();
+        if start.is_some_and(|start| start.policy.len() != count || start.choices.len() != count) {
+            return Err("the source reference does not cover this lattice".into());
+        }
+        if !improve && start.is_none() {
+            return Err("an evaluation of the published policy needs its source reference".into());
+        }
+        // The stage names of this mode in the solve's plan (`SolvePlan`).
+        let stages = if improve {
+            ["materialization", "calendar values", "calendar values of the reverted policy", "opportunity law"]
+        } else {
+            ["evaluation", "evaluation calendar values", "evaluation calendar values of the reverted policy", "evaluation opportunity law"]
+        };
         let first = self.states.first().ok_or("empty inventory lattice")?.lots;
         let index = move |lots: i64| -> Option<usize> {
             usize::try_from(i128::from(lots) - i128::from(first)).ok().filter(|&at| at < count)
@@ -1319,242 +1548,361 @@ impl InventoryPolicy {
             let law = ReviewLaw { reward, seconds: cycle.seconds, successors };
             law.validate(count).ok().map(|()| law)
         };
-        let incumbents_ms = started.elapsed().as_millis();
-        // A quote's cycle (fills, duration, order rewards) does not depend
-        // on the inventory it is posted from; the holding reward, the lattice
-        // and each added lot's margin do. Scan the quotes once, at zero
-        // inventory, within the scan stage; `cycle_law` places them at
-        // every state, and a chosen quote is valued again at its own state.
-        // The scan stops at the end of its stage or when the solve's
-        // resources stop it, with the quotes it has.
-        let scan_end = plan.begin("quote scan")?;
+        let geometry_of = |quote: &ReferenceQuote| QuoteGeometry { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots };
+        let mut budget_stops: Vec<String> = Vec::new();
+        let (mut scan_complete, mut refused, mut first_refusal) = (true, 0usize, None::<String>);
         let mut quotes: Vec<(Arc<ReferenceCycle>, ReferenceQuote)> = Vec::new();
-        let (mut refused, mut first_refusal, mut scan_complete) = (0usize, None::<String>, true);
-        let mut offset = Some(0);
-        while let Some(start) = offset {
-            if scan_end.is_some_and(|end| std::time::Instant::now() >= end) {
-                scan_complete = false;
-                break;
-            }
-            let (choices, next) = match scan(self.states[anchor].lots, None, start, work) {
-                Ok(scanned) => scanned,
-                Err(reason) if solver_resource_exhausted(&reason) => {
+        let mut rounds = 0usize;
+        let mut stopped = SolveStop::EvaluatedOnly;
+        let mut warm_started = 0usize;
+        // Per state: the published law (None: Wait), and the runner-up's
+        // geometry and law at this cut when it was compared or valued.
+        let mut published_laws: Vec<Option<ReviewLaw>> = vec![None; count];
+        let mut runner_laws: Vec<Option<(Option<QuoteGeometry>, ReviewLaw, bool)>> = vec![None; count];
+        let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
+        let mut materialization_by_budget = false;
+        let mut window = waits.iter().map(|wait| wait.seconds).fold(0.0, f64::max);
+        let mut improved_gain = None;
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
+        if improve {
+            // A quote's cycle (fills, duration, order rewards) does not depend
+            // on the inventory it is posted from; the holding reward, the
+            // lattice and each added lot's margin do. Scan the quotes once,
+            // at zero inventory, within the scan stage; `cycle_law` places
+            // them at every state, and a chosen quote is valued again at its
+            // own state. The scan stops at the end of its stage or when the
+            // solve's resources stop it, with the quotes it has.
+            let scan_end = plan.begin("quote scan")?;
+            let mut offset = Some(0);
+            while let Some(position) = offset {
+                if scan_end.is_some_and(|end| std::time::Instant::now() >= end) {
                     scan_complete = false;
-                    first_refusal.get_or_insert(reason);
                     break;
                 }
-                Err(reason) => return Err(reason),
+                let (choices, next) = match scan(self.states[anchor].lots, None, position, work) {
+                    Ok(scanned) => scanned,
+                    Err(reason) if solver_resource_exhausted(&reason) => {
+                        scan_complete = false;
+                        first_refusal.get_or_insert(reason);
+                        break;
+                    }
+                    Err(reason) => return Err(reason),
+                };
+                if next.is_some_and(|next| next <= position) {
+                    return Err("inventory surface scan did not advance".into());
+                }
+                offset = next;
+                for choice in choices {
+                    if choice.inventory_lots != self.states[anchor].lots {
+                        return Err("reference quote scanned at another inventory".into());
+                    }
+                    match choice.cycle.clone() {
+                        Some(cycle) => quotes.push((cycle, choice)),
+                        None => {
+                            refused += 1;
+                            first_refusal.get_or_insert_with(|| "Unknown: reference quote has no regenerative cycle".into());
+                        }
+                    }
+                }
+            }
+            if !scan_complete {
+                budget_stops.push("quote scan".into());
+            }
+            eprintln!("inventory SMDP scan: {} quote cycles, refused {refused} {first_refusal:?}, complete {scan_complete}, {} ms",
+                quotes.len(), started.elapsed().as_millis());
+            // `policy[at]` is None for Wait or the scanned quote.
+            let law_of = |at: usize, choice: Option<usize>| -> Result<ReviewLaw> {
+                match choice {
+                    None => Ok(waits[at].clone()),
+                    Some(k) => cycle_law(&quotes[k].0, at).ok_or_else(|| "SMDP policy quote left the lattice".into()),
+                }
             };
-            if next.is_some_and(|next| next <= start) {
-                return Err("inventory surface scan did not advance".into());
+            let evaluate_policy = |policy: &[Option<usize>], work: &mut dyn SolverWork| -> std::result::Result<Solution, SmdpFailure> {
+                let chosen = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect::<Result<Vec<_>>>()?;
+                super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor, work)
+            };
+            // Improvement stops at the end of its stage, checked at every
+            // state of a round: a round that cannot finish is dropped and
+            // the last evaluated policy is the one published (§9).
+            let solve_end = plan.begin("policy improvement")?;
+            let mut legality: Vec<Option<bool>> = Vec::new();
+            let mut policy: Vec<Option<usize>> = vec![None; count];
+            stopped = SolveStop::NoStateImproves;
+            match reserve_solver_items::<Option<bool>>(work, count.saturating_mul(quotes.len())) {
+                Ok(()) => legality = vec![None; count.saturating_mul(quotes.len())],
+                Err(reason) if solver_resource_exhausted(&reason) => stopped = SolveStop::Resources { reason },
+                Err(reason) => return Err(reason),
             }
-            offset = next;
-            for choice in choices {
-                if choice.inventory_lots != self.states[anchor].lots {
-                    return Err("reference quote scanned at another inventory".into());
+            let legality_ready = legality.len() == count.saturating_mul(quotes.len());
+            // Whether quote `k` is legal at state `at`, judged once.
+            let mut legal_at = |legality: &mut Vec<Option<bool>>, at: usize, k: usize, work: &mut dyn SolverWork| -> Result<bool> {
+                let slot = at * quotes.len() + k;
+                if legality[slot].is_none() {
+                    legality[slot] = Some(legal(self.states[at].lots, &quotes[k].1, work)?);
                 }
-                match choice.cycle.clone() {
-                    Some(cycle) => quotes.push((cycle, choice)),
-                    None => {
-                        refused += 1;
-                        first_refusal.get_or_insert_with(|| "Unknown: reference quote has no regenerative cycle".into());
+                Ok(legality[slot] == Some(true))
+            };
+            // The source policy where its quotes are legal here.
+            if let Some(start) = start.filter(|_| legality_ready) {
+                for at in 0..count {
+                    let Some(geometry) = start.policy[at] else { continue };
+                    let Some(k) = quotes.iter().position(|(_, quote)| geometry_of(quote) == geometry) else { continue };
+                    match legal_at(&mut legality, at, k, work) {
+                        Ok(true) if cycle_law(&quotes[k].0, at).is_some() => {
+                            policy[at] = Some(k);
+                            warm_started += 1;
+                        }
+                        Ok(_) => {}
+                        Err(reason) if solver_resource_exhausted(&reason) => {
+                            stopped = SolveStop::Resources { reason };
+                            break;
+                        }
+                        Err(reason) => return Err(reason),
                     }
                 }
             }
-        }
-        let scan_ms = started.elapsed().as_millis();
-        {
-            let mut best: Vec<(f64, usize)> = quotes.iter().enumerate()
-                .filter_map(|(k, (cycle, _))| cycle_law(cycle, anchor).map(|law| (law.reward, k))).collect();
-            best.sort_by(|a, b| b.0.total_cmp(&a.0));
-            eprintln!("inventory SMDP anchor: wait R {:.6} tau {:.3}s | best cycles {}", waits[anchor].reward, waits[anchor].seconds,
-                best.iter().take(3).map(|&(reward, k)| {
-                    let (cycle, quote) = &quotes[k];
-                    let quote = (quote.side, quote.price_ticks, quote.lots);
-                    format!("{quote:?} R {reward:.6} tau {:.3}s fill-p {:.4}", cycle.seconds, cycle.reach.first().copied().unwrap_or(0.0))
-                }).collect::<Vec<_>>().join(" | "));
-        }
-        eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, anchor scan {} ms, {} quote cycles, complete {scan_complete}",
-            scan_ms - incumbents_ms, quotes.len());
-        // Howard policy iteration from Wait everywhere (a legal policy that
-        // every state can evaluate): `policy[at]` is None for Wait or the
-        // scanned quote.
-        let law_of = |at: usize, choice: Option<usize>| -> Result<ReviewLaw> {
-            match choice {
-                None => Ok(waits[at].clone()),
-                Some(k) => cycle_law(&quotes[k].0, at).ok_or_else(|| "SMDP policy quote left the lattice".into()),
-            }
-        };
-        let evaluate_policy = |policy: &[Option<usize>]| -> Result<Solution> {
-            let chosen = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect::<Result<Vec<_>>>()?;
-            super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor)
-        };
-        // Improvement stops at the end of its stage, checked at every state
-        // of a round: a round that cannot finish is dropped and the last
-        // evaluated policy is the one published (final design §9).
-        let solve_end = plan.begin("policy improvement")?;
-        let mut policy: Vec<Option<usize>> = vec![None; count];
-        let mut solution = evaluate_policy(&policy)?;
-        let (mut rounds, mut stopped) = (0usize, String::from("no state improves"));
-        let mut budget_stops: Vec<String> = Vec::new();
-        if !scan_complete {
-            budget_stops.push("quote scan".into());
-        }
-        let mut improvement_by_budget = false;
-        let mut legality: Vec<Option<bool>> = Vec::new();
-        if let Err(reason) = reserve_solver_items::<Option<bool>>(work, count.saturating_mul(quotes.len())) {
-            if !solver_resource_exhausted(&reason) {
-                return Err(reason);
-            }
-            stopped = reason;
-            improvement_by_budget = true;
-        } else {
-            legality = vec![None; count.saturating_mul(quotes.len())];
-        }
-        let out_of_time = || solve_end.is_some_and(|end| std::time::Instant::now() >= end);
-        'improve: while legality.len() == count.saturating_mul(quotes.len()) && !quotes.is_empty() {
-            if rounds >= count {
-                stopped = "round budget".into();
-                break;
-            }
-            if out_of_time() {
-                stopped = "time budget".into();
-                improvement_by_budget = true;
-                break;
-            }
-            let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
-            let gain_tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
-            let tolerance = solution.residual + solution.forward_error;
-            // (P_a g, R_a + P_a b − g_i τ_a) of an action at state `at`.
-            let totals = |law: &ReviewLaw, at: usize| (law.expected_gain(&solution), law.score(at, &solution));
-            let mut next = policy.clone();
-            for at in 0..count {
+            let mut solution = match evaluate_policy(&policy, work) {
+                Ok(solution) => solution,
+                // A source policy without an evaluation here starts at Wait.
+                Err(_) if warm_started > 0 => {
+                    policy = vec![None; count];
+                    warm_started = 0;
+                    evaluate_policy(&policy, work)?
+                }
+                Err(failure) => return Err(failure.into()),
+            };
+            // Per state, from the last complete round: the runner-up's choice
+            // and whether the published one led it on the gain.
+            let mut runners: Vec<Option<(Option<usize>, bool)>> = vec![None; count];
+            let out_of_time = || solve_end.is_some_and(|end| std::time::Instant::now() >= end);
+            'improve: while legality_ready && !quotes.is_empty() && matches!(stopped, SolveStop::NoStateImproves) {
+                if rounds >= count {
+                    stopped = SolveStop::RoundBudget;
+                    break;
+                }
                 if out_of_time() {
-                    stopped = format!("time budget, in round {}", rounds + 1);
-                    improvement_by_budget = true;
-                    break 'improve;
+                    stopped = SolveStop::TimeBudget { round: rounds + 1 };
+                    break;
                 }
-                if let Err(reason) = work.charge(quotes.len() + 1) {
-                    if !solver_resource_exhausted(&reason) {
-                        return Err(reason);
+                let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
+                let gain_tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
+                let tolerance = solution.residual + solution.forward_error;
+                // (P_a g, R_a + P_a b − g_i τ_a) of an action at state `at`.
+                let totals = |law: &ReviewLaw, at: usize| (law.expected_gain(&solution), law.score(at, &solution));
+                let ahead = |candidate: (f64, f64), best: (f64, f64)| candidate.0 > best.0 + gain_tolerance
+                    || (candidate.0 >= best.0 - gain_tolerance && candidate.1 > best.1);
+                let mut next = policy.clone();
+                let mut round_runners = vec![None; count];
+                for at in 0..count {
+                    if out_of_time() {
+                        stopped = SolveStop::TimeBudget { round: rounds + 1 };
+                        break 'improve;
                     }
-                    stopped = reason;
-                    improvement_by_budget = true;
-                    break 'improve;
-                }
-                let incumbent = totals(&law_of(at, policy[at])?, at);
-                let mut best = (policy[at], incumbent);
-                // Only the quotes legal at this inventory are its actions
-                // (final design §9: the legal domain, fills and command laws
-                // are checked per target state), each judged once.
-                let mut candidates = vec![(None, Some(waits[at].clone()))];
-                for (k, (cycle, quote)) in quotes.iter().enumerate() {
-                    let slot = at * quotes.len() + k;
-                    if legality[slot].is_none() {
-                        legality[slot] = Some(match legal(self.states[at].lots, quote, work) {
-                            Ok(legal) => legal,
+                    if let Err(reason) = work.charge(quotes.len() + 1) {
+                        if !solver_resource_exhausted(&reason) {
+                            return Err(reason);
+                        }
+                        stopped = SolveStop::Resources { reason };
+                        break 'improve;
+                    }
+                    let incumbent = totals(&law_of(at, policy[at])?, at);
+                    // Only the quotes legal at this inventory are its actions
+                    // (§9: the legal domain, fills and command laws are
+                    // checked per target state), each judged once.
+                    let mut ranked: Vec<(Option<usize>, (f64, f64))> = vec![(None, totals(&waits[at], at))];
+                    for k in 0..quotes.len() {
+                        match legal_at(&mut legality, at, k, work) {
+                            Ok(true) => {
+                                if let Some(law) = cycle_law(&quotes[k].0, at) {
+                                    ranked.push((Some(k), totals(&law, at)));
+                                }
+                            }
+                            Ok(false) => {}
                             Err(reason) if solver_resource_exhausted(&reason) => {
-                                stopped = reason;
-                                improvement_by_budget = true;
+                                stopped = SolveStop::Resources { reason };
                                 break 'improve;
                             }
                             Err(reason) => return Err(reason),
-                        });
+                        }
                     }
-                    if legality[slot] == Some(true) {
-                        candidates.push((Some(k), cycle_law(cycle, at)));
+                    // The best and the second best by the same comparison.
+                    let mut best = (policy[at], incumbent);
+                    let mut second: Option<(Option<usize>, (f64, f64))> = None;
+                    for &(choice, candidate) in &ranked {
+                        if choice == best.0 {
+                            continue;
+                        }
+                        if ahead(candidate, best.1) {
+                            second = Some(best);
+                            best = (choice, candidate);
+                        } else if second.is_none_or(|(_, runner)| ahead(candidate, runner)) {
+                            second = Some((choice, candidate));
+                        }
                     }
-                }
-                for (choice, law) in candidates {
-                    let Some(law) = law else { continue };
-                    let candidate = totals(&law, at);
-                    let better = candidate.0 > best.1.0 + gain_tolerance
-                        || (candidate.0 >= best.1.0 - gain_tolerance && candidate.1 > best.1.1);
-                    if better {
-                        best = (choice, candidate);
+                    let improves = best.1.0 > incumbent.0 + gain_tolerance
+                        || (best.1.0 >= incumbent.0 - gain_tolerance && best.1.1 > incumbent.1 + tolerance);
+                    if best.0 != policy[at] && improves {
+                        next[at] = best.0;
                     }
+                    round_runners[at] = second.map(|(choice, runner)| (choice, best.1.0 > runner.0 + gain_tolerance))
+                        .filter(|_| next[at] == best.0);
                 }
-                let improves = best.1.0 > incumbent.0 + gain_tolerance
-                    || (best.1.0 >= incumbent.0 - gain_tolerance && best.1.1 > incumbent.1 + tolerance);
-                if best.0 != policy[at] && improves {
-                    next[at] = best.0;
-                }
-            }
-            if next == policy {
-                break;
-            }
-            match evaluate_policy(&next) {
-                Ok(evaluated) => {
-                    policy = next;
-                    solution = evaluated;
-                    rounds += 1;
-                }
-                // The step has no evaluation: the last evaluated policy stays.
-                Err(reason) => {
-                    stopped = format!("an improvement step had no evaluation: {reason}");
+                runners = round_runners;
+                if next == policy {
                     break;
                 }
-            }
-        }
-        let chosen_quotes = policy.iter().flatten().count();
-        eprintln!("inventory SMDP: {} quote cycles, refused {refused} {first_refusal:?}, {rounds} rounds (stopped: {stopped}), {} closed classes, gain at 0 {:.6}/s, residual {:.3e}, gain residual {:.3e}, quotes {chosen_quotes}, bias at 0 ±1 {:?}, {} ms",
-            quotes.len(), solution.anchors.len(), solution.gain[anchor], solution.residual, solution.gain_residual,
-            [anchor.checked_sub(1), Some(anchor), Some(anchor + 1).filter(|&at| at < count)].map(|at| at.map(|at| solution.bias[at])),
-            started.elapsed().as_millis());
-        // Materialize the chosen quotes on their own states, nearest zero
-        // inventory first, within the materialization stage. A state that
-        // is not reached, or whose quote has no cycle there, waits.
-        let mut published_laws: Vec<Option<ReviewLaw>> = vec![None; count];
-        let materialize_end = plan.begin("materialization")?;
-        let mut materialization_by_budget = false;
-        let mut order: Vec<usize> = (0..count).filter(|&at| policy[at].is_some()).collect();
-        order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
-        let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
-        let mut window = waits.iter().map(|wait| wait.seconds).fold(0.0, f64::max);
-        for at in order {
-            if materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
-                first_failure.get_or_insert_with(|| "materialization time budget".into());
-                materialization_by_budget = true;
-                break;
-            }
-            let Some(k) = policy[at] else { continue };
-            let lots = self.states[at].lots;
-            let quote = match scan(lots, Some(&quotes[k].1), 0, work) {
-                Ok((mut rows, None)) if rows.len() == 1 => rows.pop(),
-                Ok(_) => {
-                    first_failure.get_or_insert_with(|| "selected reference quote has no cycle at its own inventory".into());
-                    None
+                match evaluate_policy(&next, work) {
+                    Ok(evaluated) => {
+                        policy = next;
+                        solution = evaluated;
+                        rounds += 1;
+                    }
+                    // The step has no evaluation: the last evaluated policy
+                    // stands, and the runner-ups of the dropped round with it
+                    // are not the policy's.
+                    Err(failure) => {
+                        runners = vec![None; count];
+                        stopped = match failure {
+                            SmdpFailure::IllConditioned { condition } => SolveStop::IllConditioned { condition },
+                            SmdpFailure::Resources(reason) => SolveStop::Resources { reason },
+                            SmdpFailure::Invalid(reason) => SolveStop::StepUnevaluable { reason },
+                        };
+                        break;
+                    }
                 }
-                Err(reason) if solver_resource_exhausted(&reason) => {
-                    first_failure.get_or_insert(reason);
+            }
+            if stopped.by_budget() {
+                budget_stops.push("policy improvement".into());
+            }
+            improved_gain = Some(solution.gain[anchor]);
+            eprintln!("inventory SMDP: {rounds} rounds from {warm_started} warm-started states (stopped: {stopped:?}), {} closed classes, gain at 0 {:.6}/s, residual {:.3e}, gain residual {:.3e}, κ₁ {:.3e}, quotes {}, {} ms",
+                solution.anchors.len(), solution.gain[anchor], solution.residual, solution.gain_residual, solution.condition,
+                policy.iter().flatten().count(), started.elapsed().as_millis());
+            // Materialize the chosen quotes on their own states, nearest zero
+            // inventory first, then the runner-ups of those states, within
+            // the materialization stage. A state that is not reached, or
+            // whose quote has no cycle there, waits; a runner-up not valued
+            // leaves its state's ordering unchecked.
+            let materialize_end = plan.begin(stages[0])?;
+            for &at in &order {
+                if materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                    first_failure.get_or_insert_with(|| "materialization time budget".into());
                     materialization_by_budget = true;
                     break;
                 }
-                Err(reason) => {
-                    first_failure.get_or_insert(reason);
-                    None
+                let Some(k) = policy[at] else { continue };
+                match own_cycle(&mut scan, &mut legal, self.states[at].lots, &geometry_of(&quotes[k].1), work) {
+                    Ok(Some(quote)) => {
+                        let Some(law) = quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)) else {
+                            failed += 1;
+                            continue;
+                        };
+                        window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.window_seconds));
+                        materialized += 1;
+                        published_laws[at] = Some(law);
+                        self.states[at].reference_action = Some(quote);
+                    }
+                    Ok(None) => {
+                        failed += 1;
+                        first_failure.get_or_insert_with(|| "selected reference quote has no cycle at its own inventory".into());
+                    }
+                    Err(reason) if solver_resource_exhausted(&reason) => {
+                        first_failure.get_or_insert(reason);
+                        materialization_by_budget = true;
+                        break;
+                    }
+                    Err(reason) => {
+                        failed += 1;
+                        first_failure.get_or_insert(reason);
+                    }
                 }
-            };
-            // The published action is valued by its own cycle at its own state.
-            let valued = quote.and_then(|quote| {
-                let cycle = quote.cycle.clone()?;
-                let law = cycle_law(&cycle, at)?;
-                Some((quote, cycle, law))
-            });
-            let Some((quote, cycle, law)) = valued else {
-                failed += 1;
-                continue;
-            };
-            if quote.inventory_lots != lots {
-                return Err("materialized reference quote changes its inventory".into());
             }
-            window = window.max(cycle.window_seconds);
-            materialized += 1;
-            published_laws[at] = Some(law);
-            self.states[at].reference_action = Some(quote);
+            for &at in &order {
+                if materialization_by_budget || materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                    break;
+                }
+                // Only where the published action is the one compared.
+                if published_laws[at].is_none() != policy[at].is_none() {
+                    continue;
+                }
+                let Some((choice, by_gain)) = runners[at] else { continue };
+                runner_laws[at] = match choice {
+                    None => Some((None, waits[at].clone(), by_gain)),
+                    Some(k) => match own_cycle(&mut scan, &mut legal, self.states[at].lots, &geometry_of(&quotes[k].1), work) {
+                        Ok(quote) => quote.and_then(|quote| quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)))
+                            .map(|law| (Some(geometry_of(&quotes[k].1)), law, by_gain)),
+                        Err(reason) if solver_resource_exhausted(&reason) => break,
+                        Err(_) => None,
+                    },
+                };
+            }
+        } else {
+            // The source policy, each quote valued again at its own state
+            // under this cut's laws, and its runner-ups.
+            let start = start.ok_or("an evaluation of the published policy needs its source reference")?;
+            let evaluation_end = plan.begin(stages[0])?;
+            for &at in &order {
+                if evaluation_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                    first_failure.get_or_insert_with(|| "evaluation time budget".into());
+                    materialization_by_budget = true;
+                    break;
+                }
+                let lots = self.states[at].lots;
+                if let Some(geometry) = start.policy[at] {
+                    warm_started += 1;
+                    match own_cycle(&mut scan, &mut legal, lots, &geometry, work) {
+                        Ok(Some(quote)) => match quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)) {
+                            Some(law) => {
+                                window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.window_seconds));
+                                materialized += 1;
+                                published_laws[at] = Some(law);
+                                self.states[at].reference_action = Some(quote);
+                            }
+                            None => {
+                                failed += 1;
+                                first_failure.get_or_insert_with(|| "a published quote's cycle leaves the lattice at its own inventory".into());
+                            }
+                        },
+                        Ok(None) => {
+                            failed += 1;
+                            first_failure.get_or_insert_with(|| "a published quote is no longer legal or valued at its own inventory".into());
+                        }
+                        Err(reason) if solver_resource_exhausted(&reason) => {
+                            first_failure.get_or_insert(reason);
+                            materialization_by_budget = true;
+                            break;
+                        }
+                        Err(reason) => {
+                            failed += 1;
+                            first_failure.get_or_insert(reason);
+                        }
+                    }
+                }
+                // The runner-up is valued where the published action stands.
+                if published_laws[at].is_some() != start.policy[at].is_some() {
+                    continue;
+                }
+                let Some(runner) = &start.choices[at].runner_up else { continue };
+                runner_laws[at] = match runner.geometry {
+                    None => Some((None, waits[at].clone(), runner.by_gain)),
+                    Some(geometry) => match own_cycle(&mut scan, &mut legal, lots, &geometry, work) {
+                        Ok(quote) => quote.and_then(|quote| quote.cycle.as_ref().and_then(|cycle| cycle_law(cycle, at)))
+                            .map(|law| (Some(geometry), law, runner.by_gain)),
+                        Err(reason) if solver_resource_exhausted(&reason) => {
+                            materialization_by_budget = true;
+                            break;
+                        }
+                        Err(_) => None,
+                    },
+                };
+            }
         }
-        eprintln!("inventory SMDP materialized {materialized}/{chosen_quotes}, failed {failed} {first_failure:?}, {} ms",
-            started.elapsed().as_millis());
+        if materialization_by_budget {
+            budget_stops.push(stages[0].into());
+        }
+        eprintln!("inventory SMDP {}: {materialized} quotes valued at their own inventory, failed {failed} {first_failure:?}, {} ms",
+            stages[0], started.elapsed().as_millis());
         // Finite-calendar values of the policy actually published, with its
         // own gain and bias as the long-run reference. A quote whose total
         // advantage over waiting at the current clock is not positive under
@@ -1564,9 +1912,9 @@ impl InventoryPolicy {
         let evaluate = |policy: &Self, published_laws: &[Option<ReviewLaw>], deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
                 .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
-            let reference = super::smdp::evaluate(&published, anchor)?;
-            eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {:.6}/s), residual {:.3e}, forward error {:.3e}",
-                reference.anchors.len(), reference.gain[anchor], solution.gain[anchor], reference.residual, reference.forward_error);
+            let reference = super::smdp::evaluate(&published, anchor, work)?;
+            eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
+                reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
             let (values, at_now, slope, stopped) = policy.finite_horizon_values(
                 horizon, now, remaining.lower, window, &published, &reference, constraints, deadline, work,
             )?;
@@ -1582,20 +1930,22 @@ impl InventoryPolicy {
             (0..count).map(|at| published_laws[at].as_ref().map(|law| total(law, at) - total(&waits[at], at))).collect()
         };
         let (mut values, at_now, slope, mut reference, mut values_stopped) =
-            evaluate(&self, &published_laws, plan.begin("calendar values")?, work)?;
+            evaluate(&self, &published_laws, plan.begin(stages[1])?, work)?;
         let mut advantage = advantages(&published_laws, &at_now, &slope);
         let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|advantage| !(advantage > 0.0))).collect();
         if !reverted.is_empty() {
             // One judgement, one re-evaluation: the quotes without a
             // positive total advantage wait, and the policy that is left is
-            // the one valued and published.
+            // the one valued and published. Their runner-ups were not the
+            // runner-ups of Wait.
             for &at in &reverted {
                 self.states[at].reference_action = None;
                 published_laws[at] = None;
+                runner_laws[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
             let (again, at_now, slope, again_reference, again_stopped) =
-                evaluate(&self, &published_laws, plan.begin("calendar values of the reverted policy")?, work)?;
+                evaluate(&self, &published_laws, plan.begin(stages[2])?, work)?;
             values = again;
             reference = again_reference;
             values_stopped = again_stopped;
@@ -1606,17 +1956,83 @@ impl InventoryPolicy {
                 quote.advantage = advantage;
             }
         }
-        // The opportunity law of the published policy (`OpportunityLaw`).
-        plan.begin("opportunity law")?;
+        if values_stopped.is_some() {
+            budget_stops.push("calendar values".into());
+        }
+        // The published choices, their projection errors and orderings, all
+        // under the published policy's own evaluation (totals in USDC).
         let published: Vec<&ReviewLaw> = (0..count)
             .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
-        let shares = super::smdp::stationary(&published, &reference)?;
+        let numerical = reference.residual + reference.forward_error;
+        let gain_scale = reference.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
+        let gain_tolerance = reference.gain_residual + f64::EPSILON * gain_scale;
+        work.charge(count.saturating_mul(4))?;
+        let mut choices = Vec::with_capacity(count);
+        let reference_error = vec![reference.forward_error; count];
+        let (mut proven, mut unproven, mut largest_projection) = (0usize, Vec::new(), 0.0_f64);
+        for at in 0..count {
+            let law = published[at];
+            let score = law.score(at, &reference);
+            let published_geometry = self.states[at].reference_action.as_ref().map(&geometry_of);
+            // The source's choice at this state, where its action (a quote
+            // or Wait) is the published one: the change of the action's
+            // total between the source's laws and this cut's, its measured
+            // drift.
+            let source = start.filter(|start| start.policy[at] == published_geometry).map(|start| &start.choices[at]);
+            let projection = source.map(|source| (score - source.law.score(at, &reference)).abs());
+            if let Some(projection) = projection {
+                largest_projection = largest_projection.max(projection);
+            }
+            let runner_up = runner_laws[at].take().map(|(geometry, runner_law, by_gain)| {
+                let runner_score = runner_law.score(at, &reference);
+                RunnerUp { geometry, margin: score - runner_score, by_gain, law: runner_law }
+            });
+            if let Some(start) = start.filter(|_| !improve) {
+                // Every state of the evaluated policy is checked, Wait ones
+                // too. A source quote that is no longer legal or valued here,
+                // or that went back to Wait, is where the source's ordering
+                // no longer stands: improvement has value there. Otherwise
+                // the published action must lead its runner-up by more than
+                // both actions' numerical errors and measured drifts; a
+                // state whose source compared no other action has nothing to
+                // order.
+                let source_runner = start.choices[at].runner_up.as_ref();
+                let holds = if start.policy[at].is_some() && published_geometry.is_none() {
+                    false
+                } else {
+                    match (source_runner, &runner_up, projection) {
+                        (None, _, _) => true,
+                        (Some(then), Some(runner), Some(projection)) if then.geometry == runner.geometry => {
+                            let runner_projection = (score - runner.margin - then.law.score(at, &reference)).abs();
+                            largest_projection = largest_projection.max(runner_projection);
+                            if runner.by_gain {
+                                law.expected_gain(&reference) - runner.law.expected_gain(&reference) > 2.0 * gain_tolerance
+                            } else {
+                                runner.margin > (numerical + projection) + (numerical + runner_projection)
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if holds {
+                    proven += 1;
+                } else {
+                    unproven.push(self.states[at].lots);
+                }
+            }
+            choices.push(ReferenceChoice { law: law.clone(), runner_up });
+        }
+        values.reference_error = reference_error;
+        let ordering = (!improve).then(|| OrderingCheck { proven, unproven, largest_projection_error: largest_projection });
+        // The opportunity law of the published policy (`OpportunityLaw`).
+        plan.begin(stages[3])?;
+        let shares = super::smdp::stationary(&published, &reference, work)?;
         work.charge(count.saturating_mul(reference.anchors.len().max(1)))?;
         let mut opportunities = OpportunityLaw { first_lots: first, classes: Vec::new(), reach: vec![Vec::new(); count] };
         for class in 0..reference.anchors.len() {
             let members = (0..count).filter(|&at| reference.class[at] == Some(class));
             let (mut requests, mut seconds) = (0.0, 0.0);
-            let mut advantages = Vec::new();
+            let mut class_advantages = Vec::new();
             for at in members {
                 seconds += shares[at] * published[at].seconds;
                 let (Some(law), Some(cycle)) = (&published_laws[at],
@@ -1624,43 +2040,70 @@ impl InventoryPolicy {
                 // The cycle's total against waiting through the same time.
                 let advantage = law.reward + law.expected_successor(&reference.bias) - reference.bias[at] - holding[at] * law.seconds;
                 requests += shares[at] * cycle.requests;
-                advantages.push((shares[at] * cycle.requests, advantage / cycle.requests));
+                class_advantages.push((shares[at] * cycle.requests, advantage / cycle.requests));
             }
             if !(requests > 0.0 && seconds > 0.0) {
                 continue;
             }
-            for (share, _) in &mut advantages {
+            for (share, _) in &mut class_advantages {
                 *share /= requests;
             }
             // Absorption into this class from every state.
             let indicator: Vec<f64> = (0..reference.anchors.len()).map(|other| f64::from(u8::from(other == class))).collect();
-            let reach = super::smdp::harmonic(&published, &reference, &indicator)?;
+            let reach = super::smdp::harmonic(&published, &reference, &indicator, work)?;
             for (at, reach) in reach.into_iter().enumerate() {
                 opportunities.reach[at].push(reach.clamp(0.0, 1.0));
             }
-            opportunities.classes.push(OpportunityClass { requests_per_second: requests / seconds, advantages });
+            opportunities.classes.push(OpportunityClass { requests_per_second: requests / seconds, advantages: class_advantages });
         }
         opportunities.validate(count)?;
-        eprintln!("inventory SMDP opportunity law: {} quoting classes, requests per second {:?}",
+        eprintln!("inventory SMDP opportunity law: {} quoting classes, requests per second {:?}; ordering {ordering:?}",
             opportunities.classes.len(), opportunities.classes.iter().map(|class| class.requests_per_second).collect::<Vec<_>>());
-        if improvement_by_budget {
-            budget_stops.push("policy improvement".into());
-        }
-        if materialization_by_budget {
-            budget_stops.push("materialization".into());
-        }
-        if values_stopped.is_some() {
-            budget_stops.push("calendar values".into());
-        }
         let report = ReferenceSolveReport {
             budget_stops,
             scan_complete,
+            scanned_quotes: quotes.len(),
+            refused_quotes: refused,
+            warm_started_states: warm_started,
             improvement_rounds: rounds,
             improvement_stopped: stopped,
+            materialized,
+            materialize_failed: failed,
+            classes: reference.anchors.len(),
+            residual: reference.residual,
+            gain_residual: reference.gain_residual,
+            forward_error: reference.forward_error,
+            condition: reference.condition,
+            ordering,
+            evaluation_failed: None,
             materialization_stopped: first_failure,
             values_stopped,
             queue_law_unavailable: None,
         };
-        Ok((self, values, opportunities, report))
+        Ok((self, values, opportunities, report, choices))
+    }
+}
+
+/// The quote of `geometry` at inventory `lots`, valued at its own state
+/// (`scan` with the quote selected), when it is legal there; None when it is
+/// not legal or has no cycle there.
+fn own_cycle<S, L>(scan: &mut S, legal: &mut L, lots: i64, geometry: &QuoteGeometry, work: &mut dyn SolverWork) -> Result<Option<ReferenceQuote>>
+where
+    S: FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)>,
+    L: FnMut(i64, &ReferenceQuote, &mut dyn SolverWork) -> Result<bool>,
+{
+    let quote = ReferenceQuote {
+        inventory_lots: lots, side: geometry.side, price_ticks: geometry.price_ticks, lots: geometry.lots,
+        advantage: 0.0, cycle: None,
+    };
+    if !legal(lots, &quote, work)? {
+        return Ok(None);
+    }
+    match scan(lots, Some(&quote), 0, work)? {
+        (mut rows, None) if rows.len() == 1 => {
+            let row = rows.pop().filter(|row| row.cycle.is_some() && row.inventory_lots == lots);
+            Ok(row)
+        }
+        _ => Ok(None),
     }
 }

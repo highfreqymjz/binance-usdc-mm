@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 165;
+pub const STATE_VERSION: u32 = 166;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2741,8 +2741,10 @@ impl State {
         certified_until_ns: u64,
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
+        source: Option<&crate::control::snapshot::LocalContinuation>,
+        improve: bool,
     ) -> Result<(Option<crate::control::snapshot::LocalContinuation>, crate::control::inventory::InventoryValues)> {
-        use crate::control::inventory::{InventoryState, ResourceLimitedWork, SolverWork, reserve_solver_items};
+        use crate::control::inventory::{InventoryState, ResourceLimitedWork, SolverWork, WarmStart, reserve_solver_items};
         use crate::control::select::{reference_quotes, reference_review};
         use crate::control::snapshot::ContinuationApproximation;
         use crate::joint::controller::fingerprint;
@@ -2921,16 +2923,40 @@ impl State {
             .and_then(|_| review.queue_continuation_work(in_flight_seconds, position_limits)).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
         let calendar = segments * states * states * (fills + 1.0);
-        let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), vec![
-            ("queue continuation", queue_work),
-            ("waiting laws", states * rows),
-            ("quote scan", posts * (rows + fills)),
-            ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
-            ("materialization", states * (rows + fills)),
-            ("calendar values", calendar),
-            ("calendar values of the reverted policy", calendar),
-            ("opportunity law", states * (fills + 1.0) * (fills + 1.0)),
-        ])?;
+        // The source reference this solve starts from (#407 K5, 后台最小估值):
+        // its published policy and choices, on the same lattice. With it the
+        // published policy is first evaluated under this cut's laws (each
+        // published quote and its runner-up valued at its own state) and
+        // kept; improvement, when asked, then starts from that policy and
+        // replaces it only with a higher value at the current inventory.
+        let warm = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { policy, choices, .. }
+                if source.inventory_boundary.terminal.iter().map(|state| state.lots).eq(lattice.clone())
+                    && policy.len() == count && choices.len() == count => Some((policy.clone(), choices.clone())),
+            _ => None,
+        });
+        let improve = improve || warm.is_none();
+        let opportunity_work = states * (fills + 1.0) * (fills + 1.0);
+        let mut stages = vec![("queue continuation", queue_work), ("waiting laws", states * rows)];
+        if warm.is_some() {
+            stages.extend([
+                ("evaluation", 2.0 * states * (rows + fills)),
+                ("evaluation calendar values", calendar),
+                ("evaluation calendar values of the reverted policy", calendar),
+                ("evaluation opportunity law", opportunity_work),
+            ]);
+        }
+        if improve {
+            stages.extend([
+                ("quote scan", posts * (rows + fills)),
+                ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
+                ("materialization", 2.0 * states * (rows + fills)),
+                ("calendar values", calendar),
+                ("calendar values of the reverted policy", calendar),
+                ("opportunity law", opportunity_work),
+            ]);
+        }
+        let mut plan = crate::control::inventory::SolvePlan::new(work.time_left().map(|left| std::time::Instant::now() + left), stages)?;
         eprintln!("inventory reference: plan from {} ms, estimated work {:?}", started.elapsed().as_millis(), plan.stages());
         let queue_end = plan.begin("queue continuation")?;
         let queue_law = match model.execution.queue_removal.as_ref() {
@@ -2968,9 +2994,7 @@ impl State {
         eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
         let mut legal_quotes = Vec::with_capacity(64);
         let mut funding_bases: std::collections::HashMap<i64, Option<FundedExposureBase>> = std::collections::HashMap::new();
-        let (policy, values, opportunities, mut solve) = policy.improve_reference_smdp(
-            continuation.maximum_remaining_seconds, remaining, constraints, &mut plan, &mut work,
-            |lots, selected, offset, work| {
+        let mut scan = |lots: i64, selected: Option<&crate::control::inventory::ReferenceQuote>, offset: usize, work: &mut dyn SolverWork| {
                 if let Some(quote) = selected {
                     work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
                     let key = Some((std::cmp::Reverse(quote.side), quote.price_ticks, quote.lots));
@@ -3035,11 +3059,11 @@ impl State {
                     Err(reason) => return Err(reason),
                 };
                 Ok((choices, (end < reference_posts.len()).then_some(end)))
-            },
-            // Legal at `lots`: the lattice room a new Post needs, then the
-            // authoritative quote gate (funding, margin, obligations) at that
-            // inventory, the same gate the scan applies at zero inventory.
-            |lots, quote, work| {
+            };
+        // Legal at `lots`: the lattice room a new Post needs, then the
+        // authoritative quote gate (funding, margin, obligations) at that
+        // inventory, the same gate the scan applies at zero inventory.
+        let mut legal = |lots: i64, quote: &crate::control::inventory::ReferenceQuote, work: &mut dyn SolverWork| -> Result<bool> {
                 work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
                 let key = Some((std::cmp::Reverse(quote.side), quote.price_ticks, quote.lots));
                 let Ok(position) = reference_posts.binary_search_by_key(&key, |candidate| post_key(candidate)) else {
@@ -3066,8 +3090,67 @@ impl State {
                     &account.obligations, account.reachable, *base_margin, *base_worst_price,
                     health, base.as_ref(), &reference_posts[position].plan.commands[0].action,
                 )
+            };
+        let horizon = continuation.maximum_remaining_seconds;
+        // The evaluation of the source policy, kept whatever improvement does.
+        // When improvement is asked, an evaluation without a result does not
+        // stop it: improvement then starts from the source policy itself (and
+        // from Wait where that has no evaluation here, final design §9: "else
+        // a legal evaluable policy"), and the reason is reported.
+        let evaluated = match &warm {
+            Some((policy_geometry, choices)) => match policy.clone().improve_reference_smdp(
+                horizon, remaining, constraints, &mut plan, &mut work, &mut scan, &mut legal,
+                Some(&WarmStart { policy: policy_geometry, choices }), false,
+            ) {
+                Ok(evaluated) => Ok(evaluated),
+                Err(reason) if improve => Err(reason),
+                Err(reason) => return Err(reason),
             },
-        )?;
+            None => Err(String::new()),
+        };
+        let (policy, values, opportunities, mut solve, choices) = match evaluated {
+            Ok(evaluated) if !improve => evaluated,
+            evaluated => {
+                let (evaluated, evaluation_failed) = match evaluated {
+                    Ok(evaluated) => (Some(evaluated), None),
+                    Err(reason) => (None, (!reason.is_empty()).then_some(reason)),
+                };
+                let start_geometry = evaluated.as_ref().map(|(policy, ..)| policy.geometry());
+                let start = match (&evaluated, start_geometry.as_ref()) {
+                    (Some((.., choices)), Some(geometry)) => Some(WarmStart { policy: geometry, choices }),
+                    _ => warm.as_ref().map(|(policy_geometry, choices)| WarmStart { policy: policy_geometry, choices }),
+                };
+                let improved = policy.improve_reference_smdp(
+                    horizon, remaining, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
+                );
+                drop(start);
+                let mut chosen = match (evaluated, improved) {
+                    (None, improved) => improved?,
+                    // Improvement that did not finish leaves the evaluation.
+                    (Some(evaluated), Err(reason)) => {
+                        eprintln!("inventory reference: improvement after the evaluation ended without a policy: {reason}");
+                        evaluated
+                    }
+                    // The improved policy replaces the evaluated one only with
+                    // a higher value at the current inventory than both
+                    // values' errors there (USDC totals). Without a value
+                    // there to compare, the improved policy stands.
+                    (Some(evaluated), Ok(improved)) => match (
+                        evaluated.1.at_clock(inputs.inventory_lots), improved.1.at_clock(inputs.inventory_lots),
+                    ) {
+                        (Ok((evaluated_value, evaluated_error)), Ok((improved_value, improved_error))) => {
+                            let lead = improved_value - evaluated_value;
+                            eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (errors {evaluated_error:.3e} + {improved_error:.3e})",
+                                inputs.inventory_lots);
+                            if lead > evaluated_error + improved_error { improved } else { evaluated }
+                        }
+                        _ => improved,
+                    },
+                };
+                chosen.3.evaluation_failed = evaluation_failed;
+                chosen
+            }
+        };
         solve.queue_law_unavailable = queue_law_unavailable;
         if queue_by_budget {
             solve.budget_stops.insert(0, "queue continuation".into());
@@ -3092,6 +3175,7 @@ impl State {
             queue_law,
             opportunities: std::sync::Arc::new(opportunities),
             policy: policy.geometry().into(),
+            choices: choices.into(),
             solve: std::sync::Arc::new(solve),
         };
         certified.validate()?;

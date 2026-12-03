@@ -29,11 +29,71 @@
 //! within the evaluation's own gain residual, R_a + P_a b − g_i τ_a. These
 //! are totals of one action; they are never divided by the action's own
 //! duration.
+//!
+//! Resources (final design §9, §17 求解精度与资源). Every buffer is admitted
+//! by the solver's budget before it is allocated, and every elimination,
+//! substitution and residual pass is charged to it, so the solver's own
+//! deadline and memory admission stop a solve inside these routines. The
+//! closed classes are the sink strongly connected components of the
+//! positive-mass graph (Tarjan, iterative: O(n + E) time and O(n) memory).
+//! Each reduced matrix of a policy (the interior of every closed class, the
+//! transient states) is factored once per evaluation; the gain, the bias,
+//! the refinement step, the condition estimate, the stationary law and
+//! every absorption mean (`harmonic`) reuse those factors.
+//!
+//! Conditioning. For each factored matrix A the 1-norm condition number
+//! κ₁ = ‖A‖₁ ‖A⁻¹‖₁ is estimated (Hager's estimator, refined by Higham:
+//! iterate until the estimate stops increasing). A computed solution of
+//! A x = c in binary64 has a relative forward error of order κ₁ u
+//! (u = 2⁻⁵³, the unit roundoff): with κ₁ u ≥ 1 not one digit of the bias is
+//! determined by the data, and the evaluation is refused as ill-conditioned
+//! rather than published. Below that, κ₁ u ‖b‖∞ enters the forward error
+//! bound beside the refinement step's correction.
+use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items};
 use crate::Result;
+
+/// Why a policy has no evaluation, by kind (`SolveStop` reads it).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SmdpFailure {
+    /// κ₁ u ≥ 1 for a reduced matrix: no digit of the solution is
+    /// determined by the data.
+    IllConditioned { condition: f64 },
+    /// The solver's time, work or memory budget stopped the evaluation.
+    Resources(String),
+    /// Anything else: a singular or non-finite system, an invalid law.
+    Invalid(String),
+}
+
+impl From<String> for SmdpFailure {
+    fn from(reason: String) -> Self {
+        if super::inventory::solver_resource_exhausted(&reason) {
+            Self::Resources(reason)
+        } else {
+            Self::Invalid(reason)
+        }
+    }
+}
+
+impl From<SmdpFailure> for String {
+    fn from(failure: SmdpFailure) -> Self {
+        failure.to_string()
+    }
+}
+
+impl std::fmt::Display for SmdpFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IllConditioned { condition } => write!(formatter,
+                "Unknown: reduced SMDP system is ill-conditioned (κ₁ ≈ {condition:.3e}: κ₁·u ≥ 1, no digit of the solution is determined)"),
+            Self::Resources(reason) | Self::Invalid(reason) => formatter.write_str(reason),
+        }
+    }
+}
 
 /// The point law of one action from a no-order inventory state back to a
 /// no-order inventory state.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewLaw {
     /// Expected reward over the review (money, constraints-weighted).
     pub reward: f64,
@@ -85,8 +145,9 @@ impl ReviewLaw {
     }
 }
 
-/// Gain and relative value of a fixed policy.
-#[derive(Debug, Clone, PartialEq)]
+/// Gain and relative value of a fixed policy, with the factors of its
+/// reduced matrices for the other routines of the same policy.
+#[derive(Debug, Clone)]
 pub struct Solution {
     /// Long-run reward per second from each state; constant on a closed class.
     pub gain: Vec<f64>,
@@ -96,19 +157,42 @@ pub struct Solution {
     pub residual: f64,
     /// Largest |P g − g| over the states.
     pub gain_residual: f64,
-    /// Estimate of the largest error of `bias` from the solve itself: the
-    /// correction one step of iterative refinement makes, the solution of
-    /// (I − P) d = residual with d = 0 at each class anchor. A residual
-    /// alone does not bound the error of an ill-conditioned system.
+    /// Bound on the largest error of `bias` from the solve itself: the
+    /// larger of the correction one step of iterative refinement makes (the
+    /// solution of (I − P) d = residual with d = 0 at each class anchor) and
+    /// κ₁ u ‖b‖∞. A residual alone does not bound the error of an
+    /// ill-conditioned system.
     pub forward_error: f64,
+    /// Largest estimated 1-norm condition number κ₁ of the reduced matrices.
+    pub condition: f64,
     /// The closed recurrent class of each state; None for a transient state.
     pub class: Vec<Option<usize>>,
     /// The anchor state of each closed class.
     pub anchors: Vec<usize>,
+    factors: Factors,
+}
+
+/// The factored reduced matrices of one policy.
+#[derive(Debug, Clone)]
+struct Factors {
+    /// Per closed class: its states other than the anchor, increasing, and
+    /// the factors of I − P on them.
+    classes: Vec<Factored>,
+    /// The transient states, increasing, and the factors of I − P on them.
+    transient: Factored,
+}
+
+#[derive(Debug, Clone)]
+struct Factored {
+    members: Vec<usize>,
+    matrix: Option<Band>,
+    /// κ₁ of the matrix; 1 for an empty one.
+    condition: f64,
 }
 
 /// Dense band storage of an n×n matrix with `lower` subdiagonals and
 /// `upper` superdiagonals; row-major, `lower + upper + 1` per row.
+#[derive(Debug, Clone)]
 struct Band {
     n: usize,
     lower: usize,
@@ -117,9 +201,11 @@ struct Band {
 }
 
 impl Band {
-    fn new(n: usize, lower: usize, upper: usize) -> Result<Self> {
+    fn new(n: usize, lower: usize, upper: usize, work: &mut dyn SolverWork) -> Result<Self> {
         let width = lower + upper + 1;
         let size = n.checked_mul(width).ok_or("SMDP band size overflow")?;
+        reserve_solver_items::<f64>(work, size)?;
+        work.charge(size)?;
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(|error| format!("SMDP band allocation failed: {error}"))?;
         data.resize(size, 0.0);
@@ -148,8 +234,19 @@ impl Band {
         }
     }
 
+    /// ‖A‖₁: the largest absolute column sum, before factoring.
+    fn norm_one(&self) -> f64 {
+        (0..self.n).map(|column| {
+            let first = column.saturating_sub(self.upper);
+            let last = (column + self.lower).min(self.n - 1);
+            (first..=last).map(|row| self.get(row, column).abs()).sum::<f64>()
+        }).fold(0.0, f64::max)
+    }
+
     /// In-place LU without pivoting (Doolittle); L below, U on and above.
-    fn factor(&mut self) -> Result<()> {
+    /// Each pivot row is charged its elimination work; the budget's own
+    /// clock stops it at the solver's deadline.
+    fn factor(&mut self, work: &mut dyn SolverWork) -> Result<()> {
         for k in 0..self.n {
             let pivot = self.get(k, k);
             if !(pivot.is_finite() && pivot > 0.0) {
@@ -157,6 +254,7 @@ impl Band {
             }
             let last_row = (k + self.lower).min(self.n - 1);
             let last_column = (k + self.upper).min(self.n - 1);
+            work.charge((last_row - k).saturating_mul(last_column - k + 1).max(1))?;
             for row in k + 1..=last_row {
                 let factor = self.get(row, k) / pivot;
                 if factor == 0.0 {
@@ -172,7 +270,8 @@ impl Band {
         Ok(())
     }
 
-    fn solve(&self, rhs: &mut [f64]) {
+    fn solve(&self, rhs: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
+        work.charge(self.n.saturating_mul(self.lower + self.upper + 1))?;
         for row in 0..self.n {
             let first = row.saturating_sub(self.lower);
             let sum: f64 = (first..row).map(|column| self.get(row, column) * rhs[column]).sum();
@@ -183,10 +282,12 @@ impl Band {
             let sum: f64 = (row + 1..=last).map(|column| self.get(row, column) * rhs[column]).sum();
             rhs[row] = (rhs[row] - sum) / self.get(row, row);
         }
+        Ok(())
     }
 
     /// Solve Aᵀ y = c with the same factors: Uᵀ z = c forward, Lᵀ y = z back.
-    fn solve_transposed(&self, rhs: &mut [f64]) {
+    fn solve_transposed(&self, rhs: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
+        work.charge(self.n.saturating_mul(self.lower + self.upper + 1))?;
         for row in 0..self.n {
             let first = row.saturating_sub(self.upper);
             let sum: f64 = (first..row).map(|column| self.get(column, row) * rhs[column]).sum();
@@ -197,122 +298,226 @@ impl Band {
             let sum: f64 = (row + 1..=last).map(|below| self.get(below, row) * rhs[below]).sum();
             rhs[row] -= sum;
         }
+        Ok(())
+    }
+
+    /// Hager's estimate of ‖A⁻¹‖₁ (Higham's refinement): from x = 1/n,
+    /// y = A⁻¹x, ξ = sign(y), z = A⁻ᵀξ; stop when ‖z‖∞ ≤ zᵀx or the
+    /// estimate stops increasing, else restart from the unit vector of the
+    /// largest |z|. A lower bound on ‖A⁻¹‖₁, exact in most cases; it
+    /// terminates within n steps because the estimate strictly increases.
+    fn inverse_norm_one(&self, work: &mut dyn SolverWork) -> Result<f64> {
+        let n = self.n;
+        reserve_solver_items::<f64>(work, n.saturating_mul(2))?;
+        let mut x = vec![1.0 / n as f64; n];
+        let mut estimate = 0.0_f64;
+        for _ in 0..n {
+            let mut y = x.clone();
+            self.solve(&mut y, work)?;
+            let norm = y.iter().map(|value| value.abs()).sum::<f64>();
+            if !norm.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            if norm <= estimate {
+                break;
+            }
+            estimate = norm;
+            let mut z: Vec<f64> = y.iter().map(|value| if *value >= 0.0 { 1.0 } else { -1.0 }).collect();
+            self.solve_transposed(&mut z, work)?;
+            let (largest, at) = z.iter().enumerate().map(|(at, value)| (value.abs(), at))
+                .fold((0.0_f64, 0), |best, next| if next.0 > best.0 { next } else { best });
+            let inner: f64 = z.iter().zip(&x).map(|(z, x)| z * x).sum();
+            if largest <= inner {
+                break;
+            }
+            x.iter_mut().for_each(|value| *value = 0.0);
+            x[at] = 1.0;
+        }
+        Ok(estimate)
     }
 }
 
 /// The closed recurrent classes of a policy's positive-mass graph: the
 /// class of each state (None when transient) and the number of classes.
-/// State i is recurrent exactly when every state it reaches reaches it back.
-fn closed_classes(laws: &[&ReviewLaw]) -> (Vec<Option<usize>>, usize) {
+/// They are the strongly connected components with no positive mass
+/// leaving them (Tarjan's algorithm, iterative, in O(n + E)).
+fn closed_classes(laws: &[&ReviewLaw], work: &mut dyn SolverWork) -> Result<(Vec<Option<usize>>, usize)> {
     let n = laws.len();
-    let mut reach = vec![false; n * n];
-    let mut stack = Vec::new();
-    for origin in 0..n {
-        reach[origin * n + origin] = true;
-        stack.push(origin);
-        while let Some(state) = stack.pop() {
-            for &(target, probability) in &laws[state].successors {
-                if probability > 0.0 && !reach[origin * n + target] {
-                    reach[origin * n + target] = true;
+    let edges: usize = laws.iter().map(|law| law.successors.len()).sum();
+    // index, lowlink, component, the Tarjan stack, the call stack.
+    reserve_solver_buffers(work, &[
+        (n.saturating_mul(3), std::mem::size_of::<usize>()),
+        (n, std::mem::size_of::<bool>()),
+        (n.saturating_mul(2), std::mem::size_of::<(usize, usize)>()),
+    ])?;
+    work.charge(n.saturating_add(edges))?;
+    const UNVISITED: usize = usize::MAX;
+    let mut index = vec![UNVISITED; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut component = vec![UNVISITED; n];
+    let mut stack: Vec<usize> = Vec::with_capacity(n);
+    let mut calls: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let (mut next_index, mut components) = (0usize, 0usize);
+    let positive = |state: usize, edge: usize| -> Option<usize> {
+        let (target, probability) = laws[state].successors[edge];
+        (probability > 0.0).then_some(target)
+    };
+    for root in 0..n {
+        if index[root] != UNVISITED {
+            continue;
+        }
+        index[root] = next_index;
+        low[root] = next_index;
+        next_index += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        calls.push((root, 0));
+        while let Some(&(state, at)) = calls.last() {
+            if at < laws[state].successors.len() {
+                if let Some(top) = calls.last_mut() {
+                    top.1 += 1;
+                }
+                let Some(target) = positive(state, at) else { continue };
+                if index[target] == UNVISITED {
+                    index[target] = next_index;
+                    low[target] = next_index;
+                    next_index += 1;
                     stack.push(target);
+                    on_stack[target] = true;
+                    calls.push((target, 0));
+                } else if on_stack[target] {
+                    low[state] = low[state].min(index[target]);
+                }
+                continue;
+            }
+            calls.pop();
+            if let Some(&(parent, _)) = calls.last() {
+                low[parent] = low[parent].min(low[state]);
+            }
+            if low[state] == index[state] {
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component[member] = components;
+                    if member == state {
+                        break;
+                    }
+                }
+                components += 1;
+            }
+        }
+    }
+    // A component is closed when no positive mass leaves it.
+    let mut closed = vec![true; components];
+    for state in 0..n {
+        for edge in 0..laws[state].successors.len() {
+            if let Some(target) = positive(state, edge)
+                && component[target] != component[state]
+            {
+                closed[component[state]] = false;
+            }
+        }
+    }
+    let mut number = vec![None; components];
+    let mut classes = 0;
+    let mut class = vec![None; n];
+    for state in 0..n {
+        let at = component[state];
+        if closed[at] {
+            let assigned = *number[at].get_or_insert_with(|| {
+                classes += 1;
+                classes - 1
+            });
+            class[state] = Some(assigned);
+        }
+    }
+    Ok((class, classes))
+}
+
+impl Factored {
+    /// Factor I − P_SS on the subset `members` (increasing states) and
+    /// estimate its condition.
+    fn new(laws: &[&ReviewLaw], members: Vec<usize>, local: &mut [usize], work: &mut dyn SolverWork) -> std::result::Result<Self, SmdpFailure> {
+        if members.is_empty() {
+            return Ok(Self { members, matrix: None, condition: 1.0 });
+        }
+        for (position, &state) in members.iter().enumerate() {
+            local[state] = position;
+        }
+        let (mut lower, mut upper) = (0usize, 0usize);
+        for (row, &state) in members.iter().enumerate() {
+            for &(target, _) in &laws[state].successors {
+                let column = local[target];
+                if column != usize::MAX {
+                    lower = lower.max(row.saturating_sub(column));
+                    upper = upper.max(column.saturating_sub(row));
                 }
             }
         }
-    }
-    let recurrent = |state: usize| (0..n).all(|other| !reach[state * n + other] || reach[other * n + state]);
-    let mut class = vec![None; n];
-    let mut classes = 0;
-    for state in 0..n {
-        if class[state].is_some() || !recurrent(state) {
-            continue;
-        }
-        // A closed class is the reach set of any of its states.
-        for other in state..n {
-            if reach[state * n + other] {
-                class[other] = Some(classes);
+        let mut matrix = Band::new(members.len(), lower, upper, work)?;
+        for (row, &state) in members.iter().enumerate() {
+            matrix.add(row, row, 1.0)?;
+            for &(target, probability) in &laws[state].successors {
+                if local[target] != usize::MAX {
+                    matrix.add(row, local[target], -probability)?;
+                }
             }
         }
-        classes += 1;
+        for &state in &members {
+            local[state] = usize::MAX;
+        }
+        let norm = matrix.norm_one();
+        matrix.factor(work)?;
+        let condition = norm * matrix.inverse_norm_one(work)?;
+        if !(condition.is_finite() && condition * (f64::EPSILON / 2.0) < 1.0) {
+            return Err(SmdpFailure::IllConditioned { condition });
+        }
+        Ok(Self { members, matrix: Some(matrix), condition })
     }
-    (class, classes)
-}
 
-/// Solve (I − P_SS) x = rhs on the subset `members` (increasing states),
-/// for each right-hand side, in place. `rhs[k]` is indexed like `members`.
-fn solve_subset(laws: &[&ReviewLaw], members: &[usize], rhs: &mut [Vec<f64>]) -> Result<()> {
-    solve_subset_with(laws, members, rhs, false)
-}
+    /// Solve (I − P_SS) x = values in place, `values` indexed like `members`.
+    fn solve(&self, values: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
+        self.matrix.as_ref().map_or(Ok(()), |matrix| matrix.solve(values, work))
+    }
 
-/// `solve_subset`, or with `transposed` the row-vector system x (I − P_SS) = rhs.
-fn solve_subset_with(laws: &[&ReviewLaw], members: &[usize], rhs: &mut [Vec<f64>], transposed: bool) -> Result<()> {
-    if members.is_empty() {
-        return Ok(());
+    /// Solve x (I − P_SS) = values in place.
+    fn solve_transposed(&self, values: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
+        self.matrix.as_ref().map_or(Ok(()), |matrix| matrix.solve_transposed(values, work))
     }
-    let mut local = vec![usize::MAX; laws.len()];
-    for (index, &state) in members.iter().enumerate() {
-        local[state] = index;
-    }
-    let (mut lower, mut upper) = (0usize, 0usize);
-    for (row, &state) in members.iter().enumerate() {
-        for &(target, _) in &laws[state].successors {
-            let column = local[target];
-            if column != usize::MAX {
-                lower = lower.max(row.saturating_sub(column));
-                upper = upper.max(column.saturating_sub(row));
-            }
-        }
-    }
-    let mut matrix = Band::new(members.len(), lower, upper)?;
-    for (row, &state) in members.iter().enumerate() {
-        matrix.add(row, row, 1.0)?;
-        for &(target, probability) in &laws[state].successors {
-            if local[target] != usize::MAX {
-                matrix.add(row, local[target], -probability)?;
-            }
-        }
-    }
-    matrix.factor()?;
-    for values in rhs {
-        if transposed {
-            matrix.solve_transposed(values);
-        } else {
-            matrix.solve(values);
-        }
-    }
-    Ok(())
 }
 
 /// The stationary law of the embedded chain on each closed class: the
 /// share of the class's actions that start at each state (π P = π, summing
 /// to one on the class); zero on a transient state. With anchor j and
 /// I = C∖{j}, ν (I − P_II) = P_jI is the expected visits to I between two
-/// visits to j, and π ∝ (1 at j, ν).
-pub fn stationary(laws: &[&ReviewLaw], solution: &Solution) -> Result<Vec<f64>> {
+/// visits to j, and π ∝ (1 at j, ν). Reuses the evaluation's factors.
+pub fn stationary(laws: &[&ReviewLaw], solution: &Solution, work: &mut dyn SolverWork) -> Result<Vec<f64>> {
     let n = laws.len();
     if solution.class.len() != n {
         return Err("SMDP solution does not match the policy".into());
     }
+    reserve_solver_items::<f64>(work, n.saturating_mul(2))?;
     let mut weights = vec![0.0; n];
-    for (index, &anchor) in solution.anchors.iter().enumerate() {
-        let inner: Vec<usize> = (0..n).filter(|&state| solution.class[state] == Some(index) && state != anchor).collect();
-        let mut position = vec![usize::MAX; n];
-        for (at, &state) in inner.iter().enumerate() {
+    let mut position = vec![usize::MAX; n];
+    for (&anchor, factored) in solution.anchors.iter().zip(&solution.factors.classes) {
+        for (at, &state) in factored.members.iter().enumerate() {
             position[state] = at;
         }
-        let mut visits = vec![vec![0.0; inner.len()]];
+        let mut visits = vec![0.0; factored.members.len()];
         for &(target, probability) in &laws[anchor].successors {
             if target != anchor {
-                visits[0][position[target]] += probability;
+                visits[position[target]] += probability;
             }
         }
-        solve_subset_with(laws, &inner, &mut visits, true)?;
-        let total = 1.0 + visits[0].iter().sum::<f64>();
-        if !(total.is_finite() && total > 0.0) || visits[0].iter().any(|visits| !(*visits >= 0.0)) {
+        factored.solve_transposed(&mut visits, work)?;
+        let total = 1.0 + visits.iter().sum::<f64>();
+        if !(total.is_finite() && total > 0.0) || visits.iter().any(|visits| !(*visits >= 0.0)) {
             return Err("Unknown: SMDP stationary law is not finite and nonnegative".into());
         }
         weights[anchor] = 1.0 / total;
-        for (at, &state) in inner.iter().enumerate() {
-            weights[state] = visits[0][at] / total;
+        for (at, &state) in factored.members.iter().enumerate() {
+            weights[state] = visits[at] / total;
+            position[state] = usize::MAX;
         }
     }
     Ok(weights)
@@ -320,106 +525,138 @@ pub fn stationary(laws: &[&ReviewLaw], solution: &Solution) -> Result<Vec<f64>> 
 
 /// Evaluate a fixed policy: `laws[i]` is the action of state i. The anchor
 /// of each closed class is its state nearest to `preferred`.
-pub fn evaluate(laws: &[&ReviewLaw], preferred: usize) -> Result<Solution> {
+pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork) -> std::result::Result<Solution, SmdpFailure> {
     let n = laws.len();
     if preferred >= n {
-        return Err("SMDP anchor outside the lattice".into());
+        return Err(SmdpFailure::Invalid("SMDP anchor outside the lattice".into()));
     }
+    work.charge(n)?;
     for law in laws {
         law.validate(n)?;
     }
-    let (class, classes) = closed_classes(laws);
+    let (class, classes) = closed_classes(laws, work)?;
+    reserve_solver_items::<f64>(work, n.saturating_mul(6))?;
+    reserve_solver_items::<usize>(work, n.saturating_mul(3))?;
+    let mut local = vec![usize::MAX; n];
+    let mut members_of: Vec<Vec<usize>> = vec![Vec::new(); classes];
+    for state in 0..n {
+        if let Some(index) = class[state] {
+            members_of[index].push(state);
+        }
+    }
     let mut gain = vec![0.0; n];
     let mut bias = vec![0.0; n];
     let mut anchors = Vec::with_capacity(classes);
-    for index in 0..classes {
-        let members: Vec<usize> = (0..n).filter(|&state| class[state] == Some(index)).collect();
+    let mut class_factors = Vec::with_capacity(classes);
+    let mut position = vec![usize::MAX; n];
+    for members in members_of {
         let anchor = *members.iter().min_by_key(|&&state| state.abs_diff(preferred))
-            .ok_or("SMDP closed class is empty")?;
+            .ok_or_else(|| SmdpFailure::Invalid("SMDP closed class is empty".into()))?;
         anchors.push(anchor);
-        let inner: Vec<usize> = members.iter().copied().filter(|&state| state != anchor).collect();
-        let mut rhs = vec![
-            inner.iter().map(|&state| laws[state].reward).collect::<Vec<f64>>(),
-            inner.iter().map(|&state| laws[state].seconds).collect::<Vec<f64>>(),
-        ];
-        solve_subset(laws, &inner, &mut rhs)?;
-        let mut position = vec![usize::MAX; n];
-        for (at, &state) in inner.iter().enumerate() {
+        let inner: Vec<usize> = members.into_iter().filter(|&state| state != anchor).collect();
+        let factored = Factored::new(laws, inner, &mut local, work)?;
+        let mut rewards: Vec<f64> = factored.members.iter().map(|&state| laws[state].reward).collect();
+        let mut seconds: Vec<f64> = factored.members.iter().map(|&state| laws[state].seconds).collect();
+        factored.solve(&mut rewards, work)?;
+        factored.solve(&mut seconds, work)?;
+        for (at, &state) in factored.members.iter().enumerate() {
             position[state] = at;
         }
         let law = laws[anchor];
         let (mut numerator, mut denominator) = (law.reward, law.seconds);
         for &(target, probability) in &law.successors {
             if target != anchor {
-                numerator += probability * rhs[0][position[target]];
-                denominator += probability * rhs[1][position[target]];
+                numerator += probability * rewards[position[target]];
+                denominator += probability * seconds[position[target]];
             }
         }
         if !(denominator.is_finite() && denominator > 0.0) {
-            return Err("Unknown: SMDP mean return time to a class anchor is not positive".into());
+            return Err(SmdpFailure::Invalid("Unknown: SMDP mean return time to a class anchor is not positive".into()));
         }
         let class_gain = numerator / denominator;
         gain[anchor] = class_gain;
-        for (at, &state) in inner.iter().enumerate() {
+        for (at, &state) in factored.members.iter().enumerate() {
             gain[state] = class_gain;
-            bias[state] = rhs[0][at] - class_gain * rhs[1][at];
+            bias[state] = rewards[at] - class_gain * seconds[at];
+            position[state] = usize::MAX;
         }
+        class_factors.push(factored);
     }
-    // Transient states: the gain, then the bias, their absorption carries.
+    // Transient states: the gain, then the bias, their absorption carries,
+    // both on one factorization.
     let transient: Vec<usize> = (0..n).filter(|&state| class[state].is_none()).collect();
+    let transient = Factored::new(laws, transient, &mut local, work)?;
     let absorbed = |values: &[f64], state: usize| -> f64 {
         laws[state].successors.iter().filter(|(target, _)| class[*target].is_some())
             .map(|&(target, probability)| probability * values[target]).sum()
     };
-    let mut rhs = vec![transient.iter().map(|&state| absorbed(&gain, state)).collect::<Vec<f64>>()];
-    solve_subset(laws, &transient, &mut rhs)?;
-    for (at, &state) in transient.iter().enumerate() {
-        gain[state] = rhs[0][at];
+    let mut values: Vec<f64> = transient.members.iter().map(|&state| absorbed(&gain, state)).collect();
+    transient.solve(&mut values, work)?;
+    for (at, &state) in transient.members.iter().enumerate() {
+        gain[state] = values[at];
     }
-    let mut rhs = vec![transient.iter()
-        .map(|&state| laws[state].reward - gain[state] * laws[state].seconds + absorbed(&bias, state)).collect::<Vec<f64>>()];
-    solve_subset(laws, &transient, &mut rhs)?;
-    for (at, &state) in transient.iter().enumerate() {
-        bias[state] = rhs[0][at];
+    let mut values: Vec<f64> = transient.members.iter()
+        .map(|&state| laws[state].reward - gain[state] * laws[state].seconds + absorbed(&bias, state)).collect();
+    transient.solve(&mut values, work)?;
+    for (at, &state) in transient.members.iter().enumerate() {
+        bias[state] = values[at];
     }
-    let residual = laws.iter().enumerate().map(|(state, law)| {
-        (law.reward + law.expected_successor(&bias) - bias[state] - gain[state] * law.seconds).abs()
-    }).fold(0.0, f64::max);
+    let factors = Factors { classes: class_factors, transient };
+    let edges: usize = laws.iter().map(|law| law.successors.len()).sum();
+    work.charge(n.saturating_add(edges).saturating_mul(3))?;
+    let residuals: Vec<f64> = laws.iter().enumerate().map(|(state, law)| {
+        law.reward + law.expected_successor(&bias) - bias[state] - gain[state] * law.seconds
+    }).collect();
+    let residual = residuals.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
     let gain_residual = laws.iter().enumerate()
         .map(|(state, law)| (law.expected_successor(&gain) - gain[state]).abs()).fold(0.0, f64::max);
-    // One refinement step on every non-anchor state: its size estimates the
-    // forward error of the bias (the anchors hold the correction at zero).
-    let inner: Vec<usize> = (0..n).filter(|state| !anchors.contains(state)).collect();
-    let mut correction = vec![inner.iter().map(|&state| {
-        let law = laws[state];
-        law.reward + law.expected_successor(&bias) - bias[state] - gain[state] * law.seconds
-    }).collect::<Vec<f64>>()];
-    solve_subset(laws, &inner, &mut correction)?;
-    let forward_error = correction[0].iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    // One refinement step: (I − P) d = residual with d = 0 at each anchor,
+    // solved on the same factors (the class interiors do not reach the
+    // transient states; the transient ones absorb the class corrections).
+    let mut correction = vec![0.0; n];
+    for factored in &factors.classes {
+        let mut values: Vec<f64> = factored.members.iter().map(|&state| residuals[state]).collect();
+        factored.solve(&mut values, work)?;
+        for (at, &state) in factored.members.iter().enumerate() {
+            correction[state] = values[at];
+        }
+    }
+    let mut values: Vec<f64> = factors.transient.members.iter()
+        .map(|&state| residuals[state] + absorbed(&correction, state)).collect();
+    factors.transient.solve(&mut values, work)?;
+    for (at, &state) in factors.transient.members.iter().enumerate() {
+        correction[state] = values[at];
+    }
+    let condition = factors.classes.iter().chain(std::iter::once(&factors.transient))
+        .map(|factored| factored.condition).fold(1.0, f64::max);
+    let bias_scale = bias.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let forward_error = correction.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()))
+        .max(condition * (f64::EPSILON / 2.0) * bias_scale);
     if !(residual.is_finite() && gain_residual.is_finite() && forward_error.is_finite()
         && gain.iter().chain(&bias).all(|value| value.is_finite()))
     {
-        return Err("Unknown: SMDP solution is not finite".into());
+        return Err(SmdpFailure::Invalid("Unknown: SMDP solution is not finite".into()));
     }
-    Ok(Solution { gain, bias, residual, gain_residual, forward_error, class, anchors })
+    Ok(Solution { gain, bias, residual, gain_residual, forward_error, condition, class, anchors, factors })
 }
 
 /// The harmonic extension of one constant per closed class: that constant
 /// on the class, and on each transient state the absorption mean
 /// (I − P_TT) z_T = P_TR z_R. It is the limit of Pⁿ applied to any vector
-/// that is constant on every closed class.
-pub fn harmonic(laws: &[&ReviewLaw], solution: &Solution, constants: &[f64]) -> Result<Vec<f64>> {
+/// that is constant on every closed class. Reuses the evaluation's factors.
+pub fn harmonic(laws: &[&ReviewLaw], solution: &Solution, constants: &[f64], work: &mut dyn SolverWork) -> Result<Vec<f64>> {
     if constants.len() != solution.anchors.len() || solution.class.len() != laws.len() {
         return Err("SMDP class constants do not match the policy's closed classes".into());
     }
+    reserve_solver_items::<f64>(work, laws.len())?;
     let mut values: Vec<f64> = solution.class.iter().map(|class| class.map_or(0.0, |index| constants[index])).collect();
-    let transient: Vec<usize> = (0..laws.len()).filter(|&state| solution.class[state].is_none()).collect();
-    let mut rhs = vec![transient.iter().map(|&state| laws[state].successors.iter()
+    let transient = &solution.factors.transient;
+    let mut rhs: Vec<f64> = transient.members.iter().map(|&state| laws[state].successors.iter()
         .filter(|(target, _)| solution.class[*target].is_some())
-        .map(|&(target, probability)| probability * values[target]).sum()).collect::<Vec<f64>>()];
-    solve_subset(laws, &transient, &mut rhs)?;
-    for (at, &state) in transient.iter().enumerate() {
-        values[state] = rhs[0][at];
+        .map(|&(target, probability)| probability * values[target]).sum()).collect();
+    transient.solve(&mut rhs, work)?;
+    for (at, &state) in transient.members.iter().enumerate() {
+        values[state] = rhs[at];
     }
     Ok(values)
 }
