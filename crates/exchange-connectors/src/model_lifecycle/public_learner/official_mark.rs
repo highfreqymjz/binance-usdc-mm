@@ -15,10 +15,30 @@ struct Observation {
     record_sequence: u64,
     receive_ns: u64,
     price_atoms: i64,
+    /// The Mark's venue precision below the atom (`OfficialMark::residual`);
+    /// absent in checkpoints written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    residual: Option<mm_core::facts::SubAtoms>,
     epoch: u64,
     connection: Option<u32>,
     market_basis_sha256: String,
     coordinates: [f64; COORDINATES],
+}
+impl Observation {
+    fn exact_atoms(&self) -> Result<i128> {
+        mm_core::facts::exact_atoms(self.price_atoms, self.residual)
+    }
+}
+
+/// The change between two exact Official Marks (`OfficialMark::exact_atoms`)
+/// in ticks of `tick` price atoms.
+fn change_ticks(after: i128, before: i128, tick: i64) -> Result<f64> {
+    let denominator = i128::from(tick)
+        .checked_mul(10_i128.pow(u32::from(mm_core::facts::MARK_EXACT_SCALE)))
+        .filter(|denominator| *denominator > 0)
+        .ok_or("Official-Mark tick unit is invalid")?;
+    let change = after.checked_sub(before).ok_or("Official-Mark change overflow")?;
+    Ok(change as f64 / denominator as f64)
 }
 
 /// QR sufficient statistics for E[(elapsed seconds, signed ticks, ticks²)|x].
@@ -401,7 +421,7 @@ pub(in crate::model_lifecycle) struct TradeMarkouts {
     #[serde(skip)]
     pending: std::collections::VecDeque<PendingMarkout>,
     #[serde(skip)]
-    last_mark: Option<(u64, i64, u64, Option<u32>)>,
+    last_mark: Option<(u64, i128, u64, Option<u32>)>,
     /// [aggressor sell, aggressor buy][horizon] = (n, Σ ticks, Σ ticks²).
     sums: [[[f64; 3]; mm_core::learning::MARKOUT_HORIZONS_S.len()]; 2],
     dropped: u64,
@@ -411,7 +431,8 @@ pub(in crate::model_lifecycle) struct TradeMarkouts {
 struct PendingMarkout {
     mark_ns: u64,
     last_trade_ns: u64,
-    before: i64,
+    /// The exact Mark (`OfficialMark::exact_atoms`) before the trades.
+    before: i128,
     /// Trades by aggressor index.
     count: [f64; 2],
     next: usize,
@@ -443,7 +464,8 @@ impl TradeMarkouts {
         self.pending.push_back(PendingMarkout { mark_ns, last_trade_ns: receive_ns, before: price, count, next: 0 });
     }
 
-    fn observe_mark(&mut self, receive_ns: u64, price: i64, epoch: u64, connection: Option<u32>, tick: i64) {
+    /// `price`: the exact Mark (`OfficialMark::exact_atoms`).
+    fn observe_mark(&mut self, receive_ns: u64, price: i128, epoch: u64, connection: Option<u32>, tick: i64) -> Result<()> {
         if self.last_mark.is_some_and(|(_, _, last_epoch, last_connection)| last_epoch != epoch || last_connection != connection) {
             self.pending.clear();
         }
@@ -453,7 +475,7 @@ impl TradeMarkouts {
             while entry.next < horizons.len()
                 && receive_ns >= entry.last_trade_ns.saturating_add(horizons[entry.next] * 1_000_000_000)
             {
-                let change = (i128::from(price) - i128::from(entry.before)) as f64 / tick as f64;
+                let change = change_ticks(price, entry.before, tick)?;
                 for side in 0..2 {
                     let n = entry.count[side];
                     if n == 0.0 { continue }
@@ -466,6 +488,7 @@ impl TradeMarkouts {
             }
         }
         self.pending.retain(|entry| entry.next < horizons.len());
+        Ok(())
     }
 
     fn finite(&self) -> bool {
@@ -589,7 +612,8 @@ impl Learning {
     // receipt must agree on price.
     if law.trained_through_sequence > through.sequence
         || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
-        || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
+        || (prior.receive_ns == mark.receive_ns && (prior.price_atoms != mark.price_atoms
+            || prior.residual.is_some_and(|residual| mark.residual != Some(residual))))
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
     {
@@ -761,19 +785,19 @@ impl Learning {
                     mm_core::input::Fact::PublicObservation(value) if value.stream == mm_core::input::PublicStream::Mark)).count() != 1
                 || observation.sampled_receive_ns != Some(mark.receive_ns)
                 || mark.receive_ns != batch.frame.receive_ns
-                || mark.price_atoms <= 0
+                || !mark.valid()
             {
                 return Err("Official-Mark receipt clock unresolved".into());
             }
             let (market_basis_sha256, coordinates) = coordinates?;
             Ok(Observation { record_sequence: batch.record_sequence,
-                receive_ns: mark.receive_ns, price_atoms: mark.price_atoms,
+                receive_ns: mark.receive_ns, price_atoms: mark.price_atoms, residual: mark.residual,
                 epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
         if let Ok(current) = &qualified {
             let tick = batch.applied_state.config.contract.units().tick;
             if tick > 0 {
-                self.trade_markouts.observe_mark(current.receive_ns, current.price_atoms, current.epoch, current.connection, tick);
+                self.trade_markouts.observe_mark(current.receive_ns, current.exact_atoms()?, current.epoch, current.connection, tick)?;
             }
         }
         let current = match qualified {
@@ -803,8 +827,7 @@ impl Learning {
                 && let Some(duration) = duration
             {
                 let tick = batch.applied_state.config.contract.units().tick;
-                if tick <= 0 { return Err("Official-Mark tick unit is invalid".into()) }
-                let change = (i128::from(current.price_atoms) - i128::from(previous.price_atoms)) as f64 / tick as f64;
+                let change = change_ticks(current.exact_atoms()?, previous.exact_atoms()?, tick)?;
                 let observed = [duration as f64 / 1e9, change, change * change];
                 if let Some(frozen) = &mut self.frozen {
                     if batch.record_sequence <= frozen.trained_through_sequence {
@@ -912,7 +935,7 @@ impl Learning {
             }
         }
         if let Some(previous) = &self.previous {
-            if previous.price_atoms <= 0 || !valid_hash(&previous.market_basis_sha256)
+            if previous.price_atoms <= 0 || previous.exact_atoms().is_err() || !valid_hash(&previous.market_basis_sha256)
                 || self.last_observation_sequence != Some(previous.record_sequence)
                 || self.market_basis_sha256.as_ref() != Some(&previous.market_basis_sha256)
                 || previous.coordinates[0] != 1.0

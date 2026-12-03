@@ -305,7 +305,7 @@ impl Assembler {
         let touch = mm_core::control::market::Touch::of_book(
             &state.book,
             own,
-            mark.price_atoms,
+            mark,
             units.tick,
             units.lot,
         )?;
@@ -313,8 +313,8 @@ impl Assembler {
         let spread = touch.spread_ticks();
         if spread < support.minimum_spread_ticks
             || spread > support.maximum_spread_ticks
-            || touch.mark_ticks < support.minimum_mark_ticks
-            || touch.mark_ticks > support.maximum_mark_ticks
+            || touch.mark_floor_ticks < support.minimum_mark_ticks
+            || touch.mark_floor_ticks > support.maximum_mark_ticks
         {
             return Err("market outside the window support".into());
         }

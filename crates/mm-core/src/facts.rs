@@ -76,11 +76,134 @@ pub struct FundingRateRange {
     pub maximum_rate_atoms: i128,
 }
 
+/// Decimal places of `OfficialMark::exact_atoms`: the finest venue decimal
+/// the protocol parser accepts (`protocol::market::Exact`), so every venue
+/// price is exact at this scale.
+pub const MARK_EXACT_SCALE: u8 = 18;
+
+/// The venue's precision below one instrument price atom:
+/// `numerator / 10^scale` atoms, in [−½, ½) atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubAtoms {
+    pub numerator: i64,
+    pub scale: u8,
+}
+
+/// The venue price `price_atoms + residual` in units of
+/// 10^-`MARK_EXACT_SCALE` price atoms. Without a residual the price is
+/// known only to the atom and `price_atoms` is taken as it.
+pub fn exact_atoms(price_atoms: i64, residual: Option<SubAtoms>) -> Result<i128> {
+    let whole = i128::from(price_atoms)
+        .checked_mul(10_i128.pow(u32::from(MARK_EXACT_SCALE)))
+        .ok_or("mark price overflow")?;
+    let Some(residual) = residual else {
+        return Ok(whole);
+    };
+    let shift = MARK_EXACT_SCALE.checked_sub(residual.scale).ok_or("mark residual scale exceeds the exact scale")?;
+    i128::from(residual.numerator)
+        .checked_mul(10_i128.pow(u32::from(shift)))
+        .and_then(|fraction| whole.checked_add(fraction))
+        .ok_or_else(|| "mark price overflow".into())
+}
+
+/// A venue mark or index price. `price_atoms` is the integer price that
+/// ledger accounting, account health and risk budgets read; `residual`
+/// keeps the venue's own precision for valuation. Both come from
+/// `from_venue`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialMark {
+    /// The venue price rounded to the nearest instrument price atom, a half
+    /// atom rounding up.
     pub price_atoms: i64,
     pub receive_ns: u64,
+    /// Venue precision below the atom: the exact venue price is
+    /// `price_atoms + residual`. Absent in records written before the field
+    /// existed, in marks taken from account evidence and in the index
+    /// price: no finer precision is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual: Option<SubAtoms>,
+}
+impl OfficialMark {
+    /// The one derivation of the integer price from the venue decimal
+    /// `venue_atoms / 10^venue_scale`: the nearest atom at `price_decimals`
+    /// (a half atom rounds up), with the remainder kept as the residual.
+    pub fn from_venue(venue_atoms: i128, venue_scale: u8, price_decimals: u8, receive_ns: u64) -> Result<Self> {
+        if venue_atoms <= 0 {
+            return Err("non-positive venue price".into());
+        }
+        if venue_scale > MARK_EXACT_SCALE || price_decimals > MARK_EXACT_SCALE {
+            return Err("venue price exceeds the exact mark scale".into());
+        }
+        let (price_atoms, residual) = match venue_scale.checked_sub(price_decimals) {
+            None | Some(0) => {
+                let price = venue_atoms
+                    .checked_mul(10_i128.pow(u32::from(price_decimals - venue_scale)))
+                    .ok_or("venue price overflow")?;
+                (price, SubAtoms { numerator: 0, scale: 0 })
+            }
+            Some(mut scale) => {
+                let unit = 10_i128.pow(u32::from(scale));
+                let price = venue_atoms.checked_add(unit / 2).ok_or("venue price overflow")? / unit;
+                let mut numerator = venue_atoms - price * unit;
+                while scale > 0 && numerator % 10 == 0 {
+                    numerator /= 10;
+                    scale -= 1;
+                }
+                let numerator = i64::try_from(numerator).map_err(|_| "venue price residual overflow")?;
+                (price, SubAtoms { numerator, scale })
+            }
+        };
+        let mark = Self {
+            price_atoms: i64::try_from(price_atoms).map_err(|_| "venue price overflow")?,
+            receive_ns,
+            residual: Some(residual),
+        };
+        if !mark.valid() {
+            return Err("invalid venue price".into());
+        }
+        Ok(mark)
+    }
+    /// A positive price whose residual lies in [−½, ½) atom.
+    pub fn valid(&self) -> bool {
+        self.price_atoms > 0
+            && self.residual.is_none_or(|residual| {
+                if residual.scale > MARK_EXACT_SCALE {
+                    return false;
+                }
+                let unit = 10_i128.pow(u32::from(residual.scale));
+                let twice = 2 * i128::from(residual.numerator);
+                -unit <= twice && twice < unit
+            })
+    }
+    /// The exact venue price in 10^-`MARK_EXACT_SCALE` price atoms.
+    pub fn exact_atoms(&self) -> Result<i128> {
+        exact_atoms(self.price_atoms, self.residual)
+    }
+    /// The exact venue price in ticks of `tick` atoms, as a numerator over
+    /// a positive denominator.
+    pub fn exact_ticks(&self, tick: i64) -> Result<(i128, i128)> {
+        if tick <= 0 {
+            return Err("invalid tick".into());
+        }
+        let denominator = i128::from(tick)
+            .checked_mul(10_i128.pow(u32::from(MARK_EXACT_SCALE)))
+            .ok_or("mark tick overflow")?;
+        Ok((self.exact_atoms()?, denominator))
+    }
+    /// The exact price rounded down to a tick: the market-support coordinate.
+    pub fn floor_ticks(&self, tick: i64) -> Result<i64> {
+        let (numerator, denominator) = self.exact_ticks(tick)?;
+        i64::try_from(numerator.div_euclid(denominator)).map_err(|_| "mark tick overflow".into())
+    }
+    /// The exact price rounded up to a price atom: the integer price margin
+    /// is bounded at. Margin never decreases in price, so this never
+    /// understates the margin at the venue's own mark.
+    pub fn margin_atoms(&self) -> Result<i64> {
+        let up = self.residual.is_some_and(|residual| residual.numerator > 0);
+        self.price_atoms.checked_add(i64::from(up)).ok_or_else(|| "mark price overflow".into())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

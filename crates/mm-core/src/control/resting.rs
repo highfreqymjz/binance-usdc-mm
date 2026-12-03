@@ -880,10 +880,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     change = narrowed;
                 }
             }
-            // The integer cut Mark is the Official Mark rounded down to a tick.
-            let mark = Interval::from_integer(i128::from(self.cut.touch.mark_ticks))
-                .hull(Interval::from_integer(i128::from(self.cut.touch.mark_ticks) + 1));
-            mark.add(change)?.clamp(support.lower, support.upper)
+            // The cut Mark at the venue's precision.
+            self.cut.touch.mark_ticks.add(change)?.clamp(support.lower, support.upper)
         })();
         estimate.unwrap_or(support)
     }
@@ -897,9 +895,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         let Some(markout) = self.cut.mark_variation.fill_markout(side, elapsed) else {
             return self.expected_mark(elapsed);
         };
-        let mark = Interval::from_integer(i128::from(self.cut.touch.mark_ticks))
-            .hull(Interval::from_integer(i128::from(self.cut.touch.mark_ticks) + 1));
-        mark.add(markout).and_then(|value| value.clamp(support.lower, support.upper))
+        self.cut.touch.mark_ticks.add(markout).and_then(|value| value.clamp(support.lower, support.upper))
             .unwrap_or_else(|_| self.expected_mark(elapsed))
     }
 
