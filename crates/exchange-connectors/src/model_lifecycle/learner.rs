@@ -3227,7 +3227,24 @@ impl FundingForecastCalibration {
         Some(FundingCalendar {
             forecast, history, cadence: following_ms - forecast.next_funding_ms,
             band: forecast.lead_ms()?.checked_ilog2()?,
-            standard_bounds: mm_core::facts::standard_funding_rate_bounds(&state.config.contract),
+            // The rule's bounds stand as a support only when the real Funding
+            // confirms them (final design §2.2: the standard rule is
+            // confirmed with the contract information and the real-time
+            // Funding): every settled regular rate in the history and the
+            // venue's current forecast lie inside them.
+            standard_bounds: mm_core::facts::standard_funding_rate_bounds(&state.config.contract)
+                .filter(|bounds| {
+                    let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
+                    let settled = history.regular.as_ref().is_none_or(|range| {
+                        [range.minimum_rate_atoms, range.maximum_rate_atoms].into_iter().all(|atoms| {
+                            Interval::from_integer(atoms).div_positive(scale)
+                                .is_ok_and(|rate| bounds.lower <= rate.lower && rate.upper <= bounds.upper)
+                        })
+                    });
+                    let forecast = forecast.rate_interval()
+                        .is_ok_and(|rate| bounds.lower <= rate.lower && rate.upper <= bounds.upper);
+                    settled && forecast
+                }),
         })
     }
 
@@ -4485,12 +4502,17 @@ impl ControlSolver {
                         .map_err(|_| "control publication exceeds address space")?,
                 )?;
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
-                    // The disposal law's work, on the solve's own budget
-                    // and deadline (the operating end, halved as for the
-                    // reference solve).
+                    // The disposal law's work, on the solve's own budget and
+                    // the deadline of the publication it serves: the
+                    // continuation applies until the next settlement or the
+                    // clock proof's end, whichever is first (the engine's
+                    // `valid_until_ns`), halved as for the reference solve.
+                    let (_, clock, (next_settlement_ns, _)) = state.current_inventory_funding(m, state.clock_ns)?;
+                    let applicable_until = scope.operating_end_ns.min(next_settlement_ns)
+                        .min(clock.valid_until_ns.unwrap_or(state.clock_ns));
                     let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
                         solver.maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
-                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, scope.operating_end_ns),
+                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, applicable_until),
                     )?;
                     exit_value::rows(
                         state, m, &through, scope, mark_variance_point,

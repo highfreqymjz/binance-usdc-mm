@@ -57,8 +57,9 @@ pub struct FundingHistory {
     /// The symbol's Funding rate floor and cap in `SETTLED_FUNDING_RATE_SCALE`
     /// atoms, as fundingInfo published them at this recovery cut
     /// (adjustedFundingRateFloor, adjustedFundingRateCap). None when the
-    /// venue published no adjustment for the symbol: no rule bound is then
-    /// known from the venue's interfaces.
+    /// venue published no adjustment for the symbol: the standard bounds of
+    /// the venue's rules apply (`standard_funding_rate_bounds`), confirmed
+    /// against the settled and forecast rates before use.
     #[serde(deserialize_with = "Option::deserialize")]
     pub adjusted_rate_bounds: Option<(i128, i128)>,
     pub since_ms: u64,
