@@ -1191,7 +1191,8 @@ impl LiveScan<'_> {
             }
         }
         work.charge(pmf.work())?;
-        pmf.convolve(series, x, needed)
+        // A live trade of no ordinary quantity leaves the lot at x.
+        Ok(pmf.convolve(series, x, needed)? + pmf.zero() * self.review.point_service_tail(serving, x)?)
     }
 
     /// Queue values U(ℓ), ℓ = 0..=width, of an order after live row `row`
@@ -1279,8 +1280,10 @@ impl LiveScan<'_> {
                         let pmf = &self.pmfs[*channel];
                         work.charge(pmf.work().saturating_mul(4))?;
                         let [w, c, f, d] = *series;
-                        (pmf.convolve(w, x, x - 1)?, pmf.convolve(c, x, x - 1)?,
-                            pmf.convolve(f, x, x - 1)?, pmf.convolve(d, x, x - 1)?)
+                        // A trade of no ordinary quantity leaves the lot at x.
+                        let (zero, here) = (pmf.zero(), table.at(x));
+                        (pmf.convolve(w, x, x - 1)? + zero * here.0, pmf.convolve(c, x, x - 1)? + zero * here.1,
+                            pmf.convolve(f, x, x - 1)? + zero * here.2, pmf.convolve(d, x, x - 1)? + zero * here.3)
                     }
                     None => table.at(x),
                 };
@@ -1704,7 +1707,7 @@ fn score_live_candidates(
         serving,
         queue_seconds,
         continuation,
-        pmfs: review.service_pmfs(),
+        pmfs: review.service_pmfs()?,
         service_tails: Default::default(),
         values: strip,
         latency: model.execution.confirmation_latency.as_ref(),

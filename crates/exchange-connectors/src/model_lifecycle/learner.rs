@@ -111,6 +111,9 @@ struct MarketStatistics {
     /// Identifiable removals of displayed lots at the best levels.
     #[serde(default)]
     level_removal: LevelRemovalStatistics,
+    /// The ordinary quantity of aggregate trades.
+    #[serde(default)]
+    ordinary_quantity: OrdinaryQuantityStatistics,
 }
 
 /// The best level of one side as the removal statistics follow it.
@@ -122,36 +125,72 @@ struct FollowedLevel {
     level_lots: i64,
     own_lots: i64,
     since_ns: u64,
-    /// Printed lots at the price, and own lots cancelled there, not yet
-    /// seen as a fall of the level.
-    unmatched_trade_lots: i64,
-    /// The latest fall counted as a removal, which a later print may claim.
-    unmatched_removal_lots: i64,
+    /// Exchange time (ms) of the depth update the level was read at.
+    depth_ms: u64,
+    /// (exchange ms, ordinary lots) of the prints at the price after it.
+    pending_prints: Vec<(u64, i64)>,
+    /// Own lots that left the level without a fill (a cancel or an
+    /// amendment) and are not yet seen as a fall of it.
+    own_left_lots: i64,
+}
+
+/// The latest fall counted as a removal on one side: a print of its window
+/// that arrives late, or an own cancellation confirmed late, takes it back.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountedFall {
+    price_atoms: i64,
+    from_ms: u64,
+    to_ms: u64,
+    removed_lots: i64,
 }
 
 /// Public base law of the queue leaving without a trade (final design §6,
 /// §12): over the covered canonical book, the lots of the best bid (0) and
 /// best ask (1) level that left without an aggregate trade at that price
-/// accounting for them, and the lot-seconds others displayed there. Own
-/// lots are not part of either: an own fill is in its print, and an own
-/// cancellation is matched like a print. The ratio is the removal rate per
-/// displayed lot, `QueueRemovalLaw::per_lot_second`.
+/// accounting for them, and the lot-seconds others displayed there. The
+/// ratio is the removal rate per displayed lot,
+/// `QueueRemovalLaw::per_lot_second`.
 ///
 /// A print and the depth update that reflects it come on different
-/// connections, so they are matched by quantity at the followed price, in
-/// either order: printed lots are taken out of the next falls, and a fall
-/// already counted is taken back when its print arrives. Only the net fall
-/// of a depth update is observable; a removal offset by an addition inside
-/// it is not counted.
+/// connections in no common order; both carry the exchange transaction
+/// time. One depth update closes a window of exchange time: the ordinary
+/// lots of the prints at the followed price inside it account for their
+/// part of the level's fall, the rest is counted as removed. A print that
+/// arrives after its window takes its lots back from that window's count.
+/// Nothing is carried past the window it belongs to. Own lots are in
+/// neither side of the ratio: an own fill is in its print, and an own
+/// cancellation is taken out of the fall like a print. A print without its
+/// ordinary quantity or exchange time, a depth update without its exchange
+/// time and a rebuilt book leave the fall unattributable: the level is
+/// followed afresh and that fall is not counted. Only the net fall of a
+/// depth update is observable; a removal offset by an addition inside it
+/// is not counted, so the rate is a lower estimate.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LevelRemovalStatistics {
     followed: [Option<FollowedLevel>; 2],
+    #[serde(default)]
+    counted: [Option<CountedFall>; 2],
     removed_lots: [f64; 2],
     lot_seconds: [f64; 2],
 }
 
 impl LevelRemovalStatistics {
+    fn forget(&mut self, side: usize) {
+        self.followed[side] = None;
+        self.counted[side] = None;
+    }
+
+    /// Take `lots` back from the counted fall of `side` at `price_atoms`.
+    fn take_back(&mut self, side: usize, price_atoms: i64, lots: i64) -> i64 {
+        let Some(fall) = self.counted[side].as_mut().filter(|fall| fall.price_atoms == price_atoms) else { return 0 };
+        let taken = lots.min(fall.removed_lots).max(0);
+        fall.removed_lots -= taken;
+        self.removed_lots[side] = (self.removed_lots[side] - taken as f64).max(0.0);
+        taken
+    }
+
     fn observe(&mut self, before: &State, after: &State, event: &Event) {
         let covered = |state: &State| state.book.invalid.is_none() && state.book.coverage.is_some()
             && !state.public_sources.values().any(|source| source.identified_gap());
@@ -159,28 +198,48 @@ impl LevelRemovalStatistics {
         if !covered(before) || !covered(after) || after.clock_ns < before.clock_ns || units.lot <= 0 || units.tick <= 0
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
-            self.followed = [None, None];
+            *self = Self { removed_lots: self.removed_lots, lot_seconds: self.lot_seconds, ..Self::default() };
             return;
         }
         let facts: &[mm_core::input::Fact] = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
             _ => return,
         };
+        // The frame's stream and exchange transaction time.
+        let frame = facts.iter().find_map(|fact| match fact {
+            mm_core::input::Fact::PublicObservation(observation) => Some((observation.stream, observation.transaction_ms)),
+            _ => None,
+        });
+        let frame_ms = frame.and_then(|(_, ms)| ms);
         for fact in facts {
-            match fact {
-                mm_core::input::Fact::PublicTrade(trade) => {
-                    // A buyer aggressor (+1) takes from the ask level.
-                    let side = usize::from(trade.side > 0);
-                    let Some(level) = self.followed[side].as_mut().filter(|level| level.price_atoms == trade.price) else { continue };
-                    let lots = trade.normal_quantity.unwrap_or(trade.quantity) / units.lot;
-                    let claimed = lots.min(level.unmatched_removal_lots);
-                    level.unmatched_removal_lots -= claimed;
-                    self.removed_lots[side] = (self.removed_lots[side] - claimed as f64).max(0.0);
-                    level.unmatched_trade_lots = level.unmatched_trade_lots.saturating_add(lots - claimed);
+            let mm_core::input::Fact::PublicTrade(trade) = fact else { continue };
+            // A buyer aggressor (+1) takes from the ask level.
+            let side = usize::from(trade.side > 0);
+            let (Some(ordinary), Some(ms)) = (trade.normal_quantity, frame_ms) else {
+                // The total quantity is not what the ordinary level lost.
+                self.forget(side);
+                continue;
+            };
+            let lots = ordinary / units.lot;
+            // A print at the closing time of the counted fall belongs to it
+            // as far as that fall still has lots it can account for.
+            let closes = self.counted[side].as_ref().is_some_and(|fall| fall.price_atoms == trade.price
+                && ms == fall.to_ms && lots <= fall.removed_lots);
+            match self.followed[side].as_mut().filter(|level| level.price_atoms == trade.price) {
+                Some(level) if ms > level.depth_ms || (ms == level.depth_ms && !closes) => level.pending_prints.push((ms, lots)),
+                _ => {
+                    // Its window was closed without it.
+                    if self.counted[side].as_ref().is_some_and(|fall| ms > fall.from_ms && ms <= fall.to_ms) {
+                        self.take_back(side, trade.price, lots);
+                    }
                 }
-                _ => {}
             }
         }
+        let depth = match frame {
+            Some((mm_core::input::PublicStream::DepthDelta, ms)) => Some((ms, false)),
+            Some((mm_core::input::PublicStream::DepthSnapshot, ms)) => Some((ms, true)),
+            _ => None,
+        };
         for side in 0..2 {
             let (levels, best, own_side) = if side == 0 {
                 (&after.book.bids, after.book.bids.last_key_value().map(|(price, _)| *price), 1_i8)
@@ -194,41 +253,156 @@ impl LevelRemovalStatistics {
                     .map(|order| order.remaining_lots).sum()
             };
             let level_at = |price_atoms: i64| levels.get(&price_atoms).copied().unwrap_or(0) / units.lot;
-            if let Some(level) = self.followed[side].as_mut() {
+            // A depth update without an exchange time, or a rebuilt book,
+            // orders nothing: follow afresh from the next timed update.
+            if matches!(depth, Some((None, _)) | Some((_, true))) {
+                self.forget(side);
+            }
+            if let Some(mut level) = self.followed[side].take() {
                 self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64
                     * after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
                 level.since_ns = after.clock_ns;
-                // Own lots that left the level without a fill (a cancel or
-                // an amendment) are not others' removals: matched like a print.
                 let own = own_at(level.price_atoms);
                 let own_filled: i64 = facts.iter().filter_map(|fact| match fact {
                     mm_core::input::Fact::Fill { trade, .. }
                         if trade.price == level.price_atoms && (trade.side > 0) == (own_side > 0) => Some(trade.quantity / units.lot),
                     _ => None,
                 }).sum();
+                // Own lots that left without a fill: out of the fall already
+                // counted, or of the next one.
                 let own_left = (level.own_lots - own - own_filled).max(0);
-                let claimed = own_left.min(level.unmatched_removal_lots);
-                level.unmatched_removal_lots -= claimed;
-                self.removed_lots[side] = (self.removed_lots[side] - claimed as f64).max(0.0);
-                level.unmatched_trade_lots = level.unmatched_trade_lots.saturating_add(own_left - claimed);
+                level.own_left_lots += own_left - self.take_back(side, level.price_atoms, own_left);
                 level.own_lots = own;
-                let now = level_at(level.price_atoms);
-                let fall = level.level_lots - now;
-                if fall > 0 {
-                    let printed = fall.min(level.unmatched_trade_lots);
-                    level.unmatched_trade_lots -= printed;
-                    self.removed_lots[side] += (fall - printed) as f64;
-                    level.unmatched_removal_lots = fall - printed;
+                if let Some((Some(to), false)) = depth.filter(|(ms, _)| ms.is_some_and(|ms| ms > level.depth_ms)) {
+                    let now = level_at(level.price_atoms);
+                    let fall = (level.level_lots - now).max(0);
+                    let mut printed = 0_i64;
+                    level.pending_prints.sort_unstable();
+                    level.pending_prints.retain(|&(ms, lots)| {
+                        // A print at the update's own time belongs to it as
+                        // far as the fall accounts for its lots.
+                        let inside = ms < to || (ms == to && printed.saturating_add(lots) <= fall);
+                        if inside {
+                            printed = printed.saturating_add(lots);
+                        }
+                        !inside
+                    });
+                    let removed = (fall - printed - level.own_left_lots).max(0);
+                    self.removed_lots[side] += removed as f64;
+                    self.counted[side] = Some(CountedFall {
+                        price_atoms: level.price_atoms, from_ms: level.depth_ms, to_ms: to, removed_lots: removed,
+                    });
+                    level.own_left_lots = 0;
+                    level.depth_ms = to;
+                    level.level_lots = now;
                 }
-                level.level_lots = now;
+                self.followed[side] = Some(level);
             }
             if self.followed[side].as_ref().map(|level| level.price_atoms) != best {
-                self.followed[side] = best.map(|price_atoms| FollowedLevel {
+                // The level is followed from a timed depth update on.
+                let depth_ms = self.followed[side].as_ref().map(|level| level.depth_ms)
+                    .or(depth.and_then(|(ms, _)| ms));
+                self.followed[side] = best.zip(depth_ms).map(|(price_atoms, depth_ms)| FollowedLevel {
                     price_atoms, level_lots: level_at(price_atoms), own_lots: own_at(price_atoms),
-                    since_ns: after.clock_ns, unmatched_trade_lots: 0, unmatched_removal_lots: 0,
+                    since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(), own_left_lots: 0,
                 });
             }
         }
+    }
+}
+
+/// One aggressor side of the ordinary quantity statistics: counts of the
+/// prints' ordinary lots on the quantity bins of the installed market law.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinaryQuantityCounts {
+    bins: Vec<(i64, i64)>,
+    tail_start: i64,
+    zero: u64,
+    counts: Vec<u64>,
+    tail: u64,
+    /// Σ (lots − tail_start) over the prints in the tail.
+    tail_excess_lots: u64,
+    /// Prints whose ordinary lots fall between the bins.
+    unbinned: u64,
+    /// Prints without `nq`.
+    missing: u64,
+}
+
+impl OrdinaryQuantityCounts {
+    fn law(&self) -> Option<mm_core::control::model::OrdinaryQuantityLaw> {
+        let prints = self.zero + self.counts.iter().sum::<u64>() + self.tail;
+        if prints == 0 || self.unbinned > 0 || self.tail_start < 1 {
+            return None;
+        }
+        let total = prints as f64;
+        let mut masses: Vec<f64> = std::iter::once(self.zero).chain(self.counts.iter().copied()).chain([self.tail])
+            .map(|count| count as f64 / total).collect();
+        let sum: f64 = masses.iter().sum();
+        for mass in &mut masses {
+            *mass /= sum;
+        }
+        Some(mm_core::control::model::OrdinaryQuantityLaw {
+            zero: masses[0],
+            bins: self.bins.iter().zip(&masses[1..]).map(|(&(lower, upper), &mass)| (lower, upper, mass)).collect(),
+            tail_start: self.tail_start,
+            tail_probability: masses[masses.len() - 1],
+            // The geometric law's maximum likelihood on the tail prints.
+            tail_success: if self.tail > 0 { self.tail as f64 / (self.tail + self.tail_excess_lots) as f64 } else { 1.0 },
+            prints,
+            prints_without_ordinary: self.missing,
+        })
+    }
+}
+
+/// Public law of the ordinary (non-RPI) quantity of an aggregate trade
+/// (final design §2.1, §6), per seller (0) and buyer (1) aggressor: the
+/// frequencies of `nq` on the quantity bins of the installed market law of
+/// that aggressor. Counts start again when those bins change.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinaryQuantityStatistics {
+    sides: [OrdinaryQuantityCounts; 2],
+}
+
+impl OrdinaryQuantityStatistics {
+    fn observe(&mut self, after: &State, event: &Event) {
+        let (Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) = event else { return };
+        let Some(model) = after.model.as_ref() else { return };
+        let lot = after.config.contract.units().lot;
+        if lot <= 0 {
+            return;
+        }
+        for fact in &frame.facts {
+            let mm_core::input::Fact::PublicTrade(trade) = fact else { continue };
+            let Ok(channel) = model.market.channel_for_aggressor(trade.side) else { continue };
+            let marks = &model.market.parameters.channels[channel].marks;
+            let mut bins: Vec<(i64, i64)> = marks.bins.iter().filter(|bin| bin.offset == 0).map(|bin| (bin.lower, bin.upper)).collect();
+            bins.sort_unstable();
+            let side = &mut self.sides[usize::from(trade.side > 0)];
+            if side.bins != bins || side.tail_start != marks.tail_start {
+                *side = OrdinaryQuantityCounts { counts: vec![0; bins.len()], bins, tail_start: marks.tail_start, ..Default::default() };
+            }
+            let Some(ordinary) = trade.normal_quantity else {
+                side.missing = side.missing.saturating_add(1);
+                continue;
+            };
+            let lots = ordinary / lot;
+            if lots <= 0 {
+                side.zero += 1;
+            } else if lots >= side.tail_start {
+                side.tail += 1;
+                side.tail_excess_lots = side.tail_excess_lots.saturating_add((lots - side.tail_start).unsigned_abs());
+            } else if let Some(index) = side.bins.iter().position(|&(lower, upper)| (lower..=upper).contains(&lots)) {
+                side.counts[index] += 1;
+            } else {
+                side.unbinned += 1;
+            }
+        }
+    }
+
+    fn law(&self) -> Option<[mm_core::control::model::OrdinaryQuantityLaw; 2]> {
+        Some([self.sides[0].law()?, self.sides[1].law()?])
     }
 }
 
@@ -246,6 +420,7 @@ impl MarketStatistics {
             return;
         }
         self.level_removal.observe(before, after, event);
+        self.ordinary_quantity.observe(after, event);
         let Event::EvidenceApplied { frame, .. } = event else {
             return;
         };
@@ -501,7 +676,14 @@ impl QueueRemovalCalibration {
         for fact in facts {
             match fact {
                 mm_core::input::Fact::PublicTrade(trade) => {
-                    let lots = trade.normal_quantity.unwrap_or(trade.quantity) / units.lot;
+                    let Some(ordinary) = trade.normal_quantity else {
+                        // Without its ordinary quantity the print is no
+                        // known service: the generations it could have
+                        // served give no label.
+                        self.open.retain(|track| trade.price != track.price_atoms || trade.side != -track.side);
+                        continue;
+                    };
+                    let lots = ordinary / units.lot;
                     let mut index = 0;
                     while index < self.open.len() {
                         let track = &mut self.open[index];
@@ -602,7 +784,7 @@ impl QueueRemovalCalibration {
             if order.reduce_only || !order.resting || order.filled_lots != 0
                 || order.queue_track.as_ref().is_none_or(|queue| queue.reached)
                 || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
-                || before.execution.orders.get(key).is_some_and(|prior| prior.resting && prior.queue_track.is_some())
+                || before.execution.orders.get(key).is_some_and(|prior| prior.resting)
             {
                 // Only a generation seen from its first resting state, unfilled.
                 continue;
@@ -1162,6 +1344,7 @@ impl ExecutionStatistics {
             service_fraction: None,
             service_fraction_point: None,
             queue_removal,
+            ordinary_quantity: market.ordinary_quantity.law(),
             touch_shift_rates: [
                 touch_rate(market.touch_shifts[0], exposure)?,
                 touch_rate(market.touch_shifts[1], exposure)?,

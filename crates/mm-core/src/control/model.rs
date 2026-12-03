@@ -526,6 +526,70 @@ pub struct QueueRemovalEvidence {
     pub uniform_ahead_removed_lots: f64,
 }
 
+/// The law of the ordinary (non-RPI) quantity of one aggregate trade, in
+/// lots (final design §2.1, §6): the public `nq` of the prints of one
+/// aggressor side, as frequencies on the quantity bins of the market law
+/// installed while they were counted, with a geometric tail past them and a
+/// point mass at zero (a print matched only against RPI liquidity). RPI
+/// orders are not in the ordinary book, so this, not the total quantity q,
+/// is the quantity that the same-price queue of ordinary orders takes. It
+/// is the base law of the service an own order's queue receives; that the
+/// whole of nq serves its price in priority order is a hypothesis, which
+/// the private labels of the queue removal law test jointly with the
+/// uniform removal allocation. Prints without `nq` are not in the law.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryQuantityLaw {
+    /// P(nq = 0).
+    pub zero: f64,
+    /// (lower, upper, probability), lots, increasing and disjoint, lower ≥ 1.
+    pub bins: Vec<(i64, i64, f64)>,
+    /// P(nq ≥ tail_start) and the success probability of its geometric law.
+    pub tail_start: i64,
+    pub tail_probability: f64,
+    pub tail_success: f64,
+    /// Prints counted, and prints left out for lack of `nq`.
+    pub prints: u64,
+    pub prints_without_ordinary: u64,
+}
+
+impl OrdinaryQuantityLaw {
+    /// P(nq ≥ threshold): uniform within a bin, geometric past the tail start.
+    pub fn tail(&self, threshold: i64) -> f64 {
+        if threshold <= 0 {
+            return 1.0;
+        }
+        let mut mass = 0.0;
+        for &(lower, upper, probability) in &self.bins {
+            let first = threshold.max(lower);
+            if first <= upper {
+                mass += probability * (upper - first + 1) as f64 / (upper - lower + 1) as f64;
+            }
+        }
+        if self.tail_probability > 0.0 {
+            let beyond = threshold.saturating_sub(self.tail_start).max(0);
+            mass += self.tail_probability * (1.0 - self.tail_success).powf(beyond as f64);
+        }
+        mass.clamp(0.0, 1.0)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mass = self.zero + self.tail_probability + self.bins.iter().map(|bin| bin.2).sum::<f64>();
+        if self.prints == 0
+            || !(self.zero >= 0.0 && self.tail_probability >= 0.0)
+            || !(self.tail_success > 0.0 && self.tail_success <= 1.0)
+            || self.tail_start < 1
+            || self.bins.iter().any(|&(lower, upper, probability)| lower < 1 || upper < lower
+                || upper >= self.tail_start || !(probability >= 0.0))
+            || self.bins.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+            || !((mass - 1.0).abs() <= (self.bins.len() + 2) as f64 * f64::EPSILON)
+        {
+            return Err("invalid ordinary quantity law".into());
+        }
+        Ok(())
+    }
+}
+
 impl QueueRemovalLaw {
     /// The rate at which one lot ahead of an own order on `side` (+1 a
     /// bid, −1 an ask) leaves without a trade, 1/s.
@@ -631,6 +695,11 @@ pub struct ExecutionLaw {
     /// (Unknown) until the public depth has covered exposure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_removal: Option<QueueRemovalLaw>,
+    /// The ordinary quantity of one aggregate trade of a seller aggressor
+    /// (0, serving bids) and a buyer aggressor (1, serving asks). None
+    /// (Unknown) until both sides have prints carrying `nq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_quantity: Option<[OrdinaryQuantityLaw; 2]>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
@@ -781,6 +850,7 @@ impl ExecutionLaw {
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
         self.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
             == other.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
+            && self.ordinary_quantity == other.ordinary_quantity
             && self.touch_shift_rates == other.touch_shift_rates
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
             && self.post_rejection == other.post_rejection
@@ -790,6 +860,9 @@ impl ExecutionLaw {
     pub fn validate(&self) -> Result<()> {
         if let Some(removal) = &self.queue_removal {
             removal.validate()?;
+        }
+        for law in self.ordinary_quantity.iter().flatten() {
+            law.validate()?;
         }
         if let Some(rejection) = self.post_rejection {
             rejection.validate()?;

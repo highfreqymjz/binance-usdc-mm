@@ -17,10 +17,23 @@
 //! - an own fill means nothing external is left ahead: A = 0;
 //! - A never exceeds the others' displayed quantity.
 //!
-//! A print and the depth update that reflects it arrive on different
-//! connections with no common order, so they are matched by quantity: a
-//! print's lots are not removed again when the level falls, and a fall
-//! already taken as a removal is not served again by a later print.
+//! Order of application (final design §6: removals first and service first
+//! are different nodes). A print and the depth update that reflects it
+//! arrive on different connections in no common order, but both carry the
+//! exchange transaction time. The belief is therefore settled one depth
+//! update at a time: the prints whose exchange time lies in the update's
+//! window (after the previous update, up to this one) account for their
+//! lots of the level's fall, and only the rest is a removal. Inside one
+//! window the removals have no individual times: under the base law they
+//! are spread evenly over it, so the number before the prints is binomial
+//! in the prints' position in the window, and the belief is the mixture
+//! over that latent split (removal, service, removal). A print that
+//! arrives after its window was settled reopens it from the belief before
+//! that window. Prints newer than the last depth update are served at once
+//! and settled with the next update. A print or depth update without an
+//! exchange time, or a print without its ordinary quantity, leaves no
+//! identifiable node: the belief of the orders it touches is dropped
+//! (Unknown), never replaced by a guess.
 use super::interval::Interval;
 use crate::Result;
 use crate::facts::Book;
@@ -74,6 +87,17 @@ pub struct ExecutionBelief {
     #[serde(with = "order_beliefs")]
     pub orders: Arc<BTreeMap<OrderKey, OrderBelief>>,
     pub updated_ns: u64,
+    /// Exchange transaction time (ms) of the latest committed depth update;
+    /// None when it carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_ms: Option<u64>,
+    /// The latest depth frame was a snapshot: level changes across it are
+    /// not falls of one continuous book.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub depth_rebased: bool,
+    /// Exchange transaction time (ms) of the latest aggregate trade frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_ms: Option<u64>,
 }
 
 mod order_beliefs {
@@ -187,57 +211,82 @@ impl ExecutionBelief {
                 // A placement not yet confirmed has no queue position.
                 queue_ahead = None;
                 queue_track = None;
-            } else if prior.is_some_and(|prior| filled_lots > prior.filled_lots) {
+            } else if filled_lots > 0 {
                 // Price-time priority: the order was reached, so no external
-                // lot is left ahead of it.
+                // lot is ahead of it, and later arrivals join behind.
                 queue_ahead = Some(QueueBelief::point(0));
-                let track = queue_track.get_or_insert_with(|| QueueTrack::at_rest(0));
+                let track = queue_track.get_or_insert_with(|| QueueTrack::at_rest(0, self.depth_ms));
                 track.reached = true;
                 track.others_level_lots = others;
-                track.unmatched_trade_lots = 0;
-                track.unmatched_removal_lots = 0;
-            } else if let (Some(belief), Some(track)) = (queue_ahead.as_mut(), queue_track.as_mut()) {
-                match (track.others_level_lots, others) {
-                    (Some(before), Some(now)) => {
-                        let fall = before - now;
-                        if fall > 0 {
-                            // Printed lots already served the queue: the part
-                            // of the fall they account for is not removed again.
-                            let printed = fall.min(track.unmatched_trade_lots);
-                            track.unmatched_trade_lots -= printed;
-                            let removed = fall - printed;
-                            let population = before - printed;
-                            if removed > 0 && !track.reached {
-                                track.removal_exposure_lots += removed as f64 * belief.mean().min(population as f64)
-                                    / population as f64;
-                                belief.remove(removed, population, removal_ahead_odds)?;
-                            }
-                            // A later print may still claim this fall.
-                            track.unmatched_removal_lots = removed;
+                track.depth_ms = self.depth_ms;
+                track.settled = QueueBelief::point(0);
+                track.pending_prints.clear();
+                track.last_window = None;
+            } else if let Some(track) = queue_track.as_mut() {
+                match (track.others_level_lots, others, track.depth_ms, self.depth_ms) {
+                    (Some(before), Some(now), Some(from), Some(to)) if !self.depth_rebased && to >= from => {
+                        if to > from {
+                            // One depth update: its window's prints, then
+                            // the rest of the fall as removals.
+                            let fall = (before - now).max(0);
+                            track.pending_prints.sort_unstable();
+                            let mut printed = 0_i64;
+                            let mut prints = Vec::new();
+                            track.pending_prints.retain(|&(ms, lots)| {
+                                // A print at the update's own time belongs to
+                                // it as far as the fall accounts for its lots.
+                                let inside = ms < to || (ms == to && printed.saturating_add(lots) <= fall);
+                                if inside {
+                                    printed = printed.saturating_add(lots);
+                                    prints.push((ms, lots));
+                                }
+                                !inside
+                            });
+                            let window = QueueWindow {
+                                before: track.settled.clone(), exposure_before: track.removal_exposure_lots,
+                                level_before_lots: before, fall_lots: fall, from_ms: from, to_ms: to, prints,
+                            };
+                            let (settled, exposure) = window.settle(removal_ahead_odds)?;
+                            track.settled = settled;
+                            track.removal_exposure_lots = window.exposure_before + exposure;
+                            track.last_window = Some(window);
+                            track.depth_ms = Some(to);
                         }
                         track.others_level_lots = Some(now);
-                        belief.cap(now);
+                        track.settled.cap(now);
+                        queue_ahead = Some(track.view(Some(now)));
                     }
-                    (_, now) => {
-                        // Depth coverage was lost or returns: no fall is identified.
-                        track.others_level_lots = now;
-                        track.unmatched_trade_lots = 0;
-                        track.unmatched_removal_lots = 0;
-                        if let Some(now) = now {
-                            belief.cap(now);
-                        }
+                    (_, Some(now), _, Some(to)) => {
+                        // Coverage returns or the book was rebuilt: no fall
+                        // is identified across the gap.
+                        track.others_level_lots = Some(now);
+                        track.depth_ms = Some(to);
+                        track.last_window = None;
+                        track.pending_prints.retain(|&(ms, _)| ms > to);
+                        track.settled.cap(now);
+                        queue_ahead = Some(track.view(Some(now)));
+                    }
+                    (_, None, ..) => {
+                        // The level is not covered: nothing is conditioned.
+                        track.others_level_lots = None;
+                        track.last_window = None;
+                    }
+                    (_, Some(_), _, None) => {
+                        // A depth update without an exchange time orders
+                        // nothing against the prints.
+                        queue_ahead = None;
+                        queue_track = None;
                     }
                 }
-            } else if let Some(others) = others {
-                // First covered sight of the resting generation: it joined
-                // the back of its level.
+            } else if let (Some(others), Some(_), true) = (others, self.depth_ms, prior.is_none_or(|prior| !prior.resting)) {
+                // The generation is first seen resting, on a covered level:
+                // it joined the back, behind the others displayed there. A
+                // generation already resting earlier has no entry depth and
+                // so no queue law (Unknown).
                 queue_ahead = Some(QueueBelief::point(others));
-                let mut track = QueueTrack::at_rest(others);
-                track.reached = filled_lots > 0;
-                if track.reached {
-                    queue_ahead = Some(QueueBelief::point(0));
-                }
-                queue_track = Some(track);
+                queue_track = Some(QueueTrack::at_rest(others, self.depth_ms));
+            } else {
+                queue_ahead = None;
             }
             Arc::make_mut(&mut self.orders).insert(
                 key,
@@ -263,33 +312,64 @@ impl ExecutionBelief {
             Arc::make_mut(&mut self.orders)
                 .retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
         }
+        self.depth_rebased = false;
         self.updated_ns = now_ns;
         Ok(())
     }
 
     /// One committed aggregate trade print (final design §6): its ordinary
     /// (non-RPI) lots at one price serve the same-price queue of an own
-    /// resting order on the passive side from the front, A' = max(A − V, 0).
-    /// Lots of a level fall that was already taken as a removal are not
-    /// served again. The order's own fill arrives on the private stream and
-    /// sets A = 0 there; a print never fills an order here.
-    pub fn observe_trade(&mut self, aggressor: i8, price_ticks: i64, ordinary_lots: i64) {
-        if ordinary_lots <= 0 || !self.orders.values().any(|order| order.resting && order.side == -aggressor
-            && order.price_ticks == price_ticks && order.queue_ahead.is_some())
-        {
-            return;
+    /// resting order on the passive side from the front, A' = max(A − V, 0),
+    /// in the window its exchange time (`print_ms`) puts it in. Without an
+    /// ordinary quantity or an exchange time the print is no identifiable
+    /// service node: the total quantity q is market activity, not V, so the
+    /// queue belief of the orders it could have served is dropped. The
+    /// order's own fill arrives on the private stream and sets A = 0 there;
+    /// a print never fills an order here.
+    pub fn observe_trade(
+        &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, removal_ahead_odds: f64,
+    ) -> Result<()> {
+        let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
+            && order.price_ticks == price_ticks && order.queue_track.as_ref().is_some_and(|track| !track.reached);
+        if !self.orders.values().any(touched) {
+            return Ok(());
         }
-        for order in Arc::make_mut(&mut self.orders).values_mut() {
-            if !order.resting || order.side != -aggressor || order.price_ticks != price_ticks {
+        let print_ms = self.print_ms;
+        for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
+            let (Some(lots), Some(ms), Some(track)) = (ordinary_lots, print_ms, order.queue_track.as_mut()) else {
+                order.queue_ahead = None;
+                order.queue_track = None;
+                continue;
+            };
+            if lots <= 0 {
                 continue;
             }
-            let (Some(belief), Some(track)) = (order.queue_ahead.as_mut(), order.queue_track.as_mut()) else { continue };
-            let claimed = ordinary_lots.min(track.unmatched_removal_lots);
-            track.unmatched_removal_lots -= claimed;
-            let served = ordinary_lots - claimed;
-            track.unmatched_trade_lots = track.unmatched_trade_lots.saturating_add(served);
-            belief.serve(served);
+            let Some(depth_ms) = track.depth_ms else { continue };
+            // Whether the last settled window still has a fall these lots
+            // can account for at its closing time.
+            let closes = track.last_window.as_ref().is_some_and(|window| ms == window.to_ms
+                && window.prints.iter().map(|print| print.1).sum::<i64>().saturating_add(lots) <= window.fall_lots);
+            if ms > depth_ms || (ms == depth_ms && !closes) {
+                // After the last depth update: served now, settled with the next.
+                track.pending_prints.push((ms, lots));
+            } else if let Some(window) = track.last_window.as_mut().filter(|window| ms > window.from_ms) {
+                // Its window was settled without it: settle it again from
+                // the belief before that window.
+                window.prints.push((ms, lots));
+                let (settled, exposure) = window.settle(removal_ahead_odds)?;
+                track.settled = settled;
+                track.removal_exposure_lots = window.exposure_before + exposure;
+                if let Some(now) = track.others_level_lots {
+                    track.settled.cap(now);
+                }
+            } else {
+                // Older than every window still held: its fall is already
+                // conditioned on as a removal and cannot be reopened.
+                continue;
+            }
+            order.queue_ahead = Some(track.view(track.others_level_lots));
         }
+        Ok(())
     }
 }
 
@@ -300,25 +380,103 @@ pub struct QueueTrack {
     /// Others' displayed lots at the price at the last conditioning cut;
     /// None while the depth there is not covered.
     pub others_level_lots: Option<i64>,
+    /// Exchange time (ms) of the depth update `settled` is conditioned through.
+    pub depth_ms: Option<u64>,
     /// A when the generation was first seen resting.
     pub ahead_at_rest_lots: i64,
     /// Σ c·E[A]/L over the identifiable removals before the order was first
     /// reached: the removals ahead the uniform allocation expects.
     pub removal_exposure_lots: f64,
-    /// Printed lots not yet seen as a fall of the level.
-    pub unmatched_trade_lots: i64,
-    /// The latest fall taken as a removal, which a later print may claim.
-    pub unmatched_removal_lots: i64,
     /// An own fill reached the order: nothing external is ahead since.
     pub reached: bool,
+    /// The belief conditioned through `depth_ms`.
+    pub settled: QueueBelief,
+    /// (exchange ms, ordinary lots) of the prints after `depth_ms`.
+    pub pending_prints: Vec<(u64, i64)>,
+    /// The last settled window, for a print of it that arrives late.
+    pub last_window: Option<QueueWindow>,
 }
 
 impl QueueTrack {
-    fn at_rest(ahead: i64) -> Self {
+    fn at_rest(ahead: i64, depth_ms: Option<u64>) -> Self {
         Self {
-            others_level_lots: Some(ahead), ahead_at_rest_lots: ahead,
-            removal_exposure_lots: 0.0, unmatched_trade_lots: 0, unmatched_removal_lots: 0, reached: false,
+            others_level_lots: Some(ahead), depth_ms, ahead_at_rest_lots: ahead, removal_exposure_lots: 0.0,
+            reached: false, settled: QueueBelief::point(ahead), pending_prints: Vec::new(), last_window: None,
         }
+    }
+
+    /// The belief at the cut: the settled one served by the prints after
+    /// its depth update, within the others' displayed level.
+    fn view(&self, others: Option<i64>) -> QueueBelief {
+        let mut belief = self.settled.clone();
+        belief.serve(self.pending_prints.iter().map(|print| print.1).sum());
+        if let Some(others) = others {
+            belief.cap(others);
+        }
+        belief
+    }
+}
+
+/// One depth update of an own order's level as the belief is settled over
+/// it: the belief before it, the others' displayed lots before it, their
+/// fall, the window of exchange time it closes and the prints in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueWindow {
+    before: QueueBelief,
+    exposure_before: f64,
+    level_before_lots: i64,
+    fall_lots: i64,
+    from_ms: u64,
+    to_ms: u64,
+    prints: Vec<(u64, i64)>,
+}
+
+impl QueueWindow {
+    /// The belief after the window and the removal exposure it adds. The
+    /// prints serve V lots; the fall they do not account for is c removed
+    /// lots among the L others. With both, the c removals are spread evenly
+    /// over the window (the base law), so the number before the prints is
+    /// Binomial(c, θ), θ the prints' lot-weighted position in the window;
+    /// the belief is the mixture over it of removal, service, removal, on
+    /// the Gauss atoms of that binomial.
+    fn settle(&self, odds: f64) -> Result<(QueueBelief, f64)> {
+        let printed: i64 = self.prints.iter().map(|print| print.1).sum();
+        let removed = (self.fall_lots - printed).max(0);
+        let remove = |belief: &mut QueueBelief, lots: i64, population: i64| -> Result<f64> {
+            if lots <= 0 || population <= 0 {
+                return Ok(0.0);
+            }
+            let exposure = lots.min(population) as f64 * belief.mean().min(population as f64) / population as f64;
+            belief.remove(lots, population, odds)?;
+            Ok(exposure)
+        };
+        if printed == 0 || removed == 0 {
+            let mut belief = self.before.clone();
+            belief.serve(printed);
+            let exposure = remove(&mut belief, removed, self.level_before_lots)?;
+            return Ok((belief, exposure));
+        }
+        let weighted: f64 = self.prints.iter().map(|&(ms, lots)| ms.saturating_sub(self.from_ms) as f64 * lots as f64).sum();
+        let span = self.to_ms.saturating_sub(self.from_ms) as f64;
+        let position = if span > 0.0 { (weighted / printed as f64 / span).clamp(0.0, 1.0) } else { 1.0 };
+        let mut atoms = Vec::new();
+        let mut exposure = 0.0;
+        for (earlier, weight) in QueueMoments::point(removed).thinned(position).atoms() {
+            if weight <= 0.0 {
+                continue;
+            }
+            let earlier = earlier.clamp(0, removed);
+            let mut belief = self.before.clone();
+            let mut added = remove(&mut belief, earlier, self.level_before_lots)?;
+            belief.serve(printed);
+            added += remove(&mut belief, removed - earlier, self.level_before_lots - earlier - printed)?;
+            exposure += weight * added;
+            atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+        }
+        let mut belief = QueueBelief { atoms };
+        belief.settle();
+        Ok((belief, exposure))
     }
 }
 

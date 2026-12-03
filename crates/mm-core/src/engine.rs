@@ -6581,6 +6581,19 @@ impl State {
                                 .entry(frame.source.clone())
                                 .or_default()
                                 .observe(observation, frame.receive_ns)?;
+                            // The exchange time of a depth or trade frame
+                            // orders its facts for the queue beliefs (final
+                            // design §6); receive order across streams does not.
+                            match observation.stream {
+                                crate::input::PublicStream::DepthDelta => self.execution.depth_ms = observation.transaction_ms,
+                                crate::input::PublicStream::DepthSnapshot => {
+                                    self.execution.depth_ms = observation.transaction_ms;
+                                    self.execution.depth_rebased = true;
+                                }
+                                crate::input::PublicStream::AggregateTrade if !observation.historical =>
+                                    self.execution.print_ms = observation.transaction_ms,
+                                _ => {}
+                            }
                             continue;
                         }
                         Fact::AuthorityObservation(value) => {
@@ -6874,16 +6887,19 @@ impl State {
                     self.public_trade_bridge.record(self.sequence, trade);
                 }
                 self.last_public_trade = Some(trade.clone());
-                // Its ordinary lots serve the same-price queue ahead of an
-                // own resting order (final design §6); the depth update
-                // that reflects them is matched by quantity, not served twice.
+                // Its ordinary (non-RPI) lots serve the same-price queue
+                // ahead of an own resting order, in the depth window its
+                // exchange time puts it in (final design §6). The total
+                // quantity is never taken for them.
                 {
                     let units = *self.config.contract.units();
+                    let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
+                        .map_or(1.0, |law| law.ahead_odds);
                     if trade.price % units.tick == 0 {
                         self.execution.observe_trade(
                             trade.side, trade.price / units.tick,
-                            trade.normal_quantity.unwrap_or(trade.quantity) / units.lot,
-                        );
+                            trade.normal_quantity.map(|quantity| quantity / units.lot), removal_odds,
+                        )?;
                     }
                 }
                 // The aggregate trade is an observed public event of the

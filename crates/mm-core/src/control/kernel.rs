@@ -598,12 +598,12 @@ impl InventoryReview {
         Ok(rows)
     }
 
-    /// P(S ≥ threshold) of one aggregate trade's quantity on `channel`
-    /// under the point quantity law: the same-price FIFO tail of a lot
+    /// P(S ≥ threshold) of the ordinary quantity S of one aggregate trade on
+    /// `channel` (`OrdinaryQuantityLaw`): the same-price FIFO tail of a lot
     /// whose queue ahead plus own lots is `threshold` (#407 K2).
     pub(super) fn point_service_tail(&self, channel: usize, threshold: i64) -> Result<f64> {
         let quantities = self.kernel.quantity_laws.get(channel).ok_or("point service channel outside the market law")?;
-        Ok(quantities.point_tail(threshold))
+        Ok(quantities.ordinary()?.tail(threshold))
     }
 
     pub(super) fn market_parameters_sha256(&self) -> &str {
@@ -694,10 +694,10 @@ impl InventoryReview {
         Ok(law.continuation.install(std::sync::Arc::new(solved)))
     }
 
-    /// The point quantity law of each aggregate-trade channel of this
-    /// review's market law, as probability mass (#407 K2/K6).
-    pub(super) fn service_pmfs(&self) -> Vec<ServicePmf> {
-        self.kernel.quantity_laws.iter().map(AggregateQuantityLaw::point_pmf).collect()
+    /// The ordinary quantity law of each aggregate-trade channel, as
+    /// probability mass (#407 K2/K6). Unknown without a released law.
+    pub(super) fn service_pmfs(&self) -> Result<Vec<ServicePmf>> {
+        self.kernel.quantity_laws.iter().map(|law| Ok(ServicePmf::of(law.ordinary()?))).collect()
     }
 }
 
@@ -771,7 +771,9 @@ fn queue_continuation(
     let longest_event = rows.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
     let beyond_rest = resting_seconds / terminal;
     let events = if terminal >= 1.0 { 1.0 } else { (f64::EPSILON.ln() / (-terminal).ln_1p()).ceil().max(1.0) };
-    let pmfs: Vec<ServicePmf> = quantity_laws.iter().map(AggregateQuantityLaw::point_pmf).collect();
+    // The quantity that serves a queue is the ordinary one (final design §6).
+    let ordinary = quantity_laws.iter().map(AggregateQuantityLaw::ordinary).collect::<Result<Vec<_>>>()?;
+    let pmfs: Vec<ServicePmf> = ordinary.iter().map(|law| ServicePmf::of(law)).collect();
     let mut longest_fill = 0.0_f64;
     let mut sides = Vec::with_capacity(2);
     for side in [-1_i8, 1] {
@@ -821,22 +823,29 @@ fn queue_continuation(
             work.charge(per_position)?;
             reserve_solver_items::<f64>(work, series.len().saturating_mul(12))?;
             let (mut fill, mut mark, mut row_seconds, mut seconds, mut rest) = (0.0, 0.0, 0.0, 0.0, resting_seconds);
+            // A serving trade whose ordinary quantity is zero leaves the lot
+            // at x: (mass, mass × mark change, mass × time) of that outcome.
+            let (mut empty, mut empty_mark, mut empty_seconds) = (0.0, 0.0, 0.0);
             for (&(channel, mass, mass_mark, mass_seconds), [w, c, f, d]) in channels.iter().zip(&series) {
                 let pmf = &pmfs[channel];
-                let reached = quantity_laws[channel].point_tail(x) + pmf.convolve(w, x, x - 1)?;
+                let reached = ordinary[channel].tail(x) + pmf.convolve(w, x, x - 1)?;
                 fill += mass * reached;
                 mark += mass_mark * reached + mass * pmf.convolve(c, x, x - 1)?;
                 row_seconds += mass_seconds * reached;
                 seconds += mass * pmf.convolve(f, x, x - 1)?;
                 rest += mass * pmf.convolve(d, x, x - 1)?;
+                empty += mass * pmf.zero();
+                empty_mark += mass_mark * pmf.zero();
+                empty_seconds += mass_seconds * pmf.zero();
             }
             // g(x) = κ τ̄ max(x − Q̄, 0): zero at x = 1, where nothing is before.
             let removals = removal_rate * resting_seconds * (x - removal.own_lots).max(0) as f64;
-            let leave = stay + removals;
+            // The empty serving trades join the rows that leave the lot where it is.
+            let leave = stay - empty + removals;
             let fill = ((fill + removals * before.0) / leave).clamp(0.0, 1.0);
-            let mark = (idle_mark * fill + mark + removals * before.1) / leave;
-            let seconds = ((removals * resting_seconds * before.0 + idle_seconds * fill + row_seconds) / (1.0 + removals)
-                + seconds + removals * before.2) / leave;
+            let mark = ((idle_mark + empty_mark) * fill + mark + removals * before.1) / leave;
+            let seconds = ((removals * resting_seconds * before.0 + (idle_seconds + empty_seconds) * fill + row_seconds)
+                / (1.0 + removals) + seconds + removals * before.2) / leave;
             let rest = (rest + removals * before.3) / leave;
             if ![fill, mark, seconds, rest].iter().all(|value| value.is_finite()) {
                 return Err("Unknown: queue continuation is not finite".into());
@@ -860,7 +869,10 @@ fn queue_continuation(
                 complete = true;
                 break;
             }
-            if removal_rate > 0.0 && x >= position_limit {
+            // With removals the table ends where the published law has to
+            // reach, or where the solver budget does: a shorter table is
+            // incomplete past its last position, not a failed publication.
+            if removal_rate > 0.0 && (x >= position_limit || work.remaining() < per_position.saturating_mul(2)) {
                 complete = false;
                 break;
             }
@@ -885,11 +897,13 @@ fn queue_continuation(
     Ok(QueueContinuationLaw { sides: [ask, bid], duration_seconds, touch_change_probability: terminal })
 }
 
-/// The point probability mass of one aggregate trade's quantity S ≥ 1 in
-/// lots (#407 K2/K6): the mass behind `AggregateQuantityLaw::point_tail`,
-/// uniform within each bin and geometric past the tail start.
+/// The probability mass of the ordinary quantity S of one aggregate trade,
+/// in lots (#407 K2/K6): the mass behind `OrdinaryQuantityLaw::tail`,
+/// uniform within each bin and geometric past the tail start, and P(S = 0).
 #[derive(Debug, Clone)]
 pub(super) struct ServicePmf {
+    /// P(S = 0): the trade serves no ordinary queue.
+    zero: f64,
     /// (lower, upper, mass of each lot) of each bin.
     bins: Vec<(i64, i64, f64)>,
     /// (start, mass at start, ratio) of the geometric tail.
@@ -897,6 +911,23 @@ pub(super) struct ServicePmf {
 }
 
 impl ServicePmf {
+    /// The mass of an ordinary quantity law: uniform within each bin and
+    /// geometric from the tail start.
+    fn of(law: &super::model::OrdinaryQuantityLaw) -> Self {
+        Self {
+            zero: law.zero,
+            bins: law.bins.iter().filter(|bin| bin.2 > 0.0)
+                .map(|&(lower, upper, probability)| (lower, upper, probability / (upper - lower + 1) as f64)).collect(),
+            tail: (law.tail_probability > 0.0).then(|| (
+                law.tail_start, law.tail_probability * law.tail_success, 1.0 - law.tail_success,
+            )),
+        }
+    }
+
+    pub(super) fn zero(&self) -> f64 {
+        self.zero
+    }
+
     /// The ratio of the geometric tail; a `Series` convolved with this law
     /// carries its geometric running sums at this ratio.
     pub(super) fn ratio(&self) -> f64 {
@@ -1480,8 +1511,9 @@ pub(super) fn point_post_rejection(execution: &ExecutionLaw) -> Option<f64> {
 }
 
 /// The point queue tails of an order on one aggregate channel (#407 K2):
-/// T_k = P(S ≥ A_t + k), k = 1..=lots, with S the channel's point quantity
-/// law and A_t the queue ahead when the trade arrives `seconds` after the
+/// T_k = P(S ≥ A_t + k), k = 1..=lots, with S the ordinary quantity of the
+/// channel's trade (`OrdinaryQuantityLaw`, the same quantity the belief is
+/// served by) and A_t the queue ahead when the trade arrives `seconds` after the
 /// cut: every lot of the queue at the cut has left without a trade by then
 /// with probability 1 − e^{−κt}, κ the released rate for the order's side
 /// (`QueueRemovalLaw::ahead_rate`), and the trade then serves what is left
@@ -1499,8 +1531,9 @@ fn point_queue_tails(
         return None;
     }
     let atoms = ahead?.thinned(survival).atoms();
+    let ordinary = quantities.ordinary().ok()?;
     Some((1..=lots).map(|k| atoms.iter().filter(|atom| atom.1 > 0.0).map(|&(queue, weight)| {
-        weight * quantities.point_tail(queue.saturating_add(k as i64))
+        weight * ordinary.tail(queue.saturating_add(k as i64))
     }).sum::<f64>().clamp(0.0, 1.0)).collect())
 }
 
@@ -2403,7 +2436,8 @@ impl InventoryReviewKernel {
             excitation: p.excitation.clone(),
             cache: std::collections::HashMap::new(),
             boundaries: std::collections::HashMap::new(),
-            quantity_laws: p.channels.iter().map(|channel| AggregateQuantityLaw::new(&channel.marks))
+            quantity_laws: p.channels.iter().enumerate()
+                .map(|(index, channel)| AggregateQuantityLaw::new(&channel.marks, AggregateQuantityLaw::ordinary_of(input, index)))
                 .collect::<Result<Vec<_>>>()?,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
@@ -2425,6 +2459,8 @@ impl InventoryReviewKernel {
             && p.excitation == self.excitation
             && p.channels.iter().map(|channel| &channel.marks)
                 .eq(self.quantity_laws.iter().map(|law| &law.marks))
+            && self.quantity_laws.iter().enumerate()
+                .all(|(index, law)| law.ordinary.as_ref() == AggregateQuantityLaw::ordinary_of(input, index))
     }
     fn cache_integrals(
         &mut self, a: f64, b: f64, work: &mut dyn SolverWork,
@@ -3164,10 +3200,25 @@ struct AggregateQuantityLaw {
     marks: crate::joint::hawkes::MarkLaw,
     total_weight: Interval,
     geometric_survival: Interval,
+    /// The ordinary (non-RPI) quantity of the channel's trades: the point
+    /// law of the service a same-price queue receives. The marks above are
+    /// the total quantity q, which bounds it from above and serves only as
+    /// support. None for a channel without a released law.
+    ordinary: Option<super::model::OrdinaryQuantityLaw>,
 }
 
 impl AggregateQuantityLaw {
-    fn new(marks: &crate::joint::hawkes::MarkLaw) -> Result<Self> {
+    fn ordinary(&self) -> Result<&super::model::OrdinaryQuantityLaw> {
+        self.ordinary.as_ref().ok_or_else(|| "Unknown: no released law of the ordinary quantity of an aggregate trade".into())
+    }
+
+    /// The released ordinary quantity law of `channel` of the market law.
+    fn ordinary_of<'a>(input: &KernelInput<'a>, channel: usize) -> Option<&'a super::model::OrdinaryQuantityLaw> {
+        let aggressor = input.law.aggressor_of_channel(channel).ok()?;
+        input.execution.ordinary_quantity.as_ref().map(|laws| &laws[usize::from(aggressor > 0)])
+    }
+
+    fn new(marks: &crate::joint::hawkes::MarkLaw, ordinary: Option<&super::model::OrdinaryQuantityLaw>) -> Result<Self> {
         if marks.bins.iter().any(|bin| bin.offset != 0 && bin.probability > 0.0)
             || (marks.tail_offset != 0 && marks.tail_probability > 0.0)
         {
@@ -3180,7 +3231,7 @@ impl AggregateQuantityLaw {
         }
         let geometric_survival = Interval::point(1.0)
             .sub(Interval::point(marks.tail_success))?.probability()?;
-        Ok(Self { marks: marks.clone(), total_weight, geometric_survival })
+        Ok(Self { marks: marks.clone(), total_weight, geometric_survival, ordinary: ordinary.cloned() })
     }
 
     /// Enclose P(Q >= threshold) without rounding scalar libm results into
@@ -3214,52 +3265,6 @@ impl AggregateQuantityLaw {
             weight = weight.add(survival.scale(self.marks.tail_probability)?)?;
         }
         weight.div_positive(self.total_weight)?.probability()
-    }
-}
-
-impl AggregateQuantityLaw {
-    /// P(Q ≥ threshold) of the same fitted quantity law, evaluated as a
-    /// point: uniform mass within each bin and the geometric tail.
-    fn point_tail(&self, threshold: i64) -> f64 {
-        if threshold <= 1 {
-            return 1.0;
-        }
-        let mut weight = 0.0;
-        let mut total = self.marks.tail_probability;
-        for bin in &self.marks.bins {
-            total += bin.probability;
-            let first = threshold.max(bin.lower);
-            if first <= bin.upper {
-                let count = (i128::from(bin.upper) - i128::from(first) + 1) as f64;
-                let size = (i128::from(bin.upper) - i128::from(bin.lower) + 1) as f64;
-                weight += bin.probability * count / size;
-            }
-        }
-        if self.marks.tail_probability > 0.0 {
-            let exponent = threshold.saturating_sub(self.marks.tail_start).max(0);
-            weight += self.marks.tail_probability * (1.0 - self.marks.tail_success).powf(exponent as f64);
-        }
-        if total > 0.0 { (weight / total).clamp(0.0, 1.0) } else { 0.0 }
-    }
-
-    /// The probability mass behind `point_tail`: P(S ≥ t) = Σ_{k≥t} P(S = k)
-    /// for t ≥ 2, and S ≥ 1 (bins start at 1 or later, the tail past them).
-    fn point_pmf(&self) -> ServicePmf {
-        let total = self.marks.tail_probability + self.marks.bins.iter().map(|bin| bin.probability).sum::<f64>();
-        if !(total > 0.0) {
-            // `point_tail` is then 0 from 2 on: S = 1.
-            return ServicePmf { bins: vec![(1, 1, 1.0)], tail: None };
-        }
-        let bins = self.marks.bins.iter().filter(|bin| bin.probability > 0.0).map(|bin| {
-            let size = (i128::from(bin.upper) - i128::from(bin.lower) + 1) as f64;
-            (bin.lower, bin.upper, bin.probability / size / total)
-        }).collect();
-        let tail = (self.marks.tail_probability > 0.0).then(|| (
-            self.marks.tail_start,
-            self.marks.tail_probability * self.marks.tail_success / total,
-            1.0 - self.marks.tail_success,
-        ));
-        ServicePmf { bins, tail }
     }
 }
 
