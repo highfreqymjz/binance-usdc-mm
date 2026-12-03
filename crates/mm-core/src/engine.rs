@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 155;
+pub const STATE_VERSION: u32 = 156;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2988,7 +2988,27 @@ impl State {
             // from this review's point service law and the queue continuation
             // solved on it here (#407 K6/K7). Without one it values no resting
             // remainder and reports that as Unknown.
-            let queue_law = match reference_review.as_ref().map(|review| review.queue_service_law(&mut work)) {
+            // The continuation covers the queue positions an order at the
+            // touch can have: the displayed lots of the best level of each
+            // side, or of the next one (the touch after it recedes), and
+            // the largest own order behind them. Without a released removal
+            // law no remainder has a continuation (final design §12: a
+            // missing base law is reported, not replaced).
+            // The largest own order is the largest one the account can hold:
+            // the support and the exchange cap bound it only above the
+            // funded gross domain of this continuation.
+            let lot = self.config.contract.units().lot;
+            let own_lots = model.support.maximum_order_lots
+                .min(self.config.contract.limits.max_quantity / lot)
+                .min(i64::from(continuation.maximum_gross_lots));
+            let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
+                .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
+            let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
+            let queue_law = match reference_review.as_ref().map(|review| match model.execution.queue_removal.as_ref() {
+                _ if own_lots < 1 => Err("the continuation funds no own order".into()),
+                Some(removal) => review.queue_service_law(removal, own_lots, position_limits, &mut work),
+                None => Err("no released law of the queue ahead leaving without a trade".into()),
+            }) {
                 Some(Ok(law)) => Some(std::sync::Arc::new(law)),
                 Some(Err(reason)) if crate::control::inventory::solver_resource_exhausted(&reason) => return Err(reason),
                 Some(Err(reason)) => {
@@ -3622,10 +3642,32 @@ impl State {
                 resting: !unacknowledged,
                 command_pending: managed.order.pending != Pending::None,
                 reduce_only: managed.reduce_only,
+                // The exchange time at which this generation took effect:
+                // the accepted Post that created it or amendment that
+                // requested it, once its private order event has arrived.
+                effective_ms: self.order_generation_commands(id).find_map(|intent| {
+                    let creates = match &intent.command.action {
+                        Action::Post { key, .. } => key.id == id && key.generation == managed.generation,
+                        Action::Amend { key, new_generation, .. } => key.id == id && *new_generation == managed.generation,
+                        _ => false,
+                    };
+                    intent.receipt.as_ref().filter(|receipt| creates && receipt.outcome == ReceiptOutcome::Accepted)?.effective_ms
+                }),
+                pending_amend: self.pending_commands_for_order(id).find_map(|(_, intent)| match &intent.command.action {
+                    Action::Amend { key, new_generation, price, .. } if key.id == id && key.generation == managed.generation
+                        && matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared
+                            | CommandStatus::Attempted | CommandStatus::Unknown) =>
+                        price.checked_mul(units.tick).map(|price_atoms| (*new_generation, price_atoms)),
+                    _ => None,
+                }),
             });
         }
+        // The privately calibrated odds of the removal allocation; the
+        // uniform base allocation without a released law (final design §6).
+        let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
+            .map_or(1.0, |law| law.ahead_odds);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, now_ns)?;
+            .condition(facts, &self.book, units.tick, units.lot, now_ns, removal_odds)?;
         self.execution_inputs = Some(ExecutionInputs {
             orders: self.orders.clone(),
             book: self.book.clone(),
@@ -4528,9 +4570,13 @@ impl State {
                     }
                     match &command.action {
                         Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
+                            // A Cancel is also admitted as the protection of
+                            // an order whose queue has no law at this cut.
+                            let protective = matches!(command.action, Action::Cancel { .. })
+                                && record.decision.protective_cancel_matches(chosen);
                             if working_transition_cut.is_none()
                                 || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
-                                || !record.decision.economic_admission_matches(chosen)
+                                || !(record.decision.economic_admission_matches(chosen) || protective)
                             {
                                 return Err("economic command lacks a positive live advantage estimate".into());
                             }
@@ -6647,6 +6693,19 @@ impl State {
                                 .entry(frame.source.clone())
                                 .or_default()
                                 .observe(observation, frame.receive_ns)?;
+                            // The exchange time of a depth or trade frame
+                            // orders its facts for the queue beliefs (final
+                            // design §6); receive order across streams does not.
+                            match observation.stream {
+                                crate::input::PublicStream::DepthDelta => self.execution.depth_ms = observation.transaction_ms,
+                                crate::input::PublicStream::DepthSnapshot => {
+                                    self.execution.depth_ms = observation.transaction_ms;
+                                    self.execution.depth_rebased = true;
+                                }
+                                crate::input::PublicStream::AggregateTrade if !observation.historical =>
+                                    self.execution.print_ms = observation.transaction_ms,
+                                _ => {}
+                            }
                             continue;
                         }
                         Fact::AuthorityObservation(value) => {
@@ -6940,9 +6999,23 @@ impl State {
                     self.public_trade_bridge.record(self.sequence, trade);
                 }
                 self.last_public_trade = Some(trade.clone());
+                // Its ordinary (non-RPI) lots serve the same-price queue
+                // ahead of an own resting order, in the depth window its
+                // exchange time puts it in (final design §6). The total
+                // quantity is never taken for them.
+                {
+                    let units = *self.config.contract.units();
+                    let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
+                        .map_or(1.0, |law| law.ahead_odds);
+                    if trade.price % units.tick == 0 {
+                        self.execution.observe_trade(
+                            trade.side, trade.price / units.tick,
+                            trade.normal_quantity.map(|quantity| quantity / units.lot), removal_odds,
+                        )?;
+                    }
+                }
                 // The aggregate trade is an observed public event of the
-                // installed market law. The same trade may already be
-                // reflected in the public depth used for the queue range.
+                // installed market law.
                 if let (Some(model), Some(market)) = (self.model.clone(), self.market.as_mut())
                     && self.model_unavailable.is_none()
                 {
