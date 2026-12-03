@@ -30,7 +30,6 @@ pub struct ControlInputs<'a> {
     pub tick_atoms: i64,
     pub lot_atoms: i64,
     pub memory_h: Vec<Vec<f64>>,
-    pub memory_error_by_decay: Vec<f64>,
     pub features: Vec<f64>,
     pub orders: Vec<OrderBelief>,
     /// Every command identity that still owns an order, including waiting commands.
@@ -1109,12 +1108,15 @@ impl LiveScan<'_> {
     /// The exposure of an order of this life that is still live `elapsed`
     /// seconds after its command, as a mixture of the published in-flight
     /// windows (`QueueContinuationLaw::in_flight`).
-    fn flight(&self, life: Life, elapsed: f64) -> Result<std::rc::Rc<kernel::InFlight>> {
+    fn flight(&self, life: Life, elapsed: f64, work: &mut dyn SolverWork) -> Result<std::rc::Rc<kernel::InFlight>> {
         let key = (life as u8, elapsed.to_bits());
         if let Some(flight) = self.flights.borrow().get(&key) {
             return Ok(std::rc::Rc::clone(flight));
         }
         let knots = self.clock.in_flight_knots()?;
+        // One binary-searched node per knot (`CommandClock::standing`).
+        let search = (usize::BITS - self.clock.points().leading_zeros()) as usize + 1;
+        work.charge(knots.len().saturating_mul(search.saturating_mul(3)))?;
         let flight = std::rc::Rc::new(self.continuation.in_flight(
             &knots, &|seconds| self.clock.standing(life, 0.0, seconds).map(|node| node.live), elapsed,
         )?);
@@ -1233,7 +1235,7 @@ impl LiveScan<'_> {
         let mut previous_capital = self.capital_money(price, after.unsigned_abs())?;
         let mut accumulated = 0.0;
         if keep {
-            let cancel = self.flight(Life::Cancelling, 0.0)?;
+            let cancel = self.flight(Life::Cancelling, 0.0, work)?;
             for j in 1..=width {
                 // The lot over the atoms a of the queue, at x = a + j.
                 let mut lot = kernel::ContinuationLot::default();
@@ -1279,7 +1281,7 @@ impl LiveScan<'_> {
         } else {
             // The policy's Cancel sent now, or the order's own command in
             // flight since the cut.
-            let flight = if resting { self.flight(Life::Cancelling, 0.0)? } else { self.flight(present.life, row.elapsed_seconds)? };
+            let flight = if resting { self.flight(Life::Cancelling, 0.0, work)? } else { self.flight(present.life, row.elapsed_seconds, work)? };
             for j in 1..=width {
                 reach.push(0.0);
                 if reachable {
