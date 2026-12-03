@@ -993,6 +993,7 @@ impl InventoryPolicy {
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
         mut scan: impl FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)>,
+        mut legal: impl FnMut(i64, &ReferenceQuote, &mut dyn SolverWork) -> Result<bool>,
     ) -> Result<(Self, InventoryValues, OpportunityLaw)> {
         use super::kernel::ReferenceCycle;
         use super::smdp::{ReviewLaw, Solution};
@@ -1102,6 +1103,8 @@ impl InventoryPolicy {
             super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor)
         };
         let solve_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
+        reserve_solver_items::<Option<bool>>(work, count.saturating_mul(quotes.len()))?;
+        let mut legality: Vec<Option<bool>> = vec![None; count.saturating_mul(quotes.len())];
         let mut policy: Vec<Option<usize>> = vec![None; count];
         let mut solution = evaluate_policy(&policy)?;
         let (mut rounds, mut stopped) = (0usize, "no state improves");
@@ -1125,8 +1128,19 @@ impl InventoryPolicy {
                 work.charge(quotes.len() + 1)?;
                 let incumbent = totals(&law_of(at, policy[at])?, at);
                 let mut best = (policy[at], incumbent);
-                let candidates = std::iter::once((None, Some(waits[at].clone())))
-                    .chain(quotes.iter().enumerate().map(|(k, (cycle, _))| (Some(k), cycle_law(cycle, at))));
+                // Only the quotes legal at this inventory are its actions
+                // (final design §9: the legal domain, fills and command laws
+                // are checked per target state), each judged once.
+                let mut candidates = vec![(None, Some(waits[at].clone()))];
+                for (k, (cycle, quote)) in quotes.iter().enumerate() {
+                    let slot = at * quotes.len() + k;
+                    if legality[slot].is_none() {
+                        legality[slot] = Some(legal(self.states[at].lots, quote, work)?);
+                    }
+                    if legality[slot] == Some(true) {
+                        candidates.push((Some(k), cycle_law(cycle, at)));
+                    }
+                }
                 for (choice, law) in candidates {
                     let Some(law) = law else { continue };
                     let candidate = totals(&law, at);

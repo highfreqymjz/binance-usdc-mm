@@ -185,7 +185,16 @@ impl TerminalExitRow {
         }
         for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
             let probability = point(outcome.probability)?;
-            let mut value = outcome.valued_branch(self.inventory_lots, mark).ok()??;
+            // Under the point law the closing Mark is predicted by the
+            // committed Official Mark (no Mark drift, as for Funding): the
+            // branch's closing Mark range is the support of that prediction
+            // (it carries the authorized stress move for the protective
+            // bounds), never a value. A prediction outside it has no point.
+            if !outcome.closing_mark_money_per_lot.contains(mark.lower) {
+                return None;
+            }
+            let pointed = TerminalExitOutcome { closing_mark_money_per_lot: mark, ..outcome.clone() };
+            let mut value = pointed.valued_branch(self.inventory_lots, mark).ok()??;
             value.profit = Interval::point(point(value.profit)? - potential);
             for (sum, component) in total.iter_mut().zip([value.profit, value.maker_notional, value.running_risk]) {
                 *sum += probability * point(component)?;

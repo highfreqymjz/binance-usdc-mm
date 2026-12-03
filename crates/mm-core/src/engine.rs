@@ -2762,6 +2762,7 @@ impl State {
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
         let mut legal_quotes = Vec::with_capacity(64);
+        let mut funding_bases: std::collections::HashMap<i64, Option<FundedExposureBase>> = std::collections::HashMap::new();
         let (policy, values, opportunities) = policy.improve_reference_smdp(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
             |lots, selected, offset, work| {
@@ -2777,7 +2778,7 @@ impl State {
                         health, self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
                         &reference_posts[position].plan.commands[0].action,
                     )? {
-                        return Ok((Vec::new(), None));
+                        return Err("selected reference quote is not legal at its own inventory".into());
                     }
                     return reference_quotes(&inputs, model, &mut review, lots, &[reference_posts[position]], work)
                         .map(|quotes| (quotes, None));
@@ -2812,6 +2813,37 @@ impl State {
                 }
                 let choices = reference_quotes(&inputs, model, &mut review, lots, &legal_quotes, work)?;
                 Ok((choices, (end < reference_posts.len()).then_some(end)))
+            },
+            // Legal at `lots`: the lattice room a new Post needs, then the
+            // authoritative quote gate (funding, margin, obligations) at that
+            // inventory, the same gate the scan applies at zero inventory.
+            |lots, quote, work| {
+                work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
+                let key = Some((std::cmp::Reverse(quote.side), quote.price_ticks, quote.lots));
+                let Ok(position) = reference_posts.binary_search_by_key(&key, |candidate| post_key(candidate)) else {
+                    return Ok(false);
+                };
+                let room = if quote.side > 0 {
+                    i128::from(*lattice.end()) - i128::from(lots) - buy_obligations
+                } else {
+                    i128::from(lots) - i128::from(*lattice.start()) - sell_obligations
+                };
+                if i128::from(quote.lots) > room || !self.config.mandate.allows_side(quote.side.into()) {
+                    return Ok(false);
+                }
+                let base = match funding_bases.get(&lots) {
+                    Some(base) => base.clone(),
+                    None => {
+                        let base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
+                        funding_bases.insert(lots, base.clone());
+                        base
+                    }
+                };
+                self.check_inventory_reference_quote(
+                    now_ns, &lattice, lots, continuation.maximum_gross_lots,
+                    &account.obligations, account.reachable, *base_margin, *base_worst_price,
+                    health, base.as_ref(), &reference_posts[position].plan.commands[0].action,
+                )
             },
         )?;
         eprintln!("inventory reference: improvement done at {} ms, {} of {} states quote",

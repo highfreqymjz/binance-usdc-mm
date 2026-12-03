@@ -663,6 +663,7 @@ pub(crate) fn reference_quotes(
     let mut last_depth: Option<((i8, i64), Interval)> = None;
     let fee = super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
         .map_err(|reason| format!("Unknown: reference quotes lack a maker fee law: {reason}"))?;
+    let mut first_refusal: Option<String> = None;
     for &candidate in candidates {
         let CandidateKind::Post { side, price_ticks, lots: quote_lots } = candidate.kind else {
             return Err("a reference action is a new quote".into());
@@ -674,6 +675,7 @@ pub(crate) fn reference_quotes(
             _ => {
                 let price_atoms = price_ticks.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
                 let Some(depth) = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms) else {
+                    first_refusal.get_or_insert_with(|| "Unknown: the reference quote's price has no queue coverage".into());
                     continue;
                 };
                 let ahead = Interval::new(0.0, Interval::from_integer(i128::from(depth)).upper)?;
@@ -689,10 +691,16 @@ pub(crate) fn reference_quotes(
                 advantage: 0.0, cycle: Some(std::sync::Arc::new(cycle)),
             }),
             Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
-            Err(_) => {}
+            Err(reason) => {
+                first_refusal.get_or_insert(reason);
+            }
         }
     }
-    Ok(quotes)
+    // A single quote without a cycle says why.
+    match (candidates, first_refusal) {
+        ([_], Some(reason)) if quotes.is_empty() => Err(reason),
+        _ => Ok(quotes),
+    }
 }
 
 fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {

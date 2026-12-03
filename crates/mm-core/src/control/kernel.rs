@@ -659,7 +659,7 @@ fn queue_continuation(
             beyond.iter().map(|&value| Series::new(ratio, value)).collect()
         }).collect();
         let per_position = channels.iter().map(|&(channel, ..)| pmfs[channel].work()).sum::<usize>()
-            .saturating_mul(8 + 2 * nodes * (nodes + 1)).saturating_add(tables);
+            .saturating_mul(8 + 3 * nodes).saturating_add(tables.saturating_add(nodes * nodes));
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut values = vec![0.0; tables];
         let mut complete = true;
@@ -696,15 +696,26 @@ fn queue_continuation(
             values[FILL_SECONDS] = (idle_seconds * fill + seconds) / stay;
             values[REST_SECONDS] = rest / stay;
             values[RECEDE_MARK] = (idle_mark * share * (1.0 - fill) + recede_mark + receded) / stay;
+            // The convolutions of each window's tables at x, once per channel
+            // and window: every longer window reads the same ones.
+            let mut convolved = vec![vec![[0.0_f64; 3]; nodes + 1]; channels.len()];
+            for (at, (&(channel, ..), tables)) in channels.iter().zip(&series).enumerate() {
+                let (pmf, impact) = (&pmfs[channel], &impacts[channel]);
+                for node in 1..=nodes {
+                    if serve.iter().skip(node).all(|by_window| by_window[at].1[node].iter().all(|&mass| mass == 0.0)) {
+                        continue;
+                    }
+                    let (k, k_mark) = (&tables[WINDOWS + 2 * (node - 1)], &tables[WINDOWS + 2 * (node - 1) + 1]);
+                    convolved[at][node] = [pmf.convolve(k, x, x - 1)?, impact.convolve(k, x, x - 1)?, pmf.convolve(k_mark, x, x - 1)?];
+                }
+            }
             for g in 1..=nodes {
                 if closed[g] {
                     (values[WINDOWS + 2 * (g - 1)], values[WINDOWS + 2 * (g - 1) + 1]) = (0.0, 0.0);
                     continue;
                 }
                 let (mut within, mut within_mark) = (0.0, 0.0);
-                for (at, (&(channel, ..), tables)) in channels.iter().zip(&series).enumerate() {
-                    let pmf = &pmfs[channel];
-                    let impact = &impacts[channel];
+                for at in 0..channels.len() {
                     let (direct, by_node) = &serve[g][at];
                     within += direct[0] * tails[at][0];
                     within_mark += direct[0] * tails[at][1] + direct[1] * tails[at][0];
@@ -712,11 +723,9 @@ fn queue_continuation(
                         if masses.iter().all(|&mass| mass == 0.0) {
                             continue;
                         }
-                        let (k, k_mark) = (&tables[WINDOWS + 2 * (node - 1)], &tables[WINDOWS + 2 * (node - 1) + 1]);
-                        let passed = pmf.convolve(k, x, x - 1)?;
+                        let [passed, impacted, carried_mark] = convolved[at][node];
                         within += masses[0] * passed;
-                        within_mark += masses[0] * impact.convolve(k, x, x - 1)? + masses[1] * passed
-                            + masses[0] * pmf.convolve(k_mark, x, x - 1)?;
+                        within_mark += masses[0] * (impacted + carried_mark) + masses[1] * passed;
                     }
                 }
                 for node in 1..g {
@@ -783,7 +792,8 @@ fn queue_continuation(
                 let waits_for = match table {
                     REST_SECONDS | RECEDE_MARK => return false,
                     FILL_SECONDS => f64::EPSILON * time_scale,
-                    table if table == FILL || (table - WINDOWS) % 2 == 0 => f64::EPSILON * tables[table].total(),
+                    FILL => f64::EPSILON * tables[FILL].total(),
+                    table if table >= WINDOWS && (table - WINDOWS) % 2 == 0 => f64::EPSILON * tables[table].total(),
                     _ => f64::EPSILON * mark_scale,
                 };
                 waits_for > 0.0 && !(tables[table].resolution() * amplification < waits_for)
