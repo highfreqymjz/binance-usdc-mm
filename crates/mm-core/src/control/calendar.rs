@@ -101,10 +101,9 @@ pub(crate) struct CalendarOutput {
 ///   |Δprofit| + Δprice_moves + Δrecede_moves, the price part of profit
 ///   moving by at most those), ν_r Δrequests, ν_c Δcapital_seconds and
 ///   max|h| Σ_k Δholding_k;
-/// - `terminal`: the change of the terminal flight's own reward,
-///   |edge|·Δterminal_filled + Δterminal_price_moves bounded the same way,
-///   plus its requests, margin and holding per running order times the
-///   running mass that moves.
+/// - `terminal`: the change of the terminal flight's own reward, the
+///   running mass that moves times the per-order bound of a flight
+///   (its fills' money, one Cancel, its margin and its holding).
 struct CellBound {
     ended: f64,
     running: f64,
@@ -122,20 +121,16 @@ fn cell_bound(low: &CycleTruncation, high: &CycleTruncation, request_weight: f64
         + capital_weight.abs() * (high.capital_seconds - low.capital_seconds).max(0.0)
         + holding * high.holding.iter().zip(&low.holding).map(|(high, low)| (high - low).max(0.0)).sum::<f64>();
     let running = ended + filled;
-    // The flight's own reward per running order, at the larger of the two
-    // nodes (each node's totals over its running mass).
-    let per_order = |node: &CycleTruncation| {
-        let mass = sum(&node.running);
-        if mass > 0.0 {
-            (node.terminal_profit.abs() + node.terminal_price_moves + request_weight.abs() * node.terminal_requests
-                + capital_weight.abs() * node.terminal_capital_seconds + holding * sum(&node.terminal_holding)) / mass
-        } else {
-            0.0
-        }
-    };
-    let terminal_moves = (high.terminal_price_moves - low.terminal_price_moves).abs();
-    let terminal = (high.terminal_profit - low.terminal_profit).abs() + 2.0 * terminal_moves
-        + running * per_order(low).max(per_order(high));
+    // The terminal flight of an order still running at any time of the cell
+    // earns at most `terminal_order_money` from its fills, pays at most one
+    // Cancel, `terminal_order_capital_seconds` of margin and
+    // `terminal_order_seconds` of holding (`kernel::CycleTruncation`, each an
+    // upper bound from that order's state over the whole cell). Only the
+    // running mass that moves inside the cell changes which flights there
+    // are and from which state (#660 review B3).
+    let per_order = low.terminal_order_money + request_weight.abs() + capital_weight.abs() * low.terminal_order_capital_seconds
+        + holding * low.terminal_order_seconds;
+    let terminal = running * per_order;
     CellBound { ended, running, reward, terminal }
 }
 
@@ -596,6 +591,9 @@ fn quote_value(
             terminal: vec![0.0; width], terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
             terminal_holding: vec![0.0; width], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, error: Default::default(),
+            // The flight's per-order bounds hold at every node alike.
+            terminal_order_money: first.terminal_order_money, terminal_order_seconds: first.terminal_order_seconds,
+            terminal_order_capital_seconds: first.terminal_order_capital_seconds,
         };
         let bound = cell_bound(&start, first, inputs.request_weight, inputs.capital_weight, holding_bound);
         value += inputs.terminal[at];
