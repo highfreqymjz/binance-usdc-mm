@@ -522,6 +522,34 @@ impl PostRow {
 
 /// Executable Post prices with depth coverage, in tick order per side.
 /// Coverage is indexed by side > 0 and is returned only after a complete scan.
+/// The largest Post a side can carry at this cut: its capacity, the
+/// support's largest order and the venue's quantity cap. None without post
+/// only, without a request left, or without capacity on the side.
+pub(crate) fn post_side_max_lots(inputs: &ControlInputs<'_>, model: &Model, side: i8) -> Option<i64> {
+    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
+        return None;
+    }
+    let capacity = if side > 0 { inputs.bid_lots } else { inputs.ask_lots }?;
+    Some(capacity.min(model.support.maximum_order_lots).min(inputs.contract.limits.max_quantity / inputs.lot_atoms))
+}
+
+/// The terms of a Post at one price at this cut, pure in the inputs:
+/// (the venue minimum at the price, the side's largest Post
+/// `post_side_max_lots`, whether the price is generated: passive, inside
+/// the covered book, with displayed depth there, and the minimum within the
+/// largest). None without a Post on the side. The one test of every Post
+/// generator (`post_rows`, `post_generated`).
+pub(crate) fn post_price_terms(inputs: &ControlInputs<'_>, model: &Model, side: i8, price: i64) -> Result<Option<(i64, i64, bool)>> {
+    let Some(max_lots) = post_side_max_lots(inputs, model, side) else { return Ok(None) };
+    let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
+    let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
+    let passive = passive_price_ticks(inputs, side);
+    let generated = minimum <= max_lots && passive.contains(&price)
+        && covered_price_ticks(inputs, side, &passive).is_some_and(|covered| covered.contains(&price))
+        && super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_some();
+    Ok(Some((minimum, max_lots, generated)))
+}
+
 fn post_rows(
     inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2],
     work: &mut dyn SolverWork,
@@ -532,13 +560,11 @@ fn post_rows(
     if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
         return Ok((rows, complete_by_side));
     }
-    for (side, capacity) in [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)] {
+    for side in [1i8, -1i8] {
         let index = usize::from(side > 0);
         if occupied[index] { continue; }
-        let Some(max_lots) = capacity else { continue; };
+        let Some(max_lots) = post_side_max_lots(inputs, model, side) else { continue; };
         let complete = &mut complete_by_side[index];
-        let max_lots = max_lots.min(model.support.maximum_order_lots)
-            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
         let passive = passive_price_ticks(inputs, side);
         if passive.is_empty() {
             continue;
@@ -568,10 +594,12 @@ fn post_rows(
         for price in covered {
             work.charge(1)?;
             let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
-            let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
+            let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else { continue };
             if max_lots < minimum { continue; }
             let mut row = PostRow { side, price, price_atoms, minimum, max_lots, certified: false };
-            if super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_none() {
+            if !generated {
+                // In the covered range, minimum within the largest: only
+                // the displayed depth is missing.
                 *complete &= !row.legal(inputs, max_lots)?;
                 continue;
             }
@@ -594,24 +622,13 @@ fn post_rows(
 /// price range, displayed depth coverage at the price, the venue minimum
 /// and the side's largest order, the contract's price and quantity limits).
 pub(crate) fn post_generated(inputs: &ControlInputs<'_>, model: &Model, side: i8, price: i64, lots: i64) -> Result<bool> {
-    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
+    let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else { return Ok(false) };
+    if !generated || lots < minimum || lots > max_lots {
         return Ok(false);
     }
-    let Some(max_lots) = (if side > 0 { inputs.bid_lots } else { inputs.ask_lots }) else { return Ok(false) };
-    let max_lots = max_lots.min(model.support.maximum_order_lots)
-        .min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
-    let passive = passive_price_ticks(inputs, side);
-    if !passive.contains(&price) || !covered_price_ticks(inputs, side, &passive).is_some_and(|covered| covered.contains(&price)) {
-        return Ok(false);
-    }
+    let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
     let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
-    if super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_none() {
-        return Ok(false);
-    }
-    let row = PostRow {
-        side, price, price_atoms, minimum: inputs.contract.minimum_post_lots(price_atoms)?, max_lots, certified: false,
-    };
-    Ok(row.minimum <= lots && lots <= row.max_lots && row.legal(inputs, lots)?)
+    Ok(inputs.contract.limits.check(price_atoms, atoms, false).is_ok())
 }
 
 /// The size of the quote surface, counted without visiting it, for the
@@ -621,13 +638,9 @@ pub(crate) fn post_generated(inputs: &ControlInputs<'_>, model: &Model, side: i8
 /// of them, per price the smallest and largest size and the powers of two
 /// between, at most ⌊log₂ max⌋ + 3).
 pub(crate) fn quote_surface_size(inputs: &ControlInputs<'_>, model: &Model) -> (f64, f64) {
-    if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
-        return (0.0, 0.0);
-    }
-    [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)].into_iter().map(|(side, capacity)| {
-        let Some(max_lots) = capacity else { return (0.0, 0.0) };
-        let max_lots = max_lots.min(model.support.maximum_order_lots)
-            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms).max(0);
+    [1i8, -1i8].into_iter().map(|side| {
+        let Some(max_lots) = post_side_max_lots(inputs, model, side) else { return (0.0, 0.0) };
+        let max_lots = max_lots.max(0);
         let passive = passive_price_ticks(inputs, side);
         let prices = covered_price_ticks(inputs, side, &passive)
             .map_or(0, |covered| covered.end().saturating_sub(*covered.start()).saturating_add(1).max(0)) as f64;
@@ -1703,6 +1716,26 @@ enum LiveCommand {
 /// its proven upper bound, and prices past the deadline are recorded as
 /// uncovered.
 #[allow(clippy::too_many_arguments)]
+/// Whether the published values reach every read of V a live decision at
+/// `remaining` seconds left can make: its review, at most `review_seconds`,
+/// then the queue law's reads after it (`QueueServiceLaw::after_review_seconds`).
+/// The publication covers them through its validity
+/// (`InventoryPolicy::finite_horizon_values`); past it, at the end of that
+/// validity, the decision is Unknown before any candidate is generated.
+fn published_values_reach(
+    values: &super::inventory::InventoryValues, queue_law: Option<&kernel::QueueServiceLaw>, remaining: f64,
+    review_seconds: f64,
+) -> Result<()> {
+    let after = queue_law.and_then(kernel::QueueServiceLaw::after_review_seconds).unwrap_or(0.0);
+    let low = (remaining - review_seconds - after).max(0.0);
+    if !values.covers_times(low, remaining) {
+        return Err(format!(
+            "Unknown: the published values reach [{:.3}, …] s left, the live reads need [{low:.3}, {remaining:.3}]: the publication's validity is ending",
+            values.first_node()));
+    }
+    Ok(())
+}
+
 fn score_live_candidates(
     inputs: &ControlInputs<'_>,
     model: &Model,
@@ -1728,6 +1761,7 @@ fn score_live_candidates(
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
+    published_values_reach(values, queue_law, remaining, control.review_seconds)?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         law: &model.market,

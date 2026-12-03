@@ -2963,12 +2963,20 @@ impl QueueContinuation {
 
 impl QueueServiceLaw {
     /// The live decision's reads of V below its clock under this law: its
-    /// review's longest row, then a remainder's mean fill time
+    /// review, at most `review_seconds` long (the authorized review every
+    /// live decision is cut to, and at least this review's longest row),
+    /// then a remainder's mean fill time
     /// (`QueueContinuationLaw::fill_seconds`) or a command's flight. None
     /// before the continuation is solved.
-    pub fn read_window_seconds(&self) -> Option<f64> {
-        let longest = self.events.iter().map(|row| row.support_upper_seconds).fold(0.0, f64::max);
-        self.continuation.state().0.map(|solved| longest + solved.fill_seconds.max(self.in_flight_seconds))
+    pub fn read_window_seconds(&self, review_seconds: f64) -> Option<f64> {
+        let longest = self.events.iter().map(|row| row.support_upper_seconds).fold(review_seconds, f64::max);
+        self.after_review_seconds().map(|after| longest + after)
+    }
+
+    /// The reads of V after the review: a remainder's longest mean fill
+    /// time or a command's flight. None before the continuation is solved.
+    pub fn after_review_seconds(&self) -> Option<f64> {
+        self.continuation.state().0.map(|solved| solved.fill_seconds.max(self.in_flight_seconds))
     }
 
     /// Whether the continuation held with the law ended where its time or

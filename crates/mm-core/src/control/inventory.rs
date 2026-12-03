@@ -460,6 +460,16 @@ impl InventoryValues {
         &self.lots
     }
 
+    /// The least remaining time the published nodes reach.
+    pub fn first_node(&self) -> f64 {
+        self.nodes.first().copied().unwrap_or(f64::NAN)
+    }
+
+    /// Whether the published nodes reach every remaining time in [low, high].
+    pub fn covers_times(&self, low: f64, high: f64) -> bool {
+        self.nodes.first().is_some_and(|&first| first <= low) && self.nodes.last().is_some_and(|&last| high <= last)
+    }
+
     /// Whether these values serve a clock with `remaining_seconds` left.
     pub fn serves(&self, remaining_seconds: f64) -> bool {
         remaining_seconds >= self.clock_floor && self.nodes.last().is_some_and(|&last| remaining_seconds <= last)

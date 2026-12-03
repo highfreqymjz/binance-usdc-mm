@@ -3174,7 +3174,7 @@ impl State {
                 )
             };
         let horizon = continuation.maximum_remaining_seconds;
-        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds()).unwrap_or(0.0);
+        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds(review_seconds)).unwrap_or(review_seconds);
         // The evaluation of the source policy, kept whatever improvement does.
         // When improvement is asked, an evaluation without a result does not
         // stop it: improvement then starts from the source policy itself (and
