@@ -297,6 +297,12 @@ impl DesiredState {
 pub enum EconomicQualification {
     NotApplicable,
     PositiveEstimatedAdvantage,
+    /// Historical, read only: decisions journaled on 2026-12-03 between
+    /// PR #609 and PR #619 carry it (a side quoted without a positive
+    /// advantage, a departure from K7 since withdrawn). Kept so the
+    /// authoritative WAL and checkpoints of that night still replay; no
+    /// code produces it and `economic_admission_matches` never admits it.
+    QuotePresence,
     PositiveReferenceApproximation,
     PositiveMarginalAdvantage,
     PositiveLocalImprovement,
