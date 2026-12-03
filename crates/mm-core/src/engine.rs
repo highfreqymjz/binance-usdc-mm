@@ -2463,7 +2463,7 @@ impl State {
                         remaining_seconds: (end - settlement.latest_ns) as f64 / 1e9,
                         cash_by_state,
                         point_cash_per_long_lot: self.official_mark_point_money_per_lot()?
-                            .and_then(|mark| crate::control::reward::funding_cash_point(settlement.rate, mark)),
+                            .and_then(|mark| crate::control::reward::funding_cash_point(settlement.point_rate, mark)),
                     });
                 }
                 funding
