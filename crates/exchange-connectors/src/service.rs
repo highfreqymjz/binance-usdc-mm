@@ -26,13 +26,20 @@ fn persist_response(
     response: &Response,
     maximum: usize,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let raw = serde_json::to_string(response).map_err(|e| e.to_string())?;
     if raw.len() > maximum {
         return Err("service response outside bounded evidence contract".into());
     }
+    let bytes = raw.len();
+    let encoded_ms = started.elapsed().as_millis();
     // Status, headers and partial bytes are evidence too. A JSON envelope
     // retains arbitrary body bytes without requiring a complete UTF-8 body.
     engine.apply(Event::ServiceResponse { id, raw })?;
+    if started.elapsed().as_millis() >= 100 {
+        eprintln!("service response {kind:?}: {bytes} bytes, encoded at {encoded_ms} ms, journaled at {} ms",
+            started.elapsed().as_millis());
+    }
     // A read's response is group-committed (`Engine::deferrable`): every
     // later send's durable attempt and every reconciliation commits it
     // first. Synced here it held the event thread 70–150 ms per read on

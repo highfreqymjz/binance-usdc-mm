@@ -908,8 +908,11 @@ impl Recovery {
                 if self.read_rules {
                     let r = answered(&self.proof, at)?;
                     let now = io.now_ns()?.max(engine.state().clock_ns);
+                    let rules_started = std::time::Instant::now();
+                    let mut rules_parsed_ms = 0u128;
                     let validated: Result<()> = (|| {
                         let limits = crate::binance_request_load::parse_limits(&r.body)?;
+                        rules_parsed_ms = rules_started.elapsed().as_millis();
                         crate::binance_request_load::validate_budget(
                             &limits,
                             &engine.state().requests,
@@ -946,6 +949,12 @@ impl Recovery {
                         )?;
                         Ok(())
                     })();
+                    // The whole-market rules reply is handled on the event
+                    // thread (Tokyo: this step took 1.2–1.5 s); say where.
+                    if rules_started.elapsed().as_millis() >= 100 {
+                        eprintln!("exchangeInfo step: {} bytes, limits parsed at {} ms, applied at {} ms",
+                            r.body.len(), rules_parsed_ms, rules_started.elapsed().as_millis());
+                    }
                     if let Err(reason) = validated {
                         engine.apply(Event::AuthorityUnavailable {
                             endpoint: "/fapi/v1/exchangeInfo".into(),
