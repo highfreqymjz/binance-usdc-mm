@@ -1080,7 +1080,7 @@ impl LiveScan<'_> {
         if let Some(&money) = self.capital.borrow().get(&(price, gross)) {
             return Ok(money);
         }
-        let money = kernel::point_capital_money(self.contract, self.touch.mark_ticks, price, gross)?;
+        let money = kernel::point_capital_money(self.contract, self.touch.margin_mark_atoms, price, gross)?;
         self.capital.borrow_mut().insert((price, gross), money);
         Ok(money)
     }
@@ -1164,7 +1164,7 @@ impl LiveScan<'_> {
             }
         }
         let later = (self.remaining - row.elapsed_seconds - self.queue_seconds).max(0.0);
-        let edge = s * u * (self.touch.mark_ticks as f64 + row.mark_change_ticks - price as f64)
+        let edge = s * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - price as f64)
             - self.maker_fee_rate * u * price as f64;
         let base = self.capital_money(price, after.unsigned_abs())?;
         let request = present.life.after() == Life::Resting;
@@ -1231,7 +1231,7 @@ impl LiveScan<'_> {
         let side = i64::from(filled.order.side);
         let tails = self.tails(channel, filled.order.queue, filled.lots, work)?;
         let u = self.money_per_lot_tick;
-        let edge = f64::from(filled.order.side) * u * (self.touch.mark_ticks as f64 + row.mark_change_ticks - filled.order.price as f64)
+        let edge = f64::from(filled.order.side) * u * (self.touch.mark_point_ticks() + row.mark_change_ticks - filled.order.price as f64)
             - self.maker_fee_rate * u * filled.order.price as f64;
         work.charge(filled.lots.unsigned_abs() as usize + 1)?;
         let mut value = 0.0;
@@ -1268,7 +1268,7 @@ impl LiveScan<'_> {
         let maximum = *lots.last().ok_or("live action has no target quantity")?;
         let concurrent = action.concurrent.map(|(order, lots)| Present { slot: CONCURRENT, order, lots, width: lots, life: Life::Resting });
         let alternate = action.alternate.map(|(order, lots)| Present { slot: ALTERNATE, order, lots, width: lots, life: Life::AmendInFlight });
-        let price = action.prices().fold(self.touch.mark_ticks, i64::max);
+        let price = action.prices().fold(self.touch.mark_floor_ticks, i64::max);
         let fixed = self.inventory.unsigned_abs()
             + concurrent.map_or(0, |order| order.lots.unsigned_abs());
         let alternate_lots = alternate.map_or(0, |order| order.lots.unsigned_abs());
@@ -1406,7 +1406,7 @@ fn score_live_candidates(
     let remaining_ns = continuation.operating_end_ns.checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
-    let mark_atoms = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("live mark overflow")?;
+    let mark_atoms = inputs.touch.margin_mark_atoms;
     let money_scale = 10_f64.powi(i32::from(inputs.contract.money_decimals));
     let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
         .map_err(|_| "live waiting exposure overflow")?;

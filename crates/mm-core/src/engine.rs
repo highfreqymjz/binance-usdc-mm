@@ -2681,7 +2681,7 @@ impl State {
             reserve_solver_items::<InventoryState>(&mut work, count)?;
             let (health, base_margin, base_worst_price) = account.funded_account.as_ref()
                 .ok_or("Unknown: frozen reference requires reconciled account margin")?;
-            let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
+            let mark = inputs.touch.margin_mark_atoms;
             let mut rows = Vec::with_capacity(count);
             let mut review = None;
             for ((lots, action), terminal) in frozen_policy.actions().zip(&settlement.terminal) {
@@ -2791,7 +2791,7 @@ impl State {
         let mut capital_by_inventory = Vec::with_capacity(count);
         let mut reference_review = None;
         let mut legal_quotes = Vec::with_capacity(64);
-        let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
+        let mark = inputs.touch.margin_mark_atoms;
         let minimum_possible_quote = if contract.limits.max_price > 0 {
             contract.minimum_post_lots(contract.limits.max_price)?
         } else {
@@ -3587,7 +3587,7 @@ impl State {
         if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
             return Err("OutOfDomain: spread outside the model support".into());
         }
-        if touch.mark_ticks < support.minimum_mark_ticks || touch.mark_ticks > support.maximum_mark_ticks {
+        if touch.mark_floor_ticks < support.minimum_mark_ticks || touch.mark_floor_ticks > support.maximum_mark_ticks {
             return Err("OutOfDomain: mark outside the model support".into());
         }
         Ok(())
@@ -3620,7 +3620,7 @@ impl State {
             .as_ref()
             .ok_or("official mark evidence missing")?;
         let own = self.own_displayed_bounds()?;
-        Touch::of_book(&self.book, own, mark.price_atoms, units.tick, units.lot)
+        Touch::of_book(&self.book, own, mark, units.tick, units.lot)
     }
     /// Everything the controller reads at `now_ns`, from committed facts.
     pub fn control_inputs(&self, now_ns: u64) -> Result<ControlInputs<'_>> {
@@ -3681,8 +3681,8 @@ impl State {
         let support = &model.support;
         if spread < support.minimum_spread_ticks
             || spread > support.maximum_spread_ticks
-            || touch.mark_ticks < support.minimum_mark_ticks
-            || touch.mark_ticks > support.maximum_mark_ticks
+            || touch.mark_floor_ticks < support.minimum_mark_ticks
+            || touch.mark_floor_ticks > support.maximum_mark_ticks
         {
             return Err("market outside the model support".into());
         }
@@ -3705,7 +3705,7 @@ impl State {
         let maker_fee_rate = fee.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
-        let mark_price = touch.mark_ticks.checked_mul(units.tick).ok_or("control mark price overflow")?;
+        let mark_price = touch.margin_mark_atoms;
         let margin_lots = self.margin_headroom_lots(account.margin(), mark_price)?;
         let legal = |side: i8| -> Result<Option<i64>> {
             if !self.config.mandate.allows_side(i64::from(side)) {
@@ -4175,18 +4175,17 @@ impl State {
         let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
             .ok_or("Official Mark money scale overflow")?;
         let mut minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
-        // Market support uses floored ticks. Valuation uses all Official
-        // Mark price atoms in those ticks, including the last partial tick.
-        let mut maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick) - 1;
+        // Market support uses floored ticks. Valuation uses every exact
+        // Official Mark in those ticks: the closure of the last tick.
+        let mut maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick);
         let stress = self.config.mandate.operating.as_ref().and_then(|scope| scope.operating_stress);
         if let Some(stress) = stress {
-            let mark = i128::from(self.official_mark.as_ref()
-                .ok_or("Unknown: valuation needs a current Official Mark")?.price_atoms);
-            let mark_ticks = mark.div_euclid(i128::from(units.tick));
+            let mark_ticks = i128::from(self.official_mark.as_ref()
+                .ok_or("Unknown: valuation needs a current Official Mark")?.floor_ticks(units.tick)?);
             let low_ticks = mark_ticks - crate::contracts::ratio_ceil(mark_ticks, i128::from(stress.price_move_bps), 10_000)?;
             let high_ticks = mark_ticks + 1 + crate::contracts::ratio_ceil(mark_ticks + 1, i128::from(stress.price_move_bps), 10_000)?;
             minimum_mark = minimum_mark.max(low_ticks * i128::from(units.tick));
-            maximum_mark = maximum_mark.min(high_ticks * i128::from(units.tick) - 1);
+            maximum_mark = maximum_mark.min(high_ticks * i128::from(units.tick));
             if minimum_mark > maximum_mark {
                 return Err("Unknown: current Official Mark lies outside the model market support".into());
             }
@@ -4206,9 +4205,8 @@ impl State {
         let Some(stress) = self.config.mandate.operating.as_ref().and_then(|scope| scope.operating_stress) else {
             return Ok(support);
         };
-        let tick = i128::from(self.config.contract.units().tick);
         let mark_ticks = i128::from(self.official_mark.as_ref()
-            .ok_or("Unknown: valuation needs a current Official Mark")?.price_atoms).div_euclid(tick);
+            .ok_or("Unknown: valuation needs a current Official Mark")?.floor_ticks(self.config.contract.units().tick)?);
         let low = mark_ticks - crate::contracts::ratio_ceil(mark_ticks, i128::from(stress.price_move_bps), 10_000)?;
         let high = mark_ticks + 1 + crate::contracts::ratio_ceil(mark_ticks + 1, i128::from(stress.price_move_bps), 10_000)?;
         let domain = Interval::from_integer(low).hull(Interval::from_integer(high));
@@ -4227,9 +4225,12 @@ impl State {
         let units = contract.units();
         let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
             .ok_or("Official Mark money scale overflow")?;
-        let mark = i128::from(self.official_mark.as_ref()
-            .ok_or("Unknown: valuation needs a current Official Mark")?.price_atoms);
-        let current = Interval::from_integer(mark).mul(Interval::from_integer(contract.notional(1, units.lot)?)
+        // The exact Official Mark in price atoms.
+        let exact = self.official_mark.as_ref()
+            .ok_or("Unknown: valuation needs a current Official Mark")?.exact_atoms()?;
+        let mark = Interval::from_integer(exact).div_positive(Interval::from_integer(
+            10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE))))?;
+        let current = mark.mul(Interval::from_integer(contract.notional(1, units.lot)?)
             .div_positive(Interval::from_integer(money_scale))?)?;
         if current.lower < priced.lower || current.upper > priced.upper {
             return Err("Unknown: the current Official Mark left the priced valuation domain".into());
@@ -5179,7 +5180,7 @@ impl State {
                 &self.book.coverage, &self.book.invalid),
             (self.last_ticker.as_ref().map(ticker), self.last_reference_ticker.as_ref().map(ticker),
                 &self.last_public_trade),
-            (self.official_mark.as_ref().map(|mark| mark.price_atoms),
+            (self.official_mark.as_ref().map(|mark| (mark.price_atoms, mark.residual)),
                 self.reference_price.as_ref().map(|mark| mark.price_atoms),
                 self.funding_forecast.as_ref().map(|funding| {
                     (funding.next_funding_ms, funding.rate_atoms, funding.rate_scale)
@@ -6698,7 +6699,7 @@ impl State {
                 );
             }
             Event::ReferencePrice(price) => {
-                if price.price_atoms <= 0
+                if !price.valid()
                     || self
                         .reference_price
                         .as_ref()
@@ -6780,7 +6781,7 @@ impl State {
                 self.funding_forecast = Some(value.clone());
             }
             Event::OfficialMark(mark) => {
-                if mark.price_atoms <= 0
+                if !mark.valid()
                     || self
                         .official_mark
                         .as_ref()
@@ -7269,6 +7270,8 @@ impl State {
                     self.official_mark = Some(crate::facts::OfficialMark {
                         price_atoms: h.mark_price,
                         receive_ns: h.observed_ns,
+                        // Account health carries the mark in price atoms.
+                        residual: None,
                     });
                 }
                 self.health = Some(h.clone());

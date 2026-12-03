@@ -26,17 +26,6 @@ impl From<&str> for Reject {
 fn frame<T>(result: Result<T>) -> std::result::Result<T, Reject> {
     result.map_err(Reject::Frame)
 }
-/// Mark and index prices are published with more digits than the price grid.
-/// Round half-up to the nearest price atom; they are never order prices.
-fn nearest_price(price: crate::protocol::market::Exact, scale: u8) -> Result<i64> {
-    let wide = price.scaled(18)?;
-    let unit = 10i128.pow(u32::from(18 - scale.min(18)));
-    if wide <= 0 {
-        return Err("non-positive reference price".into());
-    }
-    let atoms = wide.checked_add(unit / 2).ok_or("reference overflow")? / unit;
-    i64::try_from(atoms).map_err(|_| "reference overflow".into())
-}
 /// Keep the wire bytes and the parsed JSON together so exchange identity,
 /// depth normalization and historical backfill all read the same payload.
 pub(crate) struct PublicPacket<'a> {
@@ -470,15 +459,19 @@ impl MarketAdapter {
             if mark.symbol != self.identity.instrument {
                 return Err("foreign Binance mark price".into());
             }
-            let scale = self.book.units.price_decimals;
+            // Mark and index prices are published with more digits than the
+            // price grid; they are never order prices. The Mark keeps the
+            // venue's digits for valuation. The index is read only for its
+            // presence and freshness, so it keeps the atom alone.
+            let decimals = self.book.units.price_decimals;
+            let venue = |price: crate::protocol::market::Exact| {
+                mm_core::facts::OfficialMark::from_venue(price.atoms, price.scale, decimals, receive_ns)
+            };
             return Ok(vec![
-                Fact::OfficialMark(mm_core::facts::OfficialMark {
-                    price_atoms: frame(nearest_price(mark.price, scale))?,
-                    receive_ns,
-                }),
+                Fact::OfficialMark(frame(venue(mark.price))?),
                 Fact::ReferencePrice(mm_core::facts::OfficialMark {
-                    price_atoms: frame(nearest_price(mark.index, scale))?,
-                    receive_ns,
+                    residual: None,
+                    ..frame(venue(mark.index))?
                 }),
                 Fact::FundingForecast(mm_core::facts::FundingForecast {
                     rate_atoms: mark.funding_rate.atoms,

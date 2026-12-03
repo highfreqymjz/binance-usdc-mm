@@ -222,27 +222,43 @@ pub struct Touch {
     pub next_gap_ticks: [i64; 2],
     /// Displayed lots at that next level, excluding own.
     pub next_depth_lots: [i64; 2],
-    pub mark_ticks: i64,
+    /// The Official Mark in ticks at the venue's own precision: an
+    /// enclosure of the exact decimal, the M of every M − p valuation edge.
+    pub mark_ticks: super::interval::Interval,
+    /// The Official Mark rounded down to a tick: the model's market-support
+    /// coordinate (`OfficialMark::floor_ticks`).
+    pub mark_floor_ticks: i64,
+    /// The Official Mark rounded up to a price atom: the integer price
+    /// margin is bounded at (`OfficialMark::margin_atoms`).
+    pub margin_mark_atoms: i64,
 }
 impl Touch {
     pub fn spread_ticks(&self) -> i64 {
         self.ask_ticks - self.bid_ticks
     }
+    /// The point Official Mark in ticks: the midpoint of its enclosure.
+    pub fn mark_point_ticks(&self) -> f64 {
+        self.mark_ticks.midpoint()
+    }
     /// The touch of a canonical book with own displayed quantity removed.
     pub fn of_book(
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
-        mark_atoms: i64,
+        mark: &crate::facts::OfficialMark,
         tick: i64,
         lot: i64,
     ) -> Result<Self> {
+        use super::interval::Interval;
         if book.invalid.is_some() {
             return Err("canonical book invalid".into());
         }
         let coverage = book.coverage.as_ref().ok_or("canonical book lacks coverage")?;
-        if tick <= 0 || lot <= 0 || mark_atoms <= 0 {
+        if tick <= 0 || lot <= 0 || !mark.valid() {
             return Err("invalid units or mark".into());
         }
+        let (mark_numerator, mark_denominator) = mark.exact_ticks(tick)?;
+        let mark_ticks = Interval::from_integer(mark_numerator)
+            .div_positive(Interval::from_integer(mark_denominator))?;
         let own = |side: i64, price: i64| -> i128 {
             own_displayed.get(&(side, price)).copied().unwrap_or(0)
         };
@@ -280,7 +296,9 @@ impl Touch {
             depth_lots: [bid_depth, ask_depth],
             next_gap_ticks: [((bid - bid_next) / tick).max(1), ((ask_next - ask) / tick).max(1)],
             next_depth_lots: [bid_next_depth, ask_next_depth],
-            mark_ticks: mark_atoms / tick,
+            mark_ticks,
+            mark_floor_ticks: mark.floor_ticks(tick)?,
+            margin_mark_atoms: mark.margin_atoms()?,
         })
     }
 }

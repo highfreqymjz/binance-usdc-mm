@@ -709,9 +709,9 @@ pub(crate) fn gross_capital_money(
     contract: &crate::contracts::Contract, mark_support: Interval, quoted_price: i64, gross_lots: u64,
 ) -> Result<f64> {
     let units = contract.units();
-    // The control Mark is floored to ticks. Include the remainder of
-    // the upper tick when bounding margin in exchange price atoms.
-    let mark_ticks = (mark_support.upper.ceil() as i128).saturating_add(1);
+    // The support encloses the exact Mark in ticks; its upper bound rounded
+    // up to a tick bounds the margin price.
+    let mark_ticks = mark_support.upper.ceil() as i128;
     let price_ticks = mark_ticks.max(i128::from(quoted_price));
     let price_atoms = price_ticks.checked_mul(i128::from(units.tick))
         .and_then(|price| i64::try_from(price).ok()).ok_or("capital price overflow")?;
@@ -1075,13 +1075,15 @@ impl PointCommandCell {
 
 /// Point margin money of the gross lots at the cut: the same margin as
 /// `gross_capital_money` at the cut's Mark instead of its support bound.
+/// `mark_atoms` is the cut's margin Mark (`Touch::margin_mark_atoms`).
 pub(super) fn point_capital_money(
-    contract: &crate::contracts::Contract, mark_ticks: i64, quoted_price: i64, gross_lots: u64,
+    contract: &crate::contracts::Contract, mark_atoms: i64, quoted_price: i64, gross_lots: u64,
 ) -> Result<f64> {
     let units = contract.units();
-    let price_ticks = i128::from(mark_ticks.max(quoted_price));
-    let price_atoms = price_ticks.checked_mul(i128::from(units.tick))
-        .and_then(|price| i64::try_from(price).ok()).ok_or("capital price overflow")?;
+    let quoted_atoms = i128::from(quoted_price).checked_mul(i128::from(units.tick))
+        .ok_or("capital price overflow")?;
+    let price_atoms = i64::try_from(i128::from(mark_atoms).max(quoted_atoms))
+        .map_err(|_| "capital price overflow")?;
     let quantity_atoms = i64::try_from(i128::from(gross_lots) * i128::from(units.lot))
         .map_err(|_| "capital quantity overflow")?;
     let margin = contract.required_margin(contract.notional(price_atoms, quantity_atoms)?)?;
@@ -1102,7 +1104,7 @@ pub(super) fn point_capital_money(
 /// settled by the finite-horizon values at its own time, not in a row.
 pub(super) struct PointRowReward {
     origin: i64,
-    mark_ticks: i64,
+    mark_ticks: f64,
     mark_change: f64,
     variance: f64,
     elapsed: f64,
@@ -1115,7 +1117,7 @@ pub(super) struct PointRowReward {
 impl PointRowReward {
     #[allow(clippy::too_many_arguments)]
     fn with(
-        row: &StepRow, origin: i64, mark_ticks: i64, variation: super::mark_risk::MarkVariation,
+        row: &StepRow, origin: i64, mark_ticks: f64, variation: super::mark_risk::MarkVariation,
         money_per_lot_tick: f64, maker_fee_rate: f64, requests: f64, capital_money: f64,
     ) -> Option<Self> {
         let point = row.point?;
@@ -1134,7 +1136,7 @@ impl PointRowReward {
 
     fn new(input: &KernelInput<'_>, row: &StepRow, capital_money: f64) -> Option<Self> {
         Self::with(
-            row, input.inventory_lots, input.touch.mark_ticks, input.mark_variation,
+            row, input.inventory_lots, input.touch.mark_point_ticks(), input.mark_variation,
             input.money_per_lot_tick, input.maker_fee_rate, input.requests, capital_money,
         )
     }
@@ -1142,7 +1144,7 @@ impl PointRowReward {
     /// A waiting row of an inventory-only review: no request, no fees.
     fn of_review(review: &InventoryReview, row: &StepRow, origin: i64, capital_money: f64) -> Option<Self> {
         Self::with(
-            row, origin, review.touch.mark_ticks, review.mark_variation,
+            row, origin, review.touch.mark_point_ticks(), review.mark_variation,
             review.money_per_lot_tick, 0.0, 0.0, capital_money,
         )
     }
@@ -1154,7 +1156,7 @@ impl PointRowReward {
         for &(side, lots, price) in fills {
             let signed = f64::from(side) * lots as f64;
             net += signed;
-            edge += signed * (self.mark_ticks - price) as f64;
+            edge += signed * (self.mark_ticks - price as f64);
             notional += lots as f64 * price as f64;
         }
         let origin = self.origin as f64;
@@ -1212,7 +1214,7 @@ pub(super) fn command_inventory_state(
     }
     let all_prices = previous.into_iter().chain(requested).map(|quote| Interval::from_integer(i128::from(quote.price_ticks)))
         .reduce(Interval::hull).ok_or("missing reference command price")?;
-    let mark = Interval::from_integer(i128::from(input.touch.mark_ticks));
+    let mark = input.touch.mark_ticks;
     let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
     let origin = Interval::from_integer(i128::from(input.inventory_lots));
     let mut other_bounds = (0i64, 0i64);
@@ -1351,7 +1353,7 @@ pub(super) fn command_inventory_state(
     let capital = Interval::new(0.0, gross_capital_money(
         contract, input.mark_support_ticks, quoted_price, gross_lots,
     )?)?;
-    let point_capital = point_capital_money(contract, input.touch.mark_ticks, quoted_price, gross_lots)?;
+    let point_capital = point_capital_money(contract, input.touch.margin_mark_atoms, quoted_price, gross_lots)?;
     let other_work = review.rows.len().saturating_mul(other_orders.len());
     work.charge(other_work)?;
     let mut forecast_data = forecast.as_ref().and_then(|_| {
@@ -2008,7 +2010,7 @@ impl InventoryReviewKernel {
             .map_err(|error| format!("review row allocation failed: {error}"))?;
         let reward_base = RewardContext::from_input(input);
         // The modeled arrivals do not identify the change in the official Mark.
-        let mark_change = input.mark_support_ticks.sub(Interval::from_integer(i128::from(input.touch.mark_ticks)))?;
+        let mark_change = input.mark_support_ticks.sub(input.touch.mark_ticks)?;
         for segment in breaks.windows(2) {
             let (a, b) = (segment[0], segment[1]);
             if b <= a {
@@ -2226,7 +2228,10 @@ impl KernelInput<'_> {
             || !self.requests.is_finite()
             || self.requests < 0.0
             || self.touch.bid_ticks >= self.touch.ask_ticks
-            || self.touch.mark_ticks <= 0
+            || self.touch.mark_ticks.validate().is_err()
+            || self.touch.mark_ticks.lower <= 0.0
+            || self.touch.mark_floor_ticks <= 0
+            || self.touch.margin_mark_atoms <= 0
         {
             return Err("invalid kernel input".into());
         }
@@ -2758,7 +2763,7 @@ impl Ladder {
 /// Risk uses the inventory prefix and the branch's Mark variation enclosure.
 struct RewardContext {
     inventory_lots: i64,
-    mark_ticks: i64,
+    mark_ticks: Interval,
     money_per_lot_tick: f64,
     maker_fee_rate: f64,
     mark_variation: super::mark_risk::MarkVariation,
@@ -2800,7 +2805,7 @@ impl RewardContext {
             inventory_after = inventory_after.add(signed)?;
             inventory_prefix = inventory_prefix.add(signed.hull(Interval::point(0.0)))?;
             trade_cash_ticks = trade_cash_ticks.add(signed.mul(
-                Interval::from_integer(i128::from(self.mark_ticks) - i128::from(order.price_ticks)),
+                self.mark_ticks.sub(Interval::from_integer(i128::from(order.price_ticks)))?,
             )?)?;
         }
         let notional_money = notional.scale(money)?;

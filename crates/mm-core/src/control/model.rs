@@ -781,9 +781,11 @@ pub struct MarketSupport {
     pub maximum_inventory_lots: i64,
 }
 impl MarketSupport {
+    /// The exact Official Marks, in ticks, whose tick floor lies in the
+    /// support: the closure [minimum, maximum + 1].
     pub(crate) fn mark_ticks_interval(&self) -> Result<Interval> {
         Interval::new(Interval::from_integer(i128::from(self.minimum_mark_ticks)).lower,
-            Interval::from_integer(i128::from(self.maximum_mark_ticks)).upper)
+            Interval::from_integer(i128::from(self.maximum_mark_ticks) + 1).upper)
     }
 
     pub fn validate(&self) -> Result<()> {
