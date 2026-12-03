@@ -135,7 +135,9 @@ pub struct OperatingAuthorization {
     pub initial_risk_multiplier: f64,
     /// The frozen evidence window the realized rates are measured on (s),
     /// and the smallest number of booked Maker fills a window needs before
-    /// it may move a multiplier.
+    /// its fill-sampled rates (profit, Maker notional) stand as evidence.
+    /// The multipliers move on every completed window that observes their
+    /// own violations, which need no fills.
     pub evidence_window_seconds: f64,
     pub minimum_window_fills: u64,
     /// Review horizon of one decision step (s).
