@@ -541,11 +541,11 @@ impl Lifecycle {
                     return Ok(());
                 }
                 let install_started = std::time::Instant::now();
-                let installed = engine.install_model(model.clone(), now_ns, Some(memory_cut));
-                eprintln!("model install: {} ms ({})", install_started.elapsed().as_millis(),
-                    if installed.is_ok() { "ok" } else { "refused" });
-                match installed {
+                // A refused install is tried again each turn: the attempt
+                // checks, and copies nothing of the model until accepted.
+                match engine.install_model(published_model, now_ns, Some(memory_cut)) {
                     Ok(_) => {
+                        eprintln!("model install: {} ms", install_started.elapsed().as_millis());
                         session.configure_model(&self.policy);
                         self.status.installs += 1;
                         self.status.model_sha256 = Some(model_sha256.clone());
@@ -560,7 +560,7 @@ impl Lifecycle {
                         });
                     }
                     Err(reason) => {
-                        self.status.refusal = Some(format!("model installation refused: {reason}"));
+                        self.note_refusal(format!("model installation refused: {reason}"));
                         return Ok(());
                     }
                 }
@@ -626,7 +626,12 @@ impl Lifecycle {
                             self.status.refusal = Some("installed control snapshot is being encoded for the model switch".into());
                             return Ok(());
                         };
-                        Some((encoded, installed.sha256()?))
+                        // The identity is the digest of the text just
+                        // encoded: the snapshot is not serialized again
+                        // here for it.
+                        let sha = encoded.sha256();
+                        let _ = installed.sha256_cache.set(sha.clone());
+                        Some((encoded, sha))
                     } else {
                         None
                     };
