@@ -30,18 +30,26 @@ impl SolverWork for usize {
 
 /// The caller supplies resource observations from the running deployment.
 /// Each buffer admission uses current headroom, including live readers holding prior publications.
+///
+/// The deadline is read on a schedule amortized over the work, not on every
+/// charge (reading the clock per unit of work cost more than the work in
+/// the live search) and not every fixed number of charges: after each read
+/// the next one is due once the work done reaches, at the rate measured so
+/// far (work charged per nanosecond since the budget began), the work of
+/// half the time then left. Reads therefore come closer together as the
+/// deadline nears, their number grows only with the logarithm of the
+/// budget over the time of one charge, and a rate that drops (CPU stolen,
+/// preempted) is seen at the next read.
 pub struct ResourceLimitedWork {
     remaining: usize,
     deadline: std::time::Instant,
     check: fn(usize) -> Result<()>,
-    /// Charges since the clock was last read: reading it on every unit of
-    /// work cost more than the work itself in the live search.
-    unclocked: u32,
+    started: std::time::Instant,
+    /// Work charged (and buffers admitted, one unit each) since `started`,
+    /// and the total at which the deadline is read next.
+    charged: u64,
+    next_read: u64,
 }
-
-/// Work charges between deadline reads; each charge is at most a few
-/// arithmetic operations, so the overshoot is microseconds.
-const CHARGES_PER_CLOCK: u32 = 64;
 
 impl ResourceLimitedWork {
     /// Wall time a background solve may spend on a result that is used from
@@ -56,12 +64,33 @@ impl ResourceLimitedWork {
 
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
-        Ok(Self { remaining: maximum, deadline, check, unclocked: 0 })
+        Ok(Self { remaining: maximum, deadline, check, started, charged: 0, next_read: 0 })
+    }
+
+    /// Count `units` of work and read the deadline when it is due.
+    fn clock(&mut self, units: usize) -> Result<()> {
+        self.charged = self.charged.saturating_add(u64::try_from(units).unwrap_or(u64::MAX));
+        if self.charged < self.next_read {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= self.deadline {
+            return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
+        }
+        let elapsed = now.saturating_duration_since(self.started).as_nanos();
+        let left = self.deadline.saturating_duration_since(now).as_nanos();
+        // The work of half the time left at the measured rate; without a
+        // measurable rate yet, the next charge reads the clock again.
+        let ahead = if elapsed == 0 { 0 } else { u128::from(self.charged) * left / (2 * elapsed) };
+        self.next_read = self.charged.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX).max(1));
+        Ok(())
     }
 
     pub(super) fn limit_duration(&mut self, started: std::time::Instant, duration: std::time::Duration) -> Result<()> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         self.deadline = self.deadline.min(deadline);
+        // The read schedule was set for the old deadline.
+        self.next_read = self.charged;
         self.check_time()
     }
 
@@ -80,17 +109,12 @@ impl SolverWork for ResourceLimitedWork {
     fn remaining(&self) -> usize { self.remaining }
     fn constrain(&mut self, maximum: usize) { self.remaining = self.remaining.min(maximum); }
     fn charge(&mut self, amount: usize) -> Result<()> {
-        self.unclocked += 1;
-        if self.unclocked >= CHARGES_PER_CLOCK {
-            self.unclocked = 0;
-            self.check_time()?;
-        }
+        self.clock(amount)?;
         self.remaining.charge(amount)
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        self.check_time()?;
-        self.reserve_memory(additional_bytes)?;
-        self.check_time()
+        self.clock(1)?;
+        self.reserve_memory(additional_bytes)
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
         (self.check)(additional_bytes)
@@ -952,7 +976,7 @@ impl InventoryPolicy {
         // δ_∞ of the recursion at step n and the bound on every later
         // deviation's distance from it: (range/2 on every closed class) +
         // (the transient states' distance from the absorption mean).
-        let asymptote = |value: &[f64], n: u64| -> Result<(Vec<f64>, f64)> {
+        let asymptote = |value: &[f64], n: u64, work: &mut dyn SolverWork| -> Result<(Vec<f64>, f64)> {
             let elapsed = n as f64 / fastest;
             let deviation: Vec<f64> = (0..count)
                 .map(|at| value[at] - elapsed * solution.gain[at] - solution.bias[at]).collect();
@@ -965,7 +989,7 @@ impl InventoryPolicy {
                 }
             }
             let middle: Vec<f64> = low.iter().zip(&high).map(|(low, high)| (low + high) / 2.0).collect();
-            let limit = super::smdp::harmonic(laws, solution, &middle)?;
+            let limit = super::smdp::harmonic(laws, solution, &middle, work)?;
             let range = low.iter().zip(&high).map(|(low, high)| (high - low) / 2.0).fold(0.0, f64::max);
             let distance = (0..count).filter(|&at| solution.class[at].is_none())
                 .map(|at| (deviation[at] - limit[at]).abs()).fold(0.0, f64::max);
@@ -1072,7 +1096,7 @@ impl InventoryPolicy {
                     }
                 };
                 if let Some(reason) = out {
-                    let (limit_now, error) = asymptote(&value, n)?;
+                    let (limit_now, error) = asymptote(&value, n, work)?;
                     let reached = curvature_from(&history, previous_first);
                     // A node being summed: steps first..=n are in its sum;
                     // its weight is that of step n + 1. The tail from there
@@ -1118,7 +1142,7 @@ impl InventoryPolicy {
                 // With nothing being summed: has the recursion reached its
                 // affine regime? Tested at doubling step counts.
                 if active.is_empty() && n.is_power_of_two() {
-                    let (limit_now, error) = asymptote(&value, n)?;
+                    let (limit_now, error) = asymptote(&value, n, work)?;
                     // Below binary64 precision of the values themselves the
                     // recursion cannot resolve more.
                     let scale = value.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
@@ -1162,7 +1186,7 @@ impl InventoryPolicy {
             // segments carried.
             let limit = match limit {
                 Some(limit) => Some(limit),
-                None if fastest > 0.0 => Some(asymptote(&value, n)?),
+                None if fastest > 0.0 => Some(asymptote(&value, n, work)?),
                 None => None,
             };
             let limit_error = limit.as_ref().map_or(0.0, |(_, error)| *error);
@@ -1385,16 +1409,16 @@ impl InventoryPolicy {
                 Some(k) => cycle_law(&quotes[k].0, at).ok_or_else(|| "SMDP policy quote left the lattice".into()),
             }
         };
-        let evaluate_policy = |policy: &[Option<usize>]| -> Result<Solution> {
+        let evaluate_policy = |policy: &[Option<usize>], work: &mut dyn SolverWork| -> Result<Solution> {
             let chosen = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect::<Result<Vec<_>>>()?;
-            super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor)
+            super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor, work)
         };
         // Improvement stops at the end of its stage, checked at every state
         // of a round: a round that cannot finish is dropped and the last
         // evaluated policy is the one published (final design §9).
         let solve_end = plan.begin("policy improvement")?;
         let mut policy: Vec<Option<usize>> = vec![None; count];
-        let mut solution = evaluate_policy(&policy)?;
+        let mut solution = evaluate_policy(&policy, work)?;
         let (mut rounds, mut stopped) = (0usize, String::from("no state improves"));
         let mut budget_stops: Vec<String> = Vec::new();
         if !scan_complete {
@@ -1483,7 +1507,7 @@ impl InventoryPolicy {
             if next == policy {
                 break;
             }
-            match evaluate_policy(&next) {
+            match evaluate_policy(&next, work) {
                 Ok(evaluated) => {
                     policy = next;
                     solution = evaluated;
@@ -1564,7 +1588,7 @@ impl InventoryPolicy {
         let evaluate = |policy: &Self, published_laws: &[Option<ReviewLaw>], deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
                 .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
-            let reference = super::smdp::evaluate(&published, anchor)?;
+            let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {:.6}/s), residual {:.3e}, forward error {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], solution.gain[anchor], reference.residual, reference.forward_error);
             let (values, at_now, slope, stopped) = policy.finite_horizon_values(
@@ -1610,7 +1634,7 @@ impl InventoryPolicy {
         plan.begin("opportunity law")?;
         let published: Vec<&ReviewLaw> = (0..count)
             .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
-        let shares = super::smdp::stationary(&published, &reference)?;
+        let shares = super::smdp::stationary(&published, &reference, work)?;
         work.charge(count.saturating_mul(reference.anchors.len().max(1)))?;
         let mut opportunities = OpportunityLaw { first_lots: first, classes: Vec::new(), reach: vec![Vec::new(); count] };
         for class in 0..reference.anchors.len() {
@@ -1634,7 +1658,7 @@ impl InventoryPolicy {
             }
             // Absorption into this class from every state.
             let indicator: Vec<f64> = (0..reference.anchors.len()).map(|other| f64::from(u8::from(other == class))).collect();
-            let reach = super::smdp::harmonic(&published, &reference, &indicator)?;
+            let reach = super::smdp::harmonic(&published, &reference, &indicator, work)?;
             for (at, reach) in reach.into_iter().enumerate() {
                 opportunities.reach[at].push(reach.clamp(0.0, 1.0));
             }
