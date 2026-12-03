@@ -8254,10 +8254,12 @@ pub struct Engine {
     checkpoint_requested: bool,
 }
 /// The single writer's learning entry (final design §1): every accepted
-/// record with its chain position and the states around it. Called on the
-/// event thread after the record joins the chain; it must stay incremental.
+/// record with its chain position and the states around it, once and in
+/// chain order. Called on the event thread after the record joins the
+/// chain, which gives up the event and the state before it: the observer
+/// hands them on and does no learning work on this thread.
 pub trait CommitObserver: Send {
-    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>);
+    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], before: Arc<State>, event: Event, after: &Arc<State>);
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10002,9 +10004,8 @@ impl Engine {
         lap(4);
         let before = std::mem::replace(&mut self.state, Arc::new(next));
         if let Some(observer) = &mut self.observer {
-            observer.observe(sequence, hash, &before, &event, &self.state);
+            observer.observe(sequence, hash, before, event, &self.state);
         }
-        drop(before);
         lap(5);
         if started.elapsed() >= std::time::Duration::from_millis(200) {
             let ms = |slot: usize| phases[slot].as_secs_f64() * 1e3;
