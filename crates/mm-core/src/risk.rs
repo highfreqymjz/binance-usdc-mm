@@ -133,13 +133,12 @@ pub struct OperatingAuthorization {
     pub signal_noise_floor: f64,
     /// Initial constraints before any completed evidence window.
     pub initial_risk_multiplier: f64,
-    /// The frozen evidence window the realized rates are measured on (s),
-    /// and the smallest number of booked Maker fills a window needs before
-    /// its fill-sampled rates (profit, Maker notional) stand as evidence.
-    /// The multipliers move on every completed window that observes their
-    /// own violations, which need no fills.
+    /// The window the constraint rates are measured on (s): the owner's
+    /// limits above are rates, and each multiplier is the price of its
+    /// limit (final design §8: "有明确来源的约束价格"), moved on every
+    /// completed window that observes its own violation. No fill count
+    /// qualifies a window (§16.2: fixed sample gates are retired).
     pub evidence_window_seconds: f64,
-    pub minimum_window_fills: u64,
     /// Review horizon of one decision step (s).
     pub review_seconds: f64,
 }
@@ -173,7 +172,6 @@ impl OperatingAuthorization {
             .any(|x| !finite(*x) || *x <= 0.0)
             || self.initial_risk_multiplier > self.risk_multiplier_cap
             || !(finite(self.evidence_window_seconds) && self.evidence_window_seconds > 0.0)
-            || self.minimum_window_fills == 0
             || !(finite(self.review_seconds) && self.review_seconds > 0.0)
         {
             return Err("invalid operating authorization".into());
