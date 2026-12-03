@@ -849,15 +849,15 @@ impl InventoryReview {
                     }
                 }
             }
-            if nodes.is_empty() {
-                // Without one, from the review's expected row time e,
-                // doubling: e·2^k below the horizon (each cell then holds
-                // about as many of the step's events as all those below it).
-                let mut node = law.expected_seconds;
-                while node.is_finite() && node > 0.0 && node < request.horizon {
-                    nodes.push(node);
-                    node *= 2.0;
-                }
+            // Past the previous calendar's last node (or from the review's
+            // expected row time e without one), doubling below the horizon:
+            // each cell then holds about as many of the step's events as all
+            // those below it, and the stop test finds its node wherever this
+            // cut's cycles end.
+            let mut node = nodes.last().map_or(law.expected_seconds, |&last| 2.0 * last);
+            while node.is_finite() && node > 0.0 && node < request.horizon {
+                nodes.push(node);
+                node *= 2.0;
             }
             nodes.push(request.horizon);
             reserve_solver_items::<f64>(work, nodes.len().saturating_mul(4))?;
@@ -983,9 +983,11 @@ impl InventoryReview {
             if let Some(kept) = kept {
                 law.calendar = QueueCalendar(Some(kept));
             }
-            eprintln!("queue calendar: {} nodes to {:.3} s, reached {:?} for the target {:.3e}, {rounds} solves, stopped by {stopped}",
+            let solved_positions = law.calendar.solved_ranges()
+                .map(|ranges| ranges.iter().map(|&(first, last)| last - first + 1).sum::<i64>());
+            eprintln!("queue calendar: {} nodes to {:.3} s, nodes solved at positions ask {} bid {}, reached {:?} for the target {:.3e}, {rounds} solves, stopped by {stopped}",
                 law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0),
-                law.calendar.reached(), request.cell_target);
+                solved_positions[0], solved_positions[1], law.calendar.reached(), request.cell_target);
         }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
