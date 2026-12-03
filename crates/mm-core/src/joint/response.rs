@@ -42,56 +42,98 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
 /// Learned conditional marks of the events of one channel, from the
-/// observed public stream: sample means over `events` real events.
+/// observed public stream: sample means over its events.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventImpact {
+    /// Aggregate trades of the channel with an ordinary quantity.
     pub events: u64,
-    /// ḡ: mean of g(quantity) = q/(q + mark_scale) over the events.
+    /// ḡ: mean of g(quantity) = q/(q + mark_scale) over those trades.
     pub excitation_strength: f64,
-    /// d: mean BBO-mid change attributed to one event, ticks.
+    /// Trades with an attributed price mark.
+    pub jump_events: u64,
+    /// d: mean BBO-mid change attributed to one trade, ticks.
     pub jump_ticks: f64,
     /// Mean squared attributed change, ticks² (sampling error of `jump_ticks`).
     pub jump_ticks_squared: f64,
+    /// Attributed trades whose millisecond held another trade of the same
+    /// aggressor: the share of the node attribution (`QuantityImpact`).
+    pub shared_node_events: u64,
+    /// The declared clock approximation of the price mark: a node's quote
+    /// change is placed at the receipt of its last trade. Over the
+    /// attributed nodes whose quote changed: their number, and the mean,
+    /// mean square and largest magnitude of the receipt time of that quote
+    /// less the receipt time of that trade, seconds.
+    pub quote_offset_events: u64,
+    pub quote_offset_seconds: f64,
+    pub quote_offset_seconds_squared: f64,
+    pub quote_offset_max_seconds: f64,
 }
 
 impl EventImpact {
-    /// Standard error of `jump_ticks`, treating the events as independent
-    /// draws. None with fewer than two events.
+    /// Standard error of `jump_ticks`, treating the attributed trades as
+    /// independent draws. None with fewer than two.
     pub fn jump_standard_error(&self) -> Option<f64> {
-        if self.events < 2 {
+        if self.jump_events < 2 {
             return None;
         }
-        let n = self.events as f64;
+        let n = self.jump_events as f64;
         let variance = (self.jump_ticks_squared - self.jump_ticks * self.jump_ticks).max(0.0) * n / (n - 1.0);
         Some((variance / n).sqrt())
     }
 }
 
-/// The same sample means over the events of one channel whose quantity lies
-/// in one class: the lots from `lower_lots` up to the next class's lower
-/// bound (unbounded for the last). A class is a mark category of the law
-/// (a quantity bin or its geometric tail) or a union of adjacent categories
-/// when one of them has no observed event: the response conditions on the
-/// quantity only as finely as the observations identify it.
+/// The marks of the aggregate trades of one channel whose keyed quantity
+/// (`ClassKey`) lies in one class: a category of the law's quantity marks
+/// applied to the trade's ordinary quantity, or the class of no ordinary
+/// quantity (`lower_lots` = 0). Only a category with observed trades is a
+/// class: the frequency of its trades is its probability, so the classes
+/// are the joint law of the service quantity of an aggregate trade, its
+/// price and memory marks and whether the touch changed with it. A class
+/// lacking any of these has no value; nothing is taken from a neighbouring
+/// category or from the law of the total quantity.
+///
+/// One event node (final design §5): the trades of one aggressor in one
+/// exchange millisecond (a sweep) and the BBO change of that millisecond.
+/// The node's mid change is attributed once, to its last trade; its other
+/// trades carry a change of zero (a structural assumption: the trades of a
+/// node are not ordered by the quotes). Every trade of a node shares its
+/// touch outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuantityImpact {
     pub lower_lots: i64,
+    /// Trades of the class, every one with an ordinary quantity.
     pub events: u64,
-    /// E[g(S) | channel, S in the class].
+    /// E[S | channel, S in the class], lots.
+    pub mean_lots: f64,
+    /// E[g(q) | channel, S in the class], g of the trade's total quantity q
+    /// (the quantity that excites the memory).
     pub excitation_strength: f64,
-    /// E[J | channel, S in the class], ticks.
+    /// Trades of the class with an attributed price mark.
+    pub jump_events: u64,
+    /// E[J | channel, S in the class], ticks, over those.
     pub jump_ticks: f64,
     /// Mean squared attributed change of the class, ticks².
     pub jump_ticks_squared: f64,
-    /// Prospective score of the class mean: each observed J was first
-    /// compared with the mean of the J observed before it in its own mark
+    /// Trades of the class whose node's touch outcome was observed, and
+    /// those among them whose node changed the best bid or ask.
+    pub touch_events: u64,
+    pub touch_changed_events: u64,
+    /// Prospective score of the class mean: each attributed J was first
+    /// compared with the mean of the J attributed before it in its own
     /// category, then added to that mean. Forecasts scored, mean error
     /// J − forecast (ticks) and mean squared error (ticks²).
     pub forecast_events: u64,
     pub forecast_error_ticks: f64,
     pub forecast_error_ticks_squared: f64,
+}
+
+impl QuantityImpact {
+    /// P(the touch changes with the trade | channel, S in the class).
+    pub fn touch_change(&self) -> f64 {
+        self.touch_changed_events as f64 / self.touch_events as f64
+    }
 }
 
 /// Prospective score of the memory response Ψ(v; h) against realized BBO-mid
@@ -115,40 +157,50 @@ pub struct ResponseScore {
 
 /// The class key of the response: the one place that says which quantity of
 /// an aggregate trade its price and memory marks are conditioned on and how
-/// that quantity maps to a class. Today the key is the trade's total
-/// quantity q in lots under the mark categories of the channel's law (its
-/// offset-0 quantity bins in order, then its geometric tail). The learner
-/// keys its sums with `quantity_lots` and `category`, publishes classes from
-/// `categories`, and every consumer reads a class only through
-/// `PriceResponse::class_of` at a lot of the quantity law it weights; a
-/// different key (the ordinary quantity nq of the queue service law, with
-/// its own zero class) replaces this type and that law together.
+/// that quantity maps to a class. The key is the trade's ordinary (non-RPI)
+/// quantity nq in lots: the quantity the same-price queue of ordinary
+/// orders takes (final design §2.1, §6). Its categories are 0 for nq = 0 (a
+/// trade matched only against RPI liquidity serves no ordinary queue), then
+/// the offset-0 quantity bins of the channel's mark law in order, then its
+/// geometric tail. The learner keys its sums with `quantity_lots` and
+/// `category`, publishes classes from `categories`, and the kernel builds
+/// the service quantity law and its mark weights from the same classes
+/// (`control::kernel::ServicePmf::joint`), reading a class only through
+/// `PriceResponse::class_of`.
 pub struct ClassKey;
 
 impl ClassKey {
-    /// The keyed quantity of `trade`, lots.
-    pub fn quantity_lots(trade: &crate::facts::PublicTrade, lot: i64) -> Result<i64> {
-        if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 {
+    /// The keyed quantity of `trade`, lots; None when the trade carries no
+    /// ordinary quantity (its total quantity is never taken for it).
+    pub fn quantity_lots(trade: &crate::facts::PublicTrade, lot: i64) -> Result<Option<i64>> {
+        if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0
+            || trade.normal_quantity.is_some_and(|ordinary| ordinary < 0 || ordinary % lot != 0)
+        {
             return Err("aggregate trade quantity is not a lot multiple".into());
         }
-        Ok(trade.quantity / lot)
+        Ok(trade.normal_quantity.map(|ordinary| ordinary / lot))
     }
 
     /// The category of a keyed quantity under `marks`; None outside every
     /// category.
     pub fn category(marks: &super::hawkes::MarkLaw, lots: i64) -> Option<usize> {
+        if lots == 0 {
+            return Some(0);
+        }
         marks.bins.iter().position(|bin| bin.offset == 0 && bin.lower <= lots && lots <= bin.upper)
             .or_else(|| (lots >= marks.tail_start && marks.tail_offset == 0).then_some(marks.bins.len()))
+            .map(|index| index + 1)
     }
 
     /// (lower bound in lots, category) of every category of `marks`, in
     /// increasing quantity.
     pub fn categories(marks: &super::hawkes::MarkLaw) -> Vec<(i64, usize)> {
         let mut categories: Vec<(i64, usize)> = marks.bins.iter().enumerate()
-            .filter(|(_, bin)| bin.offset == 0).map(|(index, bin)| (bin.lower, index)).collect();
+            .filter(|(_, bin)| bin.offset == 0).map(|(index, bin)| (bin.lower, index + 1)).collect();
         if marks.tail_offset == 0 {
-            categories.push((marks.tail_start, marks.bins.len()));
+            categories.push((marks.tail_start, marks.bins.len() + 1));
         }
+        categories.push((0, 0));
         categories.sort_unstable();
         categories
     }
@@ -219,19 +271,28 @@ impl PriceResponse {
             || !self.market_parameters_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             || self.impacts.is_empty()
             || !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0)
-            || self.impacts.iter().any(|impact| impact.events == 0
+            || self.impacts.iter().any(|impact| impact.events == 0 || impact.jump_events == 0
+                || impact.jump_events > impact.events || impact.shared_node_events > impact.jump_events
+                || ![impact.quote_offset_seconds, impact.quote_offset_seconds_squared, impact.quote_offset_max_seconds]
+                    .iter().all(|value| value.is_finite())
+                || impact.quote_offset_seconds_squared < 0.0 || impact.quote_offset_max_seconds < 0.0
                 || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
                 || !impact.jump_ticks.is_finite()
                 || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
             || self.classes.len() != self.impacts.len()
             || self.classes.iter().zip(&self.impacts).any(|(classes, impact)| classes.is_empty()
                 || classes.iter().map(|class| class.events).sum::<u64>() != impact.events
+                || classes.iter().map(|class| class.jump_events).sum::<u64>() != impact.jump_events
                 || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
-                || classes.iter().any(|class| class.lower_lots < 1 || class.events == 0
+                || classes.iter().any(|class| class.lower_lots < 0 || class.events == 0
+                    || class.jump_events == 0 || class.jump_events > class.events
+                    || class.touch_events == 0 || class.touch_events > class.events
+                    || class.touch_changed_events > class.touch_events
+                    || !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64)
                     || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
                     || !class.jump_ticks.is_finite()
                     || !(class.jump_ticks_squared.is_finite() && class.jump_ticks_squared >= 0.0)
-                    || class.forecast_events > class.events
+                    || class.forecast_events > class.jump_events
                     || !class.forecast_error_ticks.is_finite()
                     || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
             || self.prospective.is_some_and(|score| score.intervals == 0
@@ -244,12 +305,11 @@ impl PriceResponse {
         Ok(())
     }
 
-    /// The class of `channel` holding the keyed quantity `lots`
-    /// (`ClassKey`): the last class starting at or below it (the first one
-    /// for a quantity below every category of the law).
-    pub fn class_of(&self, channel: usize, lots: i64) -> Option<&QuantityImpact> {
-        let classes = self.classes.get(channel)?;
-        classes.iter().rev().find(|class| class.lower_lots <= lots).or(classes.first())
+    /// The class of `channel` whose category starts at the keyed quantity
+    /// `lower_lots` (`ClassKey::categories`); None when that category has no
+    /// observed event.
+    pub fn class_of(&self, channel: usize, lower_lots: i64) -> Option<&QuantityImpact> {
+        self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
     }
 
     /// The operator of these inputs under `law`, which must be the law
@@ -562,7 +622,11 @@ mod tests {
     }
 
     fn impact(strength: f64, jump: f64) -> EventImpact {
-        EventImpact { events: 10, excitation_strength: strength, jump_ticks: jump, jump_ticks_squared: jump * jump }
+        EventImpact {
+            events: 10, excitation_strength: strength, jump_events: 10, jump_ticks: jump, jump_ticks_squared: jump * jump,
+            shared_node_events: 0, quote_offset_events: 0, quote_offset_seconds: 0.0,
+            quote_offset_seconds_squared: 0.0, quote_offset_max_seconds: 0.0,
+        }
     }
 
     /// One channel, one decay: D = −β(1 − ḡa), c = d·a, so
