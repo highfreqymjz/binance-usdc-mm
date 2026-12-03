@@ -16,12 +16,14 @@
 //!   the retained WAL.
 use super::{
     background::{self, BackgroundStatus, Kind, Need, Shortage},
-    learner::{Awaits, ControlSolver, LearnerState, Publication},
+    learner::{self, Awaits, ControlSolver, ExecutionInputs, LearnerState, Publication},
     public_learner::{self, CatchUp, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
 use crate::daemon::ConfigFile;
+use mm_core::control::snapshot::ControlSnapshot;
 use std::{
+    collections::{BTreeMap, VecDeque},
     sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -281,47 +283,158 @@ enum Job {
     Status,
 }
 
-#[derive(PartialEq)]
-struct SolveInputs {
-    cut: (u64, [u8; 32]),
-    incumbent: Option<(String, CoreWatermark)>,
-    refresh: Option<mm_core::control::model::Watermark>,
-}
-
-/// The inputs a solve's refusal can wait for (`Awaits`): none of them moves
-/// with the cut alone. A solve that waits is restarted when one changes.
+/// What a control pass reads besides the cut it stands at: every input of
+/// the model and of the reference that does not move with the cut alone.
+/// While these are unchanged and the reference in force serves, another pass
+/// would rebuild what is already published; the Core cut advancing is not by
+/// itself a reason to solve (final design K0, K5).
 #[derive(PartialEq)]
 struct Dependencies {
-    confirmed: bool,
+    /// The public market law (parameters and the cut it is trained through).
     incumbent: Option<(String, CoreWatermark)>,
+    /// A decision asked for a reference with evidence through this cut.
     refresh: Option<mm_core::control::model::Watermark>,
     official_mark_law: Option<String>,
     model_available: bool,
-    /// The installed control, whether it still applies, and whether its
-    /// review period has passed so that its renewal is due.
-    control: Option<(String, bool, bool)>,
+    /// The own-order statistics behind the command and queue laws.
+    execution: ExecutionInputs,
+    /// The touch laws' publication step is due against the touch-shift
+    /// count behind the solver's model, which this holds.
+    touch_due: Option<u64>,
+    /// The operating constraint prices (multipliers).
+    constraints: Option<mm_core::control::reward::OperatingConstraints>,
 }
 
 impl Dependencies {
-    fn at(state: &State, learning: &Learning) -> Result<Self> {
-        let now_ns = state.clock_ns;
-        let control = state.control.as_deref().map(|control| -> Result<(String, bool, bool)> {
-            // Applicability includes the priced domain: current facts that
-            // leave it (Funding window or rate, funded inventory lattice)
-            // change this dependency and restart a waiting solve.
-            Ok((control.sha256()?, state.applicable_installed_control(now_ns).is_ok(), control.renewal_due(now_ns)))
-        }).transpose()?;
-        Ok(Self {
-            confirmed: state.position_confirmed && state.health.is_some(),
+    fn at(state: &State, learning: &Learning, minimum_records: u64, touch_evaluated: Option<u64>) -> Self {
+        Self {
             incumbent: learning.public.incumbent().map(|candidate| {
                 (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
             }),
             refresh: learning.control.continuation_refresh_through().cloned(),
             official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
-            control,
-        })
+            execution: learning.control.execution_inputs(),
+            touch_due: touch_evaluated.filter(|&evaluated| {
+                public_learner::cadence_due(learning.control.touch_shifts(), evaluated, minimum_records)
+            }),
+            constraints: learning.control.constraints().cloned(),
+        }
     }
+
+    /// The first input that differs from `later`, by name.
+    fn changed(&self, later: &Self) -> Option<&'static str> {
+        [
+            (self.incumbent != later.incumbent, "market_law"),
+            (self.refresh != later.refresh, "decision_refresh"),
+            (self.official_mark_law != later.official_mark_law, "official_mark_law"),
+            (self.model_available != later.model_available, "model_availability"),
+            (self.execution != later.execution, "execution_statistics"),
+            (self.touch_due != later.touch_due, "touch_law_cadence"),
+            (self.constraints != later.constraints, "constraint_prices"),
+        ].into_iter().find_map(|(differs, name)| differs.then_some(name))
+    }
+}
+
+/// What the reference in force can do for the fast path at the current cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    /// Applicable at the current facts and not yet due for renewal.
+    Serving,
+    /// Applicable, and half of what it covers has passed: its successor is
+    /// solved now so that it installs before this one ends.
+    RenewalDue,
+    /// None installed, or the installed one does not apply here: outside
+    /// its validity, or the current facts (Funding window or rate, funded
+    /// inventory lattice, displayed touch) left the domain it priced.
+    Unserved,
+}
+
+impl Reference {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::RenewalDue => "renewal_due",
+            Self::Unserved => "unserved",
+        }
+    }
+
+    fn of(control: &ControlSnapshot, state: &State) -> Self {
+        if !learner::prices_touch(control, state) {
+            Self::Unserved
+        } else if control.renewal_due(state.clock_ns) {
+            Self::RenewalDue
+        } else {
+            Self::Serving
+        }
+    }
+
+    /// The installed control, or else a release that is in publication
+    /// order, applies at the current facts and only waits for the lifecycle
+    /// to install it: solving again would not install it sooner.
+    fn at(state: &State, installed: &Result<&ControlSnapshot>, release: Option<&Publication>) -> Self {
+        let installed = installed.as_ref().map_or(Self::Unserved, |control| Self::of(control, state));
+        if installed == Self::Serving {
+            return installed;
+        }
+        let now_ns = state.clock_ns;
+        release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
+            .filter(|(release, snapshot)| {
+                state.control.as_deref().is_none_or(|control| control != *snapshot)
+                    && state.check_control_publication_order(snapshot, now_ns).is_ok()
+                    && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
+            })
+            .map_or(installed, |(_, snapshot)| Self::of(snapshot, state))
+    }
+}
+
+/// The last pass started: its cut, its inputs and what the reference could
+/// serve then.
+struct Solved {
+    cut: (u64, [u8; 32]),
+    dependencies: Dependencies,
+    reference: Reference,
+}
+
+/// When the background solver ran and what the fast path had meanwhile, for
+/// the operator: the measured quantities behind "the next control installs
+/// before the one in force ends".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceStatus {
+    /// What the reference in force can serve at the last judged cut:
+    /// `serving`, `renewal_due` or `unserved`.
+    pub state: Option<String>,
+    /// Why no installed control applies, while none does.
+    pub unserved_reason: Option<String>,
+    /// Confirmed cuts at which the need for a pass was judged, those at
+    /// which none was needed, and the event-thread time of judging.
+    pub judged_cuts: u64,
+    pub passes_not_needed: u64,
+    pub judge_total_ns: u64,
+    pub judge_maximum_ns: u64,
+    /// Passes started, by what made them due: `first`, a changed input by
+    /// its name, `unreleased_model`, `renewal`, `unserved`, `awaited_input`.
+    pub passes_started: BTreeMap<String, u64>,
+    /// Core time with no applicable installed control at judged cuts.
+    pub unserved_episodes: u64,
+    pub unserved_total_ns: u64,
+    pub longest_unserved_ns: u64,
+    /// Core time at which the current episode began.
+    pub unserved_since_ns: Option<u64>,
+    /// Renewal passes started, and the time the reference in force still
+    /// covered when each started.
+    pub renewals_started: u64,
+    pub last_renewal_lead_ns: Option<u64>,
+    pub minimum_renewal_lead_ns: Option<u64>,
+    /// Wall time of the renewal passes that returned.
+    pub last_renewal_pass_ns: Option<u64>,
+    pub maximum_renewal_pass_ns: u64,
+    /// Installed controls that replaced an earlier one, and the time the
+    /// earlier one still covered at that moment (negative: it had ended).
+    pub handovers: u64,
+    pub handovers_after_end: u64,
+    pub last_handover_margin_ns: Option<i64>,
+    pub minimum_handover_margin_ns: Option<i64>,
 }
 
 struct SolveJob {
@@ -343,6 +456,12 @@ enum Outcome {
         cpu_ns: Option<u64>,
         /// Whether the pass ran policy improvement of the reference.
         improved_reference: bool,
+        /// Whether the pass evaluated the published policy at its cut.
+        evaluated_reference: bool,
+        /// `ControlSolver::touch_shifts_evaluated` after the pass.
+        touch_evaluated: Option<u64>,
+        /// `ControlSolver::unreleased_model` after the pass.
+        unreleased_model: Option<String>,
     },
 }
 
@@ -374,6 +493,7 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
             Job::Solve(job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
                 let improvements = background::units(Kind::FullReference);
+                let evaluations = background::units(Kind::FixedReference);
                 let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
                 let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), &official_mark,
@@ -390,6 +510,9 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     elapsed: measured.wall,
                     cpu_ns: measured.cpu_ns,
                     improved_reference: background::units(Kind::FullReference) != improvements,
+                    evaluated_reference: background::units(Kind::FixedReference) != evaluations,
+                    touch_evaluated: solver.touch_shifts_evaluated(),
+                    unreleased_model: solver.unreleased_model().map(str::to_owned),
                 }
             }
             Job::Status => {
@@ -435,12 +558,16 @@ pub struct LearningStatus {
     /// Host capacity, background CPU, deferrals and their causes.
     #[serde(default)]
     pub background: BackgroundStatus,
+    /// When the control solver ran, and what served the fast path meanwhile.
+    #[serde(default)]
+    pub reference: ReferenceStatus,
 }
 
 /// The control solve requests the host has not started, and what the next
-/// one is admitted against. A request is the newest confirmed cut: a newer
-/// cut replaces an unstarted one (the statistics behind it are observed
-/// either way), so at most one is ever pending.
+/// one is admitted against. A request is a cut at which a pass is due (an
+/// input changed, or the reference needs its successor) and cannot start
+/// yet: a newer such cut replaces an unstarted one (the statistics behind it
+/// are observed either way), so at most one is ever pending.
 #[derive(Default)]
 struct SolveRequests {
     /// CPU time of the last pass that ran no policy improvement: what the
@@ -489,6 +616,19 @@ impl SolveRequests {
         }
     }
 
+    /// The pending request is no longer due: the reference in force serves
+    /// again (a release was installed, or the facts returned to its domain)
+    /// and no input changed.
+    fn lapse(&mut self) {
+        if self.pending.take().is_some() && !self.deferred_by.is_empty() {
+            let causes = std::mem::take(&mut self.deferred_by).into_iter().map(Shortage::name).collect::<Vec<_>>();
+            self.note = Some(format!(
+                "background control solve deferred by {} is no longer due: the reference in force serves",
+                causes.join(", "),
+            ));
+        }
+    }
+
     fn start(&mut self, need: Option<Need>) {
         background::note_admitted(Kind::ControlSolve);
         let waited = self.pending.take().map(|(_, since)| since.elapsed());
@@ -516,15 +656,27 @@ pub(crate) struct Host {
     outcomes: mpsc::Receiver<Outcome>,
     status_slot: StatusSlot,
     solving: bool,
-    /// The inputs of the last solve started: the confirmed cut, the public
-    /// incumbent law and the pending continuation refresh. The next solve
-    /// starts once that one has finished and any of these changed.
-    solved_inputs: Option<SolveInputs>,
-    /// The dependencies at the start of the running or last solve.
-    solve_dependencies: Option<Dependencies>,
-    /// What the last solve waits for, and its dependencies at its start:
-    /// while it holds, the next solve starts only when they change.
-    awaiting: Option<(Awaits, Dependencies)>,
+    /// The running or last pass. The next one starts when an input changed
+    /// since its start, or when the reference in force needs a successor
+    /// (renewal due, or it does not apply) and the cut has advanced.
+    solved: Option<Solved>,
+    /// What the last pass waits for: while it holds, a later cut is no
+    /// reason for another pass; a changed input or reference is.
+    awaiting: Option<Awaits>,
+    /// `ControlSolver::touch_shifts_evaluated` after the last pass.
+    touch_evaluated: Option<u64>,
+    /// `ControlSolver::unreleased_model` after the last pass, and the one a
+    /// pass has already been started for.
+    unreleased_model: Option<String>,
+    unreleased_model_tried: Option<String>,
+    /// Whether the running pass was started as a renewal.
+    renewing: bool,
+    /// The last cut at which the need for a pass was judged.
+    judged: Option<u64>,
+    /// The installed control last seen (active publication cut and end).
+    watched_control: Option<(u64, u64)>,
+    /// Notes for the run log, oldest first.
+    notes: VecDeque<String>,
     status_written: Option<Instant>,
     latest: Option<Arc<Publication>>,
     requests: SolveRequests,
@@ -592,9 +744,15 @@ impl Host {
             outcomes,
             status_slot,
             solving: false,
-            solved_inputs: None,
-            solve_dependencies: None,
+            solved: None,
             awaiting: None,
+            touch_evaluated: None,
+            unreleased_model: None,
+            unreleased_model_tried: None,
+            renewing: false,
+            judged: None,
+            watched_control: None,
+            notes: VecDeque::new(),
             status_written: None,
             latest: None,
             requests: SolveRequests::default(),
@@ -615,14 +773,70 @@ impl Host {
         &self.status
     }
 
-    /// A deferral of the control solve that began or ended, for the run log.
+    /// A deferral of the control solve that began or ended, or a change in
+    /// what the fast path is served by, for the run log.
     pub(crate) fn take_background_note(&mut self) -> Option<String> {
-        self.requests.note.take()
+        self.requests.note.take().or_else(|| self.notes.pop_front())
     }
 
     /// The statistics at a Core checkpoint cut, for its checkpoint thread.
     pub(crate) fn checkpoint(&self, cut: (u64, [u8; 32])) -> Result<Option<LearningCheckpoint>> {
         self.lock().checkpoint(cut.0, cut.1)
+    }
+
+    /// Record what the fast path is served by at this cut: time without an
+    /// applicable installed control, and how much of the earlier control was
+    /// left when a newer one was installed.
+    fn watch(
+        reported: &mut ReferenceStatus, watched_control: &mut Option<(u64, u64)>, notes: &mut VecDeque<String>,
+        solving: bool, state: &State, installed: &Result<&ControlSnapshot>, reference: Reference,
+    ) {
+        let now_ns = state.clock_ns;
+        if reported.state.as_deref() != Some(reference.name()) {
+            reported.state = Some(reference.name().to_owned());
+        }
+        let control = state.control.as_deref()
+            .map(|control| (control.active_published_at_ns(), control.active_valid_until_ns()));
+        if let Some(current) = control
+            && *watched_control != Some(current)
+        {
+            if let Some((_, earlier_end_ns)) = *watched_control {
+                let margin_ns = i64::try_from(i128::from(earlier_end_ns) - i128::from(now_ns)).unwrap_or(i64::MIN);
+                reported.handovers += 1;
+                reported.handovers_after_end += u64::from(margin_ns < 0);
+                reported.last_handover_margin_ns = Some(margin_ns);
+                reported.minimum_handover_margin_ns =
+                    Some(reported.minimum_handover_margin_ns.map_or(margin_ns, |least| least.min(margin_ns)));
+            }
+            *watched_control = Some(current);
+        }
+        match (installed, reported.unserved_since_ns) {
+            (Err(reason), None) => {
+                reported.unserved_since_ns = Some(now_ns);
+                reported.unserved_episodes += 1;
+                reported.unserved_reason = Some(reason.clone());
+                notes.push_back(format!(
+                    "no applicable control snapshot: {reason}; background solve {}",
+                    if solving { "running" } else { "due at this cut" },
+                ));
+            }
+            (Err(reason), Some(_)) => {
+                if reported.unserved_reason.as_deref() != Some(reason.as_str()) {
+                    reported.unserved_reason = Some(reason.clone());
+                }
+            }
+            (Ok(_), Some(since_ns)) => {
+                let lasted_ns = now_ns.saturating_sub(since_ns);
+                reported.unserved_since_ns = None;
+                reported.unserved_reason = None;
+                reported.unserved_total_ns = reported.unserved_total_ns.saturating_add(lasted_ns);
+                reported.longest_unserved_ns = reported.longest_unserved_ns.max(lasted_ns);
+                notes.push_back(format!(
+                    "control snapshot applicable again after {} ms without one", lasted_ns / 1_000_000,
+                ));
+            }
+            (Ok(_), None) => {}
+        }
     }
 
     /// Whether the waiting refusal still describes what the next solve
@@ -648,6 +862,7 @@ impl Host {
     pub(crate) fn tick(&mut self, engine: &mut Engine) -> Result<Option<Arc<Publication>>> {
         let tick_started = Instant::now();
         let mut decided = false;
+        let mut solved_now = false;
         loop {
             match self.outcomes.try_recv() {
                 Ok(Outcome::Fit(generation, outcome)) => {
@@ -680,12 +895,32 @@ impl Host {
                     }
                     decided = true;
                 }
-                Ok(Outcome::Solved { publication, refusal, awaits, elapsed, cpu_ns, improved_reference }) => {
+                Ok(Outcome::Solved {
+                    publication, refusal, awaits, elapsed, cpu_ns, improved_reference, evaluated_reference,
+                    touch_evaluated, unreleased_model,
+                }) => {
                     self.solving = false;
+                    solved_now = true;
                     self.status.solves += 1;
                     self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
-                    self.awaiting = awaits.zip(self.solve_dependencies.take());
-                    if !improved_reference && cpu_ns.is_some() {
+                    self.awaiting = awaits.filter(|_| self.solved.is_some());
+                    // The pass consumed the touch laws' step it was started
+                    // on if its model now stands on a later count; a model it
+                    // could not rebuild leaves the step as it was judged.
+                    if self.touch_evaluated != touch_evaluated && let Some(last) = &mut self.solved {
+                        last.dependencies.touch_due = None;
+                    }
+                    self.touch_evaluated = touch_evaluated;
+                    self.unreleased_model = unreleased_model;
+                    if std::mem::take(&mut self.renewing) {
+                        let wall_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                        self.status.reference.last_renewal_pass_ns = Some(wall_ns);
+                        self.status.reference.maximum_renewal_pass_ns =
+                            self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
+                    }
+                    // A pass that found the reference in force serving built
+                    // nothing: it does not measure what a useful pass needs.
+                    if !improved_reference && evaluated_reference && cpu_ns.is_some() {
                         self.requests.pass_cpu_ns = cpu_ns;
                     }
                     if refusal.as_deref().is_some_and(|reason| reason.contains("publication deadline")) {
@@ -734,8 +969,11 @@ impl Host {
                     fresh.cost = learning.cost;
                     *learning = fresh;
                     self.generation += 1;
-                    self.solved_inputs = None;
+                    self.solved = None;
                     self.awaiting = None;
+                    self.touch_evaluated = None;
+                    self.unreleased_model = None;
+                    self.unreleased_model_tried = None;
                     self.status.resynchronizations += 1;
                     self.status.formed = format!("{reason}; statistics restarted at WAL record {sequence}");
                     self.status.last_resynchronized_failure = Some(reason);
@@ -765,70 +1003,111 @@ impl Host {
         // The continuation and its release stand at a cut with a confirmed
         // position and granted account health; the event thread waits for one.
         let confirmed = state.position_confirmed && state.health.is_some();
-        if self.solving && learning.failure.is_none() && confirmed
-            && let Some(cut) = learning.control.observed()
-            && self.solved_inputs.as_ref().is_some_and(|inputs| inputs.cut != cut)
-        {
-            // A newer cut while a solve runs: one request, replaced by each
-            // newer cut, waits for the running solve to return.
-            self.requests.pend(cut.0);
-        }
-        if learning.failure.is_none() && !self.solving && confirmed
+        if learning.failure.is_none() && confirmed
             && let Some(cut) = learning.control.observed()
             && head == (cut.0 + 1, cut.1)
+            // Judged once per cut, and again when a pass returned or a
+            // request waits for admission.
+            && (self.judged != Some(cut.0) || solved_now || self.requests.pending.is_some())
         {
-            let dependencies = Dependencies::at(&state, &learning)?;
-            let due = match &self.awaiting {
-                Some((awaits, waited)) if self.awaiting_holds(*awaits, &state) => waited != &dependencies,
-                _ => self.solved_inputs.as_ref().is_none_or(|inputs| {
-                    inputs.cut != cut || inputs.incumbent != dependencies.incumbent || inputs.refresh != dependencies.refresh
-                }),
+            let judging = Instant::now();
+            self.judged = Some(cut.0);
+            let now_ns = state.clock_ns;
+            let dependencies = Dependencies::at(&state, &learning, policy.minimum_records, self.touch_evaluated);
+            let installed = state.applicable_installed_control(now_ns);
+            let reference = Reference::at(&state, &installed, self.latest.as_deref());
+            Self::watch(
+                &mut self.status.reference, &mut self.watched_control, &mut self.notes, self.solving,
+                &state, &installed, reference,
+            );
+            // What makes a pass due. An input the last pass did not read at
+            // its value now; a newer model the solver holds without a control
+            // of its own (once per model: the renewal put the bundle in force
+            // first); or a reference that needs its successor, at each newer
+            // cut until one is installed. While a refusal waits for an input
+            // (`Awaits`), a newer cut alone cannot change it.
+            let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
+            let trigger = match &self.solved {
+                None => Some("first"),
+                Some(last) => last.dependencies.changed(&dependencies)
+                    .or_else(|| (awaiting && last.reference != reference).then_some("awaited_input"))
+                    .or_else(|| (!awaiting && self.unreleased_model.is_some()
+                        && self.unreleased_model != self.unreleased_model_tried).then_some("unreleased_model"))
+                    .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
+                        Reference::Serving => None,
+                        Reference::RenewalDue => Some("renewal"),
+                        Reference::Unserved => Some("unserved"),
+                    }).flatten()),
             };
-            // A pass renews or replaces a reference that still applies only
-            // if it can return inside the validity its result would carry:
-            // the CPU the last pass without policy improvement took, at the
-            // rate the host delivers now, against the validity window of the
-            // installed control (the window the solver publishes with). With
-            // no applicable reference there is nothing to keep using, and
-            // the pass is judged on the host's shortages alone.
-            let need = if due {
-                state.applicable_installed_control(state.clock_ns).ok()
-                    .zip(self.requests.pass_cpu_ns)
-                    .map(|(control, cpu_ns)| Need {
-                        cpu_ns,
-                        validity_ns: control.valid_until_ns.saturating_sub(control.published_at_ns),
-                    })
-            } else {
-                None
-            };
-            let shortage = if due { background::shortage(need) } else { None };
-            if let Some(cause) = shortage {
-                // Nothing is copied or queued: the statistics keep observing
-                // and the next turn judges the then newest cut.
-                self.requests.defer(cut.0, cause, need);
-            } else if due {
-                self.requests.start(need);
-                let (sequence, hash) = cut;
-                let started = Instant::now();
-                let official_mark = learning.public.official_mark()
-                    .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
-                let job = SolveJob {
-                    memory_continuity_interrupted: learning.control.take_memory_continuity_interrupted(),
-                    statistics: learning.control.snapshot_at(Arc::clone(&state))?,
-                    incumbent: learning.public.incumbent().cloned(),
-                    official_mark,
-                };
-                learning.note_snapshot(started);
-                self.jobs.send(Job::Solve(Box::new(job))).map_err(|_| "learning thread stopped")?;
-                self.solving = true;
-                self.solved_inputs = Some(SolveInputs {
-                    cut,
-                    incumbent: dependencies.incumbent.clone(),
-                    refresh: dependencies.refresh.clone(),
+            if self.solving {
+                // The running pass answers its own cut. Only an input that
+                // changed since it started is a new request; it waits, one
+                // request replaced by each newer one, for the pass to return.
+                if self.solved.as_ref().is_some_and(|last| last.dependencies.changed(&dependencies).is_some()) {
+                    self.requests.pend(cut.0);
+                }
+            } else if let Some(trigger) = trigger {
+                // A pass renews or replaces a reference that still applies only
+                // if it can return inside the validity its result would carry:
+                // the CPU the last pass without policy improvement took, at the
+                // rate the host delivers now, against the validity window of the
+                // installed control (the window the solver publishes with). With
+                // no applicable reference there is nothing to keep using, and
+                // the pass is judged on the host's shortages alone.
+                let need = installed.as_ref().ok().zip(self.requests.pass_cpu_ns).map(|(control, cpu_ns)| Need {
+                    cpu_ns,
+                    validity_ns: control.valid_until_ns.saturating_sub(control.published_at_ns),
                 });
-                self.solve_dependencies = Some(dependencies);
-                self.awaiting = None;
+                if let Some(cause) = background::shortage(need) {
+                    // Nothing is copied or queued: the statistics keep observing
+                    // and the next turn judges the then newest cut. The
+                    // reference in force serves until its own validity ends.
+                    self.requests.defer(cut.0, cause, need);
+                } else {
+                    self.requests.start(need);
+                    *self.status.reference.passes_started.entry(trigger.to_owned()).or_default() += 1;
+                    self.renewing = trigger == "renewal";
+                    if self.renewing && let Ok(control) = &installed {
+                        let lead_ns = control.active_valid_until_ns().saturating_sub(now_ns);
+                        let reported = &mut self.status.reference;
+                        reported.renewals_started += 1;
+                        reported.last_renewal_lead_ns = Some(lead_ns);
+                        reported.minimum_renewal_lead_ns =
+                            Some(reported.minimum_renewal_lead_ns.map_or(lead_ns, |least| least.min(lead_ns)));
+                        if reported.last_renewal_pass_ns.is_some_and(|pass_ns| pass_ns >= lead_ns) {
+                            self.notes.push_back(format!(
+                                "control renewal started with {} ms of the reference in force left; the last renewal pass \
+                                 took {} ms: the reference serves to its own end and is not extended",
+                                lead_ns / 1_000_000, reported.last_renewal_pass_ns.unwrap_or(0) / 1_000_000,
+                            ));
+                        }
+                    }
+                    let (sequence, hash) = cut;
+                    let started = Instant::now();
+                    let official_mark = learning.public.official_mark()
+                        .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
+                    let job = SolveJob {
+                        memory_continuity_interrupted: learning.control.take_memory_continuity_interrupted(),
+                        statistics: learning.control.snapshot_at(Arc::clone(&state))?,
+                        incumbent: learning.public.incumbent().cloned(),
+                        official_mark,
+                    };
+                    learning.note_snapshot(started);
+                    self.jobs.send(Job::Solve(Box::new(job))).map_err(|_| "learning thread stopped")?;
+                    self.solving = true;
+                    self.solved = Some(Solved { cut, dependencies, reference });
+                    self.unreleased_model_tried = self.unreleased_model.clone();
+                    self.awaiting = None;
+                }
+            } else {
+                self.requests.lapse();
+                self.status.reference.passes_not_needed += 1;
             }
+            let judged_ns = u64::try_from(judging.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let reported = &mut self.status.reference;
+            reported.judged_cuts += 1;
+            reported.judge_total_ns = reported.judge_total_ns.saturating_add(judged_ns);
+            reported.judge_maximum_ns = reported.judge_maximum_ns.max(judged_ns);
         }
         if phase_started.elapsed().as_millis() >= 200 { eprintln!("learning solve start took {} ms", phase_started.elapsed().as_millis()); }
         let phase_started = Instant::now();

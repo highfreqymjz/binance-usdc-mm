@@ -371,6 +371,15 @@ impl QueueServiceStatistics {
 
 const MAX_FILL_OUTCOMES: usize = 20_000;
 
+/// See `ExecutionStatistics::law_inputs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExecutionInputs {
+    attempts: u64,
+    rejections: u64,
+    queue_service: (u64, u64, u64, u128),
+    confirmations: [u64; 3],
+}
+
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     while samples.len() >= MAX_FILL_OUTCOMES {
         samples.pop_front();
@@ -494,6 +503,11 @@ struct ExecutionStatistics {
     /// were kept hold None for a termination: it counts as unanswered.
     #[serde(default)]
     decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
+    /// Samples ever added to `decision_confirmations` in this run, per
+    /// operation. The window slides at its capacity, so its length does not
+    /// identify its content; this count does (`law_inputs`).
+    #[serde(skip)]
+    decision_confirmation_samples: [u64; 3],
     confirmations_without_acquisition_time: u64,
     /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
     command_races: [CommandEffectObservations; 3],
@@ -749,6 +763,7 @@ impl ExecutionStatistics {
                             samples.pop_front();
                         }
                         samples.push_back((seconds, terminated));
+                        self.decision_confirmation_samples[operation] += 1;
                     }
                 }
                 let id = record["command_id"].as_u64().unwrap_or(0);
@@ -881,6 +896,24 @@ impl ExecutionStatistics {
             _ => {}
         }
     }
+    /// Identity of every own-order statistic `law` computes the command law
+    /// (rejection, confirmation times) and the queue service share from. While
+    /// it is unchanged those parts of the law are unchanged. The touch laws
+    /// read `MarketStatistics`, which moves with every ticker and is
+    /// re-estimated at the public cadence. Counts `law` only reports as
+    /// evidence (fills, cancels, exposure, tracked orders) are not part of it.
+    fn law_inputs(&self) -> ExecutionInputs {
+        ExecutionInputs {
+            attempts: self.attempts_total,
+            rejections: self.rejections,
+            queue_service: (
+                self.queue_service.generations, self.queue_service.traded_lots,
+                self.queue_service.depleted_lots, self.queue_service.depleted_lots_squared,
+            ),
+            confirmations: self.decision_confirmation_samples,
+        }
+    }
+
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
         let (service_fraction_point, service_fraction) = self.queue_service.law()?;
         let exposure = market.touch_exposure_seconds;
@@ -2591,6 +2624,23 @@ impl LearnerState {
         self.previous
     }
 
+    /// What the command and queue laws of the next model would be computed
+    /// from (`ExecutionStatistics::law_inputs`).
+    pub(super) fn execution_inputs(&self) -> ExecutionInputs {
+        self.execution.law_inputs()
+    }
+
+    /// Touch shifts counted so far, both sides: the count the touch laws'
+    /// publication cadence runs on.
+    pub(super) fn touch_shifts(&self) -> u64 {
+        self.statistics.touch_shifts.iter().sum()
+    }
+
+    /// The operating constraint prices the next control is solved under.
+    pub(super) fn constraints(&self) -> Option<&OperatingConstraints> {
+        self.constraints.as_ref()
+    }
+
     /// A copy for the background solver at the latest observed record,
     /// whose Core state is `state`.
     pub(super) fn snapshot_at(&self, state: Arc<State>) -> Result<Self> {
@@ -2965,6 +3015,20 @@ struct Status<'a> {
     last_refusal: Option<&'a str>,
 }
 
+/// Whether the displayed touch lies inside the price domain in which the
+/// reference values own orders and commands (the covered book at its cut).
+/// A quote outside it has no structural value under this reference, so the
+/// touch leaving it ends what the reference can serve. A reference without
+/// such a domain (the exact settled flat policy) values no order at all.
+pub(super) fn prices_touch(reference: &ControlSnapshot, state: &State) -> bool {
+    let tick = state.config.contract.units().tick;
+    let (Some(domain), Some(ticker)) = (&reference.active_continuation().structural_orders, &state.last_ticker)
+    else {
+        return true;
+    };
+    tick <= 0 || [ticker.bid, ticker.ask].into_iter().all(|price| domain.covers_price(price.div_euclid(tick)))
+}
+
 /// What a solve's refusal waits for when no later cut alone can change
 /// it. The host restarts such a solve only when that input changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3242,11 +3306,12 @@ impl ControlSolver {
             // for, published or installed, on the candidate's market memory.
             // A newer model replaces it only together with its own control.
             // The pass renews the bundle in force once its renewal is due
-            // (half of its review, or a transported reference that awaits
-            // its solve); before that it solves the newest candidate, which
-            // is released only with a snapshot. So a model change never ends
-            // the control in force, and a run of changes never postpones its
-            // renewal: each pass rebuilds the candidate from the newest law.
+            // (`ControlSnapshot::renewal_due`, counted from the cut its values
+            // were solved at, transported or not); before that it solves the
+            // newest candidate, which is released only with a snapshot. So a
+            // model change never ends the control in force, and a run of
+            // changes never postpones its renewal: each pass rebuilds the
+            // candidate from the newest law.
             let in_force = last_snapshot.zip(current.position.as_ref()).and_then(|(control, (_, _, state))| {
                 let model = match (previous, published_snapshot) {
                     (Some(publication), Some(published)) if std::ptr::eq(published, control) => &publication.model,
@@ -3256,7 +3321,7 @@ impl ControlSolver {
                 (sha != candidate_sha.as_str()
                     && model.sha256().is_ok_and(|model_sha| model_sha == sha)
                     && model.market.shares_memory_basis(&candidate.market))
-                    .then(|| (model, sha.to_owned(), control.transport.is_some() || control.renewal_due(state.clock_ns)))
+                    .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns)))
             });
             let (m, sha, released_with_control) = match &in_force {
                 Some((model, sha, true)) => (*model, sha, false),
@@ -3271,7 +3336,27 @@ impl ControlSolver {
             // The continuation, its model and the release all stand at the
             // snapshot's cut: the event thread hands over confirmed cuts only.
             let solve_cut = current.position.clone();
-            let continuation = authorization.zip(solve_cut.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            // The reference in force already answers this cut: it values this
+            // model under these constraint prices and this authorization, no
+            // decision asked for evidence past its own, its renewal is not
+            // due and the current facts lie inside the domain it priced. None
+            // of its inputs changed, so nothing is rebuilt or re-evaluated:
+            // no continuation, no reference rows (K5: the reference is
+            // updated on its actual dependencies, not at every cut).
+            let serving = authorization.is_some()
+                && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
+                    let now_ns = state.clock_ns;
+                    reference.active_model_sha256() == sha.as_str()
+                        && reference.authorization_sha256 == authorization_sha256
+                        && current.constraints.as_ref() == Some(&reference.constraints)
+                        && current.continuation_refresh.as_ref()
+                            .is_none_or(|request| reference.evidence_through.covers(&request.through))
+                        && !reference.renewal_due(now_ns)
+                        && reference.covers(now_ns) && !reference.review_expired(now_ns)
+                        && state.check_control_applicability(m, reference, now_ns).is_ok()
+                        && prices_touch(reference, state)
+                });
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_prediction = current.funding_forecast_calibration.prediction(
                     state, &through, authorization.minimum_window_fills,
@@ -3334,7 +3419,9 @@ impl ControlSolver {
             let operating = authorization.zip(solve_cut.as_ref())
                 .zip(continuation.as_ref())
                 .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
-            if let Some((authorization, (seq, hash, state), continuation)) = operating
+            if serving {
+                // `snapshot` is the reference in force, unchanged.
+            } else if let Some((authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
                 let evidence_through = Watermark {
@@ -3368,11 +3455,16 @@ impl ControlSolver {
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
+                    // Policy improvement at this cut is due when the reference
+                    // cannot be kept as it is, when a decision asked for
+                    // evidence past its own, or at its renewal. A transported
+                    // reference is not by itself a reason: it is the published
+                    // policy evaluated under the newer law, which serves the
+                    // fast path until the renewal of its source (K5).
                     let refresh = !incumbent_usable || last_snapshot.is_some_and(|previous| {
-                        previous.transport.is_some()
+                        previous.renewal_due(now_ns)
                             || current.continuation_refresh.as_ref()
                                 .is_some_and(|request| !previous.evidence_through.covers(&request.through))
-                            || now_ns >= previous.published_at_ns.saturating_add(refresh_ns)
                     });
                     if !incumbent_usable {
                         snapshot = None;
@@ -3432,10 +3524,13 @@ impl ControlSolver {
                         }
                         Ok(Some(reused))
                     };
-                    // A first reuse can bridge a model or evidence update. Once
-                    // a refresh is due, leave the time budget to the full solve.
+                    // Before the renewal, a model, evidence or priced-domain
+                    // change is bridged by evaluating the published policy at
+                    // this cut (again from its source when it was transported
+                    // before). Once the renewal or a refresh is due, the time
+                    // budget is left to the full solve.
                     let early_source = transport_source.filter(|previous| {
-                        previous.transport.is_none() && current.continuation_refresh.is_none()
+                        !previous.renewal_due(now_ns) && current.continuation_refresh.is_none()
                     });
                     if let Some(previous) = early_source
                         && let Some(reused) = reuse_reference(previous, true)?
@@ -3750,5 +3845,18 @@ impl ControlSolver {
     /// What the last solve's refusal waits for, if no later cut can change it.
     pub(super) fn awaits(&self) -> Option<Awaits> {
         self.awaits
+    }
+
+    /// Touch shifts behind the touch laws of the model this solver holds:
+    /// the count their publication cadence is judged against.
+    pub(super) fn touch_shifts_evaluated(&self) -> Option<u64> {
+        self.model.as_ref().map(|(model, _)| model.execution.evidence.touch_shifts.iter().sum())
+    }
+
+    /// The model this solver holds when it is not the model of its latest
+    /// release: a newer law that still has no control of its own.
+    pub(super) fn unreleased_model(&self) -> Option<&str> {
+        let (_, sha) = self.model.as_ref()?;
+        self.last_publication.as_ref().is_none_or(|release| release.model_sha256 != *sha).then_some(sha.as_str())
     }
 }
