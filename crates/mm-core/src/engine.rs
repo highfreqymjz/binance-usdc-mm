@@ -9617,11 +9617,17 @@ impl Engine {
         let sequence = match mode {
             CommitMode::AsyncAttempt => self.journal.append_async(&payload, class)?,
             CommitMode::CancelAudit => self.journal.stage_cancel_audit(&payload)?,
-            // A control install changes no venue state and sends nothing.
-            // Its write and fsync run on the durability worker; any later
-            // send's durable append waits for that flush first.
-            CommitMode::Standard if matches!(&event, Event::InstallControl { .. }) => {
-                self.journal.append_async(&payload, class)?
+            // A control install and a decision change no venue state and
+            // send nothing themselves. Their write and fsync run on the
+            // durability worker; a send the decision planned stages its own
+            // attempt, whose durable append waits for that flush first and
+            // covers the decision. Synced here each decision held the event
+            // thread for an fsync (70–150 ms on Tokyo), most of them Keep or
+            // Wait with nothing to send.
+            CommitMode::Standard
+                if matches!(&event, Event::InstallControl { .. } | Event::Decision { .. }) =>
+            {
+                self.journal.append_background(&payload, class)?
             }
             CommitMode::Standard if self.deferrable(&event) => {
                 self.journal.append_deferred(&payload, class)?

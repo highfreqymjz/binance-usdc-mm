@@ -1491,6 +1491,19 @@ impl Journal {
         Ok(sequence)
     }
 
+    /// Stage a record that precedes no external effect of its own (a
+    /// decision, a control install) and leave its write and fsync to the
+    /// durability worker, without waiting for a flush already in flight:
+    /// the record then leaves with the next one. Unlike `append_async` no
+    /// caller waits on this record's durability against a deadline; a send
+    /// that follows it stages its own attempt with `append_async`, which
+    /// waits for the flush in flight and covers every record before it.
+    pub(crate) fn append_background<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
+        let sequence = self.stage(event, class)?;
+        self.flush_pending_async()?;
+        Ok(sequence)
+    }
+
     pub(crate) fn flush_pending_async(&mut self) -> Result<()> {
         self.finish_flush(false)?;
         if self.flush.is_some() || self.pending_records == 0 {
