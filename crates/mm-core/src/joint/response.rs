@@ -130,7 +130,8 @@ pub struct QuantityImpact {
     pub lower_lots: i64,
     /// Σw of the trades of the class, every one with an ordinary quantity.
     pub weight: f64,
-    /// E[S | channel, S in the class], lots.
+    /// E[S | channel, S in the class], lots: `lower_lots` plus the mean
+    /// excess over it, so it is never below the lower bound.
     pub mean_lots: f64,
     /// E[g(q) | channel, S in the class], g of the trade's total quantity q
     /// (the quantity that excites the memory).
@@ -395,7 +396,7 @@ impl PriceResponse {
                 || classes.iter().any(|class| class.lower_lots < 0
                     || !(class.weight > 0.0 && class.weight.is_finite())
                     || !(class.jump_weight > 0.0 && class.jump_weight.is_finite())
-                    || !(class.effective_jump_events > 0.0 && class.effective_jump_events.is_finite())
+                    || !(class.effective_jump_events >= 0.0 && class.effective_jump_events.is_finite())
                     || !(class.touch_weight > 0.0 && class.touch_weight.is_finite())
                     || !(class.touch_changed_weight >= 0.0 && class.touch_changed_weight <= class.touch_weight)
                     || !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64)

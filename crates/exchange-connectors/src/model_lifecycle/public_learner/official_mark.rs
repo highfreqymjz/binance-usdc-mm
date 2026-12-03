@@ -530,7 +530,7 @@ const SUMS: usize = 14;
 /// Σw, Σw² of the classed trades.
 const WEIGHT: usize = 0;
 const WEIGHT_SQUARED: usize = 1;
-/// Σw g, Σw nq lots.
+/// Σw g, Σw (nq − the category's lower bound) lots.
 const STRENGTH: usize = 2;
 const LOTS: usize = 3;
 /// Σw, Σw² of the attributed trades; Σw J, Σw J².
@@ -672,6 +672,14 @@ impl TradeImpacts {
                 for (index, value) in sum.iter_mut().enumerate() {
                     *value *= if matches!(index, WEIGHT_SQUARED | JUMP_WEIGHT_SQUARED) { decay * decay } else { decay };
                 }
+                // A weight whose square has left the normal range of binary64
+                // no longer has an effective count: the category's trades are
+                // forgotten together rather than kept with Σw > 0, Σw² = 0.
+                if (sum[WEIGHT] > 0.0 && sum[WEIGHT_SQUARED] < f64::MIN_POSITIVE)
+                    || (sum[JUMP_WEIGHT] > 0.0 && sum[JUMP_WEIGHT_SQUARED] < f64::MIN_POSITIVE)
+                {
+                    *sum = [0.0; SUMS];
+                }
             }
             for offsets in &mut self.quote_offsets {
                 for value in &mut offsets[..3] {
@@ -725,11 +733,16 @@ impl TradeImpacts {
             // (`MarketState::observe_trade`); the class is keyed separately.
             let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
             let keyed = mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?;
-            let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(
-                &law.parameters.channels[channel].marks, lots,
-            ));
+            let marks = &law.parameters.channels[channel].marks;
+            let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(marks, lots));
+            // nq above the lower bound of its category.
+            let excess = match (keyed, category) {
+                (Some(lots), Some(index)) => mm_core::joint::response::ClassKey::categories(marks)
+                    .iter().find(|(_, category)| *category == index).map_or(0, |(lower, _)| lots - lower),
+                _ => 0,
+            };
             Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, ms, receive_ns: trade.receive_ns },
-                keyed.unwrap_or(0) as f64, strength)))
+                excess as f64, strength)))
         })();
         let Ok((basis, (current, lots, strength))) = observed else {
             self.interrupt();
@@ -842,7 +855,7 @@ impl TradeImpacts {
             classes.push(mm_core::joint::response::QuantityImpact {
                 lower_lots,
                 weight: sum[WEIGHT],
-                mean_lots: sum[LOTS] / sum[WEIGHT],
+                mean_lots: lower_lots as f64 + sum[LOTS] / sum[WEIGHT],
                 excitation_strength: sum[STRENGTH] / sum[WEIGHT],
                 jump_weight: sum[JUMP_WEIGHT],
                 effective_jump_events: mm_core::joint::response::effective_observations(

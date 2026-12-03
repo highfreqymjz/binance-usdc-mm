@@ -294,8 +294,12 @@ impl LocalContinuation {
         let flat = |continuation: &Self| {
             matches!(&continuation.approximation, ContinuationApproximation::ExactSettledFlat)
         };
-        fn mark(continuation: &LocalContinuation) -> Option<(i64, MarkVariation, &Option<crate::joint::response::PriceResponse>)> {
-            continuation.official_mark_risk.as_ref().map(|mark| (mark.tick_atoms, mark.variation, &mark.price_response))
+        #[allow(clippy::type_complexity)]
+        fn mark(continuation: &LocalContinuation)
+            -> Option<(i64, MarkVariation, &Option<crate::joint::response::PriceResponse>, &Option<String>)>
+        {
+            continuation.official_mark_risk.as_ref()
+                .map(|mark| (mark.tick_atoms, mark.variation, &mark.price_response, &mark.price_response_unavailable))
         }
         let boundary = &self.inventory_boundary;
         let next_boundary = &fresh.inventory_boundary;

@@ -4429,7 +4429,11 @@ impl ControlSolver {
                     )?;
                     exit_value::rows(
                         state, m, &through, scope, mark_variance_point,
-                        official_mark.as_ref().ok().and_then(|evidence| evidence.price_response.as_ref()),
+                        // A response the evidence declares not applicable
+                        // values nothing at the terminal cut either.
+                        official_mark.as_ref().ok()
+                            .filter(|evidence| evidence.price_response_unavailable.is_none())
+                            .and_then(|evidence| evidence.price_response.as_ref()),
                         &current.exit_depth, excluded.as_ref(), &mut work,
                     )
                 });
