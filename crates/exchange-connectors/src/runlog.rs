@@ -374,6 +374,7 @@ impl Reason {
             h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
             h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,
             h if h == crate::clock_check::SERVER_CLOCK_HALT => Self::HaltServerClockOffset,
+            h if h == crate::outcome::ACCOUNT_RESTRICTED_HALT => Self::HaltComplianceHalt,
             _ => Self::HaltOther,
         }
     }
