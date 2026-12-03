@@ -4030,6 +4030,9 @@ struct Status<'a> {
     /// materialization coverage, conditioning, and the ordering check of an
     /// evaluation (`ReferenceSolveReport`).
     reference_solve: Option<&'a mm_core::control::inventory::ReferenceSolveReport>,
+    /// Reference solves with no result at all, by kind, and the last reason.
+    reference_solve_failures: &'a BTreeMap<&'static str, u64>,
+    last_reference_solve_failure: Option<&'a str>,
     /// The own-order evidence the model in force holds and the statistics do
     /// not: while set, that model keeps its execution law.
     execution_law_withheld: Option<&'a str>,
@@ -4086,6 +4089,10 @@ pub(super) struct ControlSolver {
     /// The last evaluation of the published policy left a state whose
     /// ordering it could not prove (`ReferenceSolveReport::improvement_wanted`).
     ordering_unproven: bool,
+    /// Reference solves that returned no result at all, by kind
+    /// (`evaluation`, `improvement`), and the last one's reason.
+    reference_failures: BTreeMap<&'static str, u64>,
+    last_reference_failure: Option<String>,
     /// The last solve built a reference some stage of which ended at its
     /// time or at the solver's resources (`ReferenceSolveReport`): its CPU
     /// bounds a complete pass's need only from below.
@@ -4132,6 +4139,8 @@ impl ControlSolver {
     ) -> Result<Option<Arc<Publication>>> {
         let mut improvement_overran = self.improvement_overran.take();
         let mut ordering_unproven = self.ordering_unproven;
+        let mut reference_failures = std::mem::take(&mut self.reference_failures);
+        let mut last_reference_failure = self.last_reference_failure.take();
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
@@ -4745,7 +4754,16 @@ impl ControlSolver {
                         // budget would end there again.
                         let stopped_by_budget = report.as_ref().is_some_and(|solve| solve.stopped_by_budget());
                         self.reference_stopped_by_budget = stopped_by_budget;
-                        if let Some(solve) = &report {
+                        // Only an evaluation sets the unproven ordering; an
+                        // improvement that ran to its end answers it on these
+                        // inputs, whichever result was kept (the evaluated one
+                        // carries that evaluation's own check), so it is not
+                        // asked again until a later evaluation finds one.
+                        if improve {
+                            if result.is_ok() && !stopped_by_budget {
+                                ordering_unproven = false;
+                            }
+                        } else if let Some(solve) = &report {
                             ordering_unproven = solve.improvement_wanted();
                         }
                         if improve {
@@ -4764,7 +4782,14 @@ impl ControlSolver {
                         }
                         match result {
                             Ok(solved) => Some(solved),
+                            // A whole solve without a published result (a
+                            // stage's deadline inside the SMDP, an evaluation
+                            // refused): counted apart from the stages a
+                            // published reference reports.
                             Err(reason) => {
+                                let kind = if improve { "improvement" } else { "evaluation" };
+                                *reference_failures.entry(kind).or_default() += 1;
+                                last_reference_failure = Some(format!("{kind}: {reason}"));
                                 current.last_refusal = Some(format!("inventory continuation: {reason}"));
                                 None
                             }
@@ -4960,6 +4985,8 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
+                reference_solve_failures: &reference_failures,
+                last_reference_solve_failure: last_reference_failure.as_deref(),
                 reference_solve: last_publication.as_ref().and_then(|p| p.snapshot.as_deref())
                     .and_then(|snapshot| match &snapshot.continuation.approximation {
                         mm_core::control::snapshot::ContinuationApproximation::LocalReview { solve, .. } => Some(solve.as_ref()),
@@ -4975,6 +5002,8 @@ impl ControlSolver {
         })();
         self.improvement_overran = improvement_overran;
         self.ordering_unproven = ordering_unproven;
+        self.reference_failures = reference_failures;
+        self.last_reference_failure = last_reference_failure;
         self.model = model;
         self.pending_memory_cut = pending_memory_cut;
         self.execution_evaluated_cut = execution_evaluated_cut;

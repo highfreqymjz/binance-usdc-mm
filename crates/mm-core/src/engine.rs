@@ -3093,24 +3093,38 @@ impl State {
             };
         let horizon = continuation.maximum_remaining_seconds;
         // The evaluation of the source policy, kept whatever improvement does.
+        // When improvement is asked, an evaluation without a result does not
+        // stop it: improvement then starts from the source policy itself (and
+        // from Wait where that has no evaluation here, final design §9: "else
+        // a legal evaluable policy"), and the reason is reported.
         let evaluated = match &warm {
-            Some((policy_geometry, choices)) => Some(policy.clone().improve_reference_smdp(
+            Some((policy_geometry, choices)) => match policy.clone().improve_reference_smdp(
                 horizon, remaining, constraints, &mut plan, &mut work, &mut scan, &mut legal,
                 Some(&WarmStart { policy: policy_geometry, choices }), false,
-            )?),
-            None => None,
+            ) {
+                Ok(evaluated) => Ok(evaluated),
+                Err(reason) if improve => Err(reason),
+                Err(reason) => return Err(reason),
+            },
+            None => Err(String::new()),
         };
-        let (policy, values, opportunities, mut solve, choices) = match (evaluated, improve) {
-            (Some(evaluated), false) => evaluated,
-            (evaluated, _) => {
+        let (policy, values, opportunities, mut solve, choices) = match evaluated {
+            Ok(evaluated) if !improve => evaluated,
+            evaluated => {
+                let (evaluated, evaluation_failed) = match evaluated {
+                    Ok(evaluated) => (Some(evaluated), None),
+                    Err(reason) => (None, (!reason.is_empty()).then_some(reason)),
+                };
                 let start_geometry = evaluated.as_ref().map(|(policy, ..)| policy.geometry());
-                let start = evaluated.as_ref().zip(start_geometry.as_ref())
-                    .map(|((.., choices), geometry)| WarmStart { policy: geometry, choices });
+                let start = match (&evaluated, start_geometry.as_ref()) {
+                    (Some((.., choices)), Some(geometry)) => Some(WarmStart { policy: geometry, choices }),
+                    _ => warm.as_ref().map(|(policy_geometry, choices)| WarmStart { policy: policy_geometry, choices }),
+                };
                 let improved = policy.improve_reference_smdp(
                     horizon, remaining, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
                 );
                 drop(start);
-                match (evaluated, improved) {
+                let mut chosen = match (evaluated, improved) {
                     (None, improved) => improved?,
                     // Improvement that did not finish leaves the evaluation.
                     (Some(evaluated), Err(reason)) => {
@@ -3119,16 +3133,22 @@ impl State {
                     }
                     // The improved policy replaces the evaluated one only with
                     // a higher value at the current inventory than both
-                    // values' errors there (USDC totals).
-                    (Some(evaluated), Ok(improved)) => {
-                        let (evaluated_value, evaluated_error) = evaluated.1.at_clock(inputs.inventory_lots)?;
-                        let (improved_value, improved_error) = improved.1.at_clock(inputs.inventory_lots)?;
-                        let lead = improved_value - evaluated_value;
-                        eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (errors {evaluated_error:.3e} + {improved_error:.3e})",
-                            inputs.inventory_lots);
-                        if lead > evaluated_error + improved_error { improved } else { evaluated }
-                    }
-                }
+                    // values' errors there (USDC totals). Without a value
+                    // there to compare, the improved policy stands.
+                    (Some(evaluated), Ok(improved)) => match (
+                        evaluated.1.at_clock(inputs.inventory_lots), improved.1.at_clock(inputs.inventory_lots),
+                    ) {
+                        (Ok((evaluated_value, evaluated_error)), Ok((improved_value, improved_error))) => {
+                            let lead = improved_value - evaluated_value;
+                            eprintln!("inventory reference: improved minus evaluated value at {} lots {lead:.6} (errors {evaluated_error:.3e} + {improved_error:.3e})",
+                                inputs.inventory_lots);
+                            if lead > evaluated_error + improved_error { improved } else { evaluated }
+                        }
+                        _ => improved,
+                    },
+                };
+                chosen.3.evaluation_failed = evaluation_failed;
+                chosen
             }
         };
         solve.queue_law_unavailable = queue_law_unavailable;

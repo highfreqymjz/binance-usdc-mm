@@ -1043,10 +1043,12 @@ pub struct LearningStatus {
 /// are observed either way), so at most one is ever pending.
 #[derive(Default)]
 struct SolveRequests {
-    /// CPU time of the last pass that ran to its end and built a reference:
-    /// what a useful pass needs (model, continuation, the reference's policy
-    /// improvement and the values of the policy it publishes).
-    pass_cpu_ns: Option<u64>,
+    /// CPU time of the last pass that ran to its end and evaluated the
+    /// published policy without improving it, and of the last that improved
+    /// it: what each kind of pass needs, counted apart (an evaluation pass is
+    /// far cheaper and does not measure an improvement's need).
+    evaluation_cpu_ns: Option<u64>,
+    improvement_cpu_ns: Option<u64>,
     /// The need and validity the last admitted solve was judged on.
     admitted_on: Option<Need>,
     /// Sequence of the pending request's cut and when the oldest request
@@ -1453,19 +1455,18 @@ impl Driver {
                     self.status.reference.maximum_renewal_pass_ns =
                         self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
                 }
-                // What the smallest useful pass needs is measured by one that
-                // ran to its end and evaluated the published policy under its
-                // cut's laws without improving it (K5: the fixed-policy
-                // evaluation that renews the reference); before any such
-                // pass, by one that built a reference by improvement. A pass
-                // that found the reference in force serving built nothing,
-                // and one stopped for a resource or whose reference a stage's
-                // time or resources ended only bounds the need from below.
+                // What a pass needs is measured by one of its kind that ran to
+                // its end: an evaluation of the published policy (K5: the
+                // fixed-policy evaluation), or an improvement (which includes
+                // the evaluation before it). A pass that found the reference
+                // in force serving built nothing, and one stopped for a
+                // resource or whose reference a stage's time or resources
+                // ended only bounds the need from below.
                 let complete = measured.stopped.is_none() && !reference_stopped_by_budget && measured.cpu_ns.is_some();
-                if complete && ((evaluated_reference && !improved_reference)
-                    || (improved_reference && self.requests.pass_cpu_ns.is_none()))
-                {
-                    self.requests.pass_cpu_ns = measured.cpu_ns;
+                if complete && improved_reference {
+                    self.requests.improvement_cpu_ns = measured.cpu_ns;
+                } else if complete && evaluated_reference {
+                    self.requests.evaluation_cpu_ns = measured.cpu_ns;
                 }
                 // An evaluation that could not prove the published ordering
                 // asks for one improvement on its inputs (`ordering` trigger).
@@ -1658,7 +1659,8 @@ impl Driver {
             } else if let Some(trigger) = trigger {
                 // A pass renews or replaces a reference that still applies only
                 // if it can return before the solver's own deadline: the CPU
-                // the last completed pass that built a reference took, at
+                // the last completed pass of the same kind (evaluation or
+                // improvement) took, at
                 // the rate the host delivers now, against the solver's budget
                 // for the window of the installed control (the window the
                 // solver publishes with, and the same budget function its
@@ -1673,14 +1675,19 @@ impl Driver {
                 // published policy evaluated there, and is not held back by
                 // that; whether it also improves is the solver's own
                 // admission.
-                let need = installed.as_ref().ok().zip(self.requests.pass_cpu_ns).map(|(control, cpu_ns)| Need {
+                // A pass for the renewal, for no applicable control, for an
+                // unproven ordering or the first one improves the reference;
+                // the others evaluate the published policy.
+                let improves = matches!(trigger, "first" | "renewal" | "unserved" | "ordering");
+                let pass_cpu_ns = if improves { self.requests.improvement_cpu_ns } else { self.requests.evaluation_cpu_ns };
+                let need = installed.as_ref().ok().zip(pass_cpu_ns).map(|(control, cpu_ns)| Need {
                     cpu_ns,
                     budget_ns: u64::try_from(mm_core::control::inventory::ResourceLimitedWork::budget(
                         control.published_at_ns, control.valid_until_ns,
                     ).as_nanos()).unwrap_or(u64::MAX),
                 });
                 if let Some(cause) = background::shortage(need).or_else(|| {
-                    (trigger == "renewal" || (trigger == "unserved" && installed.is_err()))
+                    (trigger == "renewal" || trigger == "ordering" || (trigger == "unserved" && installed.is_err()))
                         .then(|| background::stopped_shortage(Kind::FullReference)).flatten()
                 }) {
                     // Nothing is copied or queued: the statistics keep observing

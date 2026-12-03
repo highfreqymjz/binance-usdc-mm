@@ -36,7 +36,8 @@ impl SolverWork for usize {
 /// the live search) and not every fixed number of charges: after each read
 /// the next one is due once the work done reaches, at the rate measured so
 /// far (work charged per nanosecond since the budget began), the work of
-/// half the time then left. Reads therefore come closer together as the
+/// half the time then left, at the slower of the rate since the budget
+/// began and the rate over the last interval. Reads therefore come closer together as the
 /// deadline nears, their number grows only with the logarithm of the
 /// budget over the time of one charge, and a rate that drops (CPU stolen,
 /// preempted) is seen at the next read.
@@ -49,6 +50,8 @@ pub struct ResourceLimitedWork {
     /// and the total at which the deadline is read next.
     charged: u64,
     next_read: u64,
+    /// The last read: when, and the work charged by then.
+    last_read: Option<(std::time::Instant, u64)>,
 }
 
 impl ResourceLimitedWork {
@@ -64,7 +67,7 @@ impl ResourceLimitedWork {
 
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
-        Ok(Self { remaining: maximum, deadline, check, started, charged: 0, next_read: 0 })
+        Ok(Self { remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None })
     }
 
     /// Count `units` of work and read the deadline when it is due.
@@ -77,12 +80,26 @@ impl ResourceLimitedWork {
         if now >= self.deadline {
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
         }
-        let elapsed = now.saturating_duration_since(self.started).as_nanos();
         let left = self.deadline.saturating_duration_since(now).as_nanos();
-        // The work of half the time left at the measured rate; without a
-        // measurable rate yet, the next charge reads the clock again.
-        let ahead = if elapsed == 0 { 0 } else { u128::from(self.charged) * left / (2 * elapsed) };
+        // The work of half the time left at the slower of two measured
+        // rates: since the budget began, and over the last interval between
+        // reads (a rate that fell recently, CPU stolen or preempted, is not
+        // averaged away by a faster start). Without a measurable rate yet,
+        // the next charge reads the clock again.
+        let rate = |from: std::time::Instant, work: u64| -> Option<(u128, u128)> {
+            let nanos = now.saturating_duration_since(from).as_nanos();
+            (nanos != 0).then(|| (u128::from(self.charged.saturating_sub(work)), nanos))
+        };
+        let cumulative = rate(self.started, 0);
+        let recent = self.last_read.and_then(|(at, work)| rate(at, work));
+        let slower = match (cumulative, recent) {
+            // work₁/ns₁ ≤ work₂/ns₂ ⇔ work₁·ns₂ ≤ work₂·ns₁.
+            (Some(a), Some(b)) => Some(if a.0 * b.1 <= b.0 * a.1 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        let ahead = slower.map_or(0, |(work, nanos)| work * left / (2 * nanos));
         self.next_read = self.charged.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX).max(1));
+        self.last_read = Some((now, self.charged));
         Ok(())
     }
 
@@ -314,14 +331,14 @@ pub struct InventoryValues {
     /// the nodes cover the live decision's reads below every clock down to
     /// this one (`finite_horizon_values`), and no further.
     clock_floor: f64,
-    /// Per state, the error of its value that the calendar recursion does
-    /// not carry (#407 K5, final design §9), as a total (USDC score, never
-    /// per second): the forward error of the published policy's long-run
-    /// reference (g, b), whose bias the affine regime extends, and the
-    /// measured projection error of the state's published action (the
-    /// change of its total between the source reference's laws and this
-    /// solve's: `ReferenceSolveReport::ordering`). `PointValueStrip`
-    /// counts it once per state, beside the band and sojourn parts.
+    /// Per state, the numerical error of its value that the calendar
+    /// recursion does not carry (#407 K5, final design §9), as a total (USDC
+    /// score, never per second): the forward error of the published
+    /// policy's long-run reference (g, b), whose bias the affine regime
+    /// extends. `PointValueStrip` counts it once per state, beside the band
+    /// and sojourn parts. The drift of an action's total between two cuts is
+    /// not an error of these values (they are computed under this cut's
+    /// laws) and is not here (`OrderingCheck`).
     reference_error: Vec<f64>,
 }
 
@@ -502,12 +519,16 @@ impl InventoryValues {
     }
 
     /// The value score of the state `lots` at the publication clock (the
-    /// last node), with the bound on its error there: its reference error
-    /// and its sojourn-shaped part (a node carries no band error).
+    /// last node), with the bound on its error there: its reference error,
+    /// its sojourn-shaped part, and the numerical error the recursion carries
+    /// to that node (the affine limit's bound and what earlier segments
+    /// carried, inside the last segment's published error, which also holds
+    /// its chord: a bound, not tight at the node).
     pub fn at_clock(&self, lots: i64) -> Result<(f64, f64)> {
         let (state, _) = self.covered_indices((lots, lots))?;
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
-        Ok((self.scores[node][state], self.reference_error[state] + self.transient[node][state].abs()))
+        let carried = self.errors.last().copied().unwrap_or(0.0);
+        Ok((self.scores[node][state], self.reference_error[state] + self.transient[node][state].abs() + carried))
     }
 
     pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
@@ -813,22 +834,30 @@ pub struct WarmStart<'a> {
 /// action-difference error bounds are ε_a, ε_b, only an estimated
 /// difference beyond their sum proves the ordering"). For an action x at
 /// state i, ε_x = the numerical error of its total (the evaluation's
-/// residual plus its forward error) + its projection error: the change of
+/// residual plus its forward error) + its measured drift: the change of
 /// its total between the source reference's laws and this cut's, under
-/// this evaluation's (g, b). The projection error is measured, from the
-/// source's representative market to this cut's; it is not a bound on the
-/// market's next move.
+/// this evaluation's (g, b).
+///
+/// This is not a proof in the sense of §9. The drift is measured between
+/// two cuts, not a bound on the error of compressing the market to its
+/// representative state, and the numerical part rests on an estimate of
+/// κ₁ (Hager's, a lower bound on ‖A⁻¹‖₁). No bound on that compression
+/// error exists yet. A state counted as `proven` is one whose published
+/// action still leads by more than these measured errors; the check only
+/// decides whether improvement is wanted before the renewal, and nothing
+/// is sent on it. States whose source quote is no longer legal or valued
+/// here, or went back to Wait, are not proven.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrderingCheck {
     /// States whose published action leads its runner-up by more than the
-    /// sum of the two errors.
+    /// sum of the two measured errors, or that have no other action.
     pub proven: usize,
     /// The inventories (lots) of the states where it does not, or whose
     /// runner-up could not be valued here: improvement has economic value
     /// there.
     pub unproven: Vec<i64>,
-    /// Largest projection error of a published action (USDC total).
+    /// Largest measured drift of a published action or runner-up (USDC total).
     pub largest_projection_error: f64,
 }
 
@@ -866,6 +895,11 @@ pub struct ReferenceSolveReport {
     /// without a source reference.
     #[serde(deserialize_with = "Option::deserialize")]
     pub ordering: Option<OrderingCheck>,
+    /// Why the evaluation of the source policy that preceded this
+    /// improvement had no result (improvement then started from the source
+    /// policy itself, or from Wait where that has no evaluation).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub evaluation_failed: Option<String>,
     /// The first reason a chosen quote was not materialized, if any.
     #[serde(deserialize_with = "Option::deserialize")]
     pub materialization_stopped: Option<String>,
@@ -1825,7 +1859,10 @@ impl InventoryPolicy {
                                 published_laws[at] = Some(law);
                                 self.states[at].reference_action = Some(quote);
                             }
-                            None => failed += 1,
+                            None => {
+                                failed += 1;
+                                first_failure.get_or_insert_with(|| "a published quote's cycle leaves the lattice at its own inventory".into());
+                            }
                         },
                         Ok(None) => {
                             failed += 1;
@@ -1931,37 +1968,51 @@ impl InventoryPolicy {
         let gain_tolerance = reference.gain_residual + f64::EPSILON * gain_scale;
         work.charge(count.saturating_mul(4))?;
         let mut choices = Vec::with_capacity(count);
-        let mut reference_error = vec![reference.forward_error; count];
+        let reference_error = vec![reference.forward_error; count];
         let (mut proven, mut unproven, mut largest_projection) = (0usize, Vec::new(), 0.0_f64);
         for at in 0..count {
             let law = published[at];
             let score = law.score(at, &reference);
-            // The source's choice at this state, where its action is the
-            // published one: the change of the action's total between the
-            // source's laws and this cut's (its projection error).
-            let source = start.map(|start| &start.choices[at])
-                .filter(|_| start.is_some_and(|start| start.policy[at] == self.states[at].reference_action.as_ref().map(&geometry_of)));
+            let published_geometry = self.states[at].reference_action.as_ref().map(&geometry_of);
+            // The source's choice at this state, where its action (a quote
+            // or Wait) is the published one: the change of the action's
+            // total between the source's laws and this cut's, its measured
+            // drift.
+            let source = start.filter(|start| start.policy[at] == published_geometry).map(|start| &start.choices[at]);
             let projection = source.map(|source| (score - source.law.score(at, &reference)).abs());
             if let Some(projection) = projection {
-                reference_error[at] += projection;
                 largest_projection = largest_projection.max(projection);
             }
             let runner_up = runner_laws[at].take().map(|(geometry, runner_law, by_gain)| {
                 let runner_score = runner_law.score(at, &reference);
                 RunnerUp { geometry, margin: score - runner_score, by_gain, law: runner_law }
             });
-            if !improve && self.states[at].reference_action.is_some() {
-                // The ordering over the runner-up, both actions' errors added.
-                let runner_projection = runner_up.as_ref().zip(source.and_then(|source| source.runner_up.as_ref()))
-                    .filter(|(now, then)| now.geometry == then.geometry)
-                    .map(|(now, then)| (now.margin - score + then.law.score(at, &reference)).abs());
-                let holds = match (&runner_up, projection, runner_projection) {
-                    (Some(runner), Some(projection), Some(runner_projection)) => if runner.by_gain {
-                        law.expected_gain(&reference) - runner.law.expected_gain(&reference) > 2.0 * gain_tolerance
-                    } else {
-                        runner.margin > (numerical + projection) + (numerical + runner_projection)
-                    },
-                    _ => false,
+            if let Some(start) = start.filter(|_| !improve) {
+                // Every state of the evaluated policy is checked, Wait ones
+                // too. A source quote that is no longer legal or valued here,
+                // or that went back to Wait, is where the source's ordering
+                // no longer stands: improvement has value there. Otherwise
+                // the published action must lead its runner-up by more than
+                // both actions' numerical errors and measured drifts; a
+                // state whose source compared no other action has nothing to
+                // order.
+                let source_runner = start.choices[at].runner_up.as_ref();
+                let holds = if start.policy[at].is_some() && published_geometry.is_none() {
+                    false
+                } else {
+                    match (source_runner, &runner_up, projection) {
+                        (None, _, _) => true,
+                        (Some(then), Some(runner), Some(projection)) if then.geometry == runner.geometry => {
+                            let runner_projection = (score - runner.margin - then.law.score(at, &reference)).abs();
+                            largest_projection = largest_projection.max(runner_projection);
+                            if runner.by_gain {
+                                law.expected_gain(&reference) - runner.law.expected_gain(&reference) > 2.0 * gain_tolerance
+                            } else {
+                                runner.margin > (numerical + projection) + (numerical + runner_projection)
+                            }
+                        }
+                        _ => false,
+                    }
                 };
                 if holds {
                     proven += 1;
@@ -2024,6 +2075,7 @@ impl InventoryPolicy {
             forward_error: reference.forward_error,
             condition: reference.condition,
             ordering,
+            evaluation_failed: None,
             materialization_stopped: first_failure,
             values_stopped,
             queue_law_unavailable: None,
