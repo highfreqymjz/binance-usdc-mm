@@ -2902,6 +2902,11 @@ impl State {
             .and_then(|removal| review.queue_continuation_work(
                 in_flight_seconds, calendar_seconds.len(), position_limits, removal, own_lots, level_lots,
             )).unwrap_or(0.0);
+        // A reference cycle per post (`InventoryReview::reference_cycle_work`),
+        // at the largest order behind the displayed depth.
+        let cycle_work = review.reference_cycle_work(
+            &model.execution, in_flight_seconds, &calendar_seconds, own_lots, position_limits[0].max(position_limits[1]),
+        ).unwrap_or(0.0);
         let segments = (settlement.funding.len() + 1) as f64;
         let calendar = segments * states * states * (fills + 1.0);
         // The source reference this solve starts from (#407 K5, 后台最小估值):
@@ -2931,7 +2936,7 @@ impl State {
         }
         if improve {
             stages.extend([
-                ("quote scan", posts * (rows + fills)),
+                ("quote scan", posts * (rows + fills + cycle_work)),
                 ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
                 ("materialization", 2.0 * states * (rows + fills)),
                 ("calendar values", calendar),
@@ -3031,7 +3036,7 @@ impl State {
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
-                in_flight_seconds, removal, own_lots, level_lots, position_limits, &calendar_seconds, queue_end, &mut work,
+                in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
