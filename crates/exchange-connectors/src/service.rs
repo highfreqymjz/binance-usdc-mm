@@ -21,6 +21,7 @@ pub const QUERY_LATE: &str = "query response exceeded its bounded completion dea
 
 fn persist_response(
     engine: &mut Engine,
+    kind: Kind,
     id: u64,
     response: &Response,
     maximum: usize,
@@ -32,7 +33,15 @@ fn persist_response(
     // Status, headers and partial bytes are evidence too. A JSON envelope
     // retains arbitrary body bytes without requiring a complete UTF-8 body.
     engine.apply(Event::ServiceResponse { id, raw })?;
-    engine.commit_pending()
+    // A read's response is group-committed (`Engine::deferrable`): every
+    // later send's durable attempt and every reconciliation commits it
+    // first. Synced here it held the event thread 70–150 ms per read on
+    // Tokyo. A protective response stays durable at once.
+    if kind.reads_only() {
+        Ok(())
+    } else {
+        engine.commit_pending()
+    }
 }
 
 pub fn deadman_request(binding: &Binding, countdown_ms: u64) -> Result<WireRequest> {
@@ -133,9 +142,6 @@ pub(crate) struct PendingRead {
     /// judged on arrival, not on when the event thread next looked.
     receiver: std::sync::mpsc::Receiver<(Result<Response>, std::time::Instant)>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// The worker of a read whose attempt is not yet durable: started by
-    /// `launch` after one commit of every staged attempt.
-    staged: Option<Box<dyn FnOnce() + Send>>,
 }
 pub(crate) struct AsyncReads {
     pending: Vec<PendingRead>,
@@ -186,26 +192,6 @@ impl AsyncReads {
                 pending.abandoned = true;
             }
         }
-        // A staged read was never started: nothing can still answer it.
-        self.pending.retain(|p| p.staged.is_none());
-        Ok(())
-    }
-    /// Starts the staged reads: first one commit makes every staged attempt
-    /// (and every record before it) durable, so no read leaves before its
-    /// reservation is on disk, and the reads of one wave share that fsync.
-    pub fn launch(&mut self, engine: &mut Engine) -> Result<()> {
-        if self.pending.iter().all(|p| p.staged.is_none()) {
-            return Ok(());
-        }
-        engine.commit_pending()?;
-        for pending in &mut self.pending {
-            if let Some(worker) = pending.staged.take() {
-                std::thread::Builder::new()
-                    .name("recovery-read".into())
-                    .spawn(worker)
-                    .map_err(|_| "unable to start recovery read worker")?;
-            }
-        }
         Ok(())
     }
     pub fn completed_id(&self) -> Option<u64> {
@@ -249,6 +235,7 @@ impl AsyncReads {
                 }
                 Ok((Ok(response), _)) => persist_response(
                     engine,
+                    pending.kind,
                     pending.id,
                     &response,
                     pending.maximum_response_bytes,
@@ -313,6 +300,7 @@ impl AsyncReads {
                 Ok(response) => {
                     persist_response(
                         engine,
+                        pending.kind,
                         pending.id,
                         &response,
                         pending.maximum_response_bytes,
@@ -531,18 +519,22 @@ impl AsyncReads {
                 })();
                 let _ = sender.send((result, std::time::Instant::now()));
             };
-            // An attempt still pending in the journal (a deferred query
-            // attempt) is staged until `launch` has made it durable; a
-            // durable one (every protective write) starts at once.
-            let staged = if engine.pending_records() > 0 {
-                Some(Box::new(worker) as Box<dyn FnOnce() + Send>)
-            } else {
-                std::thread::Builder::new()
-                    .name("recovery-read".into())
-                    .spawn(worker)
-                    .map_err(|_| "unable to start recovery read worker")?;
-                None
-            };
+            // A read leaves at once; its attempt is group-committed. A read
+            // cannot change venue state, and a crash that loses its attempt
+            // loses nothing the budget needs: after a restart the budget is
+            // not ready until it is reconciled against the venue's own
+            // counters (`RequestBudget::after_restart`, `reconcile`), which
+            // include every request that left. Waiting for the attempt's
+            // fsync cost each recovery wave 70–150 ms on Tokyo (once 1.3 s)
+            // and pushed cycles past `maximum_cycle_ms`. A protective write
+            // never leaves before its attempt is durable.
+            if !kind.reads_only() {
+                engine.commit_pending()?;
+            }
+            std::thread::Builder::new()
+                .name("recovery-read".into())
+                .spawn(worker)
+                .map_err(|_| "unable to start recovery read worker")?;
             self.pending.push(PendingRead {
                 abandoned: false,
                 kind,
@@ -555,7 +547,6 @@ impl AsyncReads {
                     .ok_or("service completion deadline overflow")?,
                 receiver,
                 permit,
-                staged,
             });
             Err(READ_PENDING.into())
         }

@@ -1921,11 +1921,6 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
     fn now_ns(&mut self) -> Result<u64> {
         self.clock.now_ns()
     }
-    fn launch(&mut self, engine: &mut Engine) -> Result<()> {
-        self.reads
-            .as_mut()
-            .map_or(Ok(()), |reads| reads.launch(engine))
-    }
     fn query(
         &mut self,
         engine: &mut Engine,

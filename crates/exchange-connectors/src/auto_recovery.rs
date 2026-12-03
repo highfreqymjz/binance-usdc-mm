@@ -201,12 +201,6 @@ pub trait Io {
         pager: &mut FundingPager,
     ) -> Result<()>;
     fn now_ns(&mut self) -> Result<u64>;
-    /// Starts the reads staged by `query`/`page` in this step, after one
-    /// commit makes their attempts durable (`service::AsyncReads::launch`).
-    /// Synchronous transports have nothing to start.
-    fn launch(&mut self, _engine: &mut Engine) -> Result<()> {
-        Ok(())
-    }
 }
 /// The answers of one wave of reads, by position; a tolerated refusal is
 /// an answer too.
@@ -444,8 +438,7 @@ impl Recovery {
         self.read_commission
     }
     /// One step of the cycle: the reads of the current wave are sent or
-    /// collected, and the staged ones started after one commit of their
-    /// attempts (`Io::launch`), whatever the step's outcome.
+    /// collected.
     pub fn step(
         &mut self,
         engine: &mut Engine,
@@ -454,7 +447,6 @@ impl Recovery {
     ) -> Result<Progress> {
         let entered = (self.stage, io.now_ns().unwrap_or(0));
         let result = self.step_reads(engine, session, io);
-        let launched = io.launch(engine);
         if self.stage_trace.len() < 64 {
             let now = io.now_ns().unwrap_or(entered.1);
             self.stage_trace.push((entered.0, entered.1, now.saturating_sub(entered.1)));
@@ -468,22 +460,13 @@ impl Recovery {
                 reason: "account_refresh_required".into(),
             })?;
         }
-        if let Err(reason) = &launched {
-            eprintln!("account refresh required: read launch failed: {reason}");
-            engine.apply(Event::Trip {
-                reason: "account_refresh_required".into(),
-            })?;
-        }
         if result.as_ref().is_err_and(|e| {
             e == binance_account::SNAPSHOT_CHANGED || e == "account facts expired during recovery"
         }) {
-            launched?;
             self.stage = Stage::Done;
             return Ok(Progress::AccountChanged);
         }
-        let progress = result?;
-        launched?;
-        Ok(progress)
+        result
     }
     fn step_reads(
         &mut self,
@@ -1520,8 +1503,7 @@ impl Refresh {
         })?;
         Ok(RefreshProgress::Escalate(reason))
     }
-    /// One step; the staged reads are started after one commit of their
-    /// attempts (`Io::launch`), whatever the step's outcome.
+    /// One step: the reads of the current wave are sent or collected.
     pub fn step(
         &mut self,
         engine: &mut Engine,
@@ -1529,7 +1511,6 @@ impl Refresh {
         io: &mut impl Io,
     ) -> Result<RefreshProgress> {
         let result = self.step_reads(engine, session, io);
-        let launched = io.launch(engine);
         // In-flight or budget waits keep the old bounded expiry, and so does
         // a read that failed to arrive (transport, rejection, lost worker):
         // a missing read says nothing about the account, the next light
@@ -1545,22 +1526,13 @@ impl Refresh {
                 reason: "account_refresh_required".into(),
             })?;
         }
-        if let Err(reason) = &launched {
-            eprintln!("account refresh required: read launch failed: {reason}");
-            engine.apply(Event::Trip {
-                reason: "account_refresh_required".into(),
-            })?;
-        }
         if result.as_ref().is_err_and(|e| {
             e == binance_account::SNAPSHOT_CHANGED || e == "account facts expired during recovery"
         }) {
-            launched?;
             self.stage = RefreshStage::Done;
             return Self::escalate(engine, result.unwrap_err());
         }
-        let progress = result?;
-        launched?;
-        Ok(progress)
+        result
     }
     fn step_reads(
         &mut self,
