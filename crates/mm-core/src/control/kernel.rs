@@ -3950,7 +3950,12 @@ impl InventoryReview {
         // One source for every command law (`fill::CommandClock`), the
         // same the live scan reads.
         let clock = super::fill::CommandClock::of(execution);
-        let accepted = clock.accepted()?;
+        // The Post rejection share: a point, or before the Post's first own
+        // answer its support [0, ρ̄] (#409 C8), valued at its 0 end with ρ̄
+        // moved into the truncation error (`truncated_cycle` 5). The
+        // support and the accepted clock at that end come with the command
+        // law's cold start (#638, #639); without them it is Unknown.
+        let (accepted, rejection_bound) = (clock.accepted()?, 0.0);
         // A new Post joins the back of its level: the lots ahead are the
         // others' displayed lots there, a point (final design §6); the
         // continuation's removal moves it up from there.
@@ -4045,7 +4050,9 @@ impl InventoryReview {
                 nodes.push(touch(v, work)?);
             }
             let post_touch = PostTouch { steps, never, calendar: solved.calendar.clone(), nodes };
-            cycle.truncated = truncated_cycle(&solved, table, &clock, queue, lots, live, edge, s * u, &margins, &post_touch, work)?;
+            cycle.truncated = truncated_cycle(
+                &solved, table, &clock, queue, lots, live, rejection_bound, edge, s * u, &margins, &post_touch, work,
+            )?;
         }
         if !(cycle.seconds.is_finite() && cycle.seconds > 0.0 && cycle.profit.is_finite() && cycle.capital_seconds.is_finite()) {
             return Err("Unknown: reference cycle is not finite or has no duration".into());
@@ -4113,8 +4120,8 @@ impl PostTouch {
 #[allow(clippy::too_many_arguments)]
 fn truncated_cycle(
     solved: &QueueContinuationLaw, table: &QueueContinuation, clock: &super::fill::CommandClock<'_>,
-    queue: i64, lots: i64, live: f64, edge: f64, money_per_tick: f64, margins: &[f64], post_touch: &PostTouch,
-    work: &mut dyn SolverWork,
+    queue: i64, lots: i64, live: f64, rejection_bound: f64, edge: f64, money_per_tick: f64, margins: &[f64],
+    post_touch: &PostTouch, work: &mut dyn SolverWork,
 ) -> Result<Vec<CycleTruncation>> {
     let months = solved.calendar.len() - 1;
     if months == 0 {
@@ -4668,7 +4675,9 @@ fn truncated_cycle(
         // pending at v; the Post law's discretization moves its steps. The
         // capital of an order not yet in the book: at most its margin over
         // E[min(s_P, v)].
-        let touched = post_touch.coupling(g)? + (1.0 - live) + discretization[0];
+        // A rejection share known only within [0, ρ̄], valued at 0: at most
+        // ρ̄ more of the Posts end at once with nothing filled.
+        let touched = post_touch.coupling(g)? + (1.0 - live) + rejection_bound + discretization[0];
         add(2.0 * touched, 2.0 * v * touched);
         // (6) The law read at v (the ends by v, then the terminal flight's
         // ends) and the computed one both have mass one, so a value V read
