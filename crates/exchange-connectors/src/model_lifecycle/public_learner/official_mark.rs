@@ -430,11 +430,13 @@ pub(in crate::model_lifecycle) struct Learning {
 /// per event (in units of β).
 ///
 /// Quantity. Both marks are kept by the class key of the trade
-/// (`mm_core::joint::response::ClassKey`: today its total quantity under
-/// the installed law's mark categories), so the published law is the joint one of quantity,
-/// price mark and memory mark: E[J | aggressor, category] and
-/// E[g | aggressor, category]. A quantity outside every category has no
-/// class and contributes nothing.
+/// (`mm_core::joint::response::ClassKey`: its ordinary quantity nq under
+/// the installed law's mark categories, with a category of nq = 0), so the
+/// published law is the joint one of the service quantity, price mark and
+/// memory mark: the frequency of each category, E[nq | aggressor, category],
+/// E[J | aggressor, category] and E[g | aggressor, category]. A trade
+/// without nq, or with a quantity outside every category, has no class and
+/// contributes nothing.
 ///
 /// Prospective error. Before a J joins its category's sums it is compared
 /// with the category's mean so far (the forecast the law would have made of
@@ -453,9 +455,9 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     open: Option<OpenTrade>,
     market_basis_sha256: Option<String>,
     /// [aggressor sell, aggressor buy][mark category] =
-    /// (n, Σ g, Σ J, Σ J², m, Σ e, Σ e²), J and e in ticks; categories are
-    /// the law's bins in order, then its tail.
-    sums: [Vec<[f64; 7]>; 2],
+    /// (n, Σ g, Σ J, Σ J², m, Σ e, Σ e², Σ nq lots), J and e in ticks;
+    /// categories are `ClassKey`'s: nq = 0, the law's bins in order, its tail.
+    sums: [Vec<[f64; 8]>; 2],
 }
 
 /// The start of one covered interval between two consecutive Official Mark
@@ -478,8 +480,10 @@ struct ResponseAnchor {
 #[derive(Clone, Copy)]
 struct OpenTrade {
     side: usize,
-    /// Mark category of the quantity; None outside every category.
+    /// Class category of the ordinary quantity; None without one.
     category: Option<usize>,
+    /// The ordinary quantity, lots.
+    lots: f64,
     strength: f64,
     /// bid + ask of the external touch, ticks (twice the mid).
     doubled_mid_ticks: i64,
@@ -503,13 +507,13 @@ impl TradeImpacts {
             // The memory is excited by the trade's total quantity
             // (`MarketState::observe_trade`); the class is keyed separately.
             let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
-            let category = mm_core::joint::response::ClassKey::category(
-                &law.parameters.channels[channel].marks,
-                mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?,
-            );
+            let keyed = mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?;
+            let category = keyed.and_then(|lots| mm_core::joint::response::ClassKey::category(
+                &law.parameters.channels[channel].marks, lots,
+            ));
             let touch = state.external_touch()?;
             Ok((model.market_basis_sha256()?, OpenTrade {
-                side: usize::from(trade.side > 0), category, strength,
+                side: usize::from(trade.side > 0), category, lots: keyed.unwrap_or(0) as f64, strength,
                 doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
             }))
         })();
@@ -528,7 +532,7 @@ impl TradeImpacts {
             let jump = (current.doubled_mid_ticks - previous.doubled_mid_ticks) as f64 / 2.0;
             let sums = &mut self.sums[previous.side];
             if sums.len() <= category {
-                sums.resize(category + 1, [0.0; 7]);
+                sums.resize(category + 1, [0.0; 8]);
             }
             let sum = &mut sums[category];
             // Score the forecast this J had before it enters the mean.
@@ -539,7 +543,7 @@ impl TradeImpacts {
                 [sum[4], sum[5], sum[6]]
             };
             let next = [sum[0] + 1.0, sum[1] + previous.strength, sum[2] + jump, sum[3] + jump * jump,
-                scored[0], scored[1], scored[2]];
+                scored[0], scored[1], scored[2], sum[7] + previous.lots];
             if next.iter().all(|value| value.is_finite()) {
                 *sum = next;
             }
@@ -550,31 +554,22 @@ impl TradeImpacts {
         self.sums.iter().flatten().flatten().all(|value| value.is_finite())
     }
 
-    /// The sample means of one aggressor side over all its events and by
-    /// quantity class of `marks`; None without an event. Categories are
-    /// taken in increasing quantity; one without an observed event joins
-    /// the class below it (the first observed class, for those below it).
+    /// The sample means of one aggressor side over all its keyed events and
+    /// by class of `marks`; None without an event. A category without an
+    /// observed event is no class: nothing joins a neighbouring one.
     fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw)
         -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
     {
         let sums = &self.sums[side];
-        let categories = mm_core::joint::response::ClassKey::categories(marks);
-        let mut total = [0.0; 7];
-        let mut classes: Vec<(i64, [f64; 7])> = Vec::new();
-        let mut leading = None;
-        for (lower, index) in categories {
-            let sum = sums.get(index).copied().unwrap_or([0.0; 7]);
+        let mut total = [0.0; 8];
+        let mut classes: Vec<(i64, [f64; 8])> = Vec::new();
+        for (lower, index) in mm_core::joint::response::ClassKey::categories(marks) {
+            let sum = sums.get(index).copied().unwrap_or([0.0; 8]);
             for (total, value) in total.iter_mut().zip(sum) {
                 *total += value;
             }
             if sum[0] >= 1.0 {
-                classes.push((leading.take().unwrap_or(lower), sum));
-            } else if let Some((_, class)) = classes.last_mut() {
-                for (class, value) in class.iter_mut().zip(sum) {
-                    *class += value;
-                }
-            } else {
-                leading.get_or_insert(lower);
+                classes.push((lower, sum));
             }
         }
         let [n, strength, jump, squared, ..] = total;
@@ -585,9 +580,10 @@ impl TradeImpacts {
                 jump_ticks: jump / n,
                 jump_ticks_squared: squared / n,
             },
-            classes.into_iter().map(|(lower_lots, [n, strength, jump, squared, scored, error, error_squared])| {
+            classes.into_iter().map(|(lower_lots, [n, strength, jump, squared, scored, error, error_squared, lots])| {
                 mm_core::joint::response::QuantityImpact {
-                    lower_lots, events: n as u64, excitation_strength: strength / n, jump_ticks: jump / n,
+                    lower_lots, events: n as u64, mean_lots: lots / n,
+                    excitation_strength: strength / n, jump_ticks: jump / n,
                     jump_ticks_squared: squared / n,
                     forecast_events: scored as u64,
                     forecast_error_ticks: if scored > 0.0 { error / scored } else { 0.0 },
