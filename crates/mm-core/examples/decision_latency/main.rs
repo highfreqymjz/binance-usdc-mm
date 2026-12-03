@@ -60,6 +60,12 @@ fn venue_limits() -> std::collections::BTreeMap<String, mm_core::request_budget:
     ].into()
 }
 
+/// LOT_SIZE maxQty of the venue's SOLUSDC filter, quantity atoms (0.01 SOL):
+/// 1,000,000 SOL. The deployment derives the model support from it
+/// (`deploy/bin/mm-mkconfig.py`: maximum_order_lots = maximum_inventory_lots
+/// = max_quantity / lot), so anything sized by the support is sized by this.
+const VENUE_MAX_QUANTITY_ATOMS: i64 = 100_000_000;
+
 fn config(expires_ns: u64) -> Result<mm_core::engine::Config> {
     let requests = mm_core::request_budget::ManagedRequests {
         budget: mm_core::request_budget::RequestBudget::new(
@@ -81,13 +87,13 @@ fn config(expires_ns: u64) -> Result<mm_core::engine::Config> {
             "limits": {
                 "symbol": "SOLUSDC", "version": 1,
                 "units": { "price_decimals": 2, "quantity_decimals": 2, "tick": 1, "lot": 1 },
-                "min_price": 1, "max_price": 10_000_000, "min_quantity": 1, "max_quantity": 1_000_000,
+                "min_price": 1, "max_price": 10_000_000, "min_quantity": 1, "max_quantity": VENUE_MAX_QUANTITY_ATOMS,
                 "min_notional_product_atoms": 50_000
             },
             "market_limits": {
                 "symbol": "SOLUSDC", "version": 1,
                 "units": { "price_decimals": 2, "quantity_decimals": 2, "tick": 1, "lot": 1 },
-                "min_price": 1, "max_price": 10_000_000, "min_quantity": 1, "max_quantity": 1_000_000,
+                "min_price": 1, "max_price": 10_000_000, "min_quantity": 1, "max_quantity": VENUE_MAX_QUANTITY_ATOMS,
                 "min_notional_product_atoms": 50_000
             },
             "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 4,
@@ -537,6 +543,13 @@ fn run() -> Result<()> {
         mm_core::joint::controller::fingerprint(&state.config.contract)?, market, execution, support, expires_ns, watermark(1),
     );
     model.validate()?;
+    // The support exactly as the deployment derives it: never lowered here,
+    // so a structure sized by it shows its real footprint.
+    if model.support.maximum_inventory_lots != VENUE_MAX_QUANTITY_ATOMS / units.lot
+        || model.support.maximum_order_lots != VENUE_MAX_QUANTITY_ATOMS / units.lot
+    {
+        return Err("bench model support differs from the venue maximum quantity".into());
+    }
     let model_sha256 = model.sha256()?;
 
     // Public facts at the cut: SOL ~72.34, one-tick spread, 20 levels of
