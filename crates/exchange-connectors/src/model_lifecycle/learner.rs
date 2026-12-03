@@ -3872,6 +3872,14 @@ impl ControlSolver {
             // The continuation, its model and the release all stand at the
             // snapshot's cut: the event thread hands over confirmed cuts only.
             let solve_cut = current.position.clone();
+            // The disposal depth law tracks the inventories this funded
+            // continuation can hold (#407 K4/K6), not the model's support.
+            if let Some((_, _, state)) = solve_cut.as_ref()
+                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns, m.support.maximum_inventory_lots)
+                && let Ok(lots) = usize::try_from(lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()))
+            {
+                current.exit_depth.require(lots);
+            }
             // The reference in force already answers this cut: it values this
             // model under these constraint prices and this authorization, no
             // decision asked for evidence past its own, its renewal is not

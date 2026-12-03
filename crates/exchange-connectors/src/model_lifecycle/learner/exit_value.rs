@@ -61,7 +61,7 @@ pub(super) fn rows(
         }
         None => Interval::point(0.0),
     };
-    let disposal = DisposalLaw::at_cut(state, model, depth, mark_variance_point)?;
+    let disposal = DisposalLaw::at_cut(state, depth, mark_variance_point)?;
     let cutoff = state
         .config
         .mandate
@@ -216,7 +216,12 @@ struct Crossing {
 /// stood, discounted by exp(−κ·age):
 ///   P(D = d)                   = m_d / Σ m,
 ///   E[Σ_{j≤m} dist_j ; D = d]  = cost[d][m−1] / Σ m              (m ≤ d),
-/// m_d the discounted seconds with D = d. `changes` counts (discounted) how
+/// m_d the discounted seconds with D = d. K is the largest |q| any funded
+/// continuation has needed (`require`): only those inventories are ever
+/// disposed; deeper depth is one cell. The cost rows are allocated only for
+/// the d that occur. Peak memory per side: (K + 1) for the masses and ages
+/// plus Σ_{d occurring} d ≤ K(K+1)/2 cost cells, f64; the profile of one
+/// record holds at most K prefix sums per side. `changes` counts (discounted) how
 /// often the side's profile changed: Σ m over it is the mean time a
 /// displayed profile stands, the time between two independent draws of the
 /// law (`DisposalLaw`).
@@ -251,6 +256,9 @@ struct Crossing {
 pub(super) struct ExitDepthLaw {
     /// (tick atoms, lot atoms, lots tracked) of the sums.
     basis: Option<(i64, i64, usize)>,
+    /// The lots the funded continuation needs tracked (`require`); None
+    /// before the first solve, when nothing is observed.
+    needed: Option<usize>,
     sides: [DepthSide; 2],
     /// κ, 1/s.
     rate: f64,
@@ -269,7 +277,8 @@ pub(super) struct ExitDepthLaw {
 struct DepthSide {
     seconds: Vec<f64>,
     age: Vec<f64>,
-    cost: Vec<Vec<f64>>,
+    /// cost[d][m − 1], m ≤ d, only for the d that occurred.
+    cost: BTreeMap<usize, Vec<f64>>,
     changes: f64,
     forecast: Option<DepthForecast>,
     score: DepthScore,
@@ -333,7 +342,7 @@ impl ExitDepthLaw {
                 *age = factor * (*age + delta * *mass);
                 *mass *= factor;
             }
-            for cell in side.cost.iter_mut().flatten() {
+            for cell in side.cost.values_mut().flatten() {
                 *cell *= factor;
             }
             side.changes *= factor;
@@ -369,21 +378,32 @@ impl ExitDepthLaw {
         self.rate
     }
 
+    /// Track at least `lots`: the largest |q| of the funded continuation
+    /// being solved. K never shrinks (a smaller domain reads the cells it
+    /// needs); growing past it rebuilds the law, since the deeper cells were
+    /// merged into the old D ≥ K cell.
+    pub(super) fn require(&mut self, lots: usize) {
+        self.needed = Some(self.needed.map_or(lots, |needed| needed.max(lots)));
+    }
+
+    /// The lots tracked, when the law has a basis.
+    pub(super) fn tracked(&self) -> Option<usize> {
+        self.basis.map(|(_, _, tracked)| tracked)
+    }
+
     /// Credit the profile that stood until this record, score a forecast
     /// whose target it reached, freeze a new one, then take the profile the
     /// record leaves standing.
     pub(super) fn observe(&mut self, after: &State) {
         let now = after.clock_ns;
         let units = after.config.contract.units();
-        let Some(tracked) = after.model.as_ref()
-            .and_then(|model| usize::try_from(model.support.maximum_inventory_lots).ok()) else { return };
+        let Some(tracked) = self.needed else { return };
         let basis = (units.tick, units.lot, tracked);
         if self.basis != Some(basis) {
-            *self = Self { basis: Some(basis), scale_ns: now, ..Self::default() };
+            *self = Self { basis: Some(basis), needed: Some(tracked), scale_ns: now, ..Self::default() };
             for side in &mut self.sides {
                 side.seconds = vec![0.0; tracked + 1];
                 side.age = vec![0.0; tracked + 1];
-                side.cost = (0..=tracked).map(|d| vec![0.0; d]).collect();
             }
         }
         if self.rate * self.offset(now) > MAXIMUM_SCALE_EXPONENT {
@@ -400,7 +420,8 @@ impl ExitDepthLaw {
                     let d = prefix.len();
                     side.seconds[d] += weight;
                     side.age[d] -= middle * weight;
-                    for (sum, value) in side.cost[d].iter_mut().zip(prefix) {
+                    let cost = side.cost.entry(d).or_insert_with(|| vec![0.0; d]);
+                    for (sum, value) in cost.iter_mut().zip(prefix) {
                         *sum += weight * value;
                     }
                 }
@@ -610,7 +631,7 @@ struct SideLaw {
 }
 
 impl DisposalLaw {
-    fn at_cut(state: &State, model: &Model, law: &ExitDepthLaw, variance: Option<f64>) -> Result<Self> {
+    fn at_cut(state: &State, law: &ExitDepthLaw, variance: Option<f64>) -> Result<Self> {
         let contract = &state.config.contract;
         let units = contract.units();
         let scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -622,7 +643,7 @@ impl DisposalLaw {
         let fees = contract.fee_schedule.as_ref().filter(|fees| fees.usable_at(state.clock_ns / 1_000_000))
             .ok_or("Unknown: exit valuation lacks an eligible fee schedule")?;
         let taker_rate = fees.taker_fee_millibp as f64 / mm_core::contracts::FEE_RATE_DENOMINATOR as f64;
-        let tracked = usize::try_from(model.support.maximum_inventory_lots).map_err(|_| "inventory support overflow")?;
+        let tracked = law.tracked().ok_or("Unknown: the displayed depth law has no observations yet")?;
         let margin_atoms = mark.margin_atoms()?;
         let margin = (0..=tracked).map(|lots| -> Result<f64> {
             let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(units.lot))
@@ -631,7 +652,7 @@ impl DisposalLaw {
         }).collect::<Result<Vec<f64>>>()?;
         let variance = variance.filter(|rate| rate.is_finite() && *rate >= 0.0);
         let mut sides = [None, None];
-        if law.basis == Some((units.tick, units.lot, tracked)) {
+        if law.basis == Some((units.tick, units.lot, tracked)) && law.needed == Some(tracked) {
             for (slot, side) in sides.iter_mut().zip(&law.sides) {
                 // Ratios of sums stored relative to the same t₀: the common
                 // discount factor cancels.
@@ -641,13 +662,13 @@ impl DisposalLaw {
                 }
                 let mass: Vec<f64> = side.seconds.iter().map(|seconds| seconds / total).collect();
                 let mut covered_cost = vec![0.0; tracked + 1];
-                for (d, costs) in side.cost.iter().enumerate() {
+                for (&d, costs) in &side.cost {
                     for (m, cost) in costs.iter().enumerate().take(d) {
                         covered_cost[m + 1] += cost / total;
                     }
                 }
                 let partial_cost: Vec<f64> = (0..=tracked)
-                    .map(|d| if d == 0 { 0.0 } else { side.cost[d][d - 1] / total }).collect();
+                    .map(|d| side.cost.get(&d).and_then(|costs| costs.last()).map_or(0.0, |cost| cost / total)).collect();
                 let stand = (side.changes > 0.0).then(|| total / side.changes);
                 let renewal = match (stand, variance) {
                     (Some(tau), Some(v)) if mass[0] < 1.0 => {
