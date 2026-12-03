@@ -474,19 +474,142 @@ pub struct ExecutionEvidence {
     pub touch_exposure_seconds: f64,
     pub tracked_orders: u64,
     pub through: Watermark,
-    /// Own resting generations whose same-price queue ahead was depleted,
-    /// and the ordinary aggressor lots and queue lots behind the
-    /// service-fraction estimate.
+    /// Written by releases that estimated a scalar trade share of queue
+    /// depletion. Kept so their records still read; nothing consumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_service: Option<QueueServiceEvidence>,
+    pub queue_service: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The law of the external queue ahead of an own resting order leaving
+/// without a trade (final design §6, §12): a public base law and its
+/// private calibration.
+///
+/// Base law (public data only): every ordinary lot displayed at a touch
+/// level is removed without a trade at the same rate, the identifiable
+/// removed lots over the displayed lot-seconds of the best level of that
+/// side. "Identifiable" is the fall of the level that no aggregate trade
+/// at its price accounts for; a removal offset by an addition inside one
+/// depth update is not observable and not counted. It is the continuous
+/// form of the design's uniform (hypergeometric) allocation and a testable
+/// hypothesis, not a fact.
+///
+/// Calibration (own orders only): the odds ω that a removed lot is ahead of
+/// an own order relative to that uniform allocation, from the removals
+/// ahead of own resting generations that their fills and the prints
+/// identify. ω = 1 without own evidence: the base law itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QueueServiceEvidence {
-    pub generations: u64,
-    pub traded_lots: u64,
-    pub depleted_lots: u64,
+pub struct QueueRemovalLaw {
+    /// Removals per displayed lot and second at the best bid (0) and the
+    /// best ask (1), 1/s.
+    pub per_lot_second: [f64; 2],
+    /// Odds that a removed lot is ahead of an own order, relative to the
+    /// uniform allocation.
+    pub ahead_odds: f64,
+    pub evidence: QueueRemovalEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueRemovalEvidence {
+    /// Identifiable removed lots at the best bid and ask, and the displayed
+    /// lot-seconds they were counted on.
+    pub removed_lots: [f64; 2],
+    pub lot_seconds: [f64; 2],
+    /// Own resting generations whose label matured: those a fill reached
+    /// and those that ended unreached (left-censored).
+    pub reached_generations: u64,
+    pub unreached_generations: u64,
+    /// Removals ahead over those generations (the expected count of the
+    /// censored ones) and the count the uniform allocation expects.
+    pub ahead_removed_lots: f64,
+    pub uniform_ahead_removed_lots: f64,
+}
+
+/// The law of the ordinary (non-RPI) quantity of one aggregate trade, in
+/// lots (final design §2.1, §6): the public `nq` of the prints of one
+/// aggressor side, as frequencies on the quantity bins of the market law
+/// installed while they were counted, with a geometric tail past them and a
+/// point mass at zero (a print matched only against RPI liquidity). RPI
+/// orders are not in the ordinary book, so this, not the total quantity q,
+/// is the quantity that the same-price queue of ordinary orders takes. It
+/// is the base law of the service an own order's queue receives; that the
+/// whole of nq serves its price in priority order is a hypothesis, which
+/// the private labels of the queue removal law test jointly with the
+/// uniform removal allocation. Prints without `nq` are not in the law.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryQuantityLaw {
+    /// P(nq = 0).
+    pub zero: f64,
+    /// (lower, upper, probability), lots, increasing and disjoint, lower ≥ 1.
+    pub bins: Vec<(i64, i64, f64)>,
+    /// P(nq ≥ tail_start) and the success probability of its geometric law.
+    pub tail_start: i64,
+    pub tail_probability: f64,
+    pub tail_success: f64,
+    /// Prints counted, and prints left out for lack of `nq`.
+    pub prints: u64,
+    pub prints_without_ordinary: u64,
+}
+
+impl OrdinaryQuantityLaw {
+    /// P(nq ≥ threshold): uniform within a bin, geometric past the tail start.
+    pub fn tail(&self, threshold: i64) -> f64 {
+        if threshold <= 0 {
+            return 1.0;
+        }
+        let mut mass = 0.0;
+        for &(lower, upper, probability) in &self.bins {
+            let first = threshold.max(lower);
+            if first <= upper {
+                mass += probability * (upper - first + 1) as f64 / (upper - lower + 1) as f64;
+            }
+        }
+        if self.tail_probability > 0.0 {
+            let beyond = threshold.saturating_sub(self.tail_start).max(0);
+            mass += self.tail_probability * (1.0 - self.tail_success).powf(beyond as f64);
+        }
+        mass.clamp(0.0, 1.0)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mass = self.zero + self.tail_probability + self.bins.iter().map(|bin| bin.2).sum::<f64>();
+        if self.prints == 0
+            || !(self.zero >= 0.0 && self.tail_probability >= 0.0)
+            || !(self.tail_success > 0.0 && self.tail_success <= 1.0)
+            || self.tail_start < 1
+            || self.bins.iter().any(|&(lower, upper, probability)| lower < 1 || upper < lower
+                || upper >= self.tail_start || !(probability >= 0.0))
+            || self.bins.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+            || !((mass - 1.0).abs() <= (self.bins.len() + 2) as f64 * f64::EPSILON)
+        {
+            return Err("invalid ordinary quantity law".into());
+        }
+        Ok(())
+    }
+}
+
+impl QueueRemovalLaw {
+    /// The rate at which one lot ahead of an own order on `side` (+1 a
+    /// bid, −1 an ask) leaves without a trade, 1/s.
+    pub fn ahead_rate(&self, side: i8) -> f64 {
+        self.per_lot_second[usize::from(side < 0)] * self.ahead_odds
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let evidence = &self.evidence;
+        if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
+            || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
+            || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
+                .chain([&evidence.ahead_removed_lots, &evidence.uniform_ahead_removed_lots])
+                .any(|value| !(value.is_finite() && *value >= 0.0))
+            || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
+        {
+            return Err("invalid queue removal law".into());
+        }
+        Ok(())
+    }
 }
 
 pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
@@ -561,15 +684,22 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLaw {
-    /// Enclosure of the share of the external queue ahead of an own resting
-    /// order that ordinary same-price aggressor trades consume; the rest
-    /// leaves by cancellation (final design §6). [0, 1] while unidentified.
-    pub service_fraction: Interval,
-    /// Point estimate of the same share from real own-order lifecycles and
-    /// public prints: ΣT/ΣD over generations. None (Unknown) without
-    /// evidence; never a default. The point FIFO law consumes it.
+    /// Written by releases that used a scalar trade share of queue
+    /// depletion. Kept so their records still read; nothing consumes them
+    /// (final design §14: a [0, 1] share is not a source of point values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_fraction: Option<Interval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_fraction_point: Option<f64>,
+    /// How the queue ahead of an own order leaves without a trade. None
+    /// (Unknown) until the public depth has covered exposure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_removal: Option<QueueRemovalLaw>,
+    /// The ordinary quantity of one aggregate trade of a seller aggressor
+    /// (0, serving bids) and a buyer aggressor (1, serving asks). None
+    /// (Unknown) until both sides have prints carrying `nq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_quantity: Option<[OrdinaryQuantityLaw; 2]>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
@@ -718,8 +848,9 @@ impl ExecutionLaw {
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
-        self.service_fraction == other.service_fraction
-            && self.service_fraction_point == other.service_fraction_point
+        self.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
+            == other.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
+            && self.ordinary_quantity == other.ordinary_quantity
             && self.touch_shift_rates == other.touch_shift_rates
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
             && self.post_rejection == other.post_rejection
@@ -727,7 +858,12 @@ impl ExecutionLaw {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.service_fraction.validate()?;
+        if let Some(removal) = &self.queue_removal {
+            removal.validate()?;
+        }
+        for law in self.ordinary_quantity.iter().flatten() {
+            law.validate()?;
+        }
         if let Some(rejection) = self.post_rejection {
             rejection.validate()?;
             if rejection.lower < 0.0 || rejection.upper > 1.0 {
@@ -736,13 +872,6 @@ impl ExecutionLaw {
         }
         if let Some(latency) = &self.confirmation_latency {
             latency.validate()?;
-        }
-        if self.service_fraction.lower < 0.0
-            || self.service_fraction.upper > 1.0
-            || self.service_fraction_point.is_some_and(|point| !point.is_finite()
-                || point < self.service_fraction.lower || point > self.service_fraction.upper)
-        {
-            return Err("execution law outside its support".into());
         }
         for side in 0..2 {
             self.touch_shift_rates[side].validate()?;
