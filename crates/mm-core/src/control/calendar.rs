@@ -496,7 +496,8 @@ fn quote_value(
         for k in 0..width {
             value += inputs.holding[target(k)?] * cut.holding[k];
         }
-        error += cut.error.money + inputs.capital_weight.abs() * cut.error.capital_seconds
+        error += cut.error.money + inputs.request_weight.abs() * cut.error.requests
+            + inputs.capital_weight.abs() * cut.error.capital_seconds
             + holding_bound * cut.error.seconds + value_range * cut.error.mass;
     } else {
         // Before the first node only the Post has happened.
@@ -615,7 +616,7 @@ mod tests {
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, terminal_order_money: 0.0,
             terminal_order_seconds: 0.0, terminal_order_capital_seconds: 0.0,
             error: super::super::kernel::TruncationError {
-                mass: 0.0, seconds: 0.0, money: 0.0, capital_seconds: 0.0,
+                mass: 0.0, seconds: 0.0, money: 0.0, requests: 0.0, capital_seconds: 0.0,
             },
         };
         let cycle = ReferenceCycle {
@@ -631,6 +632,18 @@ mod tests {
         let mut work = 1000;
         let exact = calendar_values(&inputs, 1.0, 0.5, 0.0, None, &mut work).unwrap();
         assert_eq!(exact.at_now, [0.0]);
+        let mut requests = CalendarInputs {
+            lots: vec![0], actions: vec![CalendarAction::Quote(&cycle)], holding: &[0.0],
+            terminal: &[0.0], funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0,
+            gain: &[1.0], bias: &[0.0], step_seconds: 0.5,
+        };
+        let baseline = calendar_values(&requests, 1.0, 0.5, 0.0, None, &mut work).unwrap();
+        let mut request_uncertain = cycle.clone();
+        request_uncertain.truncated[0].error.requests = 1.0;
+        requests.actions = vec![CalendarAction::Quote(&request_uncertain)];
+        let bounded = calendar_values(&requests, 1.0, 0.5, 0.0, None, &mut work).unwrap();
+        assert_eq!(bounded.value_errors.last().unwrap()[0] - baseline.value_errors.last().unwrap()[0], 3.0);
+
         let funding = CalendarInputs {
             lots: vec![1], funding: vec![(0.25, 1.0)],
             actions: vec![CalendarAction::Quote(&cycle)], holding: &[0.0], terminal: &[0.0],

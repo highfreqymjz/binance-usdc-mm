@@ -4104,7 +4104,7 @@ pub(crate) struct CycleTruncation {
 ///    the terminal flight's ends) against the computed one, both of mass
 ///    one, so at most one, and a value read over them errs by at most
 ///    (max V − min V)·mass; `money` prices it at the states' money span;
-///    each of the four capped at what the quantities themselves allow.
+///    each capped at what the quantities themselves allow.
 /// Every mass term is priced at the money any state can still add, as an
 /// absolute value: the lots' edge and the uncut tables' |C|⁺, |C_R|⁺ and
 /// the longest window's |K^C|⁺ over the positions read (each a conditional
@@ -4118,6 +4118,8 @@ pub(crate) struct TruncationError {
     pub mass: f64,
     pub seconds: f64,
     pub money: f64,
+    /// Absolute error of ordinary and terminal requests combined.
+    pub requests: f64,
     pub capital_seconds: f64,
 }
 
@@ -4275,11 +4277,20 @@ pub(super) struct PostTouch {
 }
 
 impl PostTouch {
-    /// P(an event touches the order before min(s_P, v_g)), bounded:
-    /// Σ ΔF(s)·P_touch(min(s, v)) + P(never answered)·P_touch(v).
+    /// Bound touch before min(answer, v) using the two available marginals.
+    /// At any split s < v, a touch either occurs by s or its answer lies
+    /// after s. Adding those two masses does not assume independence.
     fn coupling(&self, g: usize) -> Result<f64> {
         let (v, at_v) = (*self.calendar.get(g).ok_or("post touch lost its node")?, *self.nodes.get(g).ok_or("post touch lost its node")?);
-        Ok(self.steps.iter().map(|&(s, mass, touch)| mass * if s <= v { touch } else { at_v }).sum::<f64>() + self.never * at_v)
+        let mut later = self.never;
+        let mut upper = at_v;
+        for &(time, mass, touch) in self.steps.iter().rev() {
+            if time < v {
+                upper = upper.min(touch + later);
+            }
+            later += mass;
+        }
+        Ok(upper.min(later))
     }
 }
 
@@ -4890,6 +4901,9 @@ fn truncated_cycle(
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
         error.money = 2.0 * state_money * error.mass + mark_money;
+        // The Post is fixed; the ordinary and terminal paths can send at
+        // most one Cancel combined, unless already filled before the change.
+        error.requests = (live * last_fill + touched).clamp(0.0, 1.0);
         error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v, live)?.0;
         // (7) And no sum exceeds what the quantities themselves allow: the
         // true holding to v at most v and the terminal flight's at most its
@@ -4903,7 +4917,7 @@ fn truncated_cycle(
             + cut.capital_seconds.abs() + cut.terminal_capital_seconds.abs());
         cut.error = error;
         if !(cut.error.mass.is_finite() && cut.error.seconds.is_finite() && cut.error.money.is_finite()
-            && cut.error.capital_seconds.is_finite())
+            && cut.error.capital_seconds.is_finite() && cut.error.requests.is_finite())
         {
             return Err(format!("Unknown: truncated reference cycle at {v} s has no finite error"));
         }
