@@ -30,34 +30,33 @@ pub(super) fn rows(
     // Official Mark, so the basis mid − M is this cut's too; the memory part
     // is its expectation at the operating end under the response's own
     // closed affine law, cᵀΦ(L)e^{D(T−t)}h_t. Without a published response
-    // no row has a prediction price and only the basis remains.
-    let basis_per_lot = {
-        let contract = &state.config.contract;
-        let units = contract.units();
-        let touch = state.external_touch()?;
-        let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
-        let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?).div_positive(scale)?;
-        let doubled_mid = touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?;
-        let memory_ticks = match price_response
-            .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
-        {
-            Some(response) => {
-                let parameters = &model.market.parameters;
-                let operator = response.operator(parameters)?;
-                let market = state.market.as_ref().filter(|market| market.degraded.is_none())
-                    .ok_or("Unknown: exit potential needs the market memory")?;
-                let mut memory = market.memory.clone();
-                memory.advance(parameters,
-                    mm_core::control::model::model_time(model.market.time_origin_ns, state.clock_ns)?)?;
-                let seconds = funding.operating_end_ns.saturating_sub(state.clock_ns) as f64 / 1e9;
-                let mut row = vec![0.0; operator.dimension()];
-                operator.propagated_row(operator.horizon_row(), seconds, &mut row)?;
-                operator.decayed(&row, &memory.h, &parameters.beta, 0.0)?
-            }
-            None => 0.0,
-        };
-        Interval::from_integer(i128::from(doubled_mid)).scale(0.5)?.sub(touch.mark_ticks)?
-            .add(Interval::point(memory_ticks))?.mul(per_tick)?
+    // there is no prediction coordinate: no row has a point value in it
+    // (Unknown at the rows), nothing was credited and nothing is removed.
+    let basis_per_lot = match price_response
+        .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
+    {
+        Some(response) => {
+            let contract = &state.config.contract;
+            let units = contract.units();
+            let touch = state.external_touch()?;
+            let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
+            let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?).div_positive(scale)?;
+            let doubled_mid = touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?;
+            let parameters = &model.market.parameters;
+            let operator = response.operator(parameters)?;
+            let market = state.market.as_ref().filter(|market| market.degraded.is_none())
+                .ok_or("Unknown: exit potential needs the market memory")?;
+            let mut memory = market.memory.clone();
+            memory.advance(parameters,
+                mm_core::control::model::model_time(model.market.time_origin_ns, state.clock_ns)?)?;
+            let seconds = funding.operating_end_ns.saturating_sub(state.clock_ns) as f64 / 1e9;
+            let mut row = vec![0.0; operator.dimension()];
+            operator.propagated_row(operator.horizon_row(), seconds, &mut row)?;
+            let memory_ticks = operator.decayed(&row, &memory.h, &parameters.beta, 0.0)?;
+            Interval::from_integer(i128::from(doubled_mid)).scale(0.5)?.sub(touch.mark_ticks)?
+                .add(Interval::point(memory_ticks))?.mul(per_tick)?
+        }
+        None => Interval::point(0.0),
     };
     let margin_mark_atoms = state.official_mark.as_ref()
         .ok_or("Unknown: exit valuation needs a current Official Mark")?.margin_atoms()?;
