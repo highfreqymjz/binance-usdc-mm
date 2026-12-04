@@ -2386,7 +2386,7 @@ mod tests {
             side: 1,
             rows: vec![CycleRow {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
-                holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0, seconds_slack: 0.0,
+                holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0,
                 flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()], unanswered: 0.0,
             }],
             rejection: RejectionLaw {

@@ -5747,12 +5747,9 @@ pub(crate) struct PostDelay {
 /// Cancel that finds the order unfilled; `capital_seconds` each unfilled
 /// lot's margin over its time unfilled.
 ///
-/// The two kinds of own-side change share their time moment (the tables
-/// hold their sum): it is split in proportion to their masses, and
-/// `seconds_slack` is zero: the ends' time moments are read by kind of end
-/// (`ContinuationLot::recede_seconds`), nothing is shared out between the
-/// improving and the receding changes any more. The field goes with its
-/// readers (`calendar`, `inventory`, `smdp`).
+/// Each kind of own-side change has its own time moment
+/// (`ContinuationLot::recede_seconds`, and the rest of D − F for the
+/// improving ones): nothing is shared out between them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CycleRow {
     pub probability: f64,
@@ -5762,7 +5759,6 @@ pub(crate) struct CycleRow {
     pub profit: f64,
     pub requests: f64,
     pub capital_seconds: f64,
-    pub seconds_slack: f64,
     /// What the Cancel answer law's published steps leave open
     /// (`ConfirmationLatencyLaw::discretization`: the published law within
     /// d of the full one at every time), per unit of d: an expectation of a
@@ -5816,7 +5812,7 @@ fn cycle_branch(
     let ended_seconds: Vec<f64> = flight.answered_seconds.iter().zip(&flight.open).map(|(seconds, open)| seconds + settled * open).collect();
     let mut row = CycleRow {
         probability, ended: vec![0.0; count + 1], ended_seconds: vec![0.0; count + 1], holding: vec![0.0; count + 1],
-        profit: 0.0, requests: 1.0, capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(),
+        profit: 0.0, requests: 1.0, capital_seconds: 0.0, flight: FlightSlack::default(),
         flight_fills: vec![0.0; count + 1], unanswered: 0.0,
     };
     // Lot j's tables, lot 0 filled at the Post.
@@ -5935,7 +5931,6 @@ pub(crate) struct CycleLaw {
     pub requests: f64,
     pub capital_seconds: f64,
     pub seconds: f64,
-    pub seconds_slack: f64,
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
     /// Σ over the accepted rows of `CycleRow::unanswered`.
@@ -5959,7 +5954,7 @@ impl ReferenceCycle {
             ended: vec![0.0; width], ended_seconds: vec![0.0; width], holding: vec![0.0; width],
             rejected: allocation.rejected, rejected_seconds: allocation.rejected_seconds,
             profit: 0.0, requests: allocation.rejected,
-            capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0, seconds_slack: 0.0,
+            capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0,
             flight: FlightSlack::default(), flight_fills: vec![0.0; width], unanswered: 0.0,
         };
         for (row, &mass) in self.rows.iter().zip(&allocation.accepted) {
@@ -5975,7 +5970,6 @@ impl ReferenceCycle {
             law.profit += mass * row.profit;
             law.requests += mass * row.requests;
             law.capital_seconds += mass * row.capital_seconds;
-            law.seconds_slack += mass * row.seconds_slack;
             law.unanswered += mass * row.unanswered;
             law.flight.seconds += mass * row.flight.seconds;
             law.flight.money += mass * row.flight.money;
@@ -6409,7 +6403,7 @@ impl InventoryReview {
             }
             let row = cycle_branch(row.probability, &steps, &flight, settled, edge, s * u, &margins);
             if row.ended.iter().chain(&row.ended_seconds).chain(&row.holding).chain(&row.flight_fills).any(|value| !value.is_finite())
-                || !(row.profit.is_finite() && row.capital_seconds.is_finite() && row.seconds_slack.is_finite())
+                || !(row.profit.is_finite() && row.capital_seconds.is_finite())
             {
                 return Err("Unknown: reference cycle row is not finite".into());
             }
@@ -8217,7 +8211,6 @@ mod cycle_row_tests {
             for k in 0..=lots {
                 assert!(close(mix(&|row| row.ended_seconds[k]), whole.ended_seconds[k]), "side {side} ended seconds {k}");
             }
-            assert_eq!(whole.seconds_slack, 0.0);
             // The cycle's ends are one law (#407 P0 A: the joint law of its
             // end and its fills), every branch's too.
             for row in branches.iter().chain([&whole]) {
@@ -8241,7 +8234,7 @@ mod cycle_row_tests {
         use super::{CycleRow, FlightSlack, PostDelay, ReferenceCycle, RejectionLaw};
         let branch = |probability: f64| CycleRow {
             probability, ended: vec![0.5, 0.5], ended_seconds: vec![0.5, 0.5], holding: vec![1.0, 0.0], profit: 0.0, requests: 1.0,
-            capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2], unanswered: 0.0,
+            capital_seconds: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2], unanswered: 0.0,
         };
         let cycle = ReferenceCycle {
             side: 1, rows: vec![branch(0.2), branch(0.3), branch(0.5)],
