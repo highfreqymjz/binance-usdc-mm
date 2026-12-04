@@ -590,6 +590,24 @@ impl<'a> CommandClock<'a> {
         Ok((steps, (accepted - answered).max(0.0)))
     }
 
+    /// `post_answers` for an expectation over the answer time: per step
+    /// (the step's time, the mean answer time of the mass the published
+    /// point adds, the part of that mass within `accepted`, whether it is
+    /// the whole of it). The mean is that of the whole mass
+    /// (`ConfirmationLatencyLaw::masses`): a step the cap cuts has no mean
+    /// of its own, only its support, up to the step's time.
+    pub(super) fn post_answer_means(&self, accepted: f64) -> Result<Vec<(f64, f64, f64, bool)>> {
+        let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
+        for point in self.post_clock()? {
+            let now = point.point.min(accepted);
+            if now > answered {
+                steps.push((point.seconds, point.mean_seconds, now - answered, now == point.point));
+                answered = now;
+            }
+        }
+        Ok(steps)
+    }
+
     /// The most a share of a generation's node (`node`) is off for the
     /// thinning of the answer laws it is read from (R3 §4/K2 "已在途命令
     /// 的条件时钟与误差"), d the published sup |published − the law of the

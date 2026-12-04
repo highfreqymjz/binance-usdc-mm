@@ -5510,13 +5510,14 @@ pub(crate) struct ReferenceCycle {
 /// dependence of s_P on the cycle (only the marginals are used: a value
 /// read at t − s_P − σ instead of t − σ moves by its slope times s_P, and
 /// the order's inventory and margin are held s_P longer). `seconds` bounds
-/// E[s_P; accepted] from below and above: the accepted answer law's steps
-/// taken at the start and at the end of their buckets (the mass between
-/// two retained points lies between their times), each end widened by the
-/// law's published discretization times the last step's time (a retained
-/// point is the thinned law's own value, but that law lies within the
-/// sketches' gaps and the unrolled remainder of the full one,
-/// `ConfirmationLatencyLaw::discretization`), `last` its last step; `never` is the accepted share with no answer in the law.
+/// E[s_P; accepted] from below and above: each mass of the accepted answer
+/// law at its published mean answer time, which is the full samples' (the
+/// thinning leaves nothing open of an expectation of the time itself); a
+/// mass the accepted share cuts at the two ends of its bucket; each end
+/// widened by the law's resolution times the last step's time (the
+/// sketches' gaps and the unrolled remainder of the full law,
+/// `ConfirmationLatencyLaw::resolution`). `last` is its last step; `never`
+/// the accepted share with no answer in the law.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PostDelay {
     pub seconds: (f64, f64),
@@ -6303,19 +6304,22 @@ impl InventoryReview {
         let (answers, never) = clock.post_answers(1.0 - support.share.lower)?;
         work.charge(answers.len())?;
         let post_last = answers.last().map_or(0.0, |&(seconds, _)| seconds);
+        // E[s_P; accepted] is an expectation of the answer time itself, and
+        // each published point carries the mean answer time of the mass it
+        // adds (`ConfirmationLatencyPoint::mean_seconds`, the full law's):
+        // a whole mass is read at its mean, exactly, whatever the thinning
+        // skipped. A mass the accepted share cuts (the last one, when the
+        // share is below the law's) lies between the step before and its
+        // own: the two ends bracket that part alone.
         let (mut early, mut late, mut from) = (0.0, 0.0, 0.0);
-        for &(seconds, mass) in &answers {
-            early += mass * from;
-            late += mass * seconds;
+        for (seconds, mean, mass, whole) in clock.post_answer_means(1.0 - support.share.lower)? {
+            early += mass * if whole { mean } else { from };
+            late += mass * if whole { mean } else { seconds };
             from = seconds;
         }
         // The lower end holds for the accepted share the law was read at
-        // only: a smaller accepted part may be the fastest answers.
-        // The steps are the published law's retained points: the mass the
-        // thinning skipped between two of them lies between their times,
-        // which the two ends above already bracket (each step's mass at
-        // the step before, or at the step). What stays at a retained point
-        // is the resolution of the evidence r (`ConfirmationLatencyLaw`):
+        // only: a smaller accepted part may be the fastest answers. What
+        // stays is the resolution of the evidence r (`ConfirmationLatencyLaw`):
         // E[s_P; accepted] = ∫ (accepted − F(t)) dt up to the last step
         // moves by at most r times that step's time, and both ends are
         // widened by it.
