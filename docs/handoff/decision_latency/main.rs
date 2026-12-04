@@ -18,6 +18,11 @@
 //!     cargo build --release -p mm-core --example decision_latency
 //!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=2]
 //!
+//! `deep` (with `resting`): the ask rests 15 levels behind its touch, past
+//! the queue law's table, to check the background cover end to end: the
+//! decision registers the positions, the Learner's solve on the law in
+//! force covers them, the next decision reads them, and a reference solved
+//! from that one publishes a law covering them from the start (#689 B1);
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
 //! sent 29 ms before the cut and unanswered; `thin`: the disposal depth law
@@ -256,7 +261,8 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
 /// Mark risk, the production structural exit and order evidence, the
 /// Funding horizon, `local_continuation_from_facts`, then the reference
 /// solve `solve_inventory_reference`.
-fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool, paired: bool)
+fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool, paired: bool,
+    source: Option<&mm_core::control::snapshot::LocalContinuation>)
     -> Result<mm_core::control::snapshot::ControlSnapshot>
 {
     use mm_core::control::{interval::Interval, mark_risk::*, snapshot::*};
@@ -372,7 +378,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     let solve_started = std::time::Instant::now();
     let (certified, values) = state.solve_inventory_reference(
         now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
-        valid_until_ns, solve_started, resource_pressure::check_solver_memory, None, true,
+        valid_until_ns, solve_started, resource_pressure::check_solver_memory, source, true,
     )?;
     eprintln!("reference solve: {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
     let mut certified = certified.ok_or("reference solve has no publication certificate")?;
@@ -574,6 +580,7 @@ fn run() -> Result<()> {
     // side in 1–20 levels, a new book each record) instead of this cut's.
     let resting = words.iter().any(|word| word == "resting" || word == "inflight");
     let inflight = words.iter().any(|word| word == "inflight");
+    let deep = resting && words.iter().any(|word| word == "deep");
     let thin = words.iter().any(|word| word == "thin");
     // T, the authorized operating end: 7 days after the start of the
     // mandate. `t1d` and `t1h` place the cut 1 day or 1 hour before it.
@@ -778,7 +785,7 @@ fn run() -> Result<()> {
         isolated_equity: 50 * money, maintenance_and_exit: 0, free_margin: 50 * money,
     });
     if resting {
-        let orders = [(1_u64, 1_i8, mark_ticks), (2, -1, mark_ticks + 2)];
+        let orders = [(1_u64, 1_i8, mark_ticks), (2, -1, mark_ticks + if deep { 16 } else { 2 })];
         let mut beliefs = std::collections::BTreeMap::new();
         for (id, side, price_ticks) in orders {
             let managed: mm_core::engine::ManagedOrder = de(json!({
@@ -872,7 +879,7 @@ fn run() -> Result<()> {
     });
     // The control snapshot, by the production Learner path at this cut.
     let state = verified(&state, None)?;
-    let snapshot = control_snapshot(&state, now_ns, &tail, thin, paired)?;
+    let snapshot = control_snapshot(&state, now_ns, &tail, thin, paired, None)?;
     // The snapshot as the Learner publishes it: encoded once on its thread
     // (`Encoded::of`) and written to the WAL at each renewal.
     let before = peak_rss_mib();
@@ -884,7 +891,43 @@ fn run() -> Result<()> {
     let snapshot = std::sync::Arc::clone(encoded.value());
     drop(encoded);
     let snapshot = std::sync::Arc::unwrap_or_clone(snapshot);
+    let published = std::sync::Arc::clone(&snapshot.continuation);
     let state = verified(&state, Some(snapshot))?;
+    if deep {
+        // #689 B1 end to end: register (a decision), solve in the
+        // background (the Learner's serving round), read (the next
+        // decision), and carry to the law that replaces this one.
+        let queue_law = |continuation: &mm_core::control::snapshot::LocalContinuation| match &continuation.approximation {
+            mm_core::control::snapshot::ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
+            _ => None,
+        };
+        let law = queue_law(&published).ok_or("deep: the reference publishes no queue law")?;
+        let covered_before = law.covered_positions();
+        let first = state.decide(now_ns, resource_pressure::check_solver_memory);
+        let requested = law.requested_positions();
+        let pending = mm_core::engine::State::queue_cover_requested(&published);
+        eprintln!("deep: covered {covered_before:?}, the decision {} and registered {requested:?} (pending {pending})",
+            if first.is_ok() { "decided" } else { "was Unknown" });
+        if !pending || requested.iter().zip(covered_before.unwrap_or([0, 0])).all(|(asked, covered)| *asked <= covered) {
+            return Err("deep: the decision registered no position past the held table".into());
+        }
+        let model = state.model.as_deref().ok_or("no model")?;
+        let solved = state.solve_requested_queue_cover(now_ns, model, &published, std::time::Instant::now(), resource_pressure::check_solver_memory)?;
+        let covered = law.covered_positions().ok_or("deep: no held table after the cover solve")?;
+        eprintln!("deep: background solve {solved}, covered {covered:?}, pending {}", mm_core::engine::State::queue_cover_requested(&published));
+        if (0..2).any(|side| covered[side] < requested[side]) || mm_core::engine::State::queue_cover_requested(&published) {
+            return Err("deep: the background solve does not cover the registered positions".into());
+        }
+        let again = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+        eprintln!("deep: the next decision reads them: choice {:?}, {} omissions", again.decision.choice, again.decision.omissions.len());
+        let renewed = control_snapshot(&state, now_ns, &tail, thin, paired, Some(&published))?;
+        let replaced = queue_law(&renewed.continuation).ok_or("deep: the renewed reference publishes no queue law")?;
+        let carried = replaced.covered_positions().ok_or("deep: the replacing law holds no table")?;
+        eprintln!("deep: the replacing law asks {:?} and covers {carried:?} from the start", replaced.requested_positions());
+        if (0..2).any(|side| carried[side] < requested[side]) {
+            return Err("deep: the replacing law drops the registered positions".into());
+        }
+    }
     let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
     let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();

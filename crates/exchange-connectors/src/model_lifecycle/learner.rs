@@ -4315,7 +4315,29 @@ impl ControlSolver {
                 .zip(continuation.as_ref())
                 .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
             if serving {
-                // `snapshot` is the reference in force, unchanged.
+                // `snapshot` is the reference in force, unchanged. The queue
+                // positions the live decision found missing from its queue
+                // law's held table are solved here, off the decision worker
+                // (`State::solve_requested_queue_cover`), on the law in force,
+                // as an evaluation unit when one is free: every round the
+                // reference serves, so the next decision reads them. A round
+                // that solves the reference publishes a new law that carries
+                // the positions asked of the one it replaces from the start
+                // (`State::solve_inventory_reference`, R3: background requests
+                // merged, the coverage still applicable kept), so the old law
+                // is not solved then, and the round's time is the reference's.
+                if let Some(published) = last_snapshot
+                    .filter(|reference| reference.authorization_sha256 == authorization_sha256)
+                    .map(|reference| reference.continuation.as_ref())
+                    .filter(|published| mm_core::engine::State::queue_cover_requested(published))
+                    && let Some((_, _, state)) = solve_cut.as_ref()
+                    && let Some((_slot, _unit)) = super::background::try_unit(super::background::Kind::ReferenceEvaluation, None)
+                    && let Err(reason) = super::resource_pressure::with_solver_memory(|| state.solve_requested_queue_cover(
+                        state.clock_ns, m, published, std::time::Instant::now(), super::resource_pressure::check_solver_memory,
+                    ))
+                {
+                    eprintln!("queue cover requested by the live decision not solved: {reason}");
+                }
             } else if let Some((authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
@@ -4415,18 +4437,6 @@ impl ControlSolver {
                             && matches!(&previous.continuation.approximation,
                                 mm_core::control::snapshot::ContinuationApproximation::LocalReview { .. })
                     }).map(|previous| previous.continuation.as_ref());
-                    // The queue positions the live decision found missing from
-                    // the published queue law's held table, solved here, off
-                    // the decision worker (`State::solve_requested_queue_cover`),
-                    // as an evaluation unit when one is free.
-                    if let Some(published) = source.filter(|published| mm_core::engine::State::queue_cover_requested(published))
-                        && let Some((_slot, _unit)) = super::background::try_unit(super::background::Kind::ReferenceEvaluation, None)
-                        && let Err(reason) = super::resource_pressure::with_solver_memory(|| state.solve_requested_queue_cover(
-                            now_ns, m, published, std::time::Instant::now(), super::resource_pressure::check_solver_memory,
-                        ))
-                    {
-                        eprintln!("queue cover requested by the live decision not solved: {reason}");
-                    }
                     // Improvement is due at the renewal, when the reference
                     // cannot be kept, when a decision asked for evidence past
                     // its own, or when the last evaluation could not prove the
