@@ -1,15 +1,20 @@
 //! Public market learning from committed public observations.
 //!
 //! Cold start: the accepted observations, held as far as the measured memory
-//! allows, are fitted whole. The fitted law is then scored prospectively, on
-//! every later observation predicted before it is observed, against the
-//! homogeneous Poisson law at the fitted rates: a sequential likelihood-ratio
-//! test at `statistical_confidence` publishes it or refuses it, and a refused
-//! law is refitted on the observations held by then. A published law keeps
-//! learning incrementally; the estimate is published again when its Wald
-//! distance from the law in force, in the estimator's information metric,
-//! exceeds the χ² quantile at `statistical_confidence` (final design §3,
-//! §16.2, #409 M0). No record count paces either.
+//! allows, are fitted whole, and a law the fit identifies is published at
+//! once: an identified model's statistical error calibrates and ranks, it is
+//! not a qualification for ordinary quotes (final design §7). The published
+//! law is then scored prospectively, every later observation predicted
+//! before it is observed, against its Poisson reduction (no excitation, the
+//! fitted rates). A sequential likelihood-ratio test at
+//! `statistical_confidence` refutes it at −ln(1/α): the Poisson reduction is
+//! published in its place and the observations held by then are fitted
+//! again. At +ln(1/α) the trial ends and the window is released; between the
+//! bounds nothing waits. The law in force learns incrementally; the estimate
+//! is published again when its Wald distance from that law, in the
+//! estimator's information metric, exceeds the χ² quantile at
+//! `statistical_confidence` (final design §3, §16.2, #409 M0). No record
+//! count paces any of it.
 use super::*;
 use crate::learning_window::{PublicEvent, PublicRun, Spec};
 use mm_core::{
@@ -187,6 +192,76 @@ impl<'de> Deserialize<'de> for CandidateEvidence {
 mod evidence_tests {
     use super::CandidateEvidence;
 
+    /// Poisson data: the cold start publishes after one fit, the trial in
+    /// progress blocks nothing, and a refuted law leaves its Poisson
+    /// reduction in force while the window is fitted again.
+    #[test]
+    fn cold_start_publishes_after_one_fit_and_a_refuted_law_leaves_its_poisson_reduction() {
+        use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
+        let policy = super::PublicLearning {
+            time_origin_ns: 0,
+            schema: mm_core::observation::Schema { version: "test".into(), trade_lots: vec![2, 4] },
+            imbalance_levels: 1,
+            support: mm_core::control::model::MarketSupport {
+                minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
+                maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
+            },
+            maximum_market_age_ns: 1_000_000_000,
+            execution_latency_seconds: None,
+            statistical_confidence: 0.99,
+        };
+        // Exponential gaps at two events a second (a fixed LCG stream).
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut time = 0.0;
+        let mut events = std::collections::VecDeque::new();
+        for index in 0..400u64 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let uniform = ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+            time += -uniform.ln() / 2.0;
+            let receive_ns = (time * 1e9) as u64;
+            events.push_back(PublicEvent {
+                end: receive_ns as f64 / 1e9,
+                receive_ns,
+                sampled_receive_ns: Some(receive_ns),
+                core_trade_clock_rejected: false,
+                trade: Some(PublicTradeMark {
+                    native_sequence: index, event_ms: None, transaction_ms: None, price_atoms: 100,
+                    side: if seed >> 63 == 0 { 1 } else { -1 }, lots: 1 + (seed >> 60 & 3) as i64,
+                    normal_quantity_atoms: None,
+                }),
+                covariates: [0.0, 0.0],
+            });
+        }
+        let mut state = super::PublicState::default();
+        state.aggressors = events.iter().fold([0, 0], |[buys, sells], event| {
+            let [buy, sell] = event.aggressor_counts();
+            [buys + buy, sells + sell]
+        });
+        state.held = events.len();
+        state.collected = events.len() as u64;
+        state.runs.push_back(PublicRun {
+            start: 0.0, start_covariates: Some([0.0, 0.0]), start_sampled_trade_ns: None, events: std::sync::Arc::new(events),
+        });
+        state.position = Some((10, [7; 32]));
+        let job = state.start_fit(&policy, "contract", "SOLUSDC").expect("a fit is due");
+        let caught_up = state.catch_up(job.run()).unwrap().expect("the fit identifies a law");
+        state.adopt(caught_up.run()).unwrap();
+        let published = state.incumbent().expect("published after one fit").clone();
+        assert_eq!(state.parameter_publications, 1);
+        assert!(!state.qualified);
+        // The trial in progress blocks neither the law in force nor publication.
+        assert!(!state.publish(&policy).unwrap());
+        assert_eq!(state.incumbent().map(|law| &law.parameters_sha256), Some(&published.parameters_sha256));
+        assert!(state.start_fit(&policy, "contract", "SOLUSDC").is_none());
+        state.refute_trial("test".into()).unwrap();
+        let reduced = state.incumbent().expect("the Poisson reduction stays in force");
+        assert!(reduced.parameters.excitation.iter().flatten().flatten().all(|a| *a == 0.0));
+        assert_eq!(reduced.trained_through, published.trained_through);
+        assert!(state.trainer.is_none() && state.held > 0);
+        state.collected += 1;
+        assert!(state.start_fit(&policy, "contract", "SOLUSDC").is_some());
+    }
+
     /// Under a law without excitation at constant rates the online
     /// likelihood is the Poisson reference's: their ratio is exactly zero.
     #[test]
@@ -270,6 +345,36 @@ fn poisson_log_likelihood(stats: &mm_core::joint::online::OnlineStats, rates: &[
         channel.events as f64 * rate.ln() - rate * stats.exposure_seconds + channel.log_mark_probability
     }).sum::<f64>() - stats.unordered_batch_log_factorial;
     value.is_finite().then_some(value)
+}
+
+/// The Poisson reduction of a warmup law: no excitation, each channel's
+/// baseline the fitted window's constant rate (cap·σ(w₀) = r, the covariate
+/// weights 0), the same marks and the same training evidence.
+fn poisson_reduction(fitted: &MarketCandidate) -> Result<MarketCandidate> {
+    let CandidateEvidence::Warmup(warmup) = &fitted.evidence else {
+        return Err("only a warmup law has a Poisson reduction".into());
+    };
+    let mut parameters = fitted.parameters.clone();
+    parameters.excitation.iter_mut().flatten().flatten().for_each(|coefficient| *coefficient = 0.0);
+    if warmup.poisson_rates.len() != parameters.channels.len() {
+        return Err("Poisson reduction lacks a rate per channel".into());
+    }
+    for (channel, &rate) in parameters.channels.iter_mut().zip(&warmup.poisson_rates) {
+        if !(rate > 0.0 && rate < channel.cap) {
+            return Err("Poisson reduction rate outside the baseline cap".into());
+        }
+        let [intercept, covariates @ ..] = channel.weights.as_mut_slice() else {
+            return Err("Poisson reduction lacks a baseline intercept".into());
+        };
+        *intercept = (rate / (channel.cap - rate)).ln();
+        covariates.iter_mut().for_each(|weight| *weight = 0.0);
+    }
+    parameters.validate(0.0, 10000)?;
+    Ok(MarketCandidate {
+        parameters_sha256: fingerprint(&parameters)?,
+        parameters,
+        ..fitted.clone()
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -424,8 +529,10 @@ pub(super) struct PublicState {
     fitted_at: u64,
     incumbent: Option<Incumbent>,
     /// The warmup law fixes the observation basis for the adaptive trainer.
-    /// Without an incumbent it is on prospective trial.
     trainer: Option<(Scored, Parameters)>,
+    /// The prospective trial of the fitted law reached its upper bound: the
+    /// window is released and no refit follows.
+    qualified: bool,
     /// While a warmup fit runs in the background: the same observations
     /// taken as the adopted trainer will take them from the fit's cut on
     /// (the reference covariate admitted, no window), with the trainer's
@@ -536,7 +643,8 @@ struct Status<'a> {
     last_decision: &'a Option<String>,
     candidate: Option<&'a MarketCandidate>,
     /// While the fitted law is on trial: its prospective log-likelihood
-    /// ratio against the Poisson law and the bound it must cross either way.
+    /// ratio against its Poisson reduction and the bound that ends the trial
+    /// either way (refuted below, released above); the law serves meanwhile.
     trial_log_likelihood_ratio: Option<f64>,
     trial_threshold: f64,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
@@ -593,7 +701,7 @@ impl PublicState {
         // The Core journal holds no original wire bytes: canonical identity.
         // The window is held until a law is published; the trainer, from its
         // fit's cut on, also reads the reference coordinate the fit omits.
-        let windowing = self.incumbent.is_none() && !self.adopting;
+        let windowing = !self.qualified && !self.adopting;
         let with_reference = self.adopting || self.trainer.is_some();
         let piece = gate.push_public(state, batch, core_trade_clock_rejected, with_reference)?;
         let coverage_open = gate.has_open_run();
@@ -789,14 +897,14 @@ impl PublicState {
         Ok(committed)
     }
 
-    /// The warmup fit, when no law is published or on trial, none is
+    /// The warmup fit, when no fitted law is on trial or qualified, none is
     /// running, and the window holds a record the last fit did not read.
     /// The observations from its cut on are kept for the trainer it may seed.
     pub(super) fn start_fit(&mut self, policy: &PublicLearning, contract: &str, instrument: &str) -> Option<FitJob> {
         // The fit's own necessary condition: it identifies no law with fewer
         // than two events of each aggressor channel.
         let [buys, sells] = self.aggressors;
-        if self.incumbent.is_some()
+        if self.qualified
             || self.trainer.is_some()
             || self.adoption.is_some()
             || self.collected == self.fitted_at
@@ -863,9 +971,9 @@ impl PublicState {
     }
 
     /// A fitted trainer caught up through the operations `catch_up` handed
-    /// out: the rest are replayed here, in WAL order. The law goes on
-    /// prospective trial (`publish`); the window stays until one is
-    /// published.
+    /// out: the rest are replayed here, in WAL order. The fitted law is
+    /// published and goes on prospective trial (`publish`); the window stays
+    /// until the trial ends.
     pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>) -> Result<()> {
         let adoption = self.adoption.take();
         let (mut trainer, mut learned) = caught_up?;
@@ -874,9 +982,10 @@ impl PublicState {
         replay_deferred(&mut trainer, &candidate.parameters, &mut learned, std::mem::take(&mut next.deferred))?;
         next.adopting = false;
         next.last_decision = Some(format!(
-            "warmup law {} fitted through record {} is on prospective trial",
+            "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
         ));
+        next.incumbent = Some(Incumbent { candidate });
         next.trainer = Some((trainer, learned));
         // This state's gate refuses whatever the observing state's refused,
         // so its open run continues the window's.
@@ -887,7 +996,7 @@ impl PublicState {
         next.fits_started = self.fits_started;
         next.fits_refused = self.fits_refused;
         next.fitted_at = self.fitted_at;
-        next.parameter_publications = self.parameter_publications;
+        next.parameter_publications = self.parameter_publications + 1;
         next.last_refusal = None;
         *self = next;
         Ok(())
@@ -924,57 +1033,63 @@ impl PublicState {
     /// Publish what the trainer has earned at this cut. Returns whether the
     /// published law changed.
     ///
-    /// On trial (no law published yet): the log-likelihood ratio of the
-    /// trainer's predictions against the Poisson law at the fit's rates, on
-    /// every observation after the fit's cut, is a nonnegative martingale
-    /// under either law the other is tested against; it reaches ln(1/α)
-    /// with probability at most α (α = 1 − `statistical_confidence`). At
-    /// +ln(1/α) the learned law is published; at −ln(1/α), or on an
-    /// observation it cannot score, the trial is refused and the window,
-    /// which has kept every record since, is fitted again.
+    /// Trial (until it ends): the log-likelihood ratio of the trainer's
+    /// predictions against the Poisson reduction of its fit, on every
+    /// observation after the fit's cut, is a nonnegative martingale under
+    /// either law the other is tested against; it reaches ln(1/α) with
+    /// probability at most α (α = 1 − `statistical_confidence`). At
+    /// −ln(1/α), or on an observation the trainer cannot score, the fitted
+    /// law is refuted (`refute_trial`). At +ln(1/α) the trial ends and the
+    /// window is released. In between the law in force serves.
     ///
-    /// Published: the learned estimate replaces the law in force when its
+    /// Learning: the learned estimate replaces the law in force when its
     /// Wald distance from it in the estimator's information metric exceeds
     /// the χ² quantile at `statistical_confidence`
     /// (`ProjectedNaturalGradient::information_distance`): a smaller change
     /// is within the estimate's own sampling error.
     pub(super) fn publish(&mut self, policy: &PublicLearning) -> Result<bool> {
-        let (Some((seed, learned)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
+        let (Some((seed, _)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
             return Ok(false);
         };
         let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
         let threshold = sequential_threshold(policy.statistical_confidence);
-        if self.incumbent.is_none() && seed.score.filter.stats.unsupported_events != 0 {
-            return Ok(self.refuse_trial(format!(
-                "warmup law {} gave a later observation no likelihood", seed.candidate.parameters_sha256,
-            )));
+        if !self.qualified && seed.score.filter.stats.unsupported_events != 0 {
+            let reason = format!("warmup law {} gave a later observation no likelihood", seed.candidate.parameters_sha256);
+            return self.refute_trial(reason).map(|()| true);
         }
-        let Some(prospective) = self.prospective_evidence(&cut)? else {
+        let prospective = self.prospective_evidence(&cut)?;
+        if !self.qualified && let Some(evidence) = &prospective {
+            let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
+            if ratio <= -threshold {
+                let reason = format!(
+                    "warmup law {} is refuted by its Poisson reduction (prospective log-likelihood ratio {ratio:e})",
+                    seed.candidate.parameters_sha256,
+                );
+                return self.refute_trial(reason).map(|()| true);
+            }
+            if ratio >= threshold {
+                self.qualified = true;
+                self.runs.clear();
+                self.held = 0;
+                self.aggressors = [0; 2];
+                self.last_decision = Some(format!(
+                    "warmup law {} passed its prospective trial (log-likelihood ratio {ratio:e}); window released",
+                    seed.candidate.parameters_sha256,
+                ));
+            }
+        }
+        let (Some((seed, learned)), Some(incumbent)) = (&self.trainer, &self.incumbent) else {
             return Ok(false);
         };
-        let ratio = prospective.log_likelihood - prospective.poisson_log_likelihood;
-        if self.incumbent.is_none() && ratio <= -threshold {
-            return Ok(self.refuse_trial(format!(
-                "warmup law {} fails its prospective trial against the Poisson law (log-likelihood ratio {ratio:e})",
-                seed.candidate.parameters_sha256,
-            )));
-        }
         let (Some(estimator), Some(exposure_seconds)) = (
             &seed.score.filter.stats.estimator, seed.score.filter.completed_learning_exposure(),
         ) else {
             return Ok(false);
         };
-        let decision = match &self.incumbent {
-            None if ratio >= threshold => format!("qualified on its prospective trial (log-likelihood ratio {ratio:e})"),
-            None => return Ok(false),
-            Some(incumbent) => {
-                let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
-                if distance <= chi_squared_quantile(policy.statistical_confidence, degrees)? {
-                    return Ok(false);
-                }
-                format!("Wald distance {distance:e} from the law in force on {degrees} degrees of freedom")
-            }
-        };
+        let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
+        if distance <= chi_squared_quantile(policy.statistical_confidence, degrees)? {
+            return Ok(false);
+        }
         let identity = fingerprint(learned)?;
         learned.validate(0.0, 10000)?;
         let candidate = MarketCandidate {
@@ -992,27 +1107,31 @@ impl PublicState {
                 updates: estimator.updates,
                 exposure_seconds,
             }),
-            prospective: Some(prospective),
+            prospective,
         };
-        self.last_decision = Some(format!("published adaptive law {}: {decision}", candidate.parameters_sha256));
-        if self.incumbent.is_none() {
-            // The window has served: the published law learns incrementally.
-            self.runs.clear();
-            self.held = 0;
-            self.aggressors = [0; 2];
-        }
+        self.last_decision = Some(format!(
+            "published adaptive law {}: Wald distance {distance:e} from the law in force on {degrees} degrees of freedom",
+            candidate.parameters_sha256,
+        ));
         self.incumbent = Some(Incumbent { candidate });
         self.parameter_publications += 1;
         Ok(true)
     }
 
-    /// A trainer on trial is refused: the next fit reads the window.
-    fn refuse_trial(&mut self, reason: String) -> bool {
-        self.trainer = None;
+    /// The fitted law on trial is refuted: its Poisson reduction is published
+    /// in its place, so quoting never waits, and the next fit reads the
+    /// window held by then and seeds a new online estimator.
+    fn refute_trial(&mut self, reason: String) -> Result<()> {
+        let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
+        let reduced = poisson_reduction(&seed.candidate)?;
+        self.last_decision = Some(format!("published Poisson reduction {} of the refuted warmup law", reduced.parameters_sha256));
+        self.incumbent = Some(Incumbent { candidate: reduced });
+        self.parameter_publications += 1;
         self.fits_refused += 1;
         self.last_refusal = Some(reason);
-        false
+        Ok(())
     }
+
     /// The window as a fit reads it.
     fn window(&self) -> Vec<PublicRun> {
         self.runs
@@ -1038,7 +1157,7 @@ impl PublicState {
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;
         }
-        if current.incumbent.is_some() {
+        if current.qualified {
             current.runs = Default::default();
         }
         for run in &current.runs {
@@ -1179,12 +1298,6 @@ impl PublicState {
                     filter.validate_checkpoint(&candidate.parameters, ONLINE_CLOCK, *sequence)?;
                 }
             }
-            if current.incumbent.as_ref().is_some_and(|incumbent| {
-                incumbent.candidate.prospective.is_none()
-                    || !matches!(incumbent.candidate.evidence, CandidateEvidence::Online(_))
-            }) {
-                return Err("published public law lacks its prospective qualification".into());
-            }
             if let Some((seed, learned)) = &current.trainer {
                 learned.validate(0.0, 10000)?;
                 seed.poisson_rates()?;
@@ -1202,7 +1315,7 @@ impl PublicState {
                 {
                     return Err("public learner parameter structure mismatch".into());
                 }
-            } else if current.incumbent.is_some() {
+            } else if current.qualified {
                 return Err("public learner checkpoint lacks incremental trainer".into());
             }
         }
@@ -1222,7 +1335,7 @@ impl PublicState {
     pub(super) fn status(&self, contract: &str, recovery: &Recovery, confidence: f64) -> Result<Vec<u8>> {
         let fit_running = self.fit_running();
         let trial_log_likelihood_ratio = self.trainer.as_ref()
-            .filter(|_| self.incumbent.is_none())
+            .filter(|_| !self.qualified)
             .and_then(|(trainer, _)| {
                 let stats = &trainer.score.filter.stats;
                 let poisson = poisson_log_likelihood(stats, trainer.poisson_rates().ok()?)?;
