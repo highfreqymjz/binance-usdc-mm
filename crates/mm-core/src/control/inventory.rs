@@ -1604,6 +1604,34 @@ impl InventoryPolicy {
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
         eprintln!("inventory calendar values: {} times, step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
             output.times, output.nodes.len(), output.nodes[0]);
+        // The published band as the extremal principle reads it (#407 P0 A,
+        // `docs/handoff/k6_time_method/FINAL_ALGORITHM.md` §8.2): h = V −
+        // (g t + b + its constant) solves h = K h above the boundary, so its
+        // oscillation over every later time and state is within the band's
+        // plus twice the band's error and the cycles' tail past its width.
+        // Measured here per closed class (a state absorbed into one with
+        // it; the states whose constant is known together): what an
+        // extrapolation from this band would publish.
+        if let Some(parts) = &clamp {
+            let band = output.nodes[output.nodes.len() - 1] - output.nodes[0];
+            let mut groups: std::collections::BTreeMap<Option<usize>, (f64, f64, f64, usize)> = Default::default();
+            for at in 0..count {
+                let key = if parts.constants[at].is_some() { None } else { parts.classes[at] };
+                let entry = groups.entry(key).or_insert((f64::INFINITY, f64::NEG_INFINITY, 0.0, 0));
+                for (node, &time) in output.nodes.iter().enumerate() {
+                    // The left limit at a settlement node is not read: the
+                    // band lies above the settlement the recursion started at.
+                    let h = output.scores[node][at] - solution.gain[at] * time - solution.bias[at] - parts.constants[at].unwrap_or(0.0);
+                    *entry = (entry.0.min(h), entry.1.max(h), entry.2.max(output.value_errors[node][at]), entry.3);
+                }
+                entry.3 += 1;
+            }
+            for (class, (low, high, error, members)) in groups {
+                eprintln!("inventory calendar band of {band:.0} s below the clock, {} ({members} states): oscillation of V − (g t + b + constant) {:.3e}, largest value error {error:.3e}; an extrapolation from it would carry {:.3e} and the cycles' tail",
+                    class.map_or_else(|| "states with a known constant".to_owned(), |class| format!("closed class {class} without one")),
+                    high - low, high - low + 2.0 * error);
+            }
+        }
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
