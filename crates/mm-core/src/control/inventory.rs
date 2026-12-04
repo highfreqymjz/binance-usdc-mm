@@ -1954,7 +1954,7 @@ impl InventoryPolicy {
         solution: &super::smdp::Solution, classes: &[Option<usize>], settlements: &[(f64, f64)], constraints: &OperatingConstraints,
         windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
     ) -> Result<(Option<Response>, Option<Response>, Vec<String>)> {
-        use super::calendar::{BandRequest, CalendarInputs, CalendarStart, calendar_values};
+        use super::calendar::{BandKind, BandRequest, CalendarInputs, CalendarStart, calendar_values};
         let count = self.states.len();
         if !(low > 0.0) {
             return Ok((None, None, vec!["no response computed: the read window reaches the operating end, no boundary below it".into()]));
@@ -1963,15 +1963,21 @@ impl InventoryPolicy {
         let CalendarBase { terminal, holding, step_seconds, window } = self.calendar_base(horizon, horizon, laws, constraints, windows, work)?;
         let width = windows.resolution / (2.0 * (settlements.len() + 1) as f64);
         let lots: Vec<i64> = self.states.iter().map(|state| state.lots).collect();
-        let run = |name: &str, funding: Vec<(f64, f64)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
+        let zeros = vec![0.0; count];
+        let run = |name: &str, kind: BandKind, funding: Vec<(f64, f64)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
             let origin = start.as_ref().map_or(0.0, |start| start.time);
+            // A unit settlement's response is solved as Φ = K Φ itself
+            // (`BandKind::UnitResponse`): only its cash enters.
+            let unit = kind == BandKind::UnitResponse;
             let inputs = CalendarInputs {
-                lots: lots.clone(), actions: self.calendar_actions(allocations)?, holding: &holding, terminal: &terminal, funding,
+                lots: lots.clone(), actions: self.calendar_actions(allocations)?,
+                holding: if unit { &zeros } else { &holding }, terminal: if unit { &zeros } else { &terminal }, funding,
                 funding_window: self.funding_window(),
-                request_weight: constraints.resources[super::reward::REQUESTS],
-                capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-                gain: &solution.gain, bias: &solution.bias, step_seconds, window: window.clone(), resolution: windows.resolution, start,
-                band: Some(BandRequest { groups: classes, width }),
+                request_weight: if unit { 0.0 } else { constraints.resources[super::reward::REQUESTS] },
+                capital_weight: if unit { 0.0 } else { constraints.resources[super::reward::CAPITAL_SECONDS] },
+                gain: if unit { &zeros } else { &solution.gain }, bias: if unit { &zeros } else { &solution.bias },
+                step_seconds, window: window.clone(), resolution: windows.resolution, start,
+                band: Some(BandRequest { groups: classes, width, kind }),
             };
             let band = match calendar_values(&inputs, horizon, low, low, None, work) {
                 Ok(output) => output.band,
@@ -2010,7 +2016,7 @@ impl InventoryPolicy {
                 .map(|cash| cash.point_cash_per_long_lot.map(|per_lot| (cash.remaining_seconds, per_lot))
                     .ok_or_else(|| -> String { "Unknown: a Funding settlement's cash has no point law".into() }))
                 .collect::<Result<Vec<_>>>()?;
-            run("terminal disposal's", funding, None, 1.0, work)?
+            run("terminal disposal's", BandKind::Transient, funding, None, 1.0, work)?
         } else {
             let outcome = format!("no band of the terminal disposal's response: {uncut} of {} published cycles are not cut at the calendar's nodes (no queue calendar solved yet)",
                 cycles.len());
@@ -2021,15 +2027,16 @@ impl InventoryPolicy {
         let largest = settlements.iter().map(|&(_, cash)| cash.abs()).fold(0.0_f64, f64::max);
         let unit = match settlements.first() {
             Some(&(time, _)) if largest > 0.0 && time < low => {
+                // Φ = V_with − V_without: the cash on each state's lots at
+                // the settlement, zero below it (the settlement has passed
+                // there in both), exactly.
                 let start = CalendarStart {
                     time,
-                    values: (0..count).map(|at| solution.gain[at] * time + solution.bias[at] + largest * lots[at] as f64).collect(),
-                    errors: vec![0.0; count], line: solution.bias.clone(),
-                    // The line below the settlement is this response's own
-                    // start: exact at every time a cycle reads.
+                    values: (0..count).map(|at| largest * lots[at] as f64).collect(),
+                    errors: vec![0.0; count], line: vec![0.0; count],
                     below: vec![(time - horizon, 0.0)], exact: vec![true; count], lacking: vec![false; count], hull: 0.0,
                 };
-                run("settlement's", vec![(time, largest)], Some(start), largest, work)?
+                run("settlement's", BandKind::UnitResponse, vec![(time, largest)], Some(start), largest, work)?
             }
             _ => {
                 outcomes.borrow_mut().push("no settlement's response: no settlement with cash below the read window".into());
