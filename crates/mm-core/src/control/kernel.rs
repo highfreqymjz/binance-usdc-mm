@@ -1838,6 +1838,8 @@ pub(super) struct StepTimeLaw<'a> {
     pub density: &'a dyn Fn(f64, &mut Vec<CalendarPiece>) -> Result<()>,
     /// The law's atoms: the row on which nothing happens by the horizon.
     pub atoms: Vec<CalendarPiece>,
+    /// PROTOTYPE: the law's analytic form, for the derivatives of its densities.
+    pub analytic: Option<&'a QueueTimeLaw>,
 }
 
 /// The masses of one instant of the step by what its event does to a
@@ -2908,6 +2910,11 @@ fn calendar_collocation(
     let mut prototype_series = vec![0.0_f64; if prototype { points * segments * (order + 1) } else { 0 }];
     let (mut prototype_seconds, mut prototype_sum, mut prototype_terms) = (0.0_f64, 0.0_f64, 0_usize);
     let (mut prototype_residual, mut prototype_defect) = (0.0_f64, 0.0_f64);
+    // Per position and read (the table itself, then through each serving measure's quantity law), the
+    // read's derivatives in the time at u = 0, orders < J; and the mismatch of each D^(j) with the central
+    // difference of D^(j−1) over the neighbouring cells' midpoints (Σ |difference|, Σ |D^(j)|).
+    let mut prototype_zero = vec![0.0_f64; if prototype { count * (1 + m) * PROTOTYPE_J } else { 0 }];
+    let mut prototype_mismatch = [[0.0_f64; 2]; PROTOTYPE_J];
     let position_loop = std::time::Instant::now();
     for x in 1..=count {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
@@ -3616,6 +3623,27 @@ fn calendar_collocation(
             // The lot's own table as a series (P), one segment.
             let own_series: Vec<f64> = (0..=order).map(|k| (1..=order).map(|j| node_transform[k * (order + 1) + j] * solved[j * CAL_KINDS + CAL_FILL]).sum()).collect();
             let (mut interpolated, mut lagrange) = (vec![0.0_f64; order + 1], [0.0_f64; 15]);
+            // The reads of this position at u = 0: the table itself, and through each quantity law.
+            {
+                let into = &mut prototype_zero[(x - 1) * (1 + m) * PROTOTYPE_J..x * (1 + m) * PROTOTYPE_J];
+                into[..PROTOTYPE_J].copy_from_slice(&by_u(&own_series, 0.0, 0));
+                for at in 0..m {
+                    let through: Vec<f64> = (0..=order).map(|k| (1..=order)
+                        .map(|j| node_transform[k * (order + 1) + j] * history[here + j * per_node + CAL_KINDS * (1 + at) + CAL_FILL]).sum()).collect();
+                    into[(1 + at) * PROTOTYPE_J..(2 + at) * PROTOTYPE_J].copy_from_slice(&by_u(&through, 0.0, 0));
+                }
+            }
+            let law = time.analytic.ok_or("the certificate prototype needs the time law's analytic form")?;
+            let binomial = |top: usize, choose: usize| (0..choose).fold(1.0_f64, |value, i| value * (top - i) as f64 / (i + 1) as f64);
+            // Stirling numbers of the second kind S2(j, l), j, l ≤ J.
+            let mut second = [[0.0_f64; PROTOTYPE_J + 1]; PROTOTYPE_J + 1];
+            second[0][0] = 1.0;
+            for j in 1..=PROTOTYPE_J {
+                for l in 1..=j {
+                    second[j][l] = l as f64 * second[j - 1][l] + second[j - 1][l - 1];
+                }
+            }
+            let mut cell_derivatives = vec![[0.0_f64; PROTOTYPE_J]; cells];
             for segment in 0..segments.min(1) {
                 for cell in 0..cells {
                     let z = (cell as f64 + 0.5) / cells as f64;
@@ -3678,7 +3706,89 @@ fn calendar_collocation(
                     }
                     let polynomial = by_s(&own_series, 1.0 - 2.0 * z, grid.span(segment));
                     prototype_residual = prototype_residual.max((polynomial[0] - direct_fill - sums[0]).abs());
+                    // The classes' densities d_c = h_c S at v and their derivatives: each row's hazard on
+                    // its bucket, baseline + Σ_k c_k e^{−β_k t}; S′ = −λ S.
+                    let mut hazard = vec![vec![0.0_f64; width]; PROTOTYPE_J];
+                    for (index, (row, event)) in law.rows.iter().zip(rows).enumerate() {
+                        if row.atom > 0.0 || !(row.lower_seconds <= v && v < event.support_upper_seconds) {
+                            continue;
+                        }
+                        for (i, into) in hazard.iter_mut().enumerate() {
+                            let value = if i == 0 { row.baseline } else { 0.0 } + row.coefficients.iter().zip(&law.decays)
+                                .map(|(&coefficient, &decay)| coefficient * (-decay).powi(i as i32) * (-decay * v).exp()).sum::<f64>();
+                            classes.add(into, &CalendarPiece { row: index, mass: value, seconds: v, change_ticks: 0.0, carried_ticks: 0.0 }, 1.0)?;
+                        }
+                    }
+                    let total: Vec<f64> = (0..PROTOTYPE_J).map(|i| if i == 0 { law.rate } else { 0.0 } + law.excitation.iter().zip(&law.decays)
+                        .map(|(&excited, &decay)| excited * (-decay).powi(i as i32) * (-decay * v).exp()).sum::<f64>()).collect();
+                    let mut alive = [0.0_f64; PROTOTYPE_J];
+                    alive[0] = (time.survival)(v);
+                    for k in 0..PROTOTYPE_J - 1 {
+                        alive[k + 1] = -(0..=k).map(|i| binomial(k, i) * total[i] * alive[k - i]).sum::<f64>();
+                    }
+                    let density = |entry: usize, k: usize| (0..=k).map(|i| binomial(k, i) * hazard[i][entry] * alive[k - i]).sum::<f64>();
+                    // d^b/dt^b E[g(K_t)], K_t ~ Binomial(n, 1 − e^{−rt}), at v:
+                    // (−r)^b Σ_l S2(b, l) (−1)^l q^l n^(l) E_{n−l}[Δ^l g], by the positions' differences.
+                    let lots = ahead.unsigned_abs() as usize;
+                    let (rate, kept_share) = (per_lot, (-per_lot * v).exp());
+                    let mut mixtures: Vec<Vec<(u64, f64)>> = Vec::with_capacity(PROTOTYPE_J);
+                    for l in 0..PROTOTYPE_J.min(lots + 1) {
+                        mixtures.push(if uniform { vec![(0, 1.0)] } else { removal_mixture((lots - l) as u64, -(-rate * v).exp_m1(), f64::EPSILON, work)?.0 });
+                    }
+                    let mixed = |b: usize, g: &dyn Fn(usize) -> f64| -> f64 {
+                        let expect = |l: usize| mixtures[l].iter().map(|&(removed, weight)| {
+                            let removed = removed as usize;
+                            weight * (0..=l).map(|q| if (l - q) % 2 == 0 { 1.0 } else { -1.0 } * binomial(l, q) * g(removed + q)).sum::<f64>()
+                        }).sum::<f64>();
+                        if b == 0 {
+                            return expect(0);
+                        }
+                        if uniform {
+                            return 0.0;
+                        }
+                        (-rate).powi(b as i32) * (1..=b.min(lots)).map(|l| {
+                            let falling = (0..l).fold(1.0_f64, |value, i| value * (lots - i) as f64);
+                            second[b][l] * if l % 2 == 0 { 1.0 } else { -1.0 } * kept_share.powi(l as i32) * falling * expect(l)
+                        }).sum::<f64>()
+                    };
+                    // H^(l) = S^(l) + Σ_reads Σ_{i<l} (d_c m_{c,i})^(l−1−i) + the integral; D^(j) by the chain rule.
+                    let reach = grid.scale + v;
+                    let mut whole = [0.0_f64; PROTOTYPE_J];
+                    whole[0] = direct_fill + sums[0];
+                    for l in 1..PROTOTYPE_J {
+                        let mut value = sums[l];
+                        for (at, &measure) in classes.serving.iter().enumerate() {
+                            let tail_at = |removed: usize| pmfs[measure].tail(position - removed as i64);
+                            for k in 0..l {
+                                value += binomial(l - 1, k) * (density(classes.serve(at), k) + density(classes.ending(at), k)) * mixed(l - 1 - k, &tail_at);
+                            }
+                        }
+                        for read in 0..=m {
+                            let entry = if read == 0 { SideClasses::LEAVE } else { classes.serve(read - 1) };
+                            for i in 0..l {
+                                let zero = |removed: usize| prototype_zero[((x - 1 - removed) * (1 + m) + read) * PROTOTYPE_J + i];
+                                let top = l - 1 - i;
+                                for k in 0..=top {
+                                    value += binomial(top, k) * density(entry, k) * mixed(top - k, &zero);
+                                }
+                            }
+                        }
+                        whole[l] = value;
+                    }
+                    let derivatives = &mut cell_derivatives[cell];
+                    derivatives[0] = polynomial[0] - whole[0];
+                    for j in 1..PROTOTYPE_J {
+                        derivatives[j] = polynomial[j] - (1..=j).map(|l| second[j][l] * reach.powi(l as i32) * whole[l]).sum::<f64>();
+                    }
                     prototype_sum += sums.iter().map(|value| value.abs()).sum::<f64>();
+                }
+            }
+            let step = grid.span(0) / cells as f64;
+            for cell in 1..cells - 1 {
+                for j in 1..PROTOTYPE_J {
+                    let difference = (cell_derivatives[cell + 1][j - 1] - cell_derivatives[cell - 1][j - 1]) / (2.0 * step);
+                    prototype_mismatch[j][0] += (difference - cell_derivatives[cell][j]).abs();
+                    prototype_mismatch[j][1] += cell_derivatives[cell][j].abs();
                 }
             }
             prototype_defect = prototype_defect.max(defect[CAL_FILL]);
@@ -3702,9 +3812,10 @@ fn calendar_collocation(
         }
     }
     if prototype {
-        eprintln!("certificate prototype: side {side}, order {order}, {segments} segments, {points} quadrature points, panels halved {} times, {reached} positions: the J = {PROTOTYPE_J} derivative integrals of table A at {} cells took {prototype_seconds:.2} s of the position loop's {:.2} s ({:.1} point reads a cell and position; the series {:.1} MiB; checksum {prototype_sum:.6e}); the residual of A at the cells' midpoints at most {prototype_residual:.3e}, the solve's own estimate of it between the nodes {prototype_defect:.3e}",
+        eprintln!("certificate prototype: side {side}, order {order}, {segments} segments, {points} quadrature points, panels halved {} times, {reached} positions: the J = {PROTOTYPE_J} derivative integrals of table A at {} cells took {prototype_seconds:.2} s of the position loop's {:.2} s ({:.1} point reads a cell and position; the series {:.1} MiB; checksum {prototype_sum:.6e}); the residual of A at the cells' midpoints at most {prototype_residual:.3e}, the solve's own estimate of it between the nodes {prototype_defect:.3e}; D^(j), j = 1..5, against the central difference of D^(j−1) over the neighbouring cells (Σ|difference| / Σ|D^(j)|): {:?}",
             grid.halvings + more_halvings, 8 * order * segments, position_loop.elapsed().as_secs_f64(),
-            prototype_terms as f64 / (reached.max(1) * 8 * order * segments) as f64, (prototype_series.len() * 8) as f64 / 1048576.0);
+            prototype_terms as f64 / (reached.max(1) * 8 * order * segments) as f64, (prototype_series.len() * 8) as f64 / 1048576.0,
+            (1..PROTOTYPE_J).map(|j| prototype_mismatch[j][0] / prototype_mismatch[j][1].max(f64::MIN_POSITIVE)).collect::<Vec<_>>());
     }
     fill_seconds.truncate(reached);
     mean_time.truncate(reached);
@@ -5018,7 +5129,7 @@ impl QueueTimeLaw {
         let constant = self.rows.iter().map(|row| row.change_ticks.abs().max(row.carried_ticks.abs())).fold(0.0, f64::max);
         let change_bound = self.carried_base.abs() + self.carried.iter().map(|held| held.abs()).sum::<f64>() + constant;
         let rate_bound = (self.rate + self.excitation.iter().map(|total| total.abs()).sum::<f64>()) / self.normalization;
-        run(&StepTimeLaw { scale, horizon: self.horizon, rate_bound, change_bound, survival: &survival, density: &density, atoms })
+        run(&StepTimeLaw { scale, horizon: self.horizon, rate_bound, change_bound, survival: &survival, density: &density, atoms, analytic: Some(self) })
     }
 }
 
@@ -8282,7 +8393,7 @@ mod cycle_row_tests {
         };
         let time = super::StepTimeLaw {
             scale: 1.0 / rate, horizon: f64::INFINITY, rate_bound: rate, change_bound: 2.0,
-            survival: &survival, density: &density, atoms: Vec::new(),
+            survival: &survival, density: &density, atoms: Vec::new(), analytic: None,
         };
         let solved = queue_continuation(
             &rows, Some(&time), 0.3, false, &pmfs, &impacts, &abs, &removal, None, &mut work,
@@ -8524,7 +8635,7 @@ mod calendar_collocation_tests {
         };
         run(&StepTimeLaw {
             scale: 1.0 / rate, horizon: f64::INFINITY, rate_bound: rate, change_bound: 2.0,
-            survival: &survival, density: &density, atoms: Vec::new(),
+            survival: &survival, density: &density, atoms: Vec::new(), analytic: None,
         })
     }
 
@@ -8774,6 +8885,7 @@ mod calendar_collocation_tests {
         let time = StepTimeLaw {
             scale: 1.0 / rate, horizon, rate_bound: rate, change_bound: 2.0, survival: &survival, density: &density,
             atoms: vec![CalendarPiece { row: 4, mass: nothing, seconds: horizon, change_ticks: 0.0, carried_ticks: 0.0 }],
+            analytic: None,
         };
         // Segments at H … 5H (the atom's weight to the fifth is below
         // 1e-5), then to 10 H; six positions, whose fills come within it.
