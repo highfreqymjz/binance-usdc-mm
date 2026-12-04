@@ -1159,16 +1159,19 @@ pub struct ReferenceSolveReport {
     pub near_boundary: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub windows_market_parameters_sha256: Option<String>,
-    /// The calendar's precision (`kernel::CalendarRequest::cell_target`):
-    /// requested, reached (the largest cell's variation), and the largest
-    /// value error it gave at the clock next to the inventory (the values
-    /// the gate's adjacent differences read). Far from every boundary, carried
-    /// from the solve that measured them. The next solve chooses its
-    /// request from these (`engine`, hysteresis).
+    /// The queue calendar's error estimate reached (`kernel::QueueCalendar::
+    /// reached`): the largest error a cycle's law carries from its table
+    /// reads. Empirical, not a certificate (final design §10: the
+    /// collocation's interpolation remainder and time quadrature are
+    /// embedded estimates; the kernel publishes their proved parts apart,
+    /// `CalendarTables::proved`, and no certified remainder yet). Far from
+    /// every boundary, carried from the solve that measured it.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub calendar_cell_target: Option<f64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub calendar_cells_reached: Option<f64>,
+    pub calendar_estimate: Option<f64>,
+    /// The largest value error at the clock next to the inventory (the
+    /// values the gate's adjacent differences read) on that calendar. It
+    /// carries the calendar's empirical part (`TruncationError::
+    /// empirical_mass`), so it is an estimate, not a bound.
     #[serde(deserialize_with = "Option::deserialize")]
     pub calendar_value_error: Option<f64>,
     /// The stages that ended at their time or at the solver's resources
@@ -2732,8 +2735,7 @@ impl InventoryPolicy {
             transient: measured_windows,
             near_boundary,
             windows_market_parameters_sha256: None,
-            calendar_cell_target: None,
-            calendar_cells_reached: None,
+            calendar_estimate: None,
             calendar_value_error: None,
         };
         Ok((self, values, opportunities, report, choices))
@@ -2837,8 +2839,8 @@ mod adaptive_budget_tests {
             improvement_stopped: SolveStop::TimeBudget { round: 1 }, materialized: 0, materialize_failed: 0, classes: 1,
             residual: 0.0, gain_residual: 0.0, forward_error: 0.0, condition: 1.0, ordering: None, evaluation_failed: None,
             materialization_stopped: None, values_stopped: None, queue_law_unavailable: None, far_from_boundary: false,
-            transient: None, near_boundary: None, windows_market_parameters_sha256: None, calendar_cell_target: None,
-            calendar_cells_reached: None, calendar_value_error: None, budget_stops: vec!["quote scan".into()],
+            transient: None, near_boundary: None, windows_market_parameters_sha256: None, calendar_estimate: None,
+            calendar_value_error: None, budget_stops: vec!["quote scan".into()],
             stages: vec![
                 measure("waiting laws", 1.0, 3.0, Some(0.5), 1.0),
                 measure("quote scan", 1.0, 3.0, Some(1.0), 0.5),
