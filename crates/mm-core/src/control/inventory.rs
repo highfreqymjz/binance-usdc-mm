@@ -2777,17 +2777,6 @@ impl InventoryPolicy {
                 }
                 }};
             }
-            // The terminal disposal's response (`far_test`, `responses`) is
-            // computed on the cycles cut at the calendar's nodes near the
-            // operating end: without them the transient after the end has no
-            // band and its start no bound narrower than the span (#407 P0 A).
-            if whole && !value_windows.calendar_ready.get() && policy.states.iter()
-                .filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
-                .any(|cycle| cycle.truncated.is_empty())
-            {
-                eprintln!("inventory values: the calendar is solved for the terminal disposal's response");
-                solve_calendar!();
-            }
             let (parts, near, inside) = policy.far_test(horizon, now, remaining.lower, window, &published, allocations, whole, &reference, constraints, value_windows, work)?;
             let (parts, near) = (Some(parts), near.or_else(|| inside.clone()));
             // A recursion that starts at the settlement below the read window
