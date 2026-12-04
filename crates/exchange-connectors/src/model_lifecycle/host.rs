@@ -58,7 +58,7 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v3.json.gz";
+const CHECKPOINT: &str = "trader-learning-v4.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and

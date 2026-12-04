@@ -6,15 +6,27 @@
 //! not a qualification for ordinary quotes (final design §7). The published
 //! law is then scored prospectively, every later observation predicted
 //! before it is observed, against its Poisson reduction (no excitation, the
-//! fitted rates). A sequential likelihood-ratio test at
-//! `statistical_confidence` refutes it at −ln(1/α): the Poisson reduction is
-//! published in its place and the observations held by then are fitted
-//! again. At +ln(1/α) the trial ends and the window is released; between the
-//! bounds nothing waits. The law in force learns incrementally; the estimate
-//! is published again when its Wald distance from that law, in the
-//! estimator's information metric, exceeds the χ² quantile at
-//! `statistical_confidence` (final design §3, §16.2, #409 M0). No record
-//! count paces any of it.
+//! fitted rates). The prospective log-likelihood ratio of the two compares
+//! the models: at −ln(1/α) (α = 1 − `statistical_confidence`) the Poisson
+//! reduction is published in place of the fitted law and the observations
+//! held by then are fitted again; at +ln(1/α) the comparison ends and the
+//! window is released; between the bounds nothing waits. The law in force
+//! learns incrementally; the estimate is published again when its Wald
+//! distance from that law, in the estimator's information metric, exceeds
+//! the χ² quantile at `statistical_confidence` (final design §3, §16.2,
+//! #409 M0). No record count paces any of it.
+//!
+//! These rules only decide model updates. They are model-comparison
+//! heuristics, not tests with a guaranteed error rate: Ville's bound
+//! P(ratio ever ≥ ln(1/α)) ≤ α holds only under a correctly specified
+//! conditional null with a predictable ratio and a composite null handled as
+//! such. Here neither law is known to be the market's (the Poisson reduction
+//! takes its rates from the fit, the trainer's law is learned from the same
+//! stream) and a refuted fit starts a new comparison, so neither bound is
+//! claimed anytime-valid; nor is the χ² quantile, an asymptotic reference
+//! under the estimate's own information, a level. None of them qualifies a
+//! law for quoting (§7), and no comparison clears a law in force without a
+//! law to publish in its place.
 use super::*;
 use crate::learning_window::{PublicEvent, PublicRun, Spec};
 use mm_core::{
@@ -58,16 +70,21 @@ pub struct PublicLearning {
     /// observed receipt clock resolution as the decay floor.
     #[serde(default)]
     pub execution_latency_seconds: Option<f64>,
-    /// Confidence of the stationary-memory bounds and of every publication
-    /// test of the public laws (the sequential qualification of a fitted
-    /// law, the Wald distance of a learned one, the Official-Mark and touch
-    /// laws' prospective score tests).
+    /// Confidence of the stationary-memory bounds, and the nominal level
+    /// that sets the thresholds of the public laws' update heuristics (the
+    /// prospective likelihood-ratio comparison of a fitted law, the Wald
+    /// distance of a learned one, the Official-Mark and touch laws'
+    /// prospective score checks). For those it is a threshold, not an error
+    /// rate (module documentation).
     pub statistical_confidence: f64,
 }
 
-/// ln(1/α), α = 1 − confidence: the likelihood ratio a sequential test
-/// reaches with probability at most α under the law it rejects (Ville).
-pub(super) fn sequential_threshold(confidence: f64) -> f64 {
+/// ln(1/α), α = 1 − confidence: the log-likelihood-ratio bound of the
+/// prospective model comparison. Under a correctly specified simple null and
+/// a predictable alternative Ville's inequality would make α the chance the
+/// ratio ever reaches it; that is not established here (module
+/// documentation), so it is a decision bound only.
+pub(super) fn comparison_bound(confidence: f64) -> f64 {
     -(1.0 - confidence).ln()
 }
 
@@ -643,7 +660,8 @@ struct Status<'a> {
     candidate: Option<&'a MarketCandidate>,
     /// While the fitted law is on trial: its prospective log-likelihood
     /// ratio against its Poisson reduction and the bound that ends the trial
-    /// either way (refuted below, released above); the law serves meanwhile.
+    /// either way (replaced below, released above); the law serves
+    /// meanwhile. A model-comparison heuristic, not an anytime-valid test.
     trial_log_likelihood_ratio: Option<f64>,
     trial_threshold: f64,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
@@ -1031,24 +1049,27 @@ impl PublicState {
     ///
     /// Trial (until it ends): the log-likelihood ratio of the trainer's
     /// predictions against the Poisson reduction of its fit, on every
-    /// observation after the fit's cut, is a nonnegative martingale under
-    /// either law the other is tested against; it reaches ln(1/α) with
-    /// probability at most α (α = 1 − `statistical_confidence`). At
-    /// −ln(1/α), or on an observation the trainer cannot score, the fitted
-    /// law is refuted (`refute_trial`). At +ln(1/α) the trial ends and the
-    /// window is released. In between the law in force serves.
+    /// observation after the fit's cut, each predicted before it is
+    /// observed and scored once on the same batch likelihood. At
+    /// −ln(1/α) (`comparison_bound`), or on an observation the trainer gives
+    /// no likelihood, the fitted law is replaced by its Poisson reduction
+    /// (`refute_trial`). At +ln(1/α) the trial ends and the window is
+    /// released. In between the law in force serves. A model-comparison
+    /// heuristic, not an anytime-valid test (module documentation).
     ///
     /// Learning: the learned estimate replaces the law in force when its
     /// Wald distance from it in the estimator's information metric exceeds
     /// the χ² quantile at `statistical_confidence`
     /// (`ProjectedNaturalGradient::information_distance`): a smaller change
-    /// is within the estimate's own sampling error.
+    /// is taken as within the estimate's own sampling error. The quantile is
+    /// an asymptotic reference under a correctly specified law, a
+    /// republication heuristic rather than a test level.
     pub(super) fn publish(&mut self, policy: &PublicLearning) -> Result<bool> {
         let (Some((seed, _)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
             return Ok(false);
         };
         let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
-        let threshold = sequential_threshold(policy.statistical_confidence);
+        let threshold = comparison_bound(policy.statistical_confidence);
         if !self.qualified && seed.score.filter.stats.unsupported_events != 0 {
             let reason = format!("warmup law {} gave a later observation no likelihood", seed.candidate.parameters_sha256);
             return self.refute_trial(reason).map(|()| true);
@@ -1058,7 +1079,7 @@ impl PublicState {
             let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
             if ratio <= -threshold {
                 let reason = format!(
-                    "warmup law {} is refuted by its Poisson reduction (prospective log-likelihood ratio {ratio:e})",
+                    "warmup law {} fell to the comparison bound against its Poisson reduction (prospective log-likelihood ratio {ratio:e})",
                     seed.candidate.parameters_sha256,
                 );
                 return self.refute_trial(reason).map(|()| true);
@@ -1069,7 +1090,7 @@ impl PublicState {
                 self.held = 0;
                 self.aggressors = [0; 2];
                 self.last_decision = Some(format!(
-                    "warmup law {} passed its prospective trial (log-likelihood ratio {ratio:e}); window released",
+                    "warmup law {} reached the comparison bound over its Poisson reduction (prospective log-likelihood ratio {ratio:e}); window released",
                     seed.candidate.parameters_sha256,
                 ));
             }
@@ -1373,7 +1394,7 @@ impl PublicState {
                     .as_ref()
                     .map(|incumbent| &incumbent.candidate),
                 trial_log_likelihood_ratio,
-                trial_threshold: sequential_threshold(confidence),
+                trial_threshold: comparison_bound(confidence),
                 trainer_online: self
                     .trainer
                     .as_ref()

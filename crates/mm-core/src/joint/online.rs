@@ -362,7 +362,9 @@ impl ProjectedNaturalGradient {
     /// their total mass, and N (s − s₀)²/(s (1 − s)) of the geometric tail,
     /// N its success and failure mass. A published value off the estimate's
     /// support (p = 0 where p₀ ≠ 0) is at infinite distance. Under the
-    /// estimate the statistic is asymptotically χ² with the returned degrees.
+    /// estimate the statistic is asymptotically χ² with the returned degrees,
+    /// when the law is correctly specified and the information is the
+    /// estimate's own: a reference for republication, not a test level.
     pub fn information_distance(&self, estimate: &Parameters, published: &Parameters) -> Result<(f64, usize)> {
         if !self.valid_for(estimate)
             || published.channels.len() != estimate.channels.len()
