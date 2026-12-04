@@ -1487,10 +1487,12 @@ struct RemainderLot {
     fill: f64,
     /// E[price change to that fill; filled], ticks.
     mark: f64,
-    /// The remaining time V is read at for that fill.
-    time: f64,
-    /// `time` is the row's successor time (V from the row's cache).
+    /// The remaining time V is read at for that fill is the row's
+    /// successor time (V from the row's cache).
     successor: bool,
+    /// Where the value strip reads that time (`PointValueStrip::segment`),
+    /// found once for every inventory the lot is valued from.
+    segment: (usize, f64),
     /// Seconds the lot's margin is held after the row.
     capital: f64,
     /// The policy's Cancel request charged when the order holds lot j as
@@ -2028,6 +2030,15 @@ impl LiveScan<'_> {
         self.values.value(lots, remaining)
     }
 
+    /// V(lots, t) on the segment of t (`PointValueStrip::value`'s own read).
+    fn value_on(&self, (node, share): (usize, f64), lots: i64) -> Result<f64> {
+        let left = self.values.node_value(node, lots, false)?;
+        if share == 0.0 {
+            return Ok(left);
+        }
+        Ok(left + share * (self.values.node_value(node + 1, lots, true)? - left))
+    }
+
     /// V(lots, t − τ_r) at live row `index`'s successor time.
     fn row_value(&self, index: usize, lots: i64) -> Result<f64> {
         let offset = usize::try_from(lots - self.value_base).map_err(|_| "Unknown: inventory outside the decision's value window")?;
@@ -2283,6 +2294,7 @@ impl LiveScan<'_> {
         let keep = resting && reachable && own_after == own_cut;
         let receded = own_after != own_cut;
         let later = self.remaining - row.elapsed_seconds;
+        let at_row = self.values.segment(later)?;
         let mut lots = Vec::with_capacity(width);
         if keep {
             let cancel = self.flight(Life::Cancelling, 0.0, work)?;
@@ -2309,7 +2321,8 @@ impl LiveScan<'_> {
                 lots.push(RemainderLot {
                     fill: fill.clamp(0.0, 1.0),
                     mark: lot.mark + lot.recede * flown_mark + lot.recede_mark * flown,
-                    time, successor: time == later,
+                    successor: time == later,
+                    segment: if time == later { at_row } else { self.values.segment(time)? },
                     capital: lot.rest_seconds,
                     request: (1.0 - now(j) - lot.fill).max(0.0),
                 });
@@ -2334,7 +2347,7 @@ impl LiveScan<'_> {
             for (j, &(flown, flown_mark)) in (1..=width).zip(&reached) {
                 let flown_mark = flown_mark + flown * change;
                 lots.push(RemainderLot {
-                    fill: flown.clamp(0.0, 1.0), mark: flown_mark, time: later, successor: true,
+                    fill: flown.clamp(0.0, 1.0), mark: flown_mark, successor: true, segment: at_row,
                     capital: flight.seconds * (1.0 - now(j)),
                     request: if resting { 1.0 - now(j) } else { 0.0 },
                 });
@@ -2377,7 +2390,7 @@ impl LiveScan<'_> {
                 let step = if lot.successor {
                     self.row_value(index, high)? - self.row_value(index, low)?
                 } else {
-                    self.value(high, lot.time)? - self.value(low, lot.time)?
+                    self.value_on(lot.segment, high)? - self.value_on(lot.segment, low)?
                 };
                 accumulated += lot.fill * (edge + step);
                 error += lot.fill * self.pair_error(high.min(low))?;
@@ -2535,16 +2548,15 @@ impl LiveScan<'_> {
     }
 
     /// Σ_k m_k U(ℓ; q + s k) for ℓ = `lowest`..=`highest` of `target`'s
-    /// queue law `law` after live row `index`, added to `out` with the
+    /// queue law `law` after a live row, added to `out` with the
     /// error bound of its reads in `errors`: `remainder_values` at every
     /// inventory the fold leaves, in one pass over the lots. Each term of
     /// U is linear in what it reads at the starting inventory (V at the
     /// lot's time, the margin of the gross position) or does not depend on
     /// it (the edge, the mark, the request), so the mixture reads the folds.
-    #[allow(clippy::too_many_arguments)]
     fn folded_remainder(
-        &self, fold: &Fold, law: &[RemainderLot], index: usize, target: &Present, lowest: i64, out: &mut [f64],
-        errors: &mut [f64], work: &mut dyn SolverWork,
+        &self, fold: &Fold, law: &[RemainderLot], target: &Present, lowest: i64, out: &mut [f64], errors: &mut [f64],
+        work: &mut dyn SolverWork,
     ) -> Result<()> {
         let highest = target.lots;
         if law.len() < highest as usize {
@@ -2557,16 +2569,13 @@ impl LiveScan<'_> {
         let u = self.money_per_lot_tick;
         let edge = self.edge(&target.order)?;
         let margin = self.capital_weight != 0.0;
-        let row = self.rows.get(index).ok_or("live row index outside the review")?;
-        let successor = self.values.segment(self.remaining - row.elapsed_seconds)?;
         let mut previous_capital = if margin { self.folded_capital(fold, price, 0, work)? } else { 0.0 };
         let (mut accumulated, mut error) = (0.0, 0.0);
         for j in 1..=highest {
             let lot = &law[j as usize - 1];
             if lot.fill > 0.0 {
                 let (high, low) = (q + s * j, q + s * (j - 1));
-                let segment = if lot.successor { successor } else { self.values.segment(lot.time)? };
-                let step = self.folded_value(fold, segment, high, work)? - self.folded_value(fold, segment, low, work)?;
+                let step = self.folded_value(fold, lot.segment, high, work)? - self.folded_value(fold, lot.segment, low, work)?;
                 accumulated += lot.fill * (fold.total * edge + step);
                 error += lot.fill * self.folded_error(fold, high.min(low), work)?;
             }
@@ -2822,7 +2831,7 @@ impl LiveScan<'_> {
             }
             let mut own = vec![0.0; out.len()];
             let mut own_error = vec![0.0; out.len()];
-            self.folded_remainder(&fold, &own_law, index, target, lowest, &mut own, &mut own_error, work)?;
+            self.folded_remainder(&fold, &own_law, target, lowest, &mut own, &mut own_error, work)?;
             for (offset, [low, high, joint_error]) in joint.into_iter().enumerate() {
                 out[offset] += constant + own[offset] + low;
                 upper[offset] += constant + own[offset] + high;
