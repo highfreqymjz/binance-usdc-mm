@@ -3689,13 +3689,22 @@ fn calendar_collocation(
                     pmfs[classes.serving[vector - (1 + m) * J]].tail(position - removed as i64)
                 }
             };
+            // Δ^l g(K) of every vector, K = 0..=n − l, l < J, once per position (differences[l][K·vectors +
+            // vector]), and the largest |Δ^l g| over K.
+            let depth = J.min(lots + 1);
+            let mut differences: Vec<Vec<f64>> = Vec::with_capacity(depth);
+            differences.push((0..=lots).flat_map(|removed| (0..vectors).map(move |vector| (removed, vector))).map(|(removed, vector)| value_at(removed, vector)).collect());
+            for l in 1..depth {
+                let below = &differences[l - 1];
+                let next: Vec<f64> = (0..(lots + 1 - l) * vectors).map(|at| below[at + vectors] - below[at]).collect();
+                differences.push(next);
+            }
             let mut largest = vec![0.0_f64; vectors * J];
-            for l in 0..J.min(lots + 1) {
-                for removed in 0..=lots - l {
-                    for vector in 0..vectors {
-                        let difference = (0..=l).map(|q| if (l - q) % 2 == 0 { 1.0 } else { -1.0 } * binomial(l, q) * value_at(removed + q, vector)).sum::<f64>().abs();
+            for (l, table) in differences.iter().enumerate() {
+                for row in table.chunks_exact(vectors) {
+                    for (vector, value) in row.iter().enumerate() {
                         let held = &mut largest[vector * J + l];
-                        *held = held.max(difference);
+                        *held = held.max(value.abs());
                     }
                 }
             }
@@ -3810,20 +3819,29 @@ fn calendar_collocation(
                 }
                 let density = |entry: usize, k: usize| (0..=k).map(|i| binomial(k, i) * hazard[i][entry] * alive[k - i]).sum::<f64>();
                 // E_{n−l}[Δ^l g] of every vector g, l < J, at v.
-                let depth = J.min(lots + 1);
+                // The law of n − l − 1 lots from that of n − l on the same window of K:
+                // b(K; n′ − 1, p) = b(K; n′, p) (n′ − K) / (n′ q).
+                let kept_share = (-per_lot * v).exp();
                 let mut expected = vec![0.0_f64; vectors * J];
+                let mut mixture = if uniform { vec![(0_u64, 1.0)] } else { removal_mixture(lots as u64, -(-per_lot * v).exp_m1(), f64::EPSILON, work)?.0 };
                 for l in 0..depth {
-                    let mixture = if uniform { vec![(0_u64, 1.0)] } else { removal_mixture((lots - l) as u64, -(-per_lot * v).exp_m1(), f64::EPSILON, work)?.0 };
-                    for (removed, weight) in mixture {
-                        for q in 0..=l {
-                            let share = weight * if (l - q) % 2 == 0 { 1.0 } else { -1.0 } * binomial(l, q);
-                            for vector in 0..vectors {
-                                expected[vector * J + l] += share * value_at(removed as usize + q, vector);
-                            }
+                    let table = &differences[l];
+                    for &(removed, weight) in &mixture {
+                        let removed = removed as usize;
+                        if removed + l > lots || weight == 0.0 {
+                            continue;
+                        }
+                        for (vector, value) in table[removed * vectors..(removed + 1) * vectors].iter().enumerate() {
+                            expected[vector * J + l] += weight * value;
+                        }
+                    }
+                    let trials = (lots - l) as f64;
+                    if l + 1 < depth {
+                        for (removed, weight) in mixture.iter_mut() {
+                            *weight *= (trials - *removed as f64).max(0.0) / (trials * kept_share);
                         }
                     }
                 }
-                let kept_share = (-per_lot * v).exp();
                 let falling = |l: usize| (0..l).fold(1.0_f64, |value, i| value * (lots - i) as f64);
                 let mixed = |b: usize, vector: usize| -> f64 {
                     if b == 0 {
