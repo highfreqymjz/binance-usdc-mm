@@ -838,24 +838,43 @@ impl PointValueStrip {
     }
 
     pub(crate) fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
-        let state = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
-            .filter(|&state| state < self.width)
-            .ok_or("Unknown: inventory outside the decision's value window")?;
+        let (node, share) = self.segment(remaining)?;
+        let left = self.node_value(node, lots, false)?;
+        if share == 0.0 {
+            return Ok(left);
+        }
+        Ok(left + share * (self.node_value(node + 1, lots, true)? - left))
+    }
+
+    /// Where `value` reads the remaining time: the node at or below it and
+    /// the share of the way to the next node, zero at a node itself. Every
+    /// inventory reads the same segment at one time, V(n, t) = X(node, n) +
+    /// share × (X⁻(node + 1, n) − X(node, n)) with X the node's value and
+    /// X⁻ its left limit (`node_value`), so a mixture of V over inventories
+    /// at one time is the same read of the mixtures of the two node rows
+    /// (#409: the fold over the other side's fills, `select.rs`).
+    pub(crate) fn segment(&self, remaining: f64) -> Result<(usize, f64)> {
         let (&low, &high) = (self.nodes.first().ok_or("empty value strip")?, self.nodes.last().ok_or("empty value strip")?);
         if !(low <= remaining && remaining <= high) {
             return Err("Unknown: remaining time outside the decision's value window".into());
         }
-        let score = |node: usize| self.scores[node * self.width + state];
         let node = self.nodes.partition_point(|&time| time <= remaining);
         if self.nodes[node - 1] == remaining {
-            return Ok(score(node - 1));
+            return Ok((node - 1, 0.0));
         }
         let (left_time, right_time) = (self.nodes[node - 1], self.nodes[node]);
-        let left = score(node - 1);
-        // Below a settlement node the settlement has passed: the node's
-        // left limit, its score less the cash on this state's lots.
-        let right = score(node) - self.settlements[node] * lots as f64;
-        Ok(left + (remaining - left_time) / (right_time - left_time) * (right - left))
+        Ok((node - 1, (remaining - left_time) / (right_time - left_time)))
+    }
+
+    /// The value of `lots` at a node of the strip, or its left limit: below
+    /// a settlement node the settlement has passed, so the limit is the
+    /// node's score less the cash on this state's lots.
+    pub(crate) fn node_value(&self, node: usize, lots: i64, left_limit: bool) -> Result<f64> {
+        let state = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+            .filter(|&state| state < self.width)
+            .ok_or("Unknown: inventory outside the decision's value window")?;
+        let score = *self.scores.get(node * self.width + state).ok_or("value strip node outside its window")?;
+        Ok(if left_limit { score - self.settlements[node] * lots as f64 } else { score })
     }
 }
 
