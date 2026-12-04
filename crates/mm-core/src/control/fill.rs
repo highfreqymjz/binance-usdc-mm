@@ -596,7 +596,7 @@ impl<'a> CommandClock<'a> {
     /// one.
     pub(super) fn share_error(&self, life: Life, age: f64) -> Result<f64> {
         let law = self.law()?;
-        let d = law.discretization;
+        let d = law.discretization();
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         // (Σ_c F̂_c(a), Σ_c d_c) of the answers that end the command's
         // flight, and the largest d of the laws its shares read.
@@ -643,7 +643,7 @@ impl<'a> CommandClock<'a> {
     /// live share): the sum of the published d of every competing answer
     /// that ends the flight, as in `share_error`.
     pub(super) fn flight_discretization(&self, life: Life) -> Result<f64> {
-        let d = self.law()?.discretization;
+        let d = self.law()?.discretization();
         Ok(match life {
             Life::Resting => 0.0,
             Life::Posted => if self.rejection.share.upper > 0.0 { 2.0 * d[0] } else { d[0] },
@@ -656,13 +656,27 @@ impl<'a> CommandClock<'a> {
     /// (2) answer laws and of the terminated amendments (3)
     /// (`ConfirmationLatencyLaw::discretization`).
     pub(super) fn discretization(&self) -> Result<[f64; 4]> {
-        Ok(self.law()?.discretization)
+        Ok(self.law()?.discretization())
+    }
+
+    /// The two parts of `discretization`: the thinning of the published
+    /// tables (a numerical error, zero at the retained points of a law
+    /// thinned once) and the resolution of the evidence behind them (the
+    /// sample sketches' gaps and the rounds not unrolled: a statistical
+    /// error of the identified model, final design §4, §11)
+    /// (`ConfirmationLatencyLaw::thinning`, `resolution`).
+    pub(super) fn thinning(&self) -> Result<[f64; 4]> {
+        Ok(self.law()?.thinning)
+    }
+
+    pub(super) fn resolution(&self) -> Result<[f64; 4]> {
+        Ok(self.law()?.resolution)
     }
 
     /// sup |published − F_rej| of the Post rejection receipts: F_rej = ρ·R,
     /// so at most R's own published error, its unrolled remainder included.
     pub(super) fn post_rejected_discretization(&self) -> Result<f64> {
-        Ok(self.law()?.discretization[0])
+        Ok(self.law()?.discretization()[0])
     }
 
     /// Retained points of the largest answer law: the work of one
