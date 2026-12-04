@@ -140,8 +140,6 @@ pub(crate) struct InventoryReview {
     queue_law: Option<std::sync::Arc<QueueServiceLaw>>,
     /// Rejection support of a new Post at the frozen execution and market cut.
     post_rejection: Option<super::fill::PostRejectionSupport>,
-    /// `first_touch` by (side, time), shared by the cycles.
-    touches: std::collections::HashMap<(i8, u64), f64>,
 }
 
 impl InventoryReview {
@@ -165,7 +163,6 @@ impl InventoryReview {
             mark_variation: input.mark_variation,
             queue_law: None,
             post_rejection: None,
-            touches: std::collections::HashMap::new(),
         })
     }
 
@@ -302,52 +299,6 @@ impl InventoryReview {
             }
             _ => return Err("review row lacks its event source".into()),
         })
-    }
-
-    /// An upper bound on the probability that a review event touches a
-    /// resting order of `side` within `seconds` of the cut: a same-price
-    /// trade on its side or a change of its own touch. The step's first
-    /// event is a touching one with F_t(s) = P(τ ≤ s, touching) and an other
-    /// one with F_o(s); after an other event the next step starts afresh, so
-    /// P(touched by s) ≤ F_t(s) + F_o(s)·P(touched by s) gives
-    /// F_t(s)/(1 − F_o(s)) (infinite when F_o(s) = 1). The masses are the
-    /// point integrals of each row up to s (`row_piece`). A removal of a lot
-    /// ahead, the order's own, is added by the caller (λs).
-    fn first_touch(&mut self, side: i8, seconds: f64, work: &mut dyn SolverWork) -> Result<f64> {
-        let key = (side, seconds.to_bits());
-        if let Some(&bound) = self.touches.get(&key) {
-            return Ok(bound);
-        }
-        let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err("Unknown: live review has no point probability mass".into());
-        }
-        work.charge(self.rows.len())?;
-        let (mut touching, mut other) = (0.0_f64, 0.0_f64);
-        for index in 0..self.rows.len() {
-            let (event, support, whole) = (self.rows[index].event, self.rows[index].time_support_seconds, self.rows[index].point);
-            let mass = if support.upper <= seconds {
-                whole.probability
-            } else if event == EventTag::Horizon || support.lower >= seconds {
-                0.0
-            } else {
-                self.row_piece(index, support.lower, seconds, work)?.probability
-            };
-            let touches = match event {
-                EventTag::AggregateTrade { aggressor } => aggressor == -side,
-                EventTag::TouchShift { side: shifted, .. } => shifted == side,
-                EventTag::Horizon => false,
-            };
-            if touches { touching += mass } else { other += mass }
-        }
-        let (touching, other) = (touching / total, other / total);
-        let bound = if other < 1.0 { touching / (1.0 - other) } else { f64::INFINITY };
-        if bound.is_nan() {
-            return Err("Unknown: the first-touch bound is not a number".into());
-        }
-        reserve_solver_items::<((i8, u64), f64)>(work, 1)?;
-        self.touches.insert(key, bound);
-        Ok(bound)
     }
 
     /// The review's step law as pieces for `keep_tail_bound`: each row's
@@ -1370,9 +1321,10 @@ impl InventoryReview {
         if months == 0 {
             return Ok(total);
         }
-        let rows = self.rows.len();
         let posts = clock.post_answers(1.0)?.0.len();
-        total += ((posts + months) * rows * (2 * KRONROD_NODES.len())) as f64;
+        // The Post's touch law: the first lot's Keep law at every node, read
+        // at each Post answer step.
+        total += (months * 4 + posts) as f64;
         total += (months * (months + 1) * (count + 2) * 8 + months * (count + 2) * (count + 2) * 16) as f64;
         total += moment_work(cancel_answers, windows, count) as f64;
         let flight_work = flight_work(cancel_answers, windows, count) as f64;
@@ -6073,8 +6025,12 @@ pub(crate) struct CycleTruncation {
 /// 5. the Post's own answer delay s_P, not in the cycle: on one stream of
 ///    events the cycle that starts at the Post and the order that enters
 ///    the book at s_P agree from s_P on unless an event touches the order
-///    before min(s_P, v), bounded with the first-event law at the Post law's
-///    steps (`InventoryReview::first_touch`, `PostTouch`); plus the
+///    before min(s_P, v): a trade that reaches its position or a change of
+///    its own touch, with the probability the Keep law of its first lot
+///    gives at the Post law's steps (`PostTouch`). The lots ahead that
+///    leave or trade before s_P are no difference: the order of the cycle
+///    moves up by them and the real one joins a level shorter by them.
+///    Plus the
 ///    rejections (their answer time is not retained) and the Post law's
 ///    discretization; the capital of an order not yet in the book over
 ///    E[min(s_P, v)].
@@ -6092,6 +6048,22 @@ pub(crate) struct CycleTruncation {
 /// hazards and quantity laws, the frozen per-lot removal rate, the queue a
 /// Post joins (the level displayed at the cut), and the answer law's
 /// empirical CDF for the true one.
+///
+/// One of them is a reduction of the market, stated here because (5) rests
+/// on it: the real order joins the level as it stands at s_P, and the lots
+/// that arrive at its price between the cut and s_P stand ahead of it; the
+/// model has no such lots (its public events are trades and touch changes,
+/// no law of arrivals at a price is identified, and the tables do not
+/// track the lots behind a position). The two laws of (5) then differ also
+/// where no event touched the order, by the positions those arrivals cost;
+/// no term here counts that, and none can without a law of the arrivals.
+/// It is a representation error of the model against the market
+/// (final design §4: stated with its applicability and calibrated apart,
+/// never booked as a numerical error): it vanishes with s_P and with the
+/// arrivals at the price over s_P, and it is measurable from the own Posts
+/// (the level displayed at a decision against the lots ahead at its
+/// answer), which gives the expected positions lost; times the tables'
+/// difference between adjacent positions that is its bound.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TruncationError {
     pub mass: f64,
@@ -6349,25 +6321,27 @@ impl InventoryReview {
         let joint = support.share.upper + support.share.lower;
         let months = solved.calendar.len() - 1;
         if months > 0 {
-            // The touch bound of the order at its deepest lot (`first_touch`):
-            // removal there is the fastest the cycle meets.
-            let side_index = usize::from(side > 0);
-            let ahead = (queue + lots - law.removal.own_lots).max(0);
-            let removal_per_second = ahead as f64 * law.removal.per_lot_rate(side_index, ahead);
-            // P(touched by s) ≤ the review events' bound plus the removals'
-            // P(N(s) ≥ 1) ≤ λs, at most one.
-            let mut touch = |seconds: f64, work: &mut dyn SolverWork| -> Result<f64> {
-                Ok((self.first_touch(side, seconds, work)? + removal_per_second * seconds).min(1.0))
+            // P(the order is touched by s), `TruncationError` (5): its first
+            // lot's cycle has ended by s, filled (a trade reached the order's
+            // position) or by a change of its own touch. That is the Keep
+            // law of the lot at queue + 1 truncated at s, read from the
+            // calendar tables at their nodes with what each errs by; a time
+            // between two nodes takes the later one (the law is
+            // nondecreasing in s), one past the last node the whole unit.
+            let calendar = table.calendar.as_ref().ok_or("Unknown: the reference's queue continuation holds no calendar tables")?;
+            work.charge(months.saturating_mul(4))?;
+            reserve_solver_items::<f64>(work, months + 1)?;
+            let mut nodes = vec![0.0_f64];
+            for g in 1..=months {
+                let (value, error) = calendar.enclosed(g, queue + 1)?;
+                nodes.push([CAL_FILL, CAL_IMPROVE, CAL_RECEDE].iter().map(|&kind| value[kind] + error[kind]).sum::<f64>().clamp(0.0, 1.0));
+            }
+            let touch = |seconds: f64| -> f64 {
+                let g = solved.calendar.partition_point(|&node| node < seconds);
+                nodes.get(g).copied().unwrap_or(1.0)
             };
             let (answers, never) = clock.post_answers(live)?;
-            let mut steps = Vec::with_capacity(answers.len());
-            for (seconds, mass) in answers {
-                steps.push((seconds, mass, touch(seconds, work)?));
-            }
-            let mut nodes = vec![0.0];
-            for &v in &solved.calendar[1..] {
-                nodes.push(touch(v, work)?);
-            }
+            let steps: Vec<(f64, f64, f64)> = answers.into_iter().map(|(seconds, mass)| (seconds, mass, touch(seconds))).collect();
             let post_touch = PostTouch { steps, never, calendar: solved.calendar.clone(), nodes };
             // Per node, the mass of the rows whose time bucket starts before
             // it: the step's first event cannot have come by then on any
@@ -6384,8 +6358,9 @@ impl InventoryReview {
 
 /// The Post's answer delay against the first event that touches its order
 /// (`TruncationError` 5): the accepted Post answer law's steps (s, ΔF) with
-/// the touch bound at s, the accepted share never answered, and the touch
-/// bound at each calendar node.
+/// the probability that the order is touched by s (its first lot filled,
+/// or its own touch changed: the Keep law of that lot by s), the accepted
+/// share never answered, and the same probability at each calendar node.
 pub(super) struct PostTouch {
     steps: Vec<(f64, f64, f64)>,
     never: f64,
@@ -7292,8 +7267,12 @@ fn truncated_cycle(
         // (5) The Post's own answer delay s_P, not in the cycle. On one stream
         // of events the cycle started at the Post and the order that enters
         // the book at s_P stand alike from s_P on unless an event touches the
-        // order before min(s_P, v) (`InventoryReview::first_touch`: a trade
-        // on its side, an own-side change, a removal ahead). A rejected
+        // order before min(s_P, v): a trade that reaches its position, or a
+        // change of its own touch (`PostTouch`). A lot ahead that leaves or
+        // is traded before s_P is gone for both: the order of the cycle has
+        // moved up by it, the real one joins a level that much shorter (the
+        // level displayed at the cut, the model's statement, less what left
+        // it). A rejected
         // order never enters the queue. The rejected receipt CDF above
         // moves its mass between running and ended at inventory zero,
         // with a holding error bounded by its CDF error integrated to v.
