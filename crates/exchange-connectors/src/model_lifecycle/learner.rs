@@ -500,6 +500,10 @@ impl TouchEvidence {
     /// asymptotically χ² on the terms with data. A count the published
     /// laws give no probability (r = 0 or u ∈ {0, 1} contradicted), or
     /// counts that restarted below the published ones, refute them outright.
+    /// Checked again at every cut, the χ² quantile is a re-estimation
+    /// heuristic, not a test level: repeated looks and a misspecified count
+    /// law leave its error rate unbounded (`public_learner` module
+    /// documentation).
     pub(super) fn refuted_by(&self, current: &Self, confidence: f64) -> Result<bool> {
         let elapsed = current.exposure_seconds - self.exposure_seconds;
         if !(elapsed >= 0.0) || !(self.exposure_seconds > 0.0) {
