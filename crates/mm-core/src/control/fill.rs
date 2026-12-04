@@ -296,6 +296,16 @@ mod rejection_support_tests {
     }
 }
 
+/// min(1, 2D/s_min) with s_min = 1 − `answered` − D: the most a share of
+/// the conditional law (F_c(t) − F_c(a))/S(a) is off when the estimated
+/// answers by the age sum to `answered` and their laws are within D in
+/// all; one where the survival has no positive lower bound
+/// (`CommandClock::share_error`).
+pub(super) fn conditional_share_error(answered: f64, total: f64) -> f64 {
+    let floor = 1.0 - answered - total;
+    if total >= 0.0 && floor > 0.0 { (2.0 * total / floor).min(1.0) } else { 1.0 }
+}
+
 /// The point command laws of one execution law (final design §6): the Post
 /// rejection share and the time from a command's cut to the venue's answer,
 /// for each operation. The answer bounds the effect from above (the venue
@@ -625,8 +635,21 @@ impl<'a> CommandClock<'a> {
         if age == 0.0 {
             return Ok(largest);
         }
-        let floor = 1.0 - answered - total;
-        Ok(if floor > 0.0 { (2.0 * total / floor).min(1.0) } else { 1.0 })
+        Ok(conditional_share_error(answered, total))
+    }
+
+    /// D of the answer laws a flight of this life is read from
+    /// (`kernel::QueueContinuationLaw::in_flight`'s `alive`, `standing`'s
+    /// live share): the sum of the published d of every competing answer
+    /// that ends the flight, as in `share_error`.
+    pub(super) fn flight_discretization(&self, life: Life) -> Result<f64> {
+        let d = self.law()?.discretization;
+        Ok(match life {
+            Life::Resting => 0.0,
+            Life::Posted => if self.rejection.share.upper > 0.0 { 2.0 * d[0] } else { d[0] },
+            Life::Cancelling => d[1],
+            Life::Amended | Life::AmendInFlight => 2.0 * d[2] + d[3],
+        })
     }
 
     /// The published discretization of the Post (0), Cancel (1) and Amend
