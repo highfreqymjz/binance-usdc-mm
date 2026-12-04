@@ -296,14 +296,23 @@ mod rejection_support_tests {
     }
 }
 
-/// min(1, 2D/s_min) with s_min = 1 − `answered` − D: the most a share of
-/// the conditional law (F_c(t) − F_c(a))/S(a) is off when the estimated
-/// answers by the age sum to `answered` and their laws are within D in
-/// all; one where the survival has no positive lower bound
-/// (`CommandClock::share_error`).
-pub(super) fn conditional_share_error(answered: f64, total: f64) -> f64 {
-    let floor = 1.0 - answered - total;
-    if total >= 0.0 && floor > 0.0 { (2.0 * total / floor).min(1.0) } else { 1.0 }
+/// Conditional CDF error for two successive comparisons: the published
+/// table against the unthinned model, then that model against its evidence.
+/// Each comparison uses its own survival floor. The published conditional
+/// law must exist for the caller to use either bound.
+pub(super) fn conditional_share_parts(survival: f64, thinning: f64, resolution: f64) -> [f64; 2] {
+    fn bound(distance: f64, survival_floor: f64) -> f64 {
+        if distance == 0.0 {
+            0.0
+        } else if distance.is_finite() && distance > 0.0 && survival_floor > 0.0 {
+            (2.0 * distance / survival_floor).min(1.0)
+        } else {
+            1.0
+        }
+    }
+
+    let model_floor = survival - thinning;
+    [bound(thinning, model_floor), bound(resolution, model_floor - resolution)]
 }
 
 /// The point command laws of one execution law (final design §6): the Post
@@ -625,14 +634,15 @@ impl<'a> CommandClock<'a> {
     /// Without a positive lower bound on the survival no denominator is
     /// made up: the share keeps its whole feasible support, an error of
     /// one.
-    pub(super) fn share_error(&self, life: Life, age: f64) -> Result<f64> {
+    ///
+    /// Returned as [numerical, statistical] using the separate comparisons
+    /// in `conditional_share_parts` (final design §9, §11).
+    pub(super) fn share_error(&self, life: Life, age: f64) -> Result<[f64; 2]> {
         let law = self.law()?;
-        let d = law.discretization();
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
-        // (Σ_c F̂_c(a), Σ_c d_c) of the answers that end the command's
-        // flight, and the largest d of the laws its shares read.
-        let (answered, total, largest) = match life {
-            Life::Resting => return Ok(0.0),
+        // Σ_c F̂_c(a) of the answers that end the command's flight.
+        let answered = match life {
+            Life::Resting => return Ok([0.0; 2]),
             Life::Posted => {
                 let rejection = self.rejection.share.upper;
                 let accepted = if age > 0.0 && rejection < 1.0 {
@@ -645,12 +655,9 @@ impl<'a> CommandClock<'a> {
                 } else {
                     0.0
                 };
-                (accepted + refused, if rejection > 0.0 { 2.0 * d[0] } else { d[0] }, d[0])
+                accepted + refused
             }
-            Life::Cancelling => {
-                let gone = if age > 0.0 { law.cancel_gone_point(age).ok_or_else(missing)? } else { 0.0 };
-                (gone, d[1], d[1])
-            }
+            Life::Cancelling => if age > 0.0 { law.cancel_gone_point(age).ok_or_else(missing)? } else { 0.0 },
             Life::Amended | Life::AmendInFlight => {
                 let before = if age > 0.0 {
                     law.confirmed_point(CommandOperation::Amend, age).ok_or_else(missing)?
@@ -660,27 +667,40 @@ impl<'a> CommandClock<'a> {
                 } else {
                     0.0
                 };
-                (before, 2.0 * d[2] + d[3], d[2].max(d[3]))
+                before
             }
         };
         if age == 0.0 {
-            return Ok(largest);
+            // The largest d of the laws its shares read, part by part.
+            return Ok([law.thinning, law.resolution].map(|d| match life {
+                Life::Resting => 0.0,
+                Life::Posted => d[0],
+                Life::Cancelling => d[1],
+                Life::Amended | Life::AmendInFlight => d[2].max(d[3]),
+            }));
         }
-        Ok(conditional_share_error(answered, total))
+        let survival = 1.0 - answered;
+        if !(survival > 0.0 && survival <= 1.0) {
+            return Err("Unknown: the published command clock has no conditional law at this age".into());
+        }
+        let [thinning, resolution] = self.flight_discretization(life)?;
+        Ok(conditional_share_parts(survival, thinning, resolution))
     }
 
     /// D of the answer laws a flight of this life is read from
     /// (`kernel::QueueContinuationLaw::in_flight`'s `alive`, `standing`'s
     /// live share): the sum of the published d of every competing answer
-    /// that ends the flight, as in `share_error`.
-    pub(super) fn flight_discretization(&self, life: Life) -> Result<f64> {
-        let d = self.law()?.discretization();
-        Ok(match life {
+    /// that ends the flight, as in `share_error`, as its two parts: [the
+    /// thinning of the published tables, the resolution of the evidence
+    /// behind them] (`ConfirmationLatencyLaw::thinning`, `resolution`).
+    pub(super) fn flight_discretization(&self, life: Life) -> Result<[f64; 2]> {
+        let law = self.law()?;
+        Ok([law.thinning, law.resolution].map(|d| match life {
             Life::Resting => 0.0,
             Life::Posted => if self.rejection.share.upper > 0.0 { 2.0 * d[0] } else { d[0] },
             Life::Cancelling => d[1],
             Life::Amended | Life::AmendInFlight => 2.0 * d[2] + d[3],
-        })
+        }))
     }
 
     /// The published discretization of the Post (0), Cancel (1) and Amend

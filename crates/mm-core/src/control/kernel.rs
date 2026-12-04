@@ -998,42 +998,20 @@ impl InventoryReview {
         Ok(law)
     }
 
-    /// The queue continuation of `law` (#407 K6): the one it carries, or
-    /// solved now from its rows and this review's quantity laws, which must
-    /// be the law's market law, and kept with it. The solve is deterministic
-    /// in those inputs. Callers: the Learner thread when it publishes the
-    /// law, and the live decision on the decision worker when a law read
-    /// back from the WAL or a checkpoint lacks it.
-    pub(crate) fn queue_continuation(
-        &self, law: &QueueServiceLaw, work: &mut dyn SolverWork,
-    ) -> Result<std::sync::Arc<QueueContinuationLaw>> {
-        self.solve_queue_continuation(law, law.removal.position_limits, None, false, work)
-    }
-
-    /// The queue continuation of `law` covering at least the queue positions
-    /// `need` (ask, bid) the current cut needs: the one held with the law
-    /// when it covers them, or solved again to the deeper of its limits and
-    /// `need` and kept with the law in its place (#407 K2/K6). The table is
-    /// a function of the law, so a deeper one agrees with the shallower one
-    /// on every position both hold. The live decision's tables carry no
-    /// calendar (it reads none).
-    pub(crate) fn queue_continuation_covering(
-        &self, law: &QueueServiceLaw, need: [i64; 2], work: &mut dyn SolverWork,
-    ) -> Result<std::sync::Arc<QueueContinuationLaw>> {
-        self.solve_queue_continuation(law, need, None, false, work)
-    }
-
     /// The queue continuation held with `law`, without solving anything
     /// (#407 K7: the decision worker reads what is held and names what it
     /// lacks). None when no table was ever solved for this law. A held
     /// table may end before a position the cut needs: each side's
     /// `covered_to` says where, the reader omits what lies past it and
-    /// asks for it with `request_queue_cover`.
-    pub(crate) fn queue_continuation_held(&self, law: &QueueServiceLaw) -> Result<Option<std::sync::Arc<QueueContinuationLaw>>> {
+    /// asks for it with `request_queue_cover`. The completed limits and
+    /// table are read together for the entire decision.
+    pub(crate) fn queue_continuation_held(
+        &self, law: &QueueServiceLaw,
+    ) -> Result<(Option<std::sync::Arc<QueueContinuationLaw>>, [i64; 2])> {
         if law.market_parameters_sha256 != self.market_parameters_sha256 {
             return Err("Unknown: queue service law belongs to another market law".into());
         }
-        Ok(law.continuation.get())
+        Ok(law.continuation.state())
     }
 
     /// The positions (ask, bid) a reader of the held table lacked: kept
@@ -1052,7 +1030,7 @@ impl InventoryReview {
         self.solve_queue_continuation(law, law.continuation.requested(), None, false, work)
     }
 
-    /// `queue_continuation_covering` with the calendar tables of the law's
+    /// Queue continuation with the calendar tables of the law's
     /// calendar (`QueueCalendar`), for the reference's cycles: held in the
     /// calendar's own slot, to the positions `need` only (a node at x reads
     /// the positions up to x, never deeper ones). Without a calendar it is
@@ -1075,7 +1053,7 @@ impl InventoryReview {
         if let Some(solved) = held.as_ref().filter(|solved| (0..2).all(|side| solved.sides[side].covers(need[side]))) {
             return Ok(std::sync::Arc::clone(solved));
         }
-        // A deeper table was already tried for this law and ended where the
+        // A deeper solve already finished for this law and ended where the
         // budget did: solving it again from x = 1 would end there again.
         if let Some(solved) = held.as_ref().filter(|_| (0..2).all(|side| need[side] <= attempted[side])) {
             return Ok(std::sync::Arc::clone(solved));
@@ -1099,7 +1077,6 @@ impl InventoryReview {
         let prices = self.kernel.point_prices.as_ref()
             .ok_or("Unknown: the queue continuation has no joint law of the service quantity and its marks")?;
         // The rows carry the live measures (channel and touch outcome).
-        slot.attempt(removal.position_limits);
         let held_calendar = law.calendar.0.as_ref().filter(|_| calendar);
         // The whole Keep law is the limit of the lot's law under the law's
         // own time law (`QueueServiceLaw::time`).
@@ -1132,7 +1109,9 @@ impl InventoryReview {
                     if index == 0 { "ask" } else { "bid" }, tables.positions, tables.seconds.len(),
                     tables.bytes() as f64 / 1048576.0, (tables.by_row.len() * 8) as f64 / 1048576.0);
                 solved.ended_by_budget |= (tables.positions as i64) < limits[index];
-                solved.sides[index].calendar = Some(tables);
+                std::sync::Arc::get_mut(&mut solved.sides[index])
+                    .ok_or("new queue continuation side is already shared")?
+                    .calendar = Some(tables);
             }
             solved.calendar = std::iter::once(0.0).chain(held.seconds.iter().copied()).collect();
         }
@@ -1147,7 +1126,7 @@ impl InventoryReview {
                 solved.calendar.len() - 1, started.elapsed().as_secs_f64() * 1e3,
                 solved.work_parts[0], solved.work_parts[1], charged.saturating_sub(uncut_work));
         }
-        Ok(slot.install(std::sync::Arc::new(solved)))
+        Ok(slot.install(std::sync::Arc::new(solved), removal.position_limits))
     }
 
     /// Per elapsed time v of `seconds` (increasing, positive), an upper
@@ -1544,8 +1523,8 @@ pub(super) struct CalendarPiece {
 /// them. Derived from the review's hazards where the reference builds the
 /// law, and used only by the reference's own cycles
 /// (`ReferenceCycle::truncated`): it is not serialized, so a law read back
-/// from the WAL or a checkpoint has none, and the decision worker's
-/// continuation (which reads no calendar table) solves without it. It
+/// from the WAL or a checkpoint has none. The background solve for the
+/// decision worker's continuation does not build calendar tables. It
 /// takes no part in equality.
 #[derive(Clone, Default)]
 pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
@@ -4171,7 +4150,14 @@ fn queue_continuation(
     if !(longest_fill.is_finite() && longest_fill >= 0.0) {
         return Err("Unknown: queue continuation duration is not finite".into());
     }
-    Ok(QueueContinuationLaw { sides: [ask, bid], fill_seconds: longest_fill, windows, ended_by_budget, calendar: vec![0.0], work_parts })
+    Ok(QueueContinuationLaw {
+        sides: [ask, bid].map(std::sync::Arc::new),
+        fill_seconds: longest_fill,
+        windows,
+        ended_by_budget,
+        calendar: vec![0.0],
+        work_parts,
+    })
 }
 
 /// The law of K ~ Binomial(n, p), the lots ahead removed before an event
@@ -4885,8 +4871,7 @@ impl SolvedContinuation {
         self.0.lock().ok()?.0.clone()
     }
 
-    /// The table held and the deepest position limits a solve was started
-    /// with (ask, bid).
+    /// The held table and deepest completed solve limits (ask, bid).
     fn state(&self) -> (Option<std::sync::Arc<QueueContinuationLaw>>, [i64; 2]) {
         self.0.lock().map_or((None, [0, 0]), |held| (held.0.clone(), held.1))
     }
@@ -4909,9 +4894,8 @@ impl SolvedContinuation {
     }
 
     /// A reader asked for positions the held table does not cover and no
-    /// solve was yet started to them: a solve to `requested` would do new
-    /// work. False once a solve to that depth has started, also one that
-    /// ended at its budget before reaching it (it is not tried again).
+    /// solve has yet completed at that limit. A completed partial result
+    /// counts; a resource error before publication leaves the request pending.
     fn pending(&self) -> bool {
         self.0.lock().is_ok_and(|held| (0..2).any(|side| {
             held.2[side] > held.1[side] && !held.0.as_ref().is_some_and(|solved| solved.sides[side].covers(held.2[side]))
@@ -4919,8 +4903,8 @@ impl SolvedContinuation {
     }
 
     /// Position `position` of side `side` (0 the ask, 1 the bid) is neither
-    /// held nor was a solve to it ever started: read under one lock, so a
-    /// solve that starts or installs between the two reads is not missed.
+    /// covered nor reached by the limits of a completed solve.
+    #[cfg(test)]
     fn owed(&self, side: usize, position: i64) -> bool {
         self.0.lock().is_ok_and(|held| {
             position > held.1[side] && !held.0.as_ref().is_some_and(|solved| solved.sides[side].covers(position))
@@ -4928,7 +4912,7 @@ impl SolvedContinuation {
     }
 
     /// Take over what `source` holds: its table, the depths its solves
-    /// started with and the depths its readers asked for. Only between laws
+    /// completed at and the depths its readers asked for. Only between laws
     /// whose tables are the same function (`QueueServiceLaw::inherit_cover`).
     fn inherit(&self, source: &Self) {
         if std::sync::Arc::ptr_eq(&self.0, &source.0) {
@@ -4936,31 +4920,48 @@ impl SolvedContinuation {
         }
         let Ok((table, attempted, requested)) = source.0.lock().map(|held| (held.0.clone(), held.1, held.2)) else { return };
         if let Some(table) = table {
-            self.install(table);
+            self.install(table, attempted);
         }
-        self.attempt(attempted);
         self.request(requested);
     }
 
-    fn attempt(&self, limits: [i64; 2]) {
-        if let Ok(mut held) = self.0.lock() {
-            for side in 0..2 {
-                held.1[side] = held.1[side].max(limits[side]);
-            }
-        }
-    }
-
-    /// Keep the deepest solution: every solution of one law agrees on the
-    /// positions both hold.
-    pub(super) fn install(&self, law: std::sync::Arc<QueueContinuationLaw>) -> std::sync::Arc<QueueContinuationLaw> {
+    /// Each live side is solved independently on the same window grid.
+    /// An exhausted solve can improve one side without replacing the other.
+    fn install(&self, law: std::sync::Arc<QueueContinuationLaw>, limits: [i64; 2]) -> std::sync::Arc<QueueContinuationLaw> {
         let Ok(mut held) = self.0.lock() else { return law };
-        let deeper = held.0.as_ref().is_none_or(|current| (0..2).all(|side| {
-            law.sides[side].complete || law.sides[side].positions >= current.sides[side].positions
-        }));
-        if deeper {
-            held.0 = Some(std::sync::Arc::clone(&law));
+        let next = held.0.as_ref().map_or_else(|| law.clone(), |current| {
+            let replace = [0, 1].map(|side| {
+                let (new, old) = (&law.sides[side], &current.sides[side]);
+                let covers_old = new.complete || (!old.complete && new.positions >= old.positions);
+                covers_old && old.calendar.as_ref().is_none_or(|previous| {
+                    new.calendar.as_ref().is_some_and(|updated| updated.positions >= previous.positions)
+                })
+            });
+            match replace {
+                [true, true] => law.clone(),
+                [false, false] => current.clone(),
+                _ if law.calendar.len() == 1 && current.calendar.len() == 1 && law.windows == current.windows => {
+                    std::sync::Arc::new(QueueContinuationLaw {
+                        sides: std::array::from_fn(|side| {
+                            if replace[side] { law.sides[side].clone() } else { current.sides[side].clone() }
+                        }),
+                        fill_seconds: law.fill_seconds.max(current.fill_seconds),
+                        windows: law.windows.clone(),
+                        ended_by_budget: law.ended_by_budget,
+                        calendar: vec![0.0],
+                        work_parts: law.work_parts,
+                    })
+                }
+                _ => current.clone(),
+            }
+        });
+        let previous = held.0.replace(next.clone());
+        for side in 0..2 {
+            held.1[side] = held.1[side].max(limits[side]);
         }
-        held.0.clone().unwrap_or(law)
+        drop(held);
+        drop(previous);
+        next
     }
 }
 
@@ -4985,7 +4986,7 @@ impl std::fmt::Debug for SolvedContinuation {
 #[derive(Debug)]
 pub struct QueueContinuationLaw {
     /// Index 0: an ask (served by buy aggressors); 1: a bid.
-    pub(super) sides: [QueueContinuation; 2],
+    pub(super) sides: [std::sync::Arc<QueueContinuation>; 2],
     /// The largest conditional mean fill time E[τ | lot fills] the tables
     /// hold, over every position and side, seconds: a remainder's lot reads
     /// V at its own conditional mean fill time (a ratio of mixtures of these
@@ -5018,25 +5019,6 @@ pub(super) struct InFlight {
     pub alive: f64,
 }
 
-impl InFlight {
-    /// The most the conditional law above differs from the true one, in
-    /// total mass moved, when the command's answer CDF errs by at most
-    /// `discretization` uniformly (final design §4, the conditional clock of
-    /// a command in flight): min(1, 2 d / s_min) with s_min = max(0, Ŝ(a) −
-    /// d), a proved lower bound of the true survival at that age. Without a
-    /// positive s_min nothing is known of the conditional law and the error
-    /// is its whole mass, one. The caller passes the d of the law it read
-    /// `alive` from (the sum over competing causes when several end the
-    /// flight).
-    pub(super) fn conditional_error(&self, discretization: f64) -> f64 {
-        let floor = self.alive - discretization;
-        if !(discretization >= 0.0) || !(floor > 0.0) {
-            return 1.0;
-        }
-        (2.0 * discretization / floor).min(1.0)
-    }
-}
-
 impl QueueContinuationLaw {
 
     /// The exposure of an order that is still live `elapsed` seconds after
@@ -5044,11 +5026,8 @@ impl QueueContinuationLaw {
     /// with steps at `knots` (increasing): each step of size w at θ is a
     /// window of θ − elapsed seconds with weight w / alive(elapsed), read
     /// linearly between the adjacent published windows. Unknown when a step
-    /// lies past the published windows. When the estimated survival at
-    /// `elapsed` is zero the order is still live against the estimate and no
-    /// conditional law exists: its whole responsibility stays, as a command
-    /// that never answers (`unanswered` one, the order follows the Keep
-    /// policy), and `conditional_error` is one.
+    /// lies past the published windows or the estimated survival at
+    /// `elapsed` is zero.
     pub(super) fn in_flight(
         &self, knots: &[f64], alive: &dyn Fn(f64) -> Result<f64>, elapsed: f64,
     ) -> Result<InFlight> {
@@ -5057,11 +5036,10 @@ impl QueueContinuationLaw {
         if !(start >= 0.0 && start <= 1.0) {
             return Err("Unknown: the command answer law's survival is not a probability".into());
         }
-        let mut flight = InFlight { weights: vec![0.0; nodes + 1], unanswered: 0.0, seconds: 0.0, alive: start };
         if start == 0.0 {
-            flight.unanswered = 1.0;
-            return Ok(flight);
+            return Err("Unknown: the published command clock has no conditional law at this age".into());
         }
+        let mut flight = InFlight { weights: vec![0.0; nodes + 1], unanswered: 0.0, seconds: 0.0, alive: start };
         let mut previous = start;
         for &knot in knots.iter().filter(|&&knot| knot > elapsed) {
             let current = alive(knot)?.min(previous);
@@ -5411,7 +5389,7 @@ impl QueueServiceLaw {
     }
 
     /// The deepest position limits (ask, bid) a solve of this law's table
-    /// was started with; [0, 0] before the first. A solve may have ended at
+    /// completed at; [0, 0] before the first result. A solve may have ended at
     /// its budget short of them: what is held is `covered_positions`.
     pub fn attempted_positions(&self) -> [i64; 2] {
         self.continuation.state().1
@@ -5425,11 +5403,12 @@ impl QueueServiceLaw {
     }
 
     /// The order at queue position `position` of side `side` (0 the ask,
-    /// 1 the bid) is still owed a solve that has not started: the held
-    /// table does not cover its position and no solve was started to a
-    /// depth that reaches it. False once such a solve has started, also one
+    /// 1 the bid) is still owed a solve: the held table does not cover its
+    /// position and no solve completed at a depth that reaches it.
+    /// False once such a solve has completed, also one
     /// that ended at its budget short of the position (it is not tried
     /// again on this law, `InventoryReview::queue_continuation_requested`).
+    #[cfg(test)]
     pub(crate) fn cover_owed(&self, side: usize, position: i64) -> bool {
         side < 2 && self.continuation.owed(side, position)
     }
@@ -5451,7 +5430,7 @@ impl QueueServiceLaw {
     }
 
     /// Take over the cover of `source`, the law this one replaces. Under
-    /// `same_table` its held table, the depths its solves started with and
+    /// `same_table` its held table, the depths its solves completed at and
     /// the depths its readers asked for all become this law's, and true is
     /// returned. Otherwise (the usual case: a new review has new rows)
     /// nothing solved carries over and only the depths asked for are
@@ -8498,9 +8477,8 @@ mod cycle_row_tests {
         // What `solve_queue_continuation` does with the law's slot.
         let solve = |law: &super::QueueServiceLaw, need: [i64; 2]| {
             let limits = std::array::from_fn(|side| law.removal.position_limits[side].max(need[side]));
-            law.continuation.attempt(limits);
             let solved = solved_under_poisson(&law.events, law.in_flight_seconds, &pmfs, &impacts, &abs, &removal(limits));
-            law.continuation.install(std::sync::Arc::new(solved))
+            law.continuation.install(std::sync::Arc::new(solved), limits)
         };
         let first = law([12, 12], &rows);
         assert_eq!(first.requested_positions(), [0, 0]);
