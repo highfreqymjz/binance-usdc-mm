@@ -4415,6 +4415,18 @@ impl ControlSolver {
                             && matches!(&previous.continuation.approximation,
                                 mm_core::control::snapshot::ContinuationApproximation::LocalReview { .. })
                     }).map(|previous| previous.continuation.as_ref());
+                    // The queue positions the live decision found missing from
+                    // the published queue law's held table, solved here, off
+                    // the decision worker (`State::solve_requested_queue_cover`),
+                    // as an evaluation unit when one is free.
+                    if let Some(published) = source.filter(|published| mm_core::engine::State::queue_cover_requested(published))
+                        && let Some((_slot, _unit)) = super::background::try_unit(super::background::Kind::ReferenceEvaluation, None)
+                        && let Err(reason) = super::resource_pressure::with_solver_memory(|| state.solve_requested_queue_cover(
+                            now_ns, m, published, std::time::Instant::now(), super::resource_pressure::check_solver_memory,
+                        ))
+                    {
+                        eprintln!("queue cover requested by the live decision not solved: {reason}");
+                    }
                     // Improvement is due at the renewal, when the reference
                     // cannot be kept, when a decision asked for evidence past
                     // its own, or when the last evaluation could not prove the
