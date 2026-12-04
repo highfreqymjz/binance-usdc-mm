@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 178;
+pub const STATE_VERSION: u32 = 179;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3234,8 +3234,8 @@ impl State {
         };
         // The model cycle's tail from the order's entry: the whole cycles'
         // read window (`calendar::CycleWindow`).
-        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            review.borrow_mut().model_cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
+        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<(f64, f64, f64)>> {
+            review.borrow_mut().model_cycle_tail_parts(&model.execution, in_flight_seconds, seconds, work)
         };
         // Near a boundary the calendar the values need is solved by the
         // kernel's collocation (`kernel::CalendarRequest`): without a
