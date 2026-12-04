@@ -840,6 +840,74 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     Ok(Solution { gain, bias, residual, gain_residual, forward_error, gain_error, condition, class, anchors, factors })
 }
 
+/// The bound on the relative part of an error that solves the policy's own
+/// renewal equation with a time-homogeneous local residual (#407 P0 A, the
+/// lead's decomposition): with |ρ(x)| ≤ `bound[x]` of unknown sign, the
+/// error is e(t, q) = γ t + β(q) + h(t, q), (γ, β) the Poisson solution
+/// with ρ as the reward (γ = π ρ / π t on a closed class, (I − P_II) β_I =
+/// ρ_I − γ t_I, β at the anchor zero) and h solving the homogeneous
+/// equation. β is linear in ρ: per adjacent pair (q, q + 1) of one closed
+/// class, β(q + 1) − β(q) = Σ_x c_x ρ(x) with c_x = y_x − (y · t_I) π_x /
+/// (π · t), y = (I − P_II)⁻ᵀ (e_{q+1} − e_q) on the interior (zero at the
+/// anchor), so |β(q + 1) − β(q)| ≤ Σ_x |c_x| bound(x): one transposed
+/// solve per pair on the evaluation's factors, nothing accumulated in
+/// time. Returns per state i the bound for the pair (i, i + 1) where both
+/// are in one closed class (None otherwise), and per state the bound
+/// |γ| ≤ π · bound / π · t on its class's common rate.
+pub fn difference_bounds(
+    laws: &[&ReviewLaw], solution: &Solution, bound: &[f64], work: &mut dyn SolverWork,
+) -> Result<(Vec<Option<f64>>, Vec<Option<f64>>)> {
+    let n = laws.len();
+    if bound.len() != n || solution.class.len() != n {
+        return Err("SMDP difference bounds do not match the policy".into());
+    }
+    let shares = stationary(laws, solution, work)?;
+    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
+    let mut pairs = vec![None; n];
+    let mut rates = vec![None; n];
+    let mut position = vec![usize::MAX; n];
+    for (class, (&anchor, factored)) in solution.anchors.iter().zip(&solution.factors.classes).enumerate() {
+        let members: Vec<usize> = (0..n).filter(|&state| solution.class[state] == Some(class)).collect();
+        let mean_time: f64 = members.iter().map(|&state| shares[state] * laws[state].seconds).sum();
+        if !(mean_time > 0.0) {
+            continue;
+        }
+        let rate = members.iter().map(|&state| shares[state] * bound[state]).sum::<f64>() / mean_time;
+        for &state in &members {
+            rates[state] = Some(rate);
+        }
+        for (at, &state) in factored.members.iter().enumerate() {
+            position[state] = at;
+        }
+        for &state in &members {
+            let next = state + 1;
+            if next >= n || solution.class[next] != Some(class) {
+                continue;
+            }
+            work.charge(factored.members.len().saturating_mul(4).max(1))?;
+            let mut y = vec![0.0; factored.members.len()];
+            if next != anchor {
+                y[position[next]] += 1.0;
+            }
+            if state != anchor {
+                y[position[state]] -= 1.0;
+            }
+            factored.solve_transposed(&mut y, work)?;
+            let along: f64 = factored.members.iter().zip(&y).map(|(&member, &weight)| weight * laws[member].seconds).sum();
+            let mut total = 0.0;
+            for &member in &members {
+                let own = if member == anchor { 0.0 } else { y[position[member]] };
+                total += (own - along * shares[member] / mean_time).abs() * bound[member];
+            }
+            pairs[state] = Some(total);
+        }
+        for &state in &factored.members {
+            position[state] = usize::MAX;
+        }
+    }
+    Ok((pairs, rates))
+}
+
 /// The harmonic extension of one constant per closed class: that constant
 /// on the class, and on each transient state the absorption mean
 /// (I − P_TT) z_T = P_TR z_R. It is the limit of Pⁿ applied to any vector

@@ -1619,6 +1619,20 @@ impl InventoryPolicy {
             band: None,
         };
         let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
+        // The error's relative part far from every boundary (`smdp::
+        // difference_bounds`): Σ_x |ΔD| ρ̄ per adjacent pair of a class and
+        // the class's common rate, with the residuals as published and
+        // without the Cancel answer law's steps.
+        for (name, residuals) in [("as published", &output.residuals[0]), ("without the Cancel answer steps", &output.residuals[1])] {
+            let (pairs, rates) = super::smdp::difference_bounds(laws, solution, residuals, work)?;
+            let quoting = |at: usize| self.states[at].reference_action.is_some();
+            let largest = (0..count).filter(|&at| quoting(at) || (at + 1 < count && quoting(at + 1)))
+                .filter_map(|at| pairs[at].map(|bound| (bound, self.states[at].lots))).fold((0.0_f64, 0i64), |best, next| if next.0 > best.0 { next } else { best });
+            let rate = (0..count).filter(|&at| quoting(at)).filter_map(|at| rates[at]).fold(0.0_f64, f64::max);
+            let rho = (0..count).filter(|&at| quoting(at)).map(|at| residuals[at]).fold(0.0_f64, f64::max);
+            eprintln!("inventory values: relative error far from every boundary, residuals {name}: largest ρ̄ {rho:.3e}, Σ|ΔD|ρ̄ {:.3e} (pair at {} lots), common rate |γ| ≤ {rate:.3e}/s",
+                largest.0, largest.1);
+        }
         // Each error within its trivial bound (`transient`): the transient
         // after the boundary below the read window never exceeds the span S
         // at it, so the true V is within S of the long-run line

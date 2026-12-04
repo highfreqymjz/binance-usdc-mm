@@ -205,6 +205,12 @@ impl CalendarStart {
 }
 
 pub(crate) struct CalendarOutput {
+    /// Per state, its local residual ρ at the last certified whole-cycle
+    /// step (zero for a state that waits), and the same without the Cancel
+    /// answer law's published steps (`CANCEL_STEPS`, `CANCEL_MONEY`,
+    /// `CANCEL_SECONDS`): for the error's split into a common gain and a
+    /// bounded relative part (`smdp::difference_bounds`).
+    pub residuals: [Vec<f64>; 2],
     /// The published times, increasing, from below the read window to `now`.
     pub nodes: Vec<f64>,
     /// Scores at each node (after a settlement there).
@@ -1475,6 +1481,7 @@ pub(crate) fn calendar_values(
         deviation_extremes: Extremes::default(), first: 0,
     };
     let mut output = CalendarOutput {
+        residuals: [vec![0.0; count], vec![0.0; count]],
         nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
         at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, whole_seconds: 0.0, band: None,
     };
@@ -1869,6 +1876,9 @@ pub(crate) fn calendar_values(
                 for &at in &quoting {
                     let (row, own) = row_of(&rows, &rest, at);
                     constants[at] = [solved[at], rho[at], row, own];
+                    output.residuals[0][at] = rho[at];
+                    output.residuals[1][at] = evaluated[at].as_ref().map_or(rho[at], |result|
+                        (rho[at] - result.sources[CANCEL_STEPS] - result.sources[CANCEL_MONEY] - result.sources[CANCEL_SECONDS]).max(0.0));
                 }
                 steps = trial;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
