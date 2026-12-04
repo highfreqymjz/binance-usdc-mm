@@ -8,7 +8,10 @@
 //! relative value `b` solve
 //!
 //! ```text
-//!     P g = g,      (I − P) b = R − g∘τ.
+//!     P g = g,      (I − P) b = R − M g,   M_ij = E_i[τ 1{J = j}]
+//!
+//! (R3 §9; M g = g∘τ only where the successors' gains are equal, as inside
+//! a closed class).
 //! ```
 //!
 //! No transition is added to make the policy a single chain. The closed
@@ -16,7 +19,7 @@
 //! In a closed class C with anchor j ∈ C (b_j = 0), I = C∖{j}, K = I − P_II:
 //! K u = R_I, K v = τ_I, g_C = (R_j + P_jI u)/(τ_j + P_jI v), b_I = u − g_C v.
 //! A transient state takes the gain and bias that its absorption carries:
-//! (I − P_TT) g_T = P_TR g_R and (I − P_TT) b_T = R_T − g_T∘τ_T + P_TR b_R.
+//! (I − P_TT) g_T = P_TR g_R and (I − P_TT) b_T = R_T − M_T g + P_TR b_R.
 //! The reduced matrices keep the band of the lattice (removing rows and
 //! columns never widens it) and are nonsingular M-matrices, so LU without
 //! pivoting is stable; a nonpositive pivot is reported, never repaired.
@@ -26,7 +29,7 @@
 //!
 //! Policy improvement (Howard, multichain) compares, for the legal actions
 //! of a state, first the expected successor gain P_a g and, where that ties
-//! within the evaluation's own gain residual, R_a + P_a b − g_i τ_a. These
+//! within the evaluation's own gain residual, R_a + P_a b − M_a g. These
 //! are totals of one action; they are never divided by the action's own
 //! duration.
 //!
@@ -38,17 +41,20 @@
 //! positive-mass graph (Tarjan, iterative: O(n + E) time and O(n) memory).
 //! Each reduced matrix of a policy (the interior of every closed class, the
 //! transient states) is factored once per evaluation; the gain, the bias,
-//! the refinement step, the condition estimate, the stationary law and
+//! the error certificate, the condition estimate, the stationary law and
 //! every absorption mean (`harmonic`) reuse those factors.
 //!
-//! Conditioning. For each factored matrix A the 1-norm condition number
-//! κ₁ = ‖A‖₁ ‖A⁻¹‖₁ is estimated (Hager's estimator, refined by Higham:
-//! iterate until the estimate stops increasing). A computed solution of
-//! A x = c in binary64 has a relative forward error of order κ₁ u
-//! (u = 2⁻⁵³, the unit roundoff): with κ₁ u ≥ 1 not one digit of the bias is
-//! determined by the data, and the evaluation is refused as ill-conditioned
-//! rather than published. Below that, κ₁ u ‖b‖∞ enters the forward error
-//! bound beside the refinement step's correction.
+//! Conditioning and error certificate. For each factored matrix A the
+//! 1-norm condition number κ₁ = ‖A‖₁ ‖A⁻¹‖₁ is estimated (Hager's
+//! estimator, refined by Higham): with κ₁ u ≥ 1 (u = 2⁻⁵³) not one digit
+//! is determined by the data and the evaluation is refused as
+//! ill-conditioned. The published error is not that estimate (R3 §9: a
+//! residual correction or a condition estimate is no certificate): each
+//! block A = I − P_SS is certified a nonsingular M-matrix by w ≥ 0 with
+//! A w ≥ 1 verified with its rounding, and |x − x̂| ≤ ‖c − A x̂‖∞ w with the
+//! residual's rounding bounded; the class gains' quotient and the gains'
+//! propagation into the transient biases are carried (`Solution::
+//! forward_error`, `gain_error`).
 use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items};
 use crate::Result;
 
@@ -179,12 +185,17 @@ pub struct Solution {
     pub residual: f64,
     /// Largest |P g − g| over the states.
     pub gain_residual: f64,
-    /// Bound on the largest error of `bias` from the solve itself: the
-    /// larger of the correction one step of iterative refinement makes (the
-    /// solution of (I − P) d = residual with d = 0 at each class anchor) and
-    /// κ₁ u ‖b‖∞. A residual alone does not bound the error of an
-    /// ill-conditioned system.
+    /// Certified bound on the largest error of `bias` from the solve itself
+    /// (R3 §9): each reduced block A = I − P is certified a nonsingular
+    /// M-matrix by a w ≥ 0 with A w ≥ 1 verified with its rounding
+    /// (`Factored::supersolution`), so |x − x̂| ≤ ‖c − A x̂‖∞ w with the
+    /// residual's own rounding bounded (`Factored::residual_bound`); the
+    /// class gains' numerator and denominator and the gains' propagation
+    /// into the transient biases (through M) are carried. The inputs P, r,
+    /// M are taken as given: their errors are the caller's.
     pub forward_error: f64,
+    /// The same certified bound on the largest error of `gain`.
+    pub gain_error: f64,
     /// Largest estimated 1-norm condition number κ₁ of the reduced matrices.
     pub condition: f64,
     /// The closed recurrent class of each state; None for a transient state.
@@ -456,6 +467,13 @@ fn closed_classes(laws: &[&ReviewLaw], work: &mut dyn SolverWork) -> Result<(Vec
     Ok((class, classes))
 }
 
+/// γ_n = n u / (1 − n u), u = 2⁻⁵³: the relative rounding bound of a
+/// floating-point sum or product of n terms.
+fn gamma(terms: usize) -> f64 {
+    let nu = terms as f64 * (f64::EPSILON / 2.0);
+    nu / (1.0 - nu)
+}
+
 impl Factored {
     /// Factor I − P_SS on the subset `members` (increasing states) and
     /// estimate its condition.
@@ -495,6 +513,75 @@ impl Factored {
             return Err(SmdpFailure::IllConditioned { condition });
         }
         Ok(Self { members, matrix: Some(matrix), condition })
+    }
+
+    /// ‖c − A x̂‖∞ for A = I − P_SS on `members` (`x`, `rhs` indexed like
+    /// them), plus the rounding of computing it: an upper bound on the
+    /// true residual.
+    fn residual_bound(
+        &self, laws: &[&ReviewLaw], local: &mut [usize], x: &[f64], rhs: &[f64], work: &mut dyn SolverWork,
+    ) -> std::result::Result<f64, SmdpFailure> {
+        work.charge(self.members.iter().map(|&state| laws[state].successors.len() + 1).sum::<usize>())?;
+        for (position, &state) in self.members.iter().enumerate() {
+            local[state] = position;
+        }
+        let mut largest = 0.0_f64;
+        for (row, &state) in self.members.iter().enumerate() {
+            let (mut sum, mut size, mut terms) = (rhs[row] - x[row], rhs[row].abs() + x[row].abs(), 2usize);
+            for &(target, probability) in &laws[state].successors {
+                let column = local[target];
+                if column != usize::MAX {
+                    sum += probability * x[column];
+                    size += probability * x[column].abs();
+                    terms += 1;
+                }
+            }
+            largest = largest.max(sum.abs() + gamma(2 * terms) * size);
+        }
+        for &state in &self.members {
+            local[state] = usize::MAX;
+        }
+        Ok(largest)
+    }
+
+    /// A w ≥ 1 with w ≥ 0, A = I − P_SS (R3 §9): w solves A w = 1 on the
+    /// factors and is scaled by the least row of A w less its rounding.
+    /// A Z-matrix with such a w is a nonsingular M-matrix, so the
+    /// certificate needs no prior proof of it; none found is Unknown.
+    fn supersolution(
+        &self, laws: &[&ReviewLaw], local: &mut [usize], work: &mut dyn SolverWork,
+    ) -> std::result::Result<Vec<f64>, SmdpFailure> {
+        let mut w = vec![1.0; self.members.len()];
+        self.solve(&mut w, work)?;
+        if w.iter().any(|value| !(value.is_finite() && *value > 0.0)) {
+            return Err(SmdpFailure::Invalid("Unknown: SMDP reduced matrix has no positive supersolution (not a certified M-matrix)".into()));
+        }
+        work.charge(self.members.iter().map(|&state| laws[state].successors.len() + 1).sum::<usize>())?;
+        for (position, &state) in self.members.iter().enumerate() {
+            local[state] = position;
+        }
+        let mut least = f64::INFINITY;
+        for (row, &state) in self.members.iter().enumerate() {
+            let (mut product, mut size, mut terms) = (w[row], w[row], 1usize);
+            for &(target, probability) in &laws[state].successors {
+                let column = local[target];
+                if column != usize::MAX {
+                    product -= probability * w[column];
+                    size += probability * w[column];
+                    terms += 1;
+                }
+            }
+            least = least.min(product - gamma(2 * terms) * size);
+        }
+        for &state in &self.members {
+            local[state] = usize::MAX;
+        }
+        if !(least > 0.0) {
+            return Err(SmdpFailure::Invalid("Unknown: SMDP reduced matrix's supersolution is not certified (A w ≥ 1 fails within rounding)".into()));
+        }
+        // Scaled by 1/least, rounded up past the division's own rounding.
+        let scale = (1.0 + 4.0 * f64::EPSILON) / least;
+        Ok(w.into_iter().map(|value| value * scale).collect())
     }
 
     /// Solve (I − P_SS) x = values in place, `values` indexed like `members`.
@@ -623,95 +710,123 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     let mut anchors = Vec::with_capacity(classes);
     let mut class_factors = Vec::with_capacity(classes);
     let mut position = vec![usize::MAX; n];
+    // Certified errors (R3 §9): per state the bound on |g − ĝ| and
+    // |b − b̂| from the solves themselves (`Factored::supersolution`,
+    // `Factored::residual_bound`); the inputs P, r, M are taken as given.
+    let mut gain_error = vec![0.0_f64; n];
+    let mut bias_error = vec![0.0_f64; n];
     for members in members_of {
         let anchor = *members.iter().min_by_key(|&&state| state.abs_diff(preferred))
             .ok_or_else(|| SmdpFailure::Invalid("SMDP closed class is empty".into()))?;
         anchors.push(anchor);
         let inner: Vec<usize> = members.into_iter().filter(|&state| state != anchor).collect();
         let factored = Factored::new(laws, inner, &mut local, work)?;
-        let mut rewards: Vec<f64> = factored.members.iter().map(|&state| laws[state].reward).collect();
-        let mut seconds: Vec<f64> = factored.members.iter().map(|&state| laws[state].seconds).collect();
+        let reward_rhs: Vec<f64> = factored.members.iter().map(|&state| laws[state].reward).collect();
+        let seconds_rhs: Vec<f64> = factored.members.iter().map(|&state| laws[state].seconds).collect();
+        let (mut rewards, mut seconds) = (reward_rhs.clone(), seconds_rhs.clone());
         factored.solve(&mut rewards, work)?;
         factored.solve(&mut seconds, work)?;
+        // K u = R_I, K v = τ_I, each within its residual times w.
+        let w = factored.supersolution(laws, &mut local, work)?;
+        let reward_residual = factored.residual_bound(laws, &mut local, &rewards, &reward_rhs, work)?;
+        let seconds_residual = factored.residual_bound(laws, &mut local, &seconds, &seconds_rhs, work)?;
         for (at, &state) in factored.members.iter().enumerate() {
             position[state] = at;
         }
         let law = laws[anchor];
         let (mut numerator, mut denominator) = (law.reward, law.seconds);
+        let (mut numerator_error, mut denominator_error) = (0.0_f64, 0.0_f64);
+        let (mut numerator_size, mut denominator_size) = (law.reward.abs(), law.seconds.abs());
         for &(target, probability) in &law.successors {
             if target != anchor {
-                numerator += probability * rewards[position[target]];
-                denominator += probability * seconds[position[target]];
+                let at = position[target];
+                numerator += probability * rewards[at];
+                denominator += probability * seconds[at];
+                numerator_error += probability * reward_residual * w[at];
+                denominator_error += probability * seconds_residual * w[at];
+                numerator_size += probability * rewards[at].abs();
+                denominator_size += probability * seconds[at].abs();
             }
         }
-        if !(denominator.is_finite() && denominator > 0.0) {
-            return Err(SmdpFailure::Invalid("Unknown: SMDP mean return time to a class anchor is not positive".into()));
+        let terms = law.successors.len() + 1;
+        numerator_error += gamma(terms) * numerator_size;
+        denominator_error += gamma(terms) * denominator_size;
+        if !(denominator.is_finite() && denominator > denominator_error) {
+            return Err(SmdpFailure::Invalid("Unknown: SMDP mean return time to a class anchor is not certified positive".into()));
         }
         let class_gain = numerator / denominator;
+        // g = N/D with |N − N̂| ≤ δN, |D − D̂| ≤ δD < D̂: |g − ĝ| ≤
+        // (δN + |ĝ| δD)/(D̂ − δD), and the division's own rounding.
+        let class_gain_error = (numerator_error + class_gain.abs() * denominator_error) / (denominator - denominator_error)
+            + gamma(1) * class_gain.abs();
         gain[anchor] = class_gain;
+        gain_error[anchor] = class_gain_error;
         for (at, &state) in factored.members.iter().enumerate() {
             gain[state] = class_gain;
+            gain_error[state] = class_gain_error;
             bias[state] = rewards[at] - class_gain * seconds[at];
+            // b_I = u − g v.
+            bias_error[state] = reward_residual * w[at] + class_gain.abs() * seconds_residual * w[at]
+                + class_gain_error * (seconds[at].abs() + seconds_residual * w[at])
+                + gamma(2) * (rewards[at].abs() + (class_gain * seconds[at]).abs());
             position[state] = usize::MAX;
         }
         class_factors.push(factored);
     }
     // Transient states: the gain, then the bias, their absorption carries,
-    // both on one factorization.
+    // both on one factorization; (I − P_TT) g_T = P_TC g_C, then
+    // (I − P_TT) b_T = r_T − M_T g + P_TC b_C (R3 §9).
     let transient: Vec<usize> = (0..n).filter(|&state| class[state].is_none()).collect();
     let transient = Factored::new(laws, transient, &mut local, work)?;
     let absorbed = |values: &[f64], state: usize| -> f64 {
         laws[state].successors.iter().filter(|(target, _)| class[*target].is_some())
             .map(|&(target, probability)| probability * values[target]).sum()
     };
-    let mut values: Vec<f64> = transient.members.iter().map(|&state| absorbed(&gain, state)).collect();
+    let w = transient.supersolution(laws, &mut local, work)?;
+    let gain_rhs: Vec<f64> = transient.members.iter().map(|&state| absorbed(&gain, state)).collect();
+    let mut values = gain_rhs.clone();
     transient.solve(&mut values, work)?;
+    let gain_inputs = transient.members.iter().map(|&state| absorbed(&gain_error, state)).fold(0.0_f64, f64::max);
+    let gain_solved = transient.residual_bound(laws, &mut local, &values, &gain_rhs, work)? + gain_inputs;
     for (at, &state) in transient.members.iter().enumerate() {
         gain[state] = values[at];
+        gain_error[state] = gain_solved * w[at];
     }
-    let mut values: Vec<f64> = transient.members.iter()
+    let bias_rhs: Vec<f64> = transient.members.iter()
         .map(|&state| laws[state].reward - laws[state].moment_gain(&gain) + absorbed(&bias, state)).collect();
+    let mut values = bias_rhs.clone();
     transient.solve(&mut values, work)?;
+    let bias_inputs = transient.members.iter().map(|&state| {
+        let law = laws[state];
+        let moments = law.moment_gain(&gain_error);
+        let rounding = gamma(2 * law.successors.len() + 2) * (law.reward.abs() + law.successors.iter().zip(&law.successor_seconds)
+            .map(|(&(target, probability), &moment)| (moment * gain[target]).abs() + if class[target].is_some() { probability * bias[target].abs() } else { 0.0 })
+            .sum::<f64>());
+        moments + absorbed(&bias_error, state) + rounding
+    }).fold(0.0_f64, f64::max);
+    let bias_solved = transient.residual_bound(laws, &mut local, &values, &bias_rhs, work)? + bias_inputs;
     for (at, &state) in transient.members.iter().enumerate() {
         bias[state] = values[at];
+        bias_error[state] = bias_solved * w[at];
     }
     let factors = Factors { classes: class_factors, transient };
     let edges: usize = laws.iter().map(|law| law.successors.len()).sum();
     work.charge(n.saturating_add(edges).saturating_mul(3))?;
-    let residuals: Vec<f64> = laws.iter().enumerate().map(|(state, law)| {
+    let residual = laws.iter().enumerate().map(|(state, law)| {
         law.reward + law.expected_successor(&bias) - bias[state] - law.moment_gain(&gain)
-    }).collect();
-    let residual = residuals.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    }).fold(0.0_f64, |largest, value| largest.max(value.abs()));
     let gain_residual = laws.iter().enumerate()
         .map(|(state, law)| (law.expected_successor(&gain) - gain[state]).abs()).fold(0.0, f64::max);
-    // One refinement step: (I − P) d = residual with d = 0 at each anchor,
-    // solved on the same factors (the class interiors do not reach the
-    // transient states; the transient ones absorb the class corrections).
-    let mut correction = vec![0.0; n];
-    for factored in &factors.classes {
-        let mut values: Vec<f64> = factored.members.iter().map(|&state| residuals[state]).collect();
-        factored.solve(&mut values, work)?;
-        for (at, &state) in factored.members.iter().enumerate() {
-            correction[state] = values[at];
-        }
-    }
-    let mut values: Vec<f64> = factors.transient.members.iter()
-        .map(|&state| residuals[state] + absorbed(&correction, state)).collect();
-    factors.transient.solve(&mut values, work)?;
-    for (at, &state) in factors.transient.members.iter().enumerate() {
-        correction[state] = values[at];
-    }
     let condition = factors.classes.iter().chain(std::iter::once(&factors.transient))
         .map(|factored| factored.condition).fold(1.0, f64::max);
-    let bias_scale = bias.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
-    let forward_error = correction.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()))
-        .max(condition * (f64::EPSILON / 2.0) * bias_scale);
-    if !(residual.is_finite() && gain_residual.is_finite() && forward_error.is_finite()
+    let forward_error = bias_error.iter().fold(0.0_f64, |largest, &error| largest.max(error));
+    let gain_error = gain_error.iter().fold(0.0_f64, |largest, &error| largest.max(error));
+    if !(residual.is_finite() && gain_residual.is_finite() && forward_error.is_finite() && gain_error.is_finite()
         && gain.iter().chain(&bias).all(|value| value.is_finite()))
     {
         return Err(SmdpFailure::Invalid("Unknown: SMDP solution is not finite".into()));
     }
-    Ok(Solution { gain, bias, residual, gain_residual, forward_error, condition, class, anchors, factors })
+    Ok(Solution { gain, bias, residual, gain_residual, forward_error, gain_error, condition, class, anchors, factors })
 }
 
 /// The harmonic extension of one constant per closed class: that constant
