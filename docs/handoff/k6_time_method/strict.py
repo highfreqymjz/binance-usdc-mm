@@ -3,7 +3,7 @@
 # event of a Hawkes-like first-arrival law (hazard mu + c e^{-beta t}); the event serves S in {1,2,3} lots
 # (ps), leaves the lot (pl) or ends the order (pe). Optionally the n(x) lots ahead leave at rate r each.
 #   A(v,x) = ps Tail(x) F(v) + int_0^v f(t) E_K[ pl A(v-t, x-K) + ps sum_{k < x-K} pk A(v-t, x-K-k) ] dt.
-# Run: .venv/bin/python -I strict.py            (about a minute, tens of MB)
+# Run: python -I strict.py [quick|checks] [removal=R]   (numpy; the full table takes tens of minutes)
 import math, sys
 import numpy as np
 from numpy.polynomial import chebyshev as Ch
@@ -94,6 +94,7 @@ class Tables:
         self.v_nodes = V0 * np.expm1(self.s_nodes)
         self.coef = np.zeros((X + 1, n + 1))                        # Chebyshev coefficients in z, per position
         self.count = 0
+        self._sups = {}
         self._solve()
 
     def basis_at(self, u):                                          # rows: points, columns: T_k(z(u))
@@ -163,9 +164,16 @@ class Tables:
     def value(self, x, v):
         return self.basis_at(np.atleast_1d(v)) @ self.coef[x]
 
-    # ----- the residual and its derivatives in s at one point (no removal)
+    # ----- the residual and its derivatives in s at one point
+    def ahead(self, x):
+        return max(x - self.own, 0) if self.removal > 0 else 0
+
     def _reads(self, x):
-        return self.read_coef(x)[0] + PL * self.coef[x]                 # R = pl A(x) + ps sum pk A(x-k)
+        """Per removal count K, the Chebyshev coefficients of what the step reads: R_0 = pl A(x) + ps sum pk
+        A(x-k), R_K = pl A(x-K) + ps sum pk A(x-K-k)."""
+        q = self.read_coef(x).copy()
+        q[0] += PL * self.coef[x]
+        return q
 
     def _poly_derivs(self, c, s, m):
         """c^(i)(s), i = 0..m, of the Chebyshev series c in z = 2 s / SMAX - 1."""
@@ -188,22 +196,32 @@ class Tables:
         return [sum(s1[i][l] * Q[l] for l in range(i + 1)) / (V0 + u) ** i for i in range(m + 1)]
 
     def residual_derivs(self, x, s, J):
-        """D^(j)(s), j = 0..J-1, D(s) = P_x(s) - H(v(s)), H = S + G, by the formulas of STRICT_REMAINDER.md."""
+        """D^(j)(s), j = 0..J-1, D(s) = P_x(s) - H(v(s)), H = S + G, by the formulas of STRICT_REMAINDER.md
+        (3 and, with removal, 5)."""
         v = V0 * math.expm1(s); wv = V0 * math.exp(s)
+        nn, r = self.ahead(x), self.removal
         q = self._reads(x)
         P = self._poly_derivs(self.coef[x], s, J)
         s2 = stirling2(J)
-        R0 = [float(a) for a in self._read_v_derivs(q, 0.0, J)]          # R^(i)(0+)
         fv = [float(a) for a in f_derivs(v, J)]
+        # the boundary values R_K^(i)(0+), mixed over K at the step's time v, and that mixture's time derivatives
+        R0 = np.array([[float(a) for a in self._read_v_derivs(q[K], 0.0, J)] for K in range(nn + 1)])
+        md = [mixture_derivs(R0[:, i], nn, r, v, J) for i in range(J)]
+        td = mixture_derivs([tail(x - K) for K in range(nn + 1)], nn, r, v, J)
         u, w = nodes_for(v); self.count += len(u) * J
         f0 = f_derivs(v - u, 0)[0]
-        Ru = self._read_v_derivs(q, u, J)
+        mix = self.mix(x, v - u)
+        Ru = [self._read_v_derivs(q[K], u, J) for K in range(nn + 1)]
         H = []
         for l in range(J):
-            S_l = PS * tail(x) * (float(cdf(v)) if l == 0 else fv[l - 1])
-            # G^(l)(v) = sum_{i<l} R^(i)(0) f^(l-1-i)(v) + int_0^v f(v - u) R^(l)(u) du
-            G_l = sum(R0[i] * fv[l - 1 - i] for i in range(l)) + float((w * f0 * Ru[l]).sum())
-            H.append(S_l + G_l)
+            if l == 0:
+                S_l = self.direct(x, v)
+            else:                                                        # ps (f tau)^(l-1)(v)
+                S_l = PS * sum(math.comb(l - 1, c) * fv[c] * td[l - 1 - c] for c in range(l))
+            # G^(l)(v) = sum_{i<l} (f m_i)^(l-1-i)(v) + int_0^v f(v - u) sum_K b_K(v - u) R_K^(l)(u) du
+            edge = sum(math.comb(l - 1 - i, c) * fv[c] * md[i][l - 1 - i - c] for i in range(l) for c in range(l - i))
+            inner = sum(mix[:, K] * Ru[K][l] for K in range(nn + 1))
+            H.append(S_l + edge + float((w * f0 * inner).sum()))
         out = [P[0] - H[0]]
         for j in range(1, J):
             out.append(P[j] - sum(s2[j][l] * wv ** l * H[l] for l in range(1, j + 1)))
@@ -233,31 +251,73 @@ class Tables:
             worst = max(worst, total)
         return worst
 
+    PIECE = 0.1                                                          # the reads' time in pieces of s
+
+    def _read_sups(self, x, J):
+        """sup over each piece of the reads' time of |R_K^(l)|, l = 1..J, the largest over K (the mixture's
+        weights sum to one); once per position."""
+        key = (x, J)
+        if key not in self._sups:
+            q = self._reads(x)
+            s1 = stirling1_signed(J)
+            pieces = int(math.ceil(SMAX / self.PIECE))
+            grid = [SMAX * k / pieces for k in range(pieces + 1)]
+            sup = np.zeros((pieces, J + 1))
+            for K in range(q.shape[0]):
+                for k in range(pieces):
+                    Qs = [self._poly_sup(q[K], l, grid[k], grid[k + 1]) for l in range(J + 1)]
+                    u_a = V0 * math.expm1(grid[k])
+                    for l in range(1, J + 1):
+                        sup[k][l] = max(sup[k][l], sum(abs(s1[l][i]) * Qs[i] for i in range(l + 1)) / (V0 + u_a) ** l)
+            self._sups[key] = (grid, sup)
+        return self._sups[key]
+
     def top_bound(self, x, s_lo, s_hi, J):
         v_lo, v_hi = V0 * math.expm1(s_lo), V0 * math.expm1(s_hi)
         w_hi = V0 * math.exp(s_hi)
+        nn, r = self.ahead(x), self.removal
         q = self._reads(x)
-        s1, s2 = stirling1_signed(J), stirling2(J)
-        R0 = [abs(float(a)) for a in self._read_v_derivs(q, 0.0, J)]
-        fb_cell = f_bound(v_lo, J)                                       # |f^(i)(v)| on the cell
-        # the reads' time u = v - t in pieces uniform in s; the step's mass that can land in each
-        step = 0.1
-        pieces = max(1, int(math.ceil(s_hi / step)))
-        grid = [s_hi * k / pieces for k in range(pieces + 1)]
-        mass, sup_r = [], [[0.0] * (J + 1) for _ in range(pieces)]
-        for k in range(pieces):
+        s2 = stirling2(J)
+        fb = f_bound(v_lo, J)                                            # |f^(i)(v)| on the cell
+        R0 = np.array([[float(a) for a in self._read_v_derivs(q[K], 0.0, J)] for K in range(nn + 1)])
+        mb = [mixture_bound(R0[:, i], nn, r, v_lo, J) for i in range(J)]
+        tb = mixture_bound([tail(x - K) for K in range(nn + 1)], nn, r, v_lo, J)
+        grid, sup = self._read_sups(x, J)
+        mass = []
+        for k in range(len(grid) - 1):
             u_a, u_b = V0 * math.expm1(grid[k]), V0 * math.expm1(grid[k + 1])
             t_a, t_b = max(v_lo - u_b, 0.0), max(v_hi - u_a, 0.0)
             mass.append(float(cdf(t_b) - cdf(t_a)))
-            Qs = [self._poly_sup(q, l, grid[k], grid[k + 1]) for l in range(J + 1)]
-            for l in range(1, J + 1):
-                sup_r[k][l] = sum(abs(s1[l][i]) * Qs[i] for i in range(l + 1)) / (V0 + u_a) ** l
         total = self._poly_sup(self.coef[x], J, s_lo, s_hi)
         for l in range(1, J + 1):
-            S_l = PS * tail(x) * fb_cell[l - 1]
-            G_l = sum(R0[i] * fb_cell[l - 1 - i] for i in range(l)) + sum(mass[k] * sup_r[k][l] for k in range(pieces))
-            total += s2[J][l] * w_hi ** l * (S_l + G_l)
+            S_l = PS * sum(math.comb(l - 1, c) * fb[c] * tb[l - 1 - c] for c in range(l))
+            edge = sum(math.comb(l - 1 - i, c) * fb[c] * mb[i][l - 1 - i - c] for i in range(l) for c in range(l - i))
+            inner = sum(mass[k] * sup[k][l] for k in range(len(mass)))
+            total += s2[J][l] * w_hi ** l * (S_l + edge + inner)
         return total
+
+    def row_masses(self, x):
+        """pi_xy = int_0^inf f(t) (weight of a read of position y at step time t) dt, y = 1..x."""
+        nn = self.ahead(x)
+        t, w = nodes_for(V)
+        f0 = f_derivs(t, 0)[0]
+        mix = self.mix(x, t)
+        out = np.zeros(X + 1)
+        for K in range(nn + 1):
+            m = float((w * f0 * mix[:, K]).sum())
+            out[x - K] += PL * m
+            for k in (1, 2, 3):
+                if x - K - k >= 1:
+                    out[x - K - k] += PS * PK[k - 1] * m
+        return out
+
+    def propagate(self, defects):
+        """E_x <= (D_x + sum_{y<x} pi_xy E_y) / (1 - pi_xx)."""
+        err = np.zeros(X + 1)
+        for x in range(1, X + 1):
+            pi = self.row_masses(x)
+            err[x] = (defects[x] + float(pi[:x] @ err[:x])) / (1 - pi[x])
+        return err
 
     def certificate(self, x, cells, J):
         """sup over [0, SMAX] of |D_x|: per cell, sum_{j<J} |D^(j)(mid)| h^j / j! + (top bound) h^J / J!."""
@@ -270,14 +330,6 @@ class Tables:
             if taylor + top > worst:
                 worst, parts = taylor + top, (taylor, top)
         return worst, parts
-
-
-def propagate(defects):
-    """E_x <= (D_x + sum_{k} ps pk E_{x-k}) / (1 - pl): the exact row masses (no removal)."""
-    err = np.zeros(X + 1)
-    for x in range(1, X + 1):
-        err[x] = (defects[x] + sum(PS * PK[k - 1] * err[x - k] for k in (1, 2, 3) if x - k >= 1)) / (1 - PL)
-    return err
 
 
 def check_derivatives(tab, J=6):
@@ -310,10 +362,25 @@ def mixture_derivs(g, n, r, t, B):
     out = [expect(diffs[0], n)]
     for b in range(1, B + 1):
         total = 0.0
-        for l in range(1, b + 1):
+        for l in range(1, min(b, n) + 1):
             falling = math.prod(range(n - l + 1, n + 1))
             total += s2[b][l] * (-1) ** l * q ** l * falling * expect(diffs[l], n - l)
         out.append((-r) ** b * total)
+    return out
+
+
+def mixture_bound(g, n, r, t_lo, B):
+    """Upper bounds of |d^b/dt^b E[g(K_t)]| for t >= t_lo, b = 0..B: r^b sum_l S2(b,l) q^l n^(l) max |Delta^l g|,
+    q = e^{-r t} <= e^{-r t_lo} (an expectation of |Delta^l g| is at most its largest value)."""
+    q = math.exp(-r * t_lo)
+    s2 = stirling2(B)
+    diffs = [np.asarray(g, dtype=float)]
+    for _ in range(min(B, n)):
+        diffs.append(np.diff(diffs[-1]))
+    out = [float(np.abs(diffs[0]).max())]
+    for b in range(1, B + 1):
+        out.append(r ** b * sum(s2[b][l] * q ** l * math.prod(range(n - l + 1, n + 1)) * float(np.abs(diffs[l]).max())
+                                for l in range(1, min(b, n) + 1)))
     return out
 
 
@@ -335,24 +402,27 @@ def check_mixture(B=5):
 
 
 def main():
-    quick = len(sys.argv) > 1 and sys.argv[1] == 'quick'
-    if len(sys.argv) > 1 and sys.argv[1] == 'checks':
-        base = Tables(24)
-        print('(a) residual derivatives D^(j), j < 6, against five-point differences of the one below (order 24 tables): largest relative gap %.1e' % check_derivatives(base))
+    args = sys.argv[1:]
+    removal = 0.0
+    for arg in list(args):
+        if arg.startswith('removal='):
+            removal = float(arg.split('=')[1]); args.remove(arg)
+    quick = bool(args) and args[0] == 'quick'
+    if args and args[0] == 'checks':
+        base = Tables(24, removal)
+        print('(a) residual derivatives D^(j), j < 6, against five-point differences of the one below (order 24 tables, removal %g/s per lot): largest relative gap %.1e' % (removal, check_derivatives(base)))
         print('(a) mixture time derivatives, b <= 5, against five-point differences of the one below: largest relative gap %.1e' % check_mixture())
         return
-    truth = Tables(48 if quick else 72)
-    check = Tables(40 if quick else 56)
+    truth = Tables(48 if quick else 72, removal)
+    check = Tables(40 if quick else 56, removal)
     grid = V0 * np.expm1(np.linspace(0, SMAX, 801)[1:])
     self_err = max(np.abs(truth.value(x, grid) - check.value(x, grid)).max() for x in range(1, X + 1))
-    print('reference self-error %.1e;  P(fill by V) at x = 1, 4, 8, 12: %s' % (self_err, np.round([truth.value(x, V)[0] for x in (1, 4, 8, 12)], 5)))
-    base = Tables(24)
-    print('(a) residual derivatives D^(j), j < 6, against five-point differences of the one below (order 24 tables): largest relative gap %.1e' % check_derivatives(base))
-    print('(a) mixture time derivatives, b <= 5, against five-point differences of the one below: largest relative gap %.1e' % check_mixture())
+    print('removal %g/s per lot ahead (lots ahead of position x: x - 3); reference self-error %.1e;  P(fill by V) at x = 1, 4, 8, 12: %s' % (removal, self_err, np.round([truth.value(x, V)[0] for x in (1, 4, 8, 12)], 5)))
     print()
     print('order  cells  J |  true error   empirical   certificate (worst cell: Taylor part + top-order part) | integrand evaluations')
+    settings = ((4, 6), (8, 6)) if removal > 0 else ((2, 4), (4, 4), (8, 4), (2, 6), (4, 6), (8, 6), (4, 8))
     for n in ((16, 24) if quick else (16, 24, 32)):
-        tab = Tables(n)
+        tab = Tables(n, removal)
         true = np.array([0.0] + [np.abs(tab.value(x, grid) - truth.value(x, grid)).max() for x in range(1, X + 1)])
         # the empirical estimate of #680: the residual at the doubled-degree Lobatto points, coefficient sum
         fine = (-np.cos(np.pi * np.arange(2 * n + 1) / (2 * n)) + 1) / 2 * SMAX
@@ -361,8 +431,8 @@ def main():
             dv = np.array([0.0 if j % 2 == 0 else tab.residual(x, fine[j]) for j in range(2 * n + 1)])
             c = Ch.chebfit(-np.cos(np.pi * np.arange(2 * n + 1) / (2 * n)), dv, 2 * n)
             emp[x] = np.abs(c).sum()
-        emp_err = propagate(emp)
-        for per, J in (((2, 4), (4, 4), (8, 4), (2, 6), (4, 6), (8, 6), (4, 8)) if not quick else ((4, 4), (4, 6))):
+        emp_err = tab.propagate(emp)
+        for per, J in (settings if not quick else ((4, 6),)):
             cells = np.linspace(0, SMAX, per * n + 1)
             before = tab.count
             cert = np.zeros(X + 1); worst_parts = (0.0, 0.0)
@@ -370,10 +440,10 @@ def main():
                 cert[x], parts = tab.certificate(x, cells, J)
                 if cert[x] >= cert.max():
                     worst_parts = parts
-            cert_err = propagate(cert)
+            cert_err = tab.propagate(cert)
             ok = bool((cert_err[1:] >= true[1:]).all())
             print('%5d  %5d  %d |  %.2e    %.2e    %.2e  (%.1e + %.1e)  covers the true error: %s | %.1e' % (
-                n, per * n, J, true.max(), emp_err.max(), cert_err.max(), worst_parts[0], worst_parts[1], ok, tab.count - before))
+                n, per * n, J, true.max(), emp_err.max(), cert_err.max(), worst_parts[0], worst_parts[1], ok, tab.count - before), flush=True)
 
 
 if __name__ == '__main__':
