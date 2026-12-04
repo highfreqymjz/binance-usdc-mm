@@ -655,12 +655,11 @@ pub struct Decision {
 }
 
 /// A live winner's action difference (R3 §11): its point advantage Â over
-/// the baseline and ε, the bound on every computation error of that
-/// difference (R3 §7: integration, tail truncation, interpolation, the
-/// solve and the model's representation; in the live scan also the command
-/// laws' discretization and twice the reference's projection error ε_a,
-/// R3 §8). It was chosen because Â − ε > 0, Â taken at the least
-/// favourable end of the outcome support and of every inventory of the cut.
+/// the baseline and ε, the certified bound on the numerical error of that
+/// difference under the declared model (`Search::errors`: the reads of V
+/// the two plans do not share and the thinning of the answer laws they
+/// read). It was chosen because Â − ε > 0, Â taken at the least favourable
+/// end of the outcome support and of every inventory of the cut.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvantageBound {
@@ -675,7 +674,7 @@ pub struct AdvantageBound {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveStatus {
-    /// A command was chosen with Â − ε > 0.
+    /// A command was chosen with Â − ε > 0 against a certified ε.
     pub positive_economic_advantage: bool,
     /// A winner whose global ordering is not proven: the search is
     /// incomplete, or another valued candidate's greatest advantage plus
@@ -688,7 +687,9 @@ pub struct LiveStatus {
     /// Some candidate's value is Unknown: a law without a point or support,
     /// or a difference across closed classes far from every boundary.
     pub model_unidentified: bool,
-    /// Some candidate had a possible positive advantage within its error.
+    /// Some candidate's sign is not known: a possible positive advantage
+    /// within its error, or a sign on either side of an error that is an
+    /// empirical estimate and no certificate.
     pub numerical_unresolved: bool,
     /// The whole legal domain was valued and identified, and no candidate
     /// has a possible positive advantage.
@@ -1493,6 +1494,12 @@ struct RemainderLot {
     /// Where the value strip reads that time (`PointValueStrip::segment`),
     /// found once for every inventory the lot is valued from.
     segment: (usize, f64),
+    /// The most `fill`, `mark` and `capital` are off for the thinning of
+    /// the answer law whose flight windows they are mixed over (`flight`):
+    /// the conditional weights of the windows and of the unanswered share
+    /// move by at most `InFlight::conditional_error` in total mass, each
+    /// quantity by that times its variation across the windows.
+    command: [f64; 3],
     /// Seconds the lot's margin is held after the row.
     capital: f64,
     /// The policy's Cancel request charged when the order holds lot j as
@@ -1658,6 +1665,9 @@ struct Fold {
     rows: std::cell::RefCell<MixMap<(usize, bool), Vec<f64>>>,
     /// D̃ by pair offset (NaN: not folded yet).
     errors: std::cell::RefCell<Vec<f64>>,
+    /// Σ_k m_k |X(n + 1 + s k) − X(n + s k)| by (node, left limit) and pair
+    /// offset (NaN: not folded yet).
+    steps: std::cell::RefCell<MixMap<(usize, bool), Vec<f64>>>,
     /// Σ_k m_k margin(|q + s k| + j) by effective price index, then j.
     capital: std::cell::RefCell<MixMap<usize, Vec<f64>>>,
 }
@@ -1678,7 +1688,7 @@ impl Fold {
         }
         Ok(Self {
             total: masses.iter().map(|&(_, mass)| mass).sum(), masses,
-            rows: Default::default(), errors: Default::default(), capital: Default::default(),
+            rows: Default::default(), errors: Default::default(), steps: Default::default(), capital: Default::default(),
         })
     }
 
@@ -1809,7 +1819,7 @@ struct LiveScan<'a> {
     /// `flown` with no carried or row price change, by (flight, side,
     /// channel or usize::MAX), dense by x: the flight is one of `flights`,
     /// the same Rc for the whole decision.
-    flowns: std::cell::RefCell<MixMap<(usize, i8, usize), Dense<(f64, f64)>>>,
+    flowns: std::cell::RefCell<MixMap<(usize, i8, usize), Dense<[f64; 4]>>>,
     /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
     reference_ticks: f64,
     /// Point margin money by max(price, Mark tick) − Mark tick, then gross
@@ -1840,6 +1850,12 @@ struct LiveScan<'a> {
     /// computation error of that value difference read anywhere in the
     /// decision's time window.
     steps: Vec<f64>,
+    /// Every pair of `steps` is a certified bound (`PointValueStrip::
+    /// proved_step_error`); otherwise they are the strip's empirical
+    /// estimates (R3 §9: "经验误差估计与严格证书分别发布", "未认证读数不得
+    /// 冒充严格优势"): an advantage beyond them is positive, and one below
+    /// them negative, by that estimate only.
+    certified: bool,
 }
 
 impl LiveScan<'_> {
@@ -2099,6 +2115,26 @@ impl LiveScan<'_> {
         self.values.value(lots, remaining)
     }
 
+    /// The most a share of this side's states at a row can be off for the
+    /// thinning of the answer laws it is read from (R3 §4/K2, `fill::
+    /// CommandClock::share_error`): the law's published discretization for
+    /// a command sent at this cut, its conditional form for a command
+    /// already in flight. A Post sent at this cut or following it reads no
+    /// thinned law: its acceptance is the rejection support and its share
+    /// in the book ranges from nothing to all of it (`Marginals::post`), so
+    /// the whole support of its masses is already in the value's range.
+    fn side_discretization(&self, side: &SideLaw) -> Result<f64> {
+        match *side {
+            SideLaw::Empty | SideLaw::Following(_) => Ok(0.0),
+            SideLaw::One(generation) => match generation.life {
+                Life::Resting => Ok(0.0),
+                Life::Posted if generation.order.age == 0.0 => Ok(0.0),
+                life => self.clock.share_error(life, generation.order.age),
+            },
+            SideLaw::Amend { new, .. } => self.clock.share_error(Life::Amended, new.order.age),
+        }
+    }
+
     /// V(lots, t) on the segment of t (`PointValueStrip::value`'s own read).
     fn value_on(&self, (node, share): (usize, f64), lots: i64) -> Result<f64> {
         let left = self.values.node_value(node, lots, false)?;
@@ -2195,13 +2231,16 @@ impl LiveScan<'_> {
     fn flown_range(
         &self, side: i8, flight: &kernel::InFlight, served: Option<usize>, atoms: &[(i64, f64)], width: usize,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<(f64, f64)>> {
+    ) -> Result<Vec<[f64; 4]>> {
         let key = (flight as *const kernel::InFlight as usize, side, served.unwrap_or(usize::MAX));
         let mut dense = self.flowns.borrow_mut().remove(&key).unwrap_or_default();
         let filled = Self::fill_dense(&mut dense, atoms, width, |x, work| self.flown_raw(side, flight, x, served, work), work);
-        let out = filled.map(|()| Self::read_dense(&dense, atoms, width, |acc: &mut (f64, f64), at, weight| {
-            acc.0 += weight * at.0;
-            acc.1 += weight * at.1;
+        // The variation of a mixture over the queue's atoms is at most the
+        // mixture of the variations.
+        let out = filled.map(|()| Self::read_dense(&dense, atoms, width, |acc: &mut [f64; 4], at, weight| {
+            for (sum, term) in acc.iter_mut().zip(at) {
+                *sum += weight * term;
+            }
         }));
         self.flowns.borrow_mut().insert(key, dense);
         out
@@ -2256,31 +2295,37 @@ impl LiveScan<'_> {
     /// expectation over S < x with no change carried in (`flown_range`).
     fn flown_raw(
         &self, side: i8, flight: &kernel::InFlight, x: i64, served: Option<usize>, work: &mut dyn SolverWork,
-    ) -> Result<(f64, f64)> {
+    ) -> Result<[f64; 4]> {
         let table = &self.continuation.sides[usize::from(side > 0)];
         work.charge(flight.weights.len())?;
-        let Some(measure) = served else {
-            let lot = table.lot(x)?;
-            let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
-            for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
-                let (within, within_mark) = table.window(node, x)?;
-                fill += weight * within;
-                mark += weight * within_mark;
+        let served = match served {
+            Some(measure) => {
+                let pmf = self.pmfs.get(measure).ok_or("queue service measure outside the market law")?;
+                work.charge(kernel::QueueContinuation::work(pmf).saturating_mul(flight.weights.len()))?;
+                Some((measure, pmf, self.review.impact_pmf(measure)?))
             }
-            return Ok((fill, mark));
+            None => None,
         };
-        let pmf = self.pmfs.get(measure).ok_or("queue service measure outside the market law")?;
-        let impact = self.review.impact_pmf(measure)?;
-        work.charge(kernel::QueueContinuation::work(pmf).saturating_mul(flight.weights.len()))?;
-        let lot = self.lot_at(side, Some(measure), x, work)?;
+        let lot = match served {
+            Some((measure, ..)) => self.lot_at(side, Some(measure), x, work)?,
+            None => table.lot(x)?,
+        };
+        // [fill, mark, their variations across the unanswered share and
+        // every window]: the law's thinning can move the conditional mass
+        // to any of them, also to one the estimate gives no weight.
         let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
+        let (mut fills, mut marks) = ([lot.fill; 2], [lot.mark; 2]);
         for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
-            if weight == 0.0 { continue; }
-            let (within, within_mark) = table.window_after(node, measure, pmf, impact, 0.0, x)?;
+            let (within, within_mark) = match served {
+                Some((measure, pmf, impact)) => table.window_after(node, measure, pmf, impact, 0.0, x)?,
+                None => table.window(node, x)?,
+            };
             fill += weight * within;
             mark += weight * within_mark;
+            fills = [fills[0].min(within), fills[1].max(within)];
+            marks = [marks[0].min(within_mark), marks[1].max(within_mark)];
         }
-        Ok((fill, mark))
+        Ok([fill, mark, fills[1] - fills[0], marks[1] - marks[0]])
     }
 
     /// The continuation lot at x (`lots`), without a carried change.
@@ -2374,7 +2419,8 @@ impl LiveScan<'_> {
             // The Cancel flight in front of the receded touch, from that
             // end's own time (no row change): its changes are in `recede_mark`.
             let in_front = self.flown_range(side, &cancel, None, &[(0, 1.0)], width, work)?;
-            for (j, (raw, &(flown, flown_mark))) in (1..=width).zip(over_queue.iter().zip(&in_front)) {
+            let moved = cancel.conditional_error(self.clock.flight_discretization(Life::Cancelling)?);
+            for (j, (raw, &[flown, flown_mark, flown_range, mark_range])) in (1..=width).zip(over_queue.iter().zip(&in_front)) {
                 let lot = kernel::ContinuationLot {
                     mark: raw.mark + raw.fill * change,
                     recede_mark: raw.recede_mark + raw.recede * change,
@@ -2394,6 +2440,11 @@ impl LiveScan<'_> {
                     segment: if time == later { at_row } else { self.values.segment(time)? },
                     capital: lot.rest_seconds,
                     request: (1.0 - now(j) - lot.fill).max(0.0),
+                    command: [
+                        moved * lot.recede.abs() * flown_range,
+                        moved * (lot.recede.abs() * mark_range + lot.recede_mark.abs() * flown_range),
+                        0.0,
+                    ],
                 });
             }
         } else {
@@ -2404,25 +2455,37 @@ impl LiveScan<'_> {
             } else {
                 self.flight(present.life, age + row.elapsed_seconds, work)?
             };
+            let moved = flight.conditional_error(
+                self.clock.flight_discretization(if resting { Life::Cancelling } else { present.life })?,
+            );
+            // The remaining flight of the answered share is within the
+            // longest published window.
+            let longest = self.continuation.windows.last().copied().unwrap_or(0.0);
             // In front of a receded touch the other orders of the level are
             // gone: lot j is at j. Otherwise at a + j. The row's change
             // moves every filled lot's mark by as much (linear).
             let reached = match (reachable, receded) {
-                (false, _) => vec![(0.0, 0.0); width],
+                (false, _) => vec![[0.0; 4]; width],
                 (true, true) => self.flown_range(side, &flight, None, &[(0, 1.0)], width, work)?,
                 (true, false) => self.flown_range(side, &flight, served, &atoms, width, work)?,
             };
             let change = if served.is_some() && !receded { row.carried_ticks } else { row.price_change_ticks };
-            for (j, &(flown, flown_mark)) in (1..=width).zip(&reached) {
+            for (j, &[flown, flown_mark, flown_range, mark_range]) in (1..=width).zip(&reached) {
                 let flown_mark = flown_mark + flown * change;
                 lots.push(RemainderLot {
                     fill: flown.clamp(0.0, 1.0), mark: flown_mark, successor: true, segment: at_row,
                     capital: flight.seconds * (1.0 - now(j)),
                     request: if resting { 1.0 - now(j) } else { 0.0 },
+                    command: [
+                        moved * flown_range, moved * (mark_range + flown_range * change.abs()),
+                        moved * longest * (1.0 - now(j)),
+                    ],
                 });
             }
         }
-        if lots.iter().any(|lot| !(lot.fill.is_finite() && lot.mark.is_finite() && lot.capital.is_finite())) {
+        if lots.iter().any(|lot| !(lot.fill.is_finite() && lot.mark.is_finite() && lot.capital.is_finite()
+            && lot.command.iter().all(|error| error.is_finite())))
+        {
             return Err("Unknown: remainder queue law is not finite".into());
         }
         Ok(lots)
@@ -2435,8 +2498,10 @@ impl LiveScan<'_> {
     ///          + s u mark_j − ν_c Δc_j capital_j] − ν_r request_ℓ,
     /// e = s u (M̃ − p) − fee(p) the edge at the cut's prediction price and
     /// Δc_j lot j's margin. With each U(ℓ) comes the error bound of its
-    /// reads of V, Σ_{j≤ℓ} fill_j D(lot j's pair): lot j reads one adjacent
-    /// value difference with weight fill_j (#407 B).
+    /// reads: Σ_{j≤ℓ} fill_j D(lot j's pair), lot j reading one adjacent
+    /// value difference with weight fill_j (#407 B), and the answer law's
+    /// thinning behind the lot's flight windows (`RemainderLot::command`)
+    /// times what the lot's fill, mark and margin time are worth.
     fn remainder_values(
         &self, law: &[RemainderLot], index: usize, present: &Present, after: i64, work: &mut dyn SolverWork,
     ) -> Result<Vec<[f64; 2]>> {
@@ -2454,7 +2519,7 @@ impl LiveScan<'_> {
         let (mut accumulated, mut error) = (0.0, 0.0);
         for (offset, lot) in law.iter().enumerate() {
             let j = offset as i64 + 1;
-            if lot.fill > 0.0 {
+            if lot.fill > 0.0 || lot.command[0] > 0.0 {
                 let (high, low) = (after + s * j, after + s * (j - 1));
                 let step = if lot.successor {
                     self.row_value(index, high)? - self.row_value(index, low)?
@@ -2462,12 +2527,14 @@ impl LiveScan<'_> {
                     self.value_on(lot.segment, high)? - self.value_on(lot.segment, low)?
                 };
                 accumulated += lot.fill * (edge + step);
-                error += lot.fill * self.pair_error(high.min(low))?;
+                error += lot.fill * self.pair_error(high.min(low))? + lot.command[0] * (edge + step).abs();
             }
             accumulated += s as f64 * u * lot.mark;
+            error += u.abs() * lot.command[1];
             if margin {
                 let capital = self.capital_money(price, after.unsigned_abs() + j as u64)?;
                 accumulated -= self.capital_weight * (capital - previous_capital) * lot.capital;
+                error += self.capital_weight.abs() * (capital - previous_capital).abs() * lot.command[2];
                 previous_capital = capital;
             }
             values.push([accumulated - self.request_weight * lot.request, error]);
@@ -2587,6 +2654,36 @@ impl LiveScan<'_> {
         Ok(value)
     }
 
+    /// Σ_k m_k |V(low + 1 + s k, t) − V(low + s k, t)| at most, on the
+    /// segment of t: the interpolation of the two nodes' folded absolute
+    /// differences bounds the absolute difference of the interpolation.
+    fn folded_step(&self, fold: &Fold, (node, share): (usize, f64), low: i64, work: &mut dyn SolverWork) -> Result<f64> {
+        let offset = usize::try_from(low - self.value_base).ok().filter(|&offset| offset < self.steps.len())
+            .ok_or("Unknown: inventory outside the decision's value window")?;
+        let mut at = |node: usize, left_limit: bool| -> Result<f64> {
+            let mut rows = fold.steps.borrow_mut();
+            let row = rows.entry((node, left_limit)).or_default();
+            if let Some(&value) = row.get(offset).filter(|value| !value.is_nan()) {
+                return Ok(value);
+            }
+            work.charge(2 * fold.masses.len())?;
+            let value = fold.mix(low, |low| Ok(
+                (self.values.node_value(node, low + 1, left_limit)? - self.values.node_value(node, low, left_limit)?).abs()
+            ))?;
+            if row.len() <= offset {
+                reserve_solver_items::<f64>(work, self.steps.len() - row.len())?;
+                row.resize(self.steps.len(), f64::NAN);
+            }
+            row[offset] = value;
+            Ok(value)
+        };
+        let left = at(node, false)?;
+        if share == 0.0 {
+            return Ok(left);
+        }
+        Ok((1.0 - share) * left + share * at(node + 1, true)?)
+    }
+
     /// Σ_k m_k margin(|q + s k| + j) of an order at `price`.
     fn folded_capital(&self, fold: &Fold, price: i64, j: u64, work: &mut dyn SolverWork) -> Result<f64> {
         let index = usize::try_from(price.max(self.mark_tick) - self.mark_tick).map_err(|_| "capital price overflow")?;
@@ -2634,16 +2731,25 @@ impl LiveScan<'_> {
         let (mut accumulated, mut error) = (0.0, 0.0);
         for j in 1..=highest {
             let lot = &law[j as usize - 1];
+            let (high, low) = (q + s * j, q + s * (j - 1));
             if lot.fill > 0.0 {
-                let (high, low) = (q + s * j, q + s * (j - 1));
                 let step = self.folded_value(fold, lot.segment, high, work)? - self.folded_value(fold, lot.segment, low, work)?;
                 accumulated += lot.fill * (fold.total * edge + step);
                 error += lot.fill * self.folded_error(fold, high.min(low), work)?;
             }
+            if lot.command[0] > 0.0 {
+                // Σ_k m_k |e + step_k| ≤ Σ m |e| + Σ_k m_k |step_k|.
+                error += lot.command[0] * (fold.total * edge.abs() + self.folded_step(fold, lot.segment, high.min(low), work)?);
+            }
             accumulated += fold.total * s as f64 * u * lot.mark;
+            error += fold.total * u.abs() * lot.command[1];
             if margin {
+                // The margin grows with the gross position at every
+                // inventory of the fold, so the folded step is the fold of
+                // its absolute steps.
                 let capital = self.folded_capital(fold, price, j as u64, work)?;
                 accumulated -= self.capital_weight * (capital - previous_capital) * lot.capital;
+                error += self.capital_weight.abs() * (capital - previous_capital).abs() * lot.command[2];
                 previous_capital = capital;
             }
             if j >= lowest {
@@ -2969,8 +3075,14 @@ impl LiveScan<'_> {
         let new_post = matches!(action.target, SideLaw::One(generation) if generation.life == Life::Posted && generation.order.age == 0.0)
             || matches!(action.target, SideLaw::Following(_));
         let refusal_seconds = if new_post && self.capital_weight != 0.0 {
-            *self.refusal_tail.get_or_init(|| kernel::InventoryReview::post_refusal_tail_seconds(&self.clock, &self.rows, work))
-                .as_ref().map_err(Clone::clone)?
+            // The receipt law is published thinned: its CDF is within d₀ of
+            // the full one up to its last receipt, so the expected time
+            // past the review is at most d₀ times that receipt time more.
+            *self.refusal_tail.get_or_init(|| {
+                let bound = kernel::InventoryReview::post_refusal_tail_seconds(&self.clock, &self.rows, work)?;
+                let last = self.clock.closed_post_refusals()?.last().map_or(0.0, |point| point.seconds);
+                Ok(bound + self.clock.post_rejected_discretization()? * last)
+            }).as_ref().map_err(Clone::clone)?
         } else {
             0.0
         };
@@ -3874,14 +3986,18 @@ struct Search<'s, 'a> {
     starting_inventories: &'s [i64],
     /// Keep/Wait at each end.
     keep: Vec<Baseline>,
-    /// D, the bound on every computation error of one adjacent value
-    /// difference over the decision's value window
-    /// (`PointValueStrip::step_error`), and d, the largest discretization of
-    /// the answer laws.
+    /// The largest D of an adjacent pair over the decision's value window
+    /// (`PointValueStrip::step_error`), for the decision's record only: the
+    /// gate charges every read at its own pair.
     step_error: f64,
-    discretization: f64,
-    /// ε_a of the published reference, where measured.
-    projection_error: Option<f64>,
+    /// The share error of the command sides Keep/Wait reads its states
+    /// from (`LiveScan::side_discretization`).
+    keep_discretization: f64,
+    /// The nearest unsigned candidate: (Â − ε, Â, ε by part).
+    nearest: Option<(f64, f64, [f64; 2])>,
+    /// Candidates whose greatest advantage is below −ε where ε is an
+    /// empirical estimate (`LiveScan::certified` false).
+    uncertified_negative: usize,
     results: Vec<RowResult>,
     ranked: std::collections::BinaryHeap<RankedCommand>,
     coverage: LiveScanCoverage,
@@ -3904,36 +4020,40 @@ struct Search<'s, 'a> {
 }
 
 impl Search<'_, '_> {
-    /// ε_num of an action difference (#407 B, R3 §7 "四类不确定性", §11):
-    /// the bound on every computation error of Â = Ĵ(a) − Ĵ(a_0) under one
-    /// model, as [value, command, projection]:
+    /// ε_num of an action difference (#407 B, R3 §9 "误差与不确定性分类",
+    /// §11): the bound on the numerical error of Â = Ĵ(a) − Ĵ(a_0) under
+    /// the one declared model, as [value, command]:
     /// - value: the reads of V that do not cancel between the two plans.
-    ///   Both read V(q, t − τ_r) with weight one at every row, so its error
-    ///   cancels; every other read is an adjacent value difference with a
-    ///   weight, bounded at its own pair by D_k (`PointValueStrip::
-    ///   step_error`: the band and chord of the time interpolation, the
-    ///   calendar's truncation and quadrature, the reference solve's forward
-    ///   error and the rounding). `value` is Σ |weight| D_k over the reads
-    ///   left: for an embedded action the reads common to it and the plan
-    ///   without its target are already cancelled (`Gain::error`); otherwise
-    ///   each plan's own reads (`Valued::reads`), nothing assumed to cancel.
-    /// - command: the command answer laws' discretization d moves a command
-    ///   share by at most d, the value by at most 2d × the spread of the
-    ///   row's branches.
-    /// - projection: ε_a of the published reference's representative-market
-    ///   projection, a structural approximation of the model on a whole
-    ///   action total, once for each plan. Where the publisher measured
-    ///   none (`Search::projection_error` None) it is not a proven zero: it
-    ///   has no bound, no advantage is signed against it, and every
-    ///   candidate that could be positive is `numerical_unresolved`.
+    ///   Both read V(q, t − τ_r) with weight one at every row, the same
+    ///   state at the same time, so its error cancels; every other read is
+    ///   an adjacent value difference with a weight, bounded at its own
+    ///   pair by D_k (`PointValueStrip::step_error`: the band and chord of
+    ///   the time interpolation, the calendar's truncation and quadrature,
+    ///   the reference solve's forward error and the rounding; D_k holds at
+    ///   every time of the decision's window, so reads at different times
+    ///   are each charged and never set against one another). `value` is
+    ///   Σ |weight| D_k over the reads left: for an embedded action the
+    ///   reads common to it and the plan without its target, the same
+    ///   lots of the same law at the same times from the same inventory,
+    ///   are already cancelled (`Gain::error`); otherwise each plan's own
+    ///   reads (`Valued::reads`), nothing assumed to cancel.
+    /// - command: a share of a command state read from a thinned answer
+    ///   law is off by at most `discretization` (`LiveScan::
+    ///   side_discretization`), which moves at most that mass between two
+    ///   branches of a row, for each of two shares, and never more than
+    ///   the whole row: min(1, 2d) × the spread of the row's branches.
     /// Not in ε: the support of a local law without a point (the rejection
     /// share, the joint laws of command states and of the two sides' later
     /// fills, the follower's lag) is in the least and greatest advantage
     /// themselves; the statistical error of an identified model only labels
-    /// the ranking (`LiveStatus::ranking_unproven`); obligations and
+    /// the ranking (`LiveStatus::ranking_unproven`); the drift of the
+    /// reference between two publications (ReferenceDrift) decides its
+    /// applicability and renewal, not a live sign; the published V is the
+    /// value of the declared reduced model at its representative market, and
+    /// no bound against a full-state target is claimed here; obligations and
     /// authorizations bound the legal domain before any value is read.
-    fn errors(&self, value: f64, spread: f64) -> [f64; 3] {
-        action_error(value, spread, self.discretization, self.projection_error)
+    fn errors(&self, value: f64, spread: f64, discretization: f64) -> [f64; 2] {
+        action_error(value, spread, discretization)
     }
 
     /// Value one price row over its whole quantity range within the
@@ -3994,6 +4114,7 @@ impl Search<'_, '_> {
                     (infinite(f64::INFINITY), infinite(f64::INFINITY), infinite(f64::NEG_INFINITY), infinite(f64::INFINITY));
                 // ε each quantity must beat, at the worst end (`errors`).
                 let (mut budget, mut increment_budget) = (infinite(0.0), infinite(0.0));
+                let mut parts = vec![[0.0_f64; 2]; count];
                 // The advantage over Keep/Wait and the value the first
                 // command adds to the plan without it, each [least,
                 // greatest] over the support left open, with its ε.
@@ -4016,15 +4137,17 @@ impl Search<'_, '_> {
                 // [J_a(θ) − J_0(θ)], rectangular in the two plans' unknowns;
                 // its slack, at most the baseline's own width max J_0 −
                 // min J_0, is recorded (`Search::relaxed`).
-                let compare = |corner: usize, valued: &Valued, offset: usize| -> Result<([f64; 2], [f64; 2], [f64; 3], [f64; 3])> {
+                let read = self.scan.side_discretization(&action.target)?.max(self.scan.side_discretization(&action.other)?);
+                let read_keep = self.keep_discretization;
+                let compare = |corner: usize, valued: &Valued, offset: usize| -> Result<([f64; 2], [f64; 2], [f64; 2], [f64; 2])> {
                     let [quota, own_quota] = *quotas.get(corner).ok_or("request quota lacks an inventory of the support")?;
                     let keep = self.keep[corner];
                     let against = |baseline: &Baseline| (
                         [valued.values[offset] - baseline.value[1], valued.upper[offset] - baseline.value[0]],
-                        self.errors(valued.reads[offset] + baseline.reads, valued.spread[offset] + baseline.spread),
+                        self.errors(valued.reads[offset] + baseline.reads, valued.spread[offset] + baseline.spread, read.max(read_keep)),
                     );
                     let embedded = valued.gain.as_ref().map(|gain| (
-                        [gain.low[offset], gain.high[offset]], self.errors(gain.error[offset], gain.spread[offset]),
+                        [gain.low[offset], gain.high[offset]], self.errors(gain.error[offset], gain.spread[offset], read),
                     ));
                     // Against Keep/Wait: the plan without the target of a
                     // single embedded Post.
@@ -4049,6 +4172,9 @@ impl Search<'_, '_> {
                         least_all[offset] = least_all[offset].min(advantage[0]);
                         increment[offset] = increment[offset].min(added[0]);
                         high[offset] = high[offset].max(advantage[1]);
+                        if error.iter().sum::<f64>() > budget[offset] || corner == 0 {
+                            parts[offset] = error;
+                        }
                         budget[offset] = budget[offset].max(error.iter().sum());
                         increment_budget[offset] = increment_budget[offset].max(added_error.iter().sum());
                         low[offset] = low[offset].min(advantage[0]);
@@ -4085,6 +4211,14 @@ impl Search<'_, '_> {
                         // Within ε of a possible positive advantage, the
                         // greatest end included: its sign is not known.
                         self.unresolved += 1;
+                        let margin = advantage - budget[offset];
+                        if margin.is_finite() && self.nearest.is_none_or(|(known, ..)| margin > known) {
+                            self.nearest = Some((margin, advantage, parts[offset]));
+                        }
+                    } else if !self.scan.certified {
+                        // Below −ε by an empirical estimate only: no more a
+                        // proven sign than a positive one beyond it.
+                        self.uncertified_negative += 1;
                     }
                 }
                 self.results.push(RowResult {
@@ -4109,11 +4243,49 @@ impl Search<'_, '_> {
     }
 }
 
-/// [value, command, projection] of `Search::errors`: the reads of V the two
-/// plans do not share, 2d × the branch spread, and 2ε_a; an unmeasured ε_a
-/// is unbounded, never zero.
-fn action_error(value: f64, spread: f64, discretization: f64, projection: Option<f64>) -> [f64; 3] {
-    [value, 2.0 * discretization * spread, projection.map_or(f64::INFINITY, |error| 2.0 * error)]
+/// What a finished live search found, for its state labels (`live_status`).
+struct StatusFacts {
+    /// A legal candidate exceeded ε for its advantage and its increment.
+    chosen: bool,
+    /// ε is a certified bound (`LiveScan::certified`).
+    certified: bool,
+    ranking_unproven: bool,
+    search_incomplete: bool,
+    model_unidentified: bool,
+    /// Candidates within ε of a possible positive advantage.
+    unresolved: usize,
+    /// Candidates below −ε where ε is an empirical estimate.
+    uncertified_negative: usize,
+}
+
+/// The six state labels of a live decision (R3 §11), each on its own
+/// condition; a positive advantage can stand beside an unproven ranking and
+/// an incomplete search.
+/// - positive_economic_advantage: a candidate exceeds a certified ε. One
+///   that exceeds an empirical ε is positive by that estimate only.
+/// - numerical_unresolved: some candidate's sign is not known: within ε, or
+///   on either side of an ε that is not certified.
+/// - no_positive_edge: every candidate was covered, valued under an
+///   identified model, and is not positive beyond a certified ε. It is
+///   never reported where a sign rests on an estimate, the search is
+///   incomplete or a law is missing.
+fn live_status(facts: &StatusFacts) -> LiveStatus {
+    let empirical = facts.chosen && !facts.certified;
+    LiveStatus {
+        positive_economic_advantage: facts.chosen && facts.certified,
+        ranking_unproven: facts.ranking_unproven,
+        search_incomplete: facts.search_incomplete,
+        model_unidentified: facts.model_unidentified,
+        numerical_unresolved: facts.unresolved > 0 || empirical || (!facts.certified && facts.uncertified_negative > 0),
+        no_positive_edge: !facts.chosen && facts.certified && !facts.search_incomplete && !facts.model_unidentified
+            && facts.unresolved == 0,
+    }
+}
+
+/// [value, command] of `Search::errors`: the reads of V the two plans do
+/// not share, and min(1, 2d) × the branch spread.
+fn action_error(value: f64, spread: f64, discretization: f64) -> [f64; 2] {
+    [value, (2.0 * discretization).min(1.0) * spread]
 }
 
 /// Â − ε_num > 0 (R3 §11): an advantage orders a command only beyond the
@@ -4436,7 +4608,9 @@ fn score_live_candidates(
     let earliest = (remaining - longest - after_review).max(0.0);
     let strip = values.point_strip(window.clone(), earliest, remaining, work)?;
     reserve_solver_items::<f64>(work, usize::try_from(window.end() - window.start()).map_err(|_| "inventory window overflow")?)?;
-    let steps: Vec<f64> = (*window.start()..*window.end()).map(|low| strip.step_error(low..=low + 1)).collect();
+    let proved: Option<Vec<f64>> = (*window.start()..*window.end()).map(|low| strip.proved_step_error(low..=low + 1)).collect();
+    let certified = proved.is_some();
+    let steps = proved.unwrap_or_else(|| (*window.start()..*window.end()).map(|low| strip.step_error(low..=low + 1)).collect());
     let expected_seconds: f64 = rows.iter().map(|row| row.probability * row.elapsed_seconds).sum();
     // The Core's queue beliefs of the orders, each with the others'
     // displayed lots of its level at the cut.
@@ -4486,6 +4660,7 @@ fn score_live_candidates(
         joints: Default::default(),
         folds: Default::default(),
         steps,
+        certified,
     };
     // A new generation joins the back of its level: the others' displayed
     // lots there are ahead of it.
@@ -4647,19 +4822,11 @@ fn score_live_candidates(
         decision.revaluation = Some(pair);
         return Ok(());
     }
-    // ε_a, the representative-market projection error of the published
-    // reference (`OrderingCheck::largest_projection_error`): an error on a
-    // whole action total, once for the action and once for the baseline,
-    // not per read. None where the publisher measured none.
-    let projection_error = match &control.active_continuation().approximation {
-        super::snapshot::ContinuationApproximation::LocalReview { solve, .. } =>
-            solve.ordering.as_ref().map(|ordering| ordering.largest_projection_error),
-        _ => None,
-    };
     let mut search = Search {
-        scan: &scan, starting_inventories, keep: keep.clone(), projection_error,
+        scan: &scan, starting_inventories, keep: keep.clone(),
         step_error: scan.values.step_error(window.clone()),
-        discretization: scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max)),
+        keep_discretization: scan.side_discretization(&side_of(first))?.max(scan.side_discretization(&side_of(-first))?),
+        nearest: None, uncertified_negative: 0,
         results: Vec::new(), ranked: Default::default(),
         coverage: LiveScanCoverage { quantities_valued: 1, orders_in_flight, ..LiveScanCoverage::default() },
         unresolved: 0, relaxed: (0, 0.0), inventories: inventories.clone(), obligated,
@@ -4953,8 +5120,11 @@ fn score_live_candidates(
     // read where the scan left them; a command the Core refuses is set
     // aside and the next best is tried. Without one the baseline stays
     // (#407 K7): no command is sent for an advantage that is not positive.
-    let Search { results, mut ranked, mut coverage, unresolved, relaxed, step_error, discretization, projection_error, .. } = search;
+    let Search {
+        results, mut ranked, mut coverage, unresolved, relaxed, step_error, nearest, uncertified_negative, ..
+    } = search;
     let command_id = inputs.next_command_id;
+    let signed = ranked.len();
     let mut chosen = None;
     while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
         let advantage = f64::from_bits(advantage);
@@ -5018,10 +5188,11 @@ fn score_live_candidates(
             coverage.cross_class_skipped, coverage.quantities_valued, share * 100.0)));
     }
     if unresolved > 0 {
-        let nearest = scan.steps.iter().copied().fold(f64::INFINITY, f64::min);
+        let smallest = scan.steps.iter().copied().fold(f64::INFINITY, f64::min);
         decision.omissions.push(("numerical_unresolved".into(), format!(
-            "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {nearest:.3e} to {step_error:.3e} over the decision's value window; the command laws' discretization {discretization:.3e}; ε_a {}): order nothing",
-            projection_error.map_or("not measured, so unbounded: no advantage is signed against it".to_string(), |error| format!("{error:.3e}")))));
+            "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {smallest:.3e} to {step_error:.3e} over the decision's value window; and the share error of the thinned answer laws the plans' states read; nearest Â {}): order nothing",
+            nearest.map_or("none".to_string(), |(_, advantage, [value, command])|
+                format!("{advantage:.3e} against ε = value {value:.3e} + command {command:.3e}")))));
     }
     if relaxed.0 > 0 {
         decision.omissions.push(("advantage_relaxation".into(), format!(
@@ -5037,17 +5208,30 @@ fn score_live_candidates(
         search_incomplete || results.iter().enumerate().any(|(at, result)| (0..result.high.len())
             .any(|other| (at, other) != (index, offset) && result.high[other] + result.error[other] >= floor))
     });
-    let status = LiveStatus {
-        positive_economic_advantage: chosen.is_some(),
-        ranking_unproven,
-        search_incomplete,
-        model_unidentified,
-        numerical_unresolved: unresolved > 0,
-        no_positive_edge: chosen.is_none() && !search_incomplete && !model_unidentified && unresolved == 0,
+    // A winner signed against an empirical error estimate is positive by
+    // that estimate, not by a strict certificate (R3 §9, §11): it is
+    // recorded with its Â and ε, is not `positive_economic_advantage`, and
+    // no command is sent on it; its sign stays `numerical_unresolved`. A
+    // candidate below −ε by the same estimate is no proven negative either.
+    let facts = StatusFacts {
+        chosen: chosen.is_some(), certified: scan.certified, ranking_unproven, search_incomplete, model_unidentified,
+        unresolved, uncertified_negative,
     };
+    if let Some((advantage, index, offset, candidate, _)) = chosen.take_if(|_| !scan.certified) {
+        decision.omissions.push(("empirically_positive".into(), format!(
+            "{} leads {signed} candidates with Â {advantage:.3e} beyond ε {:.3e}, an empirical error estimate of the published values with no strict certificate: no command is sent on it",
+            candidate.label, results[index].error[offset])));
+        decision.advantage = None;
+    }
+    if uncertified_negative > 0 {
+        decision.omissions.push(("empirically_negative".into(), format!(
+            "{uncertified_negative} candidates lie below −ε by an empirical error estimate with no strict certificate: not a proven absence of a positive advantage")));
+    }
+    let status = live_status(&facts);
     decision.live_status = Some(status);
     if let Some(bound) = &decision.advantage {
-        eprintln!("live winner: Â {:.3e}, ε {:.3e}, {status:?}", bound.advantage, bound.error);
+        eprintln!("live winner: {} Â {:.3e}, ε {:.3e}, {status:?}",
+            chosen.as_ref().map_or("", |chosen| chosen.3.label.as_str()), bound.advantage, bound.error);
     }
     let omitted = decision.omissions.len();
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -5088,7 +5272,7 @@ fn score_live_candidates(
     let log_due = inputs.now_ns.saturating_sub(LAST_LOG_NS.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000;
     if log_due || chosen.is_some() {
         LAST_LOG_NS.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("live scoring: {} Q {keep_q:.6}, chosen advantage {:?}, {} prices valued, {} bounded, {} uncovered, {} unknown, {} quantities, {} of {} pair quantities, {} in flight, {unresolved} within error, {omitted} omitted, review {review_ms:.2} ms, total {:.2} ms",
+        eprintln!("live scoring: {} Q {keep_q:.6}, chosen advantage {:?}, {} prices valued, {} bounded, {} uncovered, {} unknown, {} quantities, {} of {} pair quantities, {} in flight, {signed} signed, {unresolved} within error, {omitted} omitted, review {review_ms:.2} ms, total {:.2} ms",
             decision.evaluated[0].candidate.label, chosen.as_ref().map(|chosen| chosen.0), coverage.prices_valued,
             coverage.prices_bounded, coverage.prices_uncovered, coverage.prices_unknown, coverage.quantities_valued,
             coverage.pair_quantities_valued, coverage.pair_quantities_domain, coverage.orders_in_flight,
@@ -5153,9 +5337,74 @@ fn score_live_candidates(
 #[cfg(test)]
 mod tests {
     use super::{
-        Baseline, Fold, JointTable, Marginals, RemainderLot, Shifted, action_error, couplings, exceeds_error, reach_ends,
-        relative_cells, relaxed_row_bounds, row_ranges,
+        Baseline, Fold, JointTable, Marginals, RemainderLot, Shifted, StatusFacts, action_error, couplings, exceeds_error,
+        live_status, reach_ends, relative_cells, relaxed_row_bounds, row_ranges,
     };
+    use super::super::fill::conditional_share_error;
+
+    /// R3 §4/K2: a share of the conditional law (F(t) − F(a))/S(a) read
+    /// from an estimate within D of the truth is within min(1, 2D/s_min),
+    /// s_min = Ŝ(a) − D, for every truth the estimate allows; with no
+    /// positive s_min the bound is the whole share.
+    #[test]
+    fn a_conditional_share_stays_within_its_error() {
+        for (answered, d) in [(0.0, 0.01), (0.3, 0.015625), (0.9, 0.015625), (0.98, 0.015625), (0.5, 0.0)] {
+            let bound = conditional_share_error(answered, d);
+            assert!((0.0..=1.0).contains(&bound));
+            if 1.0 - answered - d <= 0.0 {
+                assert_eq!(bound, 1.0);
+                continue;
+            }
+            // Every true (F(a), F(t)) within d of the estimate, monotone.
+            for step in 0..=20 {
+                let later = answered + (1.0 - answered) * step as f64 / 20.0;
+                let estimate = (later - answered) / (1.0 - answered);
+                for before in [-d, 0.0, d] {
+                    for after in [-d, 0.0, d] {
+                        let (true_before, true_later) = (answered + before, later + after);
+                        if !(0.0 <= true_before && true_before <= true_later && true_later <= 1.0) { continue; }
+                        let truth = (true_later - true_before) / (1.0 - true_before);
+                        assert!((truth - estimate).abs() <= bound + 1e-12, "{answered} {d} {later}: {truth} {estimate} {bound}");
+                    }
+                }
+            }
+        }
+        assert_eq!(conditional_share_error(0.99, 0.02), 1.0);
+        assert_eq!(conditional_share_error(0.2, f64::NAN), 1.0);
+    }
+
+    /// R3 §11: the six labels each on its own condition. A winner beyond
+    /// an empirical ε is not a positive economic advantage and orders
+    /// nothing; neither sign of an uncertified ε is reported as no edge; a
+    /// certified winner stands beside an unproven ranking and an incomplete
+    /// search.
+    #[test]
+    fn the_live_labels_follow_the_certificate() {
+        let facts = |chosen: bool, certified: bool| StatusFacts {
+            chosen, certified, ranking_unproven: false, search_incomplete: false, model_unidentified: false,
+            unresolved: 0, uncertified_negative: 0,
+        };
+        let empirical = live_status(&facts(true, false));
+        assert!(!empirical.positive_economic_advantage && empirical.numerical_unresolved && !empirical.no_positive_edge);
+        let certified = live_status(&StatusFacts { ranking_unproven: true, search_incomplete: true, ..facts(true, true) });
+        assert!(certified.positive_economic_advantage && certified.ranking_unproven && certified.search_incomplete);
+        assert!(!certified.numerical_unresolved && !certified.no_positive_edge);
+        let negative = live_status(&StatusFacts { uncertified_negative: 3, ..facts(false, false) });
+        assert!(negative.numerical_unresolved && !negative.no_positive_edge && !negative.positive_economic_advantage);
+        let none = live_status(&facts(false, true));
+        assert!(none.no_positive_edge && !none.numerical_unresolved);
+        assert!(!live_status(&facts(false, false)).no_positive_edge);
+        for blocked in [
+            StatusFacts { unresolved: 1, ..facts(false, true) },
+            StatusFacts { search_incomplete: true, ..facts(false, true) },
+            StatusFacts { model_unidentified: true, ..facts(false, true) },
+        ] {
+            let status = live_status(&blocked);
+            assert!(!status.no_positive_edge && !status.positive_economic_advantage);
+            assert_eq!(status.numerical_unresolved, blocked.unresolved > 0);
+            assert_eq!(status.model_unidentified, blocked.model_unidentified);
+        }
+    }
 
     fn law(fills: &[f64]) -> std::rc::Rc<Vec<RemainderLot>> {
         std::rc::Rc::new(fills.iter().map(|&fill| RemainderLot { fill, ..RemainderLot::default() }).collect())
@@ -5284,8 +5533,7 @@ mod tests {
     /// then `row_ranges` under one θ of the other side's state): B + 0.030
     /// against B + 0.010 is +0.020 at B = 0, 49.68 and 10⁶ alike, signed
     /// with ε = 0.005 and unresolved with ε = 0.025; a cell without the
-    /// target is the baseline itself; an unmeasured projection error signs
-    /// nothing.
+    /// target is the baseline itself.
     #[test]
     fn a_common_level_cancels_in_the_action_difference() {
         let present = Marginals::one([(1.0, None), (0.0, None), (0.0, None)]);
@@ -5308,12 +5556,13 @@ mod tests {
             let [least, greatest, value] = [extremes[0][0], extremes[1][0], extremes[2][0]];
             assert!((least - 0.020).abs() < 1e-9 && least == greatest, "{level}: {least} {greatest}");
             assert_eq!(value, 0.004);
-            let error = |value: f64, projection: Option<f64>| action_error(value, 0.5, 0.0, projection).iter().sum::<f64>();
-            assert!(exceeds_error(least, error(value, Some(0.0005))), "{level}");
-            assert!(!exceeds_error(least, error(value + 0.020, Some(0.0005))), "{level}");
-            assert!(!exceeds_error(least, error(value, None)), "{level}");
+            let error = |value: f64| action_error(value, 0.5, 0.001).iter().sum::<f64>();
+            assert!(exceeds_error(least, error(value)), "{level}");
+            assert!(!exceeds_error(least, error(value + 0.020)), "{level}");
         }
-        assert_eq!(action_error(0.004, 0.5, 0.01, Some(0.0005)), [0.004, 0.01, 0.001]);
+        // 2d × spread, and never more than the whole spread.
+        assert_eq!(action_error(0.004, 0.5, 0.01), [0.004, 0.01]);
+        assert_eq!(action_error(0.0, 0.5, 0.75), [0.0, 0.5]);
         assert!(!exceeds_error(f64::INFINITY, 0.0) && !exceeds_error(1.0, f64::NAN));
     }
 
