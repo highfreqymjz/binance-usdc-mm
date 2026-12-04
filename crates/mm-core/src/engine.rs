@@ -3565,7 +3565,7 @@ impl State {
     }
 
     /// Whether the published queue law has a request its held table does
-    /// not cover and no solve has begun at (`QueueServiceLaw::
+    /// not cover and no solve has completed at (`QueueServiceLaw::
     /// cover_requested`): what `solve_requested_queue_cover` would solve.
     pub fn queue_cover_requested(published: &crate::control::snapshot::LocalContinuation) -> bool {
         matches!(&published.approximation, crate::control::snapshot::ContinuationApproximation::LocalReview { queue_law: Some(law), .. }
@@ -3578,8 +3578,8 @@ impl State {
     /// `kernel::InventoryReview::request_queue_cover`; the solves run on the
     /// thread that owns them). True when a solve ran: false where the
     /// published continuation has no queue law, nothing new was asked for
-    /// (`QueueServiceLaw::cover_requested`: a depth whose solve began, even
-    /// one its budget ended, is not tried again), or the review has ended.
+    /// (`QueueServiceLaw::cover_requested`: a completed partial result
+    /// counts, and a failed solve leaves the request pending), or the review has ended.
     /// The review is this cut's on the installed market law, which must be
     /// the law's (`kernel::InventoryReview::queue_continuation_requested`);
     /// the table is kept with the law in place of the held one.

@@ -6,12 +6,50 @@
 
 Trader 的 `State::decide` 持有非持久化的价格行历史。当前工作价及上一轮领先价优先；不可触达的 Post 尾区间批量计数。已证行按当前数量域、队列、后续单、额度及估值依赖更新上界。无工作单的单腿 Post 在同一日历线性段内可按库存边际振幅放宽时钟界。与可执行下界严格分离时跳过整行，同时保护双腿所需的单侧候选。未证估值仅影响访问顺序。无证漂移或覆盖缺失时仍可能遍历全部可达行或在预算结束时留下未覆盖域。按请求未运行测试或基准，实际剪枝率和 P99 待量。
 
-## 2026-12-04 K7 动作差误差与标签（#678 已合并，#682）
+## 2026-12-04 K7 动作差误差与标签（#678、#682、#689 已合并）
 
 - 已合并（#678）：两侧后续成交联合尾取 Fréchet 可行支持（`JointTable`）；价值读数按每个相邻库存对自己的 D_k 计 Σ|w|D_k，新增一张单时与被比较方案共有的读数相消；新增一张单的候选在同一 θ 下求 Σ J·(B_a − B_0)；按对侧成交分布折叠 V（`Fold`）。
 - #682：ε_num 只含同一声明模型下的数值误差，分两项：价值读数（含每手余单在途窗口所读应答律的稀疏误差）与命令状态份额。参考漂移（`OrderingCheck::largest_projection_error`）不进 ε、不作全局门。在途命令份额按条件律 min(1, 2D/s_min)。新 Post 的拒单回执尾加 d₀×最后回执时间。
 - 证书：`PointValueStrip::proved_step_error` 对窗口内每一对都有值时 ε 取严格界，否则为经验估计；经验为正不标 `positive_economic_advantage`、不发单，经验为负不报 `no_positive_edge`，二者都记 `numerical_unresolved`（omission `empirically_positive` / `empirically_negative`）。main 上证书目前为空，所以普通报价单一律不发。
-- 未完成：决策线程仍同步调 `queue_continuation_covering`（下一 PR 改读持有表并登记需求）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列信念」整次 Unknown（短暂状态，所有候选都含这张单，实盘占比待量）；在途窗口的线性插值、`removal_bound`、续延表自身误差未计入 ε（随内核逐点窗口 PR）；`model_unidentified` 仍含估值失败的价格行，未按原因拆分。
+- 持有表只读（#682 之后的 PR，分支 `claude/k7-held-continuation`）：决策线程读 `queue_continuation_held`，不再调用 `queue_continuation_covering`，不解续延。在簿订单与在途代的位置在入口登记（`request_queue_cover`），候选新单的位置只在该价格行真的被估值时登记；持有表之外的数量不估值，整行都在表外记 `prices_uncovered`，部分在表外记 `prices_support_capped`，都写 omission。自由在簿订单超出持有表时，后台解未做完前返回 Unknown 等待，后台解到预算仍不够才走保护撤单。无持有表（WAL/检查点读回的律）时登记律自身的 `position_limits` 并返回 Unknown。
+- 估值失败带类型：`Unvalued { cause, reason }`，`Cause` 为 Model / Coverage / Numerical / Budget，没有从裸字符串的转换，每个失败点在发生处写明原因。Coverage 记入 `search_incomplete`，Numerical 记入 `numerical_unresolved`，`model_unidentified` 只剩缺律和跨闭类差分。序列化无改动（`prices_unknown` 仍是 Model 与 Numerical 两类行的合计）。
+- 额度续值表：`QuotaTable::solve` 的速率项 E[(A − m)⁺] 改按排序后的后缀和一次二分读出，积分方法与容差不变（数学上相同，浮点求和顺序不同）。本机无单场景 P50/P99 83.1/84.9 → 34.4/35.9 ms，计数不变（4 行、1357 个数量、0 定号、828 误差内）。改后采样占比：V 读数 18%，行内两侧循环 17%，队列逐手律 13%，额度表 11%，两侧联合表 7%，分配 5%。
+- 基准（`docs/handoff/decision_latency`）在首次决策后按 Learner 的入口补解登记的深度；计时段内 `queue continuation:` 求解 0 次。resting / inflight 两个场景在当前 main 的参考下基准线读到跨闭类差分，整个决策 Unknown（0.18 / 0.23 ms，没有估值），不是有效延迟数字。
+- #690 应答律误差：发布表与未稀疏化模型的数值比较使用生存下界 Ŝ−T。模型与证据的统计比较使用 Ŝ−T−R，只影响 `ranking_unproven` 和 `statistical_error`。无发布条件律的在途读数记未识别。在途支付的条件 CDF 界乘各窗口到未答原子的支付总变差。拒单回执尾保留显式未答质量及其等待成本，有限区间的 CDF 校正只用 T。静态核对，未编译或运行测试。
+- 表外路径的可执行检查（基准参数 `thickbook`、`resting deepqueue`，检查不过则进程非零退出）：发布后盘口两档变厚时，首次决策不解表、2 行记未覆盖、2 行记截断、`search_incomplete` 为真、`no_positive_edge` 为假；后台入口解完后下一次决策 0 行未覆盖、4 行全估值。在簿订单的队列信念超出持有表时首次决策 Unknown 等待，后台解完后下一次决策不再等待。等待只由这张单自己所在侧与深度的欠解决定（`QueueServiceLaw::cover_owed`）：欠解结束后解到了就正常估值，没解到就保护撤单，另一张单的等待不拦这次撤单；等待期间基准线 Keep 读不到这张单余单的价值，两侧都没有参照，决策返回 Unknown。
+- 未完成：额度续值表仍是决策线程上每次决策一次的积分（τ 每次不同，不能跨决策复用同一结果；要挪到后台需要按 τ 发布轨迹并改序列化）；无严格证书时不能在保持标签不变的前提下跳过估值（`model_unidentified`、`search_incomplete` 和经验 Â 都来自估值本身）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列律」仍让整个决策 Unknown；在途窗口之间按线性读的插值误差未计入 ε。
+
+## 2026-12-04 收尾存档（main a9d84bf8；未部署，Trader 停机）
+
+维护者要求收尾，各会话已停手。以下是停下时的真实状态。
+
+**main 上已有（合并前均在负责人会话跑过全量回归；改动大的做过独立只读复审，阻塞项已修）**
+- #677、#678、#680、#682–#688、#691–#694：K6 误差按线性拆分（系统残差进远场、层内只计瞬态部分）；内核队列日历改分段对数时间 Chebyshev–Lobatto 配点，节点括号求解删除；SMDP 用逐后继持时矩 (I−P)b=r−Mg 与 M-矩阵超解认证；SMDP 与日历同口径计入 Post 应答延迟；条件时间律随 QueueServiceLaw 发布；应答律离散化拆 thinning / resolution；后退结束时间矩 S_R；报价闭类 Dobrushin 支删除；K7 双侧 Fréchet/Monge、同 θ、带符号动作差误差、去掉 ε_a 门、在途命令条件律、经验/严格分开；后台队列覆盖求解在 serving 轮跑、新律继承登记深度。
+- 版本：STATE 179、SNAPSHOT 72、MODEL 39、CANDIDATE 26。
+
+**协作者直接合入、负责人未复审**
+- #689（决策线程只读持有表）连同提交 7424a641（Publish completed K7 queue coverage atomically，改 kernel.rs / select.rs / engine.rs）：负责人对合并后的 84523071 跑过全量回归（通过）；#689 自身此前的独立复审意见由 k7 修过，7424a641 未复审。
+- #690（ε 只记 thinning，resolution 只进排名标签）连同提交 2c9ec030：未复审。
+
+**草稿 PR（未完成，勿合并）**
+- #696 内核整栈：未截断表改读极限表、截断误差三处收紧、应答律保矩抽稀、Post 触达收紧。可编译；未跑回归、未复审；基于 7f5d4786，需合上 main 解冲突。作者复测 t1h / t7d：inconsistent_laws 0。
+- #697 单位结算响应直接解 Φ=KΦ：独立复审数学无阻塞项；测试 `a_unit_response_stays_in_its_band_and_a_line_does_not` 曾因步数爆炸耗尽 2^30 预算，最后的修复提交未验证。
+- #698 分布读读取侧与设计说明（DISTRIBUTION_READ_DESIGN、SETTLEMENT_SUPERPOSITION、RELATIVE_ERROR、MARKET_CORRECTION_DESIGN）：未接入内核。
+- 其它远端分支：`claude/k6-strict-remainder`（严格余项推导与小模型，四块证书全过）、`claude/k6-certificate-prototype`（生产切面原型：证书值为经验估计的 0.83–0.89 倍，表 A 两侧约 18 s）、`claude/k6-kernel-windows-on-law`（逐点在途窗口）、`claude/k6-answer-truncation`（未展开重发余量拆到数值一侧，WIP 未编译）。
+
+**B 组（合成切面）停下时的数字，决策均为 Baseline（不下单）**
+- t7d paired（21 笔结算）：读窗值误差 1.39——起点用无收缩的平凡界，每过一笔结算加 0.0586；远场相邻差 Σ|ΔD|ρ̄ 3.8e-3（撤单三项在夹具里全是 thinning；去掉后的诊断值 1.6e-5）；结算带 0.19（要求约 2.5e-5）。
+- t1h：值误差 3.05，最大相邻差误差 6.11；主导是内核截断律的 Post 触达项（#696 收紧后 mass 0.88–1.0 → 0.11–0.27，未在合并栈上重量）。
+- 决策 P50 约 72–87 ms（目标 5 ms）。
+
+**部署前仍缺（按影响排序）**
+1. 边界层误差：结算层每层约 0.01–0.09、21 层相加，远超目标；已试的各项（压局部残差、分布读、线性叠加）都不足以单独到位，尚无确定能走通的路。若在现行口径下到不了，需要维护者对口径作决定。
+2. 严格证书：所有发布 `proved=false`。表级证书方法已验证，生产实现未开始；周期级还需：行质量与时间矩的界、未截断表改读极限表（#696）、截断周期记账项的单调性证明、终端飞行两处近似的证明、逐点窗口的证书。清单见 `claude/k6-strict-remainder` 的 STRICT_PATH_INVENTORY.md。
+3. R3 §9 市场状态修正未实现：参考永久沿用切面时刻的 Hawkes 激发。设计稿 MARKET_CORRECTION_DESIGN.md（#698）。
+4. 已知模型约化、目前无任何项在计：新 Post 的队列位置按决策切面的显示量取，应答前同价位新到达的挂单不在模型里（闭式核对：加 20/s 到达后全变差 4.7e-2 超过收紧后的界 2.9e-2）。待 Learner 记录「决策时显示量 vs 应答时前方手数」后给界。
+5. 在途窗口表 K_τ 仍是行均值近似，与逐点口径在 300 ms 处差 5.8e-2，无误差界（逐点版本在分支上）。
+6. 决策延迟未达标；#409 跨 cut 依赖增量未做；两侧都有单时 Cancel/Amend 因基准的 Fréchet 宽度证不出正优势（需内核发布两侧联合律）。
+7. #408 十场景基线、§17 逐行核对、部署前报告均未做。
 
 ## 2026-12-03 晚 K6 时间方向数值法修订（本地负责人接手后，main 079bbaef）
 
