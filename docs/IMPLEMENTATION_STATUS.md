@@ -2,12 +2,17 @@
 
 唯一设计及数学/经营验收见 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。任务边界见 #406–411，#485 协调集成并汇总证据。此页记录进度与阻塞。
 
-## 2026-12-04 K7 动作差误差与标签（#678 已合并，#682）
+## 2026-12-04 K7 动作差误差与标签（#678、#682 已合并；持有表只读 PR 在审）
 
 - 已合并（#678）：两侧后续成交联合尾取 Fréchet 可行支持（`JointTable`）；价值读数按每个相邻库存对自己的 D_k 计 Σ|w|D_k，新增一张单时与被比较方案共有的读数相消；新增一张单的候选在同一 θ 下求 Σ J·(B_a − B_0)；按对侧成交分布折叠 V（`Fold`）。
 - #682：ε_num 只含同一声明模型下的数值误差，分两项：价值读数（含每手余单在途窗口所读应答律的稀疏误差）与命令状态份额。参考漂移（`OrderingCheck::largest_projection_error`）不进 ε、不作全局门。在途命令份额按条件律 min(1, 2D/s_min)。新 Post 的拒单回执尾加 d₀×最后回执时间。
 - 证书：`PointValueStrip::proved_step_error` 对窗口内每一对都有值时 ε 取严格界，否则为经验估计；经验为正不标 `positive_economic_advantage`、不发单，经验为负不报 `no_positive_edge`，二者都记 `numerical_unresolved`（omission `empirically_positive` / `empirically_negative`）。main 上证书目前为空，所以普通报价单一律不发。
-- 未完成：决策线程仍同步调 `queue_continuation_covering`（下一 PR 改读持有表并登记需求）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列信念」整次 Unknown（短暂状态，所有候选都含这张单，实盘占比待量）；在途窗口的线性插值、`removal_bound`、续延表自身误差未计入 ε（随内核逐点窗口 PR）；`model_unidentified` 仍含估值失败的价格行，未按原因拆分。
+- 持有表只读（#682 之后的 PR，分支 `claude/k7-held-continuation`）：决策线程读 `queue_continuation_held`，不再调用 `queue_continuation_covering`，不解续延。在簿订单与在途代的位置在入口登记（`request_queue_cover`），候选新单的位置只在该价格行真的被估值时登记；持有表之外的数量不估值，整行都在表外记 `prices_uncovered`，部分在表外记 `prices_support_capped`，都写 omission。自由在簿订单超出持有表时，后台解未做完前返回 Unknown 等待，后台解到预算仍不够才走保护撤单。无持有表（WAL/检查点读回的律）时登记律自身的 `position_limits` 并返回 Unknown。
+- 估值失败带类型：`Unvalued { cause, reason }`，`Cause` 为 Model / Coverage / Numerical / Budget，没有从裸字符串的转换，每个失败点在发生处写明原因。Coverage 记入 `search_incomplete`，Numerical 记入 `numerical_unresolved`，`model_unidentified` 只剩缺律和跨闭类差分。序列化无改动（`prices_unknown` 仍是 Model 与 Numerical 两类行的合计）。
+- 额度续值表：`QuotaTable::solve` 的速率项 E[(A − m)⁺] 改按排序后的后缀和一次二分读出，积分方法与容差不变（数学上相同，浮点求和顺序不同）。本机无单场景 P50/P99 83.1/84.9 → 34.4/35.9 ms，计数不变（4 行、1357 个数量、0 定号、828 误差内）。改后采样占比：V 读数 18%，行内两侧循环 17%，队列逐手律 13%，额度表 11%，两侧联合表 7%，分配 5%。
+- 基准（`docs/handoff/decision_latency`）在首次决策后按 Learner 的入口补解登记的深度；计时段内 `queue continuation:` 求解 0 次。resting / inflight 两个场景在当前 main 的参考下基准线读到跨闭类差分，整个决策 Unknown（0.18 / 0.23 ms，没有估值），不是有效延迟数字。
+- 表外路径的可执行检查（基准参数 `thickbook`、`resting deepqueue`，检查不过则进程非零退出）：发布后盘口两档变厚时，首次决策不解表、2 行记未覆盖、2 行记截断、`search_incomplete` 为真、`no_positive_edge` 为假；后台入口解完后下一次决策 0 行未覆盖、4 行全估值。在簿订单的队列信念超出持有表时首次决策 Unknown 等待，后台解完后下一次决策不再等待。等待只由这张单自己所在侧与深度的欠解决定（`QueueServiceLaw::cover_owed`）：欠解结束后解到了就正常估值，没解到就保护撤单，另一张单的等待不拦这次撤单；等待期间基准线 Keep 读不到这张单余单的价值，两侧都没有参照，决策返回 Unknown。
+- 未完成：额度续值表仍是决策线程上每次决策一次的积分（τ 每次不同，不能跨决策复用同一结果；要挪到后台需要按 τ 发布轨迹并改序列化）；无严格证书时不能在保持标签不变的前提下跳过估值（`model_unidentified`、`search_incomplete` 和经验 Â 都来自估值本身）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列律」仍让整个决策 Unknown；在途窗口之间按线性读的插值误差未计入 ε；kernel.rs 里 `queue_continuation`、`queue_continuation_covering` 已无调用者，由内核会话删除。
 
 ## 2026-12-03 晚 K6 时间方向数值法修订（本地负责人接手后，main 079bbaef）
 

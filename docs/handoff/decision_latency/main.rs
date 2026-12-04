@@ -16,7 +16,7 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=2]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=2] [deep] [thickbook] [deepqueue]
 //!
 //! `deep` (with `resting`): the ask rests 15 levels behind its touch, past
 //! the queue law's table, to check the background cover end to end: the
@@ -39,6 +39,14 @@
 //! lasts the Trader's 300 s check
 //! interval plus admission and timeout. Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
+//!
+//! `thickbook`: after the publication the two best levels of each side
+//! thicken (3000 and 2100 lots) past the queue positions the published
+//! continuation holds; `deepqueue` (with `resting`): the bid's queue belief
+//! reaches 3000 lots ahead, past them too. Both check the decision's
+//! behaviour past the held table and fail the run when it differs: the
+//! first decision solves nothing and says what it left out, the Learner's
+//! stage solves what it named, and the next decision reads it.
 //!
 //! Run it only under a wall-clock alarm and an RSS watchdog: the reference
 //! solve runs production code whose failure modes include unbounded loops.
@@ -580,6 +588,11 @@ fn run() -> Result<()> {
     // side in 1–20 levels, a new book each record) instead of this cut's.
     let resting = words.iter().any(|word| word == "resting" || word == "inflight");
     let inflight = words.iter().any(|word| word == "inflight");
+    let thickbook = words.iter().any(|word| word == "thickbook");
+    let deepqueue = words.iter().any(|word| word == "deepqueue");
+    if deepqueue && !resting {
+        return Err("deepqueue needs resting".into());
+    }
     let deep = resting && words.iter().any(|word| word == "deep");
     let thin = words.iter().any(|word| word == "thin");
     // T, the authorized operating end: 7 days after the start of the
@@ -796,7 +809,7 @@ fn run() -> Result<()> {
             state.orders.insert(id, managed);
             let level = state.book.bids.get(&(price_ticks * units.tick)).or(state.book.asks.get(&(price_ticks * units.tick)))
                 .copied().ok_or("resting order outside the book")?;
-            let level_lots = level / units.lot - 60;
+            let level_lots = if deepqueue && side > 0 { 3_000 } else { level / units.lot - 60 };
             beliefs.insert(mm_core::joint::control::OrderKey { id, generation: 1 }, mm_core::control::execution::OrderBelief {
                 order_id: id, generation: 1, side, price_ticks, remaining_lots: 60,
                 queue_ahead_lots: Some(mm_core::control::interval::Interval { lower: 0.4 * level_lots as f64, upper: level_lots as f64 }),
@@ -891,6 +904,24 @@ fn run() -> Result<()> {
     let snapshot = std::sync::Arc::clone(encoded.value());
     drop(encoded);
     let snapshot = std::sync::Arc::unwrap_or_clone(snapshot);
+    // `thickbook`: the book of the decisions, thicker at the two best levels
+    // of each side than the one the continuation was published on.
+    let state = if thickbook {
+        let mut thick = state.clone();
+        // A depth update of the same book: the two best levels of each side.
+        let thicker = |price: i64| vec![
+            mm_core::facts::Level { price, quantity: 3_000 },
+            mm_core::facts::Level { price: price + if price > mark_ticks { 1 } else { -1 }, quantity: 2_100 },
+        ];
+        let delta = mm_core::facts::Delta {
+            epoch: thick.book.epoch, parent_sequence: thick.book.sequence, sequence: thick.book.sequence + 1,
+            receive_ns: now_ns - 500_000, bids: thicker(mark_ticks), asks: thicker(mark_ticks + 1),
+        };
+        thick.book.delta(&delta)?;
+        thick
+    } else {
+        state
+    };
     let published = std::sync::Arc::clone(&snapshot.continuation);
     let state = verified(&state, Some(snapshot))?;
     if deep {
@@ -906,8 +937,16 @@ fn run() -> Result<()> {
         let first = state.decide(now_ns, resource_pressure::check_solver_memory);
         let requested = law.requested_positions();
         let pending = mm_core::engine::State::queue_cover_requested(&published);
-        eprintln!("deep: covered {covered_before:?}, the decision {} and registered {requested:?} (pending {pending})",
-            if first.is_ok() { "decided" } else { "was Unknown" });
+        // `decide` returns a record also for a decision that is Unknown:
+        // the choice says which. The free ask's own queue lies past the
+        // held table and its solve is owed, so the decision waits (Unknown,
+        // no command) and values nothing in place of the missing positions.
+        let first = first?;
+        let choice = format!("{:?}", first.decision.choice);
+        eprintln!("deep: covered {covered_before:?}, the decision chose {choice} and registered {requested:?} (pending {pending})");
+        if !choice.contains("past the held queue continuation") || first.decision.live_scan.is_some() {
+            return Err(format!("deep: the decision did not wait for the order past the held table: {choice}"));
+        }
         if !pending || requested.iter().zip(covered_before.unwrap_or([0, 0])).all(|(asked, covered)| *asked <= covered) {
             return Err("deep: the decision registered no position past the held table".into());
         }
@@ -935,6 +974,68 @@ fn run() -> Result<()> {
         *reasons.entry(reason.clone()).or_default() += 1;
     }
     eprintln!("choice {:?}; omissions by reason: {reasons:?}; peak RSS {:.1} MiB", first.decision.choice, peak_rss_mib());
+    // The Learner's stage between two cuts (`learner.rs`): the decision
+    // reads the held queue continuation and solves nothing; the positions
+    // it named are solved here, off the decision, and the next cut reads
+    // them. The timed decisions below follow it, as in production.
+    let control = state.control.clone().ok_or("no control snapshot")?;
+    let past_held = "past the held queue continuation";
+    if thickbook || deepqueue {
+        // Past the held table the first decision solved nothing (what it
+        // named is still owed) and reported what it left out.
+        if !mm_core::engine::State::queue_cover_requested(&control.continuation) {
+            return Err("check failed: the first decision left no queue cover owed (it solved it, or named none)".into());
+        }
+        let choice = format!("{:?}", first.decision.choice);
+        if deepqueue {
+            if !choice.contains(past_held) {
+                return Err(format!("check failed: the order past the held table did not leave the decision waiting: {choice}"));
+            }
+        } else {
+            let scan = first.decision.live_scan.ok_or("check failed: no live scan")?;
+            let status = first.decision.live_status.ok_or("check failed: no live status")?;
+            eprintln!("past the held table: {} prices uncovered, {} capped, labels {status:?}", scan.prices_uncovered, scan.prices_support_capped);
+            if scan.prices_uncovered == 0 || scan.prices_support_capped == 0 || !status.search_incomplete || status.no_positive_edge
+                || status.model_unidentified && scan.prices_unknown == 0 && scan.cross_class_skipped == 0
+            {
+                return Err("check failed: rows past the held table are not reported as uncovered and capped under search_incomplete".into());
+            }
+        }
+    }
+    if mm_core::engine::State::queue_cover_requested(&control.continuation) {
+        let solving = std::time::Instant::now();
+        let solved = state.solve_requested_queue_cover(
+            now_ns, state.model.as_deref().ok_or("no model")?, &control.continuation, solving, resource_pressure::check_solver_memory,
+        )?;
+        eprintln!("queue cover requested by the first decision: solved {solved} off the decision in {:.1} ms, peak RSS {:.1} MiB",
+            solving.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
+        let second = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+        let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
+        for (_, reason) in &second.decision.omissions {
+            *reasons.entry(reason.clone()).or_default() += 1;
+        }
+        eprintln!("after the cover solve: choice {:?}; omissions by reason: {reasons:?}", second.decision.choice);
+        if thickbook || deepqueue {
+            // The next decision reads what the solve left with the law.
+            if !solved || mm_core::engine::State::queue_cover_requested(&control.continuation) {
+                return Err("check failed: the requested queue cover was not solved off the decision".into());
+            }
+            if format!("{:?}", second.decision.choice).contains(past_held) {
+                return Err("check failed: the decision after the cover solve still waits for it".into());
+            }
+            if thickbook {
+                let scan = second.decision.live_scan.ok_or("check failed: no live scan after the cover solve")?;
+                eprintln!("after the cover solve: {} prices uncovered, {} capped, {} valued", scan.prices_uncovered, scan.prices_support_capped, scan.prices_valued);
+                let before = first.decision.live_scan.ok_or("check failed: no live scan")?;
+                if scan.prices_uncovered != 0 || scan.prices_valued <= before.prices_valued {
+                    return Err("check failed: the decision after the cover solve does not value the rows it had left out".into());
+                }
+            }
+        }
+    }
+    // Every line `queue continuation:` after this one is a solve on the
+    // decision's own thread: there must be none.
+    eprintln!("timed decisions begin; queue cover still requested: {}", mm_core::engine::State::queue_cover_requested(&control.continuation));
     let mut samples = Vec::with_capacity(decisions);
     for _ in 0..decisions {
         let started = std::time::Instant::now();
