@@ -1664,6 +1664,11 @@ pub(crate) fn calendar_values(
     let mut last_whole = false;
     // The step's last halving and the residual it was halved at (`pays`).
     let mut halved: Option<f64> = None;
+    // A step taken because halving no longer paid: the next one crosses
+    // what stopped it (a jump or kink a shorter step does not resolve) at
+    // its own length, its residual in its error, rather than halving again
+    // towards it and approaching it without end.
+    let mut crossing = false;
     // A band's recursion stops where its band is narrow enough, not known
     // ahead: its span is estimated as W·2^k (W one read window), the least
     // such at or above the time elapsed plus one window, only growing
@@ -2002,7 +2007,7 @@ pub(crate) fn calendar_values(
                 step = 0.5 * taken;
                 ceiling = ceiling.min(step);
                 retry = true;
-            } else if certified && ratio > 1.0 && can_halve && pays {
+            } else if certified && ratio > 1.0 && can_halve && pays && !crossing {
                 halved = Some(moving);
                 step = 0.5 * taken;
                 retry = true;
@@ -2014,6 +2019,10 @@ pub(crate) fn calendar_values(
                     return Err(format!("Unknown: calendar values are not finite at {time:.3} s left (step {taken:.3e} s): nothing is published").into());
                 }
                 steps = trial;
+                // Taken above its target because halving stopped paying: the
+                // next step crosses on; any step taken within its target
+                // ends the crossing.
+                crossing = ratio > 1.0 && halved.is_some() && !crossing;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
                     step = (2.0 * step).min(0.5 * window.seconds);
