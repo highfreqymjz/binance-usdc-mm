@@ -3239,6 +3239,11 @@ impl State {
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
             review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
+        // The model cycle's tail from the order's entry: the whole cycles'
+        // read window (`calendar::CycleWindow`).
+        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
+            review.borrow_mut().model_cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
+        };
         // Near a boundary the calendar the values need is solved once on its
         // first nodes (the doubling grid, or the source's), with no
         // refinement: its cells and truncation are published in the values'
@@ -3282,7 +3287,8 @@ impl State {
             Ok(())
         };
         let value_windows = crate::control::inventory::ValueWindows {
-            resolution, running: std::cell::RefCell::new(&mut running_bound), calendar: std::cell::RefCell::new(&mut request_calendar),
+            resolution, running: std::cell::RefCell::new(&mut running_bound), cycle_tail: std::cell::RefCell::new(&mut cycle_tail),
+            calendar: std::cell::RefCell::new(&mut request_calendar),
             calendar_ready: std::cell::Cell::new(false), calendar_failed: std::cell::Cell::new(false),
         };
         let mut legal_quotes = Vec::with_capacity(64);

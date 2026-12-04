@@ -156,8 +156,24 @@ impl Contraction {
         if !(elapsed > 0.0) || self.powers.is_empty() {
             return Ok(best);
         }
+        // The times the tail is read at: u/k for each computed k, and below
+        // the shortest of them its halves while the tail there is still
+        // below one (the steps' lengths below u/k for the largest k: without
+        // them every copy of Ȳ is at least that long and the largest k's sum
+        // always reaches u).
         let mut times: Vec<f64> = self.powers.iter().rev().map(|&(k, _)| elapsed / k as f64).collect();
         times.dedup();
+        for _ in 0..f64::MANTISSA_DIGITS {
+            let finer = 0.5 * times[0];
+            if !(finer > 0.0 && finer < times[0]) {
+                break;
+            }
+            let below_one = self.tails(&[finer], running, work)?[0] < 1.0;
+            times.insert(0, finer);
+            if !below_one {
+                break;
+            }
+        }
         let tails = self.tails(&times, running, work)?;
         // The steps' lengths, each dominated given the past by the tail
         // `running` from any state, are dominated in sum by k independent
