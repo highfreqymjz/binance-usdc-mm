@@ -2148,6 +2148,9 @@ pub(super) struct CalendarTables {
     /// or because A + E^I + E^R leaves [0, 1] at a node by more than their
     /// bounds. Their error is the table's whole size.
     pub unresolved: usize,
+    /// The tables of a lot in flight (`SideClasses::in_flight`), solved to
+    /// the grid's end alone: they hold no limit, no F and no part by row.
+    in_flight: bool,
     /// In flight: the tables ended where A and |C|⁺ fell below binary64 at
     /// every node, and are zero at every later position.
     pub settled: bool,
@@ -2185,6 +2188,9 @@ impl CalendarTables {
 
     /// The kinds of the whole Keep law (v = ∞) at position x ≥ 1.
     pub(super) fn limit(&self, x: i64) -> Result<[f64; CAL_KINDS]> {
+        if self.in_flight {
+            return Err("the in-flight tables hold no limit".into());
+        }
         if x <= 0 {
             return Ok([0.0; CAL_KINDS]);
         }
@@ -2215,6 +2221,9 @@ impl CalendarTables {
     /// sum to `whole`. It stands for the row's probability times
     /// `QueueContinuation::row_step` (which takes the row at its mean time).
     pub(super) fn whole_by_row(&self, row: usize, x: i64) -> Result<ContinuationLot> {
+        if self.in_flight {
+            return Err("the in-flight tables hold no limit".into());
+        }
         if x <= 0 {
             return Ok(ContinuationLot::default());
         }
@@ -2234,6 +2243,9 @@ impl CalendarTables {
     /// carried through the positions as the tables' own errors are. A
     /// reader of the uncut tables counts it in its error. At most one.
     pub(super) fn row_mean_bound(&self, x: i64) -> Result<f64> {
+        if self.in_flight {
+            return Err("the in-flight tables hold no limit".into());
+        }
         if x <= 0 {
             return Ok(0.0);
         }
@@ -2485,6 +2497,12 @@ fn calendar_collocation(
     let mut edges = vec![0.0_f64];
     let mut edge = time.scale;
     loop {
+        // In flight no time past the grid's end is read: no limit is
+        // solved, and a node at v reads the step's law before v alone.
+        if in_flight && edge >= last && last < time.horizon {
+            edges.push(last);
+            break;
+        }
         if !(edge < time.horizon) {
             edges.push(time.horizon);
             break;
@@ -2507,7 +2525,7 @@ fn calendar_collocation(
     let end = *edges.last().ok_or("calendar collocation lost its panels")?;
     let whole = end >= time.horizon;
     // Past the panels' end nothing is read: that mass, atoms included.
-    let beyond = if whole { 0.0 } else { (time.survival)(end).max(0.0) };
+    let beyond = if whole || in_flight { 0.0 } else { (time.survival)(end).max(0.0) };
     let panels = edges.len() - 1;
     // The 15 Kronrod points on [−1, 1], increasing; the odd ones are the
     // 7 Gauss points.
@@ -3233,7 +3251,11 @@ fn calendar_collocation(
         // tails. A probability is at most 1, D at most the time, a price
         // change at most the whole law's |C|⁺ + |C^R|⁺.
         let share = beyond + integrals_left_out + mixture_tail;
-        mark_scale = mark_scale.max(whole_law[CAL_ABS_MARK].abs() + whole_law[CAL_ABS_RECEDE_MARK].abs());
+        // In flight |C|⁺ does not fall in the time: its value at the last
+        // node is the table's size.
+        mark_scale = mark_scale.max(if in_flight { solved[nodes * CAL_KINDS + CAL_ABS_MARK].abs() } else {
+            whole_law[CAL_ABS_MARK].abs() + whole_law[CAL_ABS_RECEDE_MARK].abs()
+        });
         let size = |kind: usize, time: f64| match kind {
             CAL_FILL | CAL_IMPROVE | CAL_RECEDE => 1.0,
             CAL_REST => time,
@@ -3359,6 +3381,12 @@ fn calendar_collocation(
         if !(fill_time.is_finite() && fill_error.is_finite()) {
             return Err("Unknown: the calendar tables are not finite".into());
         }
+        // In flight the sums above end at the grid's end and give no limit:
+        // none is held.
+        if in_flight {
+            solved[limit * CAL_KINDS..(limit + 1) * CAL_KINDS].fill(0.0);
+            error[1] = [0.0; CAL_KINDS];
+        }
         // Held for the later positions' reads and for the readers.
         for node in 1..=limit {
             history[here + node * per_node..here + node * per_node + CAL_KINDS].copy_from_slice(&solved[node * CAL_KINDS..(node + 1) * CAL_KINDS]);
@@ -3398,7 +3426,7 @@ fn calendar_collocation(
     proved_errors.truncate(reached * 2 * CAL_KINDS);
     Ok(CalendarTables {
         grid: grid.clone(), seconds, positions: reached, values, errors, proved_errors,
-        defect: worst_defect, quadrature: worst_quadrature, left_out: worst_left_out, unresolved, settled, keep_tails: Vec::new(),
+        defect: worst_defect, quadrature: worst_quadrature, left_out: worst_left_out, unresolved, in_flight, settled, keep_tails: Vec::new(),
         fill_seconds, mean_time, by_row, rows: rows.len(),
     })
 }
@@ -3704,10 +3732,11 @@ fn queue_continuation(
         // K^C and |K^C|⁺ as functions of the time, under the step's own
         // time law with the removal taken at every point of it
         // (`calendar_collocation` in flight), read at the windows. The
-        // order doubles from 8 while the error estimate at least halves
-        // and the next solve fits what the last one took of the time and
-        // the work, four times over; the solve of the least estimate
-        // stands.
+        // order doubles from 8 while the error estimate at least halves,
+        // the defect between the nodes is above the time quadrature's own
+        // error, and the next solve fits what the last one took of the
+        // time and the work, four times over; the solve of the least
+        // estimate stands.
         let window_tables = if nodes == 0 { None } else {
             let time = time.ok_or("Unknown: the queue continuation's in-flight windows have no time law of the step")?;
             let limit = removal.position_limits[usize::from(side > 0)].max(1);
@@ -3729,12 +3758,15 @@ fn queue_continuation(
                 let reached = estimate(&tables)?;
                 let (took, spent) = (began.elapsed(), budget.saturating_sub(work.remaining()));
                 let improved = best.as_ref().is_none_or(|(_, held)| reached <= held / 2.0);
+                // Between the nodes the tables are already as good as the
+                // time quadrature under them: a higher order cannot help.
+                let limited = tables.unresolved == 0 && tables.defect <= tables.quadrature.max(tables.left_out);
                 if best.as_ref().is_none_or(|(held, error)| reached < *error || (reached == *error && tables.positions > held.positions)) {
                     best = Some((tables, reached));
                 }
                 let fits = work.remaining() / 4 >= spent
                     && side_end.is_none_or(|end| end.saturating_duration_since(std::time::Instant::now()) >= 4 * took);
-                if !improved || !fits || reached == 0.0 {
+                if !improved || !fits || limited || reached == 0.0 {
                     break;
                 }
                 order *= 2;
