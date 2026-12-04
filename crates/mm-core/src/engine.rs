@@ -2889,7 +2889,7 @@ impl State {
         // estimated on the source law's nodes (the one cell without one).
         let horizon = continuation.maximum_remaining_seconds;
         let first_nodes: Vec<f64> = source.and_then(|source| match &source.approximation {
-            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(law.calendar.seconds().to_vec()),
+            ContinuationApproximation::LocalReview { calendar, .. } => Some(calendar.seconds().to_vec()),
             _ => None,
         }).filter(|nodes| !nodes.is_empty()).unwrap_or_else(|| vec![horizon]);
         let lot = self.config.contract.units().lot;
@@ -2945,14 +2945,19 @@ impl State {
         // The stages after the queue continuation are estimated on its first
         // nodes here and again on the nodes its law chose (below); the
         // refinement is not known before it runs.
-        // The queue stage: the tables to the displayed depth, then the
-        // calendar's to the positions the reference reads (here at most the
-        // displayed depth; again below on the posts kept).
-        let queue_stage_work = |months: usize, need: [i64; 2]| model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
-            .and_then(|removal| Some(review.queue_continuation_work(in_flight_seconds, 0, position_limits, removal, own_lots, level_lots)?
-                + review.queue_continuation_work(in_flight_seconds, months, need, removal, own_lots, level_lots)?))
+        // The queue stage: the tables to the displayed depth, without a
+        // calendar. The queue calendar's own stage (solved near a boundary,
+        // `inventory::ValueWindows::calendar`): the tables to the positions
+        // the reference reads at the source calendar's nodes (here at most
+        // the displayed depth; again below on the posts kept), the kernel's
+        // own estimate of the solve its order starts from.
+        let queue_work = model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
+            .and_then(|removal| review.queue_continuation_work(in_flight_seconds, 0, position_limits, removal, own_lots, level_lots))
             .unwrap_or(0.0);
-        let queue_work = queue_stage_work(first_nodes.len(), position_limits);
+        let calendar_stage_work = |need: [i64; 2]| model.execution.queue_removal.as_ref().filter(|_| own_lots >= 1)
+            .and_then(|removal| review.queue_continuation_work(in_flight_seconds, first_nodes.len(), need, removal, own_lots, level_lots))
+            .unwrap_or(0.0);
+        let calendar_solve = calendar_stage_work(position_limits);
         let segments = (settlement.funding.len() + 1) as f64;
         // A reference cycle per post (`InventoryReview::reference_cycle_work`),
         // at the largest order behind the displayed depth, and each calendar
@@ -2994,6 +2999,7 @@ impl State {
         if warm.is_some() {
             stages.extend([
                 ("evaluation", 2.0 * states * (rows + fills)),
+                ("evaluation queue calendar", calendar_solve),
                 ("evaluation calendar values", calendar),
                 ("evaluation calendar values of the reverted policy", calendar),
                 ("evaluation opportunity law", opportunity_work),
@@ -3004,6 +3010,7 @@ impl State {
                 ("quote scan", posts * (rows + fills + cycle_work)),
                 ("policy improvement", 2.0 * states * posts * (posts.max(1.0).log2() + 1.0 + fills)),
                 ("materialization", 2.0 * states * (rows + fills + cycle_work)),
+                ("queue calendar", calendar_solve),
                 ("calendar values", calendar),
                 ("calendar values of the reverted policy", calendar),
                 ("opportunity law", opportunity_work),
@@ -3142,7 +3149,11 @@ impl State {
         // the running mass that moves a value by one tick on one lot across
         // the terminal disposal's range.
         let first_target = if terminal_range.is_finite() && terminal_range > resolution { resolution / terminal_range } else { 1.0 };
-        plan.reestimate("queue continuation", queue_stage_work(first_nodes.len(), need))?;
+        for stage in ["queue calendar", "evaluation queue calendar"] {
+            if plan.plans(stage) {
+                plan.reestimate(stage, calendar_stage_work(need))?;
+            }
+        }
         // One public review of this cut: every Wait law and every cycle, first
         // without a calendar. The calendar is solved only when a published
         // policy's values are near a boundary (`inventory::ValueWindows`):
@@ -3213,19 +3224,13 @@ impl State {
         // budget (R3 §7, §11), so an advantage within them orders nothing.
         let refine: Option<f64> = None;
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
-            // The raising of the order is bounded by the solve's own time
-            // and work, not by this stage's share of them: the kernel's
-            // first solve runs whatever it takes (the values near a
-            // boundary need a calendar), every later one only if the last
-            // measured solve, scaled to it, fits the work and the time the
-            // whole solve has left (`SolverWork::time_left`); it then keeps
-            // its last finished calendar and reports the estimate reached.
-            // The stage's share is not passed: at a renewal the plan gives
-            // this stage what it took before any calendar was solved in it
-            // (some 30 ms), which would leave every renewal the lowest
-            // order's tables.
-            let _ = deadline;
-            let deadline: Option<std::time::Instant> = None;
+            // The raising of the order is bounded by the queue calendar's own
+            // stage (`SolvePlan`: its share from the kernel's estimate of the
+            // solve its order starts from, or what that stage took in the
+            // last solve that ran it); the first solve runs whatever it
+            // takes (the values near a boundary need a calendar), every
+            // later one only if the last measured solve, scaled to it, fits
+            // the stage's time and the solve's work.
             let removal = model.execution.queue_removal.as_ref()
                 .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
             let law = review.borrow_mut().queue_service_law(

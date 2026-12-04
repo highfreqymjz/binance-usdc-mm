@@ -1889,6 +1889,10 @@ impl InventoryPolicy {
         } else {
             ["evaluation", "evaluation calendar values", "evaluation calendar values of the reverted policy", "evaluation opportunity law"]
         };
+        // The queue calendar's own stage, before the first calendar values
+        // (`ValueWindows::calendar`): begun only when a calendar is solved,
+        // so a solve that needs none leaves it unmeasured.
+        let calendar_stage = if improve { "queue calendar" } else { "evaluation queue calendar" };
         let first = self.states.first().ok_or("empty inventory lattice")?.lots;
         let index = move |lots: i64| -> Option<usize> {
             usize::try_from(i128::from(lots) - i128::from(first)).ok().filter(|&at| at < count)
@@ -2404,8 +2408,11 @@ impl InventoryPolicy {
         // is solved, on the calendar requested then (once) and the published
         // quotes valued again on it (their cycles cut at its nodes).
         type Scan<'s> = dyn FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)> + 's;
-        let evaluate = |policy: &mut Self, published_laws: &[Option<ReviewLaw>], deadline: Option<std::time::Instant>,
-                        scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
+        // `stage`: the calendar values' stage; `calendar`: the queue
+        // calendar's stage before it, None where that one has passed (the
+        // calendar is then solved on the values' stage).
+        let evaluate = |policy: &mut Self, published_laws: &[Option<ReviewLaw>], plan: &mut SolvePlan, stage: &'static str,
+                        calendar: Option<&'static str>, scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
                 .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
             let reference = super::smdp::evaluate(&published, anchor, work)?;
@@ -2415,9 +2422,14 @@ impl InventoryPolicy {
                 Ok((parts, near)) => (Some(parts), near),
                 Err(reason) => (None, Some(reason)),
             };
+            let (mut calendar_solved, mut begun) = (None, None);
             if let Some(reason) = &near && !value_windows.calendar_ready.get() {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
                 value_windows.calendar_ready.set(true);
+                let deadline = plan.begin(calendar.unwrap_or(stage), work)?;
+                if calendar.is_none() {
+                    begun = Some(deadline);
+                }
                 // The published quotes valued again on the calendar, kept
                 // only when every one of them is.
                 // The calendar near a boundary (`ValueWindows::calendar`
@@ -2436,6 +2448,7 @@ impl InventoryPolicy {
                     }
                     Ok(cycles)
                 });
+                calendar_solved = Some(solved.is_ok());
                 match solved {
                     Ok(cycles) => for (at, cycle) in cycles {
                         if let Some(published) = &mut policy.states[at].reference_action {
@@ -2449,6 +2462,13 @@ impl InventoryPolicy {
                     Err(reason) => return Err(reason),
                 }
             }
+            if let (Some(solved), Some(calendar)) = (calendar_solved, calendar) {
+                plan.complete(calendar, if solved { 1.0 } else { 0.0 });
+            }
+            let deadline = match begun {
+                Some(deadline) => deadline,
+                None => plan.begin(stage, work)?,
+            };
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its error.
             let far_publication = parts.is_some() && (near.is_none() || value_windows.calendar_failed.get());
@@ -2534,7 +2554,7 @@ impl InventoryPolicy {
         };
         (published_laws, published_requests) = joint(&self, &seed, work)?;
         let (mut values, at_now, slope, mut reference, mut values_stopped, completed, mut measured_windows, mut near_boundary) =
-            evaluate(&mut self, &published_laws, plan.begin(stages[1], work)?, &mut scan, work)?;
+            evaluate(&mut self, &published_laws, &mut *plan, stages[1], Some(calendar_stage), &mut scan, work)?;
         plan.complete(stages[1], completed);
         let mut advantage = advantages(&self, &values, &at_now, &slope, work)?;
         // The decomposition of the best published quote's advantage and of
@@ -2579,7 +2599,7 @@ impl InventoryPolicy {
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
             (published_laws, published_requests) = joint(&self, &reference, work)?;
             let (again, at_now, slope, again_reference, again_stopped, completed, again_windows, again_near) =
-                evaluate(&mut self, &published_laws, plan.begin(stages[2], work)?, &mut scan, work)?;
+                evaluate(&mut self, &published_laws, &mut *plan, stages[2], None, &mut scan, work)?;
             near_boundary = again_near;
             plan.complete(stages[2], completed);
             values = again;
