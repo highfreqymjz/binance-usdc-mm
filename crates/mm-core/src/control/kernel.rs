@@ -3777,46 +3777,37 @@ fn queue_continuation(
         // K^C and |K^C|⁺ as functions of the time, under the step's own
         // time law with the removal taken at every point of it
         // (`calendar_collocation` in flight), read at the windows. The
-        // order doubles from 8 while the error estimate at least halves,
-        // the defect between the nodes is above the time quadrature's own
-        // error, and the next solve fits what the last one took of the
-        // time and the work, four times over; the solve of the least
-        // estimate stands.
+        // order doubles from 8 until every table is resolved between its
+        // nodes (the solve's own check at four times the degree passes at
+        // every position: `CalendarTables::unresolved`), while the next
+        // solve fits what the last one took of the time and the work, four
+        // times over. A higher order past that buys digits below the
+        // estimate the solve already states.
         let window_tables = if nodes == 0 { None } else {
             let time = time.ok_or("Unknown: the queue continuation's in-flight windows have no time law of the step")?;
             let limit = removal.position_limits[usize::from(side > 0)].max(1);
-            let estimate = |tables: &CalendarTables| -> Result<f64> {
-                if tables.unresolved > 0 {
-                    return Ok(f64::INFINITY);
-                }
-                (1..=tables.positions as i64).try_fold(0.0_f64, |worst, x| {
-                    let (error, _) = tables.error(x)?;
-                    Ok(worst.max(error[CAL_FILL]).max(error[CAL_MARK]).max(error[CAL_ABS_MARK]))
-                })
-            };
             let mut order = 8_usize;
-            let mut best: Option<(CalendarTables, f64)> = None;
             loop {
                 let (began, budget) = (std::time::Instant::now(), work.remaining());
                 let grid = CalendarGrid::new(time.scale, vec![0.0, in_flight_seconds], order, 0)?;
                 let tables = calendar_collocation(side, true, rows, time, &grid, pmfs, impacts, abs_impacts, removal, limit, side_end, work)?;
-                let reached = estimate(&tables)?;
+                let reached = if tables.unresolved > 0 { f64::INFINITY } else {
+                    (1..=tables.positions as i64).try_fold(0.0_f64, |worst, x| -> Result<f64> {
+                        let (error, _) = tables.error(x)?;
+                        Ok(worst.max(error[CAL_FILL]).max(error[CAL_MARK]).max(error[CAL_ABS_MARK]))
+                    })?
+                };
                 let (took, spent) = (began.elapsed(), budget.saturating_sub(work.remaining()));
-                let improved = best.as_ref().is_none_or(|(_, held)| reached <= held / 2.0);
-                // Between the nodes the tables are already as good as the
-                // time quadrature under them: a higher order cannot help.
-                let limited = tables.unresolved == 0 && tables.defect <= tables.quadrature.max(tables.left_out);
-                if best.as_ref().is_none_or(|(held, error)| reached < *error || (reached == *error && tables.positions > held.positions)) {
-                    best = Some((tables, reached));
-                }
+                eprintln!("queue in-flight windows: {} order {order}: {} positions{}, error estimate {reached:.3e} (defect {:.3e}, time quadrature {:.3e}, left out {:.3e}, {} without a bound), {:.2} s",
+                    if side < 0 { "ask" } else { "bid" }, tables.positions, if tables.settled { " (settled)" } else { "" },
+                    tables.defect, tables.quadrature, tables.left_out, tables.unresolved, took.as_secs_f64());
                 let fits = work.remaining() / 4 >= spent
                     && side_end.is_none_or(|end| end.saturating_duration_since(std::time::Instant::now()) >= 4 * took);
-                if !improved || !fits || limited || reached == 0.0 {
-                    break;
+                if tables.unresolved == 0 || !fits {
+                    break Some((tables, reached));
                 }
                 order *= 2;
             }
-            best
         };
         window_error = window_error.max(window_tables.as_ref().map_or(0.0, |(_, error)| *error));
         let window_tables = window_tables.map(|(tables, _)| tables);
