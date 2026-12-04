@@ -942,7 +942,10 @@ impl InventoryValues {
         let far = self.far.as_ref()?;
         Some(self.covered_indices((lots, lots)).and_then(|(state, _)| {
             let rate = self.common_rate[state].ok_or("Unknown: far gain error is missing for this state")?;
-            Ok((far.gain[state], far.bias[state], far.bound, (far.gain_error + rate).next_up(), far.constants[state]))
+            let value_error = Interval::point(far.bound)
+                .add(Interval::point(self.reference_error[state]))?
+                .upper;
+            Ok((far.gain[state], far.bias[state], value_error, (far.gain_error + rate).next_up(), far.constants[state]))
         }))
     }
 
@@ -1205,7 +1208,7 @@ impl PointValueStrip<'_> {
                 .min(self.values.segment_errors.len());
             let mut absolute_value_error = 0.0_f64;
             for state in self.start..state_end {
-                let mut state_error = Interval::point(self.values.reference_error[state]);
+                let mut state_error = Interval::point(0.0);
                 for node in self.first..node_end {
                     state_error =
                         state_error.max(Interval::point(self.values.value_errors[node][state]));
@@ -1215,16 +1218,15 @@ impl PointValueStrip<'_> {
                         .add(Interval::point(self.values.errors[segment][state]))?;
                     state_error = state_error.max(segment_error);
                 }
-                if self.values.far.is_some() {
-                    let rate = self.values.common_rate[state]
-                        .ok_or("Unknown: signed-mass rounding lacks a far value-rate bound")?;
-                    let spread = self.values.common_spread[state]
-                        .ok_or("Unknown: signed-mass rounding lacks a far value-spread bound")?;
-                    let far_error = Interval::point(rate)
-                        .mul(Interval::point(self.values.horizon))?
-                        .add(Interval::point(spread))?;
-                    state_error = state_error.add(far_error)?;
-                }
+                state_error = state_error.add(Interval::point(self.values.reference_error[state]))?;
+                let rate = self.values.common_rate[state]
+                    .ok_or("Unknown: signed-mass rounding lacks a value-rate bound")?;
+                let spread = self.values.common_spread[state]
+                    .ok_or("Unknown: signed-mass rounding lacks a value-spread bound")?;
+                let common_error = Interval::point(rate)
+                    .mul(Interval::point(self.values.horizon))?
+                    .add(Interval::point(spread))?;
+                state_error = state_error.add(common_error)?;
                 if !state_error.upper.is_finite() || state_error.lower < 0.0 {
                     return Err(
                         "Unknown: signed-mass rounding lacks a finite absolute value bound".into(),
@@ -2051,6 +2053,24 @@ impl InventoryPolicy {
     /// before its latest (`calendar::CalendarInputs::funding_window`).
     fn funding_window(&self) -> f64 {
         self.funding.iter().map(|cash| (cash.earliest_remaining_seconds - cash.remaining_seconds).max(0.0)).fold(0.0_f64, f64::max)
+    }
+
+    /// Bound the change in a fixed reference policy's cash over its horizon.
+    /// Each settlement is paid at most once, at a reachable inventory on
+    /// the policy lattice. Averaging over paths cannot exceed the sum of
+    /// the worst per-settlement discrepancies.
+    fn funding_cash_error(&self, work: &mut dyn SolverWork) -> Result<Interval> {
+        let mut error = Interval::point(0.0);
+        for settlement in &self.funding {
+            work.charge(self.states.len())?;
+            let mut worst = 0.0_f64;
+            for (state, cash) in self.states.iter().zip(&settlement.cash_by_state) {
+                let discrepancy = cash.sub(Interval::point(settlement.cash.at(state.lots)))?;
+                worst = worst.max(discrepancy.lower.abs()).max(discrepancy.upper.abs());
+            }
+            error = error.add(Interval::point(worst))?;
+        }
+        Ok(error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3719,7 +3739,12 @@ impl InventoryPolicy {
         let gain_tolerance = reference.gain_residual + f64::EPSILON * gain_scale;
         work.charge(count.saturating_mul(4))?;
         let mut choices = Vec::with_capacity(count);
-        let reference_error = vec![reference.forward_error; count];
+        // The calendar uses point settlement cash. Add the signed cash
+        // support's width around that point independently of calendar and
+        // clock errors, including when publishing the far-horizon fallback.
+        let reference_error = Interval::point(reference.forward_error)
+            .add(self.funding_cash_error(work)?)?
+            .upper;
         let (mut proven, mut unproven, mut largest_reference_drift) = (0usize, Vec::new(), 0.0_f64);
         for at in 0..count {
             let law = published[at];
@@ -3773,7 +3798,7 @@ impl InventoryPolicy {
             }
             choices.push(ReferenceChoice { law: law.clone(), runner_up });
         }
-        values.reference_error = reference_error;
+        values.reference_error.fill(reference_error);
         let ordering = (!improve).then(|| OrderingCheck { proven, unproven, largest_reference_drift });
         // The opportunity law of the published policy (`OpportunityLaw`).
         plan.begin(stages[3], work)?;
@@ -3959,6 +3984,54 @@ mod adaptive_budget_tests {
 #[cfg(test)]
 mod tests {
     use super::{InventoryBoundary, InventoryValues, OperatingConstraints, OrderingCheck};
+
+    #[test]
+    fn funding_cash_envelope_covers_each_settlement_once() {
+        use super::{Interval, InventoryFunding, InventoryPolicy, InventoryState, ValueVector};
+        use crate::facts::SettlementCash;
+
+        let states = [-1, 0, 1].into_iter().map(|lots| InventoryState {
+            lots,
+            wait: (0.0, 1.0),
+            disposal: ValueVector::zero(),
+            reference_action: None,
+        }).collect();
+        let settlement = |time, per_long_lot, cash_by_state| InventoryFunding {
+            earliest_ns: time,
+            earliest_remaining_seconds: time as f64,
+            settlement_ns: time,
+            remaining_seconds: time as f64,
+            cash_by_state,
+            cash: SettlementCash {
+                per_long_lot,
+                conditional_per_long_lot: [(1, 2.0 * per_long_lot)].into(),
+            },
+        };
+        let mut policy = InventoryPolicy {
+            states,
+            funding: vec![
+                settlement(2, 1.0, vec![
+                    Interval { lower: -1.25, upper: -1.0 },
+                    Interval::point(0.0),
+                    Interval { lower: 1.5, upper: 2.0 },
+                ]),
+                settlement(1, -1.0, vec![
+                    Interval { lower: 1.0, upper: 1.75 },
+                    Interval::point(0.0),
+                    Interval::point(-2.0),
+                ]),
+            ],
+            maximum_solver_work: usize::MAX,
+            terminal_points: vec![None; 3],
+        };
+        let mut work = usize::MAX;
+        let error = policy.funding_cash_error(&mut work).unwrap();
+        assert!(error.contains(1.25));
+        assert!(error.upper < 1.25 + 1e-12);
+
+        policy.funding.clear();
+        assert_eq!(policy.funding_cash_error(&mut work).unwrap(), Interval::point(0.0));
+    }
 
     #[test]
     fn ordering_check_round_trips_reference_drift() {
