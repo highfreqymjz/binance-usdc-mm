@@ -1177,9 +1177,11 @@ impl InventoryReview {
     ///   P(running at v) ≤ P(s_P > a) + model(v − a),
     /// with P(s_P > a) = 1 − R(a) read from the Post settlement clock R
     /// (`CommandClock::post_answer_clock`, every outcome) within its
-    /// published discretization. The bound takes the least over a ∈ {0}
-    /// and R's points below v. In [0, 1] and nonincreasing in v. Work: the
-    /// model bound at every shifted time.
+    /// published discretization, and past R's last point by Markov's
+    /// inequality on the unsettled remainder's mean settlement time. The
+    /// bound takes the least over a ∈ {0}, R's points and, past them, v
+    /// less the asked time below it, all below v. In [0, 1] and
+    /// nonincreasing in v. Work: the model bound at every shifted time.
     pub(crate) fn cycle_running_bound(
         &mut self, execution: &ExecutionLaw, in_flight_seconds: f64, seconds: &[f64], work: &mut dyn SolverWork,
     ) -> Result<Vec<f64>> {
@@ -1190,11 +1192,24 @@ impl InventoryReview {
             return Ok(Vec::new());
         }
         let clock = super::fill::CommandClock::of(execution);
-        let (settled, _) = clock.post_answer_clock()?;
+        let (settled, tail_seconds) = clock.post_answer_clock()?;
         let discretization = clock.discretization()?[0];
-        // The splits a: the cut (nothing settled) and the clock's points.
-        let splits: Vec<(f64, f64)> = std::iter::once((0.0, 0.0))
-            .chain(settled.iter().map(|point| (point.seconds, point.point))).collect();
+        // The splits a: the cut (nothing settled) and the clock's points,
+        // each with its bound on P(s_P > a).
+        let mut splits: Vec<(f64, f64)> = std::iter::once((0.0, 1.0))
+            .chain(settled.iter().map(|point| (point.seconds, (1.0 - point.point + discretization).clamp(0.0, 1.0)))).collect();
+        // Past the clock's last point a_L the mass m left unsettled has a
+        // mean settlement time within `tail_seconds` from the cut
+        // (`ConfirmationLatencyLaw::answered_tail_seconds`), so by Markov's
+        // inequality P(s_P > a) ≤ m · tail / a for a > a_L. The split there
+        // is v − u for u the asked time below v, whose model bound is
+        // computed anyway.
+        if let (Some(tail), Some(&(last, remainder))) = (tail_seconds, splits.last()) {
+            let beyond: Vec<f64> = seconds.windows(2).map(|pair| pair[1] - pair[0]).filter(|&a| a > last).collect();
+            work.charge(beyond.len())?;
+            reserve_solver_items::<(f64, f64)>(work, beyond.len())?;
+            splits.extend(beyond.into_iter().map(|a| (a, remainder * (tail / a).min(1.0))));
+        }
         // The model bound at every shifted time v − a > 0, once each.
         let count = seconds.len().saturating_mul(splits.len());
         work.charge(count)?;
@@ -1210,7 +1225,7 @@ impl InventoryReview {
         let mut least = 1.0_f64;
         Ok(seconds.iter().map(|&v| {
             let bound = splits.iter().filter(|&&(a, _)| a < v)
-                .map(|&(a, point)| (1.0 - point + discretization).max(0.0) + model_at(v - a))
+                .map(|&(a, unsettled)| unsettled + model_at(v - a))
                 .fold(1.0_f64, f64::min);
             least = least.min(bound.clamp(0.0, 1.0));
             least
@@ -4103,17 +4118,6 @@ impl QueueServiceLaw {
             let limit = self.removal.position_limits[side].max(1) as f64;
             if solved.sides[side].complete { 1.0 } else { (solved.sides[side].positions as f64 / limit).min(1.0) }
         }).fold(1.0, f64::min))
-    }
-
-    /// Whether the calendar stopped short of its request: no calendar solve
-    /// finished, or, when refining, the precision reached
-    /// (`QueueCalendar::reached`, the jumps left out) is above the
-    /// refinement target. False without a calendar.
-    pub fn calendar_ended_by_budget(&self) -> bool {
-        self.calendar.targets().is_some_and(|(_, refine)| match self.calendar.reached() {
-            None => true,
-            Some(reached) => refine.is_some_and(|target| reached > target),
-        })
     }
 
     /// Whether the continuation held with the law ended where its time or

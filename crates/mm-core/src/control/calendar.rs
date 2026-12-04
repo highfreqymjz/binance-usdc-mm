@@ -70,8 +70,10 @@ pub(crate) struct CalendarInputs<'a> {
     /// Where the recursion starts: the operating end (None), or a
     /// settlement below the read window with each state's value there (the
     /// settlement paid) and its error (`transient`: the previous segment's
-    /// transient bound carried to it). A read below the start is within
-    /// the range of the values computed (`History::read`).
+    /// transient bound carried to it). A read below the start is the
+    /// previous segment's line within its transient bound there
+    /// (`CalendarStart::below`); below its own boundary, within the range
+    /// of the values computed (`History::read`).
     pub start: Option<CalendarStart>,
 }
 
@@ -79,6 +81,34 @@ pub(crate) struct CalendarStart {
     pub time: f64,
     pub values: Vec<f64>,
     pub errors: Vec<f64>,
+    /// Below the start, back to the previous segment's boundary: each
+    /// state's value is its line g t + b + d∞ (`line`: the settlement not
+    /// yet paid), within the transient bound of that boundary at the
+    /// elapsed time, nonincreasing in it: (time, bound) pairs, times
+    /// increasing, each bound holding at and above its time.
+    pub line: Vec<f64>,
+    pub below: Vec<(f64, f64)>,
+    /// States whose line lacks their closed class's constant c (one per
+    /// class, the deviation of a member at the start): the transient bound
+    /// holds for differences at one time only, so below the start such a
+    /// state's deviation from c is within the hull of its class's
+    /// deviations since the previous boundary, `hull` (that segment's
+    /// span S: the deviations there and a cycle in flight across it).
+    pub lacking: Vec<bool>,
+    pub hull: f64,
+}
+
+impl CalendarStart {
+    /// The value of state `to` at `when` below the start and its error,
+    /// when the previous segment's bound covers `when`.
+    fn read(&self, gain: &[f64], to: usize, when: f64) -> Option<(f64, f64)> {
+        if when >= self.time {
+            return None;
+        }
+        let at = self.below.partition_point(|&(time, _)| time <= when).checked_sub(1)?;
+        let error = if self.lacking[to] { self.hull } else { self.below[at].1 };
+        Some((gain[to] * when + self.line[to], error))
+    }
 }
 
 pub(crate) struct CalendarOutput {
@@ -376,6 +406,12 @@ pub(crate) fn calendar_values(
     // The range of every value computed so far: a read before the kept
     // history is within it.
     let (mut floor, mut ceiling) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| (low.min(value), high.max(value)));
+    // Per state, the range of its values computed so far: a quote's cycle
+    // reads only the states its fills reach, so a mass whose read is not
+    // resolved is within the range of those states' values
+    // (`reach_range`), not of every state's.
+    let (mut lows, mut highs) = (values.clone(), values.clone());
+
     for (index, &time) in times.iter().enumerate() {
         if index > 0 {
             let out = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
@@ -408,6 +444,18 @@ pub(crate) fn calendar_values(
                 let deviation_range = history.deviation_range();
                 let mut next = vec![0.0; count];
                 let mut next_errors = vec![0.0; count];
+                let reach_range = |cycle: &ReferenceCycle, at: usize, lows: &[f64], highs: &[f64]| -> Result<f64> {
+                    let width = cycle.truncated.first().map_or(0, |node| node.running.len());
+                    let side = i64::from(cycle.side);
+                    let (mut low, mut high) = (lows[at], highs[at]);
+                    for k in 0..width {
+                        let to = index_of(inputs.lots[at] + side * k as i64)
+                            .ok_or("Unknown: a cycle's fills leave the calendar lattice")?;
+                        low = low.min(lows[to]);
+                        high = high.max(highs[to]);
+                    }
+                    Ok(high - low)
+                };
                 for at in 0..count {
                     let (value, error) = match &inputs.actions[at] {
                         CalendarAction::Wait => {
@@ -416,7 +464,7 @@ pub(crate) fn calendar_values(
                         }
                         CalendarAction::Quote(cycle) => quote_value(
                             inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
-                            last_read, left_over, holding_bound, ceiling - floor, &index_of,
+                            last_read, left_over, holding_bound, reach_range(cycle, at, &lows, &highs)?, &index_of,
                             &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_range, ceiling - floor),
                         )?,
                     };
@@ -437,9 +485,11 @@ pub(crate) fn calendar_values(
                 values = next;
                 errors = next_errors;
             }
-            for &value in &values {
+            for (at, &value) in values.iter().enumerate() {
                 floor = floor.min(value);
                 ceiling = ceiling.max(value);
+                lows[at] = lows[at].min(value);
+                highs[at] = highs[at].max(value);
             }
             output.times += 1;
         }
@@ -513,7 +563,9 @@ fn quote_value(
             let step = time - previous_time;
             return (values[to] + inputs.gain[to] * (when - previous_time), errors[to] + amplitude(to, step));
         }
-        history.read(inputs, to, when, amplitude).unwrap_or((values[to], errors[to] + value_range))
+        history.read(inputs, to, when, amplitude)
+            .or_else(|| inputs.start.as_ref().and_then(|start| start.read(inputs.gain, to, when)))
+            .unwrap_or((values[to], errors[to] + value_range))
     };
     let (mut value, mut error) = (0.0, 0.0);
     // The node at or below the elapsed time `time` (the cycle started at

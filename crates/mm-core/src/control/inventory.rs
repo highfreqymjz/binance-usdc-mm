@@ -367,6 +367,14 @@ pub struct InventoryValues {
     /// (`FarValues`): without each closed class's finite-horizon constant.
     #[serde(deserialize_with = "Option::deserialize")]
     far: Option<FarValues>,
+    /// Near a boundary, when the recursion started at the settlement below
+    /// the read window (`FarParts::start`): per state, the closed class of
+    /// quotes whose constant d∞ its values lack (one constant common to
+    /// the class, carried unchanged by the recursion), None where nothing
+    /// is lacking. A difference is known between two states that lack
+    /// nothing, or two that lack one class's constant (it cancels).
+    #[serde(deserialize_with = "Option::deserialize")]
+    unknown_constants: Option<Vec<Option<usize>>>,
 }
 
 /// Values published far from every boundary (#660, R3 §10): the read
@@ -616,6 +624,28 @@ impl InventoryValues {
         Ok((start, end))
     }
 
+    /// The bound on the error of the value of the state `lots` at the
+    /// publication clock (`at_clock`), whether or not its value lacks a
+    /// class's constant.
+    pub fn clock_error(&self, lots: i64) -> Result<f64> {
+        if self.far.is_some() {
+            return Err("Unknown: far from every boundary no calendar value error".into());
+        }
+        let (state, _) = self.covered_indices((lots, lots))?;
+        let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
+        Ok(self.reference_error[state] + self.value_errors[node][state])
+    }
+
+    /// Whether the difference of the values of states `a` and `b` is
+    /// known (`FarValues::comparable`, `unknown_constants`).
+    pub(crate) fn comparable(&self, a: usize, b: usize) -> bool {
+        match (&self.far, &self.unknown_constants) {
+            (Some(far), _) => far.comparable(a, b),
+            (None, Some(unknown)) => unknown[a] == unknown[b],
+            (None, None) => true,
+        }
+    }
+
     /// The value score of the state `lots` at the publication clock (the
     /// last node), with the bound on its error there: its reference error
     /// and its own value error at that node (`value_errors`).
@@ -624,6 +654,9 @@ impl InventoryValues {
             return Err("Unknown: far from every boundary a value carries its closed class's finite-horizon constant, not computed".into());
         }
         let (state, _) = self.covered_indices((lots, lots))?;
+        if self.unknown_constants.as_ref().is_some_and(|unknown| unknown[state].is_some()) {
+            return Err("Unknown: the value lacks its closed class's finite-horizon constant, not computed".into());
+        }
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
         Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state]))
     }
@@ -743,7 +776,7 @@ impl InventoryValues {
         // Far from every boundary, a pair across closed classes carries the
         // unknown difference of their constants (`FarValues`).
         let cross = (0..width.saturating_sub(1))
-            .map(|pair| self.far.as_ref().is_some_and(|far| !far.comparable(start + pair, start + pair + 1))).collect();
+            .map(|pair| !self.comparable(start + pair, start + pair + 1)).collect();
         Ok(PointValueStrip {
             first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
             settlements: self.settlements[first..=last].to_vec(), steps, cross,
@@ -1206,9 +1239,25 @@ pub(crate) struct FarParts {
     /// settlement below the read window, each state's value there (the
     /// previous segment's long-run line and the settlement's cash on its
     /// inventory) and its error (that segment's transient bound carried
-    /// there). None when that boundary is the operating end, or a state's
-    /// constant there is not known.
-    start: Option<(f64, Vec<f64>, Vec<f64>)>,
+    /// there), and per state the closed class of quotes whose constant its
+    /// value there lacks (`InventoryValues::unknown_constants`). None when
+    /// that boundary is the operating end, or a state's constant there is
+    /// neither known nor one class's.
+    start: Option<FarStart>,
+}
+
+/// Where the calendar recursion may start (`FarParts::start`).
+#[derive(Clone)]
+struct FarStart {
+    time: f64,
+    values: Vec<f64>,
+    errors: Vec<f64>,
+    unknown: Vec<Option<usize>>,
+    /// Below it: the previous segment's line b + d∞ per state (g t added
+    /// when read) and its transient bounds (`calendar::CalendarStart`).
+    line: Vec<f64>,
+    below: Vec<(f64, f64)>,
+    hull: f64,
 }
 
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
@@ -1418,6 +1467,7 @@ impl InventoryPolicy {
                     constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
                     transient: bound.clone(), bound: error,
                 }),
+                unknown_constants: None,
             };
             return Ok((values, at_now, solution.gain.clone(), (None, 1.0, Some(bound))));
         }
@@ -1439,6 +1489,8 @@ impl InventoryPolicy {
             Some(cycle) => CalendarAction::Quote(cycle),
             None => CalendarAction::Wait,
         }).collect();
+        let started = clamp.as_ref().and_then(|parts| parts.start.as_ref()).filter(|start| start.time <= low);
+        let unknown_constants = started.map(|start| start.unknown.clone()).filter(|unknown| unknown.iter().any(Option::is_some));
         let inputs = CalendarInputs {
             lots: self.states.iter().map(|state| state.lots).collect(), actions, holding: &holding, terminal: &terminal, funding,
             request_weight: constraints.resources[super::reward::REQUESTS],
@@ -1447,9 +1499,11 @@ impl InventoryPolicy {
             // Near a boundary the recursion starts at the settlement below
             // the read window (the segment's transient bound carried as its
             // error), not at the operating end.
-            start: clamp.as_ref().and_then(|parts| parts.start.as_ref())
-                .filter(|(time, _, _)| *time <= low)
-                .map(|(time, values, errors)| super::calendar::CalendarStart { time: *time, values: values.clone(), errors: errors.clone() }),
+            start: started.map(|start| super::calendar::CalendarStart {
+                time: start.time, values: start.values.clone(), errors: start.errors.clone(),
+                line: start.line.clone(), below: start.below.clone(),
+                lacking: start.unknown.iter().map(Option::is_some).collect(), hull: start.hull,
+            }),
         };
         let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
         // Each error within its trivial bound (`transient`): the transient
@@ -1490,6 +1544,7 @@ impl InventoryPolicy {
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count],
             far: None,
+            unknown_constants,
         };
         let _ = resolution;
         Ok((values, output.at_now, output.slope, (None, 1.0, None)))
@@ -1639,10 +1694,23 @@ impl InventoryPolicy {
                 let carried = contraction.bound(from, to - from, span, &mut **running, work)?.bound;
                 // The values at this settlement, paid: the previous segment's
                 // line, within its transient carried here.
-                start = constants.iter().all(Option::is_some).then(|| (to,
-                    (0..count).map(|at| solution.gain[at] * to + solution.bias[at] + constants[at].unwrap_or(0.0)
-                        + cash * self.states[at].lots as f64).collect::<Vec<f64>>(),
-                    vec![carried; count]));
+                // A closed class of quotes (and a transient state absorbed
+                // into it) lacks its constant d∞: its value there is its
+                // line less that one constant c, common to the class. The
+                // recursion from there is linear and stays in the class, so
+                // c carries unchanged to every later value of the class: a
+                // difference inside it is computed exactly, one across it
+                // is not known (`InventoryValues::unknown_constants`).
+                start = (0..count).all(|at| constants[at].is_some() || classes[at].is_some()).then(|| {
+                    let line: Vec<f64> = (0..count).map(|at| solution.bias[at] + constants[at].unwrap_or(0.0)).collect();
+                    FarStart {
+                        time: to,
+                        values: (0..count).map(|at| solution.gain[at] * to + line[at] + cash * self.states[at].lots as f64).collect(),
+                        errors: vec![carried; count],
+                        unknown: (0..count).map(|at| if constants[at].is_some() { None } else { classes[at] }).collect(),
+                        line, below: vec![(from, span), (to, carried)], hull: span,
+                    }
+                });
                 passed += cash;
                 constants = constants_after(passed, work)?;
                 // The settlement pays cash on the inventory held; the far
@@ -1650,6 +1718,23 @@ impl InventoryPolicy {
                 let jump = (0..count).filter(|&at| unknown_lots[at] <= f64::EPSILON)
                     .map(|at| (self.states[at].lots as f64 - absorbed_lots[at]).abs()).fold(0.0_f64, f64::max);
                 span = carried + cash.abs() * jump + in_flight(cash);
+            }
+            // Below the start, back to the boundary before it: the bound at
+            // the elapsed times (to − from)/2^j, one per power of the
+            // contraction, nonincreasing in the elapsed time (only the
+            // last settlement's start is read).
+            if let (Some(start), Some(&[(from, _), _])) = (start.as_mut(), boundaries.len().checked_sub(2).map(|at| &boundaries[at..])) {
+                let (to, hull, carried) = (start.time, start.hull, start.below[1].1);
+                let mut below = vec![(from, hull)];
+                for j in (1..contraction.powers.len()).rev() {
+                    let elapsed = (to - from) / (1u64 << j.min(63)) as f64;
+                    below.push((from + elapsed, contraction.bound(from, elapsed, hull, &mut **running, work)?.bound));
+                }
+                below.push((to, carried));
+                for at in (0..below.len() - 1).rev() {
+                    below[at].1 = below[at].1.max(below[at + 1].1);
+                }
+                start.below = below;
             }
             let (boundary, _) = *boundaries.last().ok_or("no boundary below the read window")?;
             let mut bound = contraction.bound(boundary, low - boundary, span, &mut **running, work)?;
@@ -2334,8 +2419,7 @@ impl InventoryPolicy {
                 law.reward - at_now[at]
                     + law.successors.iter().map(|&(target, probability)| probability * (at_now[target] - slope[target] * law.seconds)).sum::<f64>()
             };
-            let within_class = |law: &ReviewLaw, at: usize| values.far.as_ref().is_none_or(|far|
-                law.successors.iter().all(|&(target, _)| far.comparable(target, at)));
+            let within_class = |law: &ReviewLaw, at: usize| law.successors.iter().all(|&(target, _)| values.comparable(target, at));
             let mut advantage = vec![None; count];
             for at in 0..count {
                 let Some(cycle) = policy.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()) else { continue };
@@ -2692,5 +2776,33 @@ mod adaptive_budget_tests {
         let mut unmeasured = report.clone();
         unmeasured.stages[0].cpu_seconds = None;
         assert_eq!(unmeasured.cpu_need_ns(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InventoryValues;
+
+    /// #669 review: a difference V(n + 1) − V(n) carries only its own two
+    /// states' errors. A far state with a large calendar error (its cells,
+    /// its truncation) no longer enters every pair's D as twice the largest
+    /// band over all states.
+    #[test]
+    fn a_difference_carries_its_own_states_errors_only() {
+        let lots = vec![-1, 0, 1, 2];
+        let scores = |time: f64| vec![1.0 + time, 2.0 + time, 3.0 + time, 4.0 + time];
+        let (small, large) = (1.0e-6, 1.0);
+        let errors = vec![small, small, small, large];
+        let values = InventoryValues {
+            horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
+            errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors],
+            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], far: None, unknown_constants: None,
+        };
+        let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
+        // Band 2·(2 small), each state's own value error once: 6 small.
+        let near = strip.step_error(-1..=1);
+        assert!(near <= 6.0 * small + 1e-12, "{near}");
+        // The pair with the far state carries its large error.
+        assert!(strip.step_error(1..=2) >= 2.0 * large);
     }
 }
