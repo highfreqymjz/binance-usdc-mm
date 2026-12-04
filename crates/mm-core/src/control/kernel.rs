@@ -1294,6 +1294,41 @@ impl InventoryReview {
         Ok(running_bounds(&steps, seconds, settling, unanswered))
     }
 
+    /// The two parts of `model_cycle_running_bound` at each time of
+    /// `seconds`, apart, for a reader that integrates the tail
+    /// (`calendar`'s mean age of a cycle's end): (chernoff, rate,
+    /// unanswered).
+    /// - `chernoff`: the Keep phase not over by v less the flights'
+    ///   settling time, the larger side's `keep_tail_bound`;
+    /// - `rate`: a θ > 0 with P(the Keep phase not over by s) ≤ chernoff ·
+    ///   e^{−θ(s − v)} for every s ≥ v, so ∫_v^∞ of that tail is at most
+    ///   chernoff/rate: the lesser of the two sides' Chernoff θ at v (each
+    ///   side's inequality holds at its own fixed θ for every time, and the
+    ///   larger side's bound at v bounds both). Zero where a side has no
+    ///   bound below one: then nothing bounds the integral.
+    /// - `unanswered`: the Cancels never answered, a share that does not
+    ///   decay; the same at every time.
+    /// The running bound is min over the earlier times of
+    /// clamp(chernoff + unanswered, 0, 1).
+    pub(crate) fn model_cycle_tail_parts(
+        &mut self, execution: &ExecutionLaw, in_flight_seconds: f64, seconds: &[f64], work: &mut dyn SolverWork,
+    ) -> Result<Vec<(f64, f64, f64)>> {
+        if seconds.iter().any(|v| !(v.is_finite() && *v > 0.0)) || seconds.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("cycle running bound times are not increasing positive seconds".into());
+        }
+        if seconds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (settling, unanswered) = cycle_settling(execution, in_flight_seconds)?;
+        let steps = self.step_pieces(seconds, work)?;
+        work.charge(seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+        reserve_solver_items::<(f64, f64, f64)>(work, seconds.len())?;
+        Ok(seconds.iter().map(|&v| {
+            let sides = [-1_i8, 1].map(|side| keep_tail(&steps, side, v - settling));
+            (sides[0].0.max(sides[1].0), sides[0].1.min(sides[1].1), unanswered)
+        }).collect())
+    }
+
     /// The bytes a calendar solve holds: per position asked for (`need`,
     /// both sides) and serving measure, every uncut and window table's
     /// series (four words an entry, allocated once) and, with removal, the
@@ -1698,12 +1733,20 @@ struct StepPiece {
 /// binary64 resolution. Pieces cut at the calendar nodes (u ≤ 2t on a
 /// doubling grid) keep the bound within a factor 2 of the time's scale.
 fn keep_tail_bound(steps: &[StepPiece], side: i8, seconds: f64) -> f64 {
+    keep_tail(steps, side, seconds).0
+}
+
+/// `keep_tail_bound` with the θ it was taken at (zero where the bound is
+/// one). At a fixed θ the same inequality holds at every time, so for
+/// s ≥ `seconds` the true tail is at most bound · e^{−θ(s − seconds)}, and
+/// ∫ over s ≥ `seconds` of it at most bound/θ.
+fn keep_tail(steps: &[StepPiece], side: i8, seconds: f64) -> (f64, f64) {
     if !(seconds > 0.0) {
-        return 1.0;
+        return (1.0, 0.0);
     }
     let index = usize::from(side > 0);
     if !steps.iter().any(|step| step.ends[index] && step.mass > 0.0) {
-        return 1.0;
+        return (1.0, 0.0);
     }
     let moment = |theta: f64, ends: bool| -> f64 {
         steps.iter().filter(|step| step.ends[index] == ends).map(|step| step.mass * (theta * step.upper).exp()).sum()
@@ -1730,7 +1773,9 @@ fn keep_tail_bound(steps: &[StepPiece], side: i8, seconds: f64) -> f64 {
         }
         if exponent(left) <= exponent(right) { high = right } else { low = left }
     }
-    exponent(low).min(exponent(high)).min(0.0).exp()
+    let (at_low, at_high) = (exponent(low), exponent(high));
+    let (least, theta) = if at_low <= at_high { (at_low, low) } else { (at_high, high) };
+    if least < 0.0 { (least.exp(), theta) } else { (1.0, 0.0) }
 }
 
 /// The flights' settling time (every Cancel answer step and in-flight
