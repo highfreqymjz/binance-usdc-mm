@@ -890,6 +890,28 @@ fn run() -> Result<()> {
         *reasons.entry(reason.clone()).or_default() += 1;
     }
     eprintln!("choice {:?}; omissions by reason: {reasons:?}; peak RSS {:.1} MiB", first.decision.choice, peak_rss_mib());
+    // The Learner's stage between two cuts (`learner.rs`): the decision
+    // reads the held queue continuation and solves nothing; the positions
+    // it named are solved here, off the decision, and the next cut reads
+    // them. The timed decisions below follow it, as in production.
+    let control = state.control.clone().ok_or("no control snapshot")?;
+    if mm_core::engine::State::queue_cover_requested(&control.continuation) {
+        let solving = std::time::Instant::now();
+        let solved = state.solve_requested_queue_cover(
+            now_ns, state.model.as_deref().ok_or("no model")?, &control.continuation, solving, resource_pressure::check_solver_memory,
+        )?;
+        eprintln!("queue cover requested by the first decision: solved {solved} off the decision in {:.1} ms, peak RSS {:.1} MiB",
+            solving.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
+        let second = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+        let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
+        for (_, reason) in &second.decision.omissions {
+            *reasons.entry(reason.clone()).or_default() += 1;
+        }
+        eprintln!("after the cover solve: choice {:?}; omissions by reason: {reasons:?}", second.decision.choice);
+    }
+    // Every line `queue continuation:` after this one is a solve on the
+    // decision's own thread: there must be none.
+    eprintln!("timed decisions begin; queue cover still requested: {}", mm_core::engine::State::queue_cover_requested(&control.continuation));
     let mut samples = Vec::with_capacity(decisions);
     for _ in 0..decisions {
         let started = std::time::Instant::now();

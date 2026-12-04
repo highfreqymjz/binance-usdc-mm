@@ -4610,23 +4610,12 @@ fn score_live_candidates(
     let own_lots = model.support.maximum_order_lots
         .min(inputs.contract.limits.max_quantity / inputs.lot_atoms)
         .min(i64::from(continuation.maximum_gross_lots));
-    // The queue positions this cut needs the continuation to cover (ask,
-    // bid): every order behind its belief, the new generation of an
-    // amendment in flight behind its level, and a new order of the largest
-    // quantity this side can post behind the others' lots at each price it
-    // can be placed at (the covered levels in its passive range; an empty
-    // level has none ahead). A side that can post nothing needs only its
-    // orders.
-    let mut need = [-1_i8, 1].map(|side| {
-        let capacity = if side > 0 { inputs.bid_lots } else { inputs.ask_lots };
-        let Some(new_lots) = capacity.map(|lots| lots.min(own_lots)).filter(|lots| *lots > 0) else { return 0 };
-        let prices = passive_price_ticks(inputs, side);
-        let levels = if side > 0 { &inputs.book.bids } else { &inputs.book.asks };
-        levels.iter().filter_map(|(&price_atoms, _)| {
-            let price = price_atoms / inputs.tick_atoms;
-            (price_atoms % inputs.tick_atoms == 0 && prices.contains(&price)).then(|| others_depth_lots(inputs, side, price))?
-        }).max().unwrap_or(0).saturating_add(new_lots)
-    });
+    // The queue positions the orders of this cut need the continuation to
+    // cover (ask, bid): every order behind its belief and the new
+    // generation of a command in flight behind its level. A candidate's
+    // new generation names its own positions where the scan values it
+    // (`held_lots`): a price no row reaches is bounded without a read.
+    let mut need = [0_i64; 2];
     for order in &resting {
         let side = usize::from(order.side > 0);
         if let Some(belief) = &order.queue_ahead {
@@ -4662,7 +4651,7 @@ fn score_live_candidates(
     if lacking {
         review.request_queue_cover(law, need);
         decision.omissions.push(("queue-continuation".into(), format!(
-            "held to positions ask {:?} bid {:?}, this cut's queues need ask {} bid {}: the positions past it are requested from the solving thread and unvalued at this cut",
+            "held to positions ask {:?} bid {:?}, this cut's orders need ask {} bid {}: the positions past it are requested from the solving thread and unvalued at this cut",
             covered[0], covered[1], need[0], need[1])));
     }
     // A free resting order without a queue law at this cut cannot be kept
@@ -4812,6 +4801,14 @@ fn score_live_candidates(
     let held_lots = |side: i8, queue: QueueRef| match (covered[usize::from(side > 0)], queue) {
         (Some(covered), QueueRef::Back(ahead)) => covered.saturating_sub(ahead),
         _ => i64::MAX,
+    };
+    // Name the positions of `lots` behind `queue` to the solving thread.
+    let request_cover = |side: i8, queue: QueueRef, lots: i64| {
+        if let QueueRef::Back(ahead) = queue {
+            let mut need = [0; 2];
+            need[usize::from(side > 0)] = ahead.saturating_add(lots);
+            review.request_queue_cover(law, need);
+        }
     };
     let slots = std::cell::Cell::new(0_u32);
     let slot = || {
@@ -5094,6 +5091,9 @@ fn score_live_candidates(
             };
             // The quantities whose last lot the held continuation values.
             let held_lots = held_lots(side, queue);
+            if held_lots < maximum {
+                request_cover(side, queue, maximum);
+            }
             if held_lots < maximum && follower.is_none() {
                 decision.omissions.push((format!("post-{side}-{price}"), format!(
                     "quantities above {held_lots} of {}..={maximum} end past the held queue continuation (requested): unvalued at this cut", row.minimum)));
@@ -5241,6 +5241,7 @@ fn score_live_candidates(
             // The totals whose last lot the held continuation values.
             let held_total = held_lots(order.side, queue).saturating_add(order.filled_lots);
             if held_total < maximum_total {
+                request_cover(order.side, queue, maximum_total - order.filled_lots);
                 decision.omissions.push((format!("amend-{}-{price}", order.order_id), format!(
                     "totals above {held_total} of {minimum}..={maximum_total} end past the held queue continuation (requested): unvalued at this cut")));
                 if held_total < minimum {
