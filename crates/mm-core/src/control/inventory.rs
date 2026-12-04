@@ -2073,6 +2073,28 @@ impl InventoryPolicy {
             } else {
                 (None, None)
             };
+            // One unit response serves every settlement (R3 §10) only where
+            // the recursion after each is the same one shifted in time and
+            // scaled by its cash: its cash at every state is its point cash
+            // per long lot times the state's lots (no cash that is not
+            // linear in the inventory). The policy, its laws and the solve's
+            // constraints are one for the whole horizon here; a settlement
+            // that changed them would be a new segment. (Each settlement is
+            // placed at its latest time, as everywhere in the calendar.)
+            let funding_band = funding_band.filter(|_| {
+                let failed = self.funding.iter().filter(|cash| 0.0 < cash.remaining_seconds && cash.remaining_seconds <= low).find(|cash| {
+                    cash.point_cash_per_long_lot.is_none_or(|per_lot| cash.cash_by_state.len() != count
+                            || (0..count).any(|at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64)))
+                });
+                if let Some(cash) = failed {
+                    let outside = cash.point_cash_per_long_lot.and_then(|per_lot| (0..count.min(cash.cash_by_state.len()))
+                        .find(|&at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64))
+                        .map(|at| (self.states[at].lots, cash.cash_by_state[at], per_lot * self.states[at].lots as f64)));
+                    eprintln!("inventory values: the settlement {:.0} s before the end is not a scaled shift of the unit response (a state's cash outside its point times its lots: {outside:?}): no response reused",
+                        cash.remaining_seconds);
+                }
+                failed.is_none()
+            });
             let mut tail = windows.running.borrow_mut();
             let mut capped = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
                 let tails = (**tail)(seconds, work)?;
