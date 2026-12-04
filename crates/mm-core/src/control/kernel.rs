@@ -761,11 +761,11 @@ impl InventoryReview {
     /// target, Chebyshev–Lobatto points in logarithmic time on each). The
     /// order starts at the previous calendar's (8 without one) and is
     /// doubled, or the time quadrature's panels halved, whichever part of
-    /// the a-posteriori bound is the larger, until the bound summed over
+    /// the error estimate is the larger, until the estimate summed over
     /// each cycle's positions is within the error target or the next solve
     /// does not fit: its memory (`calendar_solve_bytes`, admitted before it runs) or
     /// its work and time (the last measured solve scaled by the estimates'
-    /// ratio). The last finished one is kept, with the bound it reached
+    /// ratio). The last finished one is kept, with the estimate it reached
     /// (`QueueCalendar::reached`): a target not met is reported, the tables
     /// are never cut to meet it.
     #[allow(clippy::too_many_arguments)]
@@ -996,7 +996,7 @@ impl InventoryReview {
                         }
                     }
                 }
-                eprintln!("queue calendar: order {order}, panels halved {halvings} times: error bound {reached:.3e} (defect {defect:.3e}, time quadrature {quadrature:.3e}; {unresolved} tables of a position without a bound between their nodes), the last solve's tables moved by {moved:.3e} ({past:.3e} past the two bounds), {:.2} s",
+                eprintln!("queue calendar: order {order}, panels halved {halvings} times: error estimate {reached:.3e} (defect {defect:.3e}, time quadrature {quadrature:.3e}; {unresolved} tables of a position without a bound between their nodes), the last solve's tables moved by {moved:.3e} ({past:.3e} past the two bounds), {:.2} s",
                     started.elapsed().as_secs_f64());
                 kept = Some(attempt);
                 if reached <= target {
@@ -1040,7 +1040,7 @@ impl InventoryReview {
                     }
                 }
             }
-            eprintln!("queue calendar: {} nodes to {:.3} s ({} segments), reached {:?} for the error target {target:.3e}, {rounds} solves, stopped by {stopped}",
+            eprintln!("queue calendar: {} nodes to {:.3} s ({} segments), reached {:?} (an empirical estimate, no certificate) for the error target {target:.3e}, {rounds} solves, stopped by {stopped}",
                 law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0), breaks.len() - 1, law.calendar.reached());
         }
         let law = std::sync::Arc::new(law);
@@ -1559,8 +1559,8 @@ pub(crate) struct CalendarRequest<'a> {
     /// `refine` it is also the tables' error target.
     pub stop_target: f64,
     /// The error a cycle's law may carry at any time from its table reads:
-    /// the sum, over the positions the cycle reads, of the a-posteriori
-    /// bounds of its lots' laws (filled, ended by an improving or a
+    /// the sum, over the positions the cycle reads, of the error
+    /// estimates of its lots' laws (filled, ended by an improving or a
     /// receding own-side change). The collocation's order is doubled, or
     /// its time quadrature's panels halved, until that sum is within it for
     /// every cycle or the next solve does not fit. None: `stop_target`.
@@ -1602,10 +1602,11 @@ impl QueueCalendar {
         self.0.as_ref().map_or(&[], |law| law.running.as_slice())
     }
 
-    /// The precision reached: the largest a-posteriori error bound of a
-    /// cycle's law at any time from its table reads, the sum over the
-    /// positions it reads of its lots' bounds (`CalendarRequest::refine`,
-    /// `calendar_collocation`). None where no calendar solve finished.
+    /// The precision reached: the largest error estimate of a cycle's law
+    /// at any time from its table reads, the sum over the positions it
+    /// reads of its lots' estimates (`CalendarRequest::refine`,
+    /// `CalendarTables::error`: empirical, not a certificate). None where
+    /// no calendar solve finished.
     pub fn reached(&self) -> Option<f64> {
         self.0.as_ref()?.reached.get().map(|reached| reached.0)
     }
@@ -2063,8 +2064,10 @@ pub(super) struct CalendarTables {
     pub positions: usize,
     /// (x − 1)·(nodes + 1)·8 + g·8 + kind, g = nodes the limit.
     values: Vec<f64>,
-    /// (x − 1)·16 + kind, then + 8 + kind of the limit.
+    /// (x − 1)·16 + kind, then + 8 + kind of the limit: the error
+    /// estimate (`error`), and its proved part alone (`proved`).
     errors: Vec<f64>,
+    proved_errors: Vec<f64>,
     /// The largest parts of the errors over the positions: the defect
     /// between the nodes, the time quadratures' embedded differences, and
     /// what the quadratures and the removal mixtures leave out.
@@ -2145,16 +2148,36 @@ impl CalendarTables {
         Ok(self.mean_time[self.require(x)? - 1])
     }
 
-    /// The most each kind at position x errs by at any time in [0, V], and
-    /// the most its limit errs by.
+    /// The error estimate of each kind at position x over all times in
+    /// [0, V], and of its limit (`calendar_collocation`, "The estimate").
+    /// It is an empirical estimate, not a strict certificate (final design
+    /// §10): its parts are the proved ones (`proved`) and two embedded
+    /// estimates, the interpolation's remainder (the fitted tail of the
+    /// right side's coefficients, checked against four times the degree)
+    /// and the time quadrature's Kronrod–Gauss difference. No certified
+    /// remainder is computed, so no reading of these tables is certified.
     pub(super) fn error(&self, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.errors_of(&self.errors, x)
+    }
+
+    /// The proved part of `error` alone: the coefficient sum of the known
+    /// polynomial difference, the rounding of its sums, the mass the panels
+    /// leave past their end and the removal mixtures' tails, carried
+    /// through the positions by the error equation. What the estimate would
+    /// be were the embedded estimates zero; by itself no bound of the
+    /// error.
+    pub(super) fn proved(&self, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.errors_of(&self.proved_errors, x)
+    }
+
+    fn errors_of(&self, held: &[f64], x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
         let mut errors = ([0.0; CAL_KINDS], [0.0; CAL_KINDS]);
         if x <= 0 {
             return Ok(errors);
         }
         let at = (self.require(x)? - 1) * 2 * CAL_KINDS;
-        errors.0.copy_from_slice(&self.errors[at..at + CAL_KINDS]);
-        errors.1.copy_from_slice(&self.errors[at + CAL_KINDS..at + 2 * CAL_KINDS]);
+        errors.0.copy_from_slice(&held[at..at + CAL_KINDS]);
+        errors.1.copy_from_slice(&held[at + CAL_KINDS..at + 2 * CAL_KINDS]);
         Ok(errors)
     }
 
@@ -2178,11 +2201,20 @@ impl CalendarTables {
     /// the true value lies in both intervals and the value held errs by at
     /// most its distance to the far end of their intersection.
     pub(super) fn enclosed(&self, node: usize, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.enclosed_of(node, x, false)
+    }
+
+    /// `enclosed` with the proved parts of the errors alone (`proved`).
+    pub(super) fn enclosed_proved(&self, node: usize, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.enclosed_of(node, x, true)
+    }
+
+    fn enclosed_of(&self, node: usize, x: i64, proved: bool) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
         let value = self.node(node, x)?;
         if node == 0 || x <= 0 {
             return Ok((value, [0.0; CAL_KINDS]));
         }
-        let (mut error, limit_error) = self.error(x)?;
+        let (mut error, limit_error) = if proved { self.proved(x)? } else { self.error(x)? };
         let Some(&tail) = self.keep_tails.get(node - 1) else { return Ok((value, error)) };
         let limit = self.limit(x)?;
         for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
@@ -2252,7 +2284,8 @@ impl CalendarTables {
 }
 
 /// The calendar tables of one side by collocation in logarithmic time with
-/// an a-posteriori bound (final design §10, the time method; #407 P0 A).
+/// an a-posteriori error estimate (final design §10, the time method;
+/// #407 P0 A).
 ///
 /// The law. With the step's time law f (densities by class, `SideClasses`,
 /// and its atoms) and K_t ~ Binomial(n(x), 1 − e^{−r(x)t}) the lots ahead
@@ -2284,7 +2317,8 @@ impl CalendarTables {
 /// same sums with the embedded 7-point Gauss rule give the quadrature's
 /// own error estimate (as `PointIntegrals::omitted`).
 ///
-/// The bound. With R the right side above and D = T̂ − R[T̂] the defect of
+/// The error estimate (empirical: not a strict certificate, final design
+/// §10). With R the right side above and D = T̂ − R[T̂] the defect of
 /// the computed T̂, the error e = T̂ − T satisfies e = D + 𝒦e with the same
 /// nonnegative kernel, so with ‖·‖ the largest absolute value over
 /// v ∈ [0, V], π_x the mass of the lot's own reads and q_x the mass of the
@@ -2294,16 +2328,20 @@ impl CalendarTables {
 /// change, c̄ the mass of |change| per step of the reads. This propagation
 /// is a theorem.
 ///
-/// ‖D_x‖ is put together from parts of two standings.
-/// Theorems:
+/// ‖D_x‖ itself is not certified. What is published for it is put together
+/// from parts of two standings, and the two are published apart
+/// (`CalendarTables::proved` holds the first alone, `error` their sum).
+/// Proved:
 /// - D vanishes at the nodes. With g = R[T̂] on a segment and g₂ its
 ///   interpolant through the Lobatto points of twice the degree (the nodes,
 ///   where g = T̂, and the check points between them), T̂ − g₂ is a
 ///   polynomial and is at most the sum of the absolute values of its
 ///   Chebyshev coefficients over the whole segment;
-/// - the mass the panels leave past their end, the integrals' own left-out
-///   bounds and the removal mixtures' tails, each times the table's size.
-/// Embedded estimates (as `PointIntegrals::omitted` is one):
+/// - the mass the panels leave past their end and the removal mixtures'
+///   tails, each times the table's size.
+/// Embedded estimates (as `PointIntegrals::omitted` is one; they steer the
+/// order and the panels and tell how good the tables are, and they are no
+/// remainder bound):
 /// - the interpolation's remainder g₂ − g (g is analytic on a segment, not
 ///   a polynomial): twice the tail of g's Chebyshev coefficients past the
 ///   degree, the tail estimated from g₂'s own coefficients by a
@@ -2314,10 +2352,16 @@ impl CalendarTables {
 ///   is published with the table's whole size as its error
 ///   (`CalendarTables::unresolved`): never cut to a smaller one;
 /// - the time quadrature's error: the difference of the same sums under
-///   the embedded 7-point Gauss rule.
-/// A first-order (Lipschitz) bound between check points is not used: D is
-/// a difference of terms of slope O(1) in s, so it would need some 10⁵
-/// check points to certify 10⁻⁵.
+///   the embedded 7-point Gauss rule, and the integrals' own left-out
+///   bounds (`gauss_kronrod`, of the same kind).
+/// A certificate would have to bound the true residual over the whole of
+/// every segment, the quadrature's remainder, the inputs' errors and the
+/// rounding; none of that is done here, so no reading of these tables is
+/// certified and none may be passed on as a strict advantage. (A
+/// first-order Lipschitz bound of D term by term is no way to one: D is a
+/// difference of terms of slope O(1) in s, so it would need some 10⁵ check
+/// points for 10⁻⁵; a certificate has to keep the known polynomial's
+/// cancellation inside the residual.)
 ///
 /// The limit v = ∞ (the whole Keep law under the same time law and the
 /// same removal) is solved beside the nodes, with its own error and with F,
@@ -2574,6 +2618,7 @@ fn calendar_collocation(
     let mut tails_history = vec![[0.0_f64; 3]; count * m];
     let mut values = vec![0.0_f64; count * (nodes + 1) * CAL_KINDS];
     let mut errors = vec![0.0_f64; count * 2 * CAL_KINDS];
+    let mut proved_errors = vec![0.0_f64; count * 2 * CAL_KINDS];
     let mut series: Vec<Vec<Series>> = (0..m).map(|at| if keeps[at] {
         let ratio = pmfs[classes.serving[at]].ratio();
         (0..(nodes + 1) * CAL_KINDS).map(|_| {
@@ -2620,6 +2665,7 @@ fn calendar_collocation(
     let mut mean_time = vec![0.0_f64; count];
     let mut mean_running = 0.0_f64;
     let mut running = [[0.0_f64; CAL_KINDS]; 2];
+    let mut proved_running = [[0.0_f64; CAL_KINDS]; 2];
     let (mut worst_defect, mut worst_quadrature, mut worst_left_out) = (0.0_f64, 0.0_f64, 0.0_f64);
     // The kind a price-change kind reads through the change, and whether
     // through its absolute value.
@@ -2996,6 +3042,7 @@ fn calendar_collocation(
         // A kind whose coefficients do not decay (r ≥ 1), or whose check
         // fails, has no bound here: its error is the table's whole size.
         let mut defect = [0.0_f64; CAL_KINDS];
+        let mut proved_defect = [0.0_f64; CAL_KINDS];
         let mut unbounded = [false; CAL_KINDS];
         for segment in 0..segments {
             for kind in 0..CAL_KINDS {
@@ -3061,8 +3108,10 @@ fn calendar_collocation(
                 let unseen = floor + (2 * (2 * finer + 1)) as f64 * quadrature[kind];
                 if remainder.is_finite() && verified <= remainder + unseen {
                     defect[kind] = defect[kind].max(polynomial + remainder + floor);
+                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 } else {
                     unbounded[kind] = true;
+                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 }
             }
         }
@@ -3096,6 +3145,26 @@ fn calendar_collocation(
                     + change_mass * running[which][read].max(error[which][read]) + lower_mass * running[which][kind]) / denominator;
             }
         }
+        // The proved part alone, carried through the positions the same
+        // way: what the estimate would be were the interpolation's
+        // remainder, the quadrature rules' difference and the integrals'
+        // own left-out bounds all zero. Not a bound of the error.
+        let proved_share = beyond + mixture_tail;
+        let mut proved = [[0.0_f64; CAL_KINDS]; 2];
+        for (which, (parts, time)) in [(&proved_defect, last), (&[0.0; CAL_KINDS], whole_law[CAL_REST].abs())].into_iter().enumerate() {
+            for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                proved[which][kind] = (parts[kind] + proved_share * size(kind, time) + lower_mass * proved_running[which][kind]) / denominator;
+            }
+            for (kind, read, _) in through {
+                proved[which][kind] = (parts[kind] + proved_share * size(kind, time)
+                    + change_mass * proved_running[which][read].max(proved[which][read]) + lower_mass * proved_running[which][kind]) / denominator;
+            }
+            for kind in 0..CAL_KINDS {
+                proved_running[which][kind] = proved_running[which][kind].max(proved[which][kind]);
+            }
+        }
+        proved_errors[(x - 1) * 2 * CAL_KINDS..(x - 1) * 2 * CAL_KINDS + CAL_KINDS].copy_from_slice(&proved[0]);
+        proved_errors[(x - 1) * 2 * CAL_KINDS + CAL_KINDS..x * 2 * CAL_KINDS].copy_from_slice(&proved[1]);
         // The lot rests, fills or ends: at every node A + E^I + E^R lies
         // in [0, 1] to the three bounds together. A position whose tables
         // do not is published without a bound (the tables' whole size),
@@ -3162,8 +3231,9 @@ fn calendar_collocation(
     mean_time.truncate(reached);
     values.truncate(reached * (nodes + 1) * CAL_KINDS);
     errors.truncate(reached * 2 * CAL_KINDS);
+    proved_errors.truncate(reached * 2 * CAL_KINDS);
     Ok(CalendarTables {
-        grid: grid.clone(), seconds, positions: reached, values, errors,
+        grid: grid.clone(), seconds, positions: reached, values, errors, proved_errors,
         defect: worst_defect, quadrature: worst_quadrature, left_out: worst_left_out, unresolved, keep_tails: Vec::new(),
         fill_seconds, mean_time,
     })
@@ -5474,17 +5544,19 @@ pub(crate) struct CycleTruncation {
 /// 1. the booking of a change at its cell's right end, against its left
 ///    end (masses, seconds and lots filled are monotone in that time);
 /// 2. the tables' reads: every calendar table is the collocation's
-///    interpolant in time, per position, and a read at any time errs by at
-///    most the collocation's a-posteriori bound of that kind at that
-///    position (`calendar_collocation`), carried through the positions by
-///    a theorem. Of the bound's parts, the polynomial part of the defect
-///    between the nodes, the removal mixtures' tails and the mass the
-///    quadrature leaves out are theorems; the interpolation's remainder
-///    (from the coefficients' decay, checked against four times the
-///    degree) and the time quadrature's Kronrod–Gauss difference are
-///    embedded estimates, of the standing of `PointIntegrals::omitted`. An
-///    end's probability at a node also lies within what the Keep tail
-///    leaves of the whole law (`CalendarTables::enclosed`);
+///    interpolant in time, per position, and a read at any time is taken
+///    to err by the collocation's error estimate of that kind at that
+///    position (`CalendarTables::error`). That estimate is empirical, not
+///    a certificate (final design §10): its proved parts (the coefficient
+///    sum of the known polynomial difference, the removal mixtures' tails,
+///    the mass the quadrature leaves past its panels, and the propagation
+///    through the positions) are joined by two embedded estimates, the
+///    interpolation's remainder (a geometric tail fitted to the right
+///    side's coefficients and checked against four times the degree) and
+///    the time quadrature's Kronrod–Gauss difference; `empirical_mass`
+///    says how much of `mass` they carry. An end's probability at a node
+///    is also held within what the Keep tail leaves of the whole law
+///    (`CalendarTables::enclosed`);
 /// 3. the Cancel answer law's published discretization at every read of
 ///    the flight's answered share, and the fills an unanswered Cancel would
 ///    add past the last in-flight window (its unanswered share there, all
@@ -5518,6 +5590,14 @@ pub(crate) struct CycleTruncation {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TruncationError {
     pub mass: f64,
+    /// How much of `mass` (before its cap at one) rests on the calendar
+    /// tables' embedded estimates rather than on their proved parts
+    /// (`CalendarTables::error` against `proved`): the reads (2) and the
+    /// terminal flight's reads (4) taken with each. The tables carry no
+    /// certified remainder, so `mass`, and `money`, `seconds` and
+    /// `capital_seconds` with it, are empirical estimates in that part and
+    /// certify nothing by themselves (final design §10).
+    pub empirical_mass: f64,
     pub seconds: f64,
     pub money: f64,
     pub capital_seconds: f64,
@@ -5978,10 +6058,19 @@ fn truncated_cycle(
     let mut whole = vec![CalendarLot::default(); count + 1];
     let mut whole_errors = vec![CalendarLot::default(); count + 1];
     let mut read_errors = vec![CalendarLot::default(); count + 1];
+    // The proved parts of the same errors, for `TruncationError::empirical_mass`.
+    let mut proved_nodes: Vec<Vec<CalendarLot>> = vec![vec![CalendarLot::default(); count + 1]; months + 1];
+    let mut proved_whole = vec![CalendarLot::default(); count + 1];
+    let mut proved_reads = vec![CalendarLot::default(); count + 1];
     for k in 1..=count {
         let x = queue + k as i64;
         let (error, limit_error) = calendar.error(x)?;
         (whole[k], whole_errors[k], read_errors[k]) = (CalendarLot::of(&calendar.limit(x)?), CalendarLot::of(&limit_error), CalendarLot::of(&error));
+        let (error, limit_error) = calendar.proved(x)?;
+        (proved_whole[k], proved_reads[k]) = (CalendarLot::of(&limit_error), CalendarLot::of(&error));
+        for (node, lots) in proved_nodes.iter_mut().enumerate() {
+            lots[k] = CalendarLot::of(&calendar.enclosed_proved(node, x)?.1);
+        }
     }
     // The Cancel answer steps from its sending, and the share never answered.
     let mut answers: Vec<(f64, f64)> = Vec::new();
@@ -6024,8 +6113,8 @@ fn truncated_cycle(
     let tails = table.removal_bound;
     let state_money = count as f64 * ((edge.abs() + money_per_tick.abs() * (abs_keep + abs_flight)) * (1.0 + tails));
     // The reading error of the calendar tables (`TruncationError` 2): each
-    // table at node g and lot k within `errors` (the collocation's
-    // a-posteriori bound, the removal mixtures' tails and the quadratures'
+    // table at node g and lot k within `errors` (the collocation's error
+    // estimate, empirical: the removal mixtures' tails and the quadratures'
     // left-out mass inside it). Σ over the lots of a node's errors of one
     // field:
     let summed = |node: usize, field: fn(&CalendarLot) -> f64| errors[node].iter().map(field).sum::<f64>();
@@ -6120,6 +6209,7 @@ fn truncated_cycle(
         // law, the limit, bounds what is left out), and a read between
         // nodes errs by at most the lots' bound over all times.
         let (mut terminal_mass, mut terminal_seconds) = (0.0_f64, 0.0_f64);
+        let (answered_steps, past_steps);
         {
             let mut extra = vec![[0.0_f64; 4]; count + 1];
             // The Keep tables at v + s mixed over the answer steps s: every
@@ -6161,6 +6251,7 @@ fn truncated_cycle(
             terminal_mass += past * (summed(months, |lot| lot.fill) + whole_error(|lot| lot.fill)) + (answered - past) * interpolation[0];
             terminal_seconds += past * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds))
                 + (answered - past) * interpolation[1];
+            (answered_steps, past_steps) = (answered, past);
             terminal_mass += never * (((whole[count].recede - at[count].recede).max(0.0) + whole_errors[count].recede) * count as f64
                 + count as f64 * tails + summed(g, |lot| lot.fill) + whole_error(|lot| lot.fill));
             terminal_seconds += never * (count as f64 * tails * whole_rest + summed(g, |lot| lot.rest_seconds)
@@ -6416,6 +6507,21 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
+        // The same sums of the tables' errors in (2) and (4), with the
+        // estimates and with their proved parts.
+        let of_reads = |nodes: &[Vec<CalendarLot>], reads: &[CalendarLot], limits: &[CalendarLot]| -> f64 {
+            let summed = |node: usize, field: fn(&CalendarLot) -> f64| nodes[node].iter().map(field).sum::<f64>();
+            let cells = |field: fn(&CalendarLot) -> f64| (summed(settled, field)
+                + (settled + 1..=g).map(|h| summed(h, field) + summed(h - 1, field)).sum::<f64>()) * 2.0 * live;
+            let fills = |lots: &[CalendarLot]| lots.iter().map(|lot| lot.fill).sum::<f64>();
+            let table_reads = 2.0 * (live * (2.0 * summed(g, |lot| lot.fill + lot.improve + lot.recede) + nodes[g].last().map_or(0.0, |lot| lot.fill))
+                + cells(|lot| lot.improve) + cells(|lot| lot.recede));
+            let terminal = 2.0 * answered_steps * reads[count].recede * count as f64
+                + past_steps * (summed(months, |lot| lot.fill) + fills(limits)) + (answered_steps - past_steps) * fills(reads)
+                + never * (limits[count].recede * count as f64 + summed(g, |lot| lot.fill) + fills(limits));
+            table_reads + 2.0 * live * terminal
+        };
+        error.empirical_mass = ((of_reads(&errors, &read_errors, &whole_errors) - of_reads(&proved_nodes, &proved_reads, &proved_whole)) / 2.0).max(0.0);
         error.money = 2.0 * state_money * error.mass + mark_money;
         error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v, live)?.0;
         // (7) And no sum exceeds what the quantities themselves allow: the
