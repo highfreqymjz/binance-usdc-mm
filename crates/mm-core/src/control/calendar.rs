@@ -250,6 +250,16 @@ pub(crate) struct CalendarOutput {
     /// inside it beyond the hull of its two node scores, its node values'
     /// own errors included.
     pub errors: Vec<Vec<f64>>,
+    /// Per published segment and state, the largest bound on the state's
+    /// own value error at any time inside it, its two nodes included: the
+    /// part of `errors` that is not the computed values' distance from
+    /// their chord.
+    pub segment_errors: Vec<Vec<f64>>,
+    /// Per published segment and adjacent pair (n, n + 1), the computed
+    /// difference V̂(n + 1) − V̂(n) at the times inside it beyond the chord
+    /// of its two node differences (the right node at its left limit): the
+    /// band of the difference itself, without either value's own error.
+    pub pair_bands: Vec<Vec<f64>>,
     /// Funding cash per long lot settled at each published node.
     pub settlements: Vec<f64>,
     /// Per published node, each state's own value error.
@@ -1628,7 +1638,8 @@ pub(crate) fn calendar_values(
     };
     let mut output = CalendarOutput {
         residuals: [vec![0.0; count], vec![0.0; count]],
-        nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
+        nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), segment_errors: Vec::new(), pair_bands: Vec::new(),
+        settlements: Vec::new(), value_errors: Vec::new(),
         at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, whole_seconds: 0.0, band: None,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
@@ -1688,7 +1699,20 @@ pub(crate) fn calendar_values(
                 }).fold(0.0_f64, f64::max);
                 segment[at] + off
             }).collect();
+            let prior_errors = output.value_errors.last().map_or(&[][..], |errors| errors.as_slice());
+            let own: Vec<f64> = (0..count).map(|at|
+                segment[at].max(errors[at]).max(prior_errors.get(at).copied().unwrap_or(0.0))).collect();
+            let pairs: Vec<f64> = (0..count.saturating_sub(1)).map(|pair| {
+                let right = values[pair + 1] - values[pair] - settled * (inputs.lots[pair + 1] - inputs.lots[pair]) as f64;
+                let left = prior_scores[pair + 1] - prior_scores[pair];
+                inside.iter().map(|(between, computed)| {
+                    let share = (between - previous) / (time - previous);
+                    (computed[pair + 1] - computed[pair] - left - share * (right - left)).abs()
+                }).fold(0.0_f64, f64::max)
+            }).collect();
             output.errors.push(band);
+            output.segment_errors.push(own);
+            output.pair_bands.push(pairs);
         }
         output.nodes.push(time);
         output.scores.push(values.to_vec());
