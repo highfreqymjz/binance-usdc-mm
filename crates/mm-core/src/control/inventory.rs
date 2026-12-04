@@ -377,6 +377,12 @@ pub struct InventoryValues {
     /// difference of two states at one time does not (`relative`).
     common_rate: Vec<f64>,
     common_spread: Vec<f64>,
+    /// The statistical part of the whole cycles' local residuals (R3 §4,
+    /// §11: the answer laws' resolution, `calendar::Evaluated::
+    /// statistical`): the largest per cycle evaluation and its mean over
+    /// them. A prediction error of the identified model, not a numerical
+    /// one: in no error of these values, published apart.
+    statistical_residual: (f64, f64),
     /// Per node, the Funding cash per long lot settled exactly there (zero
     /// elsewhere): the node's scores include it, so V just below the node
     /// (less time left: the settlement has passed) is its score less this
@@ -616,6 +622,7 @@ impl InventoryValues {
             || self.relative.len() != width.saturating_sub(1)
             || self.common_rate.len() != width || self.common_spread.len() != width
             || self.common_rate.iter().chain(&self.common_spread).any(|error| !(error.is_finite() && *error >= 0.0))
+            || ![self.statistical_residual.0, self.statistical_residual.1].iter().all(|part| part.is_finite() && *part >= 0.0)
             || self.relative.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
@@ -1597,6 +1604,24 @@ impl SolvePlan {
     }
 }
 
+/// `InventoryValues::statistical_residual` from the line's evaluation per
+/// state (`calendar::CalendarOutput::residuals`) and, near a boundary, the
+/// recursion's largest and sum over its evaluations: the largest of both,
+/// and the mean over the recursion's evaluations (else over the quoting
+/// states the line evaluated).
+fn statistical(line: &[f64], recursion: Option<((f64, f64), usize)>) -> (f64, f64) {
+    let quoting: Vec<f64> = line.iter().copied().filter(|part| *part > 0.0).collect();
+    let line_largest = quoting.iter().copied().fold(0.0_f64, f64::max);
+    let line_mean = if quoting.is_empty() { 0.0 } else { quoting.iter().sum::<f64>() / quoting.len() as f64 };
+    let statistical = match recursion {
+        Some(((largest, sum), evaluations)) if evaluations > 0 => (largest.max(line_largest), sum / evaluations as f64),
+        _ => (line_largest, line_mean),
+    };
+    eprintln!("inventory values: statistical part of the cycles' local residual (the answer laws' resolution, published apart): largest {:.3e}, mean {:.3e}",
+        statistical.0, statistical.1);
+    statistical
+}
+
 impl InventoryPolicy {
     /// Values of the fixed published policy on the finite calendar (#407 K6,
     /// final design §10): from the authorized terminal disposal at t = 0,
@@ -1626,7 +1651,7 @@ impl InventoryPolicy {
     /// A state of no closed class takes the largest of every class's. The
     /// bounds without the Cancel answer law's steps are logged beside.
     fn far_error(
-        &self, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution, residuals: &[Vec<f64>; 2], work: &mut dyn SolverWork,
+        &self, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution, residuals: &[Vec<f64>; 3], work: &mut dyn SolverWork,
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
         let count = self.states.len();
         let quoting = |at: usize| self.states[at].reference_action.is_some();
@@ -1707,6 +1732,7 @@ impl InventoryPolicy {
                 // A far value is read at any time: its gain carries the far
                 // part's common rate beside its own certified error.
                 common_rate: common_rate.clone(), common_spread,
+                statistical_residual: statistical(&residuals[2], None),
                 far: Some(FarValues {
                     constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(),
                     gain_error: solution.gain_error + common_rate.iter().copied().fold(0.0_f64, f64::max),
@@ -1795,6 +1821,7 @@ impl InventoryPolicy {
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count], proved: false, relative, common_rate, common_spread,
+            statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
         };
@@ -3531,7 +3558,7 @@ mod tests {
             errors: vec![errors.clone()], segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; errors.len() - 1]],
             value_errors: vec![errors.clone(), errors.clone()],
             settlements: vec![0.0; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
-            relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], far: None, unknown_constants: None,
+            relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
         };
         let (early, late) = (at(10.0, 10.0), at(20.0, 20.0));
         let (early_error, late_error) = (early.clock_error(0).unwrap(), late.clock_error(0).unwrap());
@@ -3557,7 +3584,7 @@ mod tests {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
             errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
             pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
-            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], far: None, unknown_constants: None,
+            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
         };
         let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
         // Band 2·(2 small), each state's own value error once: 6 small.
@@ -3584,7 +3611,7 @@ mod tests {
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
                 errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
                 pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
-                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], far: None, unknown_constants: None,
+                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             };
             let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
             // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).
