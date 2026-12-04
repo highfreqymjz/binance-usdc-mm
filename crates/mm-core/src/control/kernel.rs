@@ -5302,6 +5302,17 @@ pub(crate) struct CycleRow {
     /// with calendar nodes).
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
+    /// The mass of the row on which the policy's Cancel is never answered
+    /// (the own-side changes times the answer law's share with no answer
+    /// by its last step). The law above takes such an order as ended at
+    /// the flight's settled time with the fills it has then; in the model
+    /// it stays out for good (behind the touch after an improving change,
+    /// at the front after a receding one) and its cycle does not end. This
+    /// is no error bound of the fields above in seconds or money (those
+    /// have none on this mass): it is the probability the published law
+    /// misplaces, for a reader to price at its values' whole range, as the
+    /// mass still running at a truncation's last node is.
+    pub unanswered: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -5330,7 +5341,7 @@ fn cycle_branch(
     let mut row = CycleRow {
         probability, ended: vec![0.0; count + 1], ended_seconds: vec![0.0; count + 1], holding: vec![0.0; count + 1],
         profit: 0.0, requests: 1.0, capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(),
-        flight_fills: vec![0.0; count + 1],
+        flight_fills: vec![0.0; count + 1], unanswered: 0.0,
     };
     // Lot j's tables, lot 0 filled at the Post.
     let lot = |j: usize| if j == 0 { ContinuationLot { fill: 1.0, ..ContinuationLot::default() } } else { steps[j - 1] };
@@ -5390,6 +5401,7 @@ fn cycle_branch(
             }
         }
         row.flight.seconds += changed * settled;
+        row.unanswered += changed * flight.alive;
         for i in 1..=remaining {
             // By the settled time (the windows are nondecreasing in it).
             let (filled, marked) = (flight.window[i], flight.window_mark[i].abs());
@@ -5451,6 +5463,8 @@ pub(crate) struct CycleLaw {
     pub seconds_slack: f64,
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
+    /// Σ over the accepted rows of `CycleRow::unanswered`.
+    pub unanswered: f64,
 }
 
 /// (gain, score) of a law at a state, compared gain first (`smdp`'s
@@ -5471,7 +5485,7 @@ impl ReferenceCycle {
             rejected: allocation.rejected, rejected_seconds: allocation.rejected_seconds,
             profit: 0.0, requests: allocation.rejected,
             capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0, seconds_slack: 0.0,
-            flight: FlightSlack::default(), flight_fills: vec![0.0; width],
+            flight: FlightSlack::default(), flight_fills: vec![0.0; width], unanswered: 0.0,
         };
         for (row, &mass) in self.rows.iter().zip(&allocation.accepted) {
             if mass == 0.0 {
@@ -5487,6 +5501,7 @@ impl ReferenceCycle {
             law.requests += mass * row.requests;
             law.capital_seconds += mass * row.capital_seconds;
             law.seconds_slack += mass * row.seconds_slack;
+            law.unanswered += mass * row.unanswered;
             law.flight.seconds += mass * row.flight.seconds;
             law.flight.money += mass * row.flight.money;
         }
@@ -5680,8 +5695,11 @@ pub(crate) struct CycleTruncation {
     pub terminal_order_money: f64,
     pub terminal_order_seconds: f64,
     pub terminal_order_capital_seconds: f64,
-    /// Per successor k = 0..=L, an upper bound on the error of `ended[k]`
-    /// from the calendar tables' reads (`TruncationError` 2 by entry): the
+    /// Per successor k = 0..=L, an upper bound on the absolute error of
+    /// `ended[k]`, the cumulative P(σ ≤ v, F = k) at this node (not of its
+    /// increment over a cell), from the calendar tables' reads alone
+    /// (`TruncationError` 2 by entry; the other terms stay in
+    /// `TruncationError::mass_without_reads`): the
     /// order filled in full by A's bound at its last lot; a change with j
     /// lots filled by the bounds of E^I and E^R at lots j and j + 1, read
     /// once for the cells whose flights have settled by this node (their
@@ -5755,6 +5773,13 @@ pub(crate) struct CycleTruncation {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TruncationError {
     pub mass: f64,
+    /// `mass` without the tables' reads (2): the booking (1), the flights
+    /// (3), the terminal flight (4), the Post's delay and rejections (5)
+    /// and the joint law (8) alone, capped at one as `mass` is. A reader
+    /// that prices the tables' reads by entry (`CycleTruncation::
+    /// ended_error`, `running_error`) takes this one beside them, so the
+    /// reads are counted once.
+    pub mass_without_reads: f64,
     pub seconds: f64,
     pub money: f64,
     pub capital_seconds: f64,
@@ -6673,8 +6698,9 @@ fn truncated_cycle(
         let last_fill = errors[g].last().map_or(0.0, |lot| lot.fill);
         // The holdings of changed orders differ with the cell (the
         // never-answered share's), so every cell's errors count there.
+        let reads_mass = 2.0 * (live * (2.0 * resting_error + last_fill) + changes);
         add(
-            2.0 * (live * (2.0 * resting_error + last_fill) + changes),
+            reads_mass,
             2.0 * (live * 2.0 * summed(g, |lot| lot.rest_seconds)
                 + (every_cell(|lot| lot.improve) + every_cell(|lot| lot.recede)) * v),
         );
@@ -6727,6 +6753,7 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
+        error.mass_without_reads = ((moved - reads_mass) / 2.0).clamp(0.0, 1.0);
         error.money = 2.0 * state_money * error.mass + mark_money;
         error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v, live)?.0;
         // (7) And no sum exceeds what the quantities themselves allow: the
@@ -7646,7 +7673,7 @@ mod cycle_row_tests {
         use super::{CycleRow, FlightSlack, PostDelay, ReferenceCycle, RejectionLaw};
         let branch = |probability: f64| CycleRow {
             probability, ended: vec![0.5, 0.5], ended_seconds: vec![0.5, 0.5], holding: vec![1.0, 0.0], profit: 0.0, requests: 1.0,
-            capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2],
+            capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2], unanswered: 0.0,
         };
         let cycle = ReferenceCycle {
             side: 1, rows: vec![branch(0.2), branch(0.3), branch(0.5)],
