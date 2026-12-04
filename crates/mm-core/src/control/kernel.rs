@@ -402,111 +402,88 @@ impl InventoryReview {
         Ok(price)
     }
 
-    /// The pieces of every row's event time at each calendar node v_g
-    /// (`QueueCalendar`): the row's bucket within [0, v_g] cut at the points
-    /// v_g − v_h (h = 0..g, v_0 = 0), each piece with its exact point mass
-    /// and conditional mean time (`row_piece`), normalized as
-    /// `live_point_rows` normalizes the rows. A piece's remaining time
-    /// v_g − t then lies in one cell between adjacent nodes, where the
-    /// tables are linear, so reading them at the piece's mean time is exact.
-    /// Work: one quadrature per piece (shared through the integral cache).
-    /// The pieces of each calendar node, in node order, until `deadline` or
-    /// the solver's resources stop them: then the nodes computed so far and
-    /// `true` (the cycles carry their truncation only up to the last of
-    /// them, and the calendar values count every later end at the largest
-    /// value range, `calendar::calendar_values`).
-    ///
-    /// A row's pieces are taken in time order; once what is left of the row
-    /// before v_g is below the resolution of its mass (ε times it, or
-    /// MIN_POSITIVE/ε), the rest is one piece at its own mean time, and its
-    /// mass, which the reading of that piece may misplace, is the node's
-    /// resolution (the second vector, normalized; with the mass the
-    /// quadratures left out, `InventoryReviewKernel::omitted`).
-    fn calendar_pieces(&mut self, calendar: &[f64], work: &mut dyn SolverWork) -> Result<(Vec<Vec<CalendarPiece>>, Vec<f64>)> {
+    /// The step's time law as the calendar collocation reads it
+    /// (`StepTimeLaw`), handed to `run`: each row's first-arrival density
+    /// λ_r(t)S(t) at any time t of its bucket (its own hazard at t, with
+    /// the row's published touch-outcome share of a trade, or up share of a
+    /// shift, as `row_piece` integrates it) with the row's price at t
+    /// (`row_price`), normalized as `live_point_rows` normalizes the rows;
+    /// the row on which nothing happens by the horizon as its atom. The
+    /// rows of every bucket of one source share its density, so the law is
+    /// smooth across the buckets.
+    fn with_time_law<R>(&self, scale: f64, run: impl FnOnce(&StepTimeLaw<'_>) -> Result<R>) -> Result<R> {
+        let point = self.kernel.point.as_ref().ok_or("Unknown: live review has no point hazards")?;
+        let prices = self.kernel.point_prices.as_ref()
+            .ok_or("Unknown: live review row lacks its conditional price response")?;
         let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
         if !(total.is_finite() && total > 0.0) {
             return Err("Unknown: live review has no point probability mass".into());
         }
-        work.charge(calendar.len().saturating_mul(self.rows.len() + calendar.len()))?;
-        let mut nodes = Vec::with_capacity(calendar.len());
-        let mut resolution = vec![0.0_f64; calendar.len()];
-        for (g, &v) in calendar.iter().enumerate() {
-            let cuts: Vec<f64> = std::iter::once(0.0).chain(calendar[..=g].iter().copied()).map(|node| v - node).collect();
-            reserve_solver_items::<CalendarPiece>(work, self.rows.len().saturating_add(cuts.len().saturating_mul(16)))?;
-            let mut pieces = Vec::new();
-            for index in 0..self.rows.len() {
-                let (event, support, whole) = (self.rows[index].event, self.rows[index].time_support_seconds, self.rows[index].point);
-                if event == EventTag::Horizon {
-                    // Nothing by the review's horizon: one time, counted once v reaches it.
-                    if support.upper <= v && whole.probability > 0.0 {
-                        let price = whole.price.ok_or("Unknown: live review row lacks its conditional price response")?;
-                        pieces.push(CalendarPiece {
-                            row: index, mass: whole.probability / total, seconds: support.upper,
-                            change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
-                        });
-                    }
+        let spread = self.touch.spread_ticks();
+        let horizon = self.rows.iter().map(|row| row.time_support_seconds.upper).fold(0.0, f64::max);
+        let price_at = |row: &StepRow, seconds: f64| -> Result<PointPrice> {
+            let mut price = prices.price(&self.kernel.memory_h, &self.touch, row, seconds)?;
+            if let Some(measure) = row.measure {
+                price.change_ticks = prices.branch_impact.get(measure)
+                    .ok_or("price response lacks the row's channel")?.tail(0) + price.carried_ticks;
+            }
+            Ok(price)
+        };
+        let density = |seconds: f64, out: &mut Vec<CalendarPiece>| -> Result<()> {
+            let survival = point.survival(seconds) / total;
+            for (index, row) in self.rows.iter().enumerate() {
+                let support = row.time_support_seconds;
+                if row.event == EventTag::Horizon || !(support.lower <= seconds && seconds < support.upper) {
                     continue;
                 }
-                if support.lower >= v {
-                    continue;
-                }
-                let end = support.upper.min(v);
-                let mut points: Vec<f64> = cuts.iter().copied().filter(|&cut| cut > support.lower && cut < end).collect();
-                if points.is_empty() && end == support.upper {
-                    if whole.probability > 0.0 {
-                        let price = whole.price.ok_or("Unknown: live review row lacks its conditional price response")?;
-                        pieces.push(CalendarPiece {
-                            row: index, mass: whole.probability / total, seconds: whole.elapsed_seconds,
-                            change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
-                        });
+                let rate = match (row.event, row.aggregate_channel) {
+                    (EventTag::AggregateTrade { .. }, Some(channel)) if channel < point.baseline.len() => {
+                        let share = row.measure.and_then(|measure| prices.branch_mass.get(measure).copied())
+                            .ok_or("Unknown: no joint law of the service quantity and its marks")?;
+                        point.rate(channel, seconds) * share
                     }
-                    continue;
-                }
-                points.push(support.lower);
-                points.push(end);
-                points.sort_by(f64::total_cmp);
-                points.dedup();
-                // The row before v: its mass and first moment, to tell what
-                // the pieces taken so far leave of it.
-                let span = self.row_piece(index, support.lower, end, work)?;
-                let (span_mass, span_moment) = (span.probability, span.probability * span.elapsed_seconds);
-                let floor = (f64::EPSILON * span_mass).max(f64::MIN_POSITIVE / f64::EPSILON);
-                let (mut taken, mut taken_moment) = (0.0_f64, 0.0_f64);
-                for (at, pair) in points.windows(2).enumerate() {
-                    let left = span_mass - taken;
-                    if at > 0 && left <= floor {
-                        // The rest of the row, below its resolution: one piece.
-                        if left > 0.0 {
-                            let seconds = ((span_moment - taken_moment) / left).clamp(pair[0], end);
-                            let price = self.row_price(index, seconds, work)?;
-                            pieces.push(CalendarPiece {
-                                row: index, mass: left / total, seconds,
-                                change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
-                            });
-                        }
-                        resolution[g] += floor / total;
-                        break;
+                    (EventTag::TouchShift { side, up }, _) => {
+                        let side_index = usize::from(side < 0);
+                        let up_share = if spread <= 1 { 0.0 } else { point.up_fraction[side_index] };
+                        point.shift[side_index] * if up { up_share } else { 1.0 - up_share }
                     }
-                    let piece = self.row_piece(index, pair[0], pair[1], work)?;
-                    if piece.probability > 0.0 {
-                        taken += piece.probability;
-                        taken_moment += piece.probability * piece.elapsed_seconds;
-                        let price = self.row_price(index, piece.elapsed_seconds, work)?;
-                        pieces.push(CalendarPiece {
-                            row: index, mass: piece.probability / total, seconds: piece.elapsed_seconds,
-                            change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
-                        });
-                    }
+                    _ => return Err("review row lacks its event source".into()),
+                };
+                if rate > 0.0 {
+                    let price = price_at(row, seconds)?;
+                    out.push(CalendarPiece {
+                        row: index, mass: rate * survival, seconds,
+                        change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
+                    });
                 }
             }
-            nodes.push(pieces);
+            Ok(())
+        };
+        let survival = |seconds: f64| point.survival(seconds) / total;
+        let mut atoms = Vec::new();
+        // |carried| ≤ |Ψ(L; h_t)| + Σ |cᵀΦ(L)·h|, and a row's change is its
+        // carried part plus a constant of the row.
+        let decays = prices.beta.len();
+        let carried_bound = prices.base_ticks.abs() + self.kernel.memory_h.iter().enumerate()
+            .map(|(j, channel)| channel.iter().enumerate().map(|(k, held)| (prices.response[j * decays + k] * held).abs()).sum::<f64>())
+            .sum::<f64>();
+        let mut constant = 0.0_f64;
+        for (index, row) in self.rows.iter().enumerate() {
+            let price = row.point.price.ok_or("Unknown: live review row lacks its conditional price response")?;
+            constant = constant.max((price.change_ticks - price.carried_ticks).abs());
+            if row.event == EventTag::Horizon && row.point.probability > 0.0 {
+                atoms.push(CalendarPiece {
+                    row: index, mass: row.point.probability / total, seconds: row.time_support_seconds.upper,
+                    change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
+                });
+            }
         }
-        // Every row mass and piece is within what the quadratures left out.
-        let omitted = self.kernel.omitted / total;
-        for value in &mut resolution {
-            *value += omitted;
-        }
-        Ok((nodes, resolution))
+        let rate_bound = (point.baseline.iter().sum::<f64>() + point.coefficients.iter().flatten().map(|value| value.abs()).sum::<f64>()
+            + point.shift[0] + point.shift[1]) / total;
+        run(&StepTimeLaw {
+            scale, horizon, rate_bound, change_bound: carried_bound + constant,
+            survival: &survival, density: &density, atoms,
+        })
     }
 
     /// The command nodes of `rows` (those of `live_point_rows` or
@@ -773,25 +750,24 @@ impl InventoryReview {
     /// failed law.
     ///
     /// With `calendar`, the law also carries the calendar the reference's
-    /// cycles are cut at (`CalendarRequest`), its nodes chosen here from the
-    /// truncation law itself. The first nodes are the previous calendar's,
-    /// then the review's expected row time doubling to the horizon (from it
-    /// without a previous one); they stop at the first node at which every
+    /// cycles are cut at (`CalendarRequest`) and its tables
+    /// (`calendar_collocation`). The tables end at the first time, of the
+    /// review's expected row time doubling to the horizon, at which every
     /// cycle's running mass is within the stop target
     /// (`model_cycle_running_bound`: the Keep phase by v less the flights'
-    /// settling time, plus the Cancels never answered). Without a
-    /// refinement target that one solve is the calendar. With one, the
-    /// previous calendar's cells are first merged where together they moved
-    /// no more than it (when that calendar met its own), and every cell over
-    /// which some lot's law (filled, ended by an own-side change, resting)
-    /// moves by more is halved and the calendar solved again, until no cell
-    /// does, a cell is too narrow to halve in binary64 (a jump of the time
-    /// law, kept whole), or the next solve does not fit: its memory
-    /// (`calendar_solve_bytes`, admitted before it runs) or its work and
-    /// time (the last measured solve scaled by the estimates' ratio). The
-    /// last finished one is kept, its cells' changes published
-    /// (`QueueCalendar::cells`); a first calendar that does not fit has its
-    /// cells merged in pairs until it does.
+    /// settling time, plus the Cancels never answered). Their time nodes
+    /// are the collocation's (`CalendarGrid`: segments at the multiples of
+    /// the review horizon whose atom still weighs more than the error
+    /// target, Chebyshev–Lobatto points in logarithmic time on each). The
+    /// order starts at the previous calendar's (8 without one) and is
+    /// doubled, or the time quadrature's panels halved, whichever part of
+    /// the error estimate is the larger, until the estimate summed over
+    /// each cycle's positions is within the error target or the next solve
+    /// does not fit: its memory (`calendar_solve_bytes`, admitted before it runs) or
+    /// its work and time (the last measured solve scaled by the estimates'
+    /// ratio). The last finished one is kept, with the estimate it reached
+    /// (`QueueCalendar::reached`): a target not met is reported, the tables
+    /// are never cut to meet it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_service_law(
         &mut self, in_flight_seconds: f64, removal: &super::model::QueueRemovalLaw, own_lots: i64,
@@ -848,135 +824,102 @@ impl InventoryReview {
             if !(request.horizon.is_finite() && request.horizon > 0.0)
                 || !(request.stop_target.is_finite() && request.stop_target > 0.0)
                 || request.refine.is_some_and(|target| !(target.is_finite() && target > 0.0))
+                || request.reads.iter().flat_map(|ranges| ranges.iter()).any(|&(first, last)| !(1 <= first && first <= last))
             {
                 return Err("invalid calendar request".into());
             }
-            // The first nodes: the previous calendar's (`CalendarRequest::
-            // previous`) within the horizon, two cells merged where together
-            // they moved no more than the target there, and the horizon;
-            // without one, the review's expected row time doubling to the
-            // horizon. Its cells too narrow to halve (a jump of the time law:
-            // a step at a fixed time) stay whole.
-            // The positions whose nodes are solved: each read range reaching
-            // down by the most lots removal takes ahead of its first by the
-            // last node (the binomial window's largest count; the cycles have
-            // ended there but for the target), merged.
-            let ranges_by = |last_node: f64, work: &mut dyn SolverWork| -> Result<[Vec<(i64, i64)>; 2]> {
-            let mut solved_ranges: [Vec<(i64, i64)>; 2] = [Vec::new(), Vec::new()];
-            for (index, side) in [-1_i8, 1].into_iter().enumerate() {
-                let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(request.reads[index].len());
-                for &(first, last) in request.reads[index] {
-                    if !(1 <= first && first <= last) {
-                        return Err("invalid calendar read range".into());
-                    }
-                    let ahead = (first - 1 - own_lots).max(0);
-                    let rate = released.ahead_rate(side, ahead, level_lots[index]);
-                    let (window, _, steps) = binomial_window(ahead.unsigned_abs(), -(-rate * last_node).exp_m1(), f64::EPSILON);
-                    work.charge(steps)?;
-                    let reach = window.iter().map(|&(removed, _)| removed).max().unwrap_or(0);
-                    ranges.push(((first - i64::try_from(reach).unwrap_or(i64::MAX)).max(1), last));
-                }
-                ranges.sort_unstable();
-                let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
-                for (first, last) in ranges {
-                    match merged.last_mut() {
-                        Some(held) if first <= held.1 + 1 => held.1 = held.1.max(last),
-                        _ => merged.push((first, last)),
-                    }
-                }
-                solved_ranges[index] = merged;
-            }
-            Ok(solved_ranges)
-            };
             let reads = [request.reads[0].to_vec(), request.reads[1].to_vec()];
-            let mut irreducible: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            let mut nodes: Vec<f64> = Vec::new();
-            if let Some(previous) = request.previous.and_then(|calendar| calendar.0.as_ref()) {
-                // Cells are merged only when refining, and only from a
-                // calendar that met its own refinement target (its changes
-                // then bound the merged cells'); otherwise it is renewed as
-                // it stands.
-                let met = request.refine.is_some() && request.previous.and_then(QueueCalendar::reached)
-                    .zip(previous.refine).is_some_and(|(reached, target)| reached <= target);
-                let changes = if met { previous.cells.get().map_or(&[][..], Vec::as_slice) } else { &[][..] };
-                let merge_target = request.refine.unwrap_or(0.0);
-                let mut held = 0.0_f64;
-                for (index, &v) in previous.seconds.iter().enumerate().filter(|&(_, &v)| v < request.horizon) {
-                    let here = changes.get(index).copied().unwrap_or(f64::INFINITY);
-                    let next = changes.get(index + 1).copied().unwrap_or(f64::INFINITY);
-                    let jumps = previous.irreducible.get().is_some_and(|cells| cells.contains(&v.to_bits()));
-                    if held + here + next <= merge_target && !jumps {
-                        held += here;
-                        continue;
-                    }
-                    held = 0.0;
-                    nodes.push(v);
-                    if jumps {
-                        irreducible.insert(v.to_bits());
-                    }
-                }
-            }
-            // Past the previous calendar's last node (or from the review's
-            // expected row time e without one), doubling below the horizon:
-            // each cell then holds about as many of the step's events as all
-            // those below it, and the stop test finds its node wherever this
-            // cut's cycles end.
-            let mut node = nodes.last().map_or(law.expected_seconds, |&last| 2.0 * last);
+            let target = request.refine.unwrap_or(request.stop_target);
+            // The last time: the first of the review's expected row time
+            // doubling to the horizon at which every cycle's running mass
+            // is within the stop target (each step then holds about as many
+            // of the step's events as all those below it).
+            let mut candidates = Vec::new();
+            let mut node = law.expected_seconds;
             while node.is_finite() && node > 0.0 && node < request.horizon {
-                nodes.push(node);
+                candidates.push(node);
                 node *= 2.0;
             }
-            nodes.push(request.horizon);
-            reserve_solver_items::<f64>(work, nodes.len().saturating_mul(4))?;
+            candidates.push(request.horizon);
+            reserve_solver_items::<f64>(work, candidates.len().saturating_mul(4))?;
+            let running = self.model_cycle_running_bound(execution, in_flight_seconds, &candidates, work)?;
+            let last = running.iter().position(|&left| left <= request.stop_target).map_or(request.horizon, |at| candidates[at]);
+            // The segments: a step on which nothing happens by the review
+            // horizon H is an atom of the time law, which leaves a jump of
+            // the tables' slope at every multiple kH, weighted by the
+            // atom's mass to the k: a segment ends at each whose weight is
+            // above the error target.
+            let breaks = self.with_time_law(law.expected_seconds, |time| {
+                let mut breaks = vec![0.0];
+                let atom = time.atoms.iter().map(|atom| atom.mass).fold(0.0, f64::max);
+                let (mut weight, mut at) = (atom, time.horizon);
+                while weight > target && at < last {
+                    breaks.push(at);
+                    weight *= atom;
+                    at += time.horizon;
+                }
+                breaks.push(last);
+                Ok(breaks)
+            })?;
+            let previous = request.previous.and_then(|calendar| calendar.0.as_ref());
+            // A renewed calendar starts at the previous one's order and
+            // panels, and a step below where that one reached its own
+            // target with room: the estimate falls geometrically in the
+            // order, so half the order has about its square root, and the
+            // order is halved when that is within this target (the panels
+            // likewise, when the quadrature's part alone is). The loop
+            // below still doubles it again if the estimate asks for it.
+            let (mut order, mut halvings) = previous.map_or((8, 0), |previous| {
+                let (mut order, mut halvings) = (previous.grid.order, previous.grid.halvings);
+                if let Some(&(reached, _, quadrature)) = previous.reached.get() {
+                    if order >= 16 && reached.sqrt() <= target {
+                        order /= 2;
+                    }
+                    if halvings > 0 && quadrature.sqrt() <= target {
+                        halvings -= 1;
+                    }
+                }
+                (order, halvings)
+            });
             let mut kept: Option<std::sync::Arc<CalendarLaw>> = None;
-            let (mut rounds, mut stopped) = (0_usize, "every cell within the target");
+            let (mut rounds, mut stopped) = (0_usize, "the error bound within the target");
             // The last solve's measured cost against its estimate.
-            let mut measured: Option<(f64, f64, std::time::Duration)> = request.previous
-                .and_then(|calendar| calendar.0.as_ref()).and_then(|previous| previous.cost.get().copied());
+            let mut measured: Option<(f64, f64, std::time::Duration)> = previous.and_then(|previous| previous.cost.get().copied());
             loop {
-                // Per node, the bound on a model cycle still running
-                // (`model_cycle_running_bound`), and on the Keep phase itself by v,
-                // per side.
-                let running = self.model_cycle_running_bound(execution, in_flight_seconds, &nodes, work)?;
-                let stop = running.iter().position(|&left| left <= request.stop_target);
-                nodes.truncate(stop.map_or(nodes.len(), |at| at + 1));
-                let steps = self.step_pieces(&nodes, work)?;
-                work.charge(nodes.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
-                let solved_ranges = ranges_by(*nodes.last().ok_or("calendar lost its nodes")?, work)?;
-                // The solve's memory, admitted before it runs: its tables
-                // and histories to the positions asked for, beside the last
-                // finished calendar still held (`calendar_solve_bytes`).
+                let grid = CalendarGrid::new(law.expected_seconds, breaks.clone(), order, halvings)?;
+                let seconds = grid.seconds();
+                reserve_solver_items::<f64>(work, seconds.len().saturating_mul(4))?;
+                // Per node, the bound on a model cycle still running, and on
+                // the Keep phase itself by v, per side.
+                let running = self.model_cycle_running_bound(execution, in_flight_seconds, &seconds, work)?;
+                let steps = self.step_pieces(&seconds, work)?;
+                work.charge(seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+                let keep_tails: Vec<[f64; 2]> = seconds.iter()
+                    .map(|&v| [keep_tail_bound(&steps, -1, v), keep_tail_bound(&steps, 1, v)]).collect();
+                // The solve's memory, admitted before it runs, beside the
+                // last finished calendar still held (`calendar_solve_bytes`).
                 let held = kept.as_ref().map_or(0, |kept| self.calendar_solve_bytes(in_flight_seconds, kept.seconds.len(), request.need));
-                let bytes = self.calendar_solve_bytes(in_flight_seconds, nodes.len(), request.need).saturating_add(held);
+                let bytes = self.calendar_solve_bytes(in_flight_seconds, seconds.len(), request.need).saturating_add(held);
                 // Its work and time, from the last solve's measured cost
                 // scaled by the estimates' ratio (`queue_continuation_work`).
-                let estimate = self.queue_continuation_work(in_flight_seconds, nodes.len(), request.need, released, own_lots, level_lots)
-                    .unwrap_or(f64::INFINITY);
-                let affordable = measured.is_none_or(|(charged, estimated, took)| {
+                let estimate = self.queue_continuation_work(in_flight_seconds, seconds.len(), request.need, released, own_lots, level_lots)
+                    .unwrap_or(f64::INFINITY) * f64::from(1_u32 << halvings.min(31));
+                // The first solve runs whatever it takes, on the solve's own
+                // budget (the values near a boundary need a calendar, and a
+                // stage's share of the time may be none at all). Every later
+                // one has to fit, by the last measured solve scaled to it,
+                // the work left and the time left: the stage's deadline, or
+                // without one the solve's own.
+                let first = rounds == 0;
+                let affordable = first || measured.is_none_or(|(charged, estimated, took)| {
                     let scale = estimate / estimated;
+                    let left = deadline.map(|end| end.saturating_duration_since(std::time::Instant::now())).or_else(|| work.time_left());
                     charged * scale <= work.remaining() as f64
-                        && deadline.is_none_or(|end| took.mul_f64(scale.min(f64::from(u32::MAX))) <= end.saturating_duration_since(std::time::Instant::now()))
+                        && left.is_none_or(|left| took.mul_f64(scale.min(f64::from(u32::MAX))) <= left)
                 });
                 if !affordable {
-                    // Past the first calendar, keep the last finished one;
-                    // before it, merge the cells in pairs (the jumps kept)
-                    // until the solve fits.
-                    if kept.is_some() || nodes.len() <= 1 {
-                        stopped = "the next solve's work or time";
-                        break;
-                    }
-                    let mut coarser = Vec::with_capacity(nodes.len() / 2 + 1);
-                    for (index, &v) in nodes.iter().enumerate() {
-                        if index % 2 == 1 || index + 1 == nodes.len() || irreducible.contains(&v.to_bits()) {
-                            coarser.push(v);
-                        }
-                    }
-                    if coarser.len() == nodes.len() {
-                        stopped = "the first solve's work or time, its cells merged as far as they go";
-                        break;
-                    }
-                    nodes = coarser;
-                    continue;
+                    stopped = "the next solve's work or time";
+                    break;
                 }
                 match reserve_solver_buffers(work, &[(bytes, 1)]) {
                     Ok(()) => {}
@@ -986,19 +929,15 @@ impl InventoryReview {
                     }
                     Err(reason) => return Err(reason),
                 }
-                let keep_tails: Vec<[f64; 2]> = nodes.iter()
-                    .map(|&v| [keep_tail_bound(&steps, -1, v), keep_tail_bound(&steps, 1, v)]).collect();
-                let running = running[..nodes.len()].to_vec();
-                let (pieces, resolution) = self.calendar_pieces(&nodes, work)?;
                 let attempt = std::sync::Arc::new(CalendarLaw {
                     horizon: request.horizon, need: request.need, stop_target: request.stop_target, refine: request.refine,
-                    reads: reads.clone(), solved_ranges: solved_ranges.clone(), seconds: nodes.clone(), pieces, resolution, keep_tails, running, cells: std::sync::OnceLock::new(),
-                    irreducible: std::sync::OnceLock::new(), cost: std::sync::OnceLock::new(), solved: SolvedContinuation::default(),
+                    reads: reads.clone(), grid, seconds, keep_tails, running,
+                    reached: std::sync::OnceLock::new(), cost: std::sync::OnceLock::new(), solved: SolvedContinuation::default(),
                 });
                 law.calendar = QueueCalendar(Some(std::sync::Arc::clone(&attempt)));
                 let (before, started) = (work.remaining(), std::time::Instant::now());
                 rounds += 1;
-                let solved = match self.solve_queue_continuation(&law, request.need, deadline, true, work) {
+                let solved = match self.solve_queue_continuation(&law, request.need, if first { None } else { deadline }, true, work) {
                     Ok(solved) => solved,
                     Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
                         stopped = "the solver's resources inside a solve";
@@ -1006,59 +945,129 @@ impl InventoryReview {
                     }
                     Err(reason) => return Err(reason),
                 };
-                if solved.ended_by_budget || !(0..2).all(|side| solved.sides[side].covers(request.need[side])) {
+                let covered = (0..2).all(|side| solved.sides[side].covers(request.need[side])
+                    && solved.sides[side].calendar.as_ref().is_some_and(|tables| tables.positions as i64 >= request.need[side]));
+                if solved.ended_by_budget || !covered {
                     stopped = "a solve that ended short of its positions";
                     break;
                 }
                 measured = Some((before.saturating_sub(work.remaining()) as f64, estimate, started.elapsed()));
                 let _ = attempt.cost.set(measured.unwrap_or_default());
-                let cells = calendar_cell_changes(&solved, request.need, request.reads, work)?;
-                // Without a refinement target the one solve is the calendar.
-                let split: Vec<bool> = cells.iter().zip(&nodes)
-                    .map(|(&change, v)| request.refine.is_some_and(|target| change > target) && !irreducible.contains(&v.to_bits()))
-                    .collect();
-                let _ = attempt.cells.set(cells.clone());
-                let _ = attempt.irreducible.set(irreducible.clone());
-                kept = Some(attempt);
-                if !split.contains(&true) {
-                    break;
+                // The bound reached: a cycle's law at any time (its order
+                // resting with k lots filled, filled, or ended by an own-side
+                // change) is read from the laws of the lots at its positions,
+                // so it errs by at most the sum over them of the lots' bounds
+                // (filled, ended by an improving or a receding change; each
+                // the larger of the truncated law's and the whole law's);
+                // the largest over the cycles (without their ranges, every
+                // position to `need` alone), and the bounds' parts.
+                let (mut reached, mut defect, mut quadrature) = (0.0_f64, 0.0_f64, 0.0_f64);
+                let mut unresolved = 0_usize;
+                for (index, side) in solved.sides.iter().enumerate() {
+                    let tables = side.calendar.as_ref().ok_or("queue continuation lost its calendar tables")?;
+                    let need = usize::try_from(request.need[index].max(0)).map_err(|_| "calendar position overflow")?;
+                    work.charge(need.saturating_mul(2 * CAL_KINDS).saturating_add(reads[index].len()))?;
+                    reserve_solver_items::<f64>(work, need + 1)?;
+                    // Σ over the positions up to each of its lot's bound.
+                    let mut summed = Vec::with_capacity(need + 1);
+                    summed.push(0.0_f64);
+                    let mut single = 0.0_f64;
+                    for x in 1..=need {
+                        let (error, limit_error) = tables.error(x as i64)?;
+                        let lot: f64 = [CAL_FILL, CAL_IMPROVE, CAL_RECEDE].iter().map(|&kind| error[kind].max(limit_error[kind])).sum();
+                        single = single.max(lot);
+                        summed.push(summed[x - 1] + lot);
+                    }
+                    reached = reached.max(if reads[index].is_empty() { single } else {
+                        reads[index].iter().map(|&(first, upper)| {
+                            let (first, upper) = ((first.max(1) as usize).min(need + 1), (upper.max(0) as usize).min(need));
+                            if first <= upper { summed[upper] - summed[first - 1] } else { 0.0 }
+                        }).fold(0.0, f64::max)
+                    });
+                    defect = defect.max(tables.defect);
+                    quadrature = quadrature.max(tables.quadrature + tables.left_out);
+                    unresolved += tables.unresolved;
                 }
-                // Halve each such cell (the first from 0); one too narrow to
-                // halve in binary64 is a jump of the time law, kept whole.
-                let mut refined = Vec::with_capacity(nodes.len() * 2);
-                let mut below = 0.0_f64;
-                for (&v, &halve) in nodes.iter().zip(&split) {
-                    let middle = below + (v - below) / 2.0;
-                    if halve {
-                        if middle > below && middle < v {
-                            refined.push(middle);
-                        } else {
-                            irreducible.insert(v.to_bits());
+                // Against the last finished calendar, at its own nodes: how
+                // far its tables moved, and by how much that is past the
+                // two bounds together (zero: its bound held against this
+                // solve).
+                let (mut moved, mut past) = (0.0_f64, 0.0_f64);
+                if let Some(before) = kept.as_ref().and_then(|kept| kept.solved.get()) {
+                    for (index, side) in solved.sides.iter().enumerate() {
+                        let (Some(now), Some(then)) = (side.calendar.as_ref(), before.sides[index].calendar.as_ref()) else { continue };
+                        let whole = [(1, request.need[index])];
+                        let ranges: &[(i64, i64)] = if reads[index].is_empty() { &whole } else { &reads[index] };
+                        for &(first, upper) in ranges {
+                            work.charge(((upper - first + 1).max(0) as usize).saturating_mul(then.seconds().len()).saturating_mul(now.grid.order + 1).saturating_mul(CAL_KINDS))?;
+                            for x in first..=upper.min(request.need[index]) {
+                                let (bound, earlier) = (now.error(x)?.0, then.error(x)?.0);
+                                for (g, &v) in then.seconds().iter().enumerate() {
+                                    let (new, old) = (now.at(v, x)?, then.node(g + 1, x)?);
+                                    for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
+                                        let off = (new[kind] - old[kind]).abs();
+                                        moved = moved.max(off);
+                                        past = past.max(off - bound[kind] - earlier[kind]);
+                                    }
+                                }
+                            }
                         }
                     }
-                    refined.push(v);
-                    below = v;
                 }
-                if refined.len() == nodes.len() {
-                    stopped = "cells too narrow to halve (jumps)";
+                // Tables that moved past the two estimates together show
+                // that one of the two did not hold: this solve's cycles are
+                // then taken as unknown to their whole mass.
+                if past > 0.0 {
+                    unresolved += 1;
+                    reached = reached.max(1.0);
+                }
+                let _ = attempt.reached.set((reached, defect, quadrature));
+                eprintln!("queue calendar: order {order}, panels halved {halvings} times: error estimate {reached:.3e} (defect {defect:.3e}, time quadrature {quadrature:.3e}; {unresolved} tables of a position without a bound between their nodes), the last solve's tables moved by {moved:.3e} ({past:.3e} past the two bounds), {:.2} s",
+                    started.elapsed().as_secs_f64());
+                kept = Some(attempt);
+                if reached <= target {
                     break;
                 }
-                reserve_solver_items::<f64>(work, refined.len())?;
-                nodes = refined;
+                // The larger part of the bound is refined: the quadrature's
+                // panels, or the collocation's order.
+                if quadrature >= defect { halvings += 1 } else { order *= 2 }
             }
-            // The last finished calendar; without one, the first attempt
+            // The last finished calendar; without one, the last attempt
             // (its tables end where the budget did: Unknown past them).
             if let Some(kept) = kept {
                 law.calendar = QueueCalendar(Some(kept));
             }
-            if request.refine.is_none() && rounds == 1 && stopped == "every cell within the target" {
-                stopped = "its one solve (no refinement asked)";
+            // The uncut tables (each row's removal at its mean time) against
+            // the whole law under the events' own times, by depth: the
+            // largest difference of each table over each quarter of the
+            // positions, and the bound a reader of the uncut tables has to
+            // count (`CalendarTables::row_mean_bound`).
+            if let Some(solved) = law.calendar.0.as_ref().and_then(|held| held.solved.get()) {
+                for (index, side) in solved.sides.iter().enumerate() {
+                    let Some(tables) = side.calendar.as_ref() else { continue };
+                    let held = tables.positions.min(side.positions);
+                    work.charge(held.saturating_mul(4 * CAL_KINDS))?;
+                    for quarter in 0..4 {
+                        let (first, upper) = (held * quarter / 4 + 1, held * (quarter + 1) / 4);
+                        let (mut gaps, mut bound) = ([0.0_f64; 6], 0.0_f64);
+                        for x in first..=upper {
+                            let (whole, uncut) = (tables.whole(x as i64)?.0, side.lot(x as i64)?);
+                            let pairs = [(whole.fill, uncut.fill), (whole.mark, uncut.mark), (whole.fill_seconds, uncut.fill_seconds),
+                                (whole.rest_seconds, uncut.rest_seconds), (whole.recede, uncut.recede), (whole.recede_mark, uncut.recede_mark)];
+                            for (gap, (a, b)) in gaps.iter_mut().zip(pairs) {
+                                *gap = gap.max((a - b).abs());
+                            }
+                            bound = bound.max(tables.row_mean_bound(x as i64)?);
+                        }
+                        if first <= upper {
+                            eprintln!("queue calendar: {} positions {first}..={upper}: the uncut tables against the whole law at the events' own times differ by W {:.3e}, C {:.3e}, F {:.3e}, D {:.3e}, R {:.3e}, C_R {:.3e}; the total-variation bound of the difference {bound:.3e}",
+                                if index == 0 { "ask" } else { "bid" }, gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], gaps[5]);
+                        }
+                    }
+                }
             }
-            let solved_positions = law.calendar.solved_ranges()
-                .map(|ranges| ranges.iter().map(|&(first, last)| last - first + 1).sum::<i64>());
-            eprintln!("queue calendar: {} nodes to {:.3} s, nodes solved at positions ask {} bid {}, reached {:?} for the refinement target {:.3e}, {rounds} solves, stopped by {stopped}",
-                law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0),
-                solved_positions[0], solved_positions[1], law.calendar.reached(), request.refine.unwrap_or(f64::NAN));
+            eprintln!("queue calendar: {} nodes to {:.3} s ({} segments), reached {:?} (an empirical estimate, no certificate) for the error target {target:.3e}, {rounds} solves, stopped by {stopped}",
+                law.calendar.seconds().len(), law.calendar.seconds().last().copied().unwrap_or(0.0), breaks.len() - 1, law.calendar.reached());
         }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
@@ -1138,26 +1147,47 @@ impl InventoryReview {
             .ok_or("Unknown: the queue continuation has no joint law of the service quantity and its marks")?;
         // The rows carry the live measures (channel and touch outcome).
         slot.attempt(removal.position_limits);
-        let (seconds, pieces, resolution, keep_tails, ranges) = if calendar {
-            (law.calendar.seconds(), law.calendar.pieces(), law.calendar.resolution(), law.calendar.keep_tails(), law.calendar.solved_ranges())
-        } else {
-            (&[][..], &[][..], &[][..], &[][..], [&[][..], &[][..]])
-        };
-        let solved = queue_continuation(
-            &law.events, law.in_flight_seconds, seconds, pieces, resolution, keep_tails, ranges,
+        let held_calendar = law.calendar.0.as_ref().filter(|_| calendar);
+        let mut solved = queue_continuation(
+            &law.events, law.in_flight_seconds, held_calendar.is_some(),
             &prices.branch_service, &prices.branch_impact, &prices.branch_abs_impact,
             &removal, deadline, work,
         )?;
+        let uncut_work = budget.saturating_sub(work.remaining());
+        // The calendar tables of each side on the law's grid, from this
+        // review's own time law (the review that built the law). The ask
+        // ends by its share of the time left, as the uncut tables' sides do.
+        if let Some(held) = held_calendar {
+            let limits = removal.position_limits;
+            let tables = self.with_time_law(held.grid.scale, |time| {
+                let began = std::time::Instant::now();
+                let share = limits[0].max(1) as f64 / (limits[0].max(1) + limits[1].max(1)) as f64;
+                [-1_i8, 1].iter().enumerate().map(|(index, &side)| {
+                    let end = deadline.map(|end| if index == 0 { began + end.saturating_duration_since(began).mul_f64(share) } else { end });
+                    let mut tables = calendar_collocation(
+                        side, &law.events, time, &held.grid, &prices.branch_service, &prices.branch_impact, &prices.branch_abs_impact,
+                        &removal, limits[index], end, work,
+                    )?;
+                    tables.keep_tails = held.keep_tails.iter().map(|tails| tails[index]).collect();
+                    Ok(tables)
+                }).collect::<Result<Vec<_>>>()
+            })?;
+            for (index, tables) in tables.into_iter().enumerate() {
+                solved.ended_by_budget |= (tables.positions as i64) < limits[index];
+                solved.sides[index].calendar = Some(tables);
+            }
+            solved.calendar = std::iter::once(0.0).chain(held.seconds.iter().copied()).collect();
+        }
         let charged = budget.saturating_sub(work.remaining());
         static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now_seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
         if calendar || now_seconds.saturating_sub(LAST_LOG_SECONDS.load(std::sync::atomic::Ordering::Relaxed)) >= 60 {
             LAST_LOG_SECONDS.store(now_seconds, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("queue continuation: positions ask {} bid {}, longest mean fill time {:.3} s, own-touch change per event ask {:?} bid {:?} (improve, recede), {} in-flight windows to {:.4} s, {} calendar nodes, solve {:.2} ms, work {charged} (positions' convolutions {}, uncut and window reads {}, calendar gathering {}, calendar reads {})",
+            eprintln!("queue continuation: positions ask {} bid {}, longest mean fill time {:.3} s, own-touch change per event ask {:?} bid {:?} (improve, recede), {} in-flight windows to {:.4} s, {} calendar nodes, solve {:.2} ms, work {charged} (positions' convolutions {}, uncut and window reads {}, calendar tables {})",
                 solved.sides[0].positions, solved.sides[1].positions, solved.fill_seconds,
                 solved.sides[0].ends, solved.sides[1].ends, solved.windows.len() - 1, law.in_flight_seconds,
-                seconds.len(), started.elapsed().as_secs_f64() * 1e3,
-                solved.work_parts[0], solved.work_parts[1], solved.work_parts[2], solved.work_parts[3]);
+                solved.calendar.len() - 1, started.elapsed().as_secs_f64() * 1e3,
+                solved.work_parts[0], solved.work_parts[1], charged.saturating_sub(uncut_work));
         }
         Ok(slot.install(std::sync::Arc::new(solved)))
     }
@@ -1253,11 +1283,15 @@ impl InventoryReview {
         Ok(running_bounds(&steps, seconds, settling, unanswered))
     }
 
-    /// The bytes a calendar solve holds (`queue_continuation`): per position
-    /// asked for (`need`, both sides) and serving measure, every table's
+    /// The bytes a calendar solve holds: per position asked for (`need`,
+    /// both sides) and serving measure, every uncut and window table's
     /// series (four words an entry, allocated once) and, with removal, the
     /// convolutions kept for the later positions' reads (the uncut 12, each
-    /// window 5, each node 12 per bracket).
+    /// window 5: `queue_continuation`); and the calendar tables of `months`
+    /// nodes (`calendar_collocation`): per position every node's and the
+    /// limit's eight kinds, as held for the readers, as read by the later
+    /// positions (the kinds and, per serving measure of the side, the kinds
+    /// through its quantity law) and as each such measure's series.
     fn calendar_solve_bytes(&self, in_flight_seconds: f64, months: usize, need: [i64; 2]) -> usize {
         let measures = self.kernel.point_prices.as_ref().map_or(0, |prices| prices.branch_service.len());
         let windows = if in_flight_seconds > 0.0 {
@@ -1265,10 +1299,15 @@ impl InventoryReview {
         } else {
             0
         };
-        let tables = WINDOWS + WINDOW_TABLES * windows + CALENDAR * months;
-        let history = 12 + 5 * (windows + 1) + 2 * CAL_CONVOLVED * (months + 1);
+        let tables = WINDOWS + WINDOW_TABLES * windows;
+        let history = 8 + 5 * (windows + 1);
         let positions: usize = need.iter().map(|&deepest| deepest.max(0) as usize).sum();
-        positions.saturating_mul(measures).saturating_mul(4 * tables + history).saturating_mul(std::mem::size_of::<f64>())
+        let uncut = positions.saturating_mul(measures).saturating_mul(4 * tables + history);
+        // A side is served by half of the measures (each channel's two
+        // touch outcomes, one aggressor a side).
+        let serving = measures.div_ceil(2);
+        let calendar = positions.saturating_mul(months + 2).saturating_mul(CAL_KINDS).saturating_mul(2 + 5 * serving);
+        uncut.saturating_add(calendar).saturating_mul(std::mem::size_of::<f64>())
     }
 
     /// The work `reference_cycle` charges for a quote of `lots` behind
@@ -1318,7 +1357,7 @@ impl InventoryReview {
         let rows = self.rows.len();
         let posts = clock.post_answers(1.0)?.0.len();
         total += ((posts + months) * rows * (2 * KRONROD_NODES.len())) as f64;
-        total += (months * (months + 1)) as f64 * ((count + 2) * (count + 2) * 4) as f64;
+        total += (months * (months + 1) * (count + 2) * 8 + months * (count + 2) * (count + 2) * 16) as f64;
         let flight_work = ((knots.len() + windows + 2) * 3 * ((count + 2) * 8 + search)) as f64;
         let settled_at = knots.last().copied().unwrap_or(0.0).max(in_flight_seconds);
         let nodes: Vec<f64> = std::iter::once(0.0).chain(calendar.iter().copied()).collect();
@@ -1334,7 +1373,9 @@ impl InventoryReview {
         unsettled.dedup();
         total += (unsettled.len() + 1) as f64 * flight_work + (settled * (count + 2) * 16) as f64;
         let answers = knots.len();
-        total += ((months + 1) * (count + 1) * (CALENDAR + 6) + months * (answers + 1) * (count + 1) * 4) as f64;
+        // The Keep tables at every node and lot, and the terminal flight's
+        // reads between nodes (each the interpolant over a segment's nodes).
+        total += ((months + 1) * (count + 1) * (4 * CAL_KINDS + 6) + months * ((answers + 1) * (months + 1) + (count + 1) * months * CAL_KINDS)) as f64;
         total += (ahead.max(0) as f64 + lots as f64) * 2.0;
         Ok(total)
     }
@@ -1345,16 +1386,19 @@ impl InventoryReview {
         self.rows.len()
     }
 
-    /// The work a queue continuation charges (`queue_continuation`), as an
-    /// estimate of its own charges: with `months` = 0 the tables without a
-    /// calendar of `queue_service_law` to `position_limits`; with `months`
-    /// calendar nodes the calendar's tables of `queue_continuation_calendar`
-    /// to the positions a cycle reads (`position_limits` = its `need`).
-    /// Per position its convolutions, the whole and window groups' reads
+    /// The work a queue continuation charges, as an estimate of its own
+    /// charges: with `months` = 0 the tables without a calendar of
+    /// `queue_service_law` to `position_limits` (`queue_continuation`); with
+    /// `months` calendar nodes the calendar's solve of
+    /// `queue_continuation_calendar` to the positions a cycle reads
+    /// (`position_limits` = its `need`): the uncut and window tables with
+    /// their |·|⁺ ones, and the calendar tables (`calendar_collocation`).
+    /// Per position its convolutions and the whole and window groups' reads
     /// over their removal mixtures (`binomial_window`, each row at its own
-    /// time), and per calendar node its pieces' gathering and each
-    /// bracket's reads; the positions in doubling ranges, each at its
-    /// deepest. None without the joint law.
+    /// time); for the calendar tables the mixtures at the time quadrature's
+    /// points (each read by every node), every node's and check point's
+    /// sums over those points, and the nodes' linear system. The positions
+    /// in doubling ranges, each at its deepest. None without the joint law.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_continuation_work(
         &self, in_flight_seconds: f64, months: usize, position_limits: [i64; 2], removal: &super::model::QueueRemovalLaw,
@@ -1367,19 +1411,30 @@ impl InventoryReview {
             0
         };
         let measures: usize = prices.branch_service.iter().map(ServicePmf::work).sum();
-        let convolutions = if months > 0 { 12 + 5 * nodes + 2 * CAL_CONVOLVED * months } else { 8 + 3 * nodes };
-        let longest = self.rows.iter().map(|row| row.time_support_seconds.upper).fold(0.0, f64::max);
+        let convolutions = 8 + if months > 0 { 5 } else { 3 } * nodes;
         let m = prices.branch_service.len();
         let per_read = 8 * m + 16;
-        let tables = WINDOWS + WINDOW_TABLES * nodes + CALENDAR * months;
+        let tables = WINDOWS + WINDOW_TABLES * nodes;
+        // The time quadrature's points (`calendar_collocation`): 15 per
+        // panel, from the expected row time doubling to where the step's
+        // survival is below binary64 or the review's horizon.
+        let mut points: Vec<f64> = Vec::new();
+        if let (true, Some(point)) = (months > 0, self.kernel.point.as_ref()) {
+            let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
+            let horizon = self.rows.iter().map(|row| row.time_support_seconds.upper).fold(0.0, f64::max);
+            let scale = self.rows.iter().map(|row| row.point.probability * row.point.elapsed_seconds).sum::<f64>() / total;
+            let (mut below, mut edge) = (0.0_f64, scale);
+            while scale.is_finite() && scale > 0.0 && below < horizon {
+                let upper = edge.min(horizon);
+                points.extend((0..15).map(|index| below + (upper - below) * (f64::from(index) + 0.5) / 15.0));
+                if !(point.survival(upper) > f64::EPSILON) {
+                    break;
+                }
+                (below, edge) = (upper, 2.0 * edge);
+            }
+        }
         let mut total = 0.0;
         for (index, (&limit, side)) in position_limits.iter().zip([-1_i8, 1]).enumerate() {
-            // As `queue_continuation` charges a position: its convolutions,
-            // the whole and window groups' reads over their removal
-            // mixtures (each row at its own time), and per calendar node g
-            // the pieces' gathering (each row cut in at most g cells) and the
-            // reads of each bracket's g nodes over the widest mixture. The
-            // positions in doubling ranges, each at its deepest.
             let limit = limit.max(1);
             let mut first = 1_i64;
             while first <= limit {
@@ -1388,13 +1443,12 @@ impl InventoryReview {
                 let rate = removal.ahead_rate(side, ahead, level_lots[index]);
                 let width = |seconds: f64| binomial_window(ahead.unsigned_abs(), -(-rate * seconds).exp_m1(), f64::EPSILON).0.len();
                 let rows: usize = self.rows.iter().map(|row| width(row.point.elapsed_seconds)).sum();
-                let widest = width(longest);
-                let calendar: usize = (1..=months).map(|g| {
-                    let gathered = self.rows.len().saturating_mul(g).saturating_mul(widest).saturating_mul(12 * m + 6);
-                    let ends = widest.saturating_mul(12 * m);
-                    let reads = (2 * g).saturating_mul(widest).saturating_mul(12 * m + 12);
-                    gathered.saturating_add(ends).saturating_add(reads)
-                }).sum();
+                let calendar = if months == 0 { 0 } else {
+                    let mixed: usize = points.iter().map(|&seconds| width(seconds)).sum();
+                    mixed.saturating_mul(months + 2)
+                        .saturating_add(points.len().saturating_mul(2 * months).saturating_mul(2 * months + 2))
+                        .saturating_add(months * months * months / 3)
+                };
                 let per_position = measures.saturating_mul(convolutions).saturating_add(tables)
                     .saturating_add(rows.saturating_mul(1 + nodes).saturating_mul(per_read))
                     .saturating_add(calendar);
@@ -1415,45 +1469,35 @@ impl InventoryReview {
 }
 
 /// Index of each table of a `QueueContinuation` (`queue_continuation`):
-/// W, C, F, D, C_R, then (K, K_C) of each in-flight window.
+/// W, C, F, D, R, C_R, then (K, K^C, |K^C|⁺) of each in-flight window.
 pub(super) const FILL: usize = 0;
 pub(super) const MARK: usize = 1;
 pub(super) const FILL_SECONDS: usize = 2;
 pub(super) const REST_SECONDS: usize = 3;
 pub(super) const RECEDE: usize = 4;
 pub(super) const RECEDE_MARK: usize = 5;
-/// |C|⁺ and |C_R|⁺: C and C_R with every price change along the path taken
-/// absolute (`queue_continuation`), the bounds of their reading errors.
-pub(super) const ABS_MARK: usize = 6;
-pub(super) const ABS_RECEDE_MARK: usize = 7;
-pub(super) const WINDOWS: usize = 8;
-/// Tables of each in-flight window: K, K^C, |K^C|⁺.
+pub(super) const WINDOWS: usize = 6;
+/// Tables of each in-flight window: K, K^C, and |K^C|⁺ (K^C with every
+/// price change along the path taken absolute: `queue_continuation`).
 pub(super) const WINDOW_TABLES: usize = 3;
-/// The kinds of a calendar node's tables, after the in-flight windows: the
-/// lot's Keep law truncated at the node (`queue_continuation`), every one
-/// nondecreasing in the node's time: A, D, E^I, E^R, and the price changes
-/// split by sign, C = C⁺ − C⁻ and C^R = C^R⁺ − C^R⁻ (|C|⁺ = C⁺ + C⁻, and
-/// the same for C^R).
+/// The kinds of a calendar table (`calendar_collocation`): the lot's Keep
+/// law truncated at a time v, A, D, E^I, E^R, the signed price changes C
+/// and C^R, and |C|⁺, |C^R|⁺ (the same expectations with every price
+/// change along the path absolute).
 const CAL_FILL: usize = 0;
 const CAL_REST: usize = 1;
 const CAL_IMPROVE: usize = 2;
 const CAL_RECEDE: usize = 3;
-const CAL_RISE: usize = 4;
-const CAL_FALL: usize = 5;
-const CAL_RECEDE_RISE: usize = 6;
-const CAL_RECEDE_FALL: usize = 7;
+const CAL_MARK: usize = 4;
+const CAL_RECEDE_MARK: usize = 5;
+const CAL_ABS_MARK: usize = 6;
+const CAL_ABS_RECEDE_MARK: usize = 7;
 const CAL_KINDS: usize = 8;
-/// Each kind is held as a bracket of the true table: a lower table, read
-/// at the node below every remaining time, then an upper one, read at the
-/// node above it (`calendar_bracket`).
-const CALENDAR: usize = 2 * CAL_KINDS;
-/// The convolutions of each calendar node and bracket (`queue_continuation`).
-const CAL_CONVOLVED: usize = 12;
 
-/// The pieces of one calendar node of `queue_continuation` at one mean
-/// time t: their masses by row class, and the nodes the remaining time
-/// v − t falls between (`calendar_split`).
-struct CalendarGroup {
+/// The rows of `queue_continuation` at one time t (each row at its own
+/// conditional mean time): their masses by row class, and for an in-flight
+/// window the windows its remaining time falls between (`window_split`).
+struct RowGroup {
     time: f64,
     /// Index of `time` in the side's sorted piece (or row) times.
     time_index: usize,
@@ -1462,7 +1506,6 @@ struct CalendarGroup {
     improve: f64,
     recede: f64,
     recede_mark: f64,
-    recede_abs: f64,
     /// (mass, mass × change, mass × |change|) of the rows that leave the lot
     /// where it is, the serving trades of no ordinary quantity included.
     leave: (f64, f64, f64),
@@ -1473,11 +1516,10 @@ struct CalendarGroup {
     ending: Vec<[f64; 3]>,
 }
 
-/// One piece of a review row's event time at a calendar node
-/// (`InventoryReview::calendar_pieces`): the row (index into
-/// `QueueServiceLaw::events`), its normalized mass on the piece, its
-/// conditional mean time, and the row's price change and carried part at
-/// that time.
+/// One row of the step's time law at one time (`StepTimeLaw`): the row
+/// (index into `QueueServiceLaw::events`), its normalized density there
+/// (per second; for an atom its mass), the time, and the row's price change
+/// and carried part at that time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct CalendarPiece {
     pub row: usize,
@@ -1487,49 +1529,41 @@ pub(super) struct CalendarPiece {
     pub carried_ticks: f64,
 }
 
-/// The calendar nodes of a queue service law and the pieces of its rows at
-/// each (`InventoryReview::calendar_pieces`). Derived from the review's
-/// hazards where the reference builds the law, and used only by the
-/// reference's own cycles (`ReferenceCycle::truncated`): it is not
-/// serialized, so a law read back from the WAL or a checkpoint has none,
-/// and the decision worker's continuation (which reads no calendar table)
-/// solves without it. It takes no part in equality.
+/// The calendar of a queue service law: the time nodes of its calendar
+/// tables (`CalendarGrid`, `calendar_collocation`) and the tables solved on
+/// them. Derived from the review's hazards where the reference builds the
+/// law, and used only by the reference's own cycles
+/// (`ReferenceCycle::truncated`): it is not serialized, so a law read back
+/// from the WAL or a checkpoint has none, and the decision worker's
+/// continuation (which reads no calendar table) solves without it. It
+/// takes no part in equality.
 #[derive(Clone, Default)]
 pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 
 pub(super) struct CalendarLaw {
-    /// The request (`CalendarRequest`): its horizon, positions and the
-    /// total variation a cell may carry.
+    /// The request (`CalendarRequest`): its horizon, positions and targets.
     horizon: f64,
     need: [i64; 2],
     stop_target: f64,
     refine: Option<f64>,
-    /// The nodes chosen (`InventoryReview::queue_service_law`).
-    seconds: Vec<f64>,
-    /// Per side, the positions the cycles read (`CalendarRequest::reads`),
-    /// and those whose nodes are solved: each read reaches down by at most
-    /// the lots removal takes ahead of it within the horizon
-    /// (`binomial_window`), below which a node is its bracket from the
-    /// uncut tables.
     reads: [Vec<(i64, i64)>; 2],
-    solved_ranges: [Vec<(i64, i64)>; 2],
-    pieces: Vec<Vec<CalendarPiece>>,
-    /// Per node, the mass its pieces may misplace (`calendar_pieces`).
-    resolution: Vec<f64>,
+    /// The time nodes chosen (`InventoryReview::queue_service_law`), and
+    /// their times.
+    grid: CalendarGrid,
+    seconds: Vec<f64>,
     /// Per node and side (ask, bid), `keep_tail_bound` at the node: the
-    /// Keep phase of any lot not ended by it (`queue_continuation` clamps
-    /// each node's brackets with it).
+    /// Keep phase of any lot not ended by it (`CalendarTables::enclosed`).
     keep_tails: Vec<[f64; 2]>,
     /// Per node, the bound on a cycle still running at it
     /// (`QueueCalendar::running`).
     running: Vec<f64>,
-    /// Per cell between adjacent nodes (from 0), the largest change of a
-    /// lot's law over it at the positions solved (`calendar_cell_changes`).
-    cells: std::sync::OnceLock<Vec<f64>>,
-    /// The cells (by their upper node's bits) too narrow to halve in
-    /// binary64 while still moving more than the target: a jump of the time
-    /// law, kept whole.
-    irreducible: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// The largest error bound of a cycle's law at any time from its table
+    /// reads: Σ over the positions it reads of its lots' bounds (filled,
+    /// ended by an improving or a receding own-side change;
+    /// `QueueCalendar::reached`), and the largest parts of a lot's bound:
+    /// the defect between the nodes, and the time quadrature's (its rules'
+    /// difference and what it leaves out).
+    reached: std::sync::OnceLock<(f64, f64, f64)>,
     /// The solve's measured cost: (work charged, its estimate by
     /// `queue_continuation_work`, time taken).
     cost: std::sync::OnceLock<(f64, f64, std::time::Duration)>,
@@ -1541,68 +1575,32 @@ pub(super) struct CalendarLaw {
 /// (`InventoryReview::queue_service_law`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CalendarRequest<'a> {
-    /// The horizon, seconds after a Post: the last node.
+    /// The horizon, seconds after a Post: the last node at most.
     pub horizon: f64,
     /// The deepest queue position a reference cycle reads, per ask (0) and
     /// bid (1): the lots ahead at its Post plus its lots.
     pub need: [i64; 2],
-    /// The running mass the last node may leave: the nodes stop at the
-    /// first whose `model_cycle_running_bound` is within it.
+    /// The running mass the last node may leave: the tables end at the
+    /// first time whose `model_cycle_running_bound` is within it. Without
+    /// `refine` it is also the tables' error target.
     pub stop_target: f64,
-    /// The total variation a cell between adjacent nodes may carry (the
-    /// change over it of a lot's law: filled, ended by an improving or a
-    /// receding own-side change, resting, at any position read): the cells
-    /// above it are halved and the calendar solved again. None: one solve
-    /// on the first nodes, no halving and no merging.
+    /// The error a cycle's law may carry at any time from its table reads:
+    /// the sum, over the positions the cycle reads, of the error
+    /// estimates of its lots' laws (filled, ended by an improving or a
+    /// receding own-side change). The collocation's order is doubled, or
+    /// its time quadrature's panels halved, until that sum is within it for
+    /// every cycle or the next solve does not fit. None: `stop_target`.
     pub refine: Option<f64>,
-    /// The calendar of the reference this one renews, if any: its nodes,
-    /// cells' changes and jumps start this choice, so successive choices
-    /// move from one another instead of starting again.
+    /// The calendar of the reference this one renews, if any: its order and
+    /// panels start this choice, and its measured cost bounds the first
+    /// solve.
     pub previous: Option<&'a QueueCalendar>,
     /// Per ask (0) and bid (1), the queue positions each reference cycle
     /// reads, (first, last): the lots ahead at its Post plus one, to that
-    /// plus its lots less one. Empty: every position to `need`.
+    /// plus its lots less one. The error reached is summed over each (empty:
+    /// the largest of a single position to `need`); every position to
+    /// `need` is solved.
     pub reads: [&'a [(i64, i64)]; 2],
-}
-
-/// Per cell between adjacent calendar nodes of `solved` (from node 0, the
-/// start, where every lot rests), the largest total variation between a
-/// lot's law at its two nodes (filled, ended by an improving or a receding
-/// own-side change, resting: the middles, `calendar_lot`) over the
-/// positions the cycles read (`CalendarRequest::reads`; without them,
-/// 1..=`need`) of each side.
-fn calendar_cell_changes(
-    solved: &QueueContinuationLaw, need: [i64; 2], reads: [&[(i64, i64)]; 2], work: &mut dyn SolverWork,
-) -> Result<Vec<f64>> {
-    let months = solved.calendar.len() - 1;
-    // The positions read: the ranges, or every one to `need`.
-    let positions: Vec<Vec<i64>> = (0..2).map(|index| if reads[index].is_empty() {
-        (1..=need[index]).collect()
-    } else {
-        let mut held: Vec<i64> = reads[index].iter().flat_map(|&(first, last)| first..=last).collect();
-        held.sort_unstable();
-        held.dedup();
-        held
-    }).collect();
-    let count: usize = positions.iter().map(Vec::len).sum();
-    work.charge(count.saturating_mul(months + 1).saturating_mul(CALENDAR + 8))?;
-    reserve_solver_items::<i64>(work, count)?;
-    reserve_solver_items::<f64>(work, months)?;
-    let mut changes = vec![0.0_f64; months];
-    for (side, read) in solved.sides.iter().zip(&positions) {
-        for &x in read {
-            let mut below = [0.0_f64; 3];
-            for (cell, change) in changes.iter_mut().enumerate() {
-                let (lot, _) = calendar_lot(&side.calendar_bracket(cell + 1, x)?);
-                let here = [lot.fill, lot.improve, lot.recede];
-                let moved: f64 = here.iter().zip(&below).map(|(a, b)| (a - b).abs()).sum::<f64>()
-                    + (here.iter().sum::<f64>() - below.iter().sum::<f64>()).abs();
-                *change = change.max(moved / 2.0);
-                below = here;
-            }
-        }
-    }
-    Ok(changes)
 }
 
 impl QueueCalendar {
@@ -1630,37 +1628,16 @@ impl QueueCalendar {
         self.0.as_ref().map_or(&[], |law| law.running.as_slice())
     }
 
-    pub(super) fn solved_ranges(&self) -> [&[(i64, i64)]; 2] {
-        match self.0.as_ref() {
-            Some(law) => [law.solved_ranges[0].as_slice(), law.solved_ranges[1].as_slice()],
-            None => [&[], &[]],
-        }
-    }
-
-    pub(super) fn keep_tails(&self) -> &[[f64; 2]] {
-        self.0.as_ref().map_or(&[], |law| law.keep_tails.as_slice())
-    }
-
-    /// Per cell between adjacent nodes (from 0), the largest change of a
-    /// lot's law over it (`CalendarRequest::refine`), as solved; empty
-    /// where no calendar solve finished.
-    pub fn cells(&self) -> &[f64] {
-        self.0.as_ref().and_then(|law| law.cells.get()).map_or(&[], Vec::as_slice)
-    }
-
-    /// The precision reached: the largest change of a cell that halving
-    /// can still shrink (the jumps of the time law left out). None where
+    /// The precision reached: the largest error estimate of a cycle's law
+    /// at any time from its table reads, the sum over the positions it
+    /// reads of its lots' estimates (`CalendarRequest::refine`,
+    /// `CalendarTables::error`: empirical, not a certificate). None where
     /// no calendar solve finished.
     pub fn reached(&self) -> Option<f64> {
-        let law = self.0.as_ref()?;
-        let cells = law.cells.get()?;
-        let jumps = law.irreducible.get();
-        Some(cells.iter().zip(&law.seconds)
-            .filter(|(_, v)| !jumps.is_some_and(|jumps| jumps.contains(&v.to_bits())))
-            .map(|(&change, _)| change).fold(0.0, f64::max))
+        self.0.as_ref()?.reached.get().map(|reached| reached.0)
     }
 
-    /// The request's stop and refinement targets (`CalendarRequest`); None
+    /// The request's stop and error targets (`CalendarRequest`); None
     /// without a calendar.
     pub fn targets(&self) -> Option<(f64, Option<f64>)> {
         self.0.as_ref().map(|law| (law.stop_target, law.refine))
@@ -1669,14 +1646,6 @@ impl QueueCalendar {
     /// The calendar nodes, seconds after a quote's Post; empty without.
     pub fn seconds(&self) -> &[f64] {
         self.0.as_ref().map_or(&[], |law| law.seconds.as_slice())
-    }
-
-    pub(super) fn resolution(&self) -> &[f64] {
-        self.0.as_ref().map_or(&[], |law| law.resolution.as_slice())
-    }
-
-    pub(super) fn pieces(&self) -> &[Vec<CalendarPiece>] {
-        self.0.as_ref().map_or(&[], |law| law.pieces.as_slice())
     }
 }
 
@@ -1690,13 +1659,6 @@ impl std::fmt::Debug for QueueCalendar {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "QueueCalendar({} nodes)", self.seconds().len())
     }
-}
-
-/// One calendar node v of `queue_continuation`: its pieces by time, and
-/// the mass of the events after v.
-struct CalendarNode {
-    groups: Vec<CalendarGroup>,
-    later: f64,
 }
 
 /// One piece of a review step's time law (`InventoryReview::step_pieces`).
@@ -1784,60 +1746,9 @@ fn running_bounds(steps: &[StepPiece], seconds: &[f64], settling: f64, unanswere
     }).collect()
 }
 
-/// The nodes that bracket a read at the remaining time `split` places
-/// (`calendar_split`): every calendar table is nondecreasing in its time,
-/// so the read lies between the node below and the node above; at a node's
-/// own time both are that node.
-fn calendar_bracket(split: [(usize, f64); 2]) -> [usize; 2] {
-    let [(low, _), (high, upper)] = split;
-    if upper > 0.0 { [low, high] } else { [low, low] }
-}
-
-/// A calendar node's bracket at one position (`queue_continuation`), from
-/// the sums of its reads but those of itself (`sum`, lower then upper),
-/// its reads of itself (mass, mass × change⁺, mass × change⁻ of the rows
-/// that leave the lot where it is, per bracket) and each upper table's cap
-/// (a bound every true value meets). Each equation T = S + Σ w T(read) has
-/// nonnegative weights and every read nondecreasing in its time, so reading
-/// the node below a read's time gives a lower bound, the node above it an
-/// upper one, by induction over the nodes and positions:
-/// - lower: no read is of the node itself but at the node's own time (an
-///   event at the cut); T ≥ S + m T with m that mass, so T ≥ S/(1 − m), and
-///   T ≥ S where m ≥ 1 (dropping a nonnegative term);
-/// - upper: T ≤ S + m T with m the mass of the reads above which the node
-///   itself lies, so T ≤ S/(1 − m) where m < 1, and the cap regardless.
-/// C⁺ and C⁻ (C^R⁺, C^R⁻) read A (E^R) through the change: their own reads
-/// add the change times the bracket's A (E^R). Returns the bracket and the
-/// share the upper equation keeps of itself (zero where it keeps none).
-fn calendar_solve(sum: &[[f64; CAL_KINDS]; 2], own: &[[f64; 3]; 2], cap: &[f64; CAL_KINDS]) -> ([[f64; CAL_KINDS]; 2], f64) {
-    let mut solved = [[0.0_f64; CAL_KINDS]; 2];
-    for (bracket, (sum, &[mass, rise, fall])) in sum.iter().zip(own).enumerate() {
-        let kept = 1.0 - mass;
-        let solve = |value: f64, kind: usize| -> f64 {
-            if bracket == 0 {
-                (if kept > 0.0 { value / kept } else { value }).max(0.0)
-            } else if kept > 0.0 {
-                (value / kept).clamp(0.0, cap[kind])
-            } else {
-                cap[kind]
-            }
-        };
-        let out = &mut solved[bracket];
-        for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
-            out[kind] = solve(sum[kind], kind);
-        }
-        out[CAL_RISE] = solve(sum[CAL_RISE] + rise * out[CAL_FILL], CAL_RISE);
-        out[CAL_FALL] = solve(sum[CAL_FALL] + fall * out[CAL_FILL], CAL_FALL);
-        out[CAL_RECEDE_RISE] = solve(sum[CAL_RECEDE_RISE] + rise * out[CAL_RECEDE], CAL_RECEDE_RISE);
-        out[CAL_RECEDE_FALL] = solve(sum[CAL_RECEDE_FALL] + fall * out[CAL_RECEDE], CAL_RECEDE_FALL);
-    }
-    let kept = 1.0 - own[1][0];
-    (solved, if kept > 0.0 { kept } else { 0.0 })
-}
-
-/// The nodes of `calendar` (from 0) that `remaining` ∈ [0, calendar[g]]
-/// falls between, with the linear shares of each.
-fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 2] {
+/// The in-flight windows of `calendar` (from 0) that `remaining` ∈
+/// [0, calendar[g]] falls between, with the linear shares of each.
+fn window_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 2] {
     let at = calendar[..=g].partition_point(|&node| node <= remaining).saturating_sub(1);
     if at >= g {
         [(g, 1.0), (g, 0.0)]
@@ -1845,6 +1756,1519 @@ fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 
         let upper = ((remaining - calendar[at]) / (calendar[at + 1] - calendar[at])).clamp(0.0, 1.0);
         [(at, 1.0 - upper), (at + 1, upper)]
     }
+}
+
+/// The time law of one review step as the calendar collocation reads it:
+/// the review's own first-arrival densities, not its rows' buckets
+/// (`InventoryReview::with_time_law`).
+pub(super) struct StepTimeLaw<'a> {
+    /// v₀: the law's own time scale, the expected time of one event.
+    pub scale: f64,
+    /// The end of the densities' support: the review horizon.
+    pub horizon: f64,
+    /// Upper bounds on the total density (1/s) and on any row's |price
+    /// change| (ticks), for the quadratures' scales.
+    pub rate_bound: f64,
+    pub change_bound: f64,
+    /// P(no event by t), of the normalized law.
+    pub survival: &'a dyn Fn(f64) -> f64,
+    /// The rows with density at t: each row's density per second (as
+    /// `mass`, normalized as the rows' masses are) and its price at t.
+    pub density: &'a dyn Fn(f64, &mut Vec<CalendarPiece>) -> Result<()>,
+    /// The law's atoms: the row on which nothing happens by the horizon.
+    pub atoms: Vec<CalendarPiece>,
+}
+
+/// The masses of one instant of the step by what its event does to a
+/// resting lot of one side (`queue_continuation`'s row classes), each as
+/// (mass, mass × change, mass × |change|) where the class carries a price
+/// change into the lot's later reads:
+/// - `LEAVE`: the lot stays where it is (the other side's events, a
+///   serving trade of no ordinary quantity);
+/// - `serve(at)`: a same-price trade of serving measure `at` that keeps
+///   the touch (with the part of the change no quantity sets, `carried`);
+/// - `ending(at)`: such a trade that moves the touch (fills the lot or
+///   ends the order);
+/// - `improve`, `recede`: an own-side change without a trade;
+/// - `mass`, `moment`: every event, and its time.
+struct SideClasses<'a> {
+    side: i8,
+    rows: &'a [QueueEventRow],
+    pmfs: &'a [ServicePmf],
+    impacts: &'a [ServicePmf],
+    abs_impacts: &'a [ServicePmf],
+    /// The measures that serve the side, increasing.
+    serving: Vec<usize>,
+}
+
+impl<'a> SideClasses<'a> {
+    const LEAVE: usize = 0;
+
+    fn new(side: i8, rows: &'a [QueueEventRow], pmfs: &'a [ServicePmf], impacts: &'a [ServicePmf], abs_impacts: &'a [ServicePmf]) -> Result<Self> {
+        let mut serving: Vec<usize> = rows.iter()
+            .filter_map(|row| row.trade.filter(|&(aggressor, _)| aggressor == -side).map(|(_, measure)| measure)).collect();
+        serving.sort_unstable();
+        serving.dedup();
+        if serving.iter().any(|&measure| measure >= pmfs.len()) || impacts.len() != pmfs.len() || abs_impacts.len() != pmfs.len() {
+            return Err("queue service measure outside the market law".into());
+        }
+        Ok(Self { side, rows, pmfs, impacts, abs_impacts, serving })
+    }
+
+    fn serve(&self, at: usize) -> usize { 3 + 3 * at }
+    fn ending(&self, at: usize) -> usize { 3 + 3 * self.serving.len() + 3 * at }
+    fn improve(&self) -> usize { 3 + 6 * self.serving.len() }
+    fn recede(&self) -> usize { 4 + 6 * self.serving.len() }
+    fn mass(&self) -> usize { 7 + 6 * self.serving.len() }
+    fn moment(&self) -> usize { 8 + 6 * self.serving.len() }
+    /// Entries of a class vector, and of its part the tables are read
+    /// through (`LEAVE` and every `serve`).
+    fn width(&self) -> usize { 9 + 6 * self.serving.len() }
+    fn reads(&self) -> usize { 3 + 3 * self.serving.len() }
+
+    /// `weight` times the mass of `piece` at its time, into its row's class.
+    fn add(&self, out: &mut [f64], piece: &CalendarPiece, weight: f64) -> Result<()> {
+        let row = self.rows.get(piece.row).ok_or("queue calendar piece outside the law's rows")?;
+        let weight = weight * piece.mass;
+        let (change, carried) = (piece.change_ticks, piece.carried_ticks);
+        out[self.mass()] += weight;
+        out[self.moment()] += weight * piece.seconds;
+        let triple = |out: &mut [f64], at: usize, mark: f64, abs: f64| {
+            out[at] += weight;
+            out[at + 1] += weight * mark;
+            out[at + 2] += weight * abs;
+        };
+        let shifted = match row.shift {
+            Some((shifted, up)) if shifted == self.side && row.trade.is_none() => Some(!up),
+            _ => None,
+        };
+        let serves = match row.trade {
+            Some((aggressor, measure)) if aggressor == -self.side => Some((measure, row.touch_changed)),
+            _ => None,
+        };
+        match (shifted, serves) {
+            (Some(true), _) => triple(out, self.recede(), change, change.abs()),
+            (Some(false), _) => out[self.improve()] += weight,
+            (_, Some((measure, ends))) => {
+                let at = self.serving.iter().position(|&entry| entry == measure)
+                    .ok_or("queue continuation lost its serving measure")?;
+                triple(out, if ends { self.ending(at) } else { self.serve(at) }, carried, carried.abs());
+                if !ends {
+                    // S = 0 leaves the lot where it is, with its marks.
+                    let zero = self.pmfs[measure].zero();
+                    out[Self::LEAVE] += weight * zero;
+                    out[Self::LEAVE + 1] += weight * (self.impacts[measure].zero() + carried * zero);
+                    out[Self::LEAVE + 2] += weight * (self.abs_impacts[measure].zero() + carried.abs() * zero);
+                }
+            }
+            _ => triple(out, Self::LEAVE, change, change.abs()),
+        }
+        Ok(())
+    }
+
+    /// The direct terms of the eight kinds, and the mass, of one instant's
+    /// classes `c` with the lot's position mixed over the removals before
+    /// it: `tails[at]` = E[(T, I, |I|)(x − K)] of each serving measure.
+    /// A serving or an ending trade of S ≥ x fills the lot; an ending one
+    /// of S < x ends the order unfilled, a receding end; D takes the
+    /// event's time.
+    fn direct(&self, c: &[f64], tails: &[[f64; 3]], out: &mut [f64; CAL_KINDS + 1]) {
+        out[CAL_IMPROVE] += c[self.improve()];
+        let recede = self.recede();
+        out[CAL_RECEDE] += c[recede];
+        out[CAL_RECEDE_MARK] += c[recede + 1];
+        out[CAL_ABS_RECEDE_MARK] += c[recede + 2];
+        out[CAL_REST] += c[self.moment()];
+        out[CAL_KINDS] += c[self.mass()];
+        for (at, &measure) in self.serving.iter().enumerate() {
+            let [tail, tail_mark, tail_abs] = tails[at];
+            let (serve, end) = (&c[self.serve(at)..self.serve(at) + 3], &c[self.ending(at)..self.ending(at) + 3]);
+            let both = [serve[0] + end[0], serve[1] + end[1], serve[2] + end[2]];
+            out[CAL_FILL] += both[0] * tail;
+            out[CAL_MARK] += both[0] * tail_mark + both[1] * tail;
+            out[CAL_ABS_MARK] += both[0] * tail_abs + both[2] * tail;
+            out[CAL_RECEDE] += end[0] * (1.0 - tail);
+            out[CAL_RECEDE_MARK] += end[0] * (self.impacts[measure].tail(0) - tail_mark) + end[1] * (1.0 - tail);
+            out[CAL_ABS_RECEDE_MARK] += end[0] * (self.abs_impacts[measure].tail(0) - tail_abs) + end[2] * (1.0 - tail);
+        }
+    }
+}
+
+/// Chebyshev–Lobatto points of degree n on [0, 1]: sin²(πj/2n), j = 0..=n.
+fn lobatto_points(n: usize) -> Vec<f64> {
+    (0..=n).map(|j| (std::f64::consts::FRAC_PI_2 * j as f64 / n as f64).sin().powi(2)).collect()
+}
+
+/// The Lagrange basis of `points` at `z`, by the barycentric formula with
+/// the weights `weights` (`lagrange_weights`): out[j] = ℓ_j(z).
+fn lagrange_basis(points: &[f64], weights: &[f64], z: f64, out: &mut [f64]) {
+    if let Some(hit) = points.iter().position(|&point| point == z) {
+        out.fill(0.0);
+        out[hit] = 1.0;
+        return;
+    }
+    let mut total = 0.0;
+    for ((value, &point), &weight) in out.iter_mut().zip(points).zip(weights) {
+        *value = weight / (z - point);
+        total += *value;
+    }
+    for value in out.iter_mut() {
+        *value /= total;
+    }
+}
+
+/// Barycentric weights of `points`: 1/Π_{k≠j}(x_j − x_k), scaled by the
+/// largest so none under- or overflows.
+fn lagrange_weights(points: &[f64]) -> Vec<f64> {
+    let mut weights: Vec<f64> = (0..points.len()).map(|j| {
+        let log: f64 = points.iter().enumerate().filter(|&(k, _)| k != j).map(|(_, &point)| (points[j] - point).abs().ln()).sum();
+        let negative = points.iter().enumerate().filter(|&(k, &point)| k != j && points[j] < point).count();
+        (if negative % 2 == 1 { -1.0 } else { 1.0 }, -log)
+    }).map(|(sign, log): (f64, f64)| sign * log.exp()).collect();
+    // exp of the logs can overflow only for degenerate points; rescale by the largest finite weight.
+    let largest = weights.iter().map(|weight| weight.abs()).fold(0.0, f64::max);
+    if largest > 0.0 && largest.is_finite() {
+        for weight in &mut weights {
+            *weight /= largest;
+        }
+    }
+    weights
+}
+
+/// LU factorization of the n × n matrix `a` (row-major) in place with
+/// partial pivoting; `pivots[k]` is the row swapped into k.
+fn lu_factor(a: &mut [f64], n: usize, pivots: &mut Vec<usize>) -> Result<()> {
+    pivots.clear();
+    for k in 0..n {
+        let pivot = (k..n).max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs())).unwrap_or(k);
+        if !(a[pivot * n + k].abs() > 0.0) || !a[pivot * n + k].is_finite() {
+            return Err("Unknown: the calendar collocation's equations are singular".into());
+        }
+        pivots.push(pivot);
+        if pivot != k {
+            for column in 0..n {
+                a.swap(k * n + column, pivot * n + column);
+            }
+        }
+        let diagonal = a[k * n + k];
+        for i in k + 1..n {
+            let factor = a[i * n + k] / diagonal;
+            a[i * n + k] = factor;
+            if factor != 0.0 {
+                let (upper, lower) = a.split_at_mut(i * n);
+                let (pivot_row, row) = (&upper[k * n + k + 1..k * n + n], &mut lower[k + 1..n]);
+                for (value, &above) in row.iter_mut().zip(pivot_row) {
+                    *value -= factor * above;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Solves the system factored by `lu_factor` for the right side `b`.
+fn lu_solve(a: &[f64], n: usize, pivots: &[usize], b: &mut [f64]) {
+    for k in 0..n {
+        b.swap(k, pivots[k]);
+        let value = b[k];
+        if value != 0.0 {
+            for i in k + 1..n {
+                b[i] -= a[i * n + k] * value;
+            }
+        }
+    }
+    for k in (0..n).rev() {
+        let mut value = b[k];
+        for column in k + 1..n {
+            value -= a[k * n + column] * b[column];
+        }
+        b[k] = value / a[k * n + k];
+    }
+}
+
+/// The time nodes of a calendar collocation (`calendar_collocation`): the
+/// segments [c_i, c_{i+1}] between `breaks` (from 0 to the last time V),
+/// each with the Chebyshev–Lobatto points of degree `order` in
+/// s = ln(1 + (v − c_i)/v₀); a segment's last point is the next one's
+/// first, and v = 0 holds no unknown (every table is 0 there).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CalendarGrid {
+    pub scale: f64,
+    pub breaks: Vec<f64>,
+    pub order: usize,
+    /// How often each panel of the step's time quadrature is halved.
+    pub halvings: u32,
+    lobatto: Vec<f64>,
+    /// (−1)^j, halved at both ends: the barycentric weights of `lobatto`.
+    weights: Vec<f64>,
+}
+
+impl CalendarGrid {
+    pub(super) fn new(scale: f64, breaks: Vec<f64>, order: usize, halvings: u32) -> Result<Self> {
+        if !(scale.is_finite() && scale > 0.0) || order < 2 || breaks.len() < 2 || breaks[0] != 0.0
+            || breaks.iter().any(|point| !point.is_finite()) || breaks.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("invalid calendar collocation grid".into());
+        }
+        let weights = (0..=order).map(|j| (if j % 2 == 0 { 1.0 } else { -1.0 }) * if j == 0 || j == order { 0.5 } else { 1.0 }).collect();
+        Ok(Self { scale, breaks, order, halvings, lobatto: lobatto_points(order), weights })
+    }
+
+    fn segments(&self) -> usize { self.breaks.len() - 1 }
+
+    /// Unknown nodes: `order` per segment.
+    pub(super) fn nodes(&self) -> usize { self.segments() * self.order }
+
+    fn span(&self, segment: usize) -> f64 {
+        ((self.breaks[segment + 1] - self.breaks[segment]) / self.scale).ln_1p()
+    }
+
+    /// The time of unit point `z` of `segment`.
+    fn time(&self, segment: usize, z: f64) -> f64 {
+        if z >= 1.0 { self.breaks[segment + 1] } else { self.breaks[segment] + self.scale * (self.span(segment) * z).exp_m1() }
+    }
+
+    /// The node times, increasing: node g (from 1) is point g − i·order of
+    /// segment i = ⌈g/order⌉ − 1.
+    pub(super) fn seconds(&self) -> Vec<f64> {
+        (0..self.segments()).flat_map(|segment| (1..=self.order).map(move |j| (segment, j)))
+            .map(|(segment, j)| self.time(segment, self.lobatto[j])).collect()
+    }
+
+    /// The check times: the points of twice the degree between the nodes.
+    fn checks(&self) -> Vec<f64> {
+        let finer = lobatto_points(2 * self.order);
+        (0..self.segments()).flat_map(|segment| (0..self.order).map(move |c| (segment, c)))
+            .map(|(segment, c)| self.time(segment, finer[2 * c + 1])).collect()
+    }
+
+    /// The verification times: the points of four times the degree between
+    /// the nodes and the check points, two per check point.
+    fn verifications(&self) -> Vec<f64> {
+        let finest = lobatto_points(4 * self.order);
+        (0..self.segments()).flat_map(|segment| (0..2 * self.order).map(move |c| (segment, c)))
+            .map(|(segment, c)| self.time(segment, finest[2 * c + 1])).collect()
+    }
+
+    /// The segment that holds the time `u` ∈ [0, V].
+    fn segment_of(&self, u: f64) -> usize {
+        (self.breaks.partition_point(|&point| point <= u).saturating_sub(1)).min(self.segments() - 1)
+    }
+
+    /// ℓ_j of `segment` at the time `u` within it, j = 0..=order: the
+    /// table at u is Σ_j out[j]·(the node `segment`·order + j, node 0 zero).
+    fn basis(&self, segment: usize, u: f64, out: &mut [f64]) {
+        let z = (((u - self.breaks[segment]) / self.scale).ln_1p() / self.span(segment)).clamp(0.0, 1.0);
+        lagrange_basis(&self.lobatto, &self.weights, if u >= self.breaks[segment + 1] { 1.0 } else { z }, out);
+    }
+}
+
+/// What one time (a node or a check point) reads of the step's time
+/// quadrature (`calendar_collocation`).
+struct CalendarTarget {
+    seconds: f64,
+    /// The quadrature points whose panel lies before `seconds` with every
+    /// remaining time in one segment: (point, segment, ℓ_j of the remaining
+    /// time), the weight of the point's own rule times the basis.
+    products: Vec<(usize, usize, Vec<f64>)>,
+    /// The points of the other panels (cut at `seconds`, or holding a
+    /// segment's boundary): the integrals of density × class × ℓ_j × (the
+    /// panel's interpolation basis of the point), by (point, segment), per
+    /// j the read classes; and of density × class × that basis, per class.
+    /// Each with the Kronrod points' basis and with the Gauss points'.
+    explicit: [Vec<(usize, usize, Vec<f64>)>; 2],
+    direct: [Vec<(usize, Vec<f64>)>; 2],
+}
+
+/// One side's calendar tables (`calendar_collocation`): per queue position
+/// x ≥ 1 and node, the eight kinds; the limit v = ∞ of each; and per
+/// position the most a kind errs by at any time.
+#[derive(Debug)]
+pub(super) struct CalendarTables {
+    pub grid: CalendarGrid,
+    seconds: Vec<f64>,
+    pub positions: usize,
+    /// (x − 1)·(nodes + 1)·8 + g·8 + kind, g = nodes the limit.
+    values: Vec<f64>,
+    /// (x − 1)·16 + kind, then + 8 + kind of the limit: the error
+    /// estimate (`error`), and its proved part alone (`proved`).
+    errors: Vec<f64>,
+    proved_errors: Vec<f64>,
+    /// The largest parts of the errors over the positions: the defect
+    /// between the nodes, the time quadratures' embedded differences, and
+    /// what the quadratures and the removal mixtures leave out.
+    pub defect: f64,
+    pub quadrature: f64,
+    pub left_out: f64,
+    /// How many (position, kind) have no bound: between their nodes (the
+    /// coefficients of the right side do not decay, or the remainder taken
+    /// from them does not cover the interpolant of four times the degree),
+    /// or because A + E^I + E^R leaves [0, 1] at a node by more than their
+    /// bounds. Their error is the table's whole size.
+    pub unresolved: usize,
+    /// Per node, `keep_tail_bound` of the side at it (`enclosed`); empty
+    /// until the law's calendar sets it.
+    keep_tails: Vec<f64>,
+    /// Per position, F of the whole law, E[time of the fill; filled], and
+    /// the most it errs by.
+    fill_seconds: Vec<[f64; 2]>,
+    /// Per position, the bound of `row_mean_bound`.
+    mean_time: Vec<f64>,
+}
+
+impl CalendarTables {
+    fn require(&self, x: i64) -> Result<usize> {
+        usize::try_from(x).ok().filter(|&x| x >= 1 && x <= self.positions)
+            .ok_or_else(|| "Unknown: queue position past the solved calendar tables (their position limit or budget)".into())
+    }
+
+    /// The kinds of the lot at position x ≥ 1 truncated at node g ≥ 1;
+    /// node 0 (the start) and position 0 (a lot already filled) are zero.
+    pub(super) fn node(&self, node: usize, x: i64) -> Result<[f64; CAL_KINDS]> {
+        let mut kinds = [0.0; CAL_KINDS];
+        if node == 0 || x <= 0 {
+            return Ok(kinds);
+        }
+        let at = (self.require(x)? - 1) * (self.seconds.len() + 1) * CAL_KINDS + (node - 1) * CAL_KINDS;
+        kinds.copy_from_slice(&self.values[at..at + CAL_KINDS]);
+        Ok(kinds)
+    }
+
+    /// The kinds of the whole Keep law (v = ∞) at position x ≥ 1.
+    pub(super) fn limit(&self, x: i64) -> Result<[f64; CAL_KINDS]> {
+        if x <= 0 {
+            return Ok([0.0; CAL_KINDS]);
+        }
+        self.node(self.seconds.len() + 1, x)
+    }
+
+    /// The whole Keep law of the lot at x ≥ 1 as the uncut tables hold a
+    /// lot (`QueueContinuation::lot`): W, C, F, D, R, C_R, here under the
+    /// step's own time law with the removal taken at every event's own
+    /// time; and the most each errs by. It stands wherever a reader takes
+    /// the uncut tables' lot.
+    pub(super) fn whole(&self, x: i64) -> Result<(ContinuationLot, ContinuationLot)> {
+        if x <= 0 {
+            return Ok((ContinuationLot::default(), ContinuationLot::default()));
+        }
+        let (limit, (_, error)) = (self.limit(x)?, self.error(x)?);
+        let [fill_seconds, fill_error] = self.fill_seconds[self.require(x)? - 1];
+        let lot = |kinds: &[f64; CAL_KINDS], fill_seconds: f64| ContinuationLot {
+            fill: kinds[CAL_FILL], mark: kinds[CAL_MARK], fill_seconds, rest_seconds: kinds[CAL_REST],
+            recede: kinds[CAL_RECEDE], recede_mark: kinds[CAL_RECEDE_MARK],
+        };
+        Ok((lot(&limit, fill_seconds), lot(&error, fill_error)))
+    }
+
+    /// An upper bound on how far a probability of the whole law at x (W,
+    /// R) under the rows' mean times (the uncut tables: each row's removal
+    /// taken at the row's conditional mean time) lies from the one under
+    /// the events' own times (`whole`): the two step laws differ by at most
+    /// the total variation of their removals, summed over the step and
+    /// carried through the positions as the tables' own errors are. A
+    /// reader of the uncut tables counts it in its error. At most one.
+    pub(super) fn row_mean_bound(&self, x: i64) -> Result<f64> {
+        if x <= 0 {
+            return Ok(0.0);
+        }
+        Ok(self.mean_time[self.require(x)? - 1])
+    }
+
+    /// The error estimate of each kind at position x over all times in
+    /// [0, V], and of its limit (`calendar_collocation`, "The estimate").
+    /// It is an empirical estimate, not a strict certificate (final design
+    /// §10): its parts are the proved ones (`proved`) and two embedded
+    /// estimates, the interpolation's remainder (the fitted tail of the
+    /// right side's coefficients, checked against four times the degree)
+    /// and the time quadrature's Kronrod–Gauss difference. No certified
+    /// remainder is computed, so no reading of these tables is certified.
+    pub(super) fn error(&self, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.errors_of(&self.errors, x)
+    }
+
+    /// The proved part of `error` alone: the coefficient sum of the known
+    /// polynomial difference, the rounding of its sums, the mass the panels
+    /// leave past their end and the removal mixtures' tails, carried
+    /// through the positions by the error equation. What the estimate would
+    /// be were the embedded estimates zero; by itself no bound of the
+    /// error.
+    pub(super) fn proved(&self, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.errors_of(&self.proved_errors, x)
+    }
+
+    fn errors_of(&self, held: &[f64], x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        let mut errors = ([0.0; CAL_KINDS], [0.0; CAL_KINDS]);
+        if x <= 0 {
+            return Ok(errors);
+        }
+        let at = (self.require(x)? - 1) * 2 * CAL_KINDS;
+        errors.0.copy_from_slice(&held[at..at + CAL_KINDS]);
+        errors.1.copy_from_slice(&held[at + CAL_KINDS..at + 2 * CAL_KINDS]);
+        Ok(errors)
+    }
+
+    /// The kinds at any time: the interpolant in [0, V], each read within
+    /// `error`'s estimate of the true table there. Past V it is the last
+    /// node's value, which `error` does not cover: the true table goes on
+    /// to its limit, at most the Keep tail at V further (`enclosed`).
+    pub(super) fn at(&self, seconds: f64, x: i64) -> Result<[f64; CAL_KINDS]> {
+        if x <= 0 || !(seconds > 0.0) {
+            return Ok([0.0; CAL_KINDS]);
+        }
+        match self.reader(seconds) {
+            Some(reader) => self.read(&reader, x),
+            None => self.node(self.seconds.len(), x),
+        }
+    }
+
+    /// The kinds at node g ≥ 1 and the most each errs by there: the bound
+    /// of `error`, and for each end's probability (filled, ended by an
+    /// improving or a receding change) also what the Keep tail leaves: the
+    /// end by v lies within κ_g below the whole law's (`limit`: the lot's
+    /// Keep phase is not over by v with at most κ_g, `keep_tail_bound`), so
+    /// the true value lies in both intervals and the value held errs by at
+    /// most its distance to the far end of their intersection.
+    pub(super) fn enclosed(&self, node: usize, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.enclosed_of(node, x, false)
+    }
+
+    /// `enclosed` with the proved parts of the errors alone (`proved`).
+    pub(super) fn enclosed_proved(&self, node: usize, x: i64) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        self.enclosed_of(node, x, true)
+    }
+
+    fn enclosed_of(&self, node: usize, x: i64, proved: bool) -> Result<([f64; CAL_KINDS], [f64; CAL_KINDS])> {
+        let value = self.node(node, x)?;
+        if node == 0 || x <= 0 {
+            return Ok((value, [0.0; CAL_KINDS]));
+        }
+        let (mut error, limit_error) = if proved { self.proved(x)? } else { self.error(x)? };
+        let Some(&tail) = self.keep_tails.get(node - 1) else { return Ok((value, error)) };
+        let limit = self.limit(x)?;
+        for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
+            let low = (value[kind] - error[kind]).max(limit[kind] - limit_error[kind] - tail).max(0.0);
+            let high = (value[kind] + error[kind]).min(limit[kind] + limit_error[kind]).min(1.0);
+            if low <= value[kind] && value[kind] <= high {
+                error[kind] = (high - value[kind]).max(value[kind] - low);
+            }
+        }
+        Ok((value, error))
+    }
+
+    /// The reads of any time in (0, V): the segment that holds it and its
+    /// ℓ_j there (`read`). None at or past the last node (`node` reads it).
+    pub(super) fn reader(&self, seconds: f64) -> Option<(usize, Vec<f64>)> {
+        if !(seconds > 0.0) || seconds >= *self.seconds.last()? {
+            return None;
+        }
+        let segment = self.grid.segment_of(seconds);
+        let mut basis = vec![0.0; self.grid.order + 1];
+        self.grid.basis(segment, seconds, &mut basis);
+        Some((segment, basis))
+    }
+
+    /// Σ over the nodes g ≥ 1 of `weights[g − 1]` times the kinds of the lot
+    /// at x there: a mixture of reads at several times, their `reader`
+    /// weights gathered on the nodes.
+    pub(super) fn mixed(&self, weights: &[f64], x: i64) -> Result<[f64; CAL_KINDS]> {
+        let mut kinds = [0.0; CAL_KINDS];
+        if x <= 0 {
+            return Ok(kinds);
+        }
+        let first = (self.require(x)? - 1) * (self.seconds.len() + 1) * CAL_KINDS;
+        for (node, &weight) in weights.iter().enumerate().take(self.seconds.len()) {
+            if weight == 0.0 {
+                continue;
+            }
+            let at = first + node * CAL_KINDS;
+            for (kind, value) in self.values[at..at + CAL_KINDS].iter().enumerate() {
+                kinds[kind] += weight * value;
+            }
+        }
+        Ok(kinds)
+    }
+
+    /// The kinds of the lot at x at the time of `reader`.
+    pub(super) fn read(&self, reader: &(usize, Vec<f64>), x: i64) -> Result<[f64; CAL_KINDS]> {
+        let mut kinds = [0.0; CAL_KINDS];
+        if x <= 0 {
+            return Ok(kinds);
+        }
+        let first = (self.require(x)? - 1) * (self.seconds.len() + 1) * CAL_KINDS;
+        for (j, &weight) in reader.1.iter().enumerate() {
+            let node = reader.0 * self.grid.order + j;
+            if node == 0 || weight == 0.0 {
+                continue;
+            }
+            let at = first + (node - 1) * CAL_KINDS;
+            for (kind, value) in self.values[at..at + CAL_KINDS].iter().enumerate() {
+                kinds[kind] += weight * value;
+            }
+        }
+        Ok(kinds)
+    }
+
+    pub(super) fn seconds(&self) -> &[f64] { &self.seconds }
+}
+
+/// The calendar tables of one side by collocation in logarithmic time with
+/// an a-posteriori error estimate (final design §10, the time method;
+/// #407 P0 A).
+///
+/// The law. With the step's time law f (densities by class, `SideClasses`,
+/// and its atoms) and K_t ~ Binomial(n(x), 1 − e^{−r(x)t}) the lots ahead
+/// removed before an event at t (`queue_continuation`), each kind T of the
+/// lot at x truncated at v satisfies the renewal equation
+///   T(v, x) = S_T(v, x) + ∫_{[0, v]} E_K[ ℓ(dt) T(v − t, x − K)
+///             + Σ_m σ_m(dt) Σ_{1 ≤ k < x − K} p_m(k) T(v − t, x − K − k) ],
+/// T(0, ·) = 0, ℓ the events that leave the lot and σ_m the serving trades
+/// that keep the touch; S_T the direct terms (`SideClasses::direct`, and
+/// for D the events after v, v each). C and C^R (|C|⁺, |C^R|⁺) also read A
+/// and E^R through the (absolute) price change of the event. The kernel is
+/// nonnegative and reads positions y ≤ x only.
+///
+/// The representation. On each segment of `grid` a kind is the polynomial
+/// of degree `order` in s = ln(1 + (v − c_i)/v₀) through its values at the
+/// segment's Chebyshev–Lobatto points. The node equations are the law's
+/// own at the node times, the reads between nodes being the interpolant's;
+/// per position they are one linear system (I − M_x) T = b_x for every
+/// kind, M_x the lot's own reads at x.
+///
+/// The time quadrature. The integral over t runs on panels of the step's
+/// own time: [0, v₀], then doubling to where the law's survival is below
+/// binary64 (or the horizon), each halved `halvings` times, with the
+/// 15-point Kronrod rule. The removal mixture is taken at every point. A
+/// panel that lies before v with every remaining time in one segment is
+/// summed pointwise; one cut at v or holding a segment's boundary has the
+/// mixed tables interpolated through its points and the rest of the
+/// integrand integrated to rounding (`gauss_kronrod`) on its pieces. The
+/// same sums with the embedded 7-point Gauss rule give the quadrature's
+/// own error estimate (as `PointIntegrals::omitted`).
+///
+/// The error estimate (empirical: not a strict certificate, final design
+/// §10). With R the right side above and D = T̂ − R[T̂] the defect of
+/// the computed T̂, the error e = T̂ − T satisfies e = D + 𝒦e with the same
+/// nonnegative kernel, so with ‖·‖ the largest absolute value over
+/// v ∈ [0, V], π_x the mass of the lot's own reads and q_x the mass of the
+/// reads of lower positions (π_x + q_x < 1: the order's own touch changes),
+///   ‖e_x‖ ≤ (‖D_x‖ + q_x max_{y<x} ‖e_y‖ [+ c̄ max_{y≤x} ‖e^A_y‖]) / (1 − π_x),
+/// the bracketed term for a kind that reads A (or E^R) through the price
+/// change, c̄ the mass of |change| per step of the reads. This propagation
+/// is a theorem.
+///
+/// ‖D_x‖ itself is not certified. What is published for it is put together
+/// from parts of two standings, and the two are published apart
+/// (`CalendarTables::proved` holds the first alone, `error` their sum).
+/// Proved:
+/// - D vanishes at the nodes. With g = R[T̂] on a segment and g₂ its
+///   interpolant through the Lobatto points of twice the degree (the nodes,
+///   where g = T̂, and the check points between them), T̂ − g₂ is a
+///   polynomial and is at most the sum of the absolute values of its
+///   Chebyshev coefficients over the whole segment;
+/// - the mass the panels leave past their end and the removal mixtures'
+///   tails, each times the table's size.
+/// Embedded estimates (as `PointIntegrals::omitted` is one; they steer the
+/// order and the panels and tell how good the tables are, and they are no
+/// remainder bound):
+/// - the interpolation's remainder g₂ − g (g is analytic on a segment, not
+///   a polynomial): twice the tail of g's Chebyshev coefficients past the
+///   degree, the tail estimated from g₂'s own coefficients by a
+///   geometric decay fitted to them and carried on (in the loop below).
+///   It is checked at every position against g₄, the interpolant
+///   of four times the degree: g₄ − g₂ must lie within the remainder
+///   taken. A kind whose coefficients do not decay, or whose check fails,
+///   is published with the table's whole size as its error
+///   (`CalendarTables::unresolved`): never cut to a smaller one;
+/// - the time quadrature's error: the difference of the same sums under
+///   the embedded 7-point Gauss rule, and the integrals' own left-out
+///   bounds (`gauss_kronrod`, of the same kind).
+/// A certificate would have to bound the true residual over the whole of
+/// every segment, the quadrature's remainder, the inputs' errors and the
+/// rounding; none of that is done here, so no reading of these tables is
+/// certified and none may be passed on as a strict advantage. (A
+/// first-order Lipschitz bound of D term by term is no way to one: D is a
+/// difference of terms of slope O(1) in s, so it would need some 10⁵ check
+/// points for 10⁻⁵; a certificate has to keep the known polynomial's
+/// cancellation inside the residual.)
+///
+/// The limit v = ∞ (the whole Keep law under the same time law and the
+/// same removal) is solved beside the nodes, with its own error and with F,
+/// the time of the fill (`CalendarTables::whole`): it stands for the uncut
+/// tables' lot, which takes each row's removal at the row's mean time; how
+/// far a probability of that one can lie from it is bounded per position
+/// (`CalendarTables::row_mean_bound`).
+///
+/// Ends at `deadline` or the solver's resources where it has reached: the
+/// tables then hold fewer positions.
+#[allow(clippy::too_many_arguments)]
+fn calendar_collocation(
+    side: i8, rows: &[QueueEventRow], time: &StepTimeLaw<'_>, grid: &CalendarGrid,
+    pmfs: &[ServicePmf], impacts: &[ServicePmf], abs_impacts: &[ServicePmf], removal: &QueueContinuationRemoval,
+    positions: i64, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+) -> Result<CalendarTables> {
+    removal.validate()?;
+    let classes = SideClasses::new(side, rows, pmfs, impacts, abs_impacts)?;
+    let (m, width, reads) = (classes.serving.len(), classes.width(), classes.reads());
+    let (order, segments, nodes) = (grid.order, grid.segments(), grid.nodes());
+    let last = *grid.breaks.last().ok_or("calendar collocation lost its grid")?;
+    let seconds = grid.seconds();
+    let checks = grid.checks();
+    let verifications = grid.verifications();
+    // The panels of the step's time: [0, v₀], doubling to the horizon or
+    // to where the survival is below binary64, each halved `halvings` times.
+    let mut edges = vec![0.0_f64];
+    let mut edge = time.scale;
+    loop {
+        if !(edge < time.horizon) {
+            edges.push(time.horizon);
+            break;
+        }
+        edges.push(edge);
+        if !((time.survival)(edge) > f64::EPSILON) {
+            break;
+        }
+        edge *= 2.0;
+    }
+    for _ in 0..grid.halvings {
+        let mut finer = Vec::with_capacity(2 * edges.len());
+        for pair in edges.windows(2) {
+            finer.push(pair[0]);
+            finer.push(pair[0].midpoint(pair[1]));
+        }
+        finer.push(*edges.last().ok_or("calendar collocation lost its panels")?);
+        edges = finer;
+    }
+    let end = *edges.last().ok_or("calendar collocation lost its panels")?;
+    let whole = end >= time.horizon;
+    // Past the panels' end nothing is read: that mass, atoms included.
+    let beyond = if whole { 0.0 } else { (time.survival)(end).max(0.0) };
+    let panels = edges.len() - 1;
+    // The 15 Kronrod points on [−1, 1], increasing; the odd ones are the
+    // 7 Gauss points.
+    let mut rule = [(0.0_f64, 0.0_f64, 0.0_f64); 15];
+    for (index, (&node, &weight)) in KRONROD_NODES.iter().zip(&KRONROD_WEIGHTS).enumerate() {
+        let gauss = if index % 2 == 1 { GAUSS_WEIGHTS[index / 2] } else { 0.0 };
+        rule[index] = (-node, weight, gauss);
+        rule[14 - index] = (node, weight, gauss);
+    }
+    let kronrod_points: Vec<f64> = rule.iter().map(|point| point.0).collect();
+    let gauss_points: Vec<f64> = rule.iter().skip(1).step_by(2).map(|point| point.0).collect();
+    let (kronrod_weights, gauss_weights) = (lagrange_weights(&kronrod_points), lagrange_weights(&gauss_points));
+    // The quadrature points: each panel's 15, then the atoms (kept only
+    // when the panels reach the horizon). Per point its time, its classes
+    // times the Kronrod weight, and the Gauss weight over the Kronrod one.
+    let atoms: Vec<&CalendarPiece> = if whole { time.atoms.iter().filter(|atom| atom.mass > 0.0).collect() } else { Vec::new() };
+    let points = 15 * panels + atoms.len();
+    work.charge(points.saturating_mul(width + rows.len()))?;
+    reserve_solver_items::<f64>(work, points.saturating_mul(width + 2))?;
+    let mut point_seconds = Vec::with_capacity(points);
+    let mut point_classes = vec![0.0_f64; points * width];
+    let mut gauss_ratio = vec![0.0_f64; points];
+    let mut pieces: Vec<CalendarPiece> = Vec::new();
+    // Per point, its rows' masses by the rows' published mean times (the
+    // time the uncut tables take the row's removal at).
+    let mut point_means: Vec<Vec<(f64, f64)>> = Vec::with_capacity(15 * panels);
+    for panel in 0..panels {
+        let (center, half) = (edges[panel].midpoint(edges[panel + 1]), (edges[panel + 1] - edges[panel]) / 2.0);
+        for (index, &(node, weight, gauss)) in rule.iter().enumerate() {
+            let (point, t) = (15 * panel + index, center + half * node);
+            point_seconds.push(t);
+            gauss_ratio[point] = gauss / weight;
+            pieces.clear();
+            (time.density)(t, &mut pieces)?;
+            let mut means: Vec<(f64, f64)> = Vec::new();
+            for piece in &pieces {
+                classes.add(&mut point_classes[point * width..(point + 1) * width], piece, half * weight)?;
+                let mean = rows.get(piece.row).ok_or("queue calendar piece outside the law's rows")?.elapsed_seconds;
+                match means.iter_mut().find(|entry| entry.0 == mean) {
+                    Some(entry) => entry.1 += half * weight * piece.mass,
+                    None => means.push((mean, half * weight * piece.mass)),
+                }
+            }
+            point_means.push(means);
+        }
+    }
+    for (index, atom) in atoms.iter().enumerate() {
+        let point = 15 * panels + index;
+        point_seconds.push(atom.seconds);
+        gauss_ratio[point] = 1.0;
+        classes.add(&mut point_classes[point * width..(point + 1) * width], atom, 1.0)?;
+    }
+    if point_classes.iter().any(|value| !value.is_finite()) {
+        return Err("Unknown: the step's time law is not finite".into());
+    }
+    // What each node and check point reads of them.
+    let block = (order + 1) * reads + width;
+    let dimension = 22 * block;
+    let scales = vec![time.rate_bound * (1.0 + time.change_bound); dimension];
+    let mut integrals_left_out = 0.0_f64;
+    let mut targets: Vec<CalendarTarget> = Vec::with_capacity(4 * nodes);
+    let mut basis = vec![0.0_f64; order + 1];
+    for &v in seconds.iter().chain(&checks).chain(&verifications) {
+        let mut target = CalendarTarget { seconds: v, products: Vec::new(), explicit: [Vec::new(), Vec::new()], direct: [Vec::new(), Vec::new()] };
+        let mut left_out = 0.0_f64;
+        for panel in 0..panels {
+            let (a, b) = (edges[panel], edges[panel + 1]);
+            if a >= v {
+                break;
+            }
+            let mut cuts: Vec<f64> = grid.breaks[1..segments].iter().map(|&point| v - point).filter(|&cut| cut > a && cut < b).collect();
+            if b <= v && cuts.is_empty() {
+                reserve_solver_items::<f64>(work, 15 * (order + 4))?;
+                for index in 0..15 {
+                    let point = 15 * panel + index;
+                    let u = v - point_seconds[point];
+                    let segment = grid.segment_of(u);
+                    grid.basis(segment, u, &mut basis);
+                    target.products.push((point, segment, basis.clone()));
+                }
+                continue;
+            }
+            cuts.push(a);
+            cuts.push(b.min(v));
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup();
+            let (center, half) = (a.midpoint(b), (b - a) / 2.0);
+            for pair in cuts.windows(2) {
+                let segment = grid.segment_of(v - pair[0].midpoint(pair[1]));
+                let mut failure: Option<String> = None;
+                let mut evaluations = 0_usize;
+                let mut cls = vec![0.0_f64; width];
+                let mut phi = vec![0.0_f64; order + 1];
+                let (mut kronrod, mut gauss) = ([0.0_f64; 15], [0.0_f64; 7]);
+                let (total, omitted) = gauss_kronrod(pair[0], pair[1], &scales, work, &mut |t, values: &mut [f64]| {
+                    evaluations += 1;
+                    pieces.clear();
+                    cls.fill(0.0);
+                    let filled = (time.density)(t, &mut pieces)
+                        .and_then(|()| pieces.iter().try_for_each(|piece| classes.add(&mut cls, piece, 1.0)));
+                    if let Err(reason) = filled {
+                        failure.get_or_insert(reason);
+                        values.fill(f64::NAN);
+                        return;
+                    }
+                    grid.basis(segment, (v - t).max(0.0), &mut phi);
+                    let x = (t - center) / half;
+                    lagrange_basis(&kronrod_points, &kronrod_weights, x, &mut kronrod);
+                    lagrange_basis(&gauss_points, &gauss_weights, x, &mut gauss);
+                    for (slot, &carry) in kronrod.iter().chain(gauss.iter()).enumerate() {
+                        let out = &mut values[slot * block..(slot + 1) * block];
+                        for (j, &ell) in phi.iter().enumerate() {
+                            let weight = carry * ell;
+                            for (value, &class) in out[j * reads..(j + 1) * reads].iter_mut().zip(&cls[..reads]) {
+                                *value = weight * class;
+                            }
+                        }
+                        for (value, &class) in out[(order + 1) * reads..].iter_mut().zip(&cls) {
+                            *value = carry * class;
+                        }
+                    }
+                })?;
+                if let Some(reason) = failure {
+                    return Err(reason);
+                }
+                work.charge(evaluations.saturating_mul(dimension) / 8)?;
+                reserve_solver_items::<f64>(work, dimension)?;
+                left_out += omitted.iter().sum::<f64>();
+                for slot in 0..22 {
+                    let (rule_index, point) = if slot < 15 { (0, 15 * panel + slot) } else { (1, 15 * panel + 2 * (slot - 15) + 1) };
+                    let part = &total[slot * block..(slot + 1) * block];
+                    let (through, own) = part.split_at((order + 1) * reads);
+                    match target.explicit[rule_index].iter_mut().find(|entry| entry.0 == point && entry.1 == segment) {
+                        Some(entry) => entry.2.iter_mut().zip(through).for_each(|(held, &add)| *held += add),
+                        None => target.explicit[rule_index].push((point, segment, through.to_vec())),
+                    }
+                    match target.direct[rule_index].iter_mut().find(|entry| entry.0 == point) {
+                        Some(entry) => entry.1.iter_mut().zip(own).for_each(|(held, &add)| *held += add),
+                        None => target.direct[rule_index].push((point, own.to_vec())),
+                    }
+                }
+            }
+        }
+        for index in 0..atoms.len() {
+            let point = 15 * panels + index;
+            if point_seconds[point] <= v {
+                let u = v - point_seconds[point];
+                let segment = grid.segment_of(u);
+                grid.basis(segment, u, &mut basis);
+                target.products.push((point, segment, basis.clone()));
+            }
+        }
+        integrals_left_out = integrals_left_out.max(left_out);
+        targets.push(target);
+    }
+    // Each check point's ℓ_j in its own segment.
+    let mut interpolation = vec![0.0_f64; nodes * (order + 1)];
+    for (index, &v) in checks.iter().enumerate() {
+        grid.basis(index / order, v, &mut interpolation[index * (order + 1)..(index + 1) * (order + 1)]);
+    }
+    let finer = 2 * order;
+    // The Chebyshev coefficients a_k (those of k = 0 and the degree halved,
+    // so a polynomial is at most Σ|a_k|) of the polynomial of degree
+    // `degree` through values at its Lobatto points: row k, column j.
+    let chebyshev = |degree: usize| -> Vec<f64> {
+        let mut matrix = vec![0.0_f64; (degree + 1) * (degree + 1)];
+        for k in 0..=degree {
+            for j in 0..=degree {
+                let ends = if k == 0 || k == degree { 0.5 } else { 1.0 } * if j == 0 || j == degree { 0.5 } else { 1.0 };
+                matrix[k * (degree + 1) + j] = ends * 2.0 / degree as f64 * (std::f64::consts::PI * (j * k) as f64 / degree as f64).cos();
+            }
+        }
+        matrix
+    };
+    let (transform, finest_transform) = (chebyshev(finer), chebyshev(2 * finer));
+    // ℓ_j of the points of twice the degree at each verification point of
+    // a segment (in the unit variable, the same for every segment).
+    let finer_points = lobatto_points(finer);
+    let finer_weights: Vec<f64> = (0..=finer).map(|j| (if j % 2 == 0 { 1.0 } else { -1.0 }) * if j == 0 || j == finer { 0.5 } else { 1.0 }).collect();
+    let finest_points = lobatto_points(2 * finer);
+    let mut refinement = vec![0.0_f64; finer * (finer + 1)];
+    for c in 0..finer {
+        lagrange_basis(&finer_points, &finer_weights, finest_points[2 * c + 1], &mut refinement[c * (finer + 1)..(c + 1) * (finer + 1)]);
+    }
+    // The tables, per position: the node 0 (zero), the nodes, the limit;
+    // per node the eight kinds and, per serving measure, the kinds read
+    // through its quantity law (a trade that keeps the touch and does not
+    // fill the lot leaves it at x − S with the trade's price change).
+    let limit = nodes + 1;
+    let per_node = CAL_KINDS * (1 + m);
+    let stride = (nodes + 2) * per_node;
+    let count = usize::try_from(positions.max(0)).map_err(|_| "queue continuation position overflow")?;
+    let side_index = usize::from(side > 0);
+    let keeps: Vec<bool> = (0..m).map(|at| (0..points).any(|point| point_classes[point * width + classes.serve(at)] != 0.0)).collect();
+    reserve_solver_buffers(work, &[
+        (count.saturating_mul(stride), 8), (count.saturating_mul((nodes + 1) * CAL_KINDS + 2 * CAL_KINDS + 3 * m), 8),
+        (points.saturating_mul(stride + 3 * m + CAL_KINDS + 16), 8),
+        (count.saturating_mul(keeps.iter().filter(|&&keep| keep).count()).saturating_mul((nodes + 1) * CAL_KINDS * 4), 8),
+        (4 * nodes * nodes + 2 * nodes * (finer + 1), 8),
+    ])?;
+    let mut history = vec![0.0_f64; count * stride];
+    let mut tails_history = vec![[0.0_f64; 3]; count * m];
+    let mut values = vec![0.0_f64; count * (nodes + 1) * CAL_KINDS];
+    let mut errors = vec![0.0_f64; count * 2 * CAL_KINDS];
+    let mut proved_errors = vec![0.0_f64; count * 2 * CAL_KINDS];
+    let mut series: Vec<Vec<Series>> = (0..m).map(|at| if keeps[at] {
+        let ratio = pmfs[classes.serving[at]].ratio();
+        (0..(nodes + 1) * CAL_KINDS).map(|_| {
+            let mut table = Series::new(ratio, 0.0);
+            table.reserve(count);
+            table
+        }).collect()
+    } else {
+        Vec::new()
+    }).collect();
+    let mut mixed = vec![0.0_f64; points * stride];
+    let mut mixed_tails = vec![[0.0_f64; 3]; points * m.max(1)];
+    let mut kept = vec![0.0_f64; points];
+    let mut own = vec![[0.0_f64; 3]; points];
+    let mut combined = vec![0.0_f64; points * (nodes + 2) * CAL_KINDS];
+    let mut direct = vec![[0.0_f64; CAL_KINDS + 1]; points];
+    let mut matrix = vec![0.0_f64; nodes * nodes];
+    let mut change_matrix = vec![0.0_f64; 2 * nodes * nodes];
+    let mut right = vec![0.0_f64; nodes * CAL_KINDS];
+    let mut solved = vec![0.0_f64; (nodes + 2) * CAL_KINDS];
+    let mut column = vec![0.0_f64; nodes];
+    let mut pivots = Vec::with_capacity(nodes);
+    let mut defects = vec![0.0_f64; nodes * CAL_KINDS];
+    // The right side R[T̂] at the check points and at the verification
+    // points, and a segment's values and coefficients of one kind.
+    let mut right_checks = vec![0.0_f64; nodes * CAL_KINDS];
+    let mut right_finest = vec![0.0_f64; 2 * nodes * CAL_KINDS];
+    let (mut sampled, mut series_of, mut finest_gap) = (vec![0.0_f64; finer + 1], vec![0.0_f64; finer + 1], vec![0.0_f64; 2 * finer + 1]);
+    let mut unresolved = 0_usize;
+    // F of the whole law, E[time of the fill; filled]: per position its
+    // value and, per serving measure, its read through the quantity law;
+    // the same mixed at each point; its series; and (value, error) held.
+    let mut fill_history = vec![0.0_f64; count * (1 + m)];
+    let mut fill_mixed = vec![0.0_f64; points * (1 + m)];
+    let mut fill_series: Vec<Option<Series>> = (0..m).map(|at| keeps[at].then(|| {
+        let mut table = Series::new(pmfs[classes.serving[at]].ratio(), 0.0);
+        table.reserve(count);
+        table
+    })).collect();
+    let mut fill_seconds = vec![[0.0_f64; 2]; count];
+    let mut fill_running = 0.0_f64;
+    // The bound on the whole law's probabilities under the rows' mean
+    // times against this one, per position, and the largest so far.
+    let mut mean_time = vec![0.0_f64; count];
+    let mut mean_running = 0.0_f64;
+    let mut running = [[0.0_f64; CAL_KINDS]; 2];
+    let mut proved_running = [[0.0_f64; CAL_KINDS]; 2];
+    let (mut worst_defect, mut worst_quadrature, mut worst_left_out) = (0.0_f64, 0.0_f64, 0.0_f64);
+    // The kind a price-change kind reads through the change, and whether
+    // through its absolute value.
+    let through = [(CAL_MARK, CAL_FILL, 1), (CAL_RECEDE_MARK, CAL_RECEDE, 1), (CAL_ABS_MARK, CAL_FILL, 2), (CAL_ABS_RECEDE_MARK, CAL_RECEDE, 2)];
+    let mut mark_scale = 0.0_f64;
+    let mut reached = 0_usize;
+    for x in 1..=count {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            break;
+        }
+        let position = x as i64;
+        // The lot's tails at x, and its reads through each quantity law.
+        let here = (x - 1) * stride;
+        for (at, &measure) in classes.serving.iter().enumerate() {
+            tails_history[(x - 1) * m + at] = [pmfs[measure].tail(position), impacts[measure].tail(position), abs_impacts[measure].tail(position)];
+            if !keeps[at] {
+                continue;
+            }
+            let (pmf, impact, abs_impact) = (&pmfs[measure], &impacts[measure], &abs_impacts[measure]);
+            if let Some(table) = &fill_series[at] {
+                fill_history[(x - 1) * (1 + m) + 1 + at] = pmf.convolve(table, position, position - 1)?;
+            }
+            for node in 1..=limit {
+                let table = |kind: usize| &series[at][(node - 1) * CAL_KINDS + kind];
+                let into = here + node * per_node + CAL_KINDS * (1 + at);
+                for kind in 0..CAL_KINDS {
+                    history[into + kind] = pmf.convolve(table(kind), position, position - 1)?;
+                }
+                for (kind, read, absolute) in through {
+                    history[into + kind] += (if absolute == 2 { abs_impact } else { impact }).convolve(table(read), position, position - 1)?;
+                }
+            }
+        }
+        // The removals before each point: K ~ Binomial(n, 1 − e^{−rt}),
+        // the tables and tails mixed over x − K (the lot's own tables at
+        // x, K = 0, are the unknowns: `kept` their weight).
+        let ahead = (position - removal.own_lots).max(0);
+        let per_lot = if ahead > 0 { removal.per_lot_rate(side_index, ahead) } else { 0.0 };
+        let uniform = !(ahead > 0 && per_lot > 0.0);
+        let mut mixture_tail = 0.0_f64;
+        let mut terms = 0_usize;
+        let mut admitted = Ok(());
+        for point in 0..if uniform { 1 } else { points } {
+            let (weights, tail) = if uniform { (vec![(0_u64, 1.0)], 0.0) } else {
+                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * point_seconds[point]).exp_m1(), f64::EPSILON, work) {
+                    Ok(mixture) => mixture,
+                    Err(reason) => {
+                        admitted = Err(reason);
+                        break;
+                    }
+                }
+            };
+            mixture_tail += point_classes[point * width + classes.mass()] * tail;
+            terms += weights.len();
+            let into = &mut mixed[point * stride..(point + 1) * stride];
+            into.fill(0.0);
+            let tails = &mut mixed_tails[point * m.max(1)..(point + 1) * m.max(1)];
+            tails.fill([0.0; 3]);
+            kept[point] = 0.0;
+            fill_mixed[point * (1 + m)..(point + 1) * (1 + m)].fill(0.0);
+            for (removed, weight) in weights {
+                let y = x - removed as usize;
+                if removed == 0 {
+                    kept[point] = weight;
+                }
+                for (value, &held) in fill_mixed[point * (1 + m)..(point + 1) * (1 + m)].iter_mut().zip(&fill_history[(y - 1) * (1 + m)..y * (1 + m)]) {
+                    *value += weight * held;
+                }
+                for (value, &held) in into.iter_mut().zip(&history[(y - 1) * stride..y * stride]) {
+                    *value += weight * held;
+                }
+                for at in 0..m {
+                    for (value, &held) in tails[at].iter_mut().zip(&tails_history[(y - 1) * m + at]) {
+                        *value += weight * held;
+                    }
+                }
+            }
+        }
+        let charged = admitted.and_then(|()| work.charge(
+            terms.saturating_mul(nodes + 2).saturating_add(points.saturating_mul(2 * nodes).saturating_mul(order + nodes + 2))
+                .saturating_add(nodes * nodes * nodes / 3),
+        ));
+        match charged {
+            Ok(()) => {}
+            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        }
+        let at_point = |point: usize| if uniform { 0 } else { point };
+        // Per point: every node's kinds as the point's classes read them
+        // (the leaving events the table itself, the serving trades the
+        // table through the quantity law; the price change through A and
+        // E^R), the lot's own reads' weights, and the direct terms.
+        let mut own_mass = 0.0_f64;
+        let (mut lower_mass, mut change_mass) = (0.0_f64, 0.0_f64);
+        let mut limit_sums = [[0.0_f64; CAL_KINDS + 3]; 2];
+        // F's sums with each rule: its known part, the time-weighted reads
+        // of A (known, and of the lot's own position), and the mass of the
+        // time-weighted reads.
+        let mut fill_sums = [[0.0_f64; 3]; 2];
+        let mut timed_mass = 0.0_f64;
+        // The mass of the step on which the removals before the event,
+        // Binomial(n, 1 − e^{−rt}) at the event's own time t, differ from
+        // those at its row's mean time t̄: at most the total variation of
+        // the two binomials, by Pinsker's inequality at most
+        // √(n·kl(p(t) ‖ p(t̄))/2), kl of the two Bernoulli laws.
+        let mut variation = 0.0_f64;
+        if !uniform {
+            for (point, means) in point_means.iter().enumerate() {
+                let t = point_seconds[point];
+                for &(mean, mass) in means {
+                    let (p, q) = (-(-per_lot * t).exp_m1(), -(-per_lot * mean).exp_m1());
+                    let divergence = if p == q { 0.0 } else if !(q > 0.0 && p > 0.0) { f64::INFINITY } else {
+                        p * (p / q).ln() - (1.0 - p) * per_lot * (t - mean)
+                    };
+                    variation += mass * (ahead as f64 * divergence.max(0.0) / 2.0).sqrt().min(1.0);
+                }
+            }
+        }
+        for point in 0..points {
+            let c = &point_classes[point * width..(point + 1) * width];
+            let from = &mixed[at_point(point) * stride..(at_point(point) + 1) * stride];
+            let into = &mut combined[point * (nodes + 2) * CAL_KINDS..(point + 1) * (nodes + 2) * CAL_KINDS];
+            for node in 1..=limit {
+                let held = &from[node * per_node..(node + 1) * per_node];
+                let out = &mut into[node * CAL_KINDS..(node + 1) * CAL_KINDS];
+                for kind in 0..CAL_KINDS {
+                    out[kind] = c[SideClasses::LEAVE] * held[kind];
+                }
+                for (kind, read, absolute) in through {
+                    out[kind] += c[SideClasses::LEAVE + absolute] * held[read];
+                }
+                for at in 0..m {
+                    let (serve, read_through) = (&c[classes.serve(at)..classes.serve(at) + 3], &held[CAL_KINDS * (1 + at)..CAL_KINDS * (2 + at)]);
+                    if serve[0] == 0.0 {
+                        continue;
+                    }
+                    for kind in 0..CAL_KINDS {
+                        out[kind] += serve[0] * read_through[kind];
+                    }
+                    for (kind, read, absolute) in through {
+                        out[kind] += serve[absolute] * read_through[read];
+                    }
+                }
+            }
+            let stays = kept[at_point(point)];
+            own[point] = [c[SideClasses::LEAVE] * stays, c[SideClasses::LEAVE + 1] * stays, c[SideClasses::LEAVE + 2] * stays];
+            direct[point] = [0.0; CAL_KINDS + 1];
+            let tails = &mixed_tails[at_point(point) * m.max(1)..at_point(point) * m.max(1) + m];
+            classes.direct(c, tails, &mut direct[point]);
+            own_mass += own[point][0];
+            lower_mass += c[SideClasses::LEAVE] - own[point][0];
+            change_mass += c[SideClasses::LEAVE + 2];
+            for (at, &measure) in classes.serving.iter().enumerate() {
+                let serve = &c[classes.serve(at)..classes.serve(at) + 3];
+                let passing = 1.0 - pmfs[measure].zero();
+                lower_mass += serve[0] * passing;
+                change_mass += serve[0] * abs_impacts[measure].tail(1) + serve[2] * passing;
+            }
+            // The limit's sums, with each rule.
+            for (rule_index, sums) in limit_sums.iter_mut().enumerate() {
+                let scale = if rule_index == 0 { 1.0 } else { gauss_ratio[point] };
+                if scale == 0.0 {
+                    continue;
+                }
+                for kind in 0..CAL_KINDS {
+                    sums[kind] += scale * (direct[point][kind] + into[limit * CAL_KINDS + kind]);
+                }
+                for part in 0..3 {
+                    sums[CAL_KINDS + part] += scale * own[point][part];
+                }
+                let held = &fill_mixed[at_point(point) * (1 + m)..(at_point(point) + 1) * (1 + m)];
+                let t = point_seconds[point];
+                let mut reads = c[SideClasses::LEAVE] * held[0];
+                for at in 0..m {
+                    reads += c[classes.serve(at)] * held[1 + at];
+                }
+                fill_sums[rule_index][0] += scale * (reads + t * (direct[point][CAL_FILL] + into[limit * CAL_KINDS + CAL_FILL]));
+                fill_sums[rule_index][1] += scale * t * own[point][0];
+            }
+            timed_mass += point_seconds[point] * (c[SideClasses::LEAVE] + (0..m).map(|at| c[classes.serve(at)]).sum::<f64>());
+        }
+        let denominator = 1.0 - own_mass;
+        if !(denominator > 0.0) {
+            return Err("Unknown: the queue service law has no event that moves a resting lot".into());
+        }
+        // One time's sums over its points with one rule: the known right
+        // side of each kind, the mass by the time, and per node the lot's
+        // own reads (mass, change, |change|).
+        let gather = |target: &CalendarTarget, rule_index: usize, known: &mut [f64; CAL_KINDS + 1], rows: &mut [Vec<f64>; 3]| {
+            *known = [0.0; CAL_KINDS + 1];
+            for row in rows.iter_mut() {
+                row.fill(0.0);
+            }
+            for (point, segment, ell) in &target.products {
+                let scale = if rule_index == 0 { 1.0 } else { gauss_ratio[*point] };
+                if scale == 0.0 {
+                    continue;
+                }
+                for (value, &add) in known.iter_mut().zip(&direct[*point]) {
+                    *value += scale * add;
+                }
+                let from = &combined[point * (nodes + 2) * CAL_KINDS..(point + 1) * (nodes + 2) * CAL_KINDS];
+                for (j, &weight) in ell.iter().enumerate() {
+                    let node = segment * order + j;
+                    if node == 0 || weight == 0.0 {
+                        continue;
+                    }
+                    let weight = scale * weight;
+                    for (value, &add) in known[..CAL_KINDS].iter_mut().zip(&from[node * CAL_KINDS..(node + 1) * CAL_KINDS]) {
+                        *value += weight * add;
+                    }
+                    for (row, &part) in rows.iter_mut().zip(&own[*point]) {
+                        row[node - 1] += weight * part;
+                    }
+                }
+            }
+            for (point, weights) in &target.direct[rule_index] {
+                let tails = &mixed_tails[at_point(*point) * m.max(1)..at_point(*point) * m.max(1) + m];
+                classes.direct(weights, tails, known);
+            }
+            for (point, segment, weights) in &target.explicit[rule_index] {
+                let from = &mixed[at_point(*point) * stride..(at_point(*point) + 1) * stride];
+                let stays = kept[at_point(*point)];
+                for j in 0..=order {
+                    let node = segment * order + j;
+                    if node == 0 {
+                        continue;
+                    }
+                    let (w, held) = (&weights[j * reads..(j + 1) * reads], &from[node * per_node..(node + 1) * per_node]);
+                    for kind in 0..CAL_KINDS {
+                        known[kind] += w[SideClasses::LEAVE] * held[kind];
+                    }
+                    for (kind, read, absolute) in through {
+                        known[kind] += w[SideClasses::LEAVE + absolute] * held[read];
+                    }
+                    for at in 0..m {
+                        let (serve, read_through) = (&w[classes.serve(at)..classes.serve(at) + 3], &held[CAL_KINDS * (1 + at)..CAL_KINDS * (2 + at)]);
+                        for kind in 0..CAL_KINDS {
+                            known[kind] += serve[0] * read_through[kind];
+                        }
+                        for (kind, read, absolute) in through {
+                            known[kind] += serve[absolute] * read_through[read];
+                        }
+                    }
+                    for (row, part) in rows.iter_mut().zip(0..3) {
+                        row[node - 1] += w[SideClasses::LEAVE + part] * stays;
+                    }
+                }
+            }
+            // The events after the time leave the lot resting to it.
+            known[CAL_REST] += target.seconds * (1.0 - known[CAL_KINDS]).max(0.0);
+        };
+        // The node equations.
+        let mut known = [0.0_f64; CAL_KINDS + 1];
+        let mut rows = [vec![0.0_f64; nodes], vec![0.0_f64; nodes], vec![0.0_f64; nodes]];
+        for g in 0..nodes {
+            gather(&targets[g], 0, &mut known, &mut rows);
+            right[g * CAL_KINDS..(g + 1) * CAL_KINDS].copy_from_slice(&known[..CAL_KINDS]);
+            for h in 0..nodes {
+                matrix[g * nodes + h] = if g == h { 1.0 } else { 0.0 } - rows[0][h];
+                change_matrix[g * nodes + h] = rows[1][h];
+                change_matrix[nodes * nodes + g * nodes + h] = rows[2][h];
+            }
+        }
+        lu_factor(&mut matrix, nodes, &mut pivots)?;
+        solved.fill(0.0);
+        for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+            for g in 0..nodes {
+                column[g] = right[g * CAL_KINDS + kind];
+            }
+            lu_solve(&matrix, nodes, &pivots, &mut column);
+            for g in 0..nodes {
+                solved[(g + 1) * CAL_KINDS + kind] = column[g];
+            }
+        }
+        for (kind, read, absolute) in through {
+            let changes = &change_matrix[(absolute - 1) * nodes * nodes..absolute * nodes * nodes];
+            for g in 0..nodes {
+                column[g] = right[g * CAL_KINDS + kind]
+                    + (0..nodes).map(|h| changes[g * nodes + h] * solved[(h + 1) * CAL_KINDS + read]).sum::<f64>();
+            }
+            lu_solve(&matrix, nodes, &pivots, &mut column);
+            for g in 0..nodes {
+                solved[(g + 1) * CAL_KINDS + kind] = column[g];
+            }
+        }
+        // The limit, and its Gauss rule's difference.
+        let limit_of = |sums: &[f64; CAL_KINDS + 3], held: Option<&[f64]>| -> [f64; CAL_KINDS] {
+            let mut out = [0.0_f64; CAL_KINDS];
+            let keep = 1.0 - sums[CAL_KINDS];
+            for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                out[kind] = match held {
+                    None => sums[kind] / keep,
+                    Some(held) => sums[kind] + sums[CAL_KINDS] * held[kind],
+                };
+            }
+            for (kind, read, absolute) in through {
+                out[kind] = match held {
+                    None => (sums[kind] + sums[CAL_KINDS + absolute] * out[read]) / keep,
+                    Some(held) => sums[kind] + sums[CAL_KINDS + absolute] * held[read] + sums[CAL_KINDS] * held[kind],
+                };
+            }
+            out
+        };
+        let whole_law = limit_of(&limit_sums[0], None);
+        solved[limit * CAL_KINDS..(limit + 1) * CAL_KINDS].copy_from_slice(&whole_law);
+        let by_gauss = limit_of(&limit_sums[1], Some(&whole_law));
+        let fill_time = (fill_sums[0][0] + fill_sums[0][1] * whole_law[CAL_FILL]) / (1.0 - limit_sums[0][CAL_KINDS]);
+        let fill_time_by_gauss = fill_sums[1][0] + fill_sums[1][1] * whole_law[CAL_FILL] + limit_sums[1][CAL_KINDS] * fill_time;
+        if solved.iter().any(|value| !value.is_finite()) {
+            return Err("Unknown: the calendar tables are not finite".into());
+        }
+        // The defect at the check points, and the rules' difference there.
+        let mut quadrature = [0.0_f64; CAL_KINDS];
+        let mut limit_quadrature = [0.0_f64; CAL_KINDS];
+        for kind in 0..CAL_KINDS {
+            limit_quadrature[kind] = (whole_law[kind] - by_gauss[kind]).abs();
+        }
+        for c in 0..nodes {
+            let target = &targets[nodes + c];
+            let mut read = [[0.0_f64; CAL_KINDS]; 2];
+            for (rule_index, out) in read.iter_mut().enumerate() {
+                gather(target, rule_index, &mut known, &mut rows);
+                out.copy_from_slice(&known[..CAL_KINDS]);
+                for h in 0..nodes {
+                    let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
+                    for kind in 0..CAL_KINDS {
+                        out[kind] += rows[0][h] * held[kind];
+                    }
+                    for (kind, from, absolute) in through {
+                        out[kind] += rows[absolute][h] * held[from];
+                    }
+                }
+            }
+            let segment = c / order;
+            let ell = &interpolation[c * (order + 1)..(c + 1) * (order + 1)];
+            for kind in 0..CAL_KINDS {
+                let value: f64 = ell.iter().enumerate().filter(|&(j, _)| segment * order + j > 0)
+                    .map(|(j, &weight)| weight * solved[(segment * order + j) * CAL_KINDS + kind]).sum();
+                defects[c * CAL_KINDS + kind] = value - read[0][kind];
+                right_checks[c * CAL_KINDS + kind] = read[0][kind];
+                quadrature[kind] = quadrature[kind].max((read[0][kind] - read[1][kind]).abs());
+            }
+        }
+        // The right side at the verification points (the Kronrod rule).
+        for c in 0..2 * nodes {
+            gather(&targets[2 * nodes + c], 0, &mut known, &mut rows);
+            let out = &mut right_finest[c * CAL_KINDS..(c + 1) * CAL_KINDS];
+            out.copy_from_slice(&known[..CAL_KINDS]);
+            for h in 0..nodes {
+                let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
+                for kind in 0..CAL_KINDS {
+                    out[kind] += rows[0][h] * held[kind];
+                }
+                for (kind, from, absolute) in through {
+                    out[kind] += rows[absolute][h] * held[from];
+                }
+            }
+        }
+        // ‖D_x‖ of each kind, over the segments (see above). With g = R[T̂]
+        // on a segment and g₂ its interpolant of twice the degree (through
+        // the nodes, where g is T̂, and the check points):
+        // - T̂ − g₂ is a polynomial, zero at the nodes: at most the sum of
+        //   the absolute values of its Chebyshev coefficients (a theorem);
+        // - g₂ − g, the interpolation's remainder, is at most twice the
+        //   sum of g's coefficients past the degree. That tail is estimated
+        //   from g₂'s own coefficients: a geometric decay is fitted to
+        //   them and carried on past the degree (below). An estimate, not
+        //   a theorem;
+        // - the estimate is checked: g at the verification points gives g₄,
+        //   the interpolant of four times the degree, and g₄ − g₂ (a
+        //   polynomial, bounded by its coefficients' sum) must lie within
+        //   the remainder taken.
+        // A kind whose coefficients do not decay (r ≥ 1), or whose check
+        // fails, has no bound here: its error is the table's whole size.
+        let mut defect = [0.0_f64; CAL_KINDS];
+        let mut proved_defect = [0.0_f64; CAL_KINDS];
+        let mut unbounded = [false; CAL_KINDS];
+        for segment in 0..segments {
+            for kind in 0..CAL_KINDS {
+                let at_node = |i: usize| if segment * order + i == 0 { 0.0 } else { solved[(segment * order + i) * CAL_KINDS + kind] };
+                let mut polynomial = 0.0_f64;
+                for j in 0..=finer {
+                    sampled[j] = if j % 2 == 0 { at_node(j / 2) } else { right_checks[(segment * order + j / 2) * CAL_KINDS + kind] };
+                }
+                let mut size = 0.0_f64;
+                for k in 0..=finer {
+                    series_of[k] = (0..=finer).map(|j| transform[k * (finer + 1) + j] * sampled[j]).sum::<f64>().abs();
+                    size += series_of[k];
+                    polynomial += (0..order).map(|c| transform[k * (finer + 1) + 2 * c + 1] * defects[(segment * order + c) * CAL_KINDS + kind]).sum::<f64>().abs();
+                }
+                // Below the rounding of the sums nothing is resolved: a
+                // value of the right side is a sum over the points and a
+                // segment's nodes of products of the table's size, and a
+                // coefficient sum takes twice the largest of them per
+                // coefficient.
+                let floor = f64::EPSILON * size * (2 * (2 * finer + 1) * points * (order + 1)) as f64;
+                // The decay: the least-squares slope of ln e_k over k, e_k
+                // the largest coefficient from k on (the coefficients
+                // themselves are not monotone), where e_k is above the
+                // rounding of the sums; then the least geometric sequence
+                // of that ratio above every coefficient. The low
+                // coefficients, which do not decay yet, only make the
+                // fitted ratio and the sequence larger. Coefficients
+                // already at the rounding have no tail to estimate: the
+                // floor stands for it.
+                let mut envelope = 0.0_f64;
+                let (mut held, mut sum_k, mut sum_log, mut sum_kk, mut sum_k_log) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for k in (0..=finer).rev() {
+                    envelope = envelope.max(series_of[k]);
+                    if envelope > floor {
+                        let (at, log) = (k as f64, envelope.ln());
+                        held += 1.0;
+                        sum_k += at;
+                        sum_log += log;
+                        sum_kk += at * at;
+                        sum_k_log += at * log;
+                    }
+                }
+                let remainder = if held < 2.0 { 0.0 } else {
+                    let ratio = ((held * sum_k_log - sum_k * sum_log) / (held * sum_kk - sum_k * sum_k)).exp();
+                    if ratio < 1.0 {
+                        let above = (0..=finer).map(|k| series_of[k] * ratio.powi(finer as i32 - k as i32)).fold(0.0, f64::max);
+                        2.0 * above * ratio / (1.0 - ratio)
+                    } else {
+                        f64::INFINITY
+                    }
+                };
+                finest_gap.fill(0.0);
+                for c in 0..finer {
+                    let interpolated: f64 = refinement[c * (finer + 1)..(c + 1) * (finer + 1)].iter().zip(&sampled).map(|(weight, value)| weight * value).sum();
+                    finest_gap[2 * c + 1] = right_finest[(segment * finer + c) * CAL_KINDS + kind] - interpolated;
+                }
+                let verified: f64 = (0..=2 * finer).map(|k| (0..finer)
+                    .map(|c| finest_transform[k * (2 * finer + 1) + 2 * c + 1] * finest_gap[2 * c + 1]).sum::<f64>().abs()).sum();
+                // The check cannot see below what the right side's values
+                // themselves err by (the time quadrature's embedded
+                // difference), each of which a coefficient sum takes twice
+                // per coefficient at most.
+                let unseen = floor + (2 * (2 * finer + 1)) as f64 * quadrature[kind];
+                if remainder.is_finite() && verified <= remainder + unseen {
+                    // The remainder taken stands for g − g₄; what was seen
+                    // of g₄ − g₂ is counted with it (the check lets it pass
+                    // the remainder by `unseen`, which is no part of any
+                    // estimate otherwise).
+                    defect[kind] = defect[kind].max(polynomial + remainder + verified + floor);
+                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
+                } else {
+                    unbounded[kind] = true;
+                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
+                }
+            }
+        }
+        // What the quadratures leave out, per unit of a table's size: the
+        // mass past the panels, the integrals' own bounds, the mixtures'
+        // tails. A probability is at most 1, D at most the time, a price
+        // change at most the whole law's |C|⁺ + |C^R|⁺.
+        let share = beyond + integrals_left_out + mixture_tail;
+        mark_scale = mark_scale.max(whole_law[CAL_ABS_MARK].abs() + whole_law[CAL_ABS_RECEDE_MARK].abs());
+        let size = |kind: usize, time: f64| match kind {
+            CAL_FILL | CAL_IMPROVE | CAL_RECEDE => 1.0,
+            CAL_REST => time,
+            _ => mark_scale,
+        };
+        // A kind without a bound between its nodes errs by no more than
+        // the table's whole size and the values held.
+        for kind in 0..CAL_KINDS {
+            if unbounded[kind] {
+                unresolved += 1;
+                defect[kind] = size(kind, last) + (1..=nodes).map(|node| solved[node * CAL_KINDS + kind].abs()).fold(0.0, f64::max);
+            }
+        }
+        let mut error = [[0.0_f64; CAL_KINDS]; 2];
+        for (which, (parts, time)) in [(&defect, last), (&[0.0; CAL_KINDS], whole_law[CAL_REST].abs())].into_iter().enumerate() {
+            let rules = if which == 0 { &quadrature } else { &limit_quadrature };
+            for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                error[which][kind] = (parts[kind] + rules[kind] + share * size(kind, time) + lower_mass * running[which][kind]) / denominator;
+            }
+            for (kind, read, _) in through {
+                error[which][kind] = (parts[kind] + rules[kind] + share * size(kind, time)
+                    + change_mass * running[which][read].max(error[which][read]) + lower_mass * running[which][kind]) / denominator;
+            }
+        }
+        // The proved part alone, carried through the positions the same
+        // way: what the estimate would be were the interpolation's
+        // remainder, the quadrature rules' difference and the integrals'
+        // own left-out bounds all zero. Not a bound of the error.
+        let proved_share = beyond + mixture_tail;
+        let mut proved = [[0.0_f64; CAL_KINDS]; 2];
+        for (which, (parts, time)) in [(&proved_defect, last), (&[0.0; CAL_KINDS], whole_law[CAL_REST].abs())].into_iter().enumerate() {
+            for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                proved[which][kind] = (parts[kind] + proved_share * size(kind, time) + lower_mass * proved_running[which][kind]) / denominator;
+            }
+            for (kind, read, _) in through {
+                proved[which][kind] = (parts[kind] + proved_share * size(kind, time)
+                    + change_mass * proved_running[which][read].max(proved[which][read]) + lower_mass * proved_running[which][kind]) / denominator;
+            }
+            for kind in 0..CAL_KINDS {
+                proved_running[which][kind] = proved_running[which][kind].max(proved[which][kind]);
+            }
+        }
+        proved_errors[(x - 1) * 2 * CAL_KINDS..(x - 1) * 2 * CAL_KINDS + CAL_KINDS].copy_from_slice(&proved[0]);
+        proved_errors[(x - 1) * 2 * CAL_KINDS + CAL_KINDS..x * 2 * CAL_KINDS].copy_from_slice(&proved[1]);
+        // The lot rests, fills or ends: at every node A + E^I + E^R lies
+        // in [0, 1] to the three bounds together. A position whose tables
+        // do not is published without a bound (the tables' whole size),
+        // never silently.
+        let ends = [CAL_FILL, CAL_IMPROVE, CAL_RECEDE];
+        let slack: f64 = ends.iter().map(|&kind| error[0][kind]).sum::<f64>() + f64::EPSILON * (nodes + 1) as f64;
+        let conserved = (1..=nodes).all(|node| {
+            let mass: f64 = ends.iter().map(|&kind| solved[node * CAL_KINDS + kind]).sum();
+            mass <= 1.0 + slack && mass >= -slack
+        });
+        if !conserved {
+            for kind in ends {
+                unresolved += 1;
+                error[0][kind] = error[0][kind].max(1.0 + (1..=nodes).map(|node| solved[node * CAL_KINDS + kind].abs()).fold(0.0, f64::max));
+            }
+        }
+        for which in 0..2 {
+            for kind in 0..CAL_KINDS {
+                running[which][kind] = running[which][kind].max(error[which][kind]);
+            }
+        }
+        for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
+            worst_defect = worst_defect.max(defect[kind]);
+            worst_quadrature = worst_quadrature.max(quadrature[kind]).max(limit_quadrature[kind]);
+        }
+        worst_left_out = worst_left_out.max(share);
+        if error.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("Unknown: the calendar tables have no finite error".into());
+        }
+        // F reads A through the events' times, as C reads it through their
+        // price changes; the uncut law under the rows' mean times differs
+        // from this one by at most the step's varied mass, carried through
+        // the positions the same way (a probability is at most 1).
+        let fill_error = ((fill_time - fill_time_by_gauss).abs() + share * whole_law[CAL_REST].abs()
+            + timed_mass * running[1][CAL_FILL] + lower_mass * fill_running) / denominator;
+        fill_running = fill_running.max(fill_error);
+        fill_seconds[x - 1] = [fill_time, fill_error];
+        fill_history[(x - 1) * (1 + m)] = fill_time;
+        for table in fill_series.iter_mut().flatten() {
+            table.push(fill_time);
+        }
+        mean_time[x - 1] = ((variation + lower_mass * mean_running) / denominator).min(1.0);
+        mean_running = mean_running.max(mean_time[x - 1]);
+        if !(fill_time.is_finite() && fill_error.is_finite()) {
+            return Err("Unknown: the calendar tables are not finite".into());
+        }
+        // Held for the later positions' reads and for the readers.
+        for node in 1..=limit {
+            history[here + node * per_node..here + node * per_node + CAL_KINDS].copy_from_slice(&solved[node * CAL_KINDS..(node + 1) * CAL_KINDS]);
+            for (at, tables) in series.iter_mut().enumerate() {
+                if keeps[at] {
+                    for kind in 0..CAL_KINDS {
+                        tables[(node - 1) * CAL_KINDS + kind].push(solved[node * CAL_KINDS + kind]);
+                    }
+                }
+            }
+        }
+        values[(x - 1) * (nodes + 1) * CAL_KINDS..x * (nodes + 1) * CAL_KINDS].copy_from_slice(&solved[CAL_KINDS..(nodes + 2) * CAL_KINDS]);
+        errors[(x - 1) * 2 * CAL_KINDS..(x - 1) * 2 * CAL_KINDS + CAL_KINDS].copy_from_slice(&error[0]);
+        errors[(x - 1) * 2 * CAL_KINDS + CAL_KINDS..x * 2 * CAL_KINDS].copy_from_slice(&error[1]);
+        reached = x;
+    }
+    fill_seconds.truncate(reached);
+    mean_time.truncate(reached);
+    values.truncate(reached * (nodes + 1) * CAL_KINDS);
+    errors.truncate(reached * 2 * CAL_KINDS);
+    proved_errors.truncate(reached * 2 * CAL_KINDS);
+    Ok(CalendarTables {
+        grid: grid.clone(), seconds, positions: reached, values, errors, proved_errors,
+        defect: worst_defect, quadrature: worst_quadrature, left_out: worst_left_out, unresolved, keep_tails: Vec::new(),
+        fill_seconds, mean_time,
+    })
 }
 
 /// The queue continuation of a resting order on each side (#407 K6, final
@@ -1890,15 +3314,17 @@ fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 
 /// the expectation over K (`removal_mixture`: all of the law but a tail
 /// below binary64 on each side; the earlier positions' values and
 /// convolutions are held). A removal carries no price change of its own:
-/// the change accrues on the review rows. The in-flight windows and the
-/// calendar tables read removal the same way, so the whole law, the
-/// flights and the truncated law are one kernel (#407 K3).
+/// the change accrues on the review rows. The in-flight windows read
+/// removal the same way, each row at its own conditional mean time; the
+/// truncated law (`calendar_collocation`) takes the same mixture at every
+/// point of the step's time law, on the same rows, quantity laws and
+/// removal law (#407 K3).
 ///
-/// With C and C_R the tables carry |C|⁺ and |C_R|⁺: the same expectations
-/// with every price change along the path taken absolute (the class mark's
-/// |d + ḡe| by `abs_impacts`, |k|, the rows' |change|), and the windows
-/// |K^C|⁺ beside K^C. They are nondecreasing in the time, so they bound how
-/// far C, C_R and K^C can move between two times (`TruncationError`).
+/// For the reference's cycles (`absolute`) the windows carry |K^C|⁺ beside
+/// K^C: the same expectation with every price change along the path taken
+/// absolute (the class mark's |d + ḡe| by `abs_impacts`, |k|, the rows'
+/// |change|). It is nondecreasing in the time, so it bounds how far K^C can
+/// move between two times (`TruncationError`).
 ///
 /// Lot j of an order whose ⌈queue ahead⌉ is a fills at the first event that
 /// brings the served volume to x = a + j, and lots fill in queue order, so
@@ -1961,82 +3387,19 @@ fn calendar_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 
 /// with probability (1 − ω)^N ≤ ε (binary64), and no event lasts longer
 /// than its row's time support.
 ///
-/// Truncated at calendar nodes (final design §7/§10: K3 gives the joint law
-/// at a boundary v, not only the whole step). For each node v_g of
-/// `calendar` and position x, the Keep policy of the lot is cut at v_g:
-///   A_g(x)  P(the lot fills by v_g before the order ends),
-///   C_g(x)  E[price change from the start to that fill; it],
-///   D_g(x)  E[min(time the lot rests, v_g)],
-///   E^I_g(x), E^R_g(x)  P(the order ends unfilled by v_g on an improving /
-///           receding own-side change; a trade that moves the touch and
-///           does not fill the lot is a receding end, as for R),
-///   C^R_g(x) E[price change from the start through that receding end; it].
-/// The lot still rests at v_g with 1 − A − E^I − E^R. The event times form
-/// the renewal process of the same rows, each with its own time law: the
-/// tables are known at the nodes (v_0 = 0, where every table is 0), so at
-/// node g a row is cut at the points v_g − v_h into pieces whose remaining
-/// time v_g − t stays in one cell, and each piece enters with its exact
-/// point mass, its conditional mean time and its price at that time
-/// (`QueueCalendar`, `InventoryReview::calendar_pieces`). Every table, with
-/// C and C^R split by sign (C = C⁺ − C⁻), is nondecreasing in its time, and
-/// every equation below has nonnegative weights, so each node is solved as
-/// a bracket (`calendar_solve`): a lower table that reads every cell at its
-/// lower node, and an upper one that reads it at its upper node (a read of
-/// the node itself, its own equation solved as p₀ is). The true table lies
-/// between them at every node and position, and the published value is
-/// their middle (`calendar_lot`). With, for node g, the pieces (t, w) by
-/// row class and by the cell their remaining time falls in, and no removal:
-///   A_g(x) = Σ_serving w [T(x) + (p ∗ A_{v−t})(x)] + Σ_ending w T(x) + Σ_leaving w A_{v−t}(x),
-///   E^I_g(x) = Σ_improving w + Σ_serving w (p ∗ E^I_{v−t})(x) + Σ_leaving w E^I_{v−t}(x),
-///   E^R_g(x) = Σ_receding w + Σ_ending w (1 − T(x)) + Σ_serving w (p ∗ E^R_{v−t})(x) + Σ_leaving w E^R_{v−t}(x),
-///   D_g(x) = Σ_counted w t + Σ_later w v_g + Σ_serving w (p ∗ D_{v−t})(x) + Σ_leaving w D_{v−t}(x),
-/// and C⁺, C⁻, C^R⁺, C^R⁻ carry the positive and negative parts of the
-/// row's change as C and C_R do above (a serving trade of no ordinary
-/// quantity leaves the lot, with its marks), A_{v−t} read at a bracket's
-/// node.
-///
-/// Removal at the calendar nodes. The step's event clock runs on through
-/// removals (a removal is no review event). Over an interval that starts at
-/// x the n(x) lots ahead leave independently at the per-lot rate r(n(x))
-/// frozen at its start (as the live scan's queue law), so before a piece's
-/// event at t the lot has moved up by Binomial(n, 1 − e^{−rt}) lots; the
-/// tables read the expectation over K, as the uncut tables (above), each
-/// piece at its own mean time. The events after v leave the lot resting to
-/// v wherever removals moved it. The per-lot rate frozen over an interval is
-/// the law's own statement (the live scan's queue law). Each time's
-/// binomial mixture leaves out at most ε over the largest mass of a group
-/// read at that time on each side (`binomial_window`: a piece of small mass
-/// reads fewer positions, each group's read within binary64 of its sum);
-/// at x the reads then leave out at most tail(x) = Σ_t M_t·tail_t, and
-/// through the equations, each keeping at least `least_own` of itself, the
-/// reads of a table of magnitude S err by at most Σ_x tail(x)·S/least_own
-/// (`QueueContinuation::removal_bound`).
-///
-/// Without removal, as x → ∞ (a lot no trade reaches) A and C are 0 and E,
-/// D, C^R are the limits of the same recursion with every trade leaving the
-/// lot where it is, or ending it when it moves the touch; each node's tables
-/// end where they are their limits to the precision of the other tables.
-/// With removal they run to the position limit like the others. The node
-/// bracket is the time law's one approximation (its half width bounds it,
-/// `TruncationError` 2); the first event's law is exact at every node: a
-/// deterministic step of 1 s has no mass by any v < 1 s, an Exp(1) step has
-/// 1 − e^{−v} by v.
+/// Truncated at a time (final design §7/§10: K3 gives the joint law at a
+/// boundary v, not only the whole step). The lot's Keep law cut at v, A, D,
+/// E^I, E^R, C, C^R and |C|⁺, |C^R|⁺ as functions of v, is not solved here:
+/// it reads the step's time law itself, not its rows' mean times, and is
+/// solved by `calendar_collocation` on the same row classes, quantity laws
+/// and removal law, with the whole Keep law under that time law as its
+/// limit v = ∞.
 fn queue_continuation(
-    rows: &[QueueEventRow], in_flight_seconds: f64, calendar: &[f64], pieces: &[Vec<CalendarPiece>], resolution: &[f64],
-    keep_tails: &[[f64; 2]], calendar_ranges: [&[(i64, i64)]; 2],
+    rows: &[QueueEventRow], in_flight_seconds: f64, absolute: bool,
     pmfs: &[ServicePmf],
     impacts: &[ServicePmf], abs_impacts: &[ServicePmf], removal: &QueueContinuationRemoval,
     deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
-    if calendar.iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
-        || calendar.windows(2).any(|pair| pair[0] >= pair[1]) || pieces.len() != calendar.len() || resolution.len() != calendar.len()
-        || keep_tails.len() != calendar.len() || keep_tails.iter().flatten().any(|tail| !(0.0..=1.0).contains(tail))
-        || pieces.iter().flatten().any(|piece| piece.row >= rows.len())
-    {
-        return Err("invalid queue continuation calendar".into());
-    }
-    let months = calendar.len();
-    let cal: Vec<f64> = std::iter::once(0.0).chain(calendar.iter().copied()).collect();
     if impacts.len() != pmfs.len() || abs_impacts.len() != pmfs.len() {
         return Err("queue continuation price marks do not match the service quantity laws".into());
     }
@@ -2052,12 +3415,11 @@ fn queue_continuation(
         windows.push(in_flight_seconds);
     }
     let nodes = windows.len() - 1;
-    let base = WINDOWS + WINDOW_TABLES * nodes;
-    let tables = base + CALENDAR * months;
-    work.charge(rows.len().saturating_mul(2 * nodes + 2 * months))?;
+    let tables = WINDOWS + WINDOW_TABLES * nodes;
+    work.charge(rows.len().saturating_mul(2 * nodes))?;
     let mut longest_fill = 0.0_f64;
     let mut sides = Vec::with_capacity(2);
-    let mut work_parts = [0_usize; 4];
+    let mut work_parts = [0_usize; 2];
     // The sides are solved one after the other: each ends by `deadline` in
     // proportion to the positions it has to cover (a position costs the
     // same on either side), the ask by its share, the bid at `deadline`.
@@ -2085,16 +3447,15 @@ fn queue_continuation(
         };
         // (measure, mass, mass × k, mass × |k|) of the serving trades that
         // keep the touch, and of those that end the order.
-        let mut channels: Vec<(usize, f64, f64, f64)> = Vec::new();
-        let mut ending: Vec<(usize, f64, f64, f64)> = Vec::new();
-        let (mut idle_mark, mut idle_abs) = (0.0, 0.0);
-        let (mut improve, mut recede, mut recede_mark, mut recede_abs) = (0.0, 0.0, 0.0, 0.0);
+        let mut channels: Vec<(usize, f64, f64)> = Vec::new();
+        let mut ending: Vec<(usize, f64, f64)> = Vec::new();
+        let mut idle_mark = 0.0;
+        let (mut improve, mut recede, mut recede_mark) = (0.0, 0.0, 0.0);
         for row in rows {
             if let Some(receding) = shifts(row) {
                 if receding {
                     recede += row.probability;
                     recede_mark += row.probability * row.price_change_ticks;
-                    recede_abs += row.probability * row.price_change_ticks.abs();
                 } else {
                     improve += row.probability;
                 }
@@ -2103,30 +3464,27 @@ fn queue_continuation(
                     return Err("queue service measure outside the market law".into());
                 }
                 let list = if ends { &mut ending } else { &mut channels };
-                let add = (row.probability, row.probability * row.carried_ticks, row.probability * row.carried_ticks.abs());
+                let add = (row.probability, row.probability * row.carried_ticks);
                 match list.iter_mut().find(|entry| entry.0 == measure) {
                     Some(entry) => {
                         entry.1 += add.0;
                         entry.2 += add.1;
-                        entry.3 += add.2;
                     }
-                    None => list.push((measure, add.0, add.1, add.2)),
+                    None => list.push((measure, add.0, add.1)),
                 }
             } else {
                 idle_mark += row.probability * row.price_change_ticks;
-                idle_abs += row.probability * row.price_change_ticks.abs();
             }
         }
         // A serving trade of no ordinary quantity (S = 0) leaves the lot
         // where it is: it counts with the rows that leave it, with its marks.
-        let (mut empty, mut empty_mark, mut empty_abs) = (0.0, 0.0, 0.0);
-        for &(measure, mass, carried, carried_abs) in &channels {
+        let (mut empty, mut empty_mark) = (0.0, 0.0);
+        for &(measure, mass, carried) in &channels {
             let zero = pmfs[measure].zero();
             empty += mass * zero;
             empty_mark += mass * impacts[measure].zero() + carried * zero;
-            empty_abs += mass * abs_impacts[measure].zero() + carried_abs * zero;
         }
-        let (idle_mark, idle_abs) = (idle_mark + empty_mark, idle_abs + empty_abs);
+        let idle_mark = idle_mark + empty_mark;
         let ended: f64 = ending.iter().map(|entry| entry.1).sum();
         // ω: the order's own touch changes, with a trade or without.
         let terminal = improve + recede + ended;
@@ -2139,25 +3497,15 @@ fn queue_continuation(
         let stay = terminal + channels.iter().map(|entry| entry.1).sum::<f64>() - empty;
         // Limits past the positions any serving trade reaches (no removal):
         // R(∞) ω = ω_R + Σ_e π_e, and C_R(∞) ω = R(∞)(M₀ + Σ_c [π_c I_c(1) + κ_c(1 − z_c)])
-        // + M_R + Σ_e [π_e I_e(0) + κ_e]; |C_R|⁺ the same with every change
-        // taken absolute.
+        // + M_R + Σ_e [π_e I_e(0) + κ_e].
         let receded_limit = (recede + ended) / terminal;
         let passing_mark = idle_mark + channels.iter()
-            .map(|&(measure, mass, carried, _)| mass * impacts[measure].tail(1) + carried * (1.0 - pmfs[measure].zero())).sum::<f64>();
-        let passing_abs = idle_abs + channels.iter()
-            .map(|&(measure, mass, _, carried)| mass * abs_impacts[measure].tail(1) + carried * (1.0 - pmfs[measure].zero())).sum::<f64>();
-        let ending_mark: f64 = ending.iter().map(|&(measure, mass, carried, _)| mass * impacts[measure].tail(0) + carried).sum();
-        let ending_abs: f64 = ending.iter().map(|&(measure, mass, _, carried)| mass * abs_impacts[measure].tail(0) + carried).sum();
+            .map(|&(measure, mass, carried)| mass * impacts[measure].tail(1) + carried * (1.0 - pmfs[measure].zero())).sum::<f64>();
+        let ending_mark: f64 = ending.iter().map(|&(measure, mass, carried)| mass * impacts[measure].tail(0) + carried).sum();
         let mut beyond = vec![0.0; tables];
         beyond[REST_SECONDS] = beyond_rest;
         beyond[RECEDE] = receded_limit;
         beyond[RECEDE_MARK] = (receded_limit * passing_mark + recede_mark + ending_mark) / terminal;
-        // The |·|⁺ tables serve only the calendar's error bounds: without
-        // calendar nodes they are neither solved nor held.
-        let absolute = months > 0;
-        if absolute {
-            beyond[ABS_RECEDE_MARK] = (receded_limit * passing_abs + recede_abs + ending_abs) / terminal;
-        }
         let mut serving: Vec<usize> = channels.iter().chain(&ending).map(|entry| entry.0).collect();
         serving.sort_unstable();
         serving.dedup();
@@ -2169,13 +3517,12 @@ fn queue_continuation(
         // receding change leaves it where it is.
         let serving_index = |measure: usize| serving.iter().position(|&entry| entry == measure)
             .ok_or_else(|| -> String { "queue continuation lost its serving measure".into() });
-        let classify = |group: &mut CalendarGroup, row: &QueueEventRow, weight: f64, change: f64, carried: f64, in_flight: bool| -> Result<()> {
+        let classify = |group: &mut RowGroup, row: &QueueEventRow, weight: f64, change: f64, carried: f64, in_flight: bool| -> Result<()> {
             group.mass += weight;
             match (shifts(row), serves(row)) {
                 (Some(true), _) if !in_flight => {
                     group.recede += weight;
                     group.recede_mark += weight * change;
-                    group.recede_abs += weight * change.abs();
                 }
                 (Some(false), _) => group.improve += weight,
                 (_, Some((measure, ends))) => {
@@ -2201,12 +3548,12 @@ fn queue_continuation(
             }
             Ok(())
         };
-        let empty_group = |time: f64, split: [(usize, f64); 2]| CalendarGroup {
+        let empty_group = |time: f64, split: [(usize, f64); 2]| RowGroup {
             time, time_index: 0, split,
-            mass: 0.0, improve: 0.0, recede: 0.0, recede_mark: 0.0, recede_abs: 0.0, leave: (0.0, 0.0, 0.0),
+            mass: 0.0, improve: 0.0, recede: 0.0, recede_mark: 0.0, leave: (0.0, 0.0, 0.0),
             serve: vec![[0.0; 3]; serving.len()], ending: vec![[0.0; 3]; serving.len()],
         };
-        let add_group = |groups: &mut Vec<CalendarGroup>, time: f64, split: [(usize, f64); 2]| -> usize {
+        let add_group = |groups: &mut Vec<RowGroup>, time: f64, split: [(usize, f64); 2]| -> usize {
             match groups.iter().position(|group| group.time == time) {
                 Some(index) => index,
                 None => {
@@ -2217,7 +3564,7 @@ fn queue_continuation(
         };
         // The whole step: each row at its own conditional time (the tables
         // W … |C_R|⁺ read a row's event at that time).
-        let mut whole_groups: Vec<CalendarGroup> = Vec::new();
+        let mut whole_groups: Vec<RowGroup> = Vec::new();
         for row in rows.iter().filter(|row| row.probability > 0.0) {
             let index = add_group(&mut whole_groups, row.elapsed_seconds, [(0, 1.0), (0, 0.0)]);
             classify(&mut whole_groups[index], row, row.probability, row.price_change_ticks, row.carried_ticks, false)?;
@@ -2226,14 +3573,14 @@ fn queue_continuation(
         // times, by the window their remaining time falls to. An improving
         // own-side change puts the order behind the touch, which a
         // same-price trade does not reach: it ends the exposure.
-        let mut window_groups: Vec<Vec<CalendarGroup>> = Vec::with_capacity(nodes);
+        let mut window_groups: Vec<Vec<RowGroup>> = Vec::with_capacity(nodes);
         for g in 1..=nodes {
             let mut groups = Vec::new();
             for row in rows.iter().filter(|row| row.probability > 0.0 && (row.elapsed_seconds < windows[g] || row.elapsed_seconds == 0.0)) {
                 if shifts(row) == Some(false) {
                     continue;
                 }
-                let index = add_group(&mut groups, row.elapsed_seconds, calendar_split(&windows, g, windows[g] - row.elapsed_seconds));
+                let index = add_group(&mut groups, row.elapsed_seconds, window_split(&windows, g, windows[g] - row.elapsed_seconds));
                 classify(&mut groups[index], row, row.probability, row.price_change_ticks, row.carried_ticks, true)?;
             }
             let own: f64 = groups.iter().map(|group| group.split.iter().filter(|(h, _)| *h == g).map(|(_, share)| share).sum::<f64>()
@@ -2243,118 +3590,23 @@ fn queue_continuation(
             }
             window_groups.push(groups);
         }
-        // Calendar nodes: each row's pieces (`QueueCalendar`), by the piece's
-        // mean time, row class and the node its remaining time falls to.
-        let event_mass: f64 = rows.iter().map(|row| row.probability).sum();
-        let mut calendar_nodes: Vec<CalendarNode> = Vec::with_capacity(months);
-        for g in 1..=months {
-            let v = cal[g];
-            let mut node = CalendarNode { groups: Vec::new(), later: event_mass };
-            for piece in &pieces[g - 1] {
-                let (row, time, weight) = (&rows[piece.row], piece.seconds, piece.mass);
-                if !(weight > 0.0) {
-                    continue;
-                }
-                if !(time.is_finite() && time >= 0.0 && time <= v) {
-                    return Err("queue calendar piece outside its node".into());
-                }
-                node.later -= weight;
-                let index = add_group(&mut node.groups, time, calendar_split(&cal, g, v - time));
-                classify(&mut node.groups[index], row, weight, piece.change_ticks, piece.carried_ticks, false)?;
-            }
-            // Rounding of the pieces against the rows' sum only.
-            node.later = node.later.max(0.0);
-            calendar_nodes.push(node);
-        }
         // Every group's time, sorted: removal reads the position at each of
         // them once per x.
-        let mut times: Vec<f64> = whole_groups.iter().chain(window_groups.iter().flatten())
-            .chain(calendar_nodes.iter().flat_map(|node| node.groups.iter())).map(|group| group.time).collect();
+        let mut times: Vec<f64> = whole_groups.iter().chain(window_groups.iter().flatten()).map(|group| group.time).collect();
         times.sort_by(f64::total_cmp);
         times.dedup();
         // Per time, the largest mass of a group read there: a mixture may
         // leave out ε over that mass on each side (`binomial_window`), so no
         // group's read moves by more than binary64 of its own sum.
         let mut time_mass = vec![0.0_f64; times.len()];
-        for group in whole_groups.iter_mut().chain(window_groups.iter_mut().flatten())
-            .chain(calendar_nodes.iter_mut().flat_map(|node| node.groups.iter_mut()))
-        {
+        for group in whole_groups.iter_mut().chain(window_groups.iter_mut().flatten()) {
             group.time_index = times.partition_point(|&time| time < group.time);
             time_mass[group.time_index] = time_mass[group.time_index].max(group.mass);
         }
-        // The calendar limits as x → ∞ without removal: no trade reaches the
-        // lot, and a trade that moves the touch ends the order unfilled.
         // The least share a family's equation keeps of itself (1 − its own
         // reads): the removal tails' error is carried through it.
         let mut least_own = 1.0_f64;
-        // Per node, the lower and upper limits (`calendar_solve`): A, C⁺ and
-        // C⁻ are zero there.
-        let mut limits = vec![[[0.0_f64; CAL_KINDS]; 2]; months + 1];
-        let positive = |signed: f64, absolute: f64| (absolute + signed) / 2.0;
-        let negative = |signed: f64, absolute: f64| (absolute - signed) / 2.0;
-        for g in 1..=months {
-            let node = &calendar_nodes[g - 1];
-            let mut common = [0.0_f64; CAL_KINDS];
-            common[CAL_REST] = node.later * cal[g];
-            let mut sum = [[0.0_f64; CAL_KINDS]; 2];
-            let mut own = [[0.0_f64; 3]; 2];
-            for group in &node.groups {
-                common[CAL_IMPROVE] += group.improve;
-                common[CAL_RECEDE] += group.recede;
-                common[CAL_RECEDE_RISE] += positive(group.recede_mark, group.recede_abs);
-                common[CAL_RECEDE_FALL] += negative(group.recede_mark, group.recede_abs);
-                common[CAL_REST] += group.mass * group.time;
-                let (mut mass, mut change, mut change_abs) = group.leave;
-                for (at, &measure) in serving.iter().enumerate() {
-                    let [served, carried, carried_abs] = group.serve[at];
-                    let passing = 1.0 - pmfs[measure].zero();
-                    mass += served * passing;
-                    change += served * impacts[measure].tail(1) + carried * passing;
-                    change_abs += served * abs_impacts[measure].tail(1) + carried_abs * passing;
-                    let [ended_mass, ended_carried, ended_abs] = group.ending[at];
-                    common[CAL_RECEDE] += ended_mass;
-                    let (mark, mark_abs) = (ended_mass * impacts[measure].tail(0) + ended_carried,
-                        ended_mass * abs_impacts[measure].tail(0) + ended_abs);
-                    common[CAL_RECEDE_RISE] += positive(mark, mark_abs);
-                    common[CAL_RECEDE_FALL] += negative(mark, mark_abs);
-                }
-                let (rise, fall) = (positive(change, change_abs), negative(change, change_abs));
-                for (bracket, &h) in calendar_bracket(group.split).iter().enumerate() {
-                    if h == g {
-                        own[bracket][0] += mass;
-                        own[bracket][1] += rise;
-                        own[bracket][2] += fall;
-                    } else if h >= 1 {
-                        let read = &limits[h][bracket];
-                        let into = &mut sum[bracket];
-                        into[CAL_IMPROVE] += mass * read[CAL_IMPROVE];
-                        into[CAL_RECEDE] += mass * read[CAL_RECEDE];
-                        into[CAL_REST] += mass * read[CAL_REST];
-                        into[CAL_RECEDE_RISE] += mass * read[CAL_RECEDE_RISE] + rise * read[CAL_RECEDE];
-                        into[CAL_RECEDE_FALL] += mass * read[CAL_RECEDE_FALL] + fall * read[CAL_RECEDE];
-                    }
-                }
-            }
-            for bracket in &mut sum {
-                for (into, add) in bracket.iter_mut().zip(common) {
-                    *into += add;
-                }
-            }
-            let cap = [0.0, cal[g], 1.0, 1.0, 0.0, 0.0, beyond[ABS_RECEDE_MARK], beyond[ABS_RECEDE_MARK]];
-            let (solved, kept) = calendar_solve(&sum, &own, &cap);
-            if kept > 0.0 {
-                least_own = least_own.min(kept);
-            }
-            limits[g] = solved;
-            for (bracket, tables) in solved.iter().enumerate() {
-                for (kind, &value) in tables.iter().enumerate() {
-                    beyond[base + CALENDAR * (g - 1) + CAL_KINDS * bracket + kind] = value;
-                }
-            }
-        }
-        // The serving measures each family convolves.
-        let calendar_served: Vec<bool> = (0..serving.len())
-            .map(|at| calendar_nodes.iter().flat_map(|node| node.groups.iter()).any(|group| group.serve[at][0] != 0.0)).collect();
+        // The serving measures the windows convolve.
         let window_served: Vec<bool> = (0..serving.len())
             .map(|at| window_groups.iter().flatten().any(|group| group.serve[at][0] != 0.0)).collect();
         // One copy of every table per serving measure, carrying its ratio.
@@ -2365,21 +3617,16 @@ fn queue_continuation(
         let side_index = usize::from(side > 0);
         let removal_rate = removal.per_lot_rates[side_index];
         let position_limit = removal.position_limits[side_index].max(1);
-        // The positions whose calendar nodes are solved (all without
-        // ranges); elsewhere each node is its bracket from the uncut tables
-        // alone (`calendar_solve`'s caps and the Keep tail's floor).
-        let ranges = calendar_ranges[side_index];
-        let solving = |x: i64| ranges.is_empty() || ranges.iter().any(|&(first, last)| first <= x && x <= last);
-        // A calendar's tables run to their positions (the solve's memory
-        // admitted for them, `calendar_solve_bytes`): allocated once.
-        if months > 0 {
+        // The reference cycles' tables run to their positions (the solve's
+        // memory admitted for them, `calendar_solve_bytes`): allocated once.
+        if absolute {
             for table in series.iter_mut().flatten() {
                 table.reserve(usize::try_from(position_limit).unwrap_or(0));
             }
         }
-        // Convolutions per measure and position: the whole tables 12, each
-        // window 5, each calendar node 12 per bracket.
-        let convolutions = if months > 0 { 12 + 5 * nodes + 2 * CAL_CONVOLVED * months } else { 8 + 3 * nodes };
+        // Convolutions per measure and position: the whole tables 8, each
+        // window 5 (3 without its |K^C|⁺).
+        let convolutions = 8 + if absolute { 5 } else { 3 } * nodes;
         // The reads themselves are charged per position once their removal
         // mixtures are known (each group reads every position of its own).
         let per_position = serving.iter().map(|&measure| pmfs[measure].work()).sum::<usize>()
@@ -2388,12 +3635,9 @@ fn queue_continuation(
         let (mut mark_scale, mut time_scale) = (0.0_f64, 0.0_f64);
         let mut values = vec![0.0; tables];
         // With removal a read reaches earlier positions: their convolutions
-        // (whole 12, windows 5, calendar 12 per measure, node and bracket).
-        let mut whole_history: Vec<Vec<[f64; 12]>> = Vec::new();
+        // (whole 8, windows 5, per measure).
+        let mut whole_history: Vec<Vec<[f64; 8]>> = Vec::new();
         let mut window_history: Vec<Vec<Vec<[f64; 5]>>> = Vec::new();
-        let mut calendar_history: Vec<Vec<Vec<[[f64; CAL_CONVOLVED]; 2]>>> = Vec::new();
-        // A calendar node whose tables are their limits to precision.
-        let mut calendar_closed = vec![false; months + 1];
         // Σ over the positions of the largest removal tail left out of a read.
         let mut removal_tails = 0.0_f64;
         let mut complete = true;
@@ -2402,9 +3646,6 @@ fn queue_continuation(
         let mut closed = vec![false; nodes + 1];
         // (T, I, |I|) of each serving measure at the current position.
         let mut tails = vec![[0.0_f64; 3]; serving.len()];
-        // The calendar nodes' gathered weights (reused at every node and x).
-        let (mut direct, mut ending_at, mut through, mut leaving): (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let amplification = stay / terminal;
         let mut x: i64 = 0;
         loop {
@@ -2465,40 +3706,9 @@ fn queue_continuation(
             // mixtures' own storage.
             let reads: usize = whole_groups.iter().chain(window_groups.iter().flatten())
                 .map(|group| mixes.get(group.time_index).map_or(0, Vec::len)).sum();
-            // A calendar node gathers its groups' weights by position, bracket
-            // and node first (each weight a few additions), then reads each
-            // of them once: per bracket and node, from the lowest position a
-            // group reads there to x; the trades' own ends over the node's
-            // whole span.
-            let lowest = |group: &CalendarGroup| mixes.get(group.time_index)
-                .and_then(|mix| mix.iter().map(|&(y, _)| y).min()).unwrap_or(x);
-            let solve_here = solving(x);
-            let solved_nodes = if solve_here { calendar_nodes.as_slice() } else { &[] };
-            let node_low: Vec<i64> = solved_nodes.iter().map(|node| node.groups.iter().map(lowest).min().unwrap_or(x)).collect();
-            let mut node_reach: Vec<Vec<[i64; 2]>> = Vec::with_capacity(solved_nodes.len());
-            for (index, node) in solved_nodes.iter().enumerate() {
-                let mut reach = vec![[x + 1; 2]; index + 2];
-                for group in &node.groups {
-                    let low = lowest(group);
-                    for (bracket, &h) in calendar_bracket(group.split).iter().enumerate() {
-                        reach[h][bracket] = reach[h][bracket].min(low);
-                    }
-                }
-                node_reach.push(reach);
-            }
-            let gathered: usize = solved_nodes.iter().flat_map(|node| node.groups.iter())
-                .map(|group| mixes.get(group.time_index).map_or(0, Vec::len)).sum::<usize>()
-                .saturating_mul(12 * serving.len() + 6);
-            let evaluated: usize = node_low.iter().zip(&node_reach).map(|(&low, reach)| {
-                let ends = ((x - low + 1) as usize).saturating_mul(12 * serving.len());
-                let reads: usize = reach.iter().skip(1).flatten().map(|&from| (x + 1 - from).max(0) as usize).sum();
-                ends.saturating_add(reads.saturating_mul(12 * serving.len() + 12))
-            }).sum();
             let admitted = mixed
-                .and_then(|()| work.charge(reads.saturating_mul(per_read).saturating_add(gathered).saturating_add(evaluated)))
-                .and_then(|()| reserve_solver_items::<(i64, f64)>(work, mixes.iter().map(Vec::len).sum()))
-                .and_then(|()| reserve_solver_items::<[f64; 3]>(work, node_low.iter().map(|&low| (x - low + 1) as usize).max().unwrap_or(0)
-                    .saturating_mul((months + 1).saturating_mul(2 * serving.len() + 2).saturating_add(2 * serving.len()))));
+                .and_then(|()| work.charge(reads.saturating_mul(per_read)))
+                .and_then(|()| reserve_solver_items::<(i64, f64)>(work, mixes.iter().map(Vec::len).sum()));
             match admitted {
                 Ok(()) => {}
                 Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
@@ -2509,7 +3719,7 @@ fn queue_continuation(
                 }
                 Err(reason) => return Err(reason),
             }
-            for (part, amount) in work_parts.iter_mut().zip([per_position, reads.saturating_mul(per_read), gathered, evaluated]) {
+            for (part, amount) in work_parts.iter_mut().zip([per_position, reads.saturating_mul(per_read)]) {
                 *part = part.saturating_add(amount);
             }
             removal_tails += largest_tail;
@@ -2521,89 +3731,74 @@ fn queue_continuation(
             let tails_at = |at: usize, measure: usize, y: i64| -> [f64; 3] {
                 if y == x { tails[at] } else { [pmfs[measure].tail(y), impacts[measure].tail(y), abs_impacts[measure].tail(y)] }
             };
-            // The whole tables: W, C, F, D, R, C_R, |C|⁺, |C_R|⁺, from the
-            // convolutions [W, I∗W, C, F, D, R, I∗R, C_R, |I|∗W, |C|⁺, |I|∗R, |C_R|⁺].
-            let mut convolved_whole = vec![[0.0_f64; 12]; serving.len()];
+            // The whole tables: W, C, F, D, R, C_R, from the convolutions
+            // [W, I∗W, C, F, D, R, I∗R, C_R].
+            let mut convolved_whole = vec![[0.0_f64; 8]; serving.len()];
             for (at, &measure) in serving.iter().enumerate() {
-                let (pmf, impact, abs_impact, held) = (&pmfs[measure], &impacts[measure], &abs_impacts[measure], &series[at]);
+                let (pmf, impact, held) = (&pmfs[measure], &impacts[measure], &series[at]);
                 convolved_whole[at] = [
                     pmf.convolve(&held[FILL], x, x - 1)?, impact.convolve(&held[FILL], x, x - 1)?,
                     pmf.convolve(&held[MARK], x, x - 1)?, pmf.convolve(&held[FILL_SECONDS], x, x - 1)?,
                     pmf.convolve(&held[REST_SECONDS], x, x - 1)?, pmf.convolve(&held[RECEDE], x, x - 1)?,
                     impact.convolve(&held[RECEDE], x, x - 1)?, pmf.convolve(&held[RECEDE_MARK], x, x - 1)?,
-                    0.0, 0.0, 0.0, 0.0,
                 ];
-                if absolute {
-                    convolved_whole[at][8..].copy_from_slice(&[
-                        abs_impact.convolve(&held[FILL], x, x - 1)?, pmf.convolve(&held[ABS_MARK], x, x - 1)?,
-                        abs_impact.convolve(&held[RECEDE], x, x - 1)?, pmf.convolve(&held[ABS_RECEDE_MARK], x, x - 1)?,
-                    ]);
-                }
             }
-            let whole_at = |at: usize, y: i64| -> [f64; 12] {
+            let whole_at = |at: usize, y: i64| -> [f64; 8] {
                 if y == x { convolved_whole[at] } else { whole_history[(y - 1) as usize][at] }
             };
             let mut sum = [0.0_f64; WINDOWS];
-            let (mut own_mass, mut own_change, mut own_abs, mut own_time) = (0.0, 0.0, 0.0, 0.0);
+            let (mut own_mass, mut own_change, mut own_time) = (0.0, 0.0, 0.0);
             for group in &whole_groups {
                 let t = group.time;
                 sum[REST_SECONDS] += group.mass * t;
                 sum[RECEDE] += group.recede;
                 sum[RECEDE_MARK] += group.recede_mark;
-                sum[ABS_RECEDE_MARK] += group.recede_abs;
                 for &(y, weight) in &mixes[group.time_index] {
                     for (at, &measure) in serving.iter().enumerate() {
-                        let [tail, tail_mark, tail_abs] = tails_at(at, measure, y);
-                        let [ended_mass, ended_carried, ended_abs] = group.ending[at];
+                        let [tail, tail_mark, _] = tails_at(at, measure, y);
+                        let [ended_mass, ended_carried, _] = group.ending[at];
                         if ended_mass != 0.0 {
                             // Filled by the trade, or ended unfilled by its touch change.
-                            let (mass, carried, carried_abs) = (weight * ended_mass, weight * ended_carried, weight * ended_abs);
+                            let (mass, carried) = (weight * ended_mass, weight * ended_carried);
                             sum[FILL] += mass * tail;
                             sum[MARK] += mass * tail_mark + carried * tail;
-                            sum[ABS_MARK] += mass * tail_abs + carried_abs * tail;
                             sum[FILL_SECONDS] += mass * t * tail;
                             sum[RECEDE] += mass * (1.0 - tail);
                             sum[RECEDE_MARK] += mass * (impacts[measure].tail(0) - tail_mark) + carried * (1.0 - tail);
-                            sum[ABS_RECEDE_MARK] += mass * (abs_impacts[measure].tail(0) - tail_abs) + carried_abs * (1.0 - tail);
                         }
-                        let [served, carried, carried_abs] = group.serve[at];
+                        let [served, carried, _] = group.serve[at];
                         if served == 0.0 {
                             continue;
                         }
-                        let (mass, carried, carried_abs) = (weight * served, weight * carried, weight * carried_abs);
+                        let (mass, carried) = (weight * served, weight * carried);
                         let c = whole_at(at, y);
                         let reached = tail + c[0];
                         sum[FILL] += mass * reached;
                         sum[MARK] += mass * (tail_mark + c[1] + c[2]) + carried * reached;
-                        sum[ABS_MARK] += mass * (tail_abs + c[8] + c[9]) + carried_abs * reached;
                         sum[FILL_SECONDS] += mass * (t * reached + c[3]);
                         sum[REST_SECONDS] += mass * c[4];
                         sum[RECEDE] += mass * c[5];
                         sum[RECEDE_MARK] += mass * (c[6] + c[7]) + carried * c[5];
-                        sum[ABS_RECEDE_MARK] += mass * (c[10] + c[11]) + carried_abs * c[5];
                     }
-                    let (mass, change, change_abs) = (weight * group.leave.0, weight * group.leave.1, weight * group.leave.2);
+                    let (mass, change) = (weight * group.leave.0, weight * group.leave.1);
                     if mass == 0.0 {
                         continue;
                     }
                     if y == x {
                         own_mass += mass;
                         own_change += change;
-                        own_abs += change_abs;
                         own_time += mass * t;
                         continue;
                     }
-                    let [w, c, f, d, r, c_r, a, a_r] = [FILL, MARK, FILL_SECONDS, REST_SECONDS, RECEDE, RECEDE_MARK, ABS_MARK, ABS_RECEDE_MARK]
+                    let [w, c, f, d, r, c_r] = [FILL, MARK, FILL_SECONDS, REST_SECONDS, RECEDE, RECEDE_MARK]
                         .map(|table| held(&values, table, y));
-                    let (w, c, f, d, r, c_r, a, a_r) = (w?, c?, f?, d?, r?, c_r?, a?, a_r?);
+                    let (w, c, f, d, r, c_r) = (w?, c?, f?, d?, r?, c_r?);
                     sum[FILL] += mass * w;
                     sum[MARK] += mass * c + change * w;
-                    sum[ABS_MARK] += mass * a + change_abs * w;
                     sum[FILL_SECONDS] += mass * (f + t * w);
                     sum[REST_SECONDS] += mass * d;
                     sum[RECEDE] += mass * r;
                     sum[RECEDE_MARK] += mass * c_r + change * r;
-                    sum[ABS_RECEDE_MARK] += mass * a_r + change_abs * r;
                 }
             }
             let own = 1.0 - own_mass;
@@ -2615,12 +3810,10 @@ fn queue_continuation(
             let r_value = (sum[RECEDE] / own).clamp(0.0, 1.0);
             values[FILL] = fill;
             values[MARK] = (sum[MARK] + own_change * fill) / own;
-            values[ABS_MARK] = if absolute { (sum[ABS_MARK] + own_abs * fill) / own } else { 0.0 };
             values[FILL_SECONDS] = (sum[FILL_SECONDS] + own_time * fill) / own;
             values[REST_SECONDS] = sum[REST_SECONDS] / own;
             values[RECEDE] = r_value;
             values[RECEDE_MARK] = (sum[RECEDE_MARK] + own_change * r_value) / own;
-            values[ABS_RECEDE_MARK] = if absolute { (sum[ABS_RECEDE_MARK] + own_abs * r_value) / own } else { 0.0 };
             // The in-flight windows: K, K^C, |K^C|⁺ of each, from the
             // convolutions [K, I∗K, K^C, |I|∗K, |K^C|⁺].
             let mut convolved_window = vec![vec![[0.0_f64; 5]; nodes + 1]; serving.len()];
@@ -2706,245 +3899,31 @@ fn queue_continuation(
                 values[index(1)] = (sum[1] + own_change * within) / own;
                 values[index(2)] = if absolute { (sum[2] + own_abs * within) / own } else { 0.0 };
             }
-            // The calendar nodes (see above): per serving measure, node and
-            // bracket the convolutions [A, I∗A, |I|∗A, C⁺, C⁻, D, E^I, E^R,
-            // I∗E^R, |I|∗E^R, C^R⁺, C^R⁻] (index `CAL_CONVOLVED`), then each
-            // node in increasing v, a node reading the earlier ones at x.
-            let mut convolved_calendar = vec![vec![[[0.0_f64; CAL_CONVOLVED]; 2]; months + 1]; serving.len()];
-            for (at, &measure) in serving.iter().enumerate() {
-                if !calendar_served[at] {
-                    continue;
-                }
-                let (pmf, impact, abs_impact, held) = (&pmfs[measure], &impacts[measure], &abs_impacts[measure], &series[at]);
-                for h in 1..=months {
-                    for bracket in 0..2 {
-                        let table = |kind: usize| &held[base + CALENDAR * (h - 1) + CAL_KINDS * bracket + kind];
-                        convolved_calendar[at][h][bracket] = [
-                            pmf.convolve(table(CAL_FILL), x, x - 1)?, impact.convolve(table(CAL_FILL), x, x - 1)?,
-                            abs_impact.convolve(table(CAL_FILL), x, x - 1)?,
-                            pmf.convolve(table(CAL_RISE), x, x - 1)?, pmf.convolve(table(CAL_FALL), x, x - 1)?,
-                            pmf.convolve(table(CAL_REST), x, x - 1)?, pmf.convolve(table(CAL_IMPROVE), x, x - 1)?,
-                            pmf.convolve(table(CAL_RECEDE), x, x - 1)?, impact.convolve(table(CAL_RECEDE), x, x - 1)?,
-                            abs_impact.convolve(table(CAL_RECEDE), x, x - 1)?,
-                            pmf.convolve(table(CAL_RECEDE_RISE), x, x - 1)?, pmf.convolve(table(CAL_RECEDE_FALL), x, x - 1)?,
-                        ];
-                    }
-                }
-            }
-            let calendar_at = |at: usize, h: usize, bracket: usize, y: i64| -> [f64; CAL_CONVOLVED] {
-                if y == x { convolved_calendar[at][h][bracket] } else { calendar_history[(y - 1) as usize][at][h][bracket] }
-            };
-            let m = serving.len();
-            // The caps of the upper tables at x (`calendar_solve`): the
-            // probabilities 1, D the node's time, the price changes of each
-            // sign the uncut |C|⁺ and |C_R|⁺ (each nondecreasing in time).
-            let (rise_cap, recede_cap) = (values[ABS_MARK], values[ABS_RECEDE_MARK]);
-            for g in 1..=months {
-                let index = |bracket: usize, kind: usize| base + CALENDAR * (g - 1) + CAL_KINDS * bracket + kind;
-                if calendar_closed[g] {
-                    for table in index(0, 0)..index(0, 0) + CALENDAR {
-                        values[table] = beyond[table];
-                    }
-                    continue;
-                }
-                if !solve_here {
-                    // Outside the ranges: 0 below (the Keep tail's floor for
-                    // the ends' probabilities), the caps above, every table
-                    // within them whatever the node reads.
-                    let kappa = keep_tails[g - 1][side_index];
-                    let improving = (1.0 - values[FILL] - values[RECEDE]).max(0.0);
-                    let high = [values[FILL], cal[g].min(values[REST_SECONDS]), improving, values[RECEDE],
-                        rise_cap, rise_cap, recede_cap, recede_cap];
-                    let mut low = [0.0_f64; CAL_KINDS];
-                    for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
-                        low[kind] = (high[kind] - kappa).max(0.0);
-                    }
-                    for kind in 0..CAL_KINDS {
-                        values[index(0, kind)] = low[kind];
-                        values[index(1, kind)] = high[kind];
-                    }
-                    continue;
-                }
-                let v = cal[g];
-                let node = &calendar_nodes[g - 1];
-                let mut common = [0.0_f64; CAL_KINDS];
-                common[CAL_REST] = node.later * v;
-                let mut sum = [[0.0_f64; CAL_KINDS]; 2];
-                let mut own = [[0.0_f64; 3]; 2];
-                // The node's weights by position y ∈ [low, x] (index i), and
-                // by bracket, node h and position: the serving trades' direct
-                // reach and their reads of node h's convolutions, the ending
-                // trades, and the rows that leave the lot read at node h. An
-                // exact regrouping of the node's sums over its groups and
-                // their removal mixtures.
-                let low = node_low[g - 1];
-                let reach = &node_reach[g - 1];
-                let span = (x - low + 1) as usize;
-                let cells = (g + 1) * span;
-                direct.clear();
-                direct.resize(span * m, [0.0; 3]);
-                ending_at.clear();
-                ending_at.resize(span * m, [0.0; 3]);
-                through.clear();
-                through.resize(2 * cells * m, [0.0; 3]);
-                leaving.clear();
-                leaving.resize(2 * cells, [0.0; 3]);
-                let add = |into: &mut [f64; 3], weight: f64, from: [f64; 3]| {
-                    for (to, value) in into.iter_mut().zip(from) {
-                        *to += weight * value;
-                    }
-                };
-                for group in &node.groups {
-                    common[CAL_IMPROVE] += group.improve;
-                    common[CAL_RECEDE] += group.recede;
-                    common[CAL_RECEDE_RISE] += positive(group.recede_mark, group.recede_abs);
-                    common[CAL_RECEDE_FALL] += negative(group.recede_mark, group.recede_abs);
-                    common[CAL_REST] += group.mass * group.time;
-                    let leave = [group.leave.0, group.leave.1, group.leave.2];
-                    let nodes_read = calendar_bracket(group.split);
-                    for &(y, weight) in &mixes[group.time_index] {
-                        let i = (y - low) as usize;
-                        for at in 0..m {
-                            add(&mut direct[i * m + at], weight, group.serve[at]);
-                            add(&mut ending_at[i * m + at], weight, group.ending[at]);
-                        }
-                        for (bracket, &h) in nodes_read.iter().enumerate() {
-                            if h == 0 {
-                                continue;
-                            }
-                            let cell = bracket * cells + h * span + i;
-                            for at in 0..m {
-                                add(&mut through[cell * m + at], weight, group.serve[at]);
-                            }
-                            add(&mut leaving[cell], weight, leave);
-                        }
-                    }
-                }
-                for i in 0..span {
-                    let y = low + i as i64;
-                    for (at, &measure) in serving.iter().enumerate() {
-                        let [mass, carried, carried_abs] = ending_at[i * m + at];
-                        let [served, served_carried, served_abs] = direct[i * m + at];
-                        if mass == 0.0 && served == 0.0 {
-                            continue;
-                        }
-                        let [tail, tail_mark, tail_abs] = tails_at(at, measure, y);
-                        // Filled by the trade, or ended unfilled by its touch change.
-                        let (both, both_carried, both_abs) = (mass + served, carried + served_carried, carried_abs + served_abs);
-                        common[CAL_FILL] += both * tail;
-                        common[CAL_RISE] += both * positive(tail_mark, tail_abs) + positive(both_carried, both_abs) * tail;
-                        common[CAL_FALL] += both * negative(tail_mark, tail_abs) + negative(both_carried, both_abs) * tail;
-                        common[CAL_RECEDE] += mass * (1.0 - tail);
-                        let (unfilled, unfilled_abs) = (impacts[measure].tail(0) - tail_mark, abs_impacts[measure].tail(0) - tail_abs);
-                        common[CAL_RECEDE_RISE] += mass * positive(unfilled, unfilled_abs) + positive(carried, carried_abs) * (1.0 - tail);
-                        common[CAL_RECEDE_FALL] += mass * negative(unfilled, unfilled_abs) + negative(carried, carried_abs) * (1.0 - tail);
-                    }
-                }
-                for (bracket, into) in sum.iter_mut().enumerate() {
-                    for h in 1..=g {
-                        let from = reach[h][bracket].max(low);
-                        for y in from..=x {
-                            let i = (y - low) as usize;
-                            let cell = bracket * cells + h * span + i;
-                            for at in 0..m {
-                                let [mass, carried, carried_abs] = through[cell * m + at];
-                                if mass == 0.0 {
-                                    continue;
-                                }
-                                let c = calendar_at(at, h, bracket, y);
-                                let (rise, fall) = (positive(carried, carried_abs), negative(carried, carried_abs));
-                                into[CAL_FILL] += mass * c[0];
-                                into[CAL_RISE] += mass * (positive(c[1], c[2]) + c[3]) + rise * c[0];
-                                into[CAL_FALL] += mass * (negative(c[1], c[2]) + c[4]) + fall * c[0];
-                                into[CAL_REST] += mass * c[5];
-                                into[CAL_IMPROVE] += mass * c[6];
-                                into[CAL_RECEDE] += mass * c[7];
-                                into[CAL_RECEDE_RISE] += mass * (positive(c[8], c[9]) + c[10]) + rise * c[7];
-                                into[CAL_RECEDE_FALL] += mass * (negative(c[8], c[9]) + c[11]) + fall * c[7];
-                            }
-                            let [mass, change, change_abs] = leaving[cell];
-                            if mass == 0.0 {
-                                continue;
-                            }
-                            let (rise, fall) = (positive(change, change_abs), negative(change, change_abs));
-                            if h == g && y == x {
-                                own[bracket][0] += mass;
-                                own[bracket][1] += rise;
-                                own[bracket][2] += fall;
-                                continue;
-                            }
-                            let mut read = [0.0_f64; CAL_KINDS];
-                            for (kind, value) in read.iter_mut().enumerate() {
-                                *value = held(&values, base + CALENDAR * (h - 1) + CAL_KINDS * bracket + kind, y)?;
-                            }
-                            into[CAL_FILL] += mass * read[CAL_FILL];
-                            into[CAL_RISE] += mass * read[CAL_RISE] + rise * read[CAL_FILL];
-                            into[CAL_FALL] += mass * read[CAL_FALL] + fall * read[CAL_FILL];
-                            into[CAL_REST] += mass * read[CAL_REST];
-                            into[CAL_IMPROVE] += mass * read[CAL_IMPROVE];
-                            into[CAL_RECEDE] += mass * read[CAL_RECEDE];
-                            into[CAL_RECEDE_RISE] += mass * read[CAL_RECEDE_RISE] + rise * read[CAL_RECEDE];
-                            into[CAL_RECEDE_FALL] += mass * read[CAL_RECEDE_FALL] + fall * read[CAL_RECEDE];
-                        }
-                    }
-                    for (into, add) in into.iter_mut().zip(common) {
-                        *into += add;
-                    }
-                }
-                let cap = [1.0, v, 1.0, 1.0, rise_cap, rise_cap, recede_cap, recede_cap];
-                let (mut solved, kept) = calendar_solve(&sum, &own, &cap);
-                // The lot's Keep phase is not over by v with at most κ
-                // (`keep_tail_bound`): each end's probability by v lies
-                // within κ below its uncut value (W, R, and the improving
-                // end 1 − W − R, at x), whatever the cell reads.
-                let kappa = keep_tails[g - 1][side_index];
-                let ends = [(CAL_FILL, values[FILL]), (CAL_RECEDE, values[RECEDE]),
-                    (CAL_IMPROVE, (1.0 - values[FILL] - values[RECEDE]).max(0.0))];
-                for (kind, uncut) in ends {
-                    solved[1][kind] = solved[1][kind].min(uncut);
-                    solved[0][kind] = solved[0][kind].max(uncut - kappa).min(solved[1][kind]);
-                }
-                if kept > 0.0 {
-                    least_own = least_own.min(kept);
-                }
-                for (bracket, tables) in solved.iter().enumerate() {
-                    for (kind, &value) in tables.iter().enumerate() {
-                        values[index(bracket, kind)] = value;
-                    }
-                }
-            }
             // Removal reads the convolutions of earlier positions.
             if removal_rate > 0.0 {
                 whole_history.push(convolved_whole);
                 window_history.push(convolved_window);
-                calendar_history.push(convolved_calendar);
             }
             if values.iter().any(|value| !value.is_finite()) {
                 return Err("Unknown: queue continuation is not finite".into());
             }
             for tables in &mut series {
                 for (index, (table, &value)) in tables.iter_mut().zip(&values).enumerate() {
-                    let open = if index == ABS_MARK || index == ABS_RECEDE_MARK {
-                        absolute
-                    } else if index < WINDOWS {
+                    let open = if index < WINDOWS {
                         true
-                    } else if index < base {
-                        !closed[(index - WINDOWS) / WINDOW_TABLES + 1] && (absolute || (index - WINDOWS) % WINDOW_TABLES != 2)
                     } else {
-                        !calendar_closed[(index - base) / CALENDAR + 1]
+                        !closed[(index - WINDOWS) / WINDOW_TABLES + 1] && (absolute || (index - WINDOWS) % WINDOW_TABLES != 2)
                     };
                     if open {
                         table.push(value);
                     }
                 }
             }
-            // The kind of a calendar table, and of a window table (None: not one).
-            let calendar_kind = |table: usize| (table >= base).then(|| (table - base) % CAL_KINDS);
-            let window_kind = |table: usize| (WINDOWS..base).contains(&table).then(|| (table - WINDOWS) % WINDOW_TABLES);
-            let is_mark = |table: usize| match (calendar_kind(table), window_kind(table)) {
-                (Some(kind), _) => [CAL_RISE, CAL_FALL, CAL_RECEDE_RISE, CAL_RECEDE_FALL].contains(&kind),
-                (_, Some(kind)) => kind != 0,
-                _ => [MARK, RECEDE_MARK, ABS_MARK, ABS_RECEDE_MARK].contains(&table),
+            // The kind of a window table (None: not one).
+            let window_kind = |table: usize| (table >= WINDOWS).then(|| (table - WINDOWS) % WINDOW_TABLES);
+            let is_mark = |table: usize| match window_kind(table) {
+                Some(kind) => kind != 0,
+                None => [MARK, RECEDE_MARK].contains(&table),
             };
             mark_scale = (0..tables).filter(|&table| is_mark(table))
                 .map(|table| (values[table] - beyond[table]).abs()).fold(mark_scale, f64::max);
@@ -2958,18 +3937,17 @@ fn queue_continuation(
             // below the rounding of its own sum, ε·Σ: past that no read of
             // the table can change. The other tables are settled at the
             // rounding of their own scale. R and the receding marks are
-            // settled when they are their limits to that precision, as are a
-            // calendar node's E^I, E^R and receding marks.
+            // settled when they are their limits to that precision.
             let totals: Option<&Vec<Series>> = series.first();
             let settled_probability = |table: usize| totals.is_none_or(|tables|
                 values[table] * amplification <= f64::EPSILON * tables[table].total());
             let near = |table: usize, scale: f64| (values[table] - beyond[table]).abs() * amplification <= f64::EPSILON * scale;
-            let settles = |table: usize| match (table, calendar_kind(table), window_kind(table)) {
-                (REST_SECONDS, None, None) | (_, Some(CAL_REST), _) => true,
-                (FILL, None, None) | (_, Some(CAL_FILL), _) | (_, _, Some(0)) => settled_probability(table),
-                (FILL_SECONDS, None, None) => values[table] * amplification <= f64::EPSILON * time_scale,
-                (RECEDE, None, None) | (_, Some(CAL_IMPROVE | CAL_RECEDE), _) => near(table, beyond[table].max(f64::MIN_POSITIVE)),
-                (table, _, _) => near(table, mark_scale.max(beyond[table].abs())),
+            let settles = |table: usize| match (table, window_kind(table)) {
+                (REST_SECONDS, None) => true,
+                (FILL, None) | (_, Some(0)) => settled_probability(table),
+                (FILL_SECONDS, None) => values[table] * amplification <= f64::EPSILON * time_scale,
+                (RECEDE, None) => near(table, beyond[table].max(f64::MIN_POSITIVE)),
+                (table, _) => near(table, mark_scale.max(beyond[table].abs())),
             };
             let settled = removal_rate == 0.0 && (0..tables).all(settles);
             if settled || serving.is_empty() {
@@ -2980,24 +3958,12 @@ fn queue_continuation(
                 closed[g] = closed[g] || (settled_probability(first)
                     && (first + 1..first + WINDOW_TABLES).all(|table| values[table].abs() * amplification <= f64::EPSILON * mark_scale));
             }
-            // Without removals a calendar node whose tables are their limits
-            // to precision holds no further position (with removals a deep
-            // lot still advances, and the tables run to the position limit).
-            if removal_rate == 0.0 {
-                for g in 1..=months {
-                    let first = base + CALENDAR * (g - 1);
-                    calendar_closed[g] = calendar_closed[g] || (first..first + CALENDAR).all(|table| match (table - first) % CAL_KINDS {
-                        CAL_REST => near(table, time_scale.max(beyond[table])),
-                        _ => settles(table),
-                    });
-                }
-            }
             // With removals a deep lot still advances, so the tables end
             // where the published law has to reach, or where the solver
             // budget does: past that they have no value (incomplete), not a
             // failed publication.
-            // A calendar's tables run to the positions asked for alone.
-            if (removal_rate > 0.0 || months > 0) && (x >= position_limit || work.remaining() < per_position.saturating_mul(2)) {
+            // The reference cycles' tables run to the positions asked for alone.
+            if (removal_rate > 0.0 || absolute) && (x >= position_limit || work.remaining() < per_position.saturating_mul(2)) {
                 complete = false;
                 break;
             }
@@ -3007,11 +3973,10 @@ fn queue_continuation(
             // r (1 − p₀)/ω. Past that the deeper positions are not resolved:
             // only an order that needs one lacks its continuation.
             let unresolved = series.first().is_some_and(|tables| (0..tables.len()).any(|table| {
-                let waits_for = match (table, calendar_kind(table), window_kind(table)) {
-                    (REST_SECONDS | RECEDE | RECEDE_MARK | ABS_RECEDE_MARK, None, None)
-                    | (_, Some(CAL_REST | CAL_IMPROVE | CAL_RECEDE | CAL_RECEDE_RISE | CAL_RECEDE_FALL), _) => return false,
-                    (FILL_SECONDS, None, None) => f64::EPSILON * time_scale,
-                    (FILL, None, None) | (_, Some(CAL_FILL), _) | (_, _, Some(0)) => f64::EPSILON * tables[table].total(),
+                let waits_for = match (table, window_kind(table)) {
+                    (REST_SECONDS | RECEDE | RECEDE_MARK, None) => return false,
+                    (FILL_SECONDS, None) => f64::EPSILON * time_scale,
+                    (FILL, None) | (_, Some(0)) => f64::EPSILON * tables[table].total(),
                     _ => f64::EPSILON * mark_scale,
                 };
                 waits_for > 0.0 && !(tables[table].resolution() * amplification < waits_for)
@@ -3029,9 +3994,7 @@ fn queue_continuation(
         // The removal tails left out of the reads: a read of a table of
         // magnitude at most S errs by at most its tail times S, and through
         // the equations, each keeping at least `least_own` of itself, by
-        // Σ_x tail(x)·S/least_own over the positions (`removal_bound`). A
-        // calendar node's lower table only leaves out nonnegative reads and
-        // stays a lower bound; its upper table may fall short by that much.
+        // Σ_x tail(x)·S/least_own over the positions (`removal_bound`).
         // The bin sums of each measure's tables, admitted as memory and work
         // after the tables; without them a read convolves the tables.
         let reads = serving.iter().zip(&series)
@@ -3044,18 +4007,16 @@ fn queue_continuation(
             complete,
             beyond,
             ends: [improve, recede + ended],
-            calendar_base: base,
+            window_nodes: nodes,
             removal_bound: removal_tails / least_own,
-            // A node's misplaced mass, read at every position through the
-            // same equations.
-            resolution_bound: resolution.iter().map(|mass| mass / least_own).collect(),
+            calendar: None,
         });
     }
     let [ask, bid]: [QueueContinuation; 2] = sides.try_into().map_err(|_| "queue continuation lost a side")?;
     if !(longest_fill.is_finite() && longest_fill >= 0.0) {
         return Err("Unknown: queue continuation duration is not finite".into());
     }
-    Ok(QueueContinuationLaw { sides: [ask, bid], fill_seconds: longest_fill, windows, ended_by_budget, calendar: cal, work_parts })
+    Ok(QueueContinuationLaw { sides: [ask, bid], fill_seconds: longest_fill, windows, ended_by_budget, calendar: vec![0.0], work_parts })
 }
 
 /// The law of K ~ Binomial(n, p), the lots ahead removed before an event
@@ -3729,10 +4690,9 @@ pub struct QueueContinuationLaw {
     /// The calendar nodes, seconds, increasing from 0 (no node).
     pub(super) calendar: Vec<f64>,
     /// The work it charged, by part: the convolutions and tables of each
-    /// position, the uncut and window groups' reads over their removal
-    /// mixtures, the calendar groups' gathering, and the calendar nodes'
-    /// reads (`queue_continuation`).
-    pub work_parts: [usize; 4],
+    /// position, and the uncut and window groups' reads over their removal
+    /// mixtures (`queue_continuation`).
+    pub work_parts: [usize; 2],
 }
 
 /// The exposure of an order whose command is in flight, as a mixture of the
@@ -3823,18 +4783,19 @@ pub(super) struct QueueContinuation {
     /// Mass per event of an own-side touch change: [improving, receding
     /// (the trades that move it included)].
     pub(super) ends: [f64; 2],
-    /// Index of the first calendar table.
-    calendar_base: usize,
+    /// The in-flight windows held (`QueueContinuationLaw::windows` less the
+    /// first, no window).
+    window_nodes: usize,
     /// The error of a table read through the removal law's left-out tails,
     /// per unit of the table's magnitude (`queue_continuation`).
     pub(super) removal_bound: f64,
-    /// Per calendar node, the error per unit of a table's magnitude from the
-    /// mass its pieces may misplace (`InventoryReview::calendar_pieces`).
-    pub(super) resolution_bound: Vec<f64>,
+    /// The side's calendar tables (`calendar_collocation`), where the law
+    /// carries a calendar (`QueueCalendar`).
+    pub(super) calendar: Option<CalendarTables>,
 }
 
-/// One lot's Keep law truncated at a calendar node (`queue_continuation`):
-/// A, C, D, E^I, E^R, C^R, |C|⁺, |C^R|⁺ (or the most each errs by).
+/// One lot's Keep law truncated at a time (`calendar_collocation`): A, C,
+/// D, E^I, E^R, C^R, |C|⁺, |C^R|⁺ (or the most each errs by).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CalendarLot {
     pub fill: f64,
@@ -3847,39 +4808,15 @@ pub(super) struct CalendarLot {
     pub abs_recede_mark: f64,
 }
 
-/// A lot truncated at a calendar node from its bracket
-/// (`QueueContinuation::calendar_bracket`): the middle of the bracket, and
-/// the half width of each field's bracket (the most the middle errs by,
-/// but for the removal tails and the pieces' resolution:
-/// `QueueContinuation::removal_bound`, `resolution_bound`).
-fn calendar_lot([low, high]: &[[f64; CAL_KINDS]; 2]) -> (CalendarLot, CalendarLot) {
-    let middle = |kind: usize| (low[kind] + high[kind]) / 2.0;
-    let half = |kind: usize| (high[kind] - low[kind]).abs() / 2.0;
-    let lot = CalendarLot {
-        fill: middle(CAL_FILL),
-        mark: middle(CAL_RISE) - middle(CAL_FALL),
-        rest_seconds: middle(CAL_REST),
-        improve: middle(CAL_IMPROVE),
-        recede: middle(CAL_RECEDE),
-        recede_mark: middle(CAL_RECEDE_RISE) - middle(CAL_RECEDE_FALL),
-        abs_mark: middle(CAL_RISE) + middle(CAL_FALL),
-        abs_recede_mark: middle(CAL_RECEDE_RISE) + middle(CAL_RECEDE_FALL),
-    };
-    let marks = half(CAL_RISE) + half(CAL_FALL);
-    let recede_marks = half(CAL_RECEDE_RISE) + half(CAL_RECEDE_FALL);
-    let error = CalendarLot {
-        fill: half(CAL_FILL),
-        mark: marks,
-        rest_seconds: half(CAL_REST),
-        improve: half(CAL_IMPROVE),
-        recede: half(CAL_RECEDE),
-        recede_mark: recede_marks,
-        abs_mark: marks,
-        abs_recede_mark: recede_marks,
-    };
-    (lot, error)
+impl CalendarLot {
+    fn of(kinds: &[f64; CAL_KINDS]) -> Self {
+        Self {
+            fill: kinds[CAL_FILL], mark: kinds[CAL_MARK], rest_seconds: kinds[CAL_REST], improve: kinds[CAL_IMPROVE],
+            recede: kinds[CAL_RECEDE], recede_mark: kinds[CAL_RECEDE_MARK], abs_mark: kinds[CAL_ABS_MARK],
+            abs_recede_mark: kinds[CAL_ABS_RECEDE_MARK],
+        }
+    }
 }
-
 
 impl ContinuationLot {
     /// Accumulate `weight` times `other`: the expectation over a law of
@@ -3917,17 +4854,17 @@ impl BinReads {
     /// The tables read through a quantity law: W, C, F, D, R, C_R and
     /// (K, K^C) of each in-flight window.
     fn table_count(nodes: usize) -> usize {
-        ABS_MARK + 2 * nodes
+        WINDOWS + 2 * nodes
     }
 
     /// The read slot of `table`, if it is read through a quantity law.
     fn slot(table: usize, nodes: usize) -> Option<usize> {
-        if table < ABS_MARK {
+        if table < WINDOWS {
             return Some(table);
         }
         let window = table.checked_sub(WINDOWS)?;
         let (node, kind) = (window / WINDOW_TABLES, window % WINDOW_TABLES);
-        (node < nodes && kind < 2).then_some(ABS_MARK + 2 * node + kind)
+        (node < nodes && kind < 2).then_some(WINDOWS + 2 * node + kind)
     }
 
     /// The bin sums of `series` at x = 1..=`positions` for the bins of
@@ -3996,7 +4933,7 @@ impl QueueContinuation {
     /// `pmf.convolve(tables[table], x, x − 1)`, from the bin sums where they
     /// hold this position and these bins.
     fn convolve(&self, measure: usize, tables: &[Series], pmf: &ServicePmf, table: usize, x: i64) -> Result<f64> {
-        let nodes = (self.calendar_base - WINDOWS) / WINDOW_TABLES;
+        let nodes = self.window_nodes;
         if let Some((_, reads)) = self.reads.iter().find(|(serving, _)| *serving == measure)
             && let Some(slot) = BinReads::slot(table, nodes)
             && x >= 1 && x as usize <= reads.positions && reads.serves(pmf)
@@ -4029,23 +4966,6 @@ impl QueueContinuation {
         }
     }
 
-    /// The bracket of the lot at position x ≥ 1 truncated at calendar node
-    /// `node`, by kind (`CAL_FILL` …): the lower tables, then the upper ones
-    /// (`calendar_solve`). Node 0, the start, and position 0, a lot already
-    /// filled, are all zero.
-    pub(super) fn calendar_bracket(&self, node: usize, x: i64) -> Result<[[f64; CAL_KINDS]; 2]> {
-        let mut bracket = [[0.0_f64; CAL_KINDS]; 2];
-        if node == 0 || x <= 0 {
-            return Ok(bracket);
-        }
-        for (index, tables) in bracket.iter_mut().enumerate() {
-            for (kind, value) in tables.iter_mut().enumerate() {
-                *value = self.value(self.calendar_base + CALENDAR * (node - 1) + CAL_KINDS * index + kind, x)?;
-            }
-        }
-        Ok(bracket)
-    }
-
     /// The lot at position x ≥ 1 from now.
     pub(super) fn lot(&self, x: i64) -> Result<ContinuationLot> {
         let fill = self.value(FILL, x)?;
@@ -4068,11 +4988,6 @@ impl QueueContinuation {
     /// |K^C|⁺ of in-flight window `node` ≥ 1 for the lot at position x.
     pub(super) fn window_abs(&self, node: usize, x: i64) -> Result<f64> {
         self.value(WINDOWS + WINDOW_TABLES * (node - 1) + 2, x)
-    }
-
-    /// (|C|⁺, |C_R|⁺) of the lot at position x ≥ 1.
-    pub(super) fn lot_abs(&self, x: i64) -> Result<(f64, f64)> {
-        Ok((self.value(ABS_MARK, x)?, self.value(ABS_RECEDE_MARK, x)?))
     }
 
     fn tables(&self, measure: usize) -> Result<&[Series]> {
@@ -4255,9 +5170,6 @@ impl QueueServiceLaw {
             || self.removal.validate().is_err()
             || self.calendar.seconds().iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
             || self.calendar.seconds().windows(2).any(|pair| pair[0] >= pair[1])
-            || self.calendar.pieces().iter().flatten().any(|piece| piece.row >= self.events.len()
-                || !(piece.mass.is_finite() && piece.mass >= 0.0) || !(piece.seconds.is_finite() && piece.seconds >= 0.0)
-                || !piece.change_ticks.is_finite() || !piece.carried_ticks.is_finite())
             || !(event_mass <= 1.0 + self.events.len() as f64 * f64::EPSILON)
             || self.events.iter().any(|row| row.trade.is_some_and(|(aggressor, _)| !matches!(aggressor, -1 | 1))
                 || row.shift.is_some_and(|(side, _)| !matches!(side, -1 | 1)) || (row.shift.is_some() && !row.touch_changed)
@@ -4663,21 +5575,28 @@ pub(crate) struct CycleTruncation {
 /// It is the sum of (`truncated_cycle`):
 /// 1. the booking of a change at its cell's right end, against its left
 ///    end (masses, seconds and lots filled are monotone in that time);
-/// 2. the tables' reads: every calendar table is held as a bracket of the
-///    true one, per position (`calendar_solve`: each kind nondecreasing in
-///    time, a read at a time between nodes bounded by the node below and
-///    the node above it, C and C^R split by sign), and a read errs by at
-///    most its bracket's half width, plus the removal law's left-out tails
-///    (`removal_bound`) and the pieces' resolution (`resolution_bound`)
-///    times the table's magnitude;
+/// 2. the tables' reads: every calendar table is the collocation's
+///    interpolant in time, per position, and a read at any time is taken
+///    to err by the collocation's error estimate of that kind at that
+///    position (`CalendarTables::error`). That estimate is empirical, not
+///    a certificate (final design §10): its proved parts (the coefficient
+///    sum of the known polynomial difference, the removal mixtures' tails,
+///    the mass the quadrature leaves past its panels, and the propagation
+///    through the positions) are joined by two embedded estimates, the
+///    interpolation's remainder (a geometric tail fitted to the right
+///    side's coefficients and checked against four times the degree) and
+///    the time quadrature's Kronrod–Gauss difference; `empirical_mass`
+///    says how much of `mass` they carry. An end's probability at a node
+///    is also held within what the Keep tail leaves of the whole law
+///    (`CalendarTables::enclosed`);
 /// 3. the Cancel answer law's published discretization at every read of
 ///    the flight's answered share, and the fills an unanswered Cancel would
 ///    add past the last in-flight window (its unanswered share there, all
 ///    remaining lots);
 /// 4. the terminal flight: a receding change inside it (its mass, all
-///    lots), a Keep read past the last node (the uncut law less that node,
-///    both monotone, and that node's reading error), a read between nodes
-///    (the span of the two nodes' brackets);
+///    lots), a Keep read past the last node (the whole law less that node,
+///    both monotone, and both reading errors), a read between nodes (the
+///    interpolant's bound over all times);
 /// 5. the Post's own answer delay s_P, not in the cycle: on one stream of
 ///    events the cycle that starts at the Post and the order that enters
 ///    the book at s_P agree from s_P on unless an event touches the order
@@ -4692,8 +5611,9 @@ pub(crate) struct CycleTruncation {
 ///    (max V − min V)·mass; `money` prices it at the states' money span;
 ///    each of the four capped at what the quantities themselves allow.
 /// Every mass term is priced at the money any state can still add, as an
-/// absolute value: the lots' edge and the uncut tables' |C|⁺, |C_R|⁺ and
-/// the longest window's |K^C|⁺ over the positions read (each a conditional
+/// absolute value: the lots' edge and the whole Keep law's |C|⁺, |C_R|⁺
+/// (the calendar tables' limit) and the longest window's |K^C|⁺ over the
+/// positions read (each a conditional
 /// expectation from that state, so a bound on the state's future |money|).
 /// The model's own statements are not errors of this law: the review rows'
 /// hazards and quantity laws, the frozen per-lot removal rate, the queue a
@@ -4702,6 +5622,14 @@ pub(crate) struct CycleTruncation {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TruncationError {
     pub mass: f64,
+    /// How much of `mass` (before its cap at one) rests on the calendar
+    /// tables' embedded estimates rather than on their proved parts
+    /// (`CalendarTables::error` against `proved`): the reads (2) and the
+    /// terminal flight's reads (4) taken with each. The tables carry no
+    /// certified remainder, so `mass`, and `money`, `seconds` and
+    /// `capital_seconds` with it, are empirical estimates in that part and
+    /// certify nothing by themselves (final design §10).
+    pub empirical_mass: f64,
     pub seconds: f64,
     pub money: f64,
     pub capital_seconds: f64,
@@ -4964,9 +5892,9 @@ mod post_touch_tests {
 ///
 /// Terminal flight (`terminal…`, the authorization end at v). An order
 /// resting under Keep at v gets its Cancel at v (one request) and goes on
-/// filling by the Keep tables at v + s for each answer step s (linear
-/// between nodes, the last node past it), its never-answered share by the
-/// whole Keep law. An order whose Cancel is already in flight at v gets no
+/// filling by the Keep tables at v + s for each answer step s (their
+/// interpolant between nodes, the last node past it), its never-answered
+/// share by the whole Keep law (the tables' limit). An order whose Cancel is already in flight at v gets no
 /// new request and goes on filling by the windows until its answer. Lots
 /// fill in queue order, so the inventory after the flight follows from the
 /// lots' fill probabilities. A receding change inside the terminal flight
@@ -4985,9 +5913,12 @@ fn truncated_cycle(
         return Ok(Vec::new());
     }
     let count = usize::try_from(lots).map_err(|_| "reference cycle quantity overflow")?;
-    // Per node g, each cell h ≤ g booked twice (right and left end), each
-    // change of each lot j over the flight's fills i ≤ L − j.
-    work.charge(months.saturating_mul(months + 1).saturating_mul((count + 2).saturating_mul(count + 2)).saturating_mul(4))?;
+    // Per node g, each cell h ≤ g booked twice (right and left end): the
+    // cells settled before it together, the others (those within the
+    // flights' settling time of the node) each change of each lot j over
+    // the flight's fills i ≤ L − j.
+    work.charge(months.saturating_mul(months + 1).saturating_mul(count + 2).saturating_mul(8)
+        .saturating_add(months.saturating_mul((count + 2).saturating_mul(count + 2)).saturating_mul(16)))?;
     reserve_solver_items::<f64>(work, (months + 1).saturating_mul(count + 1).saturating_mul(8))?;
     let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
     let knots = clock.in_flight_knots()?;
@@ -5114,75 +6045,65 @@ fn truncated_cycle(
         .saturating_mul((count + 2).saturating_mul(8).saturating_add(search));
     // Past every answer step and in-flight window (θ_s) a flight differs
     // only in the never-answered share's holding, which grows by
-    // never · K(last window) per second: derived from the flight at θ_s.
+    // `slope[i]` = never · K_i(last window) per second (front position i):
+    // the flights are read at most at θ_s, the rest by that slope.
     let settled_at = knots.last().copied().unwrap_or(0.0).max(windows[last]);
     let mut flight_at = |theta: f64, work: &mut dyn SolverWork| -> Result<std::rc::Rc<Flight>> {
         if let Some(found) = flights.get(&theta.to_bits()) {
             return Ok(std::rc::Rc::clone(found));
         }
-        let made = if theta > settled_at {
-            let base = match flights.get(&settled_at.to_bits()) {
-                Some(found) => std::rc::Rc::clone(found),
-                None => {
-                    work.charge(flight_work)?;
-                    reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
-                    let made = std::rc::Rc::new(flight(settled_at)?);
-                    flights.insert(settled_at.to_bits(), std::rc::Rc::clone(&made));
-                    made
-                }
-            };
-            work.charge((count + 2).saturating_mul(16))?;
-            reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
-            let mut occupied = base.occupied.clone();
-            for (i, held) in occupied.iter_mut().enumerate().take(count + 1) {
-                *held += base.alive * (theta - settled_at) * window3(i, f64::INFINITY)?.0;
-            }
-            Flight {
-                answered: base.answered.clone(), answered_mark: base.answered_mark.clone(),
-                open: base.open.clone(), open_mark: base.open_mark.clone(), occupied, alive: base.alive,
-                later: base.later.clone(), later_mark: base.later_mark.clone(), remaining: base.remaining.clone(),
-                answered_abs: base.answered_abs.clone(), open_abs: base.open_abs.clone(), later_abs: base.later_abs.clone(),
-            }
-        } else {
-            work.charge(flight_work)?;
-            reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
-            flight(theta)?
-        };
-        let made = std::rc::Rc::new(made);
+        work.charge(flight_work)?;
+        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
+        let made = std::rc::Rc::new(flight(theta)?);
         flights.insert(theta.to_bits(), std::rc::Rc::clone(&made));
         Ok(made)
     };
-    // The Keep tables at every node and lot, lot 0 filled.
-    // Entry k is the order's k-th lot at x_k = queue + k; entry 0 is the
-    // order with nothing to fill (all zero), not the lot ahead at x = queue.
-    // Each also as its bracket, and the most its middle errs by.
-    work.charge((months + 1).saturating_mul(count + 1).saturating_mul(CALENDAR))?;
-    reserve_solver_items::<f64>(work, (months + 1).saturating_mul(count + 1).saturating_mul(3 * CALENDAR))?;
-    let brackets: Vec<Vec<[[f64; CAL_KINDS]; 2]>> = (0..=months).map(|node| (0..=count)
-        .map(|k| if k == 0 { Ok([[0.0; CAL_KINDS]; 2]) } else { table.calendar_bracket(node, queue + k as i64) })
-        .collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
-    let (keep, halves): (Vec<Vec<CalendarLot>>, Vec<Vec<CalendarLot>>) = brackets.iter()
-        .map(|lots| lots.iter().enumerate().map(|(k, bracket)| if k == 0 { Default::default() } else { calendar_lot(bracket) }).unzip())
-        .unzip();
-    // The Keep tables at any time t ≥ 0: linear between nodes, the last
-    // node past it (the cycle has ended there to the nodes' precision).
-    let keep_at = |t: f64| -> Vec<CalendarLot> {
-        let calendar = &solved.calendar;
-        if t >= calendar[months] {
-            return keep[months].clone();
-        }
-        let at = calendar.partition_point(|&node| node <= t).saturating_sub(1);
-        let share = (t - calendar[at]) / (calendar[at + 1] - calendar[at]);
-        keep[at].iter().zip(&keep[at + 1]).map(|(low, high)| {
-            let mix = |a: f64, b: f64| a + share * (b - a);
-            CalendarLot {
-                fill: mix(low.fill, high.fill), mark: mix(low.mark, high.mark),
-                rest_seconds: mix(low.rest_seconds, high.rest_seconds), improve: mix(low.improve, high.improve),
-                recede: mix(low.recede, high.recede), recede_mark: mix(low.recede_mark, high.recede_mark),
-                abs_mark: mix(low.abs_mark, high.abs_mark), abs_recede_mark: mix(low.abs_recede_mark, high.abs_recede_mark),
-            }
-        }).collect()
+    let slope: Vec<f64> = {
+        let settled = flight_at(settled_at, work)?;
+        (0..count + 2).map(|i| if i <= count { window3(i, f64::INFINITY).map(|read| settled.alive * read.0) } else { Ok(0.0) })
+            .collect::<Result<_>>()?
     };
+    // The Keep tables at every node and lot, lot 0 filled, with the most
+    // each errs by there (`CalendarTables::enclosed`). Entry k is the
+    // order's k-th lot at x_k = queue + k; entry 0 is the order with nothing
+    // to fill (all zero), not the lot ahead at x = queue.
+    let calendar = table.calendar.as_ref().ok_or("Unknown: the reference's queue continuation holds no calendar tables")?;
+    if calendar.seconds().len() != months {
+        return Err("queue continuation calendar tables do not match its nodes".into());
+    }
+    work.charge((months + 1).saturating_mul(count + 1).saturating_mul(4 * CAL_KINDS))?;
+    reserve_solver_items::<CalendarLot>(work, (months + 4).saturating_mul(count + 1).saturating_mul(2))?;
+    let mut keep: Vec<Vec<CalendarLot>> = Vec::with_capacity(months + 1);
+    let mut errors: Vec<Vec<CalendarLot>> = Vec::with_capacity(months + 1);
+    for node in 0..=months {
+        let (mut values, mut bounds) = (vec![CalendarLot::default(); count + 1], vec![CalendarLot::default(); count + 1]);
+        for k in 1..=count {
+            let (value, error) = calendar.enclosed(node, queue + k as i64)?;
+            (values[k], bounds[k]) = (CalendarLot::of(&value), CalendarLot::of(&error));
+        }
+        keep.push(values);
+        errors.push(bounds);
+    }
+    // Each lot's whole Keep law (v = ∞, the same time law and removal),
+    // for the share never answered, the most it errs by, and the most a
+    // read of the lot at any time errs by.
+    let mut whole = vec![CalendarLot::default(); count + 1];
+    let mut whole_errors = vec![CalendarLot::default(); count + 1];
+    let mut read_errors = vec![CalendarLot::default(); count + 1];
+    // The proved parts of the same errors, for `TruncationError::empirical_mass`.
+    let mut proved_nodes: Vec<Vec<CalendarLot>> = vec![vec![CalendarLot::default(); count + 1]; months + 1];
+    let mut proved_whole = vec![CalendarLot::default(); count + 1];
+    let mut proved_reads = vec![CalendarLot::default(); count + 1];
+    for k in 1..=count {
+        let x = queue + k as i64;
+        let (error, limit_error) = calendar.error(x)?;
+        (whole[k], whole_errors[k], read_errors[k]) = (CalendarLot::of(&calendar.limit(x)?), CalendarLot::of(&limit_error), CalendarLot::of(&error));
+        let (error, limit_error) = calendar.proved(x)?;
+        (proved_whole[k], proved_reads[k]) = (CalendarLot::of(&limit_error), CalendarLot::of(&error));
+        for (node, lots) in proved_nodes.iter_mut().enumerate() {
+            lots[k] = CalendarLot::of(&calendar.enclosed_proved(node, x)?.1);
+        }
+    }
     // The Cancel answer steps from its sending, and the share never answered.
     let mut answers: Vec<(f64, f64)> = Vec::new();
     let mut previous = 1.0;
@@ -5194,27 +6115,27 @@ fn truncated_cycle(
         previous = now;
     }
     let never = previous;
-    // The Keep tables read (months + 1)·(L + 1) lots of 6 tables, and the
-    // terminal flight of a Keep order one interpolated Keep read per answer
-    // step, node and lot.
-    work.charge((months + 1).saturating_mul(count + 1).saturating_mul(6)
-        .saturating_add(months.saturating_mul(answers.len() + 1).saturating_mul(count + 1).saturating_mul(4)))?;
-    // Each lot's whole Keep law (no cut), for the share never answered.
-    let whole: Vec<ContinuationLot> = (0..=count)
-        .map(|k| if k == 0 { Ok(ContinuationLot::default()) } else { table.lot(queue + k as i64) }).collect::<Result<_>>()?;
+    // The terminal flight of a Keep order reads the Keep tables once per
+    // node and lot, mixed over the answer steps (each step's interpolation
+    // weights gathered on the nodes first).
+    work.charge(months.saturating_mul((answers.len() + 1).saturating_mul(calendar.grid.order + 1)
+        .saturating_add((count + 1).saturating_mul(months).saturating_mul(CAL_KINDS))))?;
+    reserve_solver_items::<f64>(work, months)?;
+    let mut node_weights = vec![0.0_f64; months];
     // A bound on the money any state of the cycle can still add, as an
     // absolute value (`TruncationError`): from a state, the expected
     // |money| of the rest of the cycle is at most its tables' values there
     // (each a conditional expectation from that state): every lot's edge,
-    // plus the price changes of the uncut Keep law to its fill or receding
-    // end (|C|⁺, |C_R|⁺) and of the Cancel flight after it (|K^C|⁺ at the
-    // front, the longest window), over every position the cycle reads.
+    // plus the price changes of the whole Keep law to its fill or receding
+    // end (|C|⁺, |C_R|⁺ of the calendar's limit, with what they err by) and
+    // of the Cancel flight after it (|K^C|⁺ at the front, the longest
+    // window), over every position the cycle reads.
     let deepest = queue + lots;
     work.charge(usize::try_from(deepest).unwrap_or(usize::MAX).saturating_mul(2))?;
     let (mut abs_keep, mut abs_flight) = (0.0_f64, 0.0_f64);
     for x in 1..=deepest {
-        let (fill_abs, recede_abs) = table.lot_abs(x)?;
-        abs_keep = abs_keep.max(fill_abs + recede_abs);
+        let (limit, (_, limit_error)) = (calendar.limit(x)?, calendar.error(x)?);
+        abs_keep = abs_keep.max(limit[CAL_ABS_MARK] + limit[CAL_ABS_RECEDE_MARK] + limit_error[CAL_ABS_MARK] + limit_error[CAL_ABS_RECEDE_MARK]);
     }
     if last > 0 {
         for i in 1..=lots {
@@ -5223,40 +6144,16 @@ fn truncated_cycle(
     }
     let tails = table.removal_bound;
     let state_money = count as f64 * ((edge.abs() + money_per_tick.abs() * (abs_keep + abs_flight)) * (1.0 + tails));
-    // The reading error of the calendar tables (`TruncationError`): each
-    // table at node g and lot k within the half width of its bracket
-    // (`calendar_lot`), plus the removal law's left-out tails and the node's
-    // pieces' resolution times the table's magnitude (`left_out`): 1 for a
-    // probability, the node's time for D, the uncut |C|⁺ + |C_R|⁺ for a
-    // price change (each nondecreasing in time).
-    let left_out = |node: usize| -> [f64; 3] {
-        let share = if node == 0 { 0.0 } else { tails + table.resolution_bound.get(node - 1).copied().unwrap_or(0.0) };
-        [share, share * solved.calendar[node], share * abs_keep]
-    };
-    let errors: Vec<Vec<CalendarLot>> = halves.iter().enumerate().map(|(node, lots)| {
-        let [mass, seconds, money] = left_out(node);
-        lots.iter().enumerate().map(|(k, half)| if k == 0 { CalendarLot::default() } else {
-            CalendarLot {
-                fill: half.fill + mass, mark: half.mark + money, rest_seconds: half.rest_seconds + seconds,
-                improve: half.improve + mass, recede: half.recede + mass, recede_mark: half.recede_mark + money,
-                abs_mark: half.abs_mark + money, abs_recede_mark: half.abs_recede_mark + money,
-            }
-        }).collect()
-    }).collect();
-    // Σ over the lots of a node's errors of one field.
+    // The reading error of the calendar tables (`TruncationError` 2): each
+    // table at node g and lot k within `errors` (the collocation's error
+    // estimate, empirical: the removal mixtures' tails and the quadratures'
+    // left-out mass inside it). Σ over the lots of a node's errors of one
+    // field:
     let summed = |node: usize, field: fn(&CalendarLot) -> f64| errors[node].iter().map(field).sum::<f64>();
-    // A Keep read at a time inside the cell between nodes h and h + 1
-    // (`keep_at`, linear between the middles): the true value and the read
-    // both lie within the two nodes' brackets. Per cell, Σ over the lots of
-    // that span for A and for D, with the upper node's left-out tails.
-    let interpolation: Vec<[f64; 2]> = (0..months).map(|cell| {
-        let span = |kind: usize, lot: usize| {
-            let ([low, high], [next_low, next_high]) = (&brackets[cell][lot], &brackets[cell + 1][lot]);
-            high[kind].max(next_high[kind]) - low[kind].min(next_low[kind])
-        };
-        let [mass, seconds, _] = left_out(cell + 1);
-        [(1..=count).map(|lot| span(CAL_FILL, lot) + mass).sum(), (1..=count).map(|lot| span(CAL_REST, lot) + seconds).sum()]
-    }).collect();
+    let whole_error = |field: fn(&CalendarLot) -> f64| whole_errors.iter().map(field).sum::<f64>();
+    // A Keep read at a time between nodes (`keep_at`) errs by at most the
+    // lot's bound over all times: Σ over the lots, for A and for D.
+    let interpolation = [read_errors.iter().map(|lot| lot.fill).sum::<f64>(), read_errors.iter().map(|lot| lot.rest_seconds).sum::<f64>()];
     // The Cancel answer law's discretization (`ConfirmationLatencyLaw`): every
     // read of the flight's answered share errs by at most it.
     let discretization = clock.discretization()?;
@@ -5276,9 +6173,6 @@ fn truncated_cycle(
     };
     let order_seconds = (knots.last().copied().unwrap_or(0.0) + never * whole_rest)
         .max(rejection_last);
-    // Each lot's |C|⁺ of the whole Keep law, for the never-answered share.
-    let whole_abs: Vec<f64> = (0..=count)
-        .map(|k| if k == 0 { Ok(0.0) } else { table.lot_abs(queue + k as i64).map(|(fill, _)| fill) }).collect::<Result<_>>()?;
     let mut truncated = Vec::with_capacity(months);
     work.charge(rejected.len().saturating_add(months))?;
     let rejection = 1.0 - live;
@@ -5343,44 +6237,66 @@ fn truncated_cycle(
         // the flight.
         // The terminal flight's own errors: a receding change inside it
         // stops the fills (the mass of such changes, its lots left out), a
-        // Keep read past the last node holds that node's value (the uncut
+        // Keep read past the last node holds that node's value (the whole
         // law, the limit, bounds what is left out), and a read between
-        // nodes errs by at most the span of the two nodes' brackets.
+        // nodes errs by at most the lots' bound over all times.
         let (mut terminal_mass, mut terminal_seconds) = (0.0_f64, 0.0_f64);
+        let (answered_steps, past_steps);
         {
             let mut extra = vec![[0.0_f64; 4]; count + 1];
+            // The Keep tables at v + s mixed over the answer steps s: every
+            // table is linear in its nodes' values, so the mixture is one
+            // read with the steps' weights gathered on the nodes (a step
+            // past the last node reads that node).
+            node_weights.fill(0.0);
+            let (mut answered, mut past) = (0.0_f64, 0.0_f64);
             for &(step, mass) in &answers {
-                let t = v + step;
-                let later = keep_at(t);
-                for j in 1..=count {
-                    extra[j][0] += mass * (later[j].fill - at[j].fill);
-                    extra[j][1] += mass * (later[j].mark - at[j].mark);
-                    extra[j][2] += mass * (later[j].rest_seconds - at[j].rest_seconds);
-                    extra[j][3] += mass * (later[j].abs_mark - at[j].abs_mark).max(0.0);
-                }
-                terminal_mass += mass * (later[count].recede - at[count].recede).max(0.0) * count as f64;
-                if t >= solved.calendar[months] {
-                    for j in 1..=count {
-                        terminal_mass += mass * (whole[j].fill - keep[months][j].fill).max(0.0);
-                        terminal_seconds += mass * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
+                answered += mass;
+                match calendar.reader(v + step) {
+                    Some((segment, basis)) => for (j, &weight) in basis.iter().enumerate() {
+                        if segment * calendar.grid.order + j > 0 {
+                            node_weights[segment * calendar.grid.order + j - 1] += mass * weight;
+                        }
+                    },
+                    None => {
+                        past += mass;
+                        node_weights[months - 1] += mass;
                     }
-                    terminal_mass += mass * summed(months, |lot| lot.fill);
-                    terminal_seconds += mass * summed(months, |lot| lot.rest_seconds);
-                } else {
-                    let cell = solved.calendar.partition_point(|&node| node <= t).saturating_sub(1).min(months - 1);
-                    let [fill, seconds] = interpolation[cell];
-                    terminal_mass += mass * fill;
-                    terminal_seconds += mass * seconds;
                 }
             }
-            terminal_mass += never * ((whole[count].recede - at[count].recede).max(0.0) * count as f64
-                + count as f64 * tails + summed(g, |lot| lot.fill));
-            terminal_seconds += never * (count as f64 * tails * whole_rest + summed(g, |lot| lot.rest_seconds));
+            for j in 1..=count {
+                let later = CalendarLot::of(&calendar.mixed(&node_weights, queue + j as i64)?);
+                extra[j][0] += later.fill - answered * at[j].fill;
+                extra[j][1] += later.mark - answered * at[j].mark;
+                extra[j][2] += later.rest_seconds - answered * at[j].rest_seconds;
+                // |C|⁺ and E^R do not decrease in time, so a step's
+                // difference of two reads is negative by at most their
+                // errors: the mixture's positive part and those errors
+                // bound the steps' positive parts.
+                extra[j][3] += (later.abs_mark - answered * at[j].abs_mark).max(0.0) + 2.0 * answered * read_errors[j].abs_mark;
+                if j == count {
+                    terminal_mass += ((later.recede - answered * at[j].recede).max(0.0) + 2.0 * answered * read_errors[j].recede) * count as f64;
+                }
+                terminal_mass += past * (whole[j].fill - keep[months][j].fill).max(0.0);
+                terminal_seconds += past * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
+            }
+            terminal_mass += past * (summed(months, |lot| lot.fill) + whole_error(|lot| lot.fill)) + (answered - past) * interpolation[0];
+            // The flight's entries also read the node itself: the resting
+            // order they start from, and the fills by v taken off the later
+            // ones.
+            terminal_mass += summed(g, |lot| lot.fill + lot.improve + lot.recede) + answered * summed(g, |lot| lot.fill);
+            terminal_seconds += past * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds))
+                + (answered - past) * interpolation[1];
+            (answered_steps, past_steps) = (answered, past);
+            terminal_mass += never * (((whole[count].recede - at[count].recede).max(0.0) + whole_errors[count].recede) * count as f64
+                + count as f64 * tails + summed(g, |lot| lot.fill) + whole_error(|lot| lot.fill));
+            terminal_seconds += never * (count as f64 * tails * whole_rest + summed(g, |lot| lot.rest_seconds)
+                + whole_error(|lot| lot.rest_seconds));
             for j in 1..=count {
                 extra[j][0] += never * (whole[j].fill - at[j].fill).max(0.0);
                 extra[j][1] += never * (whole[j].mark - at[j].mark);
                 extra[j][2] += never * (whole[j].rest_seconds - at[j].rest_seconds).max(0.0);
-                extra[j][3] += never * (whole_abs[j] - at[j].abs_mark).max(0.0);
+                extra[j][3] += never * (whole[j].abs_mark - at[j].abs_mark).max(0.0);
             }
             let open = resting(&at[count], count);
             let filled_after = |j: usize| -> f64 {
@@ -5401,18 +6317,25 @@ fn truncated_cycle(
         }
         // Changes by cell, each followed by its Cancel flight: booked at the
         // cell's right end v_h (the published law), and again at its left
-        // end v_{h−1} to bracket that booking (`TruncationError`).
+        // end v_{h−1} to bracket that booking (`TruncationError`). A flight
+        // of more than θ_s seconds (`settled_at`) is the one at θ_s but for
+        // the never-answered share's holding, which is linear in its time:
+        // the cells booked that long before v are booked together, by
+        // their masses' sum at the flight of θ_s and their first moment in
+        // the time past θ_s (`slope`), the others each at its own flight.
         let mut early = cut.clone();
         for (target, left) in [(&mut cut, false), (&mut early, true)] {
-        for h in 1..=g {
-            let (now, before) = (&keep[h], &keep[h - 1]);
-            let flown = flight_at(v - solved.calendar[if left { h - 1 } else { h }], work)?;
-            for j in 0..count {
-                let step = |lot: fn(&CalendarLot) -> f64| (lot(&now[j + 1]) - lot(&now[j])) - (lot(&before[j + 1]) - lot(&before[j]));
-                let improved = live * step(|lot| lot.improve);
-                let receded = live * step(|lot| lot.recede);
-                let receded_mark = live * step(|lot| lot.recede_mark);
-                let receded_abs = live * step(|lot| lot.abs_recede_mark);
+            let theta = |h: usize| v - solved.calendar[if left { h - 1 } else { h }];
+            // (improved, receded, receded price change, its absolute value)
+            // of lot j + 1's change with j filled, in cell h.
+            let step = |h: usize, j: usize| -> [f64; 4] {
+                let (now, before) = (&keep[h], &keep[h - 1]);
+                let of = |lot: fn(&CalendarLot) -> f64| live * ((lot(&now[j + 1]) - lot(&now[j])) - (lot(&before[j + 1]) - lot(&before[j])));
+                [of(|lot| lot.improve), of(|lot| lot.recede), of(|lot| lot.recede_mark), of(|lot| lot.abs_recede_mark)]
+            };
+            // The masses `[improved, receded, receded_mark, receded_abs]`
+            // of changes with j filled, each followed by the flight `flown`.
+            let book = |target: &mut CycleTruncation, j: usize, [improved, receded, receded_mark, receded_abs]: [f64; 4], flown: &Flight| {
                 let unfilled_margin: f64 = margins[j + 1..].iter().sum();
                 if improved != 0.0 {
                     target.ended[j] += improved * (1.0 - flown.alive);
@@ -5424,7 +6347,7 @@ fn truncated_cycle(
                     target.terminal_holding[j] += improved * flown.remaining[0];
                     target.terminal_capital_seconds += improved * unfilled_margin * flown.remaining[0];
                 }
-                if receded != 0.0 {
+                if receded != 0.0 || receded_mark != 0.0 || receded_abs != 0.0 {
                     let remaining = count - j;
                     let k_at = |i: usize, table: &[f64]| if i > remaining { 0.0 } else { table[i] };
                     for i in 0..=remaining {
@@ -5471,8 +6394,41 @@ fn truncated_cycle(
                         target.capital_seconds += receded * margins[j + i] * (flown.occupied[0] - flown.occupied[i]);
                     }
                 }
+            };
+            // The cells booked more than θ_s before v: the first ones.
+            let together = (1..=g).take_while(|&h| theta(h) > settled_at).count();
+            if together > 0 {
+                let flown = flight_at(settled_at, work)?;
+                for j in 0..count {
+                    let (mut masses, mut past) = ([0.0_f64; 4], [0.0_f64; 2]);
+                    for h in 1..=together {
+                        let cell = step(h, j);
+                        for (mass, add) in masses.iter_mut().zip(cell) {
+                            *mass += add;
+                        }
+                        past[0] += cell[0] * (theta(h) - settled_at);
+                        past[1] += cell[1] * (theta(h) - settled_at);
+                    }
+                    book(target, j, masses, &flown);
+                    // The holding past θ_s, of the changes' first moments.
+                    let unfilled_margin: f64 = margins[j + 1..].iter().sum();
+                    target.holding[j] += past[0] * slope[0];
+                    target.capital_seconds += past[0] * unfilled_margin * slope[0];
+                    let remaining = count - j;
+                    for i in 0..remaining {
+                        target.holding[j + i] += past[1] * (slope[i] - slope[i + 1]);
+                    }
+                    for i in 1..=remaining {
+                        target.capital_seconds += past[1] * margins[j + i] * (slope[0] - slope[i]);
+                    }
+                }
             }
-        }
+            for h in together + 1..=g {
+                let flown = flight_at(theta(h), work)?;
+                for j in 0..count {
+                    book(target, j, step(h, j), &flown);
+                }
+            }
         }
         cut.filled_lots = cut.running.iter().chain(&cut.ended).enumerate().map(|(index, mass)| (index % (count + 1)) as f64 * mass).sum();
         cut.terminal_filled_lots = cut.terminal.iter().enumerate().map(|(k, mass)| k as f64 * mass).sum();
@@ -5587,6 +6543,22 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
+        // The same sums of the tables' errors in (2) and (4), with the
+        // estimates and with their proved parts.
+        let of_reads = |nodes: &[Vec<CalendarLot>], reads: &[CalendarLot], limits: &[CalendarLot]| -> f64 {
+            let summed = |node: usize, field: fn(&CalendarLot) -> f64| nodes[node].iter().map(field).sum::<f64>();
+            let cells = |field: fn(&CalendarLot) -> f64| (summed(settled, field)
+                + (settled + 1..=g).map(|h| summed(h, field) + summed(h - 1, field)).sum::<f64>()) * 2.0 * live;
+            let fills = |lots: &[CalendarLot]| lots.iter().map(|lot| lot.fill).sum::<f64>();
+            let table_reads = 2.0 * (live * (2.0 * summed(g, |lot| lot.fill + lot.improve + lot.recede) + nodes[g].last().map_or(0.0, |lot| lot.fill))
+                + cells(|lot| lot.improve) + cells(|lot| lot.recede));
+            let terminal = summed(g, |lot| lot.fill + lot.improve + lot.recede) + answered_steps * summed(g, |lot| lot.fill)
+                + 2.0 * answered_steps * reads[count].recede * count as f64
+                + past_steps * (summed(months, |lot| lot.fill) + fills(limits)) + (answered_steps - past_steps) * fills(reads)
+                + never * (limits[count].recede * count as f64 + summed(g, |lot| lot.fill) + fills(limits));
+            table_reads + 2.0 * live * terminal
+        };
+        error.empirical_mass = ((of_reads(&errors, &read_errors, &whole_errors) - of_reads(&proved_nodes, &proved_reads, &proved_whole)) / 2.0).max(0.0);
         error.money = 2.0 * state_money * error.mass + mark_money;
         error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v, live)?.0;
         // (7) And no sum exceeds what the quantities themselves allow: the
@@ -6161,6 +7133,12 @@ impl PointHazards {
         (-self.compensator(time)).exp()
     }
 
+    /// λ_i(u) of aggregate channel `channel` at `time` from the cut.
+    fn rate(&self, channel: usize, time: f64) -> f64 {
+        self.baseline[channel] + self.coefficients[channel].iter().zip(&self.beta)
+            .map(|(&coefficient, &beta)| coefficient * (-beta * time).exp()).sum::<f64>()
+    }
+
     /// The basis integrals ∫ φ_m S and ∫ u φ_m S over [a, b] with φ_0 = 1,
     /// φ_k = e^{−β_k u}, combined into each source's mass and moment.
     fn integrals(&self, a: f64, b: f64, work: &mut dyn SolverWork) -> Result<PointIntegrals> {
@@ -6373,11 +7351,11 @@ mod cycle_row_tests {
         };
         let mut work = usize::MAX / 4;
         let solved = queue_continuation(
-            &rows, 0.3, &[], &[], &[], &[], [&[], &[]], &pmfs, &impacts, &abs, &removal, None, &mut work,
+            &rows, 0.3, false, &pmfs, &impacts, &abs, &removal, None, &mut work,
         ).unwrap();
         let mut checked = 0;
         for side in &solved.sides {
-            let nodes = (side.calendar_base - super::WINDOWS) / super::WINDOW_TABLES;
+            let nodes = side.window_nodes;
             assert!(nodes > 0 && !side.reads.is_empty());
             for (measure, reads) in &side.reads {
                 let tables = side.tables(*measure).unwrap();
@@ -6426,7 +7404,7 @@ mod cycle_row_tests {
         };
         let mut work = usize::MAX / 4;
         let solved = queue_continuation(
-            &rows, 0.0, &[], &[], &[], &[], [&[], &[]], &pmfs, &impacts, &abs, &removal, None, &mut work,
+            &rows, 0.0, false, &pmfs, &impacts, &abs, &removal, None, &mut work,
         ).unwrap();
         let (queue, lots) = (5_i64, 3_usize);
         let flown: Vec<(f64, f64)> = (1..=lots).map(|j| (0.4 - 0.05 * j as f64, 0.03 * j as f64)).collect();
@@ -6539,5 +7517,279 @@ mod cycle_row_tests {
                 assert!(total(&masses, placed, seconds) >= least - 1e-12, "{per_second}: {masses:?} {placed} {seconds} below {least}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod calendar_collocation_tests {
+    use super::{
+        CAL_FILL, CAL_IMPROVE, CAL_KINDS, CAL_RECEDE, CAL_REST, CalendarGrid, CalendarPiece, CalendarTables,
+        QueueContinuationRemoval, QueueEventRow, ServicePmf, StepTimeLaw, calendar_collocation,
+    };
+
+    fn row(probability: f64, elapsed: f64, change: f64, carried: f64, trade: Option<(i8, usize)>, touch_changed: bool,
+        shift: Option<(i8, bool)>) -> QueueEventRow {
+        QueueEventRow {
+            probability, elapsed_seconds: elapsed, support_upper_seconds: f64::INFINITY, price_change_ticks: change,
+            carried_ticks: carried, trade, touch_changed, shift,
+        }
+    }
+
+    /// P(Γ(k, 1) ≤ y) for integer k ≥ 1: 1 − e^{−y} Σ_{i<k} yⁱ/i!.
+    fn gamma_cdf(k: usize, y: f64) -> f64 {
+        let (mut term, mut sum) = (1.0_f64, 0.0_f64);
+        for i in 0..k {
+            sum += term;
+            term *= y / (i + 1) as f64;
+        }
+        (1.0 - (-y).exp() * sum).max(0.0)
+    }
+
+    /// A Poisson step law of total rate `rate`: every row's density is its
+    /// probability times rate·e^{−rate·t}.
+    fn poisson<R>(rows: &[QueueEventRow], rate: f64, run: impl FnOnce(&StepTimeLaw<'_>) -> R) -> R {
+        let survival = |t: f64| (-rate * t).exp();
+        let density = |t: f64, out: &mut Vec<CalendarPiece>| -> crate::Result<()> {
+            for (index, row) in rows.iter().enumerate() {
+                out.push(CalendarPiece {
+                    row: index, mass: row.probability * rate * (-rate * t).exp(), seconds: t,
+                    change_ticks: row.price_change_ticks, carried_ticks: row.carried_ticks,
+                });
+            }
+            Ok(())
+        };
+        run(&StepTimeLaw {
+            scale: 1.0 / rate, horizon: f64::INFINITY, rate_bound: rate, change_bound: 2.0,
+            survival: &survival, density: &density, atoms: Vec::new(),
+        })
+    }
+
+    /// Without removal and with one lot per serving trade the truncated
+    /// law is in closed form: with λ the serving rate and μ = λ + the
+    /// own-side changes' rate, the lot at x fills by v with
+    /// (λ/μ)ˣ P(Γ(x, μ) ≤ v), ends by v on an improving change with
+    /// Σ_{k<x} (λ_I/μ)(λ/μ)ᵏ P(Γ(k + 1, μ) ≤ v), and rests
+    /// Σ_{k<x} λᵏ/μ^{k+1} P(Γ(k + 1, μ) ≤ v) seconds. The collocation's
+    /// error bound holds against it and falls spectrally with the order.
+    #[test]
+    fn collocation_meets_the_closed_form_within_its_bound() {
+        let rate = 4.0;
+        let (serve, leave, improve, recede) = (0.35, 0.40, 0.10, 0.15);
+        let rows = [
+            row(serve, 1.0 / rate, 0.0, 0.2, Some((-1, 0)), false, None),
+            row(leave, 1.0 / rate, 0.25, 0.25, Some((1, 1)), false, None),
+            row(improve, 1.0 / rate, 0.5, 0.5, None, true, Some((1, true))),
+            row(recede, 1.0 / rate, -1.0, -1.0, None, true, Some((1, false))),
+        ];
+        let pmfs = vec![
+            ServicePmf { zero: 0.0, bins: vec![(1, 1, 1.0)], tail: None },
+            ServicePmf { zero: 0.0, bins: vec![(1, 1, 1.0)], tail: None },
+        ];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|_| 0.5)).collect();
+        let removal = QueueContinuationRemoval { per_lot_rates: [0.0, 0.0], ahead_odds: 1.0, level_lots: [8, 8], own_lots: 3, position_limits: [12, 12] };
+        let (lambda, mu) = (serve * rate, (serve + improve + recede) * rate);
+        let last = 30.0;
+        let mut bounds = Vec::new();
+        for order in [8_usize, 16, 32] {
+            let mut work = usize::MAX / 4;
+            let tables = poisson(&rows, rate, |time| {
+                let grid = CalendarGrid::new(time.scale, vec![0.0, last], order, 0).unwrap();
+                calendar_collocation(1, &rows, time, &grid, &pmfs, &impacts, &impacts, &removal, 12, None, &mut work).unwrap()
+            });
+            assert_eq!(tables.positions, 12);
+            let (mut worst, mut bound) = (0.0_f64, 0.0_f64);
+            for x in 1..=12_i64 {
+                let (error, limit_error) = tables.error(x).unwrap();
+                let whole = tables.limit(x).unwrap();
+                let ratio = (lambda / mu).powi(x as i32);
+                assert!((whole[CAL_FILL] - ratio).abs() <= limit_error[CAL_FILL] + 1e-13, "limit x {x}: {} against {ratio}", whole[CAL_FILL]);
+                // The whole law as a lot: W, and F = E[time of the fill;
+                // filled] = (x/μ)(λ/μ)ˣ; without removal the rows' mean
+                // times change no probability.
+                let (lot, lot_error) = tables.whole(x).unwrap();
+                assert_eq!(lot.fill.to_bits(), whole[CAL_FILL].to_bits());
+                let fill_seconds = x as f64 / mu * ratio;
+                assert!((lot.fill_seconds - fill_seconds).abs() <= lot_error.fill_seconds + 1e-12,
+                    "F x {x}: {} against {fill_seconds}, bound {:e}", lot.fill_seconds, lot_error.fill_seconds);
+                assert_eq!(tables.row_mean_bound(x).unwrap(), 0.0);
+                for step in 1..=400 {
+                    let v = last * (f64::from(step) / 400.0).powi(3);
+                    let value = tables.at(v, x).unwrap();
+                    let fill = ratio * gamma_cdf(x as usize, mu * v);
+                    let (mut ended, mut rest) = (0.0, 0.0);
+                    for k in 0..x as usize {
+                        let reached = (lambda / mu).powi(k as i32) * gamma_cdf(k + 1, mu * v);
+                        ended += improve * rate / mu * reached;
+                        rest += reached / mu;
+                    }
+                    for (kind, truth) in [(CAL_FILL, fill), (CAL_IMPROVE, ended), (CAL_RECEDE, ended * recede / improve), (CAL_REST, rest)] {
+                        let off = (value[kind] - truth).abs();
+                        assert!(off <= error[kind] + 1e-13, "order {order} x {x} v {v} kind {kind}: off {off:e}, bound {:e}", error[kind]);
+                        if kind != CAL_REST {
+                            worst = worst.max(off);
+                        }
+                    }
+                }
+                bound = bound.max(error[CAL_FILL]).max(error[CAL_IMPROVE]).max(error[CAL_RECEDE]);
+            }
+            eprintln!("order {order}: true error {worst:.2e}, bound {bound:.2e}, {} without a bound", tables.unresolved);
+            if order == 32 {
+                // Every kind's remainder was taken from decaying coefficients
+                // and covered the interpolant of four times the degree.
+                assert_eq!(tables.unresolved, 0);
+            }
+            bounds.push((worst, bound));
+        }
+        // Spectral: each doubling of the order gains orders of magnitude.
+        assert!(bounds[1].1 < bounds[0].1 / 10.0 && bounds[2].1 < bounds[1].1 / 10.0, "{bounds:?}");
+        assert!(bounds[2].1 < 1e-5, "{bounds:?}");
+    }
+
+    /// With removal, two serving measures, trades that move the touch and
+    /// price marks, where no closed form is at hand: the tables of a lower
+    /// order differ from those of twice the order by no more than the two
+    /// bounds together, at every position, kind and time; the whole Keep law
+    /// (the limit) bounds each end's probability at the last time; and the
+    /// lot rests, fills or ends: the three ends and the resting share are
+    /// one law.
+    #[test]
+    fn collocation_orders_agree_within_their_bounds_under_removal() {
+        let rate = 5.0;
+        let rows = [
+            row(0.08, 1.0 / rate, -1.0, 0.0, None, true, Some((1, false))),
+            row(0.07, 1.0 / rate, 1.0, 0.0, None, true, Some((-1, true))),
+            row(0.06, 1.0 / rate, 0.5, 0.0, None, true, Some((1, true))),
+            row(0.05, 1.0 / rate, -0.5, 0.0, None, true, Some((-1, false))),
+            row(0.12, 1.0 / rate, 0.0, 0.4, Some((-1, 0)), true, Some((1, false))),
+            row(0.10, 1.0 / rate, 0.0, -0.3, Some((1, 1)), true, Some((-1, true))),
+            row(0.20, 1.0 / rate, 0.0, 0.2, Some((-1, 1)), false, None),
+            row(0.17, 1.0 / rate, 0.0, -0.1, Some((1, 0)), false, None),
+            row(0.15, 1.0 / rate, 0.25, 0.25, None, false, None),
+        ];
+        let pmfs = vec![
+            ServicePmf { zero: 0.2, bins: vec![(1, 2, 0.15), (3, 5, 0.1)], tail: Some((6, 0.1, 0.5)) },
+            // Of mass one: 0.1 + 0.3 + 3·0.1 + 0.12/(1 − 0.6).
+            ServicePmf { zero: 0.1, bins: vec![(1, 1, 0.3), (2, 4, 0.1)], tail: Some((5, 0.12, 0.6)) },
+        ];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { -1.5 })).collect();
+        let abs: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { 1.5 })).collect();
+        let removal = QueueContinuationRemoval {
+            per_lot_rates: [0.3, 0.4], ahead_odds: 1.5, level_lots: [8, 10], own_lots: 3, position_limits: [30, 30],
+        };
+        let last = 12.0;
+        let solve = |order: usize| -> Vec<CalendarTables> {
+            let mut work = usize::MAX / 4;
+            poisson(&rows, rate, |time| {
+                let grid = CalendarGrid::new(time.scale, vec![0.0, last], order, 0).unwrap();
+                [-1_i8, 1].map(|side| calendar_collocation(side, &rows, time, &grid, &pmfs, &impacts, &abs, &removal, 30, None, &mut work).unwrap())
+            }).into()
+        };
+        let (coarse, fine) = (solve(12), solve(24));
+        let mut bound = 0.0_f64;
+        for (low, high) in coarse.iter().zip(&fine) {
+            assert_eq!((low.positions, high.positions), (30, 30));
+            for x in 1..=30_i64 {
+                let ((low_error, _), (high_error, limit_error)) = (low.error(x).unwrap(), high.error(x).unwrap());
+                for step in 1..=200 {
+                    let v = last * (f64::from(step) / 200.0).powi(3);
+                    let (a, b) = (low.at(v, x).unwrap(), high.at(v, x).unwrap());
+                    for kind in 0..CAL_KINDS {
+                        assert!((a[kind] - b[kind]).abs() <= low_error[kind] + high_error[kind] + 1e-12,
+                            "x {x} v {v} kind {kind}: {} against {}, bounds {:e} and {:e}", a[kind], b[kind], low_error[kind], high_error[kind]);
+                    }
+                }
+                let (end, whole) = (high.at(last, x).unwrap(), high.limit(x).unwrap());
+                let mut resting = 1.0;
+                for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
+                    assert!(end[kind] <= whole[kind] + high_error[kind] + limit_error[kind] + 1e-12, "x {x} kind {kind}: {} past its limit {}", end[kind], whole[kind]);
+                    resting -= whole[kind];
+                    bound = bound.max(high_error[kind]);
+                }
+                // The whole law leaves no lot resting.
+                assert!(resting.abs() <= 3.0 * limit_error[CAL_FILL].max(limit_error[CAL_IMPROVE]).max(limit_error[CAL_RECEDE]) + 1e-10, "x {x}: {resting:e} rests for good");
+            }
+        }
+        assert!(bound < 1e-3, "bound {bound:e}");
+    }
+
+    /// An atom of the time law: events at a constant rate until the review
+    /// horizon H, and a step on which nothing happens by H with mass
+    /// e^{−rate·H}, after which the next step starts afresh. The process is
+    /// the same Poisson process, so the truncated law is the closed form of
+    /// the law without an atom, while the tables are solved on segments
+    /// that end at the multiples of H (where each table's slope may jump).
+    #[test]
+    fn collocation_carries_the_horizon_atom_across_its_segments() {
+        let (rate, horizon) = (4.0, 0.6);
+        let nothing = f64::exp(-rate * horizon);
+        let (serve, leave, improve, recede) = (0.35, 0.40, 0.10, 0.15);
+        let rows = [
+            row(serve * (1.0 - nothing), 1.0 / rate, 0.0, 0.0, Some((-1, 0)), false, None),
+            row(leave * (1.0 - nothing), 1.0 / rate, 0.0, 0.0, Some((1, 1)), false, None),
+            row(improve * (1.0 - nothing), 1.0 / rate, 0.5, 0.5, None, true, Some((1, true))),
+            row(recede * (1.0 - nothing), 1.0 / rate, -1.0, -1.0, None, true, Some((1, false))),
+            row(nothing, horizon, 0.0, 0.0, None, false, None),
+        ];
+        let shares = [serve, leave, improve, recede];
+        let pmfs = vec![
+            ServicePmf { zero: 0.0, bins: vec![(1, 1, 1.0)], tail: None },
+            ServicePmf { zero: 0.0, bins: vec![(1, 1, 1.0)], tail: None },
+        ];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|_| 0.5)).collect();
+        let removal = QueueContinuationRemoval { per_lot_rates: [0.0, 0.0], ahead_odds: 1.0, level_lots: [8, 8], own_lots: 3, position_limits: [8, 8] };
+        let survival = |t: f64| (-rate * t).exp();
+        let density = |t: f64, out: &mut Vec<CalendarPiece>| -> crate::Result<()> {
+            for (index, share) in shares.iter().enumerate() {
+                out.push(CalendarPiece {
+                    row: index, mass: share * rate * (-rate * t).exp(), seconds: t,
+                    change_ticks: rows[index].price_change_ticks, carried_ticks: rows[index].carried_ticks,
+                });
+            }
+            Ok(())
+        };
+        let time = StepTimeLaw {
+            scale: 1.0 / rate, horizon, rate_bound: rate, change_bound: 2.0, survival: &survival, density: &density,
+            atoms: vec![CalendarPiece { row: 4, mass: nothing, seconds: horizon, change_ticks: 0.0, carried_ticks: 0.0 }],
+        };
+        // Segments at H … 5H (the atom's weight to the fifth is below
+        // 1e-5), then to 10 H; six positions, whose fills come within it.
+        let last = 6.0;
+        let breaks: Vec<f64> = (0..=5).map(|k| f64::from(k) * horizon).chain(std::iter::once(last)).collect();
+        let grid = CalendarGrid::new(time.scale, breaks, 32, 0).unwrap();
+        let mut work = usize::MAX / 4;
+        let tables = calendar_collocation(1, &rows, &time, &grid, &pmfs, &impacts, &impacts, &removal, 6, None, &mut work).unwrap();
+        assert_eq!((tables.positions, tables.seconds().len()), (6, 192));
+        let (lambda, mu) = (serve * rate, (serve + improve + recede) * rate);
+        let (mut bound, mut worst) = (0.0_f64, 0.0_f64);
+        let mut report = String::new();
+        for x in 1..=6_i64 {
+            let (error, limit_error) = tables.error(x).unwrap();
+            let ratio = (lambda / mu).powi(x as i32);
+            assert!((tables.limit(x).unwrap()[CAL_FILL] - ratio).abs() <= limit_error[CAL_FILL] + 1e-12, "limit x {x}");
+            let mut off_here = 0.0_f64;
+            for step in 1..=600 {
+                let v = last * f64::from(step) / 600.0;
+                let value = tables.at(v, x).unwrap();
+                let fill = ratio * gamma_cdf(x as usize, mu * v);
+                let mut rest = 0.0;
+                for k in 0..x as usize {
+                    rest += (lambda / mu).powi(k as i32) * gamma_cdf(k + 1, mu * v) / mu;
+                }
+                for (kind, truth) in [(CAL_FILL, fill), (CAL_REST, rest)] {
+                    let off = (value[kind] - truth).abs();
+                    assert!(off <= error[kind] + 1e-12, "x {x} v {v} kind {kind}: off {off:e}, bound {:e}", error[kind]);
+                    off_here = off_here.max(off);
+                }
+            }
+            report.push_str(&format!(" x {x}: off {off_here:.2e}, bounds {:.2e} {:.2e};", error[CAL_FILL], error[CAL_REST]));
+            worst = worst.max(off_here);
+            bound = bound.max(error[CAL_FILL]);
+        }
+        let parts = format!("unresolved {}, defect {:e}, quadrature {:e}, left out {:e};{report}", tables.unresolved, tables.defect, tables.quadrature, tables.left_out);
+        // The tables themselves are right across the segments, every one
+        // has a bound, and the bound is of the size it has without an atom.
+        assert!(worst < 1e-7, "true error {worst:e}; {parts}");
+        assert_eq!(tables.unresolved, 0, "{parts}");
+        assert!(bound < 1e-5, "bound {bound:e}; {parts}");
     }
 }
