@@ -88,6 +88,9 @@ pub(crate) struct CalendarStart {
     /// increasing, each bound holding at and above its time.
     pub line: Vec<f64>,
     pub below: Vec<(f64, f64)>,
+    /// States that wait for ever (a closed class of one Wait state): the
+    /// line is their value exactly at every time, no transient.
+    pub exact: Vec<bool>,
     /// States whose line lacks their closed class's constant c (one per
     /// class, the deviation of a member at the start): the transient bound
     /// holds for differences at one time only, so below the start such a
@@ -106,7 +109,7 @@ impl CalendarStart {
             return None;
         }
         let at = self.below.partition_point(|&(time, _)| time <= when).checked_sub(1)?;
-        let error = if self.lacking[to] { self.hull } else { self.below[at].1 };
+        let error = if self.exact[to] { 0.0 } else if self.lacking[to] { self.hull } else { self.below[at].1 };
         Some((gain[to] * when + self.line[to], error))
     }
 }
@@ -458,7 +461,8 @@ pub(crate) fn calendar_values(
     boundaries.dedup();
     let origin = inputs.start.as_ref().map_or(0.0, |start| start.time);
     if inputs.start.as_ref().is_some_and(|start| !(0.0 < start.time && start.time <= low)
-        || start.values.len() != count || start.errors.len() != count)
+        || start.values.len() != count || start.errors.len() != count || start.exact.len() != count
+        || start.line.len() != count || start.lacking.len() != count)
     {
         return Err("invalid calendar start".into());
     }
@@ -1027,6 +1031,33 @@ mod tests {
         // m₁ + m₂ = 2, each within ½·[1, 3]: m₁ ∈ [½, 3/2].
         let (least, largest) = moment_range(&[(1.0, 0.5), (3.0, 0.5)], 1.0, 3.0, (2.0, 2.0));
         assert_eq!((least, largest), (1.5 * 1.0 + 0.5 * 3.0, 0.5 * 1.0 + 1.5 * 3.0));
+    }
+
+    /// #407 P0 A: a state that waits for ever is its line exactly on both
+    /// sides of a settlement, so a recursion started there carries no
+    /// transient to it, while a state whose value there is only bounded
+    /// keeps that bound. Two Wait states from a settlement at 10 s (cash 2
+    /// per long lot, paid in the start values): lots 1 exact, lots 2 within
+    /// 0.5 there.
+    #[test]
+    fn a_state_that_waits_for_ever_starts_exact() {
+        let inputs = CalendarInputs {
+            lots: vec![1, 2], actions: vec![CalendarAction::Wait, CalendarAction::Wait], holding: &[3.0, 5.0],
+            terminal: &[0.0, 0.0], funding: vec![(10.0, 2.0)], request_weight: 0.0, capital_weight: 0.0,
+            gain: &[3.0, 5.0], bias: &[0.0, 0.0], step_seconds: 1.0,
+            start: Some(CalendarStart {
+                time: 10.0, values: vec![32.0, 54.0], errors: vec![0.0, 0.5], line: vec![0.0, 0.0],
+                below: vec![(0.0, 0.5), (10.0, 0.5)], exact: vec![true, false], lacking: vec![false, false], hull: 0.5,
+            }),
+        };
+        let mut work: usize = 1 << 20;
+        let output = calendar_values(&inputs, 20.0, 14.0, 12.0, None, &mut work).unwrap();
+        assert_eq!(output.at_now, [32.0 + 3.0 * 4.0, 54.0 + 5.0 * 4.0]);
+        assert!(output.value_errors.iter().all(|errors| errors[0] == 0.0 && errors[1] == 0.5));
+        assert!(output.errors.iter().all(|segment| segment[0] == 0.0 && segment[1] == 0.5));
+        let start = inputs.start.as_ref().unwrap();
+        assert_eq!(start.read(inputs.gain, 0, 4.0), Some((12.0, 0.0)));
+        assert_eq!(start.read(inputs.gain, 1, 4.0), Some((20.0, 0.5)));
     }
 
     /// #663 ffb88ef6: the calendar times are charged before they are built.

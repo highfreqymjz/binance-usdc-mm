@@ -1273,6 +1273,9 @@ pub(crate) struct FarParts {
     bound: super::transient::TransientBound,
     constants: Vec<Option<f64>>,
     classes: Vec<Option<usize>>,
+    /// States that wait for ever (a closed class of one Wait state): their
+    /// line g t + b + d∞ is their value at every time, with no transient.
+    exact: Vec<bool>,
     /// Near a boundary, where the calendar recursion may start: the
     /// settlement below the read window, each state's value there (the
     /// previous segment's long-run line and the settlement's cash on its
@@ -1290,6 +1293,8 @@ struct FarStart {
     time: f64,
     values: Vec<f64>,
     errors: Vec<f64>,
+    /// States that wait for ever: their line is their value at every time.
+    exact: Vec<bool>,
     unknown: Vec<Option<usize>>,
     /// Below it: the previous segment's line b + d∞ per state (g t added
     /// when read) and its transient bounds (`calendar::CalendarStart`).
@@ -1486,8 +1491,10 @@ impl InventoryPolicy {
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
             // window starts past the transient of the boundary below it.
-            let FarParts { bound, constants, classes, .. } = parts;
+            let FarParts { bound, constants, classes, exact, .. } = parts;
             let error = bound.bound;
+            // Per state: a state that waits for ever is its line exactly.
+            let errors: Vec<f64> = exact.iter().map(|&exact| if exact { 0.0 } else { error }).collect();
             let score = |time: f64| -> Vec<f64> {
                 (0..count).map(|at| solution.gain[at] * time + solution.bias[at] + constants[at].unwrap_or(0.0)).collect()
             };
@@ -1498,8 +1505,8 @@ impl InventoryPolicy {
                 (0..count).filter(|&at| constants[at].is_none() && classes[at].is_none()).count());
             let values = InventoryValues {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
-                nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![vec![error; count]],
-                value_errors: vec![vec![error; count]; 2], settlements: vec![0.0; 2],
+                nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![errors.clone()],
+                value_errors: vec![errors; 2], settlements: vec![0.0; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count],
                 far: Some(FarValues {
                     constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
@@ -1539,7 +1546,7 @@ impl InventoryPolicy {
             // error), not at the operating end.
             start: started.map(|start| super::calendar::CalendarStart {
                 time: start.time, values: start.values.clone(), errors: start.errors.clone(),
-                line: start.line.clone(), below: start.below.clone(),
+                line: start.line.clone(), below: start.below.clone(), exact: start.exact.clone(),
                 lacking: start.unknown.iter().map(Option::is_some).collect(), hull: start.hull,
             }),
         };
@@ -1744,7 +1751,11 @@ impl InventoryPolicy {
                     FarStart {
                         time: to,
                         values: (0..count).map(|at| solution.gain[at] * to + line[at] + cash * self.states[at].lots as f64).collect(),
-                        errors: vec![carried; count],
+                        // A state that waits for ever is its line exactly, on
+                        // both sides of the settlement (`transient`): no
+                        // transient is carried to it.
+                        errors: (0..count).map(|at| if waits_for_ever(at) { 0.0 } else { carried }).collect(),
+                        exact: (0..count).map(waits_for_ever).collect(),
                         unknown: (0..count).map(|at| if constants[at].is_some() { None } else { classes[at] }).collect(),
                         line, below: vec![(from, span), (to, carried)], hull: span,
                     }
@@ -1780,7 +1791,8 @@ impl InventoryPolicy {
             let near = (!(bound.bound <= windows.resolution)).then(|| format!(
                 "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}), above the ranking precision {:.3e}; window {:?}",
                 bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
-            Ok(Ok((FarParts { bound, constants, classes, start }, near)))
+            let exact = (0..count).map(waits_for_ever).collect();
+            Ok(Ok((FarParts { bound, constants, classes, exact, start }, near)))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
