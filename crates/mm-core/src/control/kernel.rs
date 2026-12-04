@@ -2305,7 +2305,7 @@ impl CalendarTables {
 /// Embedded estimates (as `PointIntegrals::omitted` is one):
 /// - the interpolation's remainder g₂ − g (g is analytic on a segment, not
 ///   a polynomial): twice the tail of g's Chebyshev coefficients past the
-///   degree, the tail estimated from g₂'s own upper coefficients by a
+///   degree, the tail estimated from g₂'s own coefficients by a
 ///   geometric decay fitted to them and carried on (in the loop below).
 ///   It is checked at every position against g₄, the interpolant
 ///   of four times the degree: g₄ − g₂ must lie within the remainder
@@ -2985,9 +2985,9 @@ fn calendar_collocation(
         //   the absolute values of its Chebyshev coefficients (a theorem);
         // - g₂ − g, the interpolation's remainder, is at most twice the
         //   sum of g's coefficients past the degree. That tail is estimated
-        //   from g₂'s own coefficients of the upper half (those the nodes
-        //   alone do not resolve): a geometric decay is fitted to them and
-        //   carried on past the degree (below). An estimate, not a theorem;
+        //   from g₂'s own coefficients: a geometric decay is fitted to
+        //   them and carried on past the degree (below). An estimate, not
+        //   a theorem;
         // - the estimate is checked: g at the verification points gives g₄,
         //   the interpolant of four times the degree, and g₄ − g₂ (a
         //   polynomial, bounded by its coefficients' sum) must lie within
@@ -3009,18 +3009,24 @@ fn calendar_collocation(
                     size += series_of[k];
                     polynomial += (0..order).map(|c| transform[k * (finer + 1) + 2 * c + 1] * defects[(segment * order + c) * CAL_KINDS + kind]).sum::<f64>().abs();
                 }
-                // Below the rounding of the sums nothing is resolved.
-                let floor = f64::EPSILON * size * (2 * finer + 1) as f64;
-                // The decay: the least-squares slope of ln e_k over the
-                // upper half, e_k the largest coefficient from k on (the
-                // coefficients themselves are not monotone), where e_k is
-                // above the rounding of the sums; then the least geometric
-                // sequence of that ratio above every coefficient there.
-                // Coefficients already at the rounding have no tail to
-                // estimate: the floor stands for it.
+                // Below the rounding of the sums nothing is resolved: a
+                // value of the right side is a sum over the points and a
+                // segment's nodes of products of the table's size, and a
+                // coefficient sum takes twice the largest of them per
+                // coefficient.
+                let floor = f64::EPSILON * size * (2 * (2 * finer + 1) * points * (order + 1)) as f64;
+                // The decay: the least-squares slope of ln e_k over k, e_k
+                // the largest coefficient from k on (the coefficients
+                // themselves are not monotone), where e_k is above the
+                // rounding of the sums; then the least geometric sequence
+                // of that ratio above every coefficient. The low
+                // coefficients, which do not decay yet, only make the
+                // fitted ratio and the sequence larger. Coefficients
+                // already at the rounding have no tail to estimate: the
+                // floor stands for it.
                 let mut envelope = 0.0_f64;
                 let (mut held, mut sum_k, mut sum_log, mut sum_kk, mut sum_k_log) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-                for k in (order..=finer).rev() {
+                for k in (0..=finer).rev() {
                     envelope = envelope.max(series_of[k]);
                     if envelope > floor {
                         let (at, log) = (k as f64, envelope.ln());
@@ -3034,7 +3040,7 @@ fn calendar_collocation(
                 let remainder = if held < 2.0 { 0.0 } else {
                     let ratio = ((held * sum_k_log - sum_k * sum_log) / (held * sum_kk - sum_k * sum_k)).exp();
                     if ratio < 1.0 {
-                        let above = (order..=finer).map(|k| series_of[k] * ratio.powi(finer as i32 - k as i32)).fold(0.0, f64::max);
+                        let above = (0..=finer).map(|k| series_of[k] * ratio.powi(finer as i32 - k as i32)).fold(0.0, f64::max);
                         2.0 * above * ratio / (1.0 - ratio)
                     } else {
                         f64::INFINITY
