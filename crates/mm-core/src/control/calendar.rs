@@ -2050,7 +2050,7 @@ fn quote_value(
         }
         error += cut.error.money + inputs.request_weight.abs() * cut.error.requests
             + inputs.capital_weight.abs() * cut.error.capital_seconds
-            + holding_bound * cut.error.seconds + value_range * cut.error.mass;
+            + holding_bound * cut.error.seconds + value_range * cut.error.mass_without_reads;
     } else {
         // Before the first node only the Post has happened.
         value -= inputs.request_weight;
@@ -2059,11 +2059,30 @@ fn quote_value(
     // (the start: 0 and 1).
     let minimum = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].holding.iter().sum::<f64>());
     let running = |h: Option<usize>| h.map_or(1.0, |h| cycle.truncated[h].running.iter().sum::<f64>());
-    for h in 0..node.min(last_read + 1) {
+    // Per cell read and successor, the range of its read value over the
+    // cell (`osc`, with the reads' own errors), for the summation by parts
+    // of the published ends' errors below.
+    let cells = node.min(last_read + 1);
+    let mut oscillations: Vec<Vec<f64>> = Vec::with_capacity(cells);
+    for h in 0..cells {
         let lower = if h == 0 { None } else { Some(&cycle.truncated[h - 1]) };
         let cut = &cycle.truncated[h];
         let (cell_start, cell_end) = (if h == 0 { 0.0 } else { nodes[h - 1] }, nodes[h]);
         let masses: Vec<f64> = (0..width).map(|k| (cut.ended[k] - lower.map_or(0.0, |lower| lower.ended[k])).max(0.0)).collect();
+        // The range of each successor's read over the cell, where its ends
+        // there or at a neighbouring node are not exact.
+        let mut osc = vec![0.0_f64; width];
+        for k in 0..width {
+            let uncertain = cut.ended_error[k] > 0.0 || lower.is_some_and(|lower| lower.ended_error[k] > 0.0);
+            if !uncertain {
+                continue;
+            }
+            let to = target(k)?;
+            let reads = cell_reads(history, inputs.gain[to], (time - cell_end).max(0.0), (time - cell_start).max(0.0), time, &|when| read(to, when));
+            work.charge(reads.points)?;
+            osc[k] = reads.slope.abs() * (cell_end - cell_start) + (reads.residual.1 - reads.residual.0) + 2.0 * reads.error;
+        }
+        oscillations.push(osc);
         let total: f64 = masses.iter().sum();
         if total <= 0.0 {
             continue;
@@ -2082,8 +2101,9 @@ fn quote_value(
         // and largest, and the reads' own errors are the rest.
         let ended_by = |h: Option<usize>, v: f64| minimum(h) - v * running(h);
         let moment = ended_by(Some(h), cell_end) - ended_by(h.checked_sub(1), cell_start);
-        let moment_error = cut.error.seconds + cell_end * cut.error.mass
-            + lower.map_or(0.0, |lower| lower.error.seconds + cell_start * lower.error.mass);
+        let mass_error = |node: &CycleTruncation| node.error.mass_without_reads + node.running_error;
+        let moment_error = cut.error.seconds + cell_end * mass_error(cut)
+            + lower.map_or(0.0, |lower| lower.error.seconds + cell_start * mass_error(lower));
         let mut slopes = Vec::with_capacity(width);
         for (k, &mass) in masses.iter().enumerate() {
             if mass <= 0.0 {
@@ -2099,6 +2119,26 @@ fn quote_value(
         let (least, largest) = moment_range(&slopes, cell_start, cell_end, (moment - moment_error, moment + moment_error));
         value -= 0.5 * (least + largest);
         error += 0.5 * (largest - least);
+    }
+    // The published ends' errors, by summation by parts (#407 P0 A,
+    // FINAL_ALGORITHM §3): P(σ ≤ c_h, F = k) is within `ended_error[k]` of
+    // the published cumulative at each node h, so the value Σ_h ΔP_h x_h
+    // moves by the mass misplaced across a node times the range of the
+    // read over the two cells it joins; at the last node read the mass
+    // misplaced between ending at k and still running, at the values'
+    // whole range (the running continuation's value is another outcome,
+    // not a time shift).
+    if let Some(last) = cells.checked_sub(1) {
+        for h in 0..=last {
+            let cut = &cycle.truncated[h];
+            for k in 0..width {
+                let half = cut.ended_error[k];
+                if half <= 0.0 {
+                    continue;
+                }
+                error += half * if h == last { value_range } else { oscillations[h][k] + oscillations[h + 1][k] };
+            }
+        }
     }
     // Ends past the last node read (or the last the queue stage computed):
     // their mass at the largest value range, and the flights of the orders
@@ -2164,7 +2204,7 @@ fn quote_value(
             // inventory may have moved by the lots filled by the first node,
             // or left the cycle with its ended mass and the law's own error.
             let ended = first.ended.iter().sum::<f64>();
-            error += cash.abs() * (first.filled_lots + span * (ended + 2.0 * first.error.mass));
+            error += cash.abs() * (first.filled_lots + span * (ended + 2.0 * (first.error.mass_without_reads + first.running_error)));
         }
         if let Some(h) = held_at
             && let Some(next) = cycle.truncated.get(h + 1)
