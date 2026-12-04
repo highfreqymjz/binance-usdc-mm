@@ -195,9 +195,25 @@ class Tables:
         s1 = stirling1_signed(m)
         return [sum(s1[i][l] * Q[l] for l in range(i + 1)) / (V0 + u) ** i for i in range(m + 1)]
 
-    def residual_derivs(self, x, s, J):
+    def _read_v_derivs_all(self, q, u, m):
+        """`_read_v_derivs` for every row of q at once: per order i = 0..m an array (rows, points)."""
+        u = np.asarray(u, dtype=float)
+        zz, scale = 2 * np.log1p(u / V0) / SMAX - 1, 2.0 / SMAX
+        Q, d = [], q.T.copy()                                           # chebval reads coefficients along axis 0
+        for i in range(m + 1):
+            Q.append(Ch.chebval(zz, d) * scale ** i)
+            d = Ch.chebder(d, axis=0) if d.shape[0] > 1 else np.zeros((1, d.shape[1]))
+        s1 = stirling1_signed(m)
+        return [sum(s1[i][l] * Q[l] for l in range(i + 1)) / (V0 + u) ** i for i in range(m + 1)]
+
+    def _reads_at_zero(self, q, J):
+        """R_K^(i)(0+), i = 0..J, per row K of q: array (rows, J + 1)."""
+        return np.stack([np.asarray(a).reshape(-1) for a in self._read_v_derivs_all(q, np.zeros(1), J)], axis=1)
+
+    def residual_derivs(self, x, s, J, sizes=False):
         """D^(j)(s), j = 0..J-1, D(s) = P_x(s) - H(v(s)), H = S + G, by the formulas of STRICT_REMAINDER.md
-        (3 and, with removal, 5)."""
+        (3 and, with removal, 5). With `sizes`, also per j the sum of the absolute values of everything
+        added up for it and the number of terms: what its rounding is a multiple of."""
         v = V0 * math.expm1(s); wv = V0 * math.exp(s)
         nn, r = self.ahead(x), self.removal
         q = self._reads(x)
@@ -205,14 +221,14 @@ class Tables:
         s2 = stirling2(J)
         fv = [float(a) for a in f_derivs(v, J)]
         # the boundary values R_K^(i)(0+), mixed over K at the step's time v, and that mixture's time derivatives
-        R0 = np.array([[float(a) for a in self._read_v_derivs(q[K], 0.0, J)] for K in range(nn + 1)])
+        R0 = self._reads_at_zero(q, J)
         md = [mixture_derivs(R0[:, i], nn, r, v, J) for i in range(J)]
         td = mixture_derivs([tail(x - K) for K in range(nn + 1)], nn, r, v, J)
         u, w = nodes_for(v); self.count += len(u) * J
         f0 = f_derivs(v - u, 0)[0]
         mix = self.mix(x, v - u)
-        Ru = [self._read_v_derivs(q[K], u, J) for K in range(nn + 1)]
-        H = []
+        Ru = self._read_v_derivs_all(q, u, J)                            # per order l: (K, points)
+        H, H_size = [], []
         for l in range(J):
             if l == 0:
                 S_l = self.direct(x, v)
@@ -220,11 +236,22 @@ class Tables:
                 S_l = PS * sum(math.comb(l - 1, c) * fv[c] * td[l - 1 - c] for c in range(l))
             # G^(l)(v) = sum_{i<l} (f m_i)^(l-1-i)(v) + int_0^v f(v - u) sum_K b_K(v - u) R_K^(l)(u) du
             edge = sum(math.comb(l - 1 - i, c) * fv[c] * md[i][l - 1 - i - c] for i in range(l) for c in range(l - i))
-            inner = sum(mix[:, K] * Ru[K][l] for K in range(nn + 1))
+            inner = np.einsum('pk,kp->p', mix, Ru[l])
             H.append(S_l + edge + float((w * f0 * inner).sum()))
+            if sizes:
+                edges = sum(abs(math.comb(l - 1 - i, c) * fv[c] * md[i][l - 1 - i - c]) for i in range(l) for c in range(l - i))
+                H_size.append(abs(S_l) + edges + float((w * np.abs(f0) * np.einsum('pk,kp->p', mix, np.abs(Ru[l]))).sum()))
         out = [P[0] - H[0]]
         for j in range(1, J):
             out.append(P[j] - sum(s2[j][l] * wv ** l * H[l] for l in range(1, j + 1)))
+        if sizes:
+            d, P_size = self.coef[x].copy(), []
+            for j in range(J):
+                P_size.append(float(np.abs(d).sum()) * (2.0 / SMAX) ** j)   # |T_k| <= 1: the series' own terms
+                d = Ch.chebder(d) if len(d) > 1 else np.zeros(1)
+            size = [P_size[0] + H_size[0]] + [P_size[j] + sum(s2[j][l] * wv ** l * H_size[l] for l in range(1, j + 1)) for j in range(1, J)]
+            terms = len(u) * (nn + 1) * (self.n + 1) + J * J * (self.n + 2)
+            return out, size, terms
         return out
 
     def residual(self, x, s):
@@ -263,14 +290,32 @@ class Tables:
             pieces = int(math.ceil(SMAX / self.PIECE))
             grid = [SMAX * k / pieces for k in range(pieces + 1)]
             sup = np.zeros((pieces, J + 1))
-            for K in range(q.shape[0]):
-                for k in range(pieces):
-                    Qs = [self._poly_sup(q[K], l, grid[k], grid[k + 1]) for l in range(J + 1)]
-                    u_a = V0 * math.expm1(grid[k])
-                    for l in range(1, J + 1):
-                        sup[k][l] = max(sup[k][l], sum(abs(s1[l][i]) * Qs[i] for i in range(l + 1)) / (V0 + u_a) ** l)
+            for k in range(pieces):
+                Qs = [self._poly_sup_all(q, l, grid[k], grid[k + 1]) for l in range(J + 1)]     # each per row K
+                u_a = V0 * math.expm1(grid[k])
+                for l in range(1, J + 1):
+                    sup[k][l] = float((sum(abs(s1[l][i]) * Qs[i] for i in range(l + 1)) / (V0 + u_a) ** l).max())
             self._sups[key] = (grid, sup)
         return self._sups[key]
+
+    def _poly_sup_all(self, q, m, lo, hi):
+        """`_poly_sup` for every row of q at once (the same finite Taylor sums): array (rows,)."""
+        d = q.T.copy()
+        for _ in range(m):
+            d = Ch.chebder(d, axis=0) if d.shape[0] > 1 else np.zeros((1, d.shape[1]))
+        pieces = max(1, int(math.ceil((hi - lo) / 0.25)))
+        scale, worst = 2.0 / SMAX, np.zeros(q.shape[0])
+        for k in range(pieces):
+            a, b = lo + (hi - lo) * k / pieces, lo + (hi - lo) * (k + 1) / pieces
+            mid, h = (a + b) / 2, (b - a) / 2
+            zz, e, total, i = 2 * mid / SMAX - 1, d.copy(), np.zeros(q.shape[0]), 0
+            while True:
+                total += np.abs(Ch.chebval(zz, e)) * scale ** (m + i) * h ** i / math.factorial(i)
+                if e.shape[0] <= 1:
+                    break
+                e = Ch.chebder(e, axis=0); i += 1
+            worst = np.maximum(worst, total)
+        return worst
 
     def top_bound(self, x, s_lo, s_hi, J):
         v_lo, v_hi = V0 * math.expm1(s_lo), V0 * math.expm1(s_hi)
@@ -279,7 +324,7 @@ class Tables:
         q = self._reads(x)
         s2 = stirling2(J)
         fb = f_bound(v_lo, J)                                            # |f^(i)(v)| on the cell
-        R0 = np.array([[float(a) for a in self._read_v_derivs(q[K], 0.0, J)] for K in range(nn + 1)])
+        R0 = self._reads_at_zero(q, J)
         mb = [mixture_bound(R0[:, i], nn, r, v_lo, J) for i in range(J)]
         tb = mixture_bound([tail(x - K) for K in range(nn + 1)], nn, r, v_lo, J)
         grid, sup = self._read_sups(x, J)
@@ -311,20 +356,146 @@ class Tables:
                     out[x - K - k] += PS * PK[k - 1] * m
         return out
 
-    def propagate(self, defects):
-        """E_x <= (D_x + sum_{y<x} pi_xy E_y) / (1 - pi_xx)."""
+    def propagate(self, defects, quadrature=False):
+        """E_x <= (D_x + sum_{y<x} pi_xy E_y) / (1 - pi_xx). With `quadrature`, every pi_xy is raised by
+        what its own quadrature leaves (`mass_strip`: each K's mass by at most that, a position read by at
+        most pl + ps of every K's)."""
         err = np.zeros(X + 1)
+        self.mass_worst = 0.0
         for x in range(1, X + 1):
             pi = self.row_masses(x)
+            if quadrature:
+                left = self.mass_strip(x)
+                self.mass_worst = max(self.mass_worst, left)
+                pi = pi + (PL + PS) * (self.ahead(x) + 1) * left
             err[x] = (defects[x] + float(pi[:x] @ err[:x])) / (1 - pi[x])
         return err
 
-    def certificate(self, x, cells, J):
-        """sup over [0, SMAX] of |D_x|: per cell, sum_{j<J} |D^(j)(mid)| h^j / j! + (top bound) h^J / J!."""
+    # ----- the quadrature's remainder: Gauss on a panel against an integrand analytic on a Bernstein ellipse
+    def _read_strip(self, x, J):
+        """Per derivative order i = 0..J, the absolute Chebyshev coefficients of Q_K^(i) (with the chain factor
+        (2/SMAX)^i), rows K: |Q_K^(i)(s)| <= sum_k coef[K][k] rho_z^k at a complex s whose z = 2s/SMAX - 1 lies
+        on the ellipse of parameter rho_z with foci -1, 1."""
+        key = ('strip', x, J)
+        if key not in self._sups:
+            d, out = self._reads(x).T.copy(), []
+            for i in range(J + 1):
+                out.append(np.abs(d.T) * (2.0 / SMAX) ** i)
+                d = Ch.chebder(d, axis=0) if d.shape[0] > 1 else np.zeros((1, d.shape[1]))
+            self._sups[key] = out
+        return self._sups[key]
+
+    def strip_errors(self, x, v, J):
+        """Upper bounds of |int - Gauss| of the integrals residual_derivs(x, s(v), J) takes by quadrature:
+        E_l for int_0^v f(v - u) sum_K b_K(v - u) R_K^(l)(u) du, l = 0..J-1, with the direct term's
+        ps int f E[Tail] added to E_0 (STRICT_REMAINDER.md 6). Per panel the least over a few ellipses."""
+        nn, r = self.ahead(x), self.removal
+        coef = self._read_strip(x, J)
+        s1 = stirling1_signed(J)
+        edges = panels(v)
+        errors = np.zeros(J)
+        for ua, ub in zip(edges[:-1], edges[1:]):
+            c, h = (ua + ub) / 2, (ub - ua) / 2
+            best = np.full(J, np.inf)
+            for rho in STRIP_RHO:
+                A, B = (rho + 1 / rho) / 2, (rho - 1 / rho) / 2
+                u_lo, u_hi, y = c - h * A, c + h * A, h * B              # the ellipse's box in u; t = v - u
+                w_lo = 1 + u_lo / V0                                    # least real part of 1 + u/v0
+                if w_lo <= 0:
+                    continue
+                gauss = h * 64 / 15 * rho ** (-2 * len(GL_X)) / (1 - rho ** -2)
+                front = f_strip(v - u_hi) * mix_strip(nn, r, v - u_hi, y)
+                # z = 2 ln(1 + u/v0)/SMAX - 1 over the box: the ellipse parameter is largest at a corner
+                re = (math.log(w_lo), 0.5 * math.log((1 + u_hi / V0) ** 2 + (y / V0) ** 2))
+                im = math.atan2(y / V0, w_lo)
+                rho_z = max(ellipse_parameter(complex(2 * a / SMAX - 1, 2 * b / SMAX)) for a in re for b in (0.0, im))
+                powers = rho_z ** np.arange(self.n + 1)
+                Q = [float((coef[i] @ powers[:coef[i].shape[1]]).max()) for i in range(J)]
+                for l in range(J):
+                    read = sum(abs(s1[l][i]) * Q[i] for i in range(l + 1)) / (V0 * w_lo) ** l
+                    extra = PS if l == 0 and nn > 0 else 0.0            # the direct term's Tail <= 1
+                    best[l] = min(best[l], gauss * front * (read + extra))
+            errors += best
+        return errors
+
+    def layout_bound(self, x, v, halvings, degree=22):
+        """What the same certificate gives on the production's panels in the step's time t, [0, v0] doubling
+        to v and each halved `halvings` times, under a rule with positive weights exact to `degree` (the
+        15-point Kronrod rule: 22): |int - rule| <= 2 (b - a) (best approximation of that degree)
+        <= 8 h M rho^-degree / (rho - 1) per panel, for the integral of the node equation at v (l = 0). A
+        panel far out in the time carries next to no mass while the binomial weights grow off the real
+        axis, so there the bound is the plain one, twice the panel's mass times the largest read. Returns
+        (the sum, the panels, how many took the plain bound)."""
+        nn, r = self.ahead(x), self.removal
+        coef = self._read_strip(x, 1)[0]
+        largest = float(coef.sum(axis=1).max())                         # |Q_K| <= sum_k |c_k| on the real axis
+        edges, e = [0.0], V0
+        while e < v:
+            edges.append(e); e *= 2
+        edges.append(v)
+        for _ in range(halvings):
+            edges = sorted(set(edges) | {(a + b) / 2 for a, b in zip(edges[:-1], edges[1:])})
+        total, plain = 0.0, 0
+        for a, b in zip(edges[:-1], edges[1:]):
+            c, h = (a + b) / 2, (b - a) / 2
+            best = 2 * float(cdf(b) - cdf(a)) * (largest + PS)
+            took_plain = True
+            for rho in STRIP_RHO:
+                A, B = (rho + 1 / rho) / 2, (rho - 1 / rho) / 2
+                t_lo, t_hi, y = c - h * A, c + h * A, h * B
+                w_lo = 1 + (v - t_hi) / V0
+                if w_lo <= 0:
+                    continue
+                re = (math.log(w_lo), 0.5 * math.log((1 + (v - t_lo) / V0) ** 2 + (y / V0) ** 2))
+                im = math.atan2(y / V0, w_lo)
+                rho_z = max(ellipse_parameter(complex(2 * p / SMAX - 1, 2 * q / SMAX)) for p in re for q in (0.0, im))
+                read = float((coef @ rho_z ** np.arange(coef.shape[1])).max()) + PS
+                bound = 8 * h * rho ** -degree / (rho - 1) * f_strip(t_lo) * mix_strip(nn, r, t_lo, y) * read
+                if bound < best:
+                    best, took_plain = bound, False
+            total += best
+            plain += took_plain
+        return total, len(edges) - 1, plain
+
+    def mass_strip(self, x):
+        """Upper bound of what row_masses(x) leaves of int_0^inf f(t) b_K(t) dt for any K: the Gauss
+        remainder on its panels, and the mass past V."""
+        nn, r = self.ahead(x), self.removal
+        edges, total = panels(V), 0.0
+        for a, b in zip(edges[:-1], edges[1:]):
+            c, h = (a + b) / 2, (b - a) / 2
+            best = math.inf
+            for rho in STRIP_RHO:
+                A, B = (rho + 1 / rho) / 2, (rho - 1 / rho) / 2
+                gauss = h * 64 / 15 * rho ** (-2 * len(GL_X)) / (1 - rho ** -2)
+                best = min(best, gauss * f_strip(c - h * A) * mix_strip(nn, r, c - h * A, h * B))
+            total += best
+        return total + float(1 - cdf(V))
+
+    def certificate(self, x, cells, J, quadrature=False, rounding=False):
+        """sup over [0, SMAX] of |D_x|: per cell, sum_{j<J} |D^(j)(mid)| h^j / j! + (top bound) h^J / J!.
+        With `quadrature`, each midpoint derivative is widened by what its integrals' Gauss sums leave
+        (`strip_errors`, through the chain rule's S2(j, l) w^l)."""
         worst, parts = 0.0, (0.0, 0.0)
+        s2 = stirling2(J)
+        self.strip_worst, self.rounding_worst = 0.0, 0.0
         for lo, hi in zip(cells[:-1], cells[1:]):
             m, h = (lo + hi) / 2, (hi - lo) / 2
-            d = self.residual_derivs(x, m, J)
+            if rounding:
+                # A sum of N floating-point terms errs by at most gamma_N = N eps / (1 - N eps) times the sum
+                # of their absolute values (the standard model of the arithmetic, each operation within eps;
+                # the elementary functions are taken as correctly rounded to a few ulps and counted as terms).
+                d, size, terms = self.residual_derivs(x, m, J, sizes=True)
+                gamma = terms * EPS / (1 - terms * EPS)
+                d = [abs(d[j]) + gamma * size[j] for j in range(J)]
+                self.rounding_worst = max(self.rounding_worst, sum(gamma * size[j] * h ** j / math.factorial(j) for j in range(J)))
+            else:
+                d = self.residual_derivs(x, m, J)
+            if quadrature:
+                E, wv = self.strip_errors(x, V0 * math.expm1(m), J), V0 * math.exp(m)
+                widen = [E[0]] + [sum(s2[j][l] * wv ** l * E[l] for l in range(1, j + 1)) for j in range(1, J)]
+                d = [abs(d[j]) + widen[j] for j in range(J)]
+                self.strip_worst = max(self.strip_worst, sum(widen[j] * h ** j / math.factorial(j) for j in range(J)))
             taylor = sum(abs(d[j]) * h ** j / math.factorial(j) for j in range(J))
             top = self.top_bound(x, lo, hi, J) * h ** J / math.factorial(J)
             if taylor + top > worst:
@@ -347,6 +518,44 @@ def check_derivatives(tab, J=6):
     return worst
 
 
+EPS = float(np.finfo(float).eps)
+STRIP_RHO = (1.02, 1.05, 1.1, 1.2, 1.35, 1.6, 2.0, 3.0, 5.0)
+
+
+def f_strip(x_lo):
+    """sup of |f(t)| over Re t >= x_lo, any imaginary part: |lambda| <= mu + c e^{-beta x}, and
+    Re Lambda = mu x + (c/beta)(1 - e^{-beta x} cos(beta y)) >= mu x + (c/beta)(1 - e^{-beta x}), increasing in x."""
+    e = CE * math.exp(-BETA * x_lo)
+    return (MU + e) * math.exp(-(MU * x_lo + (CE - e) / BETA))
+
+
+def mix_strip(n, r, x_lo, y):
+    """sup over Re t >= x_lo, |Im t| <= y of sum_K |b_K(t)| = (|1 - e^{-rt}| + |e^{-rt}|)^n: with e = e^{-r x},
+    sqrt(1 - 2 e cos(r y) + e^2) + e increases in e and falls in cos, so it is largest at x_lo and y."""
+    if n == 0 or r == 0.0:
+        return 1.0
+    e, c = math.exp(-r * x_lo), math.cos(min(r * y, math.pi))
+    return (math.sqrt(max(1 - 2 * e * c + e * e, 0.0)) + e) ** n
+
+
+def ellipse_parameter(z):
+    """rho of the ellipse with foci -1, 1 through z: a + sqrt(a^2 - 1), a = (|z - 1| + |z + 1|)/2 (convex in z)."""
+    a = (abs(z - 1) + abs(z + 1)) / 2
+    return a + math.sqrt(max(a * a - 1, 0.0))
+
+
+LOG_FACTORIAL = np.concatenate([[0.0], np.cumsum(np.log(np.arange(1, 4097)))])
+
+
+def binomial_weights(trials, q):
+    """P(Binomial(trials, 1 - q) = k), k = 0..trials."""
+    k = np.arange(trials + 1)
+    if q >= 1.0:
+        return (k == 0).astype(float)
+    logs = LOG_FACTORIAL[trials] - LOG_FACTORIAL[k] - LOG_FACTORIAL[trials - k] + k * math.log1p(-q) + (trials - k) * math.log(q)
+    return np.exp(logs)
+
+
 def mixture_derivs(g, n, r, t, B):
     """d^b/dt^b E[g(K_t)], K_t ~ Binomial(n, 1 - e^{-rt}), b = 0..B, by STRICT_REMAINDER.md 5:
     (-r)^b sum_l S2(b,l) (-1)^l q^l n^(l) E_{n-l}[Delta^l g]."""
@@ -356,9 +565,7 @@ def mixture_derivs(g, n, r, t, B):
     for _ in range(B):
         diffs.append(np.diff(diffs[-1]))
     def expect(values, trials):                                         # E over Binomial(trials, 1 - q)
-        k = np.arange(trials + 1)
-        w = np.array([math.comb(trials, int(i)) for i in k]) * (1 - q) ** k * q ** (trials - k)
-        return float(w @ values[:trials + 1])
+        return float(binomial_weights(trials, q) @ values[:trials + 1])
     out = [expect(diffs[0], n)]
     for b in range(1, B + 1):
         total = 0.0
@@ -401,12 +608,78 @@ def check_mixture(B=5):
     return worst
 
 
+def deep(removal, lots, orders):
+    """Hundreds of lots ahead (STRICT_REMAINDER.md 7.5): positions 1..lots, cells = 8 x order, J = 6; the true
+    error is taken against the solve of twice the order (its own error is far below)."""
+    global X
+    X = lots
+    J = 6
+    grid = V0 * np.expm1(np.linspace(0, SMAX, 401)[1:])
+    print('removal %g/s per lot ahead, positions 1..%d (lots ahead of position x: x - 3, so lots x rate up to %.1f/s)' % (removal, lots, (lots - 3) * removal))
+    print('order  cells  J |  true error   empirical   certificate (worst cell: Taylor part + top-order part)   worst position | seconds')
+    import time
+    for n in orders:
+        began = time.time()
+        tab, truth = Tables(n, removal), Tables(2 * n, removal)
+        true = np.array([0.0] + [np.abs(tab.value(x, grid) - truth.value(x, grid)).max() for x in range(1, X + 1)])
+        fine = (-np.cos(np.pi * np.arange(2 * n + 1) / (2 * n)) + 1) / 2 * SMAX
+        emp = np.zeros(X + 1)
+        for x in range(1, X + 1):
+            dv = np.array([0.0 if j % 2 == 0 else tab.residual(x, fine[j]) for j in range(2 * n + 1)])
+            emp[x] = np.abs(Ch.chebfit(-np.cos(np.pi * np.arange(2 * n + 1) / (2 * n)), dv, 2 * n)).sum()
+        emp_err = tab.propagate(emp)
+        cells = np.linspace(0, SMAX, 8 * n + 1)
+        cert = np.zeros(X + 1); worst_parts, worst_x = (0.0, 0.0), 0
+        strip, rounded = 0.0, 0.0
+        for x in range(1, X + 1):
+            cert[x], parts = tab.certificate(x, cells, J, quadrature=QUADRATURE, rounding=QUADRATURE)
+            strip, rounded = max(strip, tab.strip_worst), max(rounded, tab.rounding_worst)
+            if cert[x] >= cert.max():
+                worst_parts, worst_x = parts, x
+        cert_err = tab.propagate(cert, quadrature=QUADRATURE)
+        ok = bool((cert_err[1:] >= true[1:]).all())
+        print('%5d  %5d  %d |  %.2e    %.2e    %.2e  (%.1e + %.1e)  covers the true error: %s   x = %d | %.0f' % (
+            n, 8 * n, J, true.max(), emp_err.max(), cert_err.max(), worst_parts[0], worst_parts[1], ok, worst_x, time.time() - began), flush=True)
+        if QUADRATURE:
+            print('       with the quadrature remainder and the rounding certified: the largest they add to a cell %.1e and %.1e, the quadrature to a limit mass %.1e' % (strip, rounded, tab.mass_worst), flush=True)
+            if INPUT > 0.0:
+                # The inputs' error: the true law's quantity masses lie within INPUT of the ones the tables
+                # were solved on (here the true law is the one with INPUT moved from one lot to three). The
+                # operator then differs on any table of size one by at most ps (|dTail| + sum_k |dp_k|)
+                # <= 3 ps INPUT at every position: that much is added to every position's residual.
+                global PK
+                held = PK.copy()
+                PK = PK + np.array([-INPUT, 0.0, INPUT])
+                moved = Tables(2 * n, removal)
+                PK = held
+                apart = np.array([0.0] + [np.abs(tab.value(x, grid) - moved.value(x, grid)).max() for x in range(1, X + 1)])
+                wide = tab.propagate(cert + 3 * PS * INPUT, quadrature=True)
+                print('       inputs within %.0e: the error against the true law %.2e, the certificate with 3 ps %.0e on every residual %.2e, covers it: %s' % (
+                    INPUT, apart.max(), INPUT, wide.max(), bool((wide[1:] >= apart[1:]).all())), flush=True)
+            for halvings in (0, 1, 2, 3, 4):
+                rows = ['v = %g s: %.1e (%d panels, %d plain)' % ((v,) + tab.layout_bound(X, v, halvings)) for v in (0.3, 3.0, V)]
+                print('       the production panels halved %d times, degree-22 rule, node equation at x = %d: %s' % (halvings, X, '; '.join(rows)), flush=True)
+
+
+QUADRATURE = False
+INPUT = 0.0
+
+
 def main():
+    global QUADRATURE, INPUT
     args = sys.argv[1:]
-    removal = 0.0
+    removal, lots = 0.0, None
+    if 'strip' in args:
+        QUADRATURE = True; args.remove('strip')
     for arg in list(args):
         if arg.startswith('removal='):
             removal = float(arg.split('=')[1]); args.remove(arg)
+        if arg.startswith('input='):
+            INPUT = float(arg.split('=')[1]); args.remove(arg)
+        if arg.startswith('lots='):
+            lots = int(arg.split('=')[1]); args.remove(arg)
+    if lots is not None:
+        return deep(removal, lots, [int(word) for word in args] or [16])
     quick = bool(args) and args[0] == 'quick'
     if args and args[0] == 'checks':
         base = Tables(24, removal)
