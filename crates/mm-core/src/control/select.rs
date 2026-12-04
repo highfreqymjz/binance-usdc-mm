@@ -1534,8 +1534,9 @@ impl std::hash::Hasher for MixHasher {
 
 type MixMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<MixHasher>>;
 
-/// The other order's law and `two_sided_lot` of target lots 1.. against it.
-type JointRow = (std::rc::Rc<Vec<RemainderLot>>, std::rc::Rc<Vec<f64>>);
+/// The target's and the other order's laws and `two_sided_lot` of target
+/// lots 1.. against the other.
+type JointRow = (std::rc::Rc<Vec<RemainderLot>>, std::rc::Rc<Vec<RemainderLot>>, std::rc::Rc<Vec<[f64; 3]>>);
 
 /// Values by position x from 0 and whether each was read.
 #[derive(Default)]
@@ -1634,11 +1635,11 @@ struct LiveScan<'a> {
     /// Queue laws and values of the decision's fixed generations (0) and of
     /// the price row being scanned (1).
     remainders: [std::cell::RefCell<RemainderCache>; 2],
-    /// `two_sided_row` by (row, target side, other law, inventory, other
-    /// lots), for the other order of a fixed generation (0) and of the
-    /// price row being scanned (1); each entry holds its law, so its address
-    /// is not reused while the entry stands.
-    joints: [std::cell::RefCell<MixMap<(usize, i8, usize, i64, i64), JointRow>>; 2],
+    /// `two_sided_row` by (row, target side, target law, other law,
+    /// inventory, other lots), for orders of fixed generations (0) and with
+    /// a generation of the price row being scanned (1); each entry holds its
+    /// laws, so their addresses are not reused while the entry stands.
+    joints: [std::cell::RefCell<MixMap<(usize, i8, usize, usize, i64, i64), JointRow>>; 2],
 }
 
 impl LiveScan<'_> {
@@ -2318,56 +2319,51 @@ impl LiveScan<'_> {
         Ok(values)
     }
 
-    /// The two-sided term of a target lot `i` against the other order's
-    /// later fills (#407 K3/K7, final design §11): each order's queue value
-    /// sums its own lots' V differences from the same inventory, so the lots
-    /// that both sides fill after the row are owed
-    ///   Σ_{i≤ℓ_t, j≤ℓ_o} P(K_t ≥ i) P(K_o ≥ j) κ(q + s_t i + s_o j),
+    /// The two-sided terms of target lots i = 1..=`target.lots` (element
+    /// i − 1) against the other order's later fills (#407 K3/K7 and C,
+    /// final design §11), once per row, target side, the two laws and
+    /// inventory (`joints`). Each order's queue value sums its own lots' V
+    /// differences from the same inventory, so the lots that both sides fill
+    /// after the row are owed
+    ///   Σ_{i≤ℓ_t, j≤ℓ_o} P(K_t ≥ i, K_o ≥ j) κ(q + s_t i + s_o j),
     /// κ(n) = 2V(n) − V(n − 1) − V(n + 1) at the row's successor time. The
-    /// joint tail is the product of the two lots' fill probabilities after
-    /// the row: under the published continuation an order's fills and its
-    /// end depend only on the events of its own side (the trades that serve
-    /// it and its own touch's changes), and the two sides' events are
-    /// disjoint classes of one sequence of independent events, whose
-    /// subsequences are independent. The fills inside a Cancel's flight are
-    /// bounded by a time window, which both sides share; they enter the
-    /// product as if independent too. This returns lot i's row of the sum.
-    fn two_sided_lot(
-        &self, index: usize, target_side: i8, i: i64, other: Option<(&Present, &[RemainderLot])>, work: &mut dyn SolverWork,
-    ) -> Result<f64> {
-        let Some((order, law)) = other else { return Ok(0.0) };
-        let q = self.inventory.get();
-        let (s_t, s_o) = (i64::from(target_side), i64::from(order.order.side));
-        work.charge(order.lots.unsigned_abs() as usize)?;
-        let mut total = 0.0;
-        for (offset, lot) in law.iter().take(order.lots as usize).enumerate() {
-            if lot.fill == 0.0 { continue; }
-            total += lot.fill * self.curvature(index, q + s_t * i + s_o * (offset as i64 + 1))?;
-        }
-        Ok(total)
-    }
-
-    /// `two_sided_lot` of target lots i = 1..=`highest` (element i − 1),
-    /// once per row, target side, other law and inventory (`joints`): every
-    /// price row on the target side reads the same other order.
+    /// published continuation gives each side's later fills only as a
+    /// marginal law: both sides' laws mix the same classes and their
+    /// flights share one time window, so no published condition makes them
+    /// independent and their product is not the joint tail. Each element is
+    /// the range of lot i's row over every joint law of the two marginals
+    /// (`joint_lot_bounds`).
     fn two_sided_row(
-        &self, index: usize, target_side: i8, highest: i64, other: Option<(&Present, &std::rc::Rc<Vec<RemainderLot>>)>,
-        work: &mut dyn SolverWork,
-    ) -> Result<std::rc::Rc<Vec<f64>>> {
-        let count = usize::try_from(highest).map_err(|_| "negative target quantity")?;
-        let Some((order, law)) = other else { return Ok(std::rc::Rc::new(vec![0.0; count])) };
-        let key = (index, target_side, std::rc::Rc::as_ptr(law) as usize, self.inventory.get(), order.lots);
-        let cache = &self.joints[usize::from(order.transient)];
-        if let Some((_, row)) = cache.borrow().get(&key).filter(|(_, row)| row.len() >= count) {
+        &self, index: usize, target: &Present, own: &std::rc::Rc<Vec<RemainderLot>>,
+        other: Option<(&Present, &std::rc::Rc<Vec<RemainderLot>>)>, work: &mut dyn SolverWork,
+    ) -> Result<std::rc::Rc<Vec<[f64; 3]>>> {
+        let count = usize::try_from(target.lots).map_err(|_| "negative target quantity")?;
+        let Some((order, law)) = other else { return Ok(std::rc::Rc::new(vec![[0.0; 3]; count])) };
+        let key = (
+            index, target.order.side, std::rc::Rc::as_ptr(own) as usize, std::rc::Rc::as_ptr(law) as usize,
+            self.inventory.get(), order.lots,
+        );
+        let cache = &self.joints[usize::from(target.transient || order.transient)];
+        if let Some((_, _, row)) = cache.borrow().get(&key).filter(|(_, _, row)| row.len() >= count) {
             return Ok(std::rc::Rc::clone(row));
         }
-        reserve_solver_items::<f64>(work, count)?;
+        let other_lots = usize::try_from(order.lots).map_err(|_| "negative other quantity")?;
+        if own.len() < count || law.len() < other_lots {
+            return Err("two-sided row outside its queue laws".into());
+        }
+        reserve_solver_items::<[f64; 3]>(work, count)?;
+        reserve_solver_items::<f64>(work, other_lots)?;
+        work.charge(count.saturating_mul(other_lots).saturating_add(count))?;
+        let q = self.inventory.get();
+        let (s_t, s_o) = (i64::from(target.order.side), i64::from(order.order.side));
+        let tails: Vec<f64> = law[..other_lots].iter().map(|lot| lot.fill).collect();
         let mut row = Vec::with_capacity(count);
-        for i in 1..=highest {
-            row.push(self.two_sided_lot(index, target_side, i, Some((order, law.as_slice())), work)?);
+        for (offset, lot) in own[..count].iter().enumerate() {
+            let i = offset as i64 + 1;
+            row.push(joint_lot_bounds(lot.fill, &tails, |j| self.curvature(index, q + s_t * i + s_o * (j as i64 + 1)))?);
         }
         let row = std::rc::Rc::new(row);
-        cache.borrow_mut().insert(key, (std::rc::Rc::clone(law), std::rc::Rc::clone(&row)));
+        cache.borrow_mut().insert(key, (std::rc::Rc::clone(own), std::rc::Rc::clone(law), std::rc::Rc::clone(&row)));
         Ok(row)
     }
 
@@ -2396,19 +2392,25 @@ impl LiveScan<'_> {
     /// target's later fills start from, Σ_k P(K = k) U_target(ℓ; q + s'k).
     /// Otherwise both keep their queue through the row.
     ///
+    /// The two-sided rows are known only within their range over the joint
+    /// laws of the two later fills (`two_sided_row`): `out` takes the least
+    /// value and `upper` the greatest.
+    ///
     /// Reads (`LiveScan::value_action`'s ordering error): the immediate
     /// fills E[min(K, ℓ)] of the reached order, each remainder's later fills
     /// Σ_j P(lot j fills), and two differences per joint later fill of the
-    /// two sides.
+    /// two sides at its largest joint mass.
     #[allow(clippy::too_many_arguments)]
     fn branch(
         &self, index: usize, row: &kernel::LivePointRow, target: &Present, lowest: i64, other: Option<&Present>,
-        out: &mut [f64], reads: &mut [f64], work: &mut dyn SolverWork,
+        out: &mut [f64], upper: &mut [f64], reads: &mut [f64], work: &mut dyn SolverWork,
     ) -> Result<()> {
         let q = self.inventory.get();
         let u = self.money_per_lot_tick;
         let highest = target.lots;
-        if lowest < 1 || highest < lowest || out.len() as i64 != highest - lowest + 1 || reads.len() != out.len() {
+        if lowest < 1 || highest < lowest || out.len() as i64 != highest - lowest + 1 || reads.len() != out.len()
+            || upper.len() != out.len()
+        {
             return Err("live branch has no quantity range".into());
         }
         work.charge(out.len().saturating_mul(2).saturating_add(1))?;
@@ -2419,16 +2421,16 @@ impl LiveScan<'_> {
             Some(order) => Some(self.remainder_law_at(index, row, order, other_served, work)?),
             None => None,
         };
-        let other_with_law = other.zip(other_law.as_deref().map(Vec::as_slice));
-        let other_later: f64 = other_with_law.map_or(0.0, |(order, law)| law.iter().take(order.lots as usize).map(|lot| lot.fill).sum());
-        let two_sided = self.two_sided_row(index, target.order.side, highest, other.zip(other_law.as_ref()), work)?;
+        let other_later: f64 = other.zip(other_law.as_deref())
+            .map_or(0.0, |(order, law)| law.iter().take(order.lots as usize).map(|lot| lot.fill).sum());
+        let own_law = self.remainder_law_at(index, row, target, target_served, work)?;
+        let two_sided = self.two_sided_row(index, target, &own_law, other.zip(other_law.as_ref()), work)?;
         let other_at = |after: i64, work: &mut dyn SolverWork| -> Result<f64> {
             match other {
                 Some(order) => Ok(self.remainder(index, row, order, after, None, work)?[order.lots as usize]),
                 None => Ok(0.0),
             }
         };
-        let own_law = self.remainder_law_at(index, row, target, target_served, work)?;
         let side = target.order.side;
         if let Some(measure) = target_served {
             let s = i64::from(side);
@@ -2437,7 +2439,7 @@ impl LiveScan<'_> {
             let edge = self.edge(&target.order)?;
             let mut level = self.row_value(index, q)? + other_at(q, work)?;
             let mut accumulated = level;
-            let (mut immediate, mut later, mut joint) = (0.0, 0.0, 0.0);
+            let (mut immediate, mut later, mut joint) = (0.0, 0.0, [0.0; 3]);
             for k in 1..=highest {
                 let at = tails[k as usize];
                 // T_k is nonincreasing: once zero, no later lot fills here.
@@ -2449,15 +2451,15 @@ impl LiveScan<'_> {
                 }
                 accumulated += s as f64 * u * Self::reached_change(row.carried_ticks, at);
                 immediate += at[0];
-                let lot = own_law[k as usize - 1];
-                later += lot.fill;
-                if lot.fill > 0.0 {
-                    joint += lot.fill * two_sided[k as usize - 1];
+                later += own_law[k as usize - 1].fill;
+                for (sum, term) in joint.iter_mut().zip(two_sided[k as usize - 1]) {
+                    *sum += term;
                 }
                 if k >= lowest {
                     let offset = (k - lowest) as usize;
-                    out[offset] += accumulated + own[k as usize] + joint;
-                    reads[offset] += immediate + later + other_later + 2.0 * later * other_later;
+                    out[offset] += accumulated + own[k as usize] + joint[0];
+                    upper[offset] += accumulated + own[k as usize] + joint[1];
+                    reads[offset] += immediate + later + other_later + joint[2];
                 }
             }
             return Ok(());
@@ -2465,12 +2467,11 @@ impl LiveScan<'_> {
         // The target's own later fills and two-sided rows, by quantity.
         let mut later = Vec::with_capacity(out.len());
         let mut joint = Vec::with_capacity(out.len());
-        let (mut later_sum, mut joint_sum) = (0.0, 0.0);
+        let (mut later_sum, mut joint_sum) = (0.0, [0.0; 3]);
         for k in 1..=highest {
-            let lot = own_law[k as usize - 1];
-            later_sum += lot.fill;
-            if lot.fill > 0.0 {
-                joint_sum += lot.fill * two_sided[k as usize - 1];
+            later_sum += own_law[k as usize - 1].fill;
+            for (sum, term) in joint_sum.iter_mut().zip(two_sided[k as usize - 1]) {
+                *sum += term;
             }
             if k >= lowest {
                 later.push(later_sum);
@@ -2494,21 +2495,24 @@ impl LiveScan<'_> {
                 let after = q + s * k;
                 constant += mass * (self.row_value(index, after)? + k as f64 * edge);
                 let own = self.remainder(index, row, target, after, None, work)?;
-                for (value, lots) in out.iter_mut().zip(lowest..=highest) {
-                    *value += mass * own[lots as usize];
+                for (offset, lots) in (lowest..=highest).enumerate() {
+                    out[offset] += mass * own[lots as usize];
+                    upper[offset] += mass * own[lots as usize];
                 }
             }
-            for (offset, value) in out.iter_mut().enumerate() {
-                *value += constant + joint[offset];
-                reads[offset] += immediate + later[offset] + other_later + 2.0 * later[offset] * other_later;
+            for (offset, [low, high, joint_reads]) in joint.into_iter().enumerate() {
+                out[offset] += constant + low;
+                upper[offset] += constant + high;
+                reads[offset] += immediate + later[offset] + other_later + joint_reads;
             }
             return Ok(());
         }
         let base = self.row_value(index, q)? + other_at(q, work)?;
         let own = self.remainder(index, row, target, q, None, work)?;
-        for (offset, (value, lots)) in out.iter_mut().zip(lowest..=highest).enumerate() {
-            *value += base + own[lots as usize] + joint[offset];
-            reads[offset] += later[offset] + other_later + 2.0 * later[offset] * other_later;
+        for (offset, ([low, high, joint_reads], lots)) in joint.into_iter().zip(lowest..=highest).enumerate() {
+            out[offset] += base + own[lots as usize] + low;
+            upper[offset] += base + own[lots as usize] + high;
+            reads[offset] += later[offset] + other_later + joint_reads;
         }
         Ok(())
     }
@@ -2619,9 +2623,11 @@ impl LiveScan<'_> {
                 upper_only: post_forecast,
             },
         }).collect();
-        // The branch value and reads of each (target state, other state) of
-        // a row, per quantity.
+        // The branch value (least and greatest over the joint laws of the
+        // two sides' later fills, `branch`) and reads of each (target state,
+        // other state) of a row, per quantity.
         let mut branches: Vec<Vec<f64>> = (0..9).map(|_| vec![0.0; count]).collect();
+        let mut branch_upper: Vec<Vec<f64>> = (0..9).map(|_| vec![0.0; count]).collect();
         let mut branch_reads: Vec<Vec<f64>> = (0..9).map(|_| vec![0.0; count]).collect();
         let (mut row_low, mut row_high, mut row_reads) = (vec![0.0_f64; count], vec![0.0_f64; count], vec![0.0_f64; count]);
         let mut states: Vec<(Marginals, Marginals)> = Vec::with_capacity(ends.len());
@@ -2724,44 +2730,55 @@ impl LiveScan<'_> {
                 let scanned = target.filter(|(generation, _)| variable.is_some_and(|variable| variable.slot == generation.slot));
                 for j in (0..3).filter(|&j| other_present[j]) {
                     let other = other_state[j].map(|(generation, in_row)| Self::present(&generation, generation.lots, in_row, false));
-                    let (out, reads) = (&mut branches[3 * i + j], &mut branch_reads[3 * i + j]);
+                    let cell = 3 * i + j;
+                    let (out, upper, reads) = (&mut branches[cell], &mut branch_upper[cell], &mut branch_reads[cell]);
                     out.fill(0.0);
+                    upper.fill(0.0);
                     reads.fill(0.0);
                     let scalar = match (scanned, target) {
                         (Some((generation, in_row)), _) => {
                             let present = Self::present(&generation, highest, in_row, action.transient);
-                            self.branch(index, row, &present, lowest, other.as_ref(), out, reads, work)?;
+                            self.branch(index, row, &present, lowest, other.as_ref(), out, upper, reads, work)?;
                             None
                         }
                         (None, Some((generation, in_row))) => {
                             let present = Self::present(&generation, generation.lots, in_row, false);
-                            let (mut value, mut read) = ([0.0], [0.0]);
-                            self.branch(index, row, &present, generation.lots, other.as_ref(), &mut value, &mut read, work)?;
-                            Some((value[0], read[0]))
+                            let (mut value, mut high, mut read) = ([0.0], [0.0], [0.0]);
+                            self.branch(
+                                index, row, &present, generation.lots, other.as_ref(), &mut value, &mut high, &mut read, work,
+                            )?;
+                            Some((value[0], high[0], read[0]))
                         }
                         (None, None) => Some(match other {
                             Some(order) => {
-                                let (mut value, mut read) = ([0.0], [0.0]);
-                                self.branch(index, row, &order, order.lots, None, &mut value, &mut read, work)?;
-                                (value[0], read[0])
+                                let (mut value, mut high, mut read) = ([0.0], [0.0], [0.0]);
+                                self.branch(index, row, &order, order.lots, None, &mut value, &mut high, &mut read, work)?;
+                                (value[0], high[0], read[0])
                             }
-                            None => (self.row_value(index, self.inventory.get())?, 0.0),
+                            None => {
+                                let value = self.row_value(index, self.inventory.get())?;
+                                (value, value, 0.0)
+                            }
                         }),
                     };
-                    if let Some((value, read)) = scalar {
+                    if let Some((value, high, read)) = scalar {
                         out.fill(value);
+                        upper.fill(high);
                         reads.fill(read);
                     }
                 }
             }
             if let (Some(increments), Some(other)) = (&mut single_post, fixed_other_state) {
+                // The rejected Post leaves no target: its branch holds no
+                // two-sided row and has one value.
                 let rejected = branches[6 + other][0];
+                if branch_upper[6 + other][0] != rejected {
+                    return Err("rejected Post branch has a two-sided range".into());
+                }
                 rejected_value += row.probability * rejected;
                 for (offset, increments) in increments.iter_mut().enumerate() {
-                    let live = branches[other][offset];
-                    let pending = branches[3 + other][offset];
-                    let accepted_low = live.min(pending);
-                    let accepted_high = live.max(pending);
+                    let accepted_low = branches[other][offset].min(branches[3 + other][offset]);
+                    let accepted_high = branch_upper[other][offset].max(branch_upper[3 + other][offset]);
                     increments.push((accepted_low - rejected, accepted_high - rejected, row.probability));
                     let reads = (0..3).filter(|&state| target_present[state])
                         .map(|state| branch_reads[3 * state + other][offset]).fold(0.0_f64, f64::max);
@@ -2792,7 +2809,7 @@ impl LiveScan<'_> {
                 {
                     for offset in 0..count {
                         let [low, high, reads] = relaxed_row_bounds(
-                            |cell| (branches[cell][offset], branch_reads[cell][offset]),
+                            |cell| (branches[cell][offset], branch_upper[cell][offset], branch_reads[cell][offset]),
                             target_present, other_present, target_alternatives, other_alternatives,
                         );
                         row_low[offset] = low;
@@ -2807,15 +2824,16 @@ impl LiveScan<'_> {
                             couplings(p, q, &mut vertices, work)?;
                             for coupling in &vertices {
                                 for offset in 0..count {
-                                    let (mut value, mut read) = (0.0, 0.0);
+                                    let (mut low, mut high, mut read) = (0.0, 0.0, 0.0);
                                     for (cell, &mass) in coupling.iter().enumerate() {
                                         if mass > 0.0 {
-                                            value += mass * branches[cell][offset];
+                                            low += mass * branches[cell][offset];
+                                            high += mass * branch_upper[cell][offset];
                                             read += mass * branch_reads[cell][offset];
                                         }
                                     }
-                                    row_low[offset] = row_low[offset].min(value);
-                                    row_high[offset] = row_high[offset].max(value);
+                                    row_low[offset] = row_low[offset].min(low);
+                                    row_high[offset] = row_high[offset].max(high);
                                     row_reads[offset] = row_reads[offset].max(read);
                                 }
                             }
@@ -2832,7 +2850,7 @@ impl LiveScan<'_> {
                         for i in (0..3).filter(|&i| target_alternatives.as_slice().iter().any(|states| states[i].0 > 0.0)) {
                             for j in (0..3).filter(|&j| other_present[j]) {
                                 low = low.min(branches[3 * i + j][offset]);
-                                high = high.max(branches[3 * i + j][offset]);
+                                high = high.max(branch_upper[3 * i + j][offset]);
                             }
                         }
                         if high > low {
@@ -2889,10 +2907,45 @@ impl LiveScan<'_> {
     }
 }
 
+/// The range of target lot i's two-sided row over every joint law of the
+/// two orders' later fills with their published marginals (#407 C, final
+/// design §11): [least, greatest, reads], with a = P(K_t ≥ i), `other`[j − 1]
+/// = P(K_o ≥ j) and `kappa(j − 1)` = κ after target lot i and other lot j.
+///
+/// For any joint law P(K_t ≥ i, K_o ≥ j) lies in its Fréchet interval
+/// [L_j, U_j] = [max(0, a + b_j − 1), min(a, b_j)], so Σ_j min(L_j κ_j,
+/// U_j κ_j) ≤ row ≤ Σ_j max(L_j κ_j, U_j κ_j). The comonotone coupling of
+/// K_t and K_o attains every U at once and the antitone coupling every L at
+/// once; κ_ij is the mixed second difference of the joint cost h(x, y) =
+/// Σ_{i≤x, j≤y} κ_ij, so when κ keeps one sign over the orders' rectangle h
+/// is Monge and these sums, added over i, are the exact extremes over the
+/// couplings. When κ changes sign they are a rectangular relaxation: each
+/// term takes its own end. reads = 2 Σ_j U_j, two differences per joint
+/// fill at the largest joint mass.
+fn joint_lot_bounds(a: f64, other: &[f64], mut kappa: impl FnMut(usize) -> Result<f64>) -> Result<[f64; 3]> {
+    if !(0.0..=1.0).contains(&a) || other.iter().any(|b| !(0.0..=1.0).contains(b)) {
+        return Err("Unknown: later fill probability outside [0, 1]".into());
+    }
+    let mut bounds = [0.0; 3];
+    if a == 0.0 {
+        return Ok(bounds);
+    }
+    for (j, &b) in other.iter().enumerate() {
+        if b == 0.0 { continue; }
+        let (low, high) = ((a + b - 1.0).max(0.0), a.min(b));
+        let kappa = kappa(j)?;
+        let (least, greatest) = if kappa >= 0.0 { (low * kappa, high * kappa) } else { (high * kappa, low * kappa) };
+        bounds[0] += least;
+        bounds[1] += greatest;
+        bounds[2] += 2.0 * high;
+    }
+    Ok(bounds)
+}
+
 /// The range of Σ_ij J_ij B_ij over every coupling J of every pair of
 /// marginals p ∈ `target`, q ∈ `other` (each the convex hull of its
 /// alternatives), with the largest reads: [lower, upper, reads] (#407 K7).
-/// `cell(3i + j)` is (B_ij, reads_ij). Each side is bounded with the
+/// `cell(3i + j)` is (least B_ij, greatest B_ij, reads_ij). Each side is bounded with the
 /// opposite marginal relaxed, Σ_ij J_ij B_ij ≥ Σ_i p_i min_j B_ij, and the
 /// two bounds are intersected. Each bound is linear in its own marginal, so
 /// its extremum over the hull is at an alternative, and it holds at every
@@ -2900,7 +2953,7 @@ impl LiveScan<'_> {
 /// minimum over the couplings is convex in the marginals and can lie inside
 /// (final design §17, "冷启动拒单与相关性"), and it is never below this bound.
 fn relaxed_row_bounds(
-    cell: impl Fn(usize) -> (f64, f64), target_present: [bool; 3], other_present: [bool; 3],
+    cell: impl Fn(usize) -> (f64, f64, f64), target_present: [bool; 3], other_present: [bool; 3],
     target: &Marginals, other: &Marginals,
 ) -> [f64; 3] {
     let by_side = |marginals: &Marginals, transpose: bool| {
@@ -2912,9 +2965,9 @@ fn relaxed_row_bounds(
             lower[i] = f64::INFINITY;
             upper[i] = f64::NEG_INFINITY;
             for j in (0..3).filter(|&j| opposite[j]) {
-                let (value, read) = cell(if transpose { 3 * j + i } else { 3 * i + j });
-                lower[i] = lower[i].min(value);
-                upper[i] = upper[i].max(value);
+                let (low, high, read) = cell(if transpose { 3 * j + i } else { 3 * i + j });
+                lower[i] = lower[i].min(low);
+                upper[i] = upper[i].max(high);
                 reads[i] = reads[i].max(read);
             }
         }
@@ -4503,7 +4556,56 @@ fn score_live_candidates(
 
 #[cfg(test)]
 mod tests {
-    use super::{Marginals, couplings, relaxed_row_bounds};
+    use super::{Marginals, couplings, joint_lot_bounds, relaxed_row_bounds};
+
+    /// "最小数学关闭证据" (#407 C): a bid and an ask of one lot each, each
+    /// filled later with probability 1/2, from q = 0 under V(n) = −n². The
+    /// value E[V(F_b − F_a)] = −E[(F_b − F_a)²] is −1, −1/2 and 0 under the
+    /// antitone, independent and comonotone couplings. Its marginal terms
+    /// are −1/2 − 1/2 and its two-sided term P(both) κ with κ = 2: the
+    /// range is exactly [−1, 0], and the product of the marginals (−1/2) is
+    /// one point inside it, not the value.
+    #[test]
+    fn two_sided_rows_span_every_coupling_of_bernoulli_fills() {
+        let value = |n: i64| -(n * n) as f64;
+        let kappa = |n: i64| 2.0 * value(n) - value(n - 1) - value(n + 1);
+        let marginal = 0.5 * (value(1) - value(0)) + 0.5 * (value(-1) - value(0));
+        let [low, high, reads] = joint_lot_bounds(0.5, &[0.5], |_| Ok(kappa(0))).unwrap();
+        assert_eq!([value(0) + marginal + low, value(0) + marginal + high, reads], [-1.0, 0.0, 1.0]);
+        let independent = value(0) + marginal + 0.25 * kappa(0);
+        assert!(value(0) + marginal + low < independent && independent < value(0) + marginal + high);
+    }
+
+    /// Two lots a side, every joint law of K_t, K_o ∈ {0, 1, 2} with their
+    /// marginals (the vertices of the transportation polytope): the summed
+    /// lot rows are the exact extremes when κ keeps one sign and enclose
+    /// them when it does not.
+    #[test]
+    fn two_sided_rows_are_the_coupling_extremes_under_one_curvature_sign() {
+        let (target, other) = ([0.7, 0.25], [0.6, 0.45]);
+        let law = |tails: [f64; 2]| [1.0 - tails[0], tails[0] - tails[1], tails[1]];
+        let mut vertices = Vec::new();
+        let mut work = usize::MAX;
+        couplings(law(target), law(other), &mut vertices, &mut work).unwrap();
+        for kappas in [[[1.0, 0.5], [2.0, 0.25]], [[-1.0, -0.5], [-2.0, -0.25]], [[1.0, -0.5], [-2.0, 0.25]]] {
+            let cost = |x: usize, y: usize| -> f64 { (0..x).flat_map(|i| (0..y).map(move |j| (i, j))).map(|(i, j)| kappas[i][j]).sum() };
+            let values: Vec<f64> = vertices.iter().map(|coupling| (0..9).map(|cell| coupling[cell] * cost(cell / 3, cell % 3)).sum()).collect();
+            let exact = [values.iter().copied().fold(f64::INFINITY, f64::min), values.iter().copied().fold(f64::NEG_INFINITY, f64::max)];
+            let mut bounds = [0.0; 2];
+            for (i, &a) in target.iter().enumerate() {
+                let [low, high, _] = joint_lot_bounds(a, &other, |j| Ok(kappas[i][j])).unwrap();
+                bounds[0] += low;
+                bounds[1] += high;
+            }
+            let one_sign = kappas.iter().flatten().all(|&k| k >= 0.0) || kappas.iter().flatten().all(|&k| k <= 0.0);
+            if one_sign {
+                assert!((bounds[0] - exact[0]).abs() < 1e-12 && (bounds[1] - exact[1]).abs() < 1e-12, "{bounds:?} {exact:?}");
+            } else {
+                assert!(bounds[0] <= exact[0] + 1e-12 && exact[1] <= bounds[1] + 1e-12, "{bounds:?} {exact:?}");
+                assert!(bounds[0] < exact[0] - 1e-9 || exact[1] < bounds[1] - 1e-9, "{bounds:?} {exact:?}");
+            }
+        }
+    }
 
     /// Final design §17 "冷启动拒单与相关性": a two-sided plan whose
     /// exact value over the couplings, as a function of the acceptance
@@ -4536,7 +4638,7 @@ mod tests {
         ends.states[1] = state(high);
         ends.count = 2;
         let present = [true, false, true];
-        let [bound, _, _] = relaxed_row_bounds(|cell| (branches[cell], 0.0), present, present, &ends, &ends);
+        let [bound, _, _] = relaxed_row_bounds(|cell| (branches[cell], branches[cell], 0.0), present, present, &ends, &ends);
         assert!(bound <= inside + 1e-12, "{bound} > {inside}");
         assert!(bound <= 0.0, "{bound}");
     }
