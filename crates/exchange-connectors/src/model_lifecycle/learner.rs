@@ -4373,7 +4373,7 @@ impl ControlSolver {
                     } else {
                         None
                     };
-                    let inventory_values = if let Some(((_slot, unit), improve)) = solve_slot {
+                    let inventory_values = if let Some(((_slot, mut unit), improve)) = solve_slot {
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, source, improve,
@@ -4390,6 +4390,11 @@ impl ControlSolver {
                         // budget would end there again.
                         let stopped_by_budget = report.as_ref().is_some_and(|solve| solve.stopped_by_budget());
                         self.reference_stopped_by_budget = stopped_by_budget;
+                        // The CPU it took is not its need: the kind needs what
+                        // the work its stages completed shows (R3 §16.3).
+                        if stopped_by_budget {
+                            unit.short_of_need(report.as_ref().and_then(|solve| solve.cpu_need_ns()));
+                        }
                         // Only an evaluation sets the unproven ordering; an
                         // improvement that ran to its end answers it on these
                         // inputs, whichever result was kept (the evaluated one

@@ -18,7 +18,8 @@
 //!   delivers.
 //! - `steal`: the hypervisor withheld CPU (`/proc/stat` steal: exhausted
 //!   burst credits on a burstable host).
-//! - `cpu_quota`: the cgroup CPU quota throttled the Trader.
+//! - `cpu_quota`: the cgroup CPU quota throttled the Trader, or leaves the
+//!   unit too little of it.
 //! - `memory`: a measured memory stall, an enforced cgroup boundary, or no
 //!   headroom left for solver buffers.
 //! - `deadline`: the unit's CPU need does not fit inside its solve budget
@@ -33,18 +34,25 @@
 //!   CPU divided by `1 − steal` (a thread that ran the whole interval on a
 //!   core that was stolen 80% of the time consumed 0.2 and wanted 1);
 //! - a background thread can obtain `min(1 − steal, cpus·(1 − steal) −
-//!   foreground demand)`, times the share of the interval in which the
-//!   event thread was not behind. Subtracting the demand, not the
+//!   foreground demand, quota − foreground consumption)`, times the share
+//!   of the interval in which the event thread was not behind; the cgroup
+//!   quota (`cpu.max`) counts only where a level of the hierarchy sets one,
+//!   and it is charged CPU consumed, not guest time occupied. Subtracting
+//!   the demand, not the
 //!   consumption, assumes the host's CPU allowance is shared by the whole
 //!   instance; if it is per vCPU this understates what is free, which only
 //!   makes background work yield more.
 //!
-//! A unit's CPU need is the thread CPU time its last completed run took; a
-//! run stopped for a resource does not measure the need, it only bounds it
-//! from below, and it is not started again until the host delivers more
-//! than it did to that run. The time a solve may take is the solver's own
-//! budget (`ResourceLimitedWork::budget`), the same function its deadline
-//! is set from.
+//! A unit's CPU need is the thread CPU time its last completed run took. A
+//! solve that published what its stages completed before their time or the
+//! solver's resources ended them needs what that work shows: each stage's
+//! CPU over the share it completed (`ReferenceSolveReport::cpu_need_ns`),
+//! a bound from below. A run stopped for a resource does not measure the
+//! need, it only bounds it from below, and it is not started again until
+//! the host delivers more than it did to that run. The time a solve may take is the solver's own budget
+//! (`ResourceLimitedWork::budget`), the same function its deadline is set
+//! from, and inside it each stage's share follows the CPU it needed in the
+//! last solve (`SolvePlan`).
 //!
 //! A decision or the event thread never waits for a core the learning
 //! thread holds: that thread runs in the kernel's idle scheduling class, so
@@ -178,6 +186,10 @@ static UNIT_CPU_NS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 static LAST_WALL_NS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 /// 0 until a unit of the kind has completed with a measured CPU time.
 static LAST_CPU_NS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
+/// The CPU a unit of the kind needs (`need`): the last completed unit's,
+/// or more where its stages ended short of their work (`short_of_need`);
+/// 0 while unknown.
+static NEED_CPU_NS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 /// Units of each kind that were stopped before they completed.
 static STOPPED_UNITS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 /// The rate (millionths of a core, plus one) the last unit of the kind
@@ -407,15 +419,23 @@ pub(crate) fn note_stopped(cause: Shortage) {
 struct Rate {
     /// What one core delivers: `1 − steal`.
     delivered: u64,
-    /// `min(delivered, cpus · delivered − foreground demand)`.
+    /// `min(delivered, cpus · delivered − foreground demand, quota −
+    /// foreground consumption)`.
     spare: u64,
+    /// `spare` without the cgroup quota.
+    unquoted: u64,
     /// `spare` times the share of the interval the event thread kept up.
     obtainable: u64,
     cpu: resource_pressure::Cpu,
 }
 
 fn background_rate() -> Option<Rate> {
-    let cpu = resource_pressure::cpu()?;
+    Some(rate_of(resource_pressure::cpu()?, BEHIND_PPM.load(SeqCst)))
+}
+
+/// `background_rate` from one observation interval: the host's CPU readings
+/// and the share of the interval the event thread was behind (millionths).
+fn rate_of(cpu: resource_pressure::Cpu, behind_ppm: u64) -> Rate {
     let delivered = 1_000_000u64.saturating_sub(cpu.steal_ppm);
     let consumed = cpu.process_ppm.saturating_sub(cpu.learning_ppm);
     // Guest time the foreground occupied: with nothing delivered it cannot
@@ -425,19 +445,20 @@ fn background_rate() -> Option<Rate> {
     } else {
         u64::try_from(u128::from(consumed) * 1_000_000 / u128::from(delivered)).unwrap_or(u64::MAX)
     };
-    let spare = cpu.cpus.saturating_mul(delivered).saturating_sub(demand).min(delivered);
-    let kept_up = 1_000_000u64.saturating_sub(BEHIND_PPM.load(SeqCst).min(1_000_000));
+    let unquoted = cpu.cpus.saturating_mul(delivered).saturating_sub(demand).min(delivered);
+    let spare = cpu.quota_ppm.map_or(unquoted, |quota| unquoted.min(quota.saturating_sub(consumed)));
+    let kept_up = 1_000_000u64.saturating_sub(behind_ppm.min(1_000_000));
     let obtainable = u64::try_from(u128::from(spare) * u128::from(kept_up) / 1_000_000).unwrap_or(0);
-    Some(Rate { delivered, spare, obtainable, cpu })
+    Rate { delivered, spare, unquoted, obtainable, cpu }
 }
 
 /// Why a background unit may not start now, if it may not.
 ///
 /// With a `need`, the unit must complete inside its budget at the rate
 /// measured now. The cause is the first of these it would have fitted
-/// without: the event thread's time behind, the foreground's CPU demand,
-/// the host's steal; if it fits none of these ways, its own need exceeds
-/// its budget.
+/// without: the event thread's time behind, the cgroup CPU quota, the
+/// foreground's CPU demand, the host's steal; if it fits none of these
+/// ways, its own need exceeds its budget.
 pub(crate) fn shortage(need: Option<Need>) -> Option<Shortage> {
     if let Some(cause) = resource_pressure::host_shortage() {
         return Some(cause);
@@ -448,10 +469,16 @@ pub(crate) fn shortage(need: Option<Need>) -> Option<Shortage> {
     if observation_lag_ns().is_some() {
         return Some(Shortage::ObservationBacklog);
     }
-    let rate = background_rate()?;
+    rate_shortage(&background_rate()?, need)
+}
+
+/// `shortage` at a measured rate.
+fn rate_shortage(rate: &Rate, need: Option<Need>) -> Option<Shortage> {
     let cause_of = |fits: &dyn Fn(u64) -> bool| {
         if fits(rate.spare) {
             Shortage::IngressBacklog
+        } else if fits(rate.unquoted) {
+            Shortage::CpuQuota
         } else if fits(rate.delivered) {
             Shortage::ForegroundCpu
         } else if fits(1_000_000) {
@@ -484,9 +511,9 @@ pub(crate) fn stopped_shortage(kind: Kind) -> Option<Shortage> {
 }
 
 /// The CPU need of `kind` against the solve budget `budget_ns`, once a
-/// unit of the kind has completed.
+/// unit of the kind has completed (`Unit::short_of_need`).
 pub(crate) fn need(kind: Kind, budget_ns: u64) -> Option<Need> {
-    Some(Need { cpu_ns: Some(LAST_CPU_NS[kind as usize].load(SeqCst)).filter(|&cpu| cpu != 0)?, budget_ns })
+    Some(Need { cpu_ns: Some(NEED_CPU_NS[kind as usize].load(SeqCst)).filter(|&cpu| cpu != 0)?, budget_ns })
 }
 
 /// Record that a unit of `kind` was not started for `cause`. Returns whether
@@ -599,6 +626,8 @@ pub(crate) struct Unit {
     stops_before: u64,
     paused_before_ns: u64,
     observation_paused_before_ns: u64,
+    /// The need the work of a solve whose stages ended short shows.
+    need_ns: Option<u64>,
     recorded: bool,
 }
 
@@ -611,6 +640,7 @@ impl Unit {
             stops_before: STOPS.with(Cell::get),
             paused_before_ns: THREAD_PAUSED_NS.with(Cell::get),
             observation_paused_before_ns: THREAD_OBSERVATION_PAUSED_NS.with(Cell::get),
+            need_ns: None,
             recorded: false,
         }
     }
@@ -656,6 +686,15 @@ impl Unit {
         Some(cause)
     }
 
+    /// The solve published what its stages completed, some stage of it
+    /// ended by its time or the solver's resources: the CPU the unit took
+    /// is not its need. `need_ns`, what the completed work shows the whole
+    /// solve needs (`ReferenceSolveReport::cpu_need_ns`), is the kind's need
+    /// when it is more.
+    pub(crate) fn short_of_need(&mut self, need_ns: Option<u64>) {
+        self.need_ns = need_ns;
+    }
+
     fn record(&mut self) -> Measured {
         self.recorded = true;
         let wall = self.started.elapsed();
@@ -684,6 +723,9 @@ impl Unit {
             if let Some(cpu_ns) = cpu_ns {
                 // 0 means "not measured": a completed unit used at least 1 ns.
                 LAST_CPU_NS[at].store(cpu_ns.max(1), SeqCst);
+                // A unit whose stages ended short of their work needs what
+                // that work shows (`short_of_need`) when that is more.
+                NEED_CPU_NS[at].store(self.need_ns.map_or(cpu_ns, |need| need.max(cpu_ns)).max(1), SeqCst);
             }
             STOPPED_RATE[at].store(0, SeqCst);
             STOPPED_CAUSE[at].store(0, SeqCst);
@@ -746,6 +788,9 @@ pub struct KindStatus {
     pub cpu_ns: u64,
     pub last_wall_ns: Option<u64>,
     pub last_cpu_ns: Option<u64>,
+    /// The CPU a unit is admitted on (`need`): the last completed unit's,
+    /// or more where its stages ended short of their work.
+    pub need_cpu_ns: Option<u64>,
     /// The rate (cores) the last unit obtained when it was stopped for want
     /// of CPU; none starts until the host delivers more. `None` once a unit
     /// has completed.
@@ -767,6 +812,7 @@ impl KindStatus {
             cpu_ns: UNIT_CPU_NS[at].load(SeqCst),
             last_wall_ns: (units != 0).then(|| LAST_WALL_NS[at].load(SeqCst)),
             last_cpu_ns: Some(LAST_CPU_NS[at].load(SeqCst)).filter(|&cpu| cpu != 0),
+            need_cpu_ns: Some(NEED_CPU_NS[at].load(SeqCst)).filter(|&cpu| cpu != 0),
             stopped_at_rate_cores: STOPPED_RATE[at].load(SeqCst).checked_sub(1).map(cores),
             deferred: Causes::read(&DEFERRED[at]),
             waiting_on: Shortage::from_code(WAITING_ON[at].load(SeqCst)),
@@ -796,8 +842,12 @@ pub struct BackgroundStatus {
     /// Linux, before two samples, or while the observation is stale.
     pub cpus: Option<u64>,
     pub steal_share: Option<f64>,
-    /// Cores the host delivered: `cpus * (1 - steal_share)`.
+    /// Cores the host delivered, `cpus * (1 - steal_share)`, and no more
+    /// than the cgroup CPU quota.
     pub available_cpu_cores: Option<f64>,
+    /// The tightest cgroup CPU quota (`cpu.max`) over the Trader's
+    /// hierarchy; `None` where no level sets one.
+    pub cpu_quota_cores: Option<f64>,
     /// From `getrusage(RUSAGE_SELF)`: CPU rate of the whole Trader process.
     pub process_cpu_cores: Option<f64>,
     /// From `/proc/self/task/<tid>/stat`: CPU rate of the learning thread.
@@ -861,6 +911,10 @@ pub(crate) fn describe() -> String {
         ),
         None => "host CPU not measured".into(),
     };
+    let host = match resource_pressure::cpu().and_then(|cpu| cpu.quota_ppm) {
+        Some(quota) => format!("{host}, cgroup quota {:.2} cores", cores(quota)),
+        None => host,
+    };
     let host = match backlog_age_ns() {
         Some(age) => format!("{host}, oldest queued ingress record {} ms", age / 1_000_000),
         None => host,
@@ -879,7 +933,11 @@ pub(crate) fn status() -> BackgroundStatus {
     BackgroundStatus {
         cpus: cpu.map(|cpu| cpu.cpus),
         steal_share: cpu.map(|cpu| cores(cpu.steal_ppm)),
-        available_cpu_cores: cpu.map(|cpu| cores(cpu.cpus.saturating_mul(1_000_000u64.saturating_sub(cpu.steal_ppm)))),
+        available_cpu_cores: cpu.map(|cpu| {
+            let delivered = cpu.cpus.saturating_mul(1_000_000u64.saturating_sub(cpu.steal_ppm));
+            cores(cpu.quota_ppm.map_or(delivered, |quota| delivered.min(quota)))
+        }),
+        cpu_quota_cores: cpu.and_then(|cpu| cpu.quota_ppm).map(cores),
         process_cpu_cores: cpu.map(|cpu| cores(cpu.process_ppm)),
         background_cpu_cores: cpu.map(|cpu| cores(cpu.learning_ppm)),
         foreground_demand_cores: rate.as_ref().filter(|rate| rate.delivered != 0).map(|rate| {
@@ -919,5 +977,68 @@ pub(crate) fn status() -> BackgroundStatus {
         solve_requests_merged: 0,
         solve_need_cpu_ns: None,
         solve_budget_ns: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu(cpus: u64, steal_ppm: u64, process_ppm: u64, learning_ppm: u64, quota_ppm: Option<u64>) -> resource_pressure::Cpu {
+        resource_pressure::Cpu { cpus, steal_ppm, process_ppm, learning_ppm, quota_ppm }
+    }
+
+    /// A solve of 0.3 s of CPU with a 1 s budget.
+    const NEED: Need = Need { cpu_ns: 300_000_000, budget_ns: 1_000_000_000 };
+
+    #[test]
+    fn the_cgroup_quota_caps_what_background_work_obtains() {
+        // Two idle cores, but a quota of 1.2 cores of which the foreground
+        // consumes 1: 0.2 of a core is left, short of the 0.3 the solve needs.
+        let quoted = rate_of(cpu(2, 0, 1_000_000, 0, Some(1_200_000)), 0);
+        assert_eq!((quoted.unquoted, quoted.spare, quoted.obtainable), (1_000_000, 200_000, 200_000));
+        assert_eq!(rate_shortage(&quoted, Some(NEED)), Some(Shortage::CpuQuota));
+        // Without the quota the same host admits it.
+        let unquoted = rate_of(cpu(2, 0, 1_000_000, 0, None), 0);
+        assert_eq!(rate_shortage(&unquoted, Some(NEED)), None);
+        // The quota charges consumption, not guest time: under 50% steal the
+        // foreground occupies 2 cores' guest time but consumes 1.
+        let stolen = rate_of(cpu(8, 500_000, 1_000_000, 0, Some(1_500_000)), 0);
+        assert_eq!(stolen.spare, 500_000);
+        assert_eq!(rate_shortage(&stolen, Some(NEED)), None);
+    }
+
+    #[test]
+    fn steal_and_the_foreground_are_named_apart() {
+        // Steal 80% on one core: 0.2 of a core delivered, the foreground idle.
+        let stolen = rate_of(cpu(1, 800_000, 0, 0, None), 0);
+        assert_eq!(rate_shortage(&stolen, Some(NEED)), Some(Shortage::Steal));
+        // Two cores without steal, the foreground occupying 1.8 of them.
+        let busy = rate_of(cpu(2, 0, 1_800_000, 0, None), 0);
+        assert_eq!(rate_shortage(&busy, Some(NEED)), Some(Shortage::ForegroundCpu));
+        // The event thread behind 80% of the interval on an idle host.
+        let behind = rate_of(cpu(2, 0, 0, 0, None), 800_000);
+        assert_eq!(rate_shortage(&behind, Some(NEED)), Some(Shortage::IngressBacklog));
+        // A need no core completes within its budget.
+        let whole = rate_of(cpu(2, 0, 0, 0, None), 0);
+        assert_eq!(rate_shortage(&whole, Some(Need { cpu_ns: 2_000_000_000, ..NEED })), Some(Shortage::Deadline));
+    }
+
+    #[test]
+    fn a_solve_stopped_short_is_admitted_on_the_need_its_work_shows() {
+        let kind = Kind::LearningStatus;
+        let mut unit = Unit::begin(kind);
+        let started = Instant::now();
+        let mut spin = 0u64;
+        while started.elapsed() < Duration::from_millis(5) {
+            spin = std::hint::black_box(spin.wrapping_add(1));
+        }
+        let need_ns = 10_000_000_000;
+        unit.short_of_need(Some(need_ns));
+        let measured = unit.end();
+        if let Some(cpu_ns) = measured.cpu_ns {
+            assert_eq!(need(kind, 1).map(|need| need.cpu_ns), Some(need_ns));
+            assert_eq!(LAST_CPU_NS[kind as usize].load(SeqCst), cpu_ns.max(1));
+        }
     }
 }
