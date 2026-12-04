@@ -2239,7 +2239,7 @@ mod tests {
             rows: vec![CycleRow {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
                 holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0, seconds_slack: 0.0,
-                flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()],
+                flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()], unanswered: 0.0,
             }],
             rejection: RejectionLaw {
                 share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),
@@ -2280,6 +2280,7 @@ mod tests {
             terminal_holding: vec![0.0], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, terminal_order_money: 0.0,
             terminal_order_seconds: 0.0, terminal_order_capital_seconds: 0.0,
+            ended_error: vec![0.0], running_error: 0.0,
             error: super::super::kernel::TruncationError::default(),
         };
         // The whole cycle: it ends at 1 s with nothing filled, paid 1 there.
@@ -2340,6 +2341,7 @@ mod tests {
                 terminal_holding: vec![0.0; 2], filled_lots: ended[1], price_moves: 0.0, recede_moves: 0.0,
                 terminal_filled_lots: 0.0, terminal_price_moves: 0.0, terminal_order_money: 0.0,
                 terminal_order_seconds: 0.0, terminal_order_capital_seconds: 0.0,
+                ended_error: vec![0.0; 2], running_error: 0.0,
                 error: super::super::kernel::TruncationError::default(),
             }
         }).collect();
