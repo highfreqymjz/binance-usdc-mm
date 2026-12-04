@@ -284,6 +284,7 @@ pub(crate) struct Event {
 /// inventory reads are valid only when the other continuation coordinates
 /// coincide; callers needing those coordinates can read the states instead.
 pub(crate) struct TerminalLaw {
+    horizon: u64,
     pub states: BTreeMap<State, f64>,
     /// Expected sum of conditional edge rewards up to this horizon.
     pub period_reward: f64,
@@ -291,6 +292,34 @@ pub(crate) struct TerminalLaw {
 }
 
 impl TerminalLaw {
+    /// K6 point value for a stopped-work law propagated to the actual
+    /// disposal boundary. Before that boundary work must be fully settled.
+    /// At the boundary the disposal value receives the full state, including
+    /// any remaining obligations. The supplied period reward is already net.
+    pub(crate) fn stopped_value(
+        &self,
+        mut empty: impl FnMut(&State, u64) -> Result<f64>,
+        mut disposal: impl FnMut(&State) -> Result<f64>,
+        work: &mut dyn SolverWork,
+    ) -> Result<f64> {
+        work.charge(self.states.len())?;
+        let mut value = self.period_reward;
+        for (state, mass) in &self.states {
+            let continuation = if state.time == self.horizon {
+                disposal(state)?
+            } else if state.time < self.horizon && state.settled() {
+                empty(state, self.horizon - state.time)?
+            } else {
+                return Err("joint path stopped before settlement or after the deadline".into());
+            };
+            value += mass * continuation;
+            if !value.is_finite() {
+                return Err("non-finite joint stopping value".into());
+            }
+        }
+        Ok(value)
+    }
+
     pub fn tail(&self, bid: u64, ask: u64) -> f64 {
         self.joint_tail(bid, ask)
     }
@@ -669,6 +698,7 @@ fn propagate_until(
         }
     }
     Ok(TerminalLaw {
+        horizon,
         states: terminal,
         period_reward,
         risk,
@@ -729,6 +759,44 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_uses_disposal_for_both_settled_and_outstanding_orders() {
+        let mut state = start();
+        state.orders[1] = None;
+        let mut budget = usize::MAX;
+        let law = stopped_work(
+            state,
+            4,
+            |_| Ok([(1, true), (4, true), (4, false)].into_iter().map(|(time, fill)| Event {
+                mass: if time == 1 { 0.5 } else { 0.25 },
+                time,
+                market: 0,
+                changes: if fill { vec![Change::Serve { side: 0, lots: 1 }] } else { vec![] },
+            }).collect()),
+            |_, _, _| Ok(2.0),
+            &mut budget,
+        ).unwrap();
+
+        let value = law.stopped_value(
+            |end, remaining| {
+                assert!(end.settled());
+                assert_eq!(remaining, 3);
+                Ok(6.0)
+            },
+            |end| {
+                assert_eq!(end.time, 4);
+                Ok(if end.settled() { 4.0 } else { -8.0 })
+            },
+            &mut budget,
+        ).unwrap();
+        assert_eq!(value, 4.0);
+        assert!(law.stopped_value(
+            |_, _| Ok(6.0),
+            |end| if end.settled() { Ok(4.0) } else { Err("missing disposal value".into()) },
+            &mut budget,
+        ).is_err());
+    }
+
+    #[test]
     fn unanswered_cancel_costs_one_second_even_without_fills() {
         let state = State {
             orders: [start().orders[0], None],
@@ -765,12 +833,12 @@ mod tests {
         )
         .unwrap();
         let empty_value = |remaining: u64| remaining as f64;
-        let stopped = law
-            .states
-            .iter()
-            .map(|(s, p)| p * empty_value(horizon - s.time))
-            .sum::<f64>();
-        assert_eq!(law.period_reward + stopped - empty_value(horizon), -1.0);
+        let stopped = law.stopped_value(
+            |_, remaining| Ok(empty_value(remaining)),
+            |_| unreachable!("the cancellation settled before the deadline"),
+            &mut budget,
+        ).unwrap();
+        assert_eq!(stopped - empty_value(horizon), -1.0);
     }
 
     #[test]
