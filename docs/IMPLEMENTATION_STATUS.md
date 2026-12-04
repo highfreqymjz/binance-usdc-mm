@@ -2,7 +2,7 @@
 
 唯一设计及数学/经营验收见 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。任务边界见 #406–411，#485 协调集成并汇总证据。此页记录进度与阻塞。
 
-## 2026-12-04 K7 动作差误差与标签（#678、#682 已合并；持有表只读 PR 在审）
+## 2026-12-04 K7 动作差误差与标签（#678、#682、#689 已合并）
 
 - 已合并（#678）：两侧后续成交联合尾取 Fréchet 可行支持（`JointTable`）；价值读数按每个相邻库存对自己的 D_k 计 Σ|w|D_k，新增一张单时与被比较方案共有的读数相消；新增一张单的候选在同一 θ 下求 Σ J·(B_a − B_0)；按对侧成交分布折叠 V（`Fold`）。
 - #682：ε_num 只含同一声明模型下的数值误差，分两项：价值读数（含每手余单在途窗口所读应答律的稀疏误差）与命令状态份额。参考漂移（`OrderingCheck::largest_projection_error`）不进 ε、不作全局门。在途命令份额按条件律 min(1, 2D/s_min)。新 Post 的拒单回执尾加 d₀×最后回执时间。
@@ -11,8 +11,9 @@
 - 估值失败带类型：`Unvalued { cause, reason }`，`Cause` 为 Model / Coverage / Numerical / Budget，没有从裸字符串的转换，每个失败点在发生处写明原因。Coverage 记入 `search_incomplete`，Numerical 记入 `numerical_unresolved`，`model_unidentified` 只剩缺律和跨闭类差分。序列化无改动（`prices_unknown` 仍是 Model 与 Numerical 两类行的合计）。
 - 额度续值表：`QuotaTable::solve` 的速率项 E[(A − m)⁺] 改按排序后的后缀和一次二分读出，积分方法与容差不变（数学上相同，浮点求和顺序不同）。本机无单场景 P50/P99 83.1/84.9 → 34.4/35.9 ms，计数不变（4 行、1357 个数量、0 定号、828 误差内）。改后采样占比：V 读数 18%，行内两侧循环 17%，队列逐手律 13%，额度表 11%，两侧联合表 7%，分配 5%。
 - 基准（`docs/handoff/decision_latency`）在首次决策后按 Learner 的入口补解登记的深度；计时段内 `queue continuation:` 求解 0 次。resting / inflight 两个场景在当前 main 的参考下基准线读到跨闭类差分，整个决策 Unknown（0.18 / 0.23 ms，没有估值），不是有效延迟数字。
+- #690 应答律误差：发布表与未稀疏化模型的数值比较使用生存下界 Ŝ−T。模型与证据的统计比较使用 Ŝ−T−R，只影响 `ranking_unproven` 和 `statistical_error`。无发布条件律的在途读数记未识别。在途支付的条件 CDF 界乘各窗口到未答原子的支付总变差。拒单回执尾保留显式未答质量及其等待成本，有限区间的 CDF 校正只用 T。静态核对，未编译或运行测试。
 - 表外路径的可执行检查（基准参数 `thickbook`、`resting deepqueue`，检查不过则进程非零退出）：发布后盘口两档变厚时，首次决策不解表、2 行记未覆盖、2 行记截断、`search_incomplete` 为真、`no_positive_edge` 为假；后台入口解完后下一次决策 0 行未覆盖、4 行全估值。在簿订单的队列信念超出持有表时首次决策 Unknown 等待，后台解完后下一次决策不再等待。等待只由这张单自己所在侧与深度的欠解决定（`QueueServiceLaw::cover_owed`）：欠解结束后解到了就正常估值，没解到就保护撤单，另一张单的等待不拦这次撤单；等待期间基准线 Keep 读不到这张单余单的价值，两侧都没有参照，决策返回 Unknown。
-- 未完成：额度续值表仍是决策线程上每次决策一次的积分（τ 每次不同，不能跨决策复用同一结果；要挪到后台需要按 τ 发布轨迹并改序列化）；无严格证书时不能在保持标签不变的前提下跳过估值（`model_unidentified`、`search_incomplete` 和经验 Â 都来自估值本身）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列律」仍让整个决策 Unknown；在途窗口之间按线性读的插值误差未计入 ε；kernel.rs 里 `queue_continuation`、`queue_continuation_covering` 已无调用者，由内核会话删除。
+- 未完成：额度续值表仍是决策线程上每次决策一次的积分（τ 每次不同，不能跨决策复用同一结果；要挪到后台需要按 τ 发布轨迹并改序列化）；无严格证书时不能在保持标签不变的前提下跳过估值（`model_unidentified`、`search_incomplete` 和经验 Â 都来自估值本身）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列律」仍让整个决策 Unknown；在途窗口之间按线性读的插值误差未计入 ε。
 
 ## 2026-12-03 晚 K6 时间方向数值法修订（本地负责人接手后，main 079bbaef）
 

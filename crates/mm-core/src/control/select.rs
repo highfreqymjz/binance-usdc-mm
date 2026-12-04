@@ -1516,9 +1516,8 @@ struct RemainderLot {
     segment: (usize, f64),
     /// The most `fill`, `mark` and `capital` are off for the thinning of
     /// the answer law whose flight windows they are mixed over (`flight`):
-    /// the conditional weights of the windows and of the unanswered share
-    /// move by at most `InFlight::conditional_error` in total mass, each
-    /// quantity by that times its variation across the windows.
+    /// the conditional CDF error (`LiveScan::flight_cdf_error`) times
+    /// each payoff's variation over the windows and the unanswered atom.
     command: [f64; 3],
     /// Seconds the lot's margin is held after the row.
     capital: f64,
@@ -1970,6 +1969,12 @@ struct LiveScan<'a> {
     /// 冒充严格优势"): an advantage beyond them is positive, and one below
     /// them negative, by that estimate only.
     certified: bool,
+    /// The largest statistical part of the command-law errors any read of
+    /// this decision met (`fill::conditional_share_parts`, the resolution
+    /// of the answer laws' evidence): the prediction error of the
+    /// identified model, not in ε. A winner chosen beside a positive one
+    /// has no proven ranking (R3 §11).
+    statistical: std::cell::Cell<f64>,
 }
 
 impl LiveScan<'_> {
@@ -2237,16 +2242,30 @@ impl LiveScan<'_> {
     /// thinned law: its acceptance is the rejection support and its share
     /// in the book ranges from nothing to all of it (`Marginals::post`), so
     /// the whole support of its masses is already in the value's range.
-    fn side_discretization(&self, side: &SideLaw) -> Outcome<f64> {
-        match *side {
-            SideLaw::Empty | SideLaw::Following(_) => Ok(0.0),
+    /// [numerical, statistical]: the thinning of the published tables, in
+    /// ε, and the resolution of their evidence, which only leaves the
+    /// ranking unproven (`statistical`).
+    fn side_discretization(&self, side: &SideLaw) -> Outcome<[f64; 2]> {
+        let parts = match *side {
+            SideLaw::Empty | SideLaw::Following(_) => [0.0; 2],
             SideLaw::One(generation) => match generation.life {
-                Life::Resting => Ok(0.0),
-                Life::Posted if generation.order.age == 0.0 => Ok(0.0),
-                life => self.clock.share_error(life, generation.order.age).model(),
+                Life::Resting => [0.0; 2],
+                Life::Posted if generation.order.age == 0.0 => [0.0; 2],
+                life => self.clock.share_error(life, generation.order.age).model()?,
             },
-            SideLaw::Amend { new, .. } => self.clock.share_error(Life::Amended, new.order.age).model(),
-        }
+            SideLaw::Amend { new, .. } => self.clock.share_error(Life::Amended, new.order.age).model()?,
+        };
+        self.statistical.set(self.statistical.get().max(parts[1]));
+        Ok(parts)
+    }
+
+    /// Uniform conditional CDF error from thinning of this flight's clock.
+    /// The statistical comparison only informs ranking.
+    fn flight_cdf_error(&self, flight: &kernel::InFlight, life: Life) -> Outcome<f64> {
+        let [thinning, resolution] = self.clock.flight_discretization(life).model()?;
+        let [moved, unsure] = super::fill::conditional_share_parts(flight.alive, thinning, resolution);
+        self.statistical.set(self.statistical.get().max(unsure));
+        Ok(moved)
     }
 
     /// V(lots, t) on the segment of t (`PointValueStrip::value`'s own read).
@@ -2338,6 +2357,9 @@ impl LiveScan<'_> {
         let start = alive(elapsed).model()?;
         if !(0.0..=1.0).contains(&start) {
             return Err(Unvalued::numerical("Unknown: the command answer law's survival is not a probability"));
+        }
+        if start == 0.0 {
+            return Err(Unvalued::model("Unknown: the published command clock has no conditional law at this age"));
         }
         let lawless = std::cell::Cell::new(false);
         let flight = std::rc::Rc::new(self.continuation.in_flight(
@@ -2440,11 +2462,11 @@ impl LiveScan<'_> {
         if !table.covers(x) {
             return Err(Unvalued::coverage("Unknown: queue position past the held queue continuation"));
         }
-        // [fill, mark, their variations across the unanswered share and
-        // every window]: the law's thinning can move the conditional mass
-        // to any of them, also to one the estimate gives no weight.
+        // Summation by parts bounds a CDF perturbation by the sum of
+        // adjacent payoff changes, including the final unanswered atom.
         let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
-        let (mut fills, mut marks) = ([lot.fill; 2], [lot.mark; 2]);
+        let (mut previous_fill, mut previous_mark) = (0.0, 0.0);
+        let (mut fill_variation, mut mark_variation) = (0.0, 0.0);
         for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
             let (within, within_mark) = match served {
                 Some((measure, pmf, impact)) => table.window_after(node, measure, pmf, impact, 0.0, x).model()?,
@@ -2452,10 +2474,11 @@ impl LiveScan<'_> {
             };
             fill += weight * within;
             mark += weight * within_mark;
-            fills = [fills[0].min(within), fills[1].max(within)];
-            marks = [marks[0].min(within_mark), marks[1].max(within_mark)];
+            fill_variation += (within - previous_fill).abs();
+            mark_variation += (within_mark - previous_mark).abs();
+            (previous_fill, previous_mark) = (within, within_mark);
         }
-        Ok([fill, mark, fills[1] - fills[0], marks[1] - marks[0]])
+        Ok([fill, mark, fill_variation + (lot.fill - previous_fill).abs(), mark_variation + (lot.mark - previous_mark).abs()])
     }
 
     /// The continuation lot at x (`lots`), without a carried change.
@@ -2552,7 +2575,7 @@ impl LiveScan<'_> {
             // The Cancel flight in front of the receded touch, from that
             // end's own time (no row change): its changes are in `recede_mark`.
             let in_front = self.flown_range(side, &cancel, None, &[(0, 1.0)], width, work)?;
-            let moved = cancel.conditional_error(self.clock.flight_discretization(Life::Cancelling).model()?);
+            let moved = self.flight_cdf_error(&cancel, Life::Cancelling)?;
             for (j, (raw, &[flown, flown_mark, flown_range, mark_range])) in (1..=width).zip(over_queue.iter().zip(&in_front)) {
                 let lot = kernel::ContinuationLot {
                     mark: raw.mark + raw.fill * change,
@@ -2588,9 +2611,7 @@ impl LiveScan<'_> {
             } else {
                 self.flight(present.life, age + row.elapsed_seconds, work)?
             };
-            let moved = flight.conditional_error(
-                self.clock.flight_discretization(if resting { Life::Cancelling } else { present.life }).model()?,
-            );
+            let moved = self.flight_cdf_error(&flight, if resting { Life::Cancelling } else { present.life })?;
             // The remaining flight of the answered share is within the
             // longest published window.
             let longest = self.continuation.windows.last().copied().unwrap_or(0.0);
@@ -2611,7 +2632,7 @@ impl LiveScan<'_> {
                     request: if resting { 1.0 - now(j) } else { 0.0 },
                     command: [
                         moved * flown_range, moved * (mark_range + flown_range * change.abs()),
-                        moved * longest * (1.0 - now(j)),
+                        moved * (2.0 * longest) * (1.0 - now(j)),
                     ],
                 });
             }
@@ -3208,13 +3229,14 @@ impl LiveScan<'_> {
         let new_post = matches!(action.target, SideLaw::One(generation) if generation.life == Life::Posted && generation.order.age == 0.0)
             || matches!(action.target, SideLaw::Following(_));
         let refusal_seconds = if new_post && self.capital_weight != 0.0 {
-            // The receipt law is published thinned: its CDF is within d₀ of
-            // the full one up to its last receipt, so the expected time
-            // past the review is at most d₀ times that receipt time more.
+            self.statistical.set(self.statistical.get().max(self.clock.resolution().model()?[0]));
+            // The structural tail already prices the outstanding rejection
+            // mass after the last published receipt. Up to that receipt,
+            // allow for the CDF's thinning across the integrated interval.
             *self.refusal_tail.get_or_init(|| {
                 let bound = kernel::InventoryReview::post_refusal_tail_seconds(&self.clock, &self.rows, work).lawful()?;
                 let last = self.clock.closed_post_refusals().model()?.last().map_or(0.0, |point| point.seconds);
-                Ok(bound + self.clock.post_rejected_discretization().model()? * last)
+                Ok(bound + self.clock.thinning().model()?[0] * last)
             }).as_ref().map_err(Clone::clone)?
         } else {
             0.0
@@ -4280,7 +4302,7 @@ impl Search<'_, '_> {
                 // [J_a(θ) − J_0(θ)], rectangular in the two plans' unknowns;
                 // its slack, at most the baseline's own width max J_0 −
                 // min J_0, is recorded (`Search::relaxed`).
-                let read = self.scan.side_discretization(&action.target)?.max(self.scan.side_discretization(&action.other)?);
+                let read = self.scan.side_discretization(&action.target)?[0].max(self.scan.side_discretization(&action.other)?[0]);
                 let read_keep = self.keep_discretization;
                 let compare = |corner: usize, valued: &Valued, offset: usize| -> Result<([f64; 2], [f64; 2], [f64; 2], [f64; 2])> {
                     let [quota, own_quota] = *quotas.get(corner).ok_or("request quota lacks an inventory of the support")?;
@@ -4835,6 +4857,7 @@ fn score_live_candidates(
         folds: Default::default(),
         steps,
         certified,
+        statistical: Default::default(),
     };
     // A new generation joins the back of its level: the others' displayed
     // lots there are ahead of it.
@@ -5013,7 +5036,7 @@ fn score_live_candidates(
     let mut search = Search {
         scan: &scan, starting_inventories, keep: keep.clone(),
         step_error: scan.values.step_error(window.clone()),
-        keep_discretization: scan.side_discretization(&side_of(first))?.max(scan.side_discretization(&side_of(-first))?),
+        keep_discretization: scan.side_discretization(&side_of(first))?[0].max(scan.side_discretization(&side_of(-first))?[0]),
         nearest: None, uncertified_negative: 0, unvalued: [0; 2],
         results: Vec::new(), ranked: Default::default(),
         coverage: LiveScanCoverage { quantities_valued: 1, orders_in_flight, ..LiveScanCoverage::default() },
@@ -5439,11 +5462,20 @@ fn score_live_candidates(
     // counted with the uncovered rows above.
     let model_unidentified = unvalued[0] > 0 || coverage.cross_class_skipped > 0;
     let unresolved = unresolved + unvalued[1] as usize;
+    // The statistical part of the command-law errors is the prediction
+    // error of the identified model: it is in no ε, and a winner chosen
+    // beside it has no proven ranking. Its effect on each advantage is not
+    // computed, so no ranking is called proven while any read met one.
+    let statistical = scan.statistical.get();
     let ranking_unproven = chosen.as_ref().is_some_and(|&(advantage, index, offset, ..)| {
         let floor = advantage - results[index].error[offset];
-        search_incomplete || results.iter().enumerate().any(|(at, result)| (0..result.high.len())
+        search_incomplete || statistical > 0.0 || results.iter().enumerate().any(|(at, result)| (0..result.high.len())
             .any(|other| (at, other) != (index, offset) && result.high[other] + result.error[other] >= floor))
     });
+    if statistical > 0.0 {
+        decision.omissions.push(("statistical_error".into(), format!(
+            "a share of a command state read at this cut is off by up to {statistical:.3e} for the resolution of the answer laws' evidence (a statistical error of the identified model, in no ε): the ranking of a winner is not proven")));
+    }
     // A winner signed against an empirical error estimate is positive by
     // that estimate, not by a strict certificate (R3 §9, §11): it is
     // recorded with its Â and ε, is not `positive_economic_advantage`, and
@@ -5576,21 +5608,31 @@ mod tests {
         Baseline, Cause, Caused, Fold, QuotaTable, JointTable, Marginals, RemainderLot, Shifted, StatusFacts, action_error, couplings, exceeds_error,
         live_status, reach_ends, relative_cells, relaxed_row_bounds, row_ranges, solver_resource_exhausted,
     };
-    use super::super::fill::conditional_share_error;
+    use super::super::fill::conditional_share_parts;
 
     /// R3 §4/K2: a share of the conditional law (F(t) − F(a))/S(a) read
-    /// from an estimate within D of the truth is within min(1, 2D/s_min),
-    /// s_min = Ŝ(a) − D, for every truth the estimate allows; with no
-    /// positive s_min the bound is the whole share.
+    /// from an estimate within D of the truth is within 2D/s_min, s_min =
+    /// Ŝ(a) − D, for every clock the estimate allows. The bound for two
+    /// successive perturbations follows by the triangle inequality.
     #[test]
     fn a_conditional_share_stays_within_its_error() {
-        for (answered, d) in [(0.0, 0.01), (0.3, 0.015625), (0.9, 0.015625), (0.98, 0.015625), (0.5, 0.0)] {
-            let bound = conditional_share_error(answered, d);
-            assert!((0.0..=1.0).contains(&bound));
-            if 1.0 - answered - d <= 0.0 {
-                assert_eq!(bound, 1.0);
+        for (answered, thinning, resolution) in [
+            (0.0, 0.01, 0.0), (0.3, 0.015625, 0.0), (0.3, 0.0, 0.015625), (0.3, 0.01, 0.005625), (0.9, 0.01, 0.005625),
+            (0.98, 0.015625, 0.0), (0.5, 0.0, 0.0),
+        ] {
+            let d = thinning + resolution;
+            let survival = 1.0 - answered;
+            let parts = conditional_share_parts(survival, thinning, resolution);
+            assert!(parts.iter().all(|part| (0.0..=1.0).contains(part)));
+            assert_eq!(parts[0], conditional_share_parts(survival, thinning, 0.0)[0]);
+            if survival - d <= 0.0 {
+                assert_eq!(parts[1], f64::from(u8::from(resolution > 0.0)));
                 continue;
             }
+            // A law without one source of error has none of its part.
+            assert_eq!(parts[0] == 0.0, thinning == 0.0);
+            assert_eq!(parts[1] == 0.0, resolution == 0.0);
+            let bound = (parts[0] + parts[1]).min(1.0);
             // Every true (F(a), F(t)) within d of the estimate, monotone.
             for step in 0..=20 {
                 let later = answered + (1.0 - answered) * step as f64 / 20.0;
@@ -5605,8 +5647,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(conditional_share_error(0.99, 0.02), 1.0);
-        assert_eq!(conditional_share_error(0.2, f64::NAN), 1.0);
+        assert_eq!(conditional_share_parts(0.01, 0.02, 0.0), [1.0, 0.0]);
+        assert_eq!(conditional_share_parts(0.01, 0.0, 0.02), [0.0, 1.0]);
+        assert_eq!(conditional_share_parts(0.8, f64::NAN, 0.0), [1.0, 0.0]);
+        assert_eq!(conditional_share_parts(0.8, 0.0, f64::NAN), [0.0, 1.0]);
     }
 
     /// The quota table against the closed form of its equation for one
