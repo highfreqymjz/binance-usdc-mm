@@ -2570,10 +2570,45 @@ fn calendar_collocation(
     // time the uncut tables take the row's removal at).
     let mut point_means: Vec<Vec<(f64, f64)>> = Vec::with_capacity(15 * panels);
     // Per point, each of its rows' own classes (their sum is the point's).
+    // The rows of one source (the same trade, touch change and shift) are
+    // the buckets of its time support and share its density, so a panel's
+    // integrand is smooth across them while a narrow bucket may hold none
+    // of the panel's points: a row's part of a panel is the integral of the
+    // panel's interpolant over the row's own bucket, each point's density
+    // at the weight ∫ ℓ_i over that bucket (the Kronrod rule on it, exact
+    // for the interpolant) in place of the panel's weight.
     let mut point_rows: Vec<Vec<(usize, Vec<f64>)>> = Vec::with_capacity(points);
     let mut of_rows: Vec<(usize, Vec<f64>)> = Vec::new();
+    let same_source = |a: &QueueEventRow, b: &QueueEventRow| a.trade == b.trade && a.shift == b.shift && a.touch_changed == b.touch_changed;
+    let buckets: Vec<(f64, f64)> = rows.iter().map(|row| {
+        let lower = rows.iter().filter(|other| same_source(row, other) && other.support_upper_seconds < row.support_upper_seconds)
+            .map(|other| other.support_upper_seconds).fold(0.0, f64::max);
+        (lower, row.support_upper_seconds)
+    }).collect();
+    // A row's mates: itself and the other buckets of its source (rows of
+    // the same kind whose supports overlap its own are another source's).
+    let mates: Vec<Vec<usize>> = (0..rows.len()).map(|row| (0..rows.len()).filter(|&other| other == row
+        || (same_source(&rows[row], &rows[other]) && (buckets[other].1 <= buckets[row].0 || buckets[row].1 <= buckets[other].0))).collect()).collect();
+    work.charge(rows.len().saturating_mul(rows.len()).saturating_add(panels.saturating_mul(rows.len()).saturating_mul(15 * 15)))?;
     for panel in 0..panels {
         let (center, half) = (edges[panel].midpoint(edges[panel + 1]), (edges[panel + 1] - edges[panel]) / 2.0);
+        // ∫ ℓ_i over a part [lo, hi] of the panel, every point i.
+        let mut parts: Vec<((f64, f64), [f64; 15])> = Vec::new();
+        let mut part_weights = |lo: f64, hi: f64| -> [f64; 15] {
+            if let Some(held) = parts.iter().find(|held| held.0 == (lo, hi)) {
+                return held.1;
+            }
+            let (middle, reach) = (lo.midpoint(hi), (hi - lo) / 2.0);
+            let (mut weights, mut basis) = ([0.0_f64; 15], [0.0_f64; 15]);
+            for &(node, weight, _) in &rule {
+                lagrange_basis(&kronrod_points, &kronrod_weights, (middle + reach * node - center) / half, &mut basis);
+                for (sum, &ell) in weights.iter_mut().zip(&basis) {
+                    *sum += reach * weight * ell;
+                }
+            }
+            parts.push(((lo, hi), weights));
+            weights
+        };
         for (index, &(node, weight, gauss)) in rule.iter().enumerate() {
             let (point, t) = (15 * panel + index, center + half * node);
             point_seconds.push(t);
@@ -2583,14 +2618,26 @@ fn calendar_collocation(
             let mut means: Vec<(f64, f64)> = Vec::new();
             for piece in &pieces {
                 classes.add(&mut point_classes[point * width..(point + 1) * width], piece, half * weight)?;
-                let mean = rows.get(piece.row).ok_or("queue calendar piece outside the law's rows")?.elapsed_seconds;
-                match means.iter_mut().find(|entry| entry.0 == mean) {
-                    Some(entry) => entry.1 += half * weight * piece.mass,
-                    None => means.push((mean, half * weight * piece.mass)),
+                let &(lower, upper) = buckets.get(piece.row).ok_or("queue calendar piece outside the law's rows")?;
+                if !(lower <= t && t < upper) {
+                    return Err("Unknown: a row of the step's time law has density outside its bucket of the law's rows".into());
                 }
-                let mut own = vec![0.0_f64; width];
-                classes.add(&mut own, piece, half * weight)?;
-                of_rows.push((piece.row, own));
+                for &mate in &mates[piece.row] {
+                    let (lo, hi) = (buckets[mate].0.max(edges[panel]), buckets[mate].1.min(edges[panel + 1]));
+                    if !(lo < hi) {
+                        continue;
+                    }
+                    let share = if lo == edges[panel] && hi == edges[panel + 1] { half * weight } else { part_weights(lo, hi)[index] };
+                    let of_mate = CalendarPiece { row: mate, ..*piece };
+                    let mean = rows[mate].elapsed_seconds;
+                    match means.iter_mut().find(|entry| entry.0 == mean) {
+                        Some(entry) => entry.1 += share * piece.mass,
+                        None => means.push((mean, share * piece.mass)),
+                    }
+                    let mut own = vec![0.0_f64; width];
+                    classes.add(&mut own, &of_mate, share)?;
+                    of_rows.push((mate, own));
+                }
             }
             point_means.push(means);
             point_rows.push(std::mem::take(&mut of_rows));
@@ -3063,14 +3110,14 @@ fn calendar_collocation(
         };
         // The node equations.
         let mut known = [0.0_f64; CAL_KINDS + 1];
-        let mut rows = [vec![0.0_f64; nodes], vec![0.0_f64; nodes], vec![0.0_f64; nodes]];
+        let mut node_rows = [vec![0.0_f64; nodes], vec![0.0_f64; nodes], vec![0.0_f64; nodes]];
         for g in 0..nodes {
-            gather(&targets[g], 0, &mut known, &mut rows);
+            gather(&targets[g], 0, &mut known, &mut node_rows);
             right[g * CAL_KINDS..(g + 1) * CAL_KINDS].copy_from_slice(&known[..CAL_KINDS]);
             for h in 0..nodes {
-                matrix[g * nodes + h] = if g == h { 1.0 } else { 0.0 } - rows[0][h];
-                change_matrix[g * nodes + h] = rows[1][h];
-                change_matrix[nodes * nodes + g * nodes + h] = rows[2][h];
+                matrix[g * nodes + h] = if g == h { 1.0 } else { 0.0 } - node_rows[0][h];
+                change_matrix[g * nodes + h] = node_rows[1][h];
+                change_matrix[nodes * nodes + g * nodes + h] = node_rows[2][h];
             }
         }
         lu_factor(&mut matrix, nodes, &mut pivots)?;
@@ -3131,15 +3178,15 @@ fn calendar_collocation(
             let target = &targets[nodes + c];
             let mut read = [[0.0_f64; CAL_KINDS]; 2];
             for (rule_index, out) in read.iter_mut().enumerate() {
-                gather(target, rule_index, &mut known, &mut rows);
+                gather(target, rule_index, &mut known, &mut node_rows);
                 out.copy_from_slice(&known[..CAL_KINDS]);
                 for h in 0..nodes {
                     let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
                     for kind in 0..CAL_KINDS {
-                        out[kind] += rows[0][h] * held[kind];
+                        out[kind] += node_rows[0][h] * held[kind];
                     }
                     for (kind, from, absolute) in through {
-                        out[kind] += rows[absolute][h] * held[from];
+                        out[kind] += node_rows[absolute][h] * held[from];
                     }
                 }
             }
@@ -3155,16 +3202,16 @@ fn calendar_collocation(
         }
         // The right side at the verification points (the Kronrod rule).
         for c in 0..2 * nodes {
-            gather(&targets[2 * nodes + c], 0, &mut known, &mut rows);
+            gather(&targets[2 * nodes + c], 0, &mut known, &mut node_rows);
             let out = &mut right_finest[c * CAL_KINDS..(c + 1) * CAL_KINDS];
             out.copy_from_slice(&known[..CAL_KINDS]);
             for h in 0..nodes {
                 let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
                 for kind in 0..CAL_KINDS {
-                    out[kind] += rows[0][h] * held[kind];
+                    out[kind] += node_rows[0][h] * held[kind];
                 }
                 for (kind, from, absolute) in through {
-                    out[kind] += rows[absolute][h] * held[from];
+                    out[kind] += node_rows[absolute][h] * held[from];
                 }
             }
         }
@@ -3386,6 +3433,27 @@ fn calendar_collocation(
                 into[3] += part[CAL_REST];
                 into[4] += part[CAL_RECEDE];
                 into[5] += part[CAL_RECEDE_MARK];
+            }
+        }
+        // The rows' parts are the limit's own equation split by first row:
+        // they sum to the whole law but for the rounding of the sums. A
+        // position where they do not has no law by row, and the tables are
+        // not published with one.
+        {
+            let parts = &by_row[(x - 1) * rows.len() * 6..x * rows.len() * 6];
+            let whole = [whole_law[CAL_FILL], whole_law[CAL_MARK], fill_time, whole_law[CAL_REST], whole_law[CAL_RECEDE], whole_law[CAL_RECEDE_MARK]];
+            for (field, &value) in whole.iter().enumerate() {
+                // A price change's summands are at most the whole law's
+                // |C|⁺ + |C^R|⁺ in all.
+                let marks = if field == 1 || field == 5 { whole_law[CAL_ABS_MARK].abs() + whole_law[CAL_ABS_RECEDE_MARK].abs() } else { 0.0 };
+                let (mut sum, mut size) = (0.0_f64, value.abs() + marks);
+                for part in parts.chunks_exact(6) {
+                    sum += part[field];
+                    size += part[field].abs();
+                }
+                if !((sum - value).abs() <= f64::EPSILON * size * (points * (m + 2) + rows.len()) as f64) {
+                    return Err(format!("Unknown: the calendar tables' whole law by row does not sum to the whole law at position {x} (entry {field}: {sum:e} against {value:e})"));
+                }
             }
         }
         mean_time[x - 1] = ((variation + lower_mass * mean_running) / denominator).min(1.0);
@@ -6196,6 +6264,43 @@ impl InventoryReview {
             }
             rows.push(row);
         }
+        // With calendar tables the rows' cycles are checked against the
+        // cycle of the whole law's lots (`CalendarTables::whole`), which
+        // they mix into: their ends' masses and the ends' whole time moment
+        // (`cycle_branch` is linear in the lots but for its cuts at zero,
+        // which act within the lots' errors). The ends' masses take each
+        // lot's fill at most three times and its receding end four (the
+        // change with j filled is fill_j − fill_{j+1}, its receding part
+        // recede_{j+1} − recede_j, the improving part their difference, and
+        // the filled end the last fill); the time moment telescopes over
+        // the lots' rest and fill times and takes the settled time on every
+        // changed mass. Rows that do not mix into it within the tables' own
+        // errors and the rounding give no cycle law: Unknown, not a law
+        // published with a wrong mass.
+        if let Some(calendar) = table.calendar.as_ref() {
+            steps.clear();
+            let (mut mass_error, mut seconds_error) = (0.0_f64, 0.0_f64);
+            for j in 1..=lots {
+                let (lot, error) = calendar.whole(queue + j)?;
+                steps.push(lot);
+                mass_error += 3.0 * error.fill + 4.0 * error.recede;
+                seconds_error += 2.0 * (error.rest_seconds + error.fill_seconds);
+            }
+            let whole = cycle_branch(1.0, &steps, &flight, settled, edge, s * u, &margins);
+            let total: f64 = rows.iter().map(|row| row.probability).sum();
+            let mixed = |field: &dyn Fn(&CycleRow) -> f64| rows.iter().map(|row| row.probability * field(row)).sum::<f64>();
+            let rounding = f64::EPSILON * (rows.len() * (count + 1)) as f64;
+            let apart: f64 = (0..=count).map(|k| (mixed(&|row| row.ended[k]) - total * whole.ended[k]).abs()).sum();
+            let seconds = |row: &CycleRow| row.ended_seconds.iter().sum::<f64>();
+            let seconds_apart = (mixed(&seconds) - total * seconds(&whole)).abs();
+            let seconds_allowed = seconds_error + settled * (mass_error + rounding) + rounding * seconds(&whole).abs();
+            if !(apart <= mass_error + rounding) || !(seconds_apart <= seconds_allowed) {
+                return Err(format!(
+                    "Unknown: the reference cycle's rows do not mix into the whole law's cycle (queue {queue}, {lots} lots: ends' masses apart {apart:e} past {:e}, their time moment apart {seconds_apart:e} past {seconds_allowed:e})",
+                    mass_error + rounding,
+                ));
+            }
+        }
         // The accepted Posts' answer delay (`PostDelay`), at the largest
         // accepted share of the support.
         let (answers, never) = clock.post_answers(1.0 - support.share.lower)?;
@@ -8148,6 +8253,24 @@ mod calendar_collocation_tests {
                 assert!((lot.fill_seconds - fill_seconds).abs() <= lot_error.fill_seconds + 1e-12,
                     "F x {x}: {} against {fill_seconds}, bound {:e}", lot.fill_seconds, lot_error.fill_seconds);
                 assert_eq!(tables.row_mean_bound(x).unwrap(), 0.0);
+                // The whole law by first row sums to the whole law, every
+                // row's part in its own place (four rows here).
+                let mut by_rows = super::ContinuationLot::default();
+                for index in 0..rows.len() {
+                    by_rows.add(&tables.whole_by_row(index, x).unwrap(), 1.0);
+                }
+                for (name, ours, theirs) in [
+                    ("W", by_rows.fill, lot.fill), ("C", by_rows.mark, lot.mark), ("F", by_rows.fill_seconds, lot.fill_seconds),
+                    ("D", by_rows.rest_seconds, lot.rest_seconds), ("R", by_rows.recede, lot.recede), ("C_R", by_rows.recede_mark, lot.recede_mark),
+                ] {
+                    assert!((ours - theirs).abs() <= 1e-12 * theirs.abs().max(1.0), "x {x} {name} by row: {ours} against {theirs}");
+                }
+                // The serving row alone fills the lot at the first event,
+                // and only at x = 1: its part of W is its mass there.
+                let serving = tables.whole_by_row(0, x).unwrap();
+                assert!(serving.fill >= if x == 1 { serve - 1e-12 } else { 0.0 } && serving.fill <= serve + 1e-12, "x {x}: {}", serving.fill);
+                let receding = tables.whole_by_row(3, x).unwrap();
+                assert!((receding.recede - recede).abs() <= 1e-12 && receding.fill == 0.0, "x {x}: {receding:?}");
                 for step in 1..=400 {
                     let v = last * (f64::from(step) / 400.0).powi(3);
                     let value = tables.at(v, x).unwrap();
