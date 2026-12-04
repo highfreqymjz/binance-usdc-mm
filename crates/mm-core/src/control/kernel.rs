@@ -862,7 +862,25 @@ impl InventoryReview {
                 Ok(breaks)
             })?;
             let previous = request.previous.and_then(|calendar| calendar.0.as_ref());
-            let (mut order, mut halvings) = previous.map_or((8, 0), |previous| (previous.grid.order, previous.grid.halvings));
+            // A renewed calendar starts at the previous one's order and
+            // panels, and a step below where that one reached its own
+            // target with room: the estimate falls geometrically in the
+            // order, so half the order has about its square root, and the
+            // order is halved when that is within this target (the panels
+            // likewise, when the quadrature's part alone is). The loop
+            // below still doubles it again if the estimate asks for it.
+            let (mut order, mut halvings) = previous.map_or((8, 0), |previous| {
+                let (mut order, mut halvings) = (previous.grid.order, previous.grid.halvings);
+                if let Some(&(reached, _, quadrature)) = previous.reached.get() {
+                    if order >= 16 && reached.sqrt() <= target {
+                        order /= 2;
+                    }
+                    if halvings > 0 && quadrature.sqrt() <= target {
+                        halvings -= 1;
+                    }
+                }
+                (order, halvings)
+            });
             let mut kept: Option<std::sync::Arc<CalendarLaw>> = None;
             let (mut rounds, mut stopped) = (0_usize, "the error bound within the target");
             // The last solve's measured cost against its estimate.
@@ -886,19 +904,20 @@ impl InventoryReview {
                 // scaled by the estimates' ratio (`queue_continuation_work`).
                 let estimate = self.queue_continuation_work(in_flight_seconds, seconds.len(), request.need, released, own_lots, level_lots)
                     .unwrap_or(f64::INFINITY) * f64::from(1_u32 << halvings.min(31));
-                let affordable = measured.is_none_or(|(charged, estimated, took)| {
+                // The first solve runs whatever it takes, on the solve's own
+                // budget (the values near a boundary need a calendar, and a
+                // stage's share of the time may be none at all). Every later
+                // one has to fit, by the last measured solve scaled to it,
+                // the work left and the time left: the stage's deadline, or
+                // without one the solve's own.
+                let first = rounds == 0;
+                let affordable = first || measured.is_none_or(|(charged, estimated, took)| {
                     let scale = estimate / estimated;
+                    let left = deadline.map(|end| end.saturating_duration_since(std::time::Instant::now())).or_else(|| work.time_left());
                     charged * scale <= work.remaining() as f64
-                        && deadline.is_none_or(|end| took.mul_f64(scale.min(f64::from(u32::MAX))) <= end.saturating_duration_since(std::time::Instant::now()))
+                        && left.is_none_or(|left| took.mul_f64(scale.min(f64::from(u32::MAX))) <= left)
                 });
                 if !affordable {
-                    // Past the first calendar, keep the last finished one;
-                    // before it, a renewed calendar's order is halved until
-                    // the solve fits.
-                    if kept.is_none() && (order > 8 || halvings > 0) {
-                        if halvings > 0 { halvings -= 1 } else { order /= 2 }
-                        continue;
-                    }
                     stopped = "the next solve's work or time";
                     break;
                 }
@@ -918,7 +937,7 @@ impl InventoryReview {
                 law.calendar = QueueCalendar(Some(std::sync::Arc::clone(&attempt)));
                 let (before, started) = (work.remaining(), std::time::Instant::now());
                 rounds += 1;
-                let solved = match self.solve_queue_continuation(&law, request.need, deadline, true, work) {
+                let solved = match self.solve_queue_continuation(&law, request.need, if first { None } else { deadline }, true, work) {
                     Ok(solved) => solved,
                     Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
                         stopped = "the solver's resources inside a solve";
@@ -969,7 +988,6 @@ impl InventoryReview {
                     quadrature = quadrature.max(tables.quadrature + tables.left_out);
                     unresolved += tables.unresolved;
                 }
-                let _ = attempt.reached.set((reached, defect, quadrature));
                 // Against the last finished calendar, at its own nodes: how
                 // far its tables moved, and by how much that is past the
                 // two bounds together (zero: its bound held against this
@@ -996,6 +1014,14 @@ impl InventoryReview {
                         }
                     }
                 }
+                // Tables that moved past the two estimates together show
+                // that one of the two did not hold: this solve's cycles are
+                // then taken as unknown to their whole mass.
+                if past > 0.0 {
+                    unresolved += 1;
+                    reached = reached.max(1.0);
+                }
+                let _ = attempt.reached.set((reached, defect, quadrature));
                 eprintln!("queue calendar: order {order}, panels halved {halvings} times: error estimate {reached:.3e} (defect {defect:.3e}, time quadrature {quadrature:.3e}; {unresolved} tables of a position without a bound between their nodes), the last solve's tables moved by {moved:.3e} ({past:.3e} past the two bounds), {:.2} s",
                     started.elapsed().as_secs_f64());
                 kept = Some(attempt);
@@ -2181,8 +2207,10 @@ impl CalendarTables {
         Ok(errors)
     }
 
-    /// The kinds at any time: the interpolant in [0, V], the last node past
-    /// it, each within `error` of the true table.
+    /// The kinds at any time: the interpolant in [0, V], each read within
+    /// `error`'s estimate of the true table there. Past V it is the last
+    /// node's value, which `error` does not cover: the true table goes on
+    /// to its limit, at most the Keep tail at V further (`enclosed`).
     pub(super) fn at(&self, seconds: f64, x: i64) -> Result<[f64; CAL_KINDS]> {
         if x <= 0 || !(seconds > 0.0) {
             return Ok([0.0; CAL_KINDS]);
@@ -3107,7 +3135,11 @@ fn calendar_collocation(
                 // per coefficient at most.
                 let unseen = floor + (2 * (2 * finer + 1)) as f64 * quadrature[kind];
                 if remainder.is_finite() && verified <= remainder + unseen {
-                    defect[kind] = defect[kind].max(polynomial + remainder + floor);
+                    // The remainder taken stands for g − g₄; what was seen
+                    // of g₄ − g₂ is counted with it (the check lets it pass
+                    // the remainder by `unseen`, which is no part of any
+                    // estimate otherwise).
+                    defect[kind] = defect[kind].max(polynomial + remainder + verified + floor);
                     proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 } else {
                     unbounded[kind] = true;
@@ -6249,6 +6281,10 @@ fn truncated_cycle(
                 terminal_seconds += past * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
             }
             terminal_mass += past * (summed(months, |lot| lot.fill) + whole_error(|lot| lot.fill)) + (answered - past) * interpolation[0];
+            // The flight's entries also read the node itself: the resting
+            // order they start from, and the fills by v taken off the later
+            // ones.
+            terminal_mass += summed(g, |lot| lot.fill + lot.improve + lot.recede) + answered * summed(g, |lot| lot.fill);
             terminal_seconds += past * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds))
                 + (answered - past) * interpolation[1];
             (answered_steps, past_steps) = (answered, past);
@@ -6516,7 +6552,8 @@ fn truncated_cycle(
             let fills = |lots: &[CalendarLot]| lots.iter().map(|lot| lot.fill).sum::<f64>();
             let table_reads = 2.0 * (live * (2.0 * summed(g, |lot| lot.fill + lot.improve + lot.recede) + nodes[g].last().map_or(0.0, |lot| lot.fill))
                 + cells(|lot| lot.improve) + cells(|lot| lot.recede));
-            let terminal = 2.0 * answered_steps * reads[count].recede * count as f64
+            let terminal = summed(g, |lot| lot.fill + lot.improve + lot.recede) + answered_steps * summed(g, |lot| lot.fill)
+                + 2.0 * answered_steps * reads[count].recede * count as f64
                 + past_steps * (summed(months, |lot| lot.fill) + fills(limits)) + (answered_steps - past_steps) * fills(reads)
                 + never * (limits[count].recede * count as f64 + summed(g, |lot| lot.fill) + fills(limits));
             table_reads + 2.0 * live * terminal
