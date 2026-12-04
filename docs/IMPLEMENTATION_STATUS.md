@@ -2,10 +2,43 @@
 
 唯一设计及数学/经营验收见 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。任务边界见 #406–411，#485 协调集成并汇总证据。此页记录进度与阻塞。
 
+## 2026-12-04 本地更新整合（基线 36899708）
+
+- #407/#409 K6/K7：汇总库存参考的发布期索引、Live 价格行增量搜索和额度 Poisson 小尾上界。报价搜索包含 #695 的本地后续改动。#411 退役核对随本轮交接，状态与快照版本分别为 180 和 73。
+- #409 K8：接入成交 ID 区间归属、相关订单结清、撤改生效先后、缓冲公共终点与迟到费用。学习检查点为 v5。非成交终点的迟到成交覆盖及撤改曝光校准仍需补齐。
+- 本轮合并基线保留 #689 后台覆盖和 #690 时钟误差口径。全工作区全特性编译通过。库测试 91 项通过，跳过此前长时间未返回的 `collocation_carries_the_horizon_atom_across_its_segments`。生产切面的覆盖、裁剪率、P99 与峰值内存待 #408 验证。
+
+## 2026-12-04 #409 K6/K7 库存价值读取（本地，基线 7f5d4786）
+
+- `inventory.rs` 在参考发布时索引相邻价值差、曲率、Funding 左极限和每对库存的时间区间误差。区间树保存普通误差最大值和用于查询任意端点弦的上下凸包。索引占后台资源额度，从原快照字段派生。
+- `select.rs` 的报价边际、余单续值、对侧成交折叠和双侧曲率读取共享发布。一次决策按行共享节点和权重，按库存对保留一份局部误差。旧快照在验证时重建索引。既有经验误差与证书区分沿用。
+- 逐节点对照、Funding 跳点、快照恢复及有限资源失败用例通过。工作区编译通过。生产机器同版 P99、峰值 RSS 和估值热点占比待复测，记 NotVerified。
+
+## 2026-12-04 K7 增量报价搜索（本地，基线 7f5d4786）
+
+Trader 的 `State::decide` 持有非持久化的价格行历史。当前工作价及上一轮领先价优先；不可触达的 Post 尾区间批量计数。已证行按当前数量域、队列、后续单、额度及估值依赖更新上界。无工作单的单腿 Post 在同一日历线性段内可按库存边际振幅放宽时钟界。与可执行下界严格分离时跳过整行，同时保护双腿所需的单侧候选。未证估值仅影响访问顺序。无证漂移或覆盖缺失时仍可能遍历全部可达行或在预算结束时留下未覆盖域。按请求未运行测试或基准，实际剪枝率和 P99 待量。
+
+## 2026-12-04 #411 退役核对（基线 7f5d4786）
+
+- `EconomicQualification::QuotePresence` 随 #639（`087e9cf6`）退出，普通价量选择进入 K7 的 `select.rs`。公共学习固定窗口和已退役统计分别在 #671（`67c71e20`）和 #672（`f9415d77`）删除。经营报告的 `CommandFill` 仍用于账务归集，部署工具 `mm-mkpolicy.py` 仍从旧授权配置剔除已退役的 `minimum_window_fills`。
+- #683（`40179493`）接管多链参考求解，#680（`d4cd0754`）接管日历求解，#685（`edfb8150`）和 #691（`7f5d4786`）接管 `seconds_slack` 所在的持时误差路径。#682（`2ec098b8`）已将参考漂移移出全局数值门。本轮将 `OrderingCheck` 的持久字段统一为 `largest_reference_drift`，供 `ReferenceSolveReport` 记录参考重估时的漂移。状态版本 180，快照版本 73。
+- 删除无人读取的 `LivePointRow::mark_variance_ticks` 和无调用的 `PointHazards::rate`。`live_row` 仍检查 Official Mark 方差的有效性，首到达律继续用 `PointHazards::integrals` 计算质量和时间矩。
+- 本地验证：全工作区全特性编译通过；漂移字段序列化往返及 Trader/Watchdog 恢复回归通过。全量测试在 `collocation_carries_the_horizon_atom_across_its_segments` 长时间未返回后中止，单独跳过该用例重跑为 88 通过。现场同版验收待 #408。
+- 队列覆盖已切换：`decide` 读取本次决策持有的表，登记缺失深度。恢复后没有表时也登记重建请求。后台通过 `State::solve_requested_queue_cover` 求解，替换参考时继承适用覆盖和请求。删除前台 `queue_continuation_covering` 及其同步恢复备用入口。仍在簿且信念有效的订单缺表时记 Unknown，真正丢失队列信念仍走原保护撤单。
+- 切换后全工作区全特性编译通过；跳过同一个长时间未返回的日历配点用例后，88 项测试通过，包含覆盖登记与继承的回归。`deep` 端到端场景待跑。
+- 待接管：`remainder_law` 仍以平均成交时间读取续值。在余单路径接入按时刻截断的质量、期间现金和未尽责任，并验证误差传播后退役该代理。局部证书、共享价量计算、流式搜索和后台额度轨迹按 #407/#409 继续，最终关闭证据归 #408。
+
+## 2026-12-04 K8 成交标签成熟与迟到费用（#409，基线 7f5d4786）
+
+- `LearnerState::observe` → `DecisionLabels::observe` → `mature` → `ExecutionLaw::fill_price_residual` → Live 报价评分：移除以较大私有成交 ID 推断早期成交齐备的入口。可能触达的聚合成交等待 Core 结清所有相关订单（终态且无在途命令），此时才消费标签。例：先收到 ID 102，后由另一种私有消息或恢复补录 ID 101，标签会继续接收 101，避免提前记为零。等待期间重叠 Keep 不另开标签。公共覆盖中断不妨碍按账本身份补齐已成熟标签的迟到费用。
+- 同一统计入口按结束批次报告的 ID 区间、价位和主动方向归属两侧成交，先到的私有成交先暂存。例：一帧报告区间 100–102 与 105–108，不能将 104 记入该标签。当前决策前已入账的 101 也不计入本次曝光。先到和迟到的私有成交使用同一归属规则。触价或期限结束且已有未归属成交时，标签单列删失。尚缺能认证这些非成交终点的迟到私有成交覆盖。
+- 旧曝光由相关代际上已确认的撤改结果截断。例：撤改单提案未发送、或普通拒单且未改变旧代际时，既有标签继续；已发送而结果未明的竞争命令进入 `awaiting_command_effect`。终点前生效截断，终点后生效保留，无法界定顺序记 `unordered_command_effect`。命令自身的预测标签需有终点前的 socket 交接证据；重复曝光仍只保留一份。仍需补齐重叠的旧单与新命令在同一曝光内的完整条件评分，以及无精确回执时间时的撤改曝光校准。
+- 调整了统计成熟口径，学习检查点升到 v5。旧统计按运行手册从保留 WAL 重建。长时间在簿的订单可能更晚提供残差样本，`awaiting_fill_identity` 记录未结清的标签数。后续需解决能在订单仍在簿时认证的私有成交覆盖。源码静态核对，未运行测试、编译或同版现场验证。
+
 ## 2026-12-04 K7 动作差误差与标签（#678、#682、#689 已合并）
 
 - 已合并（#678）：两侧后续成交联合尾取 Fréchet 可行支持（`JointTable`）；价值读数按每个相邻库存对自己的 D_k 计 Σ|w|D_k，新增一张单时与被比较方案共有的读数相消；新增一张单的候选在同一 θ 下求 Σ J·(B_a − B_0)；按对侧成交分布折叠 V（`Fold`）。
-- #682：ε_num 只含同一声明模型下的数值误差，分两项：价值读数（含每手余单在途窗口所读应答律的稀疏误差）与命令状态份额。参考漂移（`OrderingCheck::largest_projection_error`）不进 ε、不作全局门。在途命令份额按条件律 min(1, 2D/s_min)。新 Post 的拒单回执尾加 d₀×最后回执时间。
+- #682：ε_num 只含同一声明模型下的数值误差，分两项：价值读数（含每手余单在途窗口所读应答律的稀疏误差）与命令状态份额。参考漂移用于后台参考重估。在途命令份额按条件律 min(1, 2D/s_min)。新 Post 的拒单回执尾加 d₀×最后回执时间。
 - 证书：`PointValueStrip::proved_step_error` 对窗口内每一对都有值时 ε 取严格界，否则为经验估计；经验为正不标 `positive_economic_advantage`、不发单，经验为负不报 `no_positive_edge`，二者都记 `numerical_unresolved`（omission `empirically_positive` / `empirically_negative`）。main 上证书目前为空，所以普通报价单一律不发。
 - 持有表只读（#682 之后的 PR，分支 `claude/k7-held-continuation`）：决策线程读 `queue_continuation_held`，不再调用 `queue_continuation_covering`，不解续延。在簿订单与在途代的位置在入口登记（`request_queue_cover`），候选新单的位置只在该价格行真的被估值时登记；持有表之外的数量不估值，整行都在表外记 `prices_uncovered`，部分在表外记 `prices_support_capped`，都写 omission。自由在簿订单超出持有表时，后台解未做完前返回 Unknown 等待，后台解到预算仍不够才走保护撤单。无持有表（WAL/检查点读回的律）时登记律自身的 `position_limits` 并返回 Unknown。
 - 估值失败带类型：`Unvalued { cause, reason }`，`Cause` 为 Model / Coverage / Numerical / Budget，没有从裸字符串的转换，每个失败点在发生处写明原因。Coverage 记入 `search_incomplete`，Numerical 记入 `numerical_unresolved`，`model_unidentified` 只剩缺律和跨闭类差分。序列化无改动（`prices_unknown` 仍是 Model 与 Numerical 两类行的合计）。
@@ -130,7 +163,7 @@
 **#411 退役与一次性部署准备（[#643](https://github.com/highfreqymjz/binance-usdc-mm/pull/643)，base main 366b883a）**
 
 - 已删：`docs/evidence/*.json`（无引用的旧拟合与已退役 Learner 证据）；`mm-report.py` 读取的 4 个已不存在的旧格成交字段。检查点/WAL 只接受当前 `STATE_VERSION`，无旧格式兼容解码。
-- 待他人接管后删：`select.rs` `EconomicQualification::QuotePresence`（只为 12-03 当夜旧 WAL 保留；#639 的改动删除它，#639 尚未合并）。mandate 的 `minimum_window_fills` 已由 #410 删除；`evidence_window_seconds` 保留为所有者速率上限的度量窗口，乘子是该上限的约束价格（§8「有明确来源的约束价格」）。#411 不能因本 PR 关闭。
+- 后续接管：#639 已合并并删除 `EconomicQualification::QuotePresence`；#410 已删除生产授权中的 `minimum_window_fills`。`evidence_window_seconds` 用于度量所有者速率上限，乘子是该上限的约束价格（§8「有明确来源的约束价格」）。
 - 已删（公共学习固定窗口）：`public_learning.minimum_records/holdout_fraction/window_receipts` 及消费者 `cadence_due`（公共律发布、冷启动拟合、Official-Mark 重冻、触价律重估、控制求解依赖）、`learning_window::split_of`、`fitting` 的 holdout 评分（`ContinuousHoldout`、`batch::nll` 校准分支、`statistics` 的 holdout 诊断）、`mm-mkconfig.py` 三个字段。接管（§3、§16.2、#409 M0）：冷启动对实测内存界内保留的全部记录拟合（内存短缺时窗口不再增长、逐条逐出最旧，`window_evicted_records` 记覆盖），拟合识别出律即发布（§7：统计误差用于校准与排名，不是报价资格），之后先预测后观测与其 Poisson 约化做前瞻似然比模型比较，≤ −ln(1/α) 改发 Poisson 约化并重拟合，≥ +ln(1/α) 结束试验、释放窗口（§16.2：只决定模型更新，Ville 条件未证明，是模型比较启发式，不宣称 anytime-valid；Wald/χ² 与 score 复核同样不作检验水平）；已发布律在估计器信息度量下的 Wald 距离超过 `statistical_confidence` 的 χ² 分位才再发布；Official-Mark 律按前瞻稳健 score 检验、新识别坐标或无法预测的增量重冻；触价律按自发布后计数的前瞻 score 检验重估。`CANDIDATE_VERSION` 24、learner 合同 v7，新 WAL 部署。
 - 已删（退出深度律逐深度成本表）：`ExitDepthLaw` 的 `cost: BTreeMap<d, Vec<m>>`（多深度出现时 Σd ≤ K(K+1)/2 格）。接管（#409 M0、K4/K6）：处置只读 E[Σ_{j≤m} dist; D ≥ m] 与 E[Σ_{j≤d} dist; D = d]，改存这两组按 m/d 的和（截断层下、层上、末格 D ≥ K 分开，增长时末格随截断质量移出），每侧 6 个 K+1 向量，一次入账 O(D)，退出价值与原表逐项相等（单测 `depth_costs_equal_the_per_depth_table_through_growth`）；K 仍由资本可达的 funded continuation 决定，不设数量门。K 增长前按旧 K 截计的剖面并入截断质量，不再当作 D 恰为旧 K。学习检查点 `trader-learning-v4`，处置律身份 v6。
 - 部署入口：[新实例一次性部署清单](OPERATIONS.md#新实例一次性部署清单新实例新-wal)（新实例、空 WAL，按 §16.4 顺序，每步条款与通过条件）；新增 `deploy/bin/mm-mkpolicy.py`，沿用已审授权，只换部署身份与批准的开始时刻、T、T_g，已进发布白名单。构建只用默认 `live-orders`（`offline-tools` 已不存在）。本机 Zig 交叉构建 x86_64/glibc 2.39 通过（a5da6f69 时 release `6531ea4c…`，glibc 需求上限 2.35）。
