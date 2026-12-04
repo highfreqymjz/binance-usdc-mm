@@ -402,16 +402,17 @@ impl InventoryReview {
         Ok(price)
     }
 
-    /// The step's time law as the calendar collocation reads it
-    /// (`StepTimeLaw`), handed to `run`: each row's first-arrival density
-    /// λ_r(t)S(t) at any time t of its bucket (its own hazard at t, with
-    /// the row's published touch-outcome share of a trade, or up share of a
-    /// shift, as `row_piece` integrates it) with the row's price at t
-    /// (`row_price`), normalized as `live_point_rows` normalizes the rows;
-    /// the row on which nothing happens by the horizon as its atom. The
-    /// rows of every bucket of one source share its density, so the law is
-    /// smooth across the buckets.
-    fn with_time_law<R>(&self, scale: f64, run: impl FnOnce(&StepTimeLaw<'_>) -> Result<R>) -> Result<R> {
+    /// The step's time law as it is published with the queue service law
+    /// (`QueueTimeLaw`): each row's first-arrival hazard at any time of its
+    /// bucket (its source's hazard, with the row's published touch-outcome
+    /// share of a trade, or up share of a shift, as `row_piece` integrates
+    /// it), the survival of the step, the row's price at any time
+    /// (`row_price`: a constant of the row and the part the memory carries),
+    /// and the row on which nothing happens by the horizon as an atom;
+    /// normalized as `live_point_rows` normalizes the rows, row for row.
+    /// The rows of every bucket of one source share its hazard, so the law
+    /// is smooth across the buckets.
+    fn time_law(&self) -> Result<QueueTimeLaw> {
         let point = self.kernel.point.as_ref().ok_or("Unknown: live review has no point hazards")?;
         let prices = self.kernel.point_prices.as_ref()
             .ok_or("Unknown: live review row lacks its conditional price response")?;
@@ -420,70 +421,41 @@ impl InventoryReview {
             return Err("Unknown: live review has no point probability mass".into());
         }
         let spread = self.touch.spread_ticks();
-        let horizon = self.rows.iter().map(|row| row.time_support_seconds.upper).fold(0.0, f64::max);
-        let price_at = |row: &StepRow, seconds: f64| -> Result<PointPrice> {
-            let mut price = prices.price(&self.kernel.memory_h, &self.touch, row, seconds)?;
-            if let Some(measure) = row.measure {
-                price.change_ticks = prices.branch_impact.get(measure)
-                    .ok_or("price response lacks the row's channel")?.tail(0) + price.carried_ticks;
-            }
-            Ok(price)
-        };
-        let density = |seconds: f64, out: &mut Vec<CalendarPiece>| -> Result<()> {
-            let survival = point.survival(seconds) / total;
-            for (index, row) in self.rows.iter().enumerate() {
-                let support = row.time_support_seconds;
-                if row.event == EventTag::Horizon || !(support.lower <= seconds && seconds < support.upper) {
-                    continue;
-                }
-                let rate = match (row.event, row.aggregate_channel) {
-                    (EventTag::AggregateTrade { .. }, Some(channel)) if channel < point.baseline.len() => {
-                        let share = row.measure.and_then(|measure| prices.branch_mass.get(measure).copied())
-                            .ok_or("Unknown: no joint law of the service quantity and its marks")?;
-                        point.rate(channel, seconds) * share
-                    }
-                    (EventTag::TouchShift { side, up }, _) => {
-                        let side_index = usize::from(side < 0);
-                        let up_share = if spread <= 1 { 0.0 } else { point.up_fraction[side_index] };
-                        point.shift[side_index] * if up { up_share } else { 1.0 - up_share }
-                    }
-                    _ => return Err("review row lacks its event source".into()),
-                };
-                if rate > 0.0 {
-                    let price = price_at(row, seconds)?;
-                    out.push(CalendarPiece {
-                        row: index, mass: rate * survival, seconds,
-                        change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
-                    });
-                }
-            }
-            Ok(())
-        };
-        let survival = |seconds: f64| point.survival(seconds) / total;
-        let mut atoms = Vec::new();
-        // |carried| ≤ |Ψ(L; h_t)| + Σ |cᵀΦ(L)·h|, and a row's change is its
-        // carried part plus a constant of the row.
         let decays = prices.beta.len();
-        let carried_bound = prices.base_ticks.abs() + self.kernel.memory_h.iter().enumerate()
-            .map(|(j, channel)| channel.iter().enumerate().map(|(k, held)| (prices.response[j * decays + k] * held).abs()).sum::<f64>())
-            .sum::<f64>();
-        let mut constant = 0.0_f64;
-        for (index, row) in self.rows.iter().enumerate() {
-            let price = row.point.price.ok_or("Unknown: live review row lacks its conditional price response")?;
-            constant = constant.max((price.change_ticks - price.carried_ticks).abs());
-            if row.event == EventTag::Horizon && row.point.probability > 0.0 {
-                atoms.push(CalendarPiece {
-                    row: index, mass: row.point.probability / total, seconds: row.time_support_seconds.upper,
-                    change_ticks: price.change_ticks, carried_ticks: price.carried_ticks,
-                });
-            }
-        }
-        let rate_bound = (point.baseline.iter().sum::<f64>() + point.coefficients.iter().flatten().map(|value| value.abs()).sum::<f64>()
-            + point.shift[0] + point.shift[1]) / total;
-        run(&StepTimeLaw {
-            scale, horizon, rate_bound, change_bound: carried_bound + constant,
-            survival: &survival, density: &density, atoms,
-        })
+        let rows = self.rows.iter().map(|row| -> Result<QueueTimeRow> {
+            let quiet = || vec![0.0; point.beta.len()];
+            let (baseline, coefficients, change_ticks, carried_ticks, atom) = match (row.event, row.aggregate_channel) {
+                (EventTag::AggregateTrade { .. }, Some(channel)) if channel < point.baseline.len() => {
+                    let measure = row.measure.ok_or("Unknown: no joint law of the service quantity and its marks")?;
+                    let share = prices.branch_mass.get(measure).copied()
+                        .ok_or("Unknown: no joint law of the service quantity and its marks")?;
+                    let impact = prices.branch_impact.get(measure).ok_or("price response lacks the row's channel")?.tail(0);
+                    (point.baseline[channel] * share, point.coefficients[channel].iter().map(|value| value * share).collect(), impact, 0.0, 0.0)
+                }
+                (EventTag::TouchShift { side, up }, _) => {
+                    let side_index = usize::from(side < 0);
+                    let up_share = if spread <= 1 { 0.0 } else { point.up_fraction[side_index] };
+                    let shift = ((row.bid_after_ticks + row.ask_after_ticks) - (self.touch.bid_ticks + self.touch.ask_ticks)) as f64 / 2.0;
+                    (point.shift[side_index] * if up { up_share } else { 1.0 - up_share }, quiet(), shift, shift, 0.0)
+                }
+                (EventTag::Horizon, _) => (0.0, quiet(), 0.0, 0.0, row.point.probability / total),
+                _ => return Err("review row lacks its event source".into()),
+            };
+            Ok(QueueTimeRow { lower_seconds: row.time_support_seconds.lower, baseline, coefficients, change_ticks, carried_ticks, atom })
+        }).collect::<Result<Vec<_>>>()?;
+        let law = QueueTimeLaw {
+            decays: point.beta.clone(),
+            rate: point.baseline.iter().sum::<f64>() + point.shift[0] + point.shift[1],
+            excitation: (0..point.beta.len()).map(|k| point.coefficients.iter().map(|row| row[k]).sum()).collect(),
+            normalization: total,
+            horizon: self.rows.iter().map(|row| row.time_support_seconds.upper).fold(0.0, f64::max),
+            carried_decays: prices.beta.clone(),
+            carried_base: -prices.base_ticks,
+            carried: (0..decays).map(|k| self.kernel.memory_h.iter().enumerate()
+                .map(|(j, channel)| prices.response[j * decays + k] * channel[k]).sum()).collect(),
+            rows,
+        };
+        Ok(law)
     }
 
     /// The command nodes of `rows` (those of `live_point_rows` or
@@ -811,6 +783,7 @@ impl InventoryReview {
             market_parameters_sha256: self.market_parameters_sha256.clone(),
             expected_seconds,
             events,
+            time: self.time_law()?,
             in_flight_seconds,
             removal,
             calendar: QueueCalendar::default(),
@@ -849,7 +822,7 @@ impl InventoryReview {
             // the tables' slope at every multiple kH, weighted by the
             // atom's mass to the k: a segment ends at each whose weight is
             // above the error target.
-            let breaks = self.with_time_law(law.expected_seconds, |time| {
+            let breaks = law.time.with(&law.events, law.expected_seconds, |time| {
                 let mut breaks = vec![0.0];
                 let atom = time.atoms.iter().map(|atom| atom.mass).fold(0.0, f64::max);
                 let (mut weight, mut at) = (atom, time.horizon);
@@ -1188,7 +1161,7 @@ impl InventoryReview {
         // ends by its share of the time left, as the uncut tables' sides do.
         if let Some(held) = held_calendar {
             let limits = removal.position_limits;
-            let tables = self.with_time_law(held.grid.scale, |time| {
+            let tables = law.time.with(&law.events, held.grid.scale, |time| {
                 let began = std::time::Instant::now();
                 let share = limits[0].max(1) as f64 / (limits[0].max(1) + limits[1].max(1)) as f64;
                 [-1_i8, 1].iter().enumerate().map(|(index, &side)| {
@@ -1804,7 +1777,7 @@ fn window_split(calendar: &[f64], g: usize, remaining: f64) -> [(usize, f64); 2]
 
 /// The time law of one review step as the calendar collocation reads it:
 /// the review's own first-arrival densities, not its rows' buckets
-/// (`InventoryReview::with_time_law`).
+/// (`QueueTimeLaw::with`).
 pub(super) struct StepTimeLaw<'a> {
     /// v₀: the law's own time scale, the expected time of one event.
     pub scale: f64,
@@ -4747,6 +4720,107 @@ pub(super) struct LivePointRow {
     pub ask_after_ticks: i64,
 }
 
+/// The time law of one step of a `QueueServiceLaw`, published with it so
+/// that every table solved on the law (the calendar tables, the in-flight
+/// windows) is a function of the law alone (#407 K3: one conditional time
+/// law for the whole queue kernel): the survival of the step,
+///   S(t) = e^{−Λ(t)} / normalization, Λ(t) = rate·t + Σ_k excitation_k (1 − e^{−β_k t})/β_k,
+/// each row's hazard on its bucket [lower, upper) (`QueueTimeRow`; the
+/// upper end is the row's `QueueEventRow::support_upper_seconds`), so its
+/// first-arrival density there is hazard(t)·S(t), and the part of every
+/// row's price change the memory carries,
+///   carried(t) = carried_base + Σ_k carried_k e^{−γ_k t} (ticks, γ = `carried_decays`).
+/// `rows` is by row of `QueueServiceLaw::events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueTimeLaw {
+    pub decays: Vec<f64>,
+    pub rate: f64,
+    pub excitation: Vec<f64>,
+    pub normalization: f64,
+    /// The end of the densities' support: the review horizon, seconds.
+    pub horizon: f64,
+    pub carried_decays: Vec<f64>,
+    pub carried_base: f64,
+    pub carried: Vec<f64>,
+    pub rows: Vec<QueueTimeRow>,
+}
+
+/// One row of a `QueueTimeLaw`: its bucket's lower end, its hazard
+/// `baseline` + Σ_k `coefficients`_k e^{−β_k t} (1/s, before the survival),
+/// its price at t, `change_ticks` + carried(t) with the part no quantity
+/// sets `carried_ticks` + carried(t), and, for the row on which nothing
+/// happens by the horizon, its mass `atom` there (zero otherwise).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueTimeRow {
+    pub lower_seconds: f64,
+    pub baseline: f64,
+    pub coefficients: Vec<f64>,
+    pub change_ticks: f64,
+    pub carried_ticks: f64,
+    pub atom: f64,
+}
+
+impl QueueTimeLaw {
+    fn validate(&self, events: &[QueueEventRow]) -> Result<()> {
+        let finite = |values: &[f64]| values.iter().all(|value| value.is_finite());
+        if self.rows.len() != events.len() || self.excitation.len() != self.decays.len() || self.carried.len() != self.carried_decays.len()
+            || !finite(&self.decays) || !finite(&self.excitation) || !finite(&self.carried_decays) || !finite(&self.carried)
+            || self.decays.iter().chain(&self.carried_decays).any(|decay| !(*decay > 0.0))
+            || !(self.rate.is_finite() && self.rate >= 0.0) || !(self.normalization.is_finite() && self.normalization > 0.0)
+            || !(self.horizon > 0.0) || !self.carried_base.is_finite()
+            || self.rows.iter().zip(events).any(|(row, event)| row.coefficients.len() != self.decays.len()
+                || !finite(&row.coefficients) || !(row.baseline.is_finite() && row.baseline >= 0.0)
+                || !(row.lower_seconds >= 0.0 && row.lower_seconds <= event.support_upper_seconds)
+                || !row.change_ticks.is_finite() || !row.carried_ticks.is_finite() || !(row.atom.is_finite() && row.atom >= 0.0))
+        {
+            return Err("invalid queue time law".into());
+        }
+        Ok(())
+    }
+
+    /// The law as the collocation reads it (`StepTimeLaw`), handed to `run`.
+    fn with<R>(&self, events: &[QueueEventRow], scale: f64, run: impl FnOnce(&StepTimeLaw<'_>) -> Result<R>) -> Result<R> {
+        self.validate(events)?;
+        let survival = |seconds: f64| -> f64 {
+            let excited: f64 = self.decays.iter().zip(&self.excitation)
+                .map(|(&decay, &total)| total * (-(-decay * seconds).exp_m1()) / decay).sum();
+            (-(self.rate * seconds + excited)).exp() / self.normalization
+        };
+        let carried = |seconds: f64| -> f64 {
+            self.carried_base + self.carried_decays.iter().zip(&self.carried).map(|(&decay, &held)| held * (-decay * seconds).exp()).sum::<f64>()
+        };
+        let density = |seconds: f64, out: &mut Vec<CalendarPiece>| -> Result<()> {
+            let (alive, moved) = (survival(seconds), carried(seconds));
+            for (index, (row, event)) in self.rows.iter().zip(events).enumerate() {
+                if row.atom > 0.0 || !(row.lower_seconds <= seconds && seconds < event.support_upper_seconds) {
+                    continue;
+                }
+                let rate = row.baseline + row.coefficients.iter().zip(&self.decays)
+                    .map(|(&coefficient, &decay)| coefficient * (-decay * seconds).exp()).sum::<f64>();
+                if rate > 0.0 {
+                    out.push(CalendarPiece {
+                        row: index, mass: rate * alive, seconds,
+                        change_ticks: row.change_ticks + moved, carried_ticks: row.carried_ticks + moved,
+                    });
+                }
+            }
+            Ok(())
+        };
+        let atoms = self.rows.iter().zip(events).enumerate().filter(|(_, (row, _))| row.atom > 0.0).map(|(index, (row, event))| {
+            let (seconds, moved) = (event.support_upper_seconds, carried(event.support_upper_seconds));
+            CalendarPiece { row: index, mass: row.atom, seconds, change_ticks: row.change_ticks + moved, carried_ticks: row.carried_ticks + moved }
+        }).collect();
+        // |carried| ≤ |base| + Σ |carried_k|, and a row's change is its
+        // carried part plus a constant of the row.
+        let constant = self.rows.iter().map(|row| row.change_ticks.abs().max(row.carried_ticks.abs())).fold(0.0, f64::max);
+        let change_bound = self.carried_base.abs() + self.carried.iter().map(|held| held.abs()).sum::<f64>() + constant;
+        let rate_bound = (self.rate + self.excitation.iter().map(|total| total.abs()).sum::<f64>()) / self.normalization;
+        run(&StepTimeLaw { scale, horizon: self.horizon, rate_bound, change_bound, survival: &survival, density: &density, atoms })
+    }
+}
+
 /// The point queue service law of the published reference review (#407
 /// K6): the law of one public event as a resting order meets it. The live
 /// decision values every order remainder with the continuation solved on
@@ -4754,12 +4828,12 @@ pub(super) struct LivePointRow {
 /// reference values its quotes with the same continuation, so b, V and U
 /// come from one kernel.
 ///
-/// The continuation is a function of `events`, `in_flight_seconds` and the
-/// quantity laws of the market law `market_parameters_sha256`, all
-/// published, so it is never serialized: the reference solves it where it
-/// builds the law (the Learner thread) and carries it in memory with the
-/// snapshot; a law read back from the WAL or a checkpoint solves it again,
-/// deterministically, on the decision worker
+/// The continuation is a function of `events`, `time`, `in_flight_seconds`,
+/// `removal` and the quantity laws of the market law
+/// `market_parameters_sha256`, all published, so it is never serialized:
+/// the reference solves it where it builds the law (the Learner thread)
+/// and carries it in memory with the snapshot; a law read back from the WAL
+/// or a checkpoint is solved again, deterministically, from the law itself
 /// (`InventoryReview::queue_continuation`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4771,6 +4845,9 @@ pub struct QueueServiceLaw {
     /// Every positive-mass row of the review, as the queue continuation
     /// reads it.
     pub events: Vec<QueueEventRow>,
+    /// The step's own time law, row for row of `events`: what the tables
+    /// solved on this law read (`QueueTimeLaw`).
+    pub time: QueueTimeLaw,
     /// The longest time a Cancel or Amend stays in flight under the command
     /// answer law of the publication: the in-flight windows reach it. Zero
     /// without retained Cancel or Amend evidence: such a law values no
@@ -5494,6 +5571,7 @@ impl QueueServiceLaw {
         if !super::model::is_sha256(&self.market_parameters_sha256)
             || !(self.expected_seconds.is_finite() && self.expected_seconds > 0.0)
             || !(self.in_flight_seconds.is_finite() && self.in_flight_seconds >= 0.0)
+            || self.time.validate(&self.events).is_err()
             || self.removal.validate().is_err()
             || self.calendar.seconds().iter().any(|seconds| !(seconds.is_finite() && *seconds > 0.0))
             || self.calendar.seconds().windows(2).any(|pair| pair[0] >= pair[1])
