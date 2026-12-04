@@ -3752,7 +3752,8 @@ impl RowForecast {
 /// (`prices_without_quantity`), without a point law (`prices_unknown`: no
 /// law values it, or the support of a joint law without a point bounds its
 /// least advantage at or below zero) or left unvalued when the decision
-/// budget ended (`prices_uncovered`).
+/// budget ended or because its queue lies past the held queue continuation
+/// (`prices_uncovered`).
 /// Unvalued rows are not rows without an advantage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3769,7 +3770,8 @@ pub struct LiveScanCoverage {
     pub prices_without_quantity: u32,
     pub prices_unknown: u32,
     /// Price rows whose legal capacity exceeds the quantities the published
-    /// value lattice and model support let the scan value.
+    /// value lattice, the model support and the held queue continuation let
+    /// the scan value.
     pub prices_support_capped: u32,
     /// The decision budget ended the scan or the selection.
     pub budget_ended: bool,
@@ -4524,17 +4526,28 @@ fn score_live_candidates(
             }
         }
     }
-    // Carried in memory from the Learner; solved here, on the decision
-    // worker, for a law read back from the WAL or a checkpoint, or deeper
-    // when the cut needs positions the held table does not reach.
-    let published = match review.queue_continuation_covering(law, need, work) {
-        Ok(published) => published,
-        Err(reason) if solver_resource_exhausted(&reason) => {
-            decision.omissions.push(("queue-continuation".into(), format!("not extended to this cut's queues: {reason}")));
-            review.queue_continuation(law, work)?
-        }
-        Err(reason) => return Err(reason),
+    // The table held with the law, read as it is: nothing is solved on the
+    // decision worker (R3 §16). What the cut needs past it is named to the
+    // thread that owns the solves (`State::solve_requested_queue_cover`)
+    // and read at a later cut; until then the positions past the held
+    // table have no value, and whatever reads them is left out by name.
+    let Some(published) = review.queue_continuation_held(law)? else {
+        // A law read back from the WAL or a checkpoint: its table is
+        // solved to the law's own limits, or deeper where this cut needs.
+        let limits = law.removal.position_limits;
+        review.request_queue_cover(law, [need[0].max(limits[0]), need[1].max(limits[1])]);
+        return Err("Unknown: the published queue service law holds no solved continuation yet (requested, not solved on the decision worker)".into());
     };
+    // The deepest position each side's held table values (ask, bid); None
+    // where it values every position.
+    let covered = [0, 1].map(|side| published.sides[side].covered_to());
+    let lacking = (0..2).any(|side| !published.sides[side].covers(need[side]));
+    if lacking {
+        review.request_queue_cover(law, need);
+        decision.omissions.push(("queue-continuation".into(), format!(
+            "held to positions ask {:?} bid {:?}, this cut's queues need ask {} bid {}: the positions past it are requested from the solving thread and unvalued at this cut",
+            covered[0], covered[1], need[0], need[1])));
+    }
     // A free resting order without a queue law at this cut cannot be kept
     // on a valuation; it is cancelled, and nothing else is decided until
     // the cancel is confirmed (one command per decision). An order still
@@ -4543,6 +4556,15 @@ fn score_live_candidates(
     // decision waits for it (Unknown, no command).
     if resting.iter().any(|order| order.queue_ahead.is_none() && order.queue_entering) {
         return Err("Unknown: a resting order is still entering its queue".into());
+    }
+    // An order whose queue lies past the held table while the solve to it
+    // is still owed (requested above, not yet begun) is in the same place:
+    // its law arrives with that solve, and the decision waits for it. Once
+    // a solve to that depth has ended short of it, the order has no law.
+    let past_held = |order: &OrderBelief| order.queue_ahead.as_ref().is_some_and(|belief|
+        !published.sides[usize::from(order.side > 0)].covers(belief.deepest().saturating_add(order.remaining_lots)));
+    if law.cover_requested() && resting.iter().any(|order| !in_flight(order) && past_held(order)) {
+        return Err("Unknown: a resting order's queue lies past the held queue continuation (requested, not solved on the decision worker)".into());
     }
     let lawless = resting.iter().filter(|order| !in_flight(order)).find_map(|order| match &order.queue_ahead {
         None => Some((*order, "resting order lost its queue law")),
@@ -4667,6 +4689,12 @@ fn score_live_candidates(
     let entry_queue = |side: i8, price: i64| -> Result<QueueRef> {
         others_depth_lots(inputs, side, price).map(QueueRef::Back)
             .ok_or_else(|| "Unknown: candidate price has no queue coverage".into())
+    };
+    // The most lots of a new generation at the back of `queue` whose last
+    // position the held continuation values.
+    let held_lots = |side: i8, queue: QueueRef| match (covered[usize::from(side > 0)], queue) {
+        (Some(covered), QueueRef::Back(ahead)) => covered.saturating_sub(ahead),
+        _ => i64::MAX,
     };
     let slots = std::cell::Cell::new(0_u32);
     let slot = || {
@@ -4945,6 +4973,22 @@ fn score_live_candidates(
                     return Ok(true);
                 }
             };
+            // The quantities whose last lot the held continuation values.
+            let held_lots = held_lots(side, queue);
+            if held_lots < maximum && follower.is_none() {
+                decision.omissions.push((format!("post-{side}-{price}"), format!(
+                    "quantities above {held_lots} of {}..={maximum} end past the held queue continuation (requested): unvalued at this cut", row.minimum)));
+                if held_lots < row.minimum {
+                    search.coverage.prices_uncovered += 1;
+                    search.coverage.posts[post].uncovered += 1;
+                } else {
+                    search.coverage.prices_support_capped += 1;
+                }
+            }
+            if held_lots < row.minimum {
+                return Ok(true);
+            }
+            let maximum = maximum.min(held_lots);
             let target = Generation {
                 slot: variable_slot, order: ScanOrder { side, price, queue, age: 0.0 }, lots: maximum, life: Life::Posted,
             };
@@ -5074,6 +5118,18 @@ fn score_live_candidates(
                     continue;
                 }
             };
+            // The totals whose last lot the held continuation values.
+            let held_total = held_lots(order.side, queue).saturating_add(order.filled_lots);
+            if held_total < maximum_total {
+                decision.omissions.push((format!("amend-{}-{price}", order.order_id), format!(
+                    "totals above {held_total} of {minimum}..={maximum_total} end past the held queue continuation (requested): unvalued at this cut")));
+                if held_total < minimum {
+                    search.coverage.prices_uncovered += 1;
+                    continue;
+                }
+                search.coverage.prices_support_capped += 1;
+            }
+            let maximum_total = maximum_total.min(held_total);
             let new = Generation {
                 slot: variable_slot, order: ScanOrder { side: order.side, price, queue, age: 0.0 },
                 lots: maximum_total - order.filled_lots, life: Life::Amended,
