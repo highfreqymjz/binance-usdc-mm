@@ -2077,10 +2077,11 @@ pub(super) struct CalendarTables {
     pub defect: f64,
     pub quadrature: f64,
     pub left_out: f64,
-    /// How many (position, kind) have no bound between their nodes: the
+    /// How many (position, kind) have no bound: between their nodes (the
     /// coefficients of the right side do not decay, or the remainder taken
-    /// from them does not cover the interpolant of four times the degree.
-    /// Their error is the table's whole size.
+    /// from them does not cover the interpolant of four times the degree),
+    /// or because A + E^I + E^R leaves [0, 1] at a node by more than their
+    /// bounds. Their error is the table's whole size.
     pub unresolved: usize,
     /// Per node, `keep_tail_bound` of the side at it (`enclosed`); empty
     /// until the law's calendar sets it.
@@ -3094,7 +3095,12 @@ fn calendar_collocation(
                 }
                 let verified: f64 = (0..=2 * finer).map(|k| (0..finer)
                     .map(|c| finest_transform[k * (2 * finer + 1) + 2 * c + 1] * finest_gap[2 * c + 1]).sum::<f64>().abs()).sum();
-                if remainder.is_finite() && verified <= remainder + floor {
+                // The check cannot see below what the right side's values
+                // themselves err by (the time quadrature's embedded
+                // difference), each of which a coefficient sum takes twice
+                // per coefficient at most.
+                let unseen = floor + (2 * (2 * finer + 1)) as f64 * quadrature[kind];
+                if remainder.is_finite() && verified <= remainder + unseen {
                     defect[kind] = defect[kind].max(polynomial + remainder + floor);
                 } else {
                     unbounded[kind] = true;
@@ -3129,6 +3135,22 @@ fn calendar_collocation(
             for (kind, read, _) in through {
                 error[which][kind] = (parts[kind] + rules[kind] + share * size(kind, time)
                     + change_mass * running[which][read].max(error[which][read]) + lower_mass * running[which][kind]) / denominator;
+            }
+        }
+        // The lot rests, fills or ends: at every node A + E^I + E^R lies
+        // in [0, 1] to the three bounds together. A position whose tables
+        // do not is published without a bound (the tables' whole size),
+        // never silently.
+        let ends = [CAL_FILL, CAL_IMPROVE, CAL_RECEDE];
+        let slack: f64 = ends.iter().map(|&kind| error[0][kind]).sum::<f64>() + f64::EPSILON * (nodes + 1) as f64;
+        let conserved = (1..=nodes).all(|node| {
+            let mass: f64 = ends.iter().map(|&kind| solved[node * CAL_KINDS + kind]).sum();
+            mass <= 1.0 + slack && mass >= -slack
+        });
+        if !conserved {
+            for kind in ends {
+                unresolved += 1;
+                error[0][kind] = error[0][kind].max(1.0 + (1..=nodes).map(|node| solved[node * CAL_KINDS + kind].abs()).fold(0.0, f64::max));
             }
         }
         for which in 0..2 {
@@ -7838,7 +7860,8 @@ mod calendar_collocation_tests {
         ];
         let pmfs = vec![
             ServicePmf { zero: 0.2, bins: vec![(1, 2, 0.15), (3, 5, 0.1)], tail: Some((6, 0.1, 0.5)) },
-            ServicePmf { zero: 0.1, bins: vec![(1, 1, 0.3), (2, 4, 0.1)], tail: Some((5, 0.15, 0.6)) },
+            // Of mass one: 0.1 + 0.3 + 3·0.1 + 0.12/(1 − 0.6).
+            ServicePmf { zero: 0.1, bins: vec![(1, 1, 0.3), (2, 4, 0.1)], tail: Some((5, 0.12, 0.6)) },
         ];
         let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { -1.5 })).collect();
         let abs: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { 1.5 })).collect();
@@ -7920,19 +7943,22 @@ mod calendar_collocation_tests {
             scale: 1.0 / rate, horizon, rate_bound: rate, change_bound: 2.0, survival: &survival, density: &density,
             atoms: vec![CalendarPiece { row: 4, mass: nothing, seconds: horizon, change_ticks: 0.0, carried_ticks: 0.0 }],
         };
-        let last = 12.0;
-        // Segments at H … 5H: the atom's weight to the fifth is below 1e-5.
+        // Segments at H … 5H (the atom's weight to the fifth is below
+        // 1e-5), then to 10 H; six positions, whose fills come within it.
+        let last = 6.0;
         let breaks: Vec<f64> = (0..=5).map(|k| f64::from(k) * horizon).chain(std::iter::once(last)).collect();
-        let grid = CalendarGrid::new(time.scale, breaks, 16, 0).unwrap();
+        let grid = CalendarGrid::new(time.scale, breaks, 32, 0).unwrap();
         let mut work = usize::MAX / 4;
-        let tables = calendar_collocation(1, &rows, &time, &grid, &pmfs, &impacts, &impacts, &removal, 8, None, &mut work).unwrap();
-        assert_eq!((tables.positions, tables.seconds().len()), (8, 96));
+        let tables = calendar_collocation(1, &rows, &time, &grid, &pmfs, &impacts, &impacts, &removal, 6, None, &mut work).unwrap();
+        assert_eq!((tables.positions, tables.seconds().len()), (6, 192));
         let (lambda, mu) = (serve * rate, (serve + improve + recede) * rate);
-        let mut bound = 0.0_f64;
-        for x in 1..=8_i64 {
+        let (mut bound, mut worst) = (0.0_f64, 0.0_f64);
+        let mut report = String::new();
+        for x in 1..=6_i64 {
             let (error, limit_error) = tables.error(x).unwrap();
             let ratio = (lambda / mu).powi(x as i32);
             assert!((tables.limit(x).unwrap()[CAL_FILL] - ratio).abs() <= limit_error[CAL_FILL] + 1e-12, "limit x {x}");
+            let mut off_here = 0.0_f64;
             for step in 1..=600 {
                 let v = last * f64::from(step) / 600.0;
                 let value = tables.at(v, x).unwrap();
@@ -7944,10 +7970,18 @@ mod calendar_collocation_tests {
                 for (kind, truth) in [(CAL_FILL, fill), (CAL_REST, rest)] {
                     let off = (value[kind] - truth).abs();
                     assert!(off <= error[kind] + 1e-12, "x {x} v {v} kind {kind}: off {off:e}, bound {:e}", error[kind]);
+                    off_here = off_here.max(off);
                 }
             }
+            report.push_str(&format!(" x {x}: off {off_here:.2e}, bounds {:.2e} {:.2e};", error[CAL_FILL], error[CAL_REST]));
+            worst = worst.max(off_here);
             bound = bound.max(error[CAL_FILL]);
         }
-        assert!(bound < 1e-3, "bound {bound:e}");
+        let parts = format!("unresolved {}, defect {:e}, quadrature {:e}, left out {:e};{report}", tables.unresolved, tables.defect, tables.quadrature, tables.left_out);
+        // The tables themselves are right across the segments, every one
+        // has a bound, and the bound is of the size it has without an atom.
+        assert!(worst < 1e-7, "true error {worst:e}; {parts}");
+        assert_eq!(tables.unresolved, 0, "{parts}");
+        assert!(bound < 1e-5, "bound {bound:e}; {parts}");
     }
 }
