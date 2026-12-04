@@ -1600,9 +1600,7 @@ pub(crate) fn calendar_values(
     let mut slope_bound = gain_bound;
     // The steepest slope of a deviation d̂ = V̂ − L, so far.
     let mut deviation_slope_bound = 0.0_f64;
-    // Each state's last slope (its predictor), the error system's last
-    // solution and its certificate (`error_bounds`).
-    let mut rates: Vec<f64> = inputs.gain.to_vec();
+    // The error system's last solution and its certificate (`error_bounds`).
     let mut bound = errors.clone();
     // Per state, the largest error bound of any time so far (below the
     // start, the start's own).
@@ -1686,9 +1684,6 @@ pub(crate) fn calendar_values(
     let mut best: Option<Band> = None;
     let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
     while previous_time < now {
-        // This step taken above its target (`crossing`): its slope is not
-        // the predictor's next (a jump over a short step is no slope).
-        let mut over_target = false;
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
             // The values past here are not computed: no bound on them
@@ -1849,9 +1844,19 @@ pub(crate) fn calendar_values(
                 let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (low.min(deviation_lows[to]), high.max(deviation_highs[to])));
                 (high - low).max(0.0) + cash_range
             }).collect();
-            // The predicted step: each quote on its last slope.
+            // The predicted step: each quote on its line's slope g from its
+            // last value (the deviation d held). Not on its last divided
+            // difference: with δ the values' error and W the weight of a
+            // step's value on the fronts it reads (row sums below one), the
+            // difference predictor gives δ_{n+1} = W (2 δ_n − δ_{n−1}), whose
+            // factor r solves r² − 2λr + λ = 0 for each eigenvalue λ of W:
+            // |r| > 1 for λ < 0 (λ = −½: r = −1.37), and the inventory
+            // chain's W has such λ (a walk q ↔ q ± 1), so short steps
+            // diverged. On the line, δ_{n+1} = W δ_n: |r| = |λ| < 1 at every
+            // step. The predictor's distance from the values computed is
+            // its residual (`predictor_residual`), whatever the prediction.
             let fronts: Vec<f64> = (0..count).map(|at| if held[at].is_some() {
-                values[at] + rates[at] * taken + settled * inputs.lots[at] as f64
+                values[at] + inputs.gain[at] * taken + settled * inputs.lots[at] as f64
             } else {
                 next[at]
             }).collect();
@@ -2028,7 +2033,6 @@ pub(crate) fn calendar_values(
                 // next step crosses on; any step taken within its target
                 // ends the crossing.
                 crossing = ratio > 1.0 && halved.is_some() && !crossing;
-                over_target = ratio > 1.0;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
                     step = (2.0 * step).min(0.5 * window.seconds);
@@ -2072,9 +2076,6 @@ pub(crate) fn calendar_values(
             return Err("Unknown: calendar values are not finite".into());
         }
         for at in 0..count {
-            if !over_target {
-                rates[at] = (next[at] - settled * inputs.lots[at] as f64 - values[at]) / taken;
-            }
             lows[at] = lows[at].min(next[at]);
             highs[at] = highs[at].max(next[at]);
             let deviated = deviation(at, time, next[at]);
