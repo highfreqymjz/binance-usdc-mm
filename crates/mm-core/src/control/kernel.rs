@@ -2900,7 +2900,13 @@ fn calendar_collocation(
         let mut admitted = Ok(());
         for point in 0..if uniform { 1 } else { points } {
             let (weights, tail) = if uniform { (vec![(0_u64, 1.0)], 0.0) } else {
-                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * point_seconds[point]).exp_m1(), f64::EPSILON, work) {
+                // What a mixture leaves out is weighted by the point's mass
+                // (`mixture_tail`): binary64 of the step's whole mass over
+                // that mass on each side, so a point far out in the time,
+                // which carries next to none, is mixed over a narrow window.
+                let mass = point_classes[point * width + classes.mass()];
+                let tolerance = if mass > f64::EPSILON { f64::EPSILON / mass } else { 1.0 };
+                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * point_seconds[point]).exp_m1(), tolerance, work) {
                     Ok(mixture) => mixture,
                     Err(reason) => {
                         admitted = Err(reason);
@@ -2924,7 +2930,8 @@ fn calendar_collocation(
                 for (value, &held) in fill_mixed[point * timed..(point + 1) * timed].iter_mut().zip(&fill_history[(y - 1) * timed..y * timed]) {
                     *value += weight * held;
                 }
-                for (value, &held) in into.iter_mut().zip(&history[(y - 1) * stride..y * stride]) {
+                // Node 0 holds no table (every one is zero at v = 0).
+                for (value, &held) in into[per_node..].iter_mut().zip(&history[(y - 1) * stride + per_node..y * stride]) {
                     *value += weight * held;
                 }
                 for at in 0..m {
