@@ -567,6 +567,68 @@ impl<'a> CommandClock<'a> {
         Ok((steps, (accepted - answered).max(0.0)))
     }
 
+    /// The most a share of a generation's node (`node`) is off for the
+    /// thinning of the answer laws it is read from (R3 §4/K2 "已在途命令
+    /// 的条件时钟与误差"), d the published sup |published − the law of the
+    /// full samples| of each law read.
+    ///
+    /// A command sent at the cut (`age` 0) reads its laws as they are: a
+    /// share is off by at most the largest d among them.
+    ///
+    /// A command still unanswered at `age` a reads the conditional law on
+    /// that risk set, every competing answer as its own cumulative
+    /// increment over the common survival S(a) = 1 − Σ_c F_c(a):
+    /// (F_c(t) − F_c(a))/S(a). With every cause's law within its d, the
+    /// numerator and the denominator are each within D = Σ_c d_c, and with
+    /// S(a) ≥ s_min = Ŝ(a) − D > 0 the share is within min(1, 2D/s_min).
+    /// Without a positive lower bound on the survival no denominator is
+    /// made up: the share keeps its whole feasible support, an error of
+    /// one.
+    pub(super) fn share_error(&self, life: Life, age: f64) -> Result<f64> {
+        let law = self.law()?;
+        let d = law.discretization;
+        let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
+        // (Σ_c F̂_c(a), Σ_c d_c) of the answers that end the command's
+        // flight, and the largest d of the laws its shares read.
+        let (answered, total, largest) = match life {
+            Life::Resting => return Ok(0.0),
+            Life::Posted => {
+                let rejection = self.rejection.share.upper;
+                let accepted = if age > 0.0 && rejection < 1.0 {
+                    law.confirmed_point(CommandOperation::Post, age).ok_or_else(missing)?
+                } else {
+                    0.0
+                };
+                let refused = if age > 0.0 && rejection > 0.0 {
+                    law.rejected_point(CommandOperation::Post, age).ok_or_else(missing)?.min(rejection)
+                } else {
+                    0.0
+                };
+                (accepted + refused, if rejection > 0.0 { 2.0 * d[0] } else { d[0] }, d[0])
+            }
+            Life::Cancelling => {
+                let gone = if age > 0.0 { law.cancel_gone_point(age).ok_or_else(missing)? } else { 0.0 };
+                (gone, d[1], d[1])
+            }
+            Life::Amended | Life::AmendInFlight => {
+                let before = if age > 0.0 {
+                    law.confirmed_point(CommandOperation::Amend, age).ok_or_else(missing)?
+                        + law.terminated_point(age).ok_or_else(missing)?
+                        + law.rejected_point(CommandOperation::Amend, age)
+                            .ok_or_else(|| -> String { "Unknown: no rejection answer law before the first answer".into() })?
+                } else {
+                    0.0
+                };
+                (before, 2.0 * d[2] + d[3], d[2].max(d[3]))
+            }
+        };
+        if age == 0.0 {
+            return Ok(largest);
+        }
+        let floor = 1.0 - answered - total;
+        Ok(if floor > 0.0 { (2.0 * total / floor).min(1.0) } else { 1.0 })
+    }
+
     /// The published discretization of the Post (0), Cancel (1) and Amend
     /// (2) answer laws and of the terminated amendments (3)
     /// (`ConfirmationLatencyLaw::discretization`).

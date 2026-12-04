@@ -1387,27 +1387,6 @@ impl SideLaw {
         }
     }
 
-    /// The largest published discretization among the thinned answer laws
-    /// this side's states at a row are read from (`fill::CommandClock::
-    /// node`), `laws` = Post, Cancel, Amend, terminated amendments. A Post
-    /// sent at this cut or following it reads none: its acceptance is the
-    /// rejection support and its share in the book ranges from nothing to
-    /// all of it (`Marginals::post`), so no point of an answer law places
-    /// its masses and their whole support is already in the value's range.
-    fn discretization(&self, laws: [f64; 4]) -> f64 {
-        match *self {
-            Self::Empty | Self::Following(_) => 0.0,
-            Self::One(generation) => match generation.life {
-                Life::Resting => 0.0,
-                Life::Posted if generation.order.age == 0.0 => 0.0,
-                Life::Posted => laws[0],
-                Life::Cancelling => laws[1],
-                Life::Amended | Life::AmendInFlight => laws[2].max(laws[3]),
-            },
-            Self::Amend { .. } => laws[2].max(laws[3]),
-        }
-    }
-
     /// Whether the side's states at a row read a command law.
     fn commanded(&self) -> bool {
         match *self {
@@ -2118,6 +2097,26 @@ impl LiveScan<'_> {
 
     fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
         self.values.value(lots, remaining)
+    }
+
+    /// The most a share of this side's states at a row can be off for the
+    /// thinning of the answer laws it is read from (R3 §4/K2, `fill::
+    /// CommandClock::share_error`): the law's published discretization for
+    /// a command sent at this cut, its conditional form for a command
+    /// already in flight. A Post sent at this cut or following it reads no
+    /// thinned law: its acceptance is the rejection support and its share
+    /// in the book ranges from nothing to all of it (`Marginals::post`), so
+    /// the whole support of its masses is already in the value's range.
+    fn side_discretization(&self, side: &SideLaw) -> Result<f64> {
+        match *side {
+            SideLaw::Empty | SideLaw::Following(_) => Ok(0.0),
+            SideLaw::One(generation) => match generation.life {
+                Life::Resting => Ok(0.0),
+                Life::Posted if generation.order.age == 0.0 => Ok(0.0),
+                life => self.clock.share_error(life, generation.order.age),
+            },
+            SideLaw::Amend { new, .. } => self.clock.share_error(Life::Amended, new.order.age),
+        }
     }
 
     /// V(lots, t) on the segment of t (`PointValueStrip::value`'s own read).
@@ -3900,16 +3899,11 @@ struct Search<'s, 'a> {
     /// (`PointValueStrip::step_error`), and d, the largest discretization of
     /// the answer laws.
     step_error: f64,
-    discretization: [f64; 4],
-    /// The command sides Keep/Wait reads its states from.
-    keep_sides: [SideLaw; 2],
-    /// Candidates whose advantage exceeds the value and command parts of ε
-    /// and is unsigned only for the projection part, and the nearest
-    /// unsigned candidate: (Â − ε_value − ε_command, Â, ε).
-    projection_only: usize,
-    nearest: Option<(f64, f64, [f64; 3])>,
-    /// ε_a of the published reference, where measured.
-    projection_error: Option<f64>,
+    /// The share error of the command sides Keep/Wait reads its states
+    /// from (`LiveScan::side_discretization`).
+    keep_discretization: f64,
+    /// The nearest unsigned candidate: (Â − ε, Â, ε by part).
+    nearest: Option<(f64, f64, [f64; 2])>,
     results: Vec<RowResult>,
     ranked: std::collections::BinaryHeap<RankedCommand>,
     coverage: LiveScanCoverage,
@@ -3932,40 +3926,40 @@ struct Search<'s, 'a> {
 }
 
 impl Search<'_, '_> {
-    /// ε_num of an action difference (#407 B, R3 §7 "四类不确定性", §11):
-    /// the bound on every computation error of Â = Ĵ(a) − Ĵ(a_0) under one
-    /// model, as [value, command, projection]:
+    /// ε_num of an action difference (#407 B, R3 §9 "误差与不确定性分类",
+    /// §11): the bound on the numerical error of Â = Ĵ(a) − Ĵ(a_0) under
+    /// the one declared model, as [value, command]:
     /// - value: the reads of V that do not cancel between the two plans.
-    ///   Both read V(q, t − τ_r) with weight one at every row, so its error
-    ///   cancels; every other read is an adjacent value difference with a
-    ///   weight, bounded at its own pair by D_k (`PointValueStrip::
-    ///   step_error`: the band and chord of the time interpolation, the
-    ///   calendar's truncation and quadrature, the reference solve's forward
-    ///   error and the rounding). `value` is Σ |weight| D_k over the reads
-    ///   left: for an embedded action the reads common to it and the plan
-    ///   without its target are already cancelled (`Gain::error`); otherwise
-    ///   each plan's own reads (`Valued::reads`), nothing assumed to cancel.
-    /// - command: the published discretization d of a thinned answer law
-    ///   (sup |published − the law of the full samples|, about one over the
-    ///   square root of its sample count) moves a command share read from
-    ///   it by at most d, the value by at most 2d × the spread of the row's
-    ///   branches; d is the largest among the laws the compared plans'
-    ///   states are read from (`SideLaw::discretization`), zero where they
-    ///   read none.
-    /// - projection: ε_a of the published reference's representative-market
-    ///   projection, a structural approximation of the model on a whole
-    ///   action total, once for each plan. Where the publisher measured
-    ///   none (`Search::projection_error` None) it is not a proven zero: it
-    ///   has no bound, no advantage is signed against it, and every
-    ///   candidate that could be positive is `numerical_unresolved`.
+    ///   Both read V(q, t − τ_r) with weight one at every row, the same
+    ///   state at the same time, so its error cancels; every other read is
+    ///   an adjacent value difference with a weight, bounded at its own
+    ///   pair by D_k (`PointValueStrip::step_error`: the band and chord of
+    ///   the time interpolation, the calendar's truncation and quadrature,
+    ///   the reference solve's forward error and the rounding; D_k holds at
+    ///   every time of the decision's window, so reads at different times
+    ///   are each charged and never set against one another). `value` is
+    ///   Σ |weight| D_k over the reads left: for an embedded action the
+    ///   reads common to it and the plan without its target, the same
+    ///   lots of the same law at the same times from the same inventory,
+    ///   are already cancelled (`Gain::error`); otherwise each plan's own
+    ///   reads (`Valued::reads`), nothing assumed to cancel.
+    /// - command: a share of a command state read from a thinned answer
+    ///   law is off by at most `discretization` (`LiveScan::
+    ///   side_discretization`), which moves at most that mass between two
+    ///   branches of a row, for each of two shares, and never more than
+    ///   the whole row: min(1, 2d) × the spread of the row's branches.
     /// Not in ε: the support of a local law without a point (the rejection
     /// share, the joint laws of command states and of the two sides' later
     /// fills, the follower's lag) is in the least and greatest advantage
     /// themselves; the statistical error of an identified model only labels
-    /// the ranking (`LiveStatus::ranking_unproven`); obligations and
+    /// the ranking (`LiveStatus::ranking_unproven`); the drift of the
+    /// reference between two publications (ReferenceDrift) decides its
+    /// applicability and renewal, not a live sign; the published V is the
+    /// value of the declared reduced model at its representative market, and
+    /// no bound against a full-state target is claimed here; obligations and
     /// authorizations bound the legal domain before any value is read.
-    fn errors(&self, value: f64, spread: f64, discretization: f64) -> [f64; 3] {
-        action_error(value, spread, discretization, self.projection_error)
+    fn errors(&self, value: f64, spread: f64, discretization: f64) -> [f64; 2] {
+        action_error(value, spread, discretization)
     }
 
     /// Value one price row over its whole quantity range within the
@@ -4026,7 +4020,7 @@ impl Search<'_, '_> {
                     (infinite(f64::INFINITY), infinite(f64::INFINITY), infinite(f64::NEG_INFINITY), infinite(f64::INFINITY));
                 // ε each quantity must beat, at the worst end (`errors`).
                 let (mut budget, mut increment_budget) = (infinite(0.0), infinite(0.0));
-                let mut parts = vec![[0.0_f64; 3]; count];
+                let mut parts = vec![[0.0_f64; 2]; count];
                 // The advantage over Keep/Wait and the value the first
                 // command adds to the plan without it, each [least,
                 // greatest] over the support left open, with its ε.
@@ -4049,9 +4043,9 @@ impl Search<'_, '_> {
                 // [J_a(θ) − J_0(θ)], rectangular in the two plans' unknowns;
                 // its slack, at most the baseline's own width max J_0 −
                 // min J_0, is recorded (`Search::relaxed`).
-                let read = action.target.discretization(self.discretization).max(action.other.discretization(self.discretization));
-                let read_keep = self.keep_sides.iter().map(|side| side.discretization(self.discretization)).fold(0.0, f64::max);
-                let compare = |corner: usize, valued: &Valued, offset: usize| -> Result<([f64; 2], [f64; 2], [f64; 3], [f64; 3])> {
+                let read = self.scan.side_discretization(&action.target)?.max(self.scan.side_discretization(&action.other)?);
+                let read_keep = self.keep_discretization;
+                let compare = |corner: usize, valued: &Valued, offset: usize| -> Result<([f64; 2], [f64; 2], [f64; 2], [f64; 2])> {
                     let [quota, own_quota] = *quotas.get(corner).ok_or("request quota lacks an inventory of the support")?;
                     let keep = self.keep[corner];
                     let against = |baseline: &Baseline| (
@@ -4123,10 +4117,7 @@ impl Search<'_, '_> {
                         // Within ε of a possible positive advantage, the
                         // greatest end included: its sign is not known.
                         self.unresolved += 1;
-                        let margin = advantage - parts[offset][0] - parts[offset][1];
-                        if margin > 0.0 {
-                            self.projection_only += 1;
-                        }
+                        let margin = advantage - budget[offset];
                         if margin.is_finite() && self.nearest.is_none_or(|(known, ..)| margin > known) {
                             self.nearest = Some((margin, advantage, parts[offset]));
                         }
@@ -4154,11 +4145,10 @@ impl Search<'_, '_> {
     }
 }
 
-/// [value, command, projection] of `Search::errors`: the reads of V the two
-/// plans do not share, 2d × the branch spread, and 2ε_a; an unmeasured ε_a
-/// is unbounded, never zero.
-fn action_error(value: f64, spread: f64, discretization: f64, projection: Option<f64>) -> [f64; 3] {
-    [value, 2.0 * discretization * spread, projection.map_or(f64::INFINITY, |error| 2.0 * error)]
+/// [value, command] of `Search::errors`: the reads of V the two plans do
+/// not share, and min(1, 2d) × the branch spread.
+fn action_error(value: f64, spread: f64, discretization: f64) -> [f64; 2] {
+    [value, (2.0 * discretization).min(1.0) * spread]
 }
 
 /// Â − ε_num > 0 (R3 §11): an advantage orders a command only beyond the
@@ -4692,20 +4682,11 @@ fn score_live_candidates(
         decision.revaluation = Some(pair);
         return Ok(());
     }
-    // ε_a, the representative-market projection error of the published
-    // reference (`OrderingCheck::largest_projection_error`): an error on a
-    // whole action total, once for the action and once for the baseline,
-    // not per read. None where the publisher measured none.
-    let projection_error = match &control.active_continuation().approximation {
-        super::snapshot::ContinuationApproximation::LocalReview { solve, .. } =>
-            solve.ordering.as_ref().map(|ordering| ordering.largest_projection_error),
-        _ => None,
-    };
     let mut search = Search {
-        scan: &scan, starting_inventories, keep: keep.clone(), projection_error,
+        scan: &scan, starting_inventories, keep: keep.clone(),
         step_error: scan.values.step_error(window.clone()),
-        discretization: scan.clock.discretization().unwrap_or([0.0; 4]),
-        keep_sides: [side_of(first), side_of(-first)], projection_only: 0, nearest: None,
+        keep_discretization: scan.side_discretization(&side_of(first))?.max(scan.side_discretization(&side_of(-first))?),
+        nearest: None,
         results: Vec::new(), ranked: Default::default(),
         coverage: LiveScanCoverage { quantities_valued: 1, orders_in_flight, ..LiveScanCoverage::default() },
         unresolved: 0, relaxed: (0, 0.0), inventories: inventories.clone(), obligated,
@@ -5000,9 +4981,10 @@ fn score_live_candidates(
     // aside and the next best is tried. Without one the baseline stays
     // (#407 K7): no command is sent for an advantage that is not positive.
     let Search {
-        results, mut ranked, mut coverage, unresolved, relaxed, step_error, discretization, projection_error, projection_only, nearest, ..
+        results, mut ranked, mut coverage, unresolved, relaxed, step_error, nearest, ..
     } = search;
     let command_id = inputs.next_command_id;
+    let signed = ranked.len();
     let mut chosen = None;
     while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
         let advantage = f64::from_bits(advantage);
@@ -5068,10 +5050,9 @@ fn score_live_candidates(
     if unresolved > 0 {
         let smallest = scan.steps.iter().copied().fold(f64::INFINITY, f64::min);
         decision.omissions.push(("numerical_unresolved".into(), format!(
-            "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {smallest:.3e} to {step_error:.3e} over the decision's value window; the answer laws' discretization {discretization:?} for Post, Cancel, Amend and terminated amendments, charged only to the plans whose states read them; ε_a {}; nearest Â {}; {projection_only} of them exceed the value and command parts and lack only ε_a): order nothing",
-            projection_error.map_or("not measured, so unbounded: no advantage is signed against it".to_string(), |error| format!("{error:.3e}")),
-            nearest.map_or("none".to_string(), |(_, advantage, [value, command, projection])|
-                format!("{advantage:.3e} against ε = value {value:.3e} + command {command:.3e} + projection {projection:.3e}")))));
+            "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {smallest:.3e} to {step_error:.3e} over the decision's value window; and the share error of the thinned answer laws the plans' states read; nearest Â {}): order nothing",
+            nearest.map_or("none".to_string(), |(_, advantage, [value, command])|
+                format!("{advantage:.3e} against ε = value {value:.3e} + command {command:.3e}")))));
     }
     if relaxed.0 > 0 {
         decision.omissions.push(("advantage_relaxation".into(), format!(
@@ -5097,7 +5078,8 @@ fn score_live_candidates(
     };
     decision.live_status = Some(status);
     if let Some(bound) = &decision.advantage {
-        eprintln!("live winner: Â {:.3e}, ε {:.3e}, {status:?}", bound.advantage, bound.error);
+        eprintln!("live winner: {} Â {:.3e}, ε {:.3e}, {status:?}",
+            chosen.as_ref().map_or("", |chosen| chosen.3.label.as_str()), bound.advantage, bound.error);
     }
     let omitted = decision.omissions.len();
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -5138,7 +5120,7 @@ fn score_live_candidates(
     let log_due = inputs.now_ns.saturating_sub(LAST_LOG_NS.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000;
     if log_due || chosen.is_some() {
         LAST_LOG_NS.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("live scoring: {} Q {keep_q:.6}, chosen advantage {:?}, {} prices valued, {} bounded, {} uncovered, {} unknown, {} quantities, {} of {} pair quantities, {} in flight, {unresolved} within error, {omitted} omitted, review {review_ms:.2} ms, total {:.2} ms",
+        eprintln!("live scoring: {} Q {keep_q:.6}, chosen advantage {:?}, {} prices valued, {} bounded, {} uncovered, {} unknown, {} quantities, {} of {} pair quantities, {} in flight, {signed} signed, {unresolved} within error, {omitted} omitted, review {review_ms:.2} ms, total {:.2} ms",
             decision.evaluated[0].candidate.label, chosen.as_ref().map(|chosen| chosen.0), coverage.prices_valued,
             coverage.prices_bounded, coverage.prices_uncovered, coverage.prices_unknown, coverage.quantities_valued,
             coverage.pair_quantities_valued, coverage.pair_quantities_domain, coverage.orders_in_flight,
@@ -5334,8 +5316,7 @@ mod tests {
     /// then `row_ranges` under one θ of the other side's state): B + 0.030
     /// against B + 0.010 is +0.020 at B = 0, 49.68 and 10⁶ alike, signed
     /// with ε = 0.005 and unresolved with ε = 0.025; a cell without the
-    /// target is the baseline itself; an unmeasured projection error signs
-    /// nothing.
+    /// target is the baseline itself.
     #[test]
     fn a_common_level_cancels_in_the_action_difference() {
         let present = Marginals::one([(1.0, None), (0.0, None), (0.0, None)]);
@@ -5358,12 +5339,13 @@ mod tests {
             let [least, greatest, value] = [extremes[0][0], extremes[1][0], extremes[2][0]];
             assert!((least - 0.020).abs() < 1e-9 && least == greatest, "{level}: {least} {greatest}");
             assert_eq!(value, 0.004);
-            let error = |value: f64, projection: Option<f64>| action_error(value, 0.5, 0.0, projection).iter().sum::<f64>();
-            assert!(exceeds_error(least, error(value, Some(0.0005))), "{level}");
-            assert!(!exceeds_error(least, error(value + 0.020, Some(0.0005))), "{level}");
-            assert!(!exceeds_error(least, error(value, None)), "{level}");
+            let error = |value: f64| action_error(value, 0.5, 0.001).iter().sum::<f64>();
+            assert!(exceeds_error(least, error(value)), "{level}");
+            assert!(!exceeds_error(least, error(value + 0.020)), "{level}");
         }
-        assert_eq!(action_error(0.004, 0.5, 0.01, Some(0.0005)), [0.004, 0.01, 0.001]);
+        // 2d × spread, and never more than the whole spread.
+        assert_eq!(action_error(0.004, 0.5, 0.01), [0.004, 0.01]);
+        assert_eq!(action_error(0.0, 0.5, 0.75), [0.0, 0.5]);
         assert!(!exceeds_error(f64::INFINITY, 0.0) && !exceeds_error(1.0, f64::NAN));
     }
 
