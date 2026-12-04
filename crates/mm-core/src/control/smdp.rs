@@ -953,3 +953,51 @@ pub fn harmonic(laws: &[&ReviewLaw], solution: &Solution, constants: &[f64], wor
     }
     Ok(values)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ReviewLaw, evaluate};
+
+    fn law(reward: f64, successors: Vec<(usize, f64, f64)>) -> ReviewLaw {
+        ReviewLaw {
+            reward, seconds: successors.iter().map(|successor| successor.2).sum(),
+            successors: successors.iter().map(|&(target, probability, _)| (target, probability)).collect(),
+            successor_seconds: successors.iter().map(|successor| successor.2).collect(), successor_seconds_slack: 0.0,
+        }
+    }
+
+    /// R3 §9 multichain: a transient state 0 that ends in one of two
+    /// closed classes of one waiting state each (gains 1 and 3 per second),
+    /// with its duration's moments M = (1, 3) by successor (τ = 4, half the
+    /// mass each). Closed form: g_0 = ½·1 + ½·3 = 2 and, the anchors' bias
+    /// zero, b_0 = r_0 − (M_01 g_1 + M_02 g_2) = 10 − (1 + 9) = 0. The
+    /// simplification g_0 τ would give 10 − 8 = 2.
+    #[test]
+    fn a_transient_state_pays_each_successors_gain_over_its_own_duration() {
+        let laws = [law(10.0, vec![(1, 0.5, 1.0), (2, 0.5, 3.0)]), law(1.0, vec![(1, 1.0, 1.0)]), law(6.0, vec![(2, 1.0, 2.0)])];
+        let refs: Vec<&ReviewLaw> = laws.iter().collect();
+        let solution = evaluate(&refs, 1, &mut usize::MAX).unwrap();
+        assert!((solution.gain[1] - 1.0).abs() < 1e-15 && (solution.gain[2] - 3.0).abs() < 1e-15);
+        assert!((solution.gain[0] - 2.0).abs() <= 1e-14, "{}", solution.gain[0]);
+        assert!(solution.bias[0].abs() <= 1e-13, "{}", solution.bias[0]);
+        assert!(solution.forward_error >= solution.bias[0].abs() && solution.gain_error >= (solution.gain[0] - 2.0).abs());
+    }
+
+    /// The M-matrix certificate bounds the true error (R3 §9): one class of
+    /// three states, anchor 0. With P = [[0, 1, 0], [½, 0, ½], [0, 1, 0]],
+    /// τ = 1 everywhere and rewards (0, 3, 6): g = π r = (¼·0 + ½·3 + ¼·6)
+    /// = 3 and b = r − g + P b with b_0 = 0 gives b_1 = 3 (from state 0),
+    /// b_2 = 6 − 3 + b_1 = 6, and state 1 checks: 3 − 3 + ½·0 + ½·6 = 3.
+    #[test]
+    fn the_certified_error_bounds_the_true_error() {
+        let laws = [law(0.0, vec![(1, 1.0, 1.0)]), law(3.0, vec![(0, 0.5, 0.5), (2, 0.5, 0.5)]), law(6.0, vec![(1, 1.0, 1.0)])];
+        let refs: Vec<&ReviewLaw> = laws.iter().collect();
+        let solution = evaluate(&refs, 0, &mut usize::MAX).unwrap();
+        let exact_bias = [0.0, 3.0, 6.0];
+        assert!(solution.gain_error >= (solution.gain[0] - 3.0).abs(), "{:?}", solution.gain);
+        for (at, exact) in exact_bias.iter().enumerate() {
+            assert!(solution.forward_error >= (solution.bias[at] - exact).abs(), "{at}: {} vs {exact}", solution.bias[at]);
+        }
+        assert!(solution.forward_error.is_finite() && solution.forward_error < 1e-12, "{}", solution.forward_error);
+    }
+}

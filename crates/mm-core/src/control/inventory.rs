@@ -362,6 +362,11 @@ pub struct InventoryValues {
     /// values carry no such part (far from every boundary, with no
     /// calendar).
     relative: Vec<f64>,
+    /// Per state, the far part's common rate |γ| and spread (`far_error`):
+    /// a value's own error at t seconds left adds |γ| t + spread; a
+    /// difference of two states at one time does not (`relative`).
+    common_rate: Vec<f64>,
+    common_spread: Vec<f64>,
     /// Per node, the Funding cash per long lot settled exactly there (zero
     /// elsewhere): the node's scores include it, so V just below the node
     /// (less time left: the settlement has passed) is its score less this
@@ -420,7 +425,7 @@ pub struct FarValues {
     pub classes: Vec<Option<usize>>,
     pub gain: Vec<f64>,
     pub bias: Vec<f64>,
-    /// The gain's own numerical error (`smdp::Solution::gain_residual`).
+    /// The gain's certified numerical error (`smdp::Solution::gain_error`).
     pub gain_error: f64,
     /// The bound on the transient at the read window's start, with its
     /// parts (`transient::TransientBound`), and its value.
@@ -596,6 +601,8 @@ impl InventoryValues {
             || self.reference_error.len() != width
             || self.reference_error.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.relative.len() != width.saturating_sub(1)
+            || self.common_rate.len() != width || self.common_spread.len() != width
+            || self.common_rate.iter().chain(&self.common_spread).any(|error| !(error.is_finite() && *error >= 0.0))
             || self.relative.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
@@ -652,7 +659,12 @@ impl InventoryValues {
         }
         let (state, _) = self.covered_indices((lots, lots))?;
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
-        Ok(self.reference_error[state] + self.value_errors[node][state])
+        Ok(self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node]))
+    }
+
+    /// The far part of a value's own error at `time` left (`common_rate`).
+    fn common(&self, state: usize, time: f64) -> f64 {
+        self.common_rate.get(state).copied().unwrap_or(0.0) * time + self.common_spread.get(state).copied().unwrap_or(0.0)
     }
 
     /// Whether the difference of the values of states `a` and `b` is
@@ -677,7 +689,7 @@ impl InventoryValues {
             return Err("Unknown: the value lacks its closed class's finite-horizon constant, not computed".into());
         }
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
-        Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state]))
+        Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node])))
     }
 
     /// Far from every boundary (`FarValues`): the gain, bias, the window's
@@ -1561,6 +1573,41 @@ impl InventoryPolicy {
     /// own error at every node (`InventoryValues::value_errors`). Also
     /// returns V and ∂V/∂t at `now`, and why the recursion stopped early if
     /// it did.
+    /// The far part of the values' errors (`calendar::CalendarOutput::
+    /// residuals`: the line's own residual R[L], which the calendar's error
+    /// system does not carry): with `residuals[0]` (as published) its error
+    /// is γ t + β + h (`smdp::difference_bounds`), t from the operating end
+    /// (a settlement does not change the kernel), h from −(γ t + β) there.
+    /// Returns per adjacent pair the bound on its difference at one time
+    /// (Σ|ΔD|ρ̄ and the class's spread of β), and per state its common
+    /// rate |γ| and spread: a value's own error adds |γ| t + spread, a
+    /// difference at one time only the pair's (γ t cancels in a class).
+    /// A state of no closed class takes the largest of every class's. The
+    /// bounds without the Cancel answer law's steps are logged beside.
+    fn far_error(
+        &self, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution, residuals: &[Vec<f64>; 2], work: &mut dyn SolverWork,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let count = self.states.len();
+        let quoting = |at: usize| self.states[at].reference_action.is_some();
+        let widest = |values: &[Option<f64>]| values.iter().flatten().copied().fold(0.0_f64, f64::max);
+        let mut published = None;
+        for (name, residuals) in [("as published", &residuals[0]), ("without the Cancel answer steps", &residuals[1])] {
+            let (pairs, rates, spreads) = super::smdp::difference_bounds(laws, solution, residuals, work)?;
+            let largest = (0..count.saturating_sub(1)).filter(|&at| quoting(at) || quoting(at + 1))
+                .filter_map(|at| pairs[at].map(|bound| (bound, self.states[at].lots))).fold((0.0_f64, 0i64), |best, next| if next.0 > best.0 { next } else { best });
+            eprintln!("inventory values: far error, residuals {name}: largest ρ̄ {:.3e}, Σ|ΔD|ρ̄ {:.3e} (pair at {} lots), common rate |γ| ≤ {:.3e}/s, class spread of β {:.3e}",
+                (0..count).filter(|&at| quoting(at)).map(|at| residuals[at]).fold(0.0_f64, f64::max), largest.0, largest.1, widest(&rates), widest(&spreads));
+            if published.is_none() {
+                published = Some((pairs, rates, spreads));
+            }
+        }
+        let (pairs, rates, spreads) = published.ok_or("inventory values lack the far error's bounds")?;
+        let (rate_cap, spread_cap, pair_cap) = (widest(&rates), widest(&spreads), widest(&pairs));
+        let spread = |at: usize| spreads[at].unwrap_or(spread_cap);
+        let relative = (0..count.saturating_sub(1)).map(|at| pairs[at].unwrap_or(pair_cap) + spread(at).max(spread(at + 1))).collect();
+        Ok((relative, (0..count).map(|at| rates[at].unwrap_or(rate_cap)).collect(), (0..count).map(spread).collect()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
@@ -1582,6 +1629,17 @@ impl InventoryPolicy {
             // window starts past the transient of the boundary below it.
             let FarParts { bound, constants, classes, exact, .. } = parts;
             let error = bound.bound;
+            // The far part (`far_error`), from one evaluation of the line on
+            // the calendar's cycles.
+            let CalendarBase { terminal, holding, step_seconds, window: cycle_window } = self.calendar_base(horizon, now, laws, constraints, windows, work)?;
+            let line_inputs = CalendarInputs {
+                lots: self.states.iter().map(|state| state.lots).collect(), actions: self.calendar_actions(allocations)?, holding: &holding,
+                terminal: &terminal, funding: Vec::new(), request_weight: constraints.resources[super::reward::REQUESTS],
+                capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS], gain: &solution.gain, bias: &solution.bias,
+                step_seconds, window: cycle_window, resolution: windows.resolution, start: None, band: None,
+            };
+            let residuals = super::calendar::line_residuals(&line_inputs, now, work)?;
+            let (relative, common_rate, common_spread) = self.far_error(laws, solution, &residuals, work)?;
             // Per state: a state that waits for ever is its line exactly.
             let errors: Vec<f64> = exact.iter().map(|&exact| if exact { 0.0 } else { error }).collect();
             let score = |time: f64| -> Vec<f64> {
@@ -1596,9 +1654,13 @@ impl InventoryPolicy {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
                 nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![errors.clone()],
                 value_errors: vec![errors; 2], settlements: vec![0.0; 2],
-                clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false, relative: vec![0.0; count.saturating_sub(1)],
+                clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false, relative,
+                // A far value is read at any time: its gain carries the far
+                // part's common rate beside its own certified error.
+                common_rate: common_rate.clone(), common_spread,
                 far: Some(FarValues {
-                    constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
+                    constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(),
+                    gain_error: solution.gain_error + common_rate.iter().copied().fold(0.0_f64, f64::max),
                     transient: bound.clone(), bound: error,
                 }),
                 unknown_constants: None,
@@ -1629,46 +1691,7 @@ impl InventoryPolicy {
             band: None,
         };
         let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
-        // The error's relative part far from every boundary (`smdp::
-        // difference_bounds`): Σ_x |ΔD| ρ̄ per adjacent pair of a class and
-        // the class's common rate, with the residuals as published and
-        // without the Cancel answer law's steps.
-        let mut far: Option<(Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>)> = None;
-        for (name, residuals) in [("as published", &output.residuals[0]), ("without the Cancel answer steps", &output.residuals[1])] {
-            let (pairs, rates, spreads) = super::smdp::difference_bounds(laws, solution, residuals, work)?;
-            let spread = (0..count).filter(|&at| self.states[at].reference_action.is_some()).filter_map(|at| spreads[at]).fold(0.0_f64, f64::max);
-            let quoting = |at: usize| self.states[at].reference_action.is_some();
-            let largest = (0..count).filter(|&at| quoting(at) || (at + 1 < count && quoting(at + 1)))
-                .filter_map(|at| pairs[at].map(|bound| (bound, self.states[at].lots))).fold((0.0_f64, 0i64), |best, next| if next.0 > best.0 { next } else { best });
-            let rate = (0..count).filter(|&at| quoting(at)).filter_map(|at| rates[at]).fold(0.0_f64, f64::max);
-            let rho = (0..count).filter(|&at| quoting(at)).map(|at| residuals[at]).fold(0.0_f64, f64::max);
-            eprintln!("inventory values: relative error far from every boundary, residuals {name}: largest ρ̄ {rho:.3e}, Σ|ΔD|ρ̄ {:.3e} (pair at {} lots), common rate |γ| ≤ {rate:.3e}/s, class spread of β (the boundary's homogeneous part) {spread:.3e}",
-                largest.0, largest.1);
-            if far.is_none() {
-                far = Some((pairs, rates, spreads));
-            }
-        }
-        // The far part of every value's error (`calendar::CalendarOutput::
-        // residuals`: the calendar's own errors carry R[d̂] only): γ t' + β
-        // + h with t' the time since the recursion's start, so each value
-        // within |γ| t and its class's spread of β (h from −(γ t + β) at
-        // the operating end, within that spread); a difference of two states of
-        // one class at one time within the pair's Σ|ΔD|ρ̄ and the spread
-        // (`InventoryValues::relative`). A state of no closed class (or of
-        // a class without a positive mean time) takes the largest of
-        // every class's.
-        let (pairs, rates, spreads) = far.ok_or("inventory values lack the far error's bounds")?;
-        let widest = |values: &[Option<f64>]| values.iter().flatten().copied().fold(0.0_f64, f64::max);
-        let (rate_cap, spread_cap, pair_cap) = (widest(&rates), widest(&spreads), widest(&pairs));
-        // R[L] is the same on every segment (a settlement does not change
-        // the kernel), so its error runs from the operating end: t' = t.
-        for (node, &time) in output.nodes.iter().enumerate() {
-            for at in 0..count {
-                output.value_errors[node][at] += rates[at].unwrap_or(rate_cap) * time + spreads[at].unwrap_or(spread_cap);
-            }
-        }
-        let relative: Vec<f64> = (0..count.saturating_sub(1))
-            .map(|at| pairs[at].unwrap_or(pair_cap) + spreads[at].unwrap_or(spread_cap).max(spreads[at + 1].unwrap_or(spread_cap))).collect();
+        let (relative, common_rate, common_spread) = self.far_error(laws, solution, &output.residuals, work)?;
         // Each error within its trivial bound (`transient`): the transient
         // after the boundary below the read window never exceeds the span S
         // at it, so the true V is within S of the long-run line
@@ -1718,7 +1741,7 @@ impl InventoryPolicy {
             value_errors: output.value_errors, settlements: output.settlements,
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
-            reference_error: vec![0.0; count], proved: false, relative,
+            reference_error: vec![0.0; count], proved: false, relative, common_rate, common_spread,
             far: None,
             unknown_constants,
         };
@@ -1848,9 +1871,9 @@ impl InventoryPolicy {
                 eprintln!("inventory values: no band of the {name} response within {:.0} s", low - origin);
                 return Ok(None);
             };
-            eprintln!("inventory values: band of the {name} response {:.0} s after its boundary ({} whole-cycle times): width {:.3e} (requested {width:.3e}, {}), the values' own amplitude {:.3e}, tail {:.3e}/s; the line's defect under the calendar's cycles {:.3e} (residual {:.3e})",
+            eprintln!("inventory values: band of the {name} response {:.0} s after its boundary ({} whole-cycle times): width {:.3e} (requested {width:.3e}, {}), the values' own amplitude {:.3e}, tail {:.3e}/s",
                 band.time - origin, band.steps, band.width, if band.resolved { "resolved" } else { "numerically unresolved" }, band.amplitude,
-                band.tail, band.defect, band.defect_residual);
+                band.tail);
             Ok(Some(Response {
                 from: band.time - origin, middle: band.middle.iter().map(|middle| middle / scale).collect(),
                 half: band.half.iter().map(|half| half / scale).collect(), tail: band.tail / scale,
@@ -2315,6 +2338,16 @@ impl InventoryPolicy {
             // leaves s_P out drifts d = V − g t − b at a steady slope.
             let post = 0.5 * (cycle.post.seconds.0 + cycle.post.seconds.1);
             let accepted: f64 = law.ended.iter().sum();
+            // The cycle's seconds held at its inventories are its duration
+            // after its entry (the joint law's ends' first moments): a law
+            // whose two disagree is not one law of the cycle.
+            let held_seconds: f64 = law.holding.iter().sum();
+            let ended_seconds: f64 = law.ended_seconds.iter().sum();
+            let tolerance = super::reward::branch_mass_tolerance(law.holding.len()) * ended_seconds.max(f64::MIN_POSITIVE);
+            if !((held_seconds - ended_seconds).abs() <= tolerance) {
+                eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends");
+                return None;
+            }
             // The rejected mass ends back at `at`, with the unfilled; each
             // successor's duration moment M_k = E[σ; F = k] (the joint law's
             // `ended_seconds`), the rejections' waits at k = 0, and s_P on
@@ -2338,7 +2371,7 @@ impl InventoryPolicy {
                 }
             }
             reward += (holding[at] - capital_weight * cycle.rejection.margin) * post;
-            let review = ReviewLaw { reward, seconds: successor_seconds.iter().sum(), successors, successor_seconds, successor_seconds_slack: law.seconds_slack };
+            let review = ReviewLaw { reward, seconds: law.seconds + post, successors, successor_seconds, successor_seconds_slack: law.seconds_slack };
             review.validate(count).ok().map(|()| (review, law.requests))
         };
         // The law of a cycle at `at` that is worst under `solution`'s values
@@ -3333,6 +3366,32 @@ mod adaptive_budget_tests {
 mod tests {
     use super::InventoryValues;
 
+    /// #683 review B1: the far part of the error (the line's own residual,
+    /// a non-homogeneous term the extremal principle does not hold) grows
+    /// with the time left: a value's own error adds |γ| t, so it is larger
+    /// at 20 s than at 10 s, while a difference at one time carries only
+    /// the pair's relative part.
+    #[test]
+    fn the_far_error_grows_with_the_time_left() {
+        let lots = vec![-1, 0, 1, 2];
+        let scores = |time: f64| vec![1.0 + time, 2.0 + time, 3.0 + time, 4.0 + time];
+        let errors = vec![0.0; 4];
+        let at = |clock: f64, now: f64| InventoryValues {
+            horizon: 20.0, lots: lots.clone(), nodes: vec![0.0, now], scores: vec![scores(0.0), scores(now)],
+            errors: vec![errors.clone()], value_errors: vec![errors.clone(), errors.clone()],
+            settlements: vec![0.0; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
+            relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], far: None, unknown_constants: None,
+        };
+        let (early, late) = (at(10.0, 10.0), at(20.0, 20.0));
+        let (early_error, late_error) = (early.clock_error(0).unwrap(), late.clock_error(0).unwrap());
+        assert!((early_error - (1.0e-2 * 10.0 + 5.0e-3)).abs() < 1e-15, "{early_error}");
+        assert!((late_error - (1.0e-2 * 20.0 + 5.0e-3)).abs() < 1e-15, "{late_error}");
+        // A difference at one time: the pair's relative part, no |γ| t.
+        let strip = late.point_strip(-1..=2, 15.0, 20.0, &mut usize::MAX).unwrap();
+        let step = strip.step_error(0..=1);
+        assert!(step >= 1.0e-3 && step < 1.0e-2, "{step}");
+    }
+
     /// #669 review: a difference V(n + 1) − V(n) carries only its own two
     /// states' errors. A far state with a large calendar error (its cells,
     /// its truncation) no longer enters every pair's D as twice the largest
@@ -3346,7 +3405,7 @@ mod tests {
         let values = InventoryValues {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
             errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors],
-            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], far: None, unknown_constants: None,
+            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], far: None, unknown_constants: None,
         };
         let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
         // Band 2·(2 small), each state's own value error once: 6 small.
@@ -3372,7 +3431,7 @@ mod tests {
                 horizon: 20.0, lots: vec![-1, 0, 1, 2], nodes: vec![0.0, 10.0, 20.0],
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
                 errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
-                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], far: None, unknown_constants: None,
+                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], far: None, unknown_constants: None,
             };
             let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
             // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).

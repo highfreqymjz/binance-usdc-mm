@@ -118,26 +118,27 @@ pub(crate) struct BandRequest<'a> {
 /// The band of d = V − g t − b at the calendar time `time` (#407 P0 A).
 ///
 /// Past the reads of the start (every cycle read whole, its read window
-/// above the start) the true d obeys d_i(t) = Σ_k ∫ d_k(t − s) K_ik(ds)
-/// with K a probability over the successors of i and the ages of its read
-/// window (g and b solve the policy's long-run equation, so the affine part
-/// cancels), but for the cycles' tail past the window. So d at every later
-/// time stays between the least and the largest value it takes on one read
-/// window, over a set of states closed under the transitions: the extremal
-/// principle. The true d on the window ending at `time` lies within the
-/// computed d̂ ∓ its error bound e there, so at every later time
-///   min(d̂ − e) ≤ d ≤ max(d̂ + e)  (over the window and the state's set),
-/// less and plus the tail: per second left past `time` at most `tail` (one
-/// cycle's tail residual times the cycles chained in a second, `error_bounds`'
-/// z over the step). `middle` and `half` are that band's per state.
+/// above the start) the true d obeys d = η + K d (final design §10), K a
+/// probability over the successors and the ages of the read window, η the
+/// line's own residual under these cycles (R[L], not zero: the calendar's
+/// cycles are not exactly the ones g and b solve, `CalendarOutput::
+/// residuals`). Split d = d_far + h: d_far carries η (γ t + β, bounded
+/// apart and published apart, `smdp::difference_bounds`), h the start's
+/// transient and solves the homogeneous equation but for each cycle's
+/// residual of the deviation R[d̂] (with the step's interpolation and
+/// predictor) and the tail past the window. So h at every later time stays
+/// between the least and the largest value it takes on one read window,
+/// over a set of states closed under the transitions (the extremal
+/// principle), less and plus what that residual adds: per second left
+/// past `time` at most `tail` (the largest per cycle, times the cycles
+/// chained in a second, `error_bounds`' z over the step). The true h on
+/// the window ending at `time` lies within the computed d̂ ∓ its error
+/// bound e there, so at every later time
+///   min(d̂ − e) − tail·Δ ≤ h ≤ max(d̂ + e) + tail·Δ  (over the window and
+///   the state's set). `middle` and `half` are that band's per state.
 ///
 /// Valid for the whole-cycle reads only: the computed errors e are those of
 /// the Jensen hull reads (`WindowRead`, `ErrorRead`), which read no node.
-/// The band is of the reference's own cycles: `defect` is the largest
-/// distance, over the quoting states, of one whole-cycle evaluation of the
-/// line g t + b from the line itself, and `defect_residual` that
-/// evaluation's largest local residual: how far the cycles as the calendar
-/// reads them are from the ones g and b solve (zero when they are the same).
 pub(crate) struct Band {
     pub time: f64,
     pub middle: Vec<f64>,
@@ -148,8 +149,6 @@ pub(crate) struct Band {
     /// The widest band, and the amplitude of d̂ alone in it.
     pub width: f64,
     pub amplitude: f64,
-    pub defect: f64,
-    pub defect_residual: f64,
     /// The whole-cycle times computed up to the stop.
     pub steps: usize,
 }
@@ -999,6 +998,46 @@ fn evaluate_cycle(
     Ok(Evaluated { value, masses, means, sources })
 }
 
+/// ρ_far = R[L] per state (`CalendarOutput::residuals`): one whole-cycle
+/// evaluation of the line L = g t + b itself, every read window flat at
+/// the state's bias, at a time no cycle reaches the operating end from;
+/// the bound is that evaluation's distance from the line (its actual
+/// defect: the calendar's cycles against the ones g and b solve) and its
+/// local residual, as published and without the Cancel answer law's
+/// published steps. Zero for a state that waits.
+pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut dyn SolverWork) -> Result<[Vec<f64>; 2]> {
+    let count = inputs.lots.len();
+    let first = *inputs.lots.first().ok_or("empty calendar lattice")?;
+    let index_of = |lots: i64| usize::try_from(lots - first).ok().filter(|&at| at < count);
+    let gain_bound = inputs.gain.iter().fold(0.0_f64, |largest, gain| largest.max(gain.abs()));
+    let mut residuals = [vec![0.0; count], vec![0.0; count]];
+    let mut held: Vec<Option<CycleAt<'_>>> = Vec::with_capacity(count);
+    let mut post_last = 0.0_f64;
+    for at in 0..count {
+        held.push(match &inputs.actions[at] {
+            CalendarAction::Wait => None,
+            CalendarAction::Quote(cycle, allocation) => {
+                post_last = post_last.max(cycle.post.last);
+                Some(CycleAt::of(inputs, cycle, allocation, at, &index_of)?)
+            }
+        });
+    }
+    let span = inputs.window.seconds + post_last;
+    let time = time.max(span);
+    let reads: Vec<Option<WindowRead>> = (0..count)
+        .map(|to| Some(WindowRead::of(&[(0.0, inputs.bias[to]), (span, inputs.bias[to])], inputs.gain[to], 0.0, span))).collect();
+    for at in 0..count {
+        let Some(cycle) = held[at].as_ref() else { continue };
+        work.charge(cycle.targets.len().saturating_mul(4).max(1))?;
+        let line = evaluate_cycle(inputs, cycle, at, time, &reads, &[], 0.0, gain_bound, Against::Nothing, work)?;
+        let defect = (line.value - inputs.gain[at] * time - inputs.bias[at]).abs();
+        let total: f64 = line.sources.iter().sum();
+        residuals[0][at] = defect + total;
+        residuals[1][at] = defect + (total - line.sources[CANCEL_STEPS] - line.sources[CANCEL_MONEY] - line.sources[CANCEL_SECONDS]).max(0.0);
+    }
+    Ok(residuals)
+}
+
 /// One state's error bound below a time t by the age a = t − τ: x over the
 /// step being computed (a < `taken`, unknown), and beyond it the bounds of
 /// the steps already computed (and of the start, below it), a step
@@ -1604,17 +1643,6 @@ pub(crate) fn calendar_values(
     // step's chained cycles (`error_bounds`' z) and largest tail residual.
     let mut best: Option<Band> = None;
     let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
-    // Per quoting state at the last certified step, for the error system's
-    // constants (`error_bounds`): its bound, local residual, the row of W
-    // (Σ mass × weight, the masses left out at one) and its own share.
-    let mut constants: Vec<[f64; 4]> = vec![[0.0; 4]; count];
-    // The largest of each source of R[d̂] over the quoting states at the
-    // last certified step.
-    let mut last_transient_parts = [0.0_f64; SOURCES];
-    let row_of = |rows: &[Vec<ErrorEdge>], rest: &[f64], at: usize| -> (f64, f64) {
-        (rows[at].iter().map(|edge| edge.mass * edge.weight).sum::<f64>() + rest[at],
-         rows[at].iter().filter(|edge| edge.to == at).map(|edge| edge.mass * edge.weight).sum::<f64>())
-    };
     while previous_time < now {
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
@@ -1797,7 +1825,6 @@ pub(crate) fn calendar_values(
             }).collect();
             let mut evaluated: Vec<Option<Evaluated>> = (0..count).map(|_| None).collect();
             let mut transients = vec![0.0_f64; count];
-            let mut transient_parts = [0.0_f64; SOURCES];
             for &at in &quoting {
                 let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
                 let older = reaches[at].iter().map(|&to| excess[to]).fold(0.0_f64, f64::max);
@@ -1811,9 +1838,6 @@ pub(crate) fn calendar_values(
                 )?;
                 transient.sources[CANCEL_MONEY] = 0.0;
                 transients[at] = transient.sources.iter().sum();
-                for (largest, part) in transient_parts.iter_mut().zip(&transient.sources) {
-                    *largest = largest.max(*part);
-                }
             }
             // The values were read on the predicted step, the published
             // step ends at the values computed: a successor's read moves by
@@ -1919,21 +1943,9 @@ pub(crate) fn calendar_values(
                 step = 0.5 * taken;
                 retry = true;
             } else if !certified {
-                let mut heaviest: Vec<(f64, f64, i64)> = quoting.iter().map(|&at| {
-                    let (row, own) = row_of(&rows, &rest, at);
-                    (row, own, inputs.lots[at])
-                }).collect();
-                heaviest.sort_by(|a, b| b.0.total_cmp(&a.0));
-                heaviest.truncate(5);
-                eprintln!("calendar error system without a certificate at {previous_time:.3} s left, step {taken:.3e} s: heaviest rows of W (Σ mass × weight, own share, lots) {heaviest:?}");
                 return Err(format!("Unknown: calendar recursion stopped (its error has no bound: the mass that reads inside a step of {taken:.3} s does not contract) at {previous_time:.0} s left, before {now:.0} s: later values not computed; computed {} times",
                     output.times).into());
             } else {
-                for &at in &quoting {
-                    let (row, own) = row_of(&rows, &rest, at);
-                    constants[at] = [solved[at], rho[at], row, own];
-                }
-                last_transient_parts = transient_parts;
                 steps = trial;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
@@ -1950,7 +1962,13 @@ pub(crate) fn calendar_values(
                 }
                 output.evaluations += quoting.len();
                 chained = amplified.unwrap_or(1.0);
-                tail_residual = quoting.iter().filter_map(|&at| evaluated[at].as_ref()).map(|result| result.sources[TAIL]).fold(0.0_f64, f64::max);
+                // The band's drift past its window (`Band::tail`): every
+                // cycle's whole residual of the deviation, R[d̂] with the
+                // step's interpolation and predictor (the non-homogeneous
+                // part of d's equation; R[L]'s is the far part,
+                // `CalendarOutput::residuals`), not only the tail past the
+                // read window.
+                tail_residual = quoting.iter().map(|&at| rho[at]).fold(0.0_f64, f64::max);
                 bound = solved;
                 for read in reads.iter().flatten() {
                     slope_bound = slope_bound.max(read.slopes.0.abs()).max(read.slopes.1.abs());
@@ -2013,7 +2031,7 @@ pub(crate) fn calendar_values(
                         time, middle: (0..count).map(|at| 0.5 * (of(at)[0] + of(at)[1])).collect(),
                         half: (0..count).map(|at| 0.5 * (of(at)[1] - of(at)[0])).collect(),
                         tail: tail_residual * chained / taken, resolved: width <= request.width, width, amplitude,
-                        defect: 0.0, defect_residual: 0.0, steps: whole_steps,
+                        steps: whole_steps,
                     });
                 }
                 if width <= request.width || best.as_ref().is_some_and(|best| floor >= best.width) {
@@ -2042,49 +2060,8 @@ pub(crate) fn calendar_values(
         previous_time = time;
     }
     output.whole_seconds = step_time.as_secs_f64();
-    // The error system's constants at the last certified step: the
-    // largest row of W (‖W‖∞ over the quoting states; below one the system
-    // contracts by it per step), z (`chained`), and the states with the
-    // largest bounds (lots, bound, ρ, row of W, own share).
-    let report = |constants: &[Vec<f64>]| {
-        let mut largest: Vec<(i64, f64, f64, f64, f64)> = quoting.iter()
-            .map(|&at| (inputs.lots[at], constants[at][0], constants[at][1], constants[at][2], constants[at][3])).collect();
-        let row = largest.iter().map(|entry| entry.3).fold(0.0_f64, f64::max);
-        largest.sort_by(|a, b| b.1.total_cmp(&a.1));
-        largest.truncate(6);
-        eprintln!("calendar error system: ‖W‖∞ {row:.6}, z {chained:.3e}; largest bounds (lots, bound, ρ, row of W, own) {largest:?}; R[d̂] by source (largest over the states) {:?}",
-            SOURCE_NAMES.iter().zip(&last_transient_parts).filter(|(_, part)| **part > 0.0).map(|(name, part)| format!("{name} {part:.2e}")).collect::<Vec<_>>());
-    };
-    report(&constants.iter().map(|entry| entry.to_vec()).collect::<Vec<_>>());
-    // ρ_far = R[L] (`CalendarOutput::residuals`): one whole-cycle
-    // evaluation of the line itself, every window flat at the state's bias,
-    // at a time no cycle reaches the operating end from.
-    {
-        let span = window.seconds + post_last;
-        let reads: Vec<Option<WindowRead>> = (0..count).map(|to| needed[to]
-            .then(|| WindowRead::of(&[(0.0, inputs.bias[to]), (span, inputs.bias[to])], inputs.gain[to], 0.0, span))).collect();
-        for &at in &quoting {
-            let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
-            let line = evaluate_cycle(inputs, cycle, at, now.max(span), &reads, &[], 0.0, gain_bound, Against::Nothing, work)?;
-            let total: f64 = line.sources.iter().sum();
-            output.residuals[0][at] = total;
-            output.residuals[1][at] = (total - line.sources[CANCEL_STEPS] - line.sources[CANCEL_MONEY] - line.sources[CANCEL_SECONDS]).max(0.0);
-        }
-    }
+    output.residuals = line_residuals(inputs, now, work)?;
     if inputs.band.is_some() {
-        if let Some(band) = best.as_mut() {
-            // One whole-cycle evaluation of the line g t + b itself
-            // (`Band::defect`): every window flat at the state's bias.
-            let span = window.seconds + post_last;
-            let reads: Vec<Option<WindowRead>> = (0..count).map(|to| needed[to]
-                .then(|| WindowRead::of(&[(0.0, inputs.bias[to]), (span, inputs.bias[to])], inputs.gain[to], 0.0, span))).collect();
-            for &at in &quoting {
-                let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
-                let line = evaluate_cycle(inputs, cycle, at, band.time, &reads, &[], 0.0, gain_bound, Against::Nothing, work)?;
-                band.defect = band.defect.max((line.value - inputs.gain[at] * band.time - inputs.bias[at]).abs());
-                band.defect_residual = band.defect_residual.max(line.sources.iter().sum());
-            }
-        }
         output.band = best;
         return Ok(output);
     }
@@ -2254,7 +2231,14 @@ fn quote_value(
                 if half <= 0.0 {
                     continue;
                 }
-                error += half * if h == last { value_range } else { oscillations[h][k] + oscillations[h + 1][k] };
+                // At the last node the misplaced mass changes which orders
+                // are still running there, each with its terminal flight
+                // (`per_order`), as the ends past the last node read below.
+                error += half * if h == last {
+                    value_range + per_order(cut, inputs.request_weight, inputs.capital_weight, holding_bound)
+                } else {
+                    oscillations[h][k] + oscillations[h + 1][k]
+                };
             }
         }
     }
