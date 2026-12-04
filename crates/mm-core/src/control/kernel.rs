@@ -2873,13 +2873,16 @@ fn calendar_collocation(
         let mut admitted = Ok(());
         for point in 0..if uniform { 1 } else { points } {
             let (weights, tail) = if uniform { (vec![(0_u64, 1.0)], 0.0) } else {
-                // What a mixture leaves out is weighted by the point's mass
-                // (`mixture_tail`): binary64 of the step's whole mass over
-                // that mass on each side, so a point far out in the time,
-                // which carries next to none, is mixed over a narrow window.
-                let mass = point_classes[point * width + classes.mass()];
-                let tolerance = if mass > f64::EPSILON { f64::EPSILON / mass } else { 1.0 };
-                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * point_seconds[point]).exp_m1(), tolerance, work) {
+                // Every point is mixed to binary64 of its own weights, however
+                // little mass it carries: what a mixture leaves out is mass
+                // the lot's law loses (its ends no longer sum to one), and
+                // the cycle built on the tables must keep the seconds held
+                // equal to its ends' time moments to rounding
+                // (`inventory`'s check of every cycle law). A window cut at ε
+                // over the point's mass loses ε of the whole law at each
+                // point, which adds up over the points and the positions to
+                // more than that rounding (measured: 5e-13 against 3e-13).
+                match removal_mixture(ahead.unsigned_abs(), -(-per_lot * point_seconds[point]).exp_m1(), f64::EPSILON, work) {
                     Ok(mixture) => mixture,
                     Err(reason) => {
                         admitted = Err(reason);
