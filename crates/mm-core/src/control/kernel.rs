@@ -42,6 +42,14 @@ pub struct KernelInput<'a> {
     pub mark_variation: super::mark_risk::MarkVariation,
     /// Conditional price response of the market law (K1), when published.
     pub price_response: Option<&'a crate::joint::response::PriceResponse>,
+    /// Official Mark evidence identity that produced the response. It binds
+    /// the representative anchor to those marks even if Hawkes parameters
+    /// are unchanged.
+    pub price_response_version_sha256: Option<&'a str>,
+    /// Hawkes potential at the reference memory used by the published
+    /// inventory values. Live reads this from the matching queue law rather
+    /// than solving the representative memory in the decision path.
+    pub representative_potential_ticks: Option<f64>,
 }
 
 /// Shared strata for prediction and prospective execution evidence.
@@ -707,6 +715,8 @@ impl InventoryReview {
             carried_decays: prices.beta.clone(),
             carried_base: -prices.base_ticks,
             carried: prices.carry_by_decay.clone(),
+            price_response_version_sha256: self.kernel.price_response_version_sha256.clone()
+                .ok_or("Unknown: queue reference lacks its price-response evidence version")?,
             rows,
         };
         Ok(law)
@@ -6506,6 +6516,9 @@ pub struct QueueTimeLaw {
     pub carried_decays: Vec<f64>,
     pub carried_base: f64,
     pub carried: Vec<f64>,
+    /// Official Mark evidence identity used to form the representative
+    /// memory and carried-price path.
+    pub price_response_version_sha256: String,
     pub rows: Vec<QueueTimeRow>,
 }
 
@@ -6526,6 +6539,13 @@ pub struct QueueTimeRow {
 }
 
 impl QueueTimeLaw {
+    /// Ψ(L; h̄) for the representative memory used to publish this law.
+    /// The stored carried path is the change from that reference potential,
+    /// so its constant term is −Ψ(L; h̄).
+    pub fn representative_potential_ticks(&self) -> f64 {
+        -self.carried_base
+    }
+
     /// Interval quadrature over the actual density support. Endpoints of
     /// each row bucket clip the integration panels. The mass of an atom
     /// is booked once on (left,right], including zero on the first panel.
@@ -6665,6 +6685,7 @@ impl QueueTimeLaw {
             || !(self.normalization.is_finite() && self.normalization > 0.0)
             || !(self.horizon > 0.0)
             || !self.carried_base.is_finite()
+            || !super::model::is_sha256(&self.price_response_version_sha256)
             || self.rows.iter().zip(events).any(|(row, event)| {
                 row.coefficients.len() != self.decays.len()
                     || !finite(&row.coefficients)
@@ -10622,6 +10643,8 @@ pub(super) struct InventoryReviewKernel {
     /// published response it was read from (None: none was supplied).
     point_prices: Option<PointPrices>,
     price_response: Option<crate::joint::response::PriceResponse>,
+    price_response_version_sha256: Option<String>,
+    representative_potential_ticks: Option<f64>,
 }
 
 /// The published response read at one cut: cᵀΦ(L) once, Ψ(L; h_t), and
@@ -10681,12 +10704,10 @@ impl PointPrices {
             })
             .collect();
         let base_ticks: f64 = carry_by_decay.iter().sum();
-        let representative = source
-            .representative_memory(&input.law.parameters, input.features)
-            .ok()?;
-        let representative_ticks = operator
-            .decayed(&response, &representative, &beta, 0.0)
-            .ok()?;
+        let representative_ticks = input.representative_potential_ticks?;
+        if !representative_ticks.is_finite() {
+            return None;
+        }
         let memory_offset_ticks = base_ticks - representative_ticks;
         let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
         // The trade rows of every review carry every channel's marks, so a
@@ -10938,6 +10959,8 @@ impl InventoryReviewKernel {
             excitation: p.excitation.clone(),
             point_prices: PointPrices::new(input),
             price_response: input.price_response.cloned(),
+            price_response_version_sha256: input.price_response_version_sha256.map(str::to_owned),
+            representative_potential_ticks: input.representative_potential_ticks,
             quantity_laws,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
@@ -10967,6 +10990,8 @@ impl InventoryReviewKernel {
                 .iter()
                 .map(|channel| &channel.marks)
                 .eq(self.quantity_laws.iter().map(|law| &law.marks))
+            && input.representative_potential_ticks == self.representative_potential_ticks
+            && input.price_response_version_sha256 == self.price_response_version_sha256.as_deref()
             && input.price_response == self.price_response.as_ref()
     }
     /// First-arrival integrals of one segment, memoized across the rows and
@@ -11193,6 +11218,12 @@ impl KernelInput<'_> {
             || self.horizon_seconds <= 0.0
             || !self.money_per_lot_tick.is_finite()
             || self.money_per_lot_tick <= 0.0
+            || self
+                .representative_potential_ticks
+                .is_some_and(|potential| !potential.is_finite())
+            || self.price_response.is_some() != self.price_response_version_sha256.is_some()
+            || self.price_response_version_sha256
+                .is_some_and(|version| !super::model::is_sha256(version))
             || self.touch.bid_ticks >= self.touch.ask_ticks
             || self.touch.mark_ticks.validate().is_err()
             || self.touch.mark_ticks.lower <= 0.0
@@ -12035,6 +12066,7 @@ mod cycle_row_tests {
                 carried_decays: Vec::new(),
                 carried_base: 0.0,
                 carried: Vec::new(),
+                price_response_version_sha256: "0".repeat(64),
                 rows: Vec::new(),
             },
             marked_service: None,

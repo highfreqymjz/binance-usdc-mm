@@ -510,15 +510,54 @@ impl PriceResponse {
         }
         let baseline = law.baseline(features)?;
         let mut rates = baseline.clone();
-        // Solve (I - B_marked) lambda = mu. This nonsingular M-matrix
-        // has positive elimination pivots for the certified subcritical law.
-        let mut system = Vec::with_capacity(n);
-        for (i, row) in law.excitation.iter().enumerate() {
-            if row.len() != n { return Err("conditional memory excitation dimension".into()) }
-            system.push(row.iter().enumerate().map(|(j, a)| {
-                f64::from(i == j) - a.iter().sum::<f64>() * self.impacts[j].excitation_strength
-            }).collect::<Vec<_>>());
+        let mut marked_branching = Vec::with_capacity(n);
+        let mut marked_dominator = Vec::with_capacity(n);
+        for row in &law.excitation {
+            if row.len() != n {
+                return Err("conditional memory excitation dimension".into());
+            }
+            let mut branching_row = Vec::with_capacity(n);
+            let mut dominator_row = Vec::with_capacity(n);
+            for (parent, coefficients) in row.iter().enumerate() {
+                let gain = self.impacts[parent].excitation_strength;
+                if coefficients.len() != law.beta.len()
+                    || !(gain.is_finite() && (0.0..1.0).contains(&gain))
+                {
+                    return Err("invalid conditional memory mark mean".into());
+                }
+                let mut coefficient_sum = 0.0;
+                let mut upper_marked_sum = 0.0;
+                for &coefficient in coefficients {
+                    if !(coefficient.is_finite() && coefficient >= 0.0) {
+                        return Err("invalid conditional memory excitation".into());
+                    }
+                    coefficient_sum += coefficient;
+                    upper_marked_sum = super::numeric::nonnegative_add_upper(
+                        upper_marked_sum,
+                        super::numeric::nonnegative_product_upper(coefficient, gain)?,
+                    )?;
+                }
+                branching_row.push(coefficient_sum * gain);
+                dominator_row.push(upper_marked_sum);
+            }
+            marked_branching.push(branching_row);
+            marked_dominator.push(dominator_row);
         }
+        // Certify the actual independent-mark branching matrix B̄_ij =
+        // Σ_k A_ijk E[g_j]. Parameters also carry the stronger unmarked
+        // dominator because 0 ≤ g < 1, but this check binds the representative
+        // solve to the marks used by its local affine closure.
+        super::numeric::stability_certificate(&marked_dominator, 0.0, 10_000)?;
+        let mut system = marked_branching
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, &value)| f64::from(i == j) - value)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         let original = system.clone();
         for k in 0..n {
             let pivot = system[k][k];
@@ -590,6 +629,11 @@ impl PriceResponse {
     /// `market_parameters_sha256` names (the caller holds that identity).
     /// Built at most once per value; a failed build is kept as well.
     pub fn operator(&self, law: &Parameters) -> Result<Arc<ResponseOperator>> {
+        if self.operator.0.get().is_none()
+            && super::controller::fingerprint(law)? != self.market_parameters_sha256
+        {
+            return Err("conditional price response belongs to another Hawkes parameter version".into());
+        }
         self.operator.0.get_or_init(|| {
             ResponseOperator::build(law, &self.impacts, self.maximum_seconds).map(Arc::new)
         }).clone()

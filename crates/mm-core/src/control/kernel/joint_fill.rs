@@ -1,6 +1,6 @@
 //! Common-time fill law on a sparse frontier. The market node names the
 //! conditional law of the next marked event, including its holding time.
-use super::{Result, SolverWork, reserve_solver_items};
+use super::{Result, SolverWork, reserve_solver_buffers, reserve_solver_items};
 use std::collections::BTreeMap;
 
 /// Conditional queue successors for one published trade measure. Keep the
@@ -69,13 +69,30 @@ pub(crate) struct State {
     pub market: usize,
     pub time: u64,
     pub orders: [Option<Order>; 2],
-    pub pending: [Option<u64>; 2],
+    pub pending: [Option<PendingCommand>; 2],
     /// A venue effect has occurred but the command receipt is still owed.
     /// This survives a fill of the replacement or the removal of the old order.
     pub awaiting_receipt: [bool; 2],
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
+}
+
+/// The command identity and the generation whose venue outcome is expected.
+/// Keeping both in the state prevents a late receipt from being applied to
+/// whichever order happens to occupy the side later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PendingCommand {
+    pub id: u64,
+    pub kind: CommandKind,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CommandKind {
+    Post,
+    Cancel,
+    Amend,
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +143,9 @@ pub(crate) enum Effect {
 
 impl State {
     fn settled(&self) -> bool {
-        self.orders == [None; 2] && self.pending == [None; 2]
+        self.orders == [None; 2]
+            && self.pending == [None; 2]
+            && self.awaiting_receipt == [false; 2]
     }
 
     fn apply(&mut self, change: Change) -> Result<Option<Fill>> {
@@ -186,7 +205,10 @@ impl State {
             | Change::Resolve {
                 command, effect, ..
             } => {
-                if self.pending[side] != Some(command) || self.awaiting_receipt[side] {
+                let pending = self.pending[side]
+                    .filter(|pending| pending.id == command)
+                    .ok_or("joint command generation mismatch")?;
+                if self.awaiting_receipt[side] {
                     return Err("joint command generation mismatch".into());
                 }
                 if matches!(change, Change::Resolve { .. }) {
@@ -196,10 +218,30 @@ impl State {
                 }
                 match effect {
                     Effect::Reject => {}
-                    Effect::Cancel => *order = None,
+                    Effect::Cancel
+                        if pending.kind == CommandKind::Cancel
+                            && order.is_none_or(|working| {
+                                working.generation == pending.generation
+                            }) =>
+                    {
+                        *order = None;
+                    }
+                    Effect::Cancel => {
+                        return Err("joint cancel effect does not match its command".into());
+                    }
                     Effect::Replace(next) => {
+                        let old_generation_is_live = order.is_some_and(|old| {
+                            old.generation < next.generation
+                                && (pending.kind != CommandKind::Amend
+                                    || old.generation < pending.generation)
+                        });
                         if next.remaining == 0
-                            || order.is_some_and(|old| old.generation == next.generation)
+                            || next.generation != pending.generation
+                            || pending.kind == CommandKind::Cancel
+                            || (pending.kind == CommandKind::Post && order.is_some())
+                            || (pending.kind == CommandKind::Amend && !old_generation_is_live)
+                            || (pending.kind == CommandKind::Post && next.generation == 0)
+                            || order.is_some_and(|old| old.generation >= next.generation)
                         {
                             return Err("invalid replacement generation".into());
                         }
@@ -208,7 +250,9 @@ impl State {
                 }
             }
             Change::Receipt { command, .. } => {
-                if self.pending[side] != Some(command) || !self.awaiting_receipt[side] {
+                if !self.pending[side].is_some_and(|pending| pending.id == command)
+                    || !self.awaiting_receipt[side]
+                {
                     return Err(
                         "joint receipt precedes its outcome or belongs to another command".into(),
                     );
@@ -255,6 +299,78 @@ impl TerminalLaw {
             .sum()
     }
 
+    /// Read selected joint-tail coordinates without constructing a dense
+    /// quantity-by-quantity table. Queries are swept against the sparse
+    /// terminal fill pairs and share one one-dimensional Fenwick index.
+    pub fn joint_tails(
+        &self,
+        requests: &[(u64, u64)],
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<f64>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let state_count = self.states.len();
+        reserve_solver_buffers(
+            work,
+            &[
+                (state_count, std::mem::size_of::<(u64, u64, f64)>()),
+                (state_count, std::mem::size_of::<u64>()),
+                (requests.len(), std::mem::size_of::<usize>()),
+                (state_count.saturating_add(1), std::mem::size_of::<f64>()),
+                (requests.len(), std::mem::size_of::<f64>()),
+            ],
+        )?;
+        work.charge(
+            state_count
+                .saturating_add(requests.len())
+                .saturating_mul(usize::BITS as usize),
+        )?;
+        let mut states = Vec::with_capacity(state_count);
+        let mut ask_support = Vec::with_capacity(state_count);
+        for (state, &mass) in &self.states {
+            states.push((state.fills[0], state.fills[1], mass));
+            ask_support.push(state.fills[1]);
+        }
+        states.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+        ask_support.sort_unstable();
+        ask_support.dedup();
+        let mut query_order: Vec<usize> = (0..requests.len()).collect();
+        query_order.sort_unstable_by(|&left, &right| {
+            requests[right].0.cmp(&requests[left].0)
+        });
+        let mut tree = vec![0.0; ask_support.len() + 1];
+        let mut tails = vec![0.0; requests.len()];
+        let mut state_index = 0;
+        for query in query_order {
+            let (bid, ask) = requests[query];
+            while state_index < states.len() && states[state_index].0 >= bid {
+                let (_, ask_fill, mass) = states[state_index];
+                let coordinate = ask_support
+                    .binary_search(&ask_fill)
+                    .map_err(|_| "joint tail index lost a terminal fill coordinate")?;
+                let mut index = ask_support.len() - coordinate;
+                while index < tree.len() {
+                    tree[index] += mass;
+                    index += index & index.wrapping_neg();
+                }
+                state_index += 1;
+            }
+            let first = ask_support.partition_point(|&fill| fill < ask);
+            let mut index = ask_support.len() - first;
+            let mut mass = 0.0;
+            while index > 0 {
+                mass += tree[index];
+                index &= index - 1;
+            }
+            tails[query] = mass;
+        }
+        if tails.iter().any(|mass| !mass.is_finite() || *mass < 0.0) {
+            return Err("invalid joint fill tail".into());
+        }
+        Ok(tails)
+    }
+
     pub fn fill_product(&self) -> f64 {
         self.states
             .iter()
@@ -269,6 +385,17 @@ impl TerminalLaw {
             .sum()
     }
 
+    /// State coordinates that are held fixed while reading the inventory
+    /// value function. Cumulative fills and net inventory are normalized by
+    /// the caller because they are the quantity coordinates of the read.
+    fn valuation_state(state: &State, inventory: i64) -> State {
+        State {
+            fills: [0; 2],
+            inventory,
+            ..*state
+        }
+    }
+
     /// Telescopes the sum of tail times curvature on each occupied fill
     /// rectangle to four reads of the same inventory value function.
     pub fn inventory_cross(
@@ -280,10 +407,19 @@ impl TerminalLaw {
             if self
                 .states
                 .keys()
-                .any(|s| (s.time, s.market) != (first.time, first.market))
+                .any(|s| {
+                    (s.time, s.market, s.orders, s.pending, s.awaiting_receipt)
+                        != (
+                            first.time,
+                            first.market,
+                            first.orders,
+                            first.pending,
+                            first.awaiting_receipt,
+                        )
+                })
             {
                 return Err(
-                    "joint inventory cross needs values at each successor time and market".into(),
+                    "scalar joint inventory cross needs a common terminal time, market, and order obligation".into(),
                 );
             }
         }
@@ -307,8 +443,10 @@ impl TerminalLaw {
                 i64::try_from(i128::from(q) + offset)
                     .map_err(|_| "joint inventory coordinate overflow")
             };
-            let delta = (value(state, read(bid - ask)?)? - value(state, read(bid)?)?)
-                - (value(state, read(-ask)?)? - value(state, q)?);
+            let value_state = Self::valuation_state(state, q);
+            let delta = (value(&value_state, read(bid - ask)?)?
+                - value(&value_state, read(bid)?)?)
+                - (value(&value_state, read(-ask)?)? - value(&value_state, q)?);
             cross += mass * delta;
         }
         if !cross.is_finite() {
@@ -323,30 +461,12 @@ impl TerminalLaw {
     pub fn inventory_curvature_cross_at(
         &self,
         q: i64,
-        mut value: impl FnMut(&State, i64) -> Result<f64>,
+        value: impl FnMut(&State, i64) -> Result<f64>,
     ) -> Result<f64> {
-        let mut cross = 0.0;
-        for (state, mass) in &self.states {
-            for bid in 1..=state.fills[0] {
-                for ask in 1..=state.fills[1] {
-                    let inventory = i128::from(q) + i128::from(bid) - i128::from(ask);
-                    let inventory = i64::try_from(inventory)
-                        .map_err(|_| "joint inventory coordinate overflow")?;
-                    let lower = i64::try_from(i128::from(inventory) - 1)
-                        .map_err(|_| "joint inventory coordinate overflow")?;
-                    let upper = i64::try_from(i128::from(inventory) + 1)
-                        .map_err(|_| "joint inventory coordinate overflow")?;
-                    let kappa = 2.0 * value(state, inventory)?
-                        - value(state, lower)?
-                        - value(state, upper)?;
-                    cross += mass * kappa;
-                }
-            }
-        }
-        if !cross.is_finite() {
-            return Err("invalid joint inventory curvature".into());
-        }
-        Ok(cross)
+        // The sum over every (i, j) fill pair telescopes to the four corner
+        // reads for each terminal atom. This preserves each atom's actual
+        // endpoint coordinates while avoiding an O(F_b F_a) inventory grid.
+        self.inventory_cross_at(q, value)
     }
 }
 
@@ -431,6 +551,21 @@ fn propagate_until(
             || state.fills != [0; 2]
             || !(0.0..=1.0).contains(&mass)
             || (0..2).any(|side| state.awaiting_receipt[side] && state.pending[side].is_none())
+            || (0..2).any(|side| {
+                state.pending[side].is_some_and(|pending| {
+                    pending.generation == 0
+                        || match (pending.kind, state.orders[side]) {
+                            (CommandKind::Post, Some(_)) => true,
+                            (CommandKind::Cancel, Some(order)) => {
+                                order.generation != pending.generation
+                            }
+                            (CommandKind::Amend, Some(order)) => {
+                                order.generation >= pending.generation
+                            }
+                            _ => false,
+                        }
+                })
+            })
             || state
                 .orders
                 .iter()
@@ -485,12 +620,24 @@ fn propagate_until(
             work.charge(row.changes.len())?;
             fills.clear();
             let weight = mass * row.mass;
-            for &change in &row.changes {
+            // Mark variation belongs to the holding interval ending at this
+            // event. The fills carried by this same marked event therefore
+            // are not part of its left-limit exposure.
+            for change in row.changes.iter().copied() {
                 if let Change::MarkVariation { ticks_squared } = change {
                     if !ticks_squared.is_finite() || ticks_squared < 0.0 {
                         return Err("invalid joint Official Mark variation".into());
                     }
-                    risk.add(next.fills[0] as f64, next.fills[1] as f64, weight * ticks_squared)?;
+                    risk.add(
+                        state.fills[0] as f64,
+                        state.fills[1] as f64,
+                        weight * ticks_squared,
+                    )?;
+                }
+            }
+            for &change in &row.changes {
+                if matches!(change, Change::MarkVariation { .. }) {
+                    continue;
                 }
                 if let Some(fill) = next.apply(change)? {
                     if fills.len() == fills.capacity() {
@@ -577,7 +724,14 @@ mod tests {
     fn unanswered_cancel_costs_one_second_even_without_fills() {
         let state = State {
             orders: [start().orders[0], None],
-            pending: [Some(7), None],
+            pending: [
+                Some(PendingCommand {
+                    id: 7,
+                    kind: CommandKind::Cancel,
+                    generation: 1,
+                }),
+                None,
+            ],
             ..start()
         };
         let horizon = 4;
@@ -653,7 +807,19 @@ mod tests {
         let value = |effect: Option<Effect>| {
             let mut state = start();
             state.orders[0] = Some(old);
-            state.pending[0] = effect.map(|_| 7);
+            state.pending[0] = effect.map(|effect| PendingCommand {
+                id: 7,
+                kind: if matches!(effect, Effect::Cancel) {
+                    CommandKind::Cancel
+                } else {
+                    CommandKind::Amend
+                },
+                generation: if matches!(effect, Effect::Cancel) {
+                    old.generation
+                } else {
+                    replacement.generation
+                },
+            });
             let mut budget = usize::MAX;
             let law = propagate(
                 state,

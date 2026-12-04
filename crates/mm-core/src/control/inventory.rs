@@ -352,6 +352,12 @@ pub struct InventoryValues {
     value_errors: Vec<Vec<f64>>,
     /// Legacy snapshot field. It supplies no evidence for a numerical read.
     proved: bool,
+    /// A local, in-memory certificate for each time segment and adjacent
+    /// inventory pair. `None` means that pair has no strict bound. It is
+    /// omitted from snapshots so a deserialized legacy value can never
+    /// inherit a certificate whose dependencies were not revalidated.
+    #[serde(skip)]
+    strict_step_errors: Vec<Vec<Option<f64>>>,
     /// Per adjacent pair (n, n + 1) of the lattice, the far part of the
     /// error of their difference at one time (`calendar::CalendarOutput::
     /// residuals`, `smdp::difference_bounds`): not in `value_errors`'
@@ -811,8 +817,7 @@ impl InventoryValues {
         let (Some(&first), Some(&last)) = (self.nodes.first(), self.nodes.last()) else {
             return Err("invalid published inventory values".into());
         };
-        if self.proved
-            || self.horizon != horizon || first < 0.0 || last > horizon
+        if self.horizon != horizon || first < 0.0 || last > horizon
             || !(first <= self.clock_floor && self.clock_floor <= last)
             || self.nodes.iter().any(|time| !time.is_finite())
             || self.nodes.windows(2).any(|pair| pair[0] >= pair[1])
@@ -838,6 +843,14 @@ impl InventoryValues {
             || self.settlements.iter().any(|node| node.len() != width || node.iter().any(|cash| !cash.is_finite()))
             || self.far.as_ref().is_some_and(|far| far.constants.len() != width || far.classes.len() != width)
             || self.unknown_constants.as_ref().is_some_and(|classes| classes.len() != width)
+            || (!self.strict_step_errors.is_empty()
+                && (self.strict_step_errors.len() != self.errors.len()
+                    || self.strict_step_errors.iter().any(|segment| {
+                        segment.len() != width.saturating_sub(1)
+                            || segment.iter().flatten().any(|error| {
+                                !(error.is_finite() && *error >= 0.0)
+                            })
+                    })))
         { return Err("invalid published inventory values".into()); }
         // Settlements inside the range are nodes carrying their cash.
         for cash in boundary.funding.iter().filter(|cash| first < cash.remaining_seconds && cash.remaining_seconds <= last) {
@@ -988,11 +1001,37 @@ impl InventoryValues {
         let depth = (usize::BITS - (last - first).leading_zeros()) as usize;
         work.charge(pairs.saturating_mul((depth * depth).max(1)))?;
         reserve_solver_items::<f64>(work, pairs)?;
-        let steps: Vec<_> = (start..end).map(|pair| reads.step_error(self, first, last, pair)).collect();
+        let certified_steps: Vec<_> = (start..end)
+            .map(|pair| self.certified_step_error(first, last, pair))
+            .collect();
+        let steps: Vec<_> = (start..end)
+            .map(|pair| {
+                certified_steps[pair - start]
+                    .unwrap_or_else(|| reads.step_error(self, first, last, pair))
+            })
+            .collect();
         Ok(PointValueStrip {
             values: self, reads, first_lots: *lots.start(), start, first,
-            nodes: &self.nodes[first..=last], steps, cross: &reads.cross[start..end],
+            nodes: &self.nodes[first..=last], steps, certified_steps,
+            cross: &reads.cross[start..end],
         })
+    }
+
+    fn certified_step_error(&self, first: usize, last: usize, pair: usize) -> Option<f64> {
+        if self.strict_step_errors.is_empty() || pair + 1 >= self.lots.len() {
+            return None;
+        }
+        let segment_count = self.strict_step_errors.len();
+        let first_segment = first.saturating_sub(1).min(segment_count - 1);
+        let last_segment = last.min(segment_count - 1);
+        if first_segment > last_segment {
+            return None;
+        }
+        let mut bound = 0.0_f64;
+        for segment in first_segment..=last_segment {
+            bound = bound.max(*self.strict_step_errors[segment].get(pair)?.as_ref()?);
+        }
+        bound.is_finite().then_some(bound)
     }
 }
 
@@ -1004,6 +1043,7 @@ pub(crate) struct PointValueStrip<'a> {
     first: usize,
     nodes: &'a [f64],
     steps: Vec<f64>,
+    certified_steps: Vec<Option<f64>>,
     cross: &'a [bool],
 }
 
@@ -1040,12 +1080,27 @@ impl PointValueStrip<'_> {
         &self.steps
     }
 
+    pub(crate) fn certified_for(&self, lots: std::ops::RangeInclusive<i64>) -> bool {
+        let Some(first) = lots.start().checked_sub(self.first_lots)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        let Some(last) = lots.end().checked_sub(self.first_lots)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        if first > last || last >= self.certified_steps.len() {
+            return false;
+        }
+        self.certified_steps[first..=last].iter().all(Option::is_some)
+    }
+
+    /// Whether every adjacent pair in this already-local value strip has a
+    /// strict bound across its covered time window.
     pub(crate) fn certified(&self) -> bool {
-        // No end-to-end strict certificate is published for inventory reads
-        // yet. An empty pair-error vector can mean that the requested strip
-        // contains no adjacent pair, which says nothing about the queue,
-        // truncation, input, or rounding errors consumed by the action.
-        false
+        !self.certified_steps.is_empty() && self.certified_steps.iter().all(Option::is_some)
     }
 
     /// Over one affine calendar segment, enclose the oscillation of each
@@ -1079,40 +1134,132 @@ impl PointValueStrip<'_> {
     /// errs by at most Σ_k |H_k| D_k, D_k the bound on the k-th adjacent
     /// difference (`step_error`); a common level of the values cancels and
     /// each pair counts only by the mass that crosses it. `masses` lists
-    /// (lots, Δp) in any order, repeats added. Unknown when the measure's
-    /// mass is not zero (beyond its rounding), leaves the strip, or crosses
-    /// closed classes far from every boundary at a pair it moves mass over.
+    /// (lots, Δp) in any order, repeats added. Weight and cumulative-sum
+    /// rounding are enclosed outwards. A small total-mass remainder is
+    /// charged against a local absolute-value error bound. Unknown when the
+    /// remainder is too large, a required absolute bound is unavailable,
+    /// the measure leaves the strip, or it crosses closed classes far from
+    /// every boundary. The result inherits the published status of its
+    /// adjacent-pair errors and does not certify those inputs by itself.
     pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<f64> {
         let width = self.steps.len() + 1;
-        let mut delta = vec![0.0; width];
-        let mut absolute = 0.0;
+        let mut delta = vec![Interval::point(0.0); width];
+        let mut absolute = Interval::point(0.0);
+        let (mut lowest, mut highest) = (width, 0usize);
         for &(lots, mass) in masses {
-            let at = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+            if !mass.is_finite() {
+                return Err("Unknown: a signed successor mass is not finite".into());
+            }
+            let at = usize::try_from(i128::from(lots) - i128::from(self.first_lots))
+                .ok()
                 .filter(|&at| at < width)
                 .ok_or("Unknown: a successor outside the decision's value window")?;
-            delta[at] += mass;
-            absolute += mass.abs();
+            delta[at] = delta[at].add(Interval::point(mass))?;
+            absolute = absolute.add(Interval::point(mass.abs()))?;
+            if mass != 0.0 {
+                lowest = lowest.min(at);
+                highest = highest.max(at);
+            }
         }
-        let total: f64 = delta.iter().sum();
-        if !(total.abs() <= 4.0 * (masses.len() + width) as f64 * f64::EPSILON * absolute) {
-            return Err(format!("Unknown: a signed successor measure of mass {total:e}, not zero").into());
+        let total = Interval::sum(delta.iter().copied())?;
+        let total_magnitude = total.lower.abs().max(total.upper.abs());
+        let mass_tolerance = 4.0 * (masses.len() + width) as f64 * f64::EPSILON * absolute.upper;
+        if !(total_magnitude.is_finite() && total_magnitude <= mass_tolerance) {
+            return Err(format!(
+                "Unknown: a signed successor measure has mass magnitude up to {total_magnitude:e}, not zero"
+            ).into());
         }
-        // Only the pairs between the lowest and the highest inventory the
-        // measure moves carry mass across them: below the lowest the sum
-        // above is the whole measure, zero but for its rounding.
-        let lowest = delta.iter().position(|&mass| mass != 0.0).unwrap_or(width);
-        let mut above = 0.0;
-        let mut error = 0.0;
+        let mut error = Interval::point(0.0);
+        if total_magnitude > 0.0 {
+            if self
+                .values
+                .unknown_constants
+                .as_ref()
+                .is_some_and(|classes| {
+                    let end = self.start.saturating_add(width).min(classes.len());
+                    classes[self.start..end].iter().any(Option::is_some)
+                })
+            {
+                return Err(
+                    "Unknown: signed-mass rounding reads an unknown closed-class constant".into(),
+                );
+            }
+            let state_end = self.start.saturating_add(width).min(self.values.lots.len());
+            if self.values.far.as_ref().is_some_and(|far| {
+                far.constants[self.start..state_end]
+                    .iter()
+                    .any(Option::is_none)
+            }) {
+                return Err(
+                    "Unknown: signed-mass rounding reads an unknown far closed-class constant"
+                        .into(),
+                );
+            }
+            let node_end = self
+                .first
+                .saturating_add(self.nodes.len())
+                .min(self.values.nodes.len());
+            let segment_end = self
+                .first
+                .saturating_add(self.nodes.len().saturating_sub(1))
+                .min(self.values.segment_errors.len());
+            let mut absolute_value_error = 0.0_f64;
+            for state in self.start..state_end {
+                let mut state_error = Interval::point(self.values.reference_error[state]);
+                for node in self.first..node_end {
+                    state_error =
+                        state_error.max(Interval::point(self.values.value_errors[node][state]));
+                }
+                for segment in self.first..segment_end {
+                    let segment_error = Interval::point(self.values.segment_errors[segment][state])
+                        .add(Interval::point(self.values.errors[segment][state]))?;
+                    state_error = state_error.max(segment_error);
+                }
+                if self.values.far.is_some() {
+                    let rate = self.values.common_rate[state]
+                        .ok_or("Unknown: signed-mass rounding lacks a far value-rate bound")?;
+                    let spread = self.values.common_spread[state]
+                        .ok_or("Unknown: signed-mass rounding lacks a far value-spread bound")?;
+                    let far_error = Interval::point(rate)
+                        .mul(Interval::point(self.values.horizon))?
+                        .add(Interval::point(spread))?;
+                    state_error = state_error.add(far_error)?;
+                }
+                if !state_error.upper.is_finite() || state_error.lower < 0.0 {
+                    return Err(
+                        "Unknown: signed-mass rounding lacks a finite absolute value bound".into(),
+                    );
+                }
+                absolute_value_error = absolute_value_error.max(state_error.upper);
+            }
+            error = error.add(
+                Interval::new(0.0, total_magnitude)?
+                    .mul(Interval::new(0.0, absolute_value_error)?)?,
+            )?;
+        }
+        let mut above = Interval::point(0.0);
         for pair in (0..self.steps.len()).rev() {
-            above += delta[pair + 1];
-            if above != 0.0 && pair >= lowest {
+            above = above.add(delta[pair + 1])?;
+            if pair < lowest || pair >= highest {
+                continue;
+            }
+            let crossing = above.lower.abs().max(above.upper.abs());
+            if crossing > 0.0 {
                 if self.cross[pair] {
                     return Err("Unknown: a signed successor measure crosses closed classes far from every boundary".into());
                 }
-                error += above.abs() * self.steps[pair];
+                let step = self.steps[pair];
+                if !(step.is_finite() && step >= 0.0) {
+                    return Err(
+                        "Unknown: a signed successor measure crosses an unbounded inventory error"
+                            .into(),
+                    );
+                }
+                error = error
+                    .add(Interval::new(0.0, crossing)?.mul(Interval::new(0.0, step.next_up())?)?)?;
             }
         }
-        Ok(error)
+        Ok(error.upper)
     }
 
     /// Whether a difference between adjacent inventories of `lots` (clipped
@@ -1955,6 +2102,7 @@ impl InventoryPolicy {
                 segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; count.saturating_sub(1)]],
                 value_errors: vec![errors; 2], settlements: vec![vec![0.0; count]; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false, relative,
+                strict_step_errors: Vec::new(),
                 // A far value is read at any time: its gain carries the far
                 // part's common rate beside its own certified error.
                 common_rate: common_rate.clone(), common_spread,
@@ -2061,6 +2209,7 @@ impl InventoryPolicy {
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count], proved: false, relative, common_rate, common_spread,
+            strict_step_errors: Vec::new(),
             statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
@@ -3841,6 +3990,7 @@ mod tests {
             pair_bands: (0..16).map(|i| vec![0.02 * (i % 3) as f64, 0.1, 0.2]).collect(),
             value_errors: vec![vec![0.3, 0.2, 0.1, 0.0]; 17], settlements,
             reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3],
+            strict_step_errors: Vec::new(),
             common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0),
             far: None, unknown_constants: Some(vec![None, None, Some(0), Some(0)]), reads: Default::default(),
         };
@@ -3925,6 +4075,7 @@ mod tests {
             errors: vec![errors.clone()], segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; errors.len() - 1]],
             value_errors: vec![errors.clone(), errors.clone()],
             settlements: vec![vec![0.0; 4]; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
+            strict_step_errors: Vec::new(),
             relative: vec![Some(1.0e-3); 3], common_rate: vec![Some(1.0e-2); 4], common_spread: vec![Some(5.0e-3); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             reads: Default::default(),
         };
@@ -3954,6 +4105,7 @@ mod tests {
             errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
             pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
             settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            strict_step_errors: Vec::new(),
             reads: Default::default(),
         };
         values.prepare_reads(&mut usize::MAX).unwrap();
@@ -3989,6 +4141,7 @@ mod tests {
                 errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
                 pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
                 settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+                strict_step_errors: Vec::new(),
                 reads: Default::default(),
             };
             values.prepare_reads(&mut usize::MAX).unwrap();

@@ -4077,6 +4077,15 @@ impl State {
         snapshot.validate()?;
         let continuation = snapshot.active_continuation();
         self.check_official_mark_risk_units(continuation)?;
+        if let Some(response) = continuation.price_response() {
+            if response.market_parameters_sha256 != model.market.parameters_sha256 {
+                return Err("conditional price response belongs to another market parameter version".into());
+            }
+            let operator = response.operator(&model.market.parameters)?;
+            if !operator.defect.is_finite() {
+                return Err("conditional price response operator has no finite defect".into());
+            }
+        }
         if let Some(exit) = &continuation.terminal_exit {
             if Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
                 return Err("Unknown: terminal exit evidence uses a different authorized disposal cutoff".into());

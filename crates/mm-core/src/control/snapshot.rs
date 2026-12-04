@@ -10,7 +10,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 76;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 77;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -233,7 +233,14 @@ impl LocalContinuation {
             } => {
                 solve.validate()?;
                 match queue_law {
-                    Some(law) if solve.queue_law_unavailable.is_none() => law.validate()?,
+                    Some(law) if solve.queue_law_unavailable.is_none() => {
+                        law.validate()?;
+                        if Some(law.time.price_response_version_sha256.as_str())
+                            != self.price_response_version_sha256()
+                        {
+                            return Err("queue reference and Official Mark response versions differ".into());
+                        }
+                    }
                     None if solve.queue_law_unavailable.is_some()
                         && policy.iter().all(Option::is_none) => {}
                     _ => return Err("a local review needs its queue service law or the reason it has none".into()),
@@ -369,6 +376,14 @@ impl LocalContinuation {
     pub fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
         self.official_mark_risk.as_ref().filter(|evidence| evidence.price_response_unavailable.is_none())
             .and_then(|evidence| evidence.price_response.as_ref())
+    }
+
+    /// Version of the Official Mark evidence that generated the response
+    /// used by the representative queue anchor.
+    pub fn price_response_version_sha256(&self) -> Option<&str> {
+        self.official_mark_risk.as_ref()
+            .filter(|evidence| evidence.price_response_unavailable.is_none())
+            .and_then(|evidence| evidence.price_response.as_ref().map(|_| evidence.conditional_law_sha256.as_str()))
     }
 
     /// The published response whether or not it applies to valuation: what
