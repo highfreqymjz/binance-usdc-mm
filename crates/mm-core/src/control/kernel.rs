@@ -2907,6 +2907,7 @@ fn calendar_collocation(
     let node_transform = chebyshev(order);
     let mut prototype_series = vec![0.0_f64; if prototype { points * segments * (order + 1) } else { 0 }];
     let (mut prototype_seconds, mut prototype_sum, mut prototype_terms) = (0.0_f64, 0.0_f64, 0_usize);
+    let (mut prototype_residual, mut prototype_defect) = (0.0_f64, 0.0_f64);
     let position_loop = std::time::Instant::now();
     for x in 1..=count {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
@@ -3565,63 +3566,122 @@ fn calendar_collocation(
                 }
             }
             let cells = 8 * order;
-            let mut derivatives = [[0.0_f64; PROTOTYPE_J]; 3];
-            for segment in 0..segments {
+            // Σ_k a_k T_k^(m)(y), m < J: T_{k+1}^(m) = 2y T_k^(m) + 2m T_k^(m−1) − T_{k−1}^(m).
+            let by_y = |series: &[f64], y: f64| -> [f64; PROTOTYPE_J] {
+                let mut derivatives = [[0.0_f64; PROTOTYPE_J]; 3];
+                derivatives[0][0] = 1.0;
+                derivatives[1][0] = y;
+                derivatives[1][1] = 1.0;
+                let mut out = [0.0_f64; PROTOTYPE_J];
+                out[0] = series[0] + series[1] * y;
+                out[1] = series[1];
+                for k in 2..series.len() {
+                    let (before, last) = (derivatives[(k - 2) % 3], derivatives[(k - 1) % 3]);
+                    let next = &mut derivatives[k % 3];
+                    for m in 0..PROTOTYPE_J {
+                        next[m] = 2.0 * y * last[m] + if m > 0 { 2.0 * m as f64 * last[m - 1] } else { 0.0 } - before[m];
+                        out[m] += series[k] * next[m];
+                    }
+                }
+                out
+            };
+            // The same in s (d/ds = −(2/width) d/dy) and, for a read, in the time u:
+            // (v₀ + u − c)^−l Π_{i<l} (d/ds − i).
+            let by_s = |series: &[f64], y: f64, width: f64| -> [f64; PROTOTYPE_J] {
+                let (mut out, mut factor) = (by_y(series, y), 1.0_f64);
+                for value in out.iter_mut() {
+                    *value *= factor;
+                    factor *= -2.0 / width;
+                }
+                out
+            };
+            let by_u = |series: &[f64], u: f64, segment: usize| -> [f64; PROTOTYPE_J] {
+                let width = grid.span(segment);
+                let y = 1.0 - 2.0 * (((u - grid.breaks[segment]) / grid.scale).ln_1p() / width).clamp(0.0, 1.0);
+                let in_s = by_s(series, y, width);
+                let reach = grid.scale + u - grid.breaks[segment];
+                let (mut out, mut stirling, mut power) = ([0.0_f64; PROTOTYPE_J], [0.0_f64; PROTOTYPE_J], 1.0_f64);
+                stirling[0] = 1.0;
+                for l in 0..PROTOTYPE_J {
+                    if l > 0 {
+                        for m in (0..=l).rev() {
+                            stirling[m] = if m > 0 { stirling[m - 1] } else { 0.0 } - (l as f64 - 1.0) * stirling[m];
+                        }
+                        power /= reach;
+                    }
+                    out[l] = power * (0..=l).map(|m| stirling[m] * in_s[m]).sum::<f64>();
+                }
+                out
+            };
+            // The lot's own table as a series (P), one segment.
+            let own_series: Vec<f64> = (0..=order).map(|k| (1..=order).map(|j| node_transform[k * (order + 1) + j] * solved[j * CAL_KINDS + CAL_FILL]).sum()).collect();
+            let (mut interpolated, mut lagrange) = (vec![0.0_f64; order + 1], [0.0_f64; 15]);
+            for segment in 0..segments.min(1) {
                 for cell in 0..cells {
-                    let v = grid.time(segment, (cell as f64 + 0.5) / cells as f64);
-                    let mut sums = [0.0_f64; PROTOTYPE_J];
-                    for point in 0..points {
-                        let t = point_seconds[point];
-                        if !(t < v) {
+                    let z = (cell as f64 + 0.5) / cells as f64;
+                    let v = grid.time(segment, z);
+                    let (mut sums, mut direct_fill) = ([0.0_f64; PROTOTYPE_J], 0.0_f64);
+                    let mut add = |series: &[f64], u: f64, weight: f64, sums: &mut [f64; PROTOTYPE_J]| {
+                        for (sum, value) in sums.iter_mut().zip(by_u(series, u, grid.segment_of(u))) {
+                            *sum += weight * value;
+                        }
+                    };
+                    for panel in 0..panels {
+                        let (a, b) = (edges[panel], edges[panel + 1]);
+                        if a >= v {
+                            break;
+                        }
+                        if b <= v {
+                            for index in 0..15 {
+                                let point = 15 * panel + index;
+                                add(&prototype_series[point * segments * (order + 1)..(point * segments + 1) * (order + 1)], v - point_seconds[point], 1.0, &mut sums);
+                                direct_fill += direct[point][CAL_FILL];
+                                prototype_terms += 1;
+                            }
                             continue;
                         }
-                        let u = v - t;
-                        let read = grid.segment_of(u);
-                        let width = grid.span(read);
-                        let y = 1.0 - 2.0 * (((u - grid.breaks[read]) / grid.scale).ln_1p() / width).clamp(0.0, 1.0);
-                        let series = &prototype_series[(point * segments + read) * (order + 1)..(point * segments + read + 1) * (order + 1)];
-                        // Σ_k a_k T_k^(m)(y), m < J: T_{k+1}^(m) = 2y T_k^(m) + 2m T_k^(m−1) − T_{k−1}^(m).
-                        derivatives[0] = [0.0; PROTOTYPE_J];
-                        derivatives[1] = [0.0; PROTOTYPE_J];
-                        derivatives[0][0] = 1.0;
-                        derivatives[1][0] = y;
-                        derivatives[1][1] = 1.0;
-                        let mut by_y = [0.0_f64; PROTOTYPE_J];
-                        by_y[0] = series[0] + series[1] * y;
-                        by_y[1] = series[1];
-                        for k in 2..=order {
-                            let (before, last) = (derivatives[(k - 2) % 3], derivatives[(k - 1) % 3]);
-                            let next = &mut derivatives[k % 3];
-                            for m in 0..PROTOTYPE_J {
-                                next[m] = 2.0 * y * last[m] + if m > 0 { 2.0 * m as f64 * last[m - 1] } else { 0.0 } - before[m];
-                                by_y[m] += series[k] * next[m];
-                            }
-                        }
-                        // d/ds = −(2/width) d/dy; in the time, (v₀ + u − c)^−l Π_{i<l} (d/ds − i).
-                        let (mut by_s, mut factor) = ([0.0_f64; PROTOTYPE_J], 1.0_f64);
-                        for m in 0..PROTOTYPE_J {
-                            by_s[m] = factor * by_y[m];
-                            factor *= -2.0 / width;
-                        }
-                        let reach = grid.scale + u - grid.breaks[read];
-                        let mut stirling = [0.0_f64; PROTOTYPE_J];
-                        stirling[0] = 1.0;
-                        let mut power = 1.0_f64;
-                        for l in 0..PROTOTYPE_J {
-                            if l > 0 {
-                                // Π_{i<l}(y − i) from Π_{i<l−1}: multiply by (y − (l − 1)).
-                                for m in (0..=l).rev() {
-                                    stirling[m] = if m > 0 { stirling[m - 1] } else { 0.0 } - (l as f64 - 1.0) * stirling[m];
+                        // The panel that holds v: [a, v] in pieces of the read's time u that double from
+                        // v₀ (the read is a series in ln(1 + u/v₀)), the step's part of the integrand
+                        // interpolated through the panel's 15 points.
+                        let (center, half) = (a.midpoint(b), (b - a) / 2.0);
+                        let (mut near, mut reach) = (0.0_f64, grid.scale);
+                        while near < v - a {
+                            let far = (near + reach).min(v - a);
+                            let (middle, piece) = (v - near.midpoint(far), (far - near) / 2.0);
+                            for &(node, weight, _) in &rule {
+                                let time = middle + piece * node;
+                                lagrange_basis(&kronrod_points, &kronrod_weights, (time - center) / half, &mut lagrange);
+                                interpolated.fill(0.0);
+                                let mut direct_rate = 0.0_f64;
+                                for (index, &ell) in lagrange.iter().enumerate() {
+                                    let point = 15 * panel + index;
+                                    let per_time = ell / (half * rule[index].1);
+                                    direct_rate += per_time * direct[point][CAL_FILL];
+                                    let series = &prototype_series[point * segments * (order + 1)..(point * segments + 1) * (order + 1)];
+                                    for (value, &held) in interpolated.iter_mut().zip(series) {
+                                        *value += per_time * held;
+                                    }
                                 }
-                                power /= reach;
+                                add(&interpolated, v - time, piece * weight, &mut sums);
+                                direct_fill += piece * weight * direct_rate;
+                                prototype_terms += 1;
                             }
-                            sums[l] += power * (0..=l).map(|m| stirling[m] * by_s[m]).sum::<f64>();
+                            near = far;
+                            reach *= 2.0;
                         }
-                        prototype_terms += 1;
                     }
+                    for point in 15 * panels..points {
+                        if point_seconds[point] < v {
+                            add(&prototype_series[point * segments * (order + 1)..(point * segments + 1) * (order + 1)], v - point_seconds[point], 1.0, &mut sums);
+                            direct_fill += direct[point][CAL_FILL];
+                        }
+                    }
+                    let polynomial = by_s(&own_series, 1.0 - 2.0 * z, grid.span(segment));
+                    prototype_residual = prototype_residual.max((polynomial[0] - direct_fill - sums[0]).abs());
                     prototype_sum += sums.iter().map(|value| value.abs()).sum::<f64>();
                 }
             }
+            prototype_defect = prototype_defect.max(defect[CAL_FILL]);
             prototype_seconds += began.elapsed().as_secs_f64();
         }
         reached = x;
@@ -3642,7 +3702,7 @@ fn calendar_collocation(
         }
     }
     if prototype {
-        eprintln!("certificate prototype: side {side}, order {order}, {segments} segments, {points} quadrature points, panels halved {} times, {reached} positions: the J = {PROTOTYPE_J} derivative integrals of table A at {} cells took {prototype_seconds:.2} s of the position loop's {:.2} s ({:.1} point reads a cell and position; the series {:.1} MiB; checksum {prototype_sum:.6e})",
+        eprintln!("certificate prototype: side {side}, order {order}, {segments} segments, {points} quadrature points, panels halved {} times, {reached} positions: the J = {PROTOTYPE_J} derivative integrals of table A at {} cells took {prototype_seconds:.2} s of the position loop's {:.2} s ({:.1} point reads a cell and position; the series {:.1} MiB; checksum {prototype_sum:.6e}); the residual of A at the cells' midpoints at most {prototype_residual:.3e}, the solve's own estimate of it between the nodes {prototype_defect:.3e}",
             grid.halvings + more_halvings, 8 * order * segments, position_loop.elapsed().as_secs_f64(),
             prototype_terms as f64 / (reached.max(1) * 8 * order * segments) as f64, (prototype_series.len() * 8) as f64 / 1048576.0);
     }
