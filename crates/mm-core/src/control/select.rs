@@ -4747,7 +4747,7 @@ struct SurfaceReview {
     clock_bound: Option<((u64, u64), f64)>,
     reference_ticks: f64,
     rows: Vec<kernel::LivePointRow>,
-    measures: Vec<(kernel::ServicePmf, kernel::ServicePmf)>,
+    measures: Vec<(kernel::ServicePmf, kernel::ServicePmf, kernel::ServicePmf)>,
     memory: Vec<Vec<f64>>,
     features: Vec<f64>,
     rejection: [f64; 2],
@@ -4806,8 +4806,8 @@ impl SurfaceReview {
                 .add(Interval::point(magnitude(difference(old.probability, new.probability)?)))
                 .ok()?;
             if let Some(measure) = old.measure {
-                let (old_service, old_marks) = self.measures.get(measure)?;
-                let (new_service, new_marks) = current.measures.get(measure)?;
+                let (old_service, old_marks, old_kick) = self.measures.get(measure)?;
+                let (new_service, new_marks, new_kick) = current.measures.get(measure)?;
                 // A weaker minimum could turn a settled order into an
                 // outstanding obligation at a quantity certified earlier.
                 if new_service.minimum_service()? < old_service.minimum_service()? {
@@ -4815,7 +4815,8 @@ impl SurfaceReview {
                 }
                 let carried = difference(new.carried_ticks, old.carried_ticks)?;
                 let mark = difference(new_marks.tail(0), old_marks.tail(0))?;
-                let ticks = magnitude(reference.add(carried).ok()?.add(mark).ok()?);
+                let kick = difference(new_kick.tail(0), old_kick.tail(0))?;
+                let ticks = magnitude(reference.add(carried).ok()?.add(mark).ok()?.sub(kick).ok()?);
                 marked_change = marked_change.max((money_per_lot_tick.abs() * ticks).next_up());
             }
         }
@@ -6422,7 +6423,11 @@ fn score_live_candidates(
                 services
                     .into_iter()
                     .enumerate()
-                    .map(|(measure, service)| Ok((service, review.impact_pmf(measure)?.clone())))
+                    .map(|(measure, service)| Ok((
+                        service,
+                        review.impact_pmf(measure)?.clone(),
+                        review.memory_kick_pmf(measure)?.clone(),
+                    )))
                     .collect::<Result<_>>()
             });
             if let Ok(measures) = measures {
@@ -7396,6 +7401,43 @@ mod tests {
         action_error, centered_branch, couplings, exceeds_error, live_status, reach_ends,
         relaxed_row_bounds, row_ranges, solver_resource_exhausted,
     };
+
+    #[test]
+    fn surface_reuse_accounts_for_changed_memory_kick() {
+        use super::{Interval, SurfaceReview, Touch, kernel};
+        let pmf = |mass: f64| -> kernel::ServicePmf {
+            serde_json::from_value(serde_json::json!({
+                "zero": 0.0, "bins": [[1, 1, mass]], "tail": null,
+            })).unwrap()
+        };
+        let review = |kick| SurfaceReview {
+            touch: Touch {
+                bid_ticks: 100, ask_ticks: 102, depth_lots: [1; 2],
+                next_gap_ticks: [1; 2], next_depth_lots: [1; 2],
+                mark_ticks: Interval::point(101.0), mark_floor_ticks: 101, margin_mark_atoms: 101,
+            },
+            remaining: 1.0,
+            clock_bound: None,
+            reference_ticks: 101.0,
+            rows: vec![kernel::LivePointRow {
+                probability: 1.0, elapsed_seconds: 0.25,
+                support_lower_seconds: 0.0, support_upper_seconds: 0.5,
+                source: kernel::RowSource::Channel(0), at_deadline: false, aggressor: Some(-1),
+                measure: Some(0), touch_changed: false, price_change_ticks: 0.0,
+                carried_ticks: 0.0, memory_offset_ticks: 0.0,
+                bid_after_ticks: 100, ask_after_ticks: 102,
+            }],
+            measures: vec![(pmf(1.0), pmf(0.0), pmf(kick))],
+            memory: Vec::new(),
+            features: Vec::new(),
+            rejection: [0.0; 2],
+            queue_removal: None,
+        };
+        let (old, new) = (review(0.25), review(0.75));
+        assert!(!old.same_inputs(&new));
+        let (_, change) = old.single_post_change(&new, 2.0).unwrap();
+        assert!((1.0..1.0 + 1e-12).contains(&change));
+    }
 
     #[test]
     fn confirmed_post_mass_cannot_return_to_pending_entry() {

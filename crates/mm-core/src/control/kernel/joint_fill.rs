@@ -58,6 +58,7 @@ pub(super) fn service_atoms(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Order {
     pub generation: u64,
+    pub price_ticks: i64,
     pub ahead: u64,
     pub remaining: u64,
 }
@@ -99,6 +100,7 @@ pub(crate) enum CommandKind {
 pub(crate) struct Fill {
     pub side: usize,
     pub generation: u64,
+    pub price_ticks: i64,
     pub lots: u64,
 }
 
@@ -180,6 +182,7 @@ impl State {
                 };
                 let fill = lots.saturating_sub(working.ahead).min(working.remaining);
                 let generation = working.generation;
+                let price_ticks = working.price_ticks;
                 working.ahead = working.ahead.saturating_sub(lots);
                 working.remaining -= fill;
                 self.fills[side] = self.fills[side]
@@ -196,6 +199,7 @@ impl State {
                 return Ok((fill > 0).then_some(Fill {
                     side,
                     generation,
+                    price_ticks,
                     lots: fill,
                 }));
             }
@@ -233,7 +237,8 @@ impl State {
                                     && order.is_some_and(|old| old.generation == previous_generation)
                             }
                         };
-                        if next.remaining == 0
+                        if next.price_ticks <= 0
+                            || next.remaining == 0
                             || next.generation == 0
                             || next.generation != pending.generation
                             || !can_replace
@@ -579,7 +584,7 @@ fn propagate_until(
                 .orders
                 .iter()
                 .flatten()
-                .any(|order| order.remaining == 0)
+                .any(|order| order.remaining == 0 || order.price_ticks <= 0)
         {
             return Err("invalid initial joint state or mass".into());
         }
@@ -680,6 +685,7 @@ mod tests {
             time: 0,
             orders: [Some(Order {
                 generation: 1,
+                price_ticks: 100,
                 ahead: 0,
                 remaining: 1,
             }); 2],
@@ -799,11 +805,13 @@ mod tests {
     fn partial_fill_before_command_effect_changes_the_same_time_value() {
         let old = Order {
             generation: 1,
+            price_ticks: 100,
             ahead: 1,
             remaining: 3,
         };
         let replacement = Order {
             generation: 2,
+            price_ticks: 101,
             ahead: 2,
             remaining: 2,
         };
@@ -866,9 +874,38 @@ mod tests {
     }
 
     #[test]
+    fn joint_paths_keep_order_price_until_the_fill_cash_is_booked() {
+        let mut bid = start();
+        bid.orders[1] = None;
+        let mut higher_bid = bid;
+        higher_bid.orders[0].as_mut().unwrap().price_ticks += 2;
+        let mut expanded = 0;
+        let mut budget = usize::MAX;
+        let law = stopped_work_from(
+            [(bid, 0.5), (higher_bid, 0.5)],
+            1,
+            |_, _| {
+                expanded += 1;
+                Ok(vec![Event {
+                    mass: 1.0,
+                    time: 1,
+                    market: 0,
+                    changes: vec![Change::Serve { side: 0, lots: 1 }],
+                }])
+            },
+            |_, _, _, fills| Ok(-(fills[0].price_ticks as f64) * fills[0].lots as f64),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(expanded, 2);
+        assert_eq!(law.states.len(), 1);
+        assert_eq!(law.period_reward, -101.0);
+    }
+
+    #[test]
     fn amendment_requires_the_exact_original_generation() {
         let mut state = start();
-        state.orders = [Some(Order { generation: 1, ahead: 0, remaining: 1 }), None];
+        state.orders = [Some(Order { generation: 1, price_ticks: 100, ahead: 0, remaining: 1 }), None];
         state.pending[0] = Some(PendingCommand {
             id: 7,
             kind: CommandKind::Amend { previous_generation: 2 },
@@ -877,7 +914,7 @@ mod tests {
         let effect = Change::Resolve {
             side: 0,
             command: 7,
-            effect: Effect::Replace(Order { generation: 3, ahead: 0, remaining: 1 }),
+            effect: Effect::Replace(Order { generation: 3, price_ticks: 102, ahead: 0, remaining: 1 }),
         };
         let before = state;
         assert!(state.apply(effect).is_err());
@@ -901,7 +938,7 @@ mod tests {
     fn applied_post_and_amend_can_resume_while_waiting_for_receipt() {
         for kind in [CommandKind::Post, CommandKind::Amend { previous_generation: 1 }] {
             let mut state = start();
-            state.orders = [Some(Order { generation: 2, ahead: 0, remaining: 1 }), None];
+            state.orders = [Some(Order { generation: 2, price_ticks: 101, ahead: 0, remaining: 1 }), None];
             state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2 });
             state.awaiting_receipt[0] = true;
             let mut budget = usize::MAX;
@@ -934,7 +971,7 @@ mod tests {
         let mark = Change::MarkVariation { ticks_squared: 4.0 };
         for (changes, expected) in [(vec![mark, serve], 0.0), (vec![serve, mark], 4.0)] {
             let mut state = start();
-            state.orders = [Some(Order { generation: 1, ahead: 0, remaining: 1 }), None];
+            state.orders = [Some(Order { generation: 1, price_ticks: 100, ahead: 0, remaining: 1 }), None];
             let mut budget = usize::MAX;
             let law = propagate(
                 state,
