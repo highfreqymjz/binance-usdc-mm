@@ -2552,7 +2552,9 @@ fn calendar_collocation(
         }
         edge *= 2.0;
     }
-    for _ in 0..grid.halvings {
+    // PROTOTYPE: K6_CERTIFICATE_HALVINGS halves the panels further (the certificate's quadrature).
+    let more_halvings: u32 = std::env::var("K6_CERTIFICATE_HALVINGS").ok().and_then(|word| word.parse().ok()).unwrap_or(0);
+    for _ in 0..grid.halvings + if in_flight { 0 } else { more_halvings } {
         let mut finer = Vec::with_capacity(2 * edges.len());
         for pair in edges.windows(2) {
             finer.push(pair[0]);
@@ -2894,6 +2896,18 @@ fn calendar_collocation(
     let mut mark_scale = 0.0_f64;
     let mut reached = 0_usize;
     let (mut settled, mut flight_scale) = (false, [0.0_f64; 2]);
+    // PROTOTYPE (strict remainder, docs/handoff/k6_time_method): the cost of the certificate's integrals
+    // for table A. Per position, at the midpoint of every cell (8 a node, uniform in each segment's s),
+    // the J = 6 integrals ∫ f(t) R^(l)(v − t) dt, l < J, of the reads' derivatives in the time, on the
+    // quadrature points the solve already mixed the reads at (`combined`, `own`): each point's read of A
+    // as a Chebyshev series per segment, its derivatives by the series' recurrence. No boundary, jump or
+    // top-order term yet: this measures the part that grows with cells × points.
+    let prototype = std::env::var_os("K6_CERTIFICATE_PROTOTYPE").is_some() && !in_flight;
+    const PROTOTYPE_J: usize = 6;
+    let node_transform = chebyshev(order);
+    let mut prototype_series = vec![0.0_f64; if prototype { points * segments * (order + 1) } else { 0 }];
+    let (mut prototype_seconds, mut prototype_sum, mut prototype_terms) = (0.0_f64, 0.0_f64, 0_usize);
+    let position_loop = std::time::Instant::now();
     for x in 1..=count {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             break;
@@ -3533,6 +3547,83 @@ fn calendar_collocation(
         values[(x - 1) * (nodes + 1) * CAL_KINDS..x * (nodes + 1) * CAL_KINDS].copy_from_slice(&solved[CAL_KINDS..(nodes + 2) * CAL_KINDS]);
         errors[(x - 1) * 2 * CAL_KINDS..(x - 1) * 2 * CAL_KINDS + CAL_KINDS].copy_from_slice(&error[0]);
         errors[(x - 1) * 2 * CAL_KINDS + CAL_KINDS..x * 2 * CAL_KINDS].copy_from_slice(&error[1]);
+        if prototype {
+            let began = std::time::Instant::now();
+            // Each point's read of A at the nodes of each segment (the known reads and the lot's own
+            // table), as the coefficients of T_k(y), y = 1 − 2z.
+            for point in 0..points {
+                let from = &combined[point * (nodes + 2) * CAL_KINDS..(point + 1) * (nodes + 2) * CAL_KINDS];
+                for segment in 0..segments {
+                    let into = &mut prototype_series[(point * segments + segment) * (order + 1)..(point * segments + segment + 1) * (order + 1)];
+                    for (k, value) in into.iter_mut().enumerate() {
+                        *value = (0..=order).map(|j| {
+                            let node = segment * order + j;
+                            let read = if node == 0 { 0.0 } else { from[node * CAL_KINDS + CAL_FILL] + own[point][0] * solved[node * CAL_KINDS + CAL_FILL] };
+                            node_transform[k * (order + 1) + j] * read
+                        }).sum();
+                    }
+                }
+            }
+            let cells = 8 * order;
+            let mut derivatives = [[0.0_f64; PROTOTYPE_J]; 3];
+            for segment in 0..segments {
+                for cell in 0..cells {
+                    let v = grid.time(segment, (cell as f64 + 0.5) / cells as f64);
+                    let mut sums = [0.0_f64; PROTOTYPE_J];
+                    for point in 0..points {
+                        let t = point_seconds[point];
+                        if !(t < v) {
+                            continue;
+                        }
+                        let u = v - t;
+                        let read = grid.segment_of(u);
+                        let width = grid.span(read);
+                        let y = 1.0 - 2.0 * (((u - grid.breaks[read]) / grid.scale).ln_1p() / width).clamp(0.0, 1.0);
+                        let series = &prototype_series[(point * segments + read) * (order + 1)..(point * segments + read + 1) * (order + 1)];
+                        // Σ_k a_k T_k^(m)(y), m < J: T_{k+1}^(m) = 2y T_k^(m) + 2m T_k^(m−1) − T_{k−1}^(m).
+                        derivatives[0] = [0.0; PROTOTYPE_J];
+                        derivatives[1] = [0.0; PROTOTYPE_J];
+                        derivatives[0][0] = 1.0;
+                        derivatives[1][0] = y;
+                        derivatives[1][1] = 1.0;
+                        let mut by_y = [0.0_f64; PROTOTYPE_J];
+                        by_y[0] = series[0] + series[1] * y;
+                        by_y[1] = series[1];
+                        for k in 2..=order {
+                            let (before, last) = (derivatives[(k - 2) % 3], derivatives[(k - 1) % 3]);
+                            let next = &mut derivatives[k % 3];
+                            for m in 0..PROTOTYPE_J {
+                                next[m] = 2.0 * y * last[m] + if m > 0 { 2.0 * m as f64 * last[m - 1] } else { 0.0 } - before[m];
+                                by_y[m] += series[k] * next[m];
+                            }
+                        }
+                        // d/ds = −(2/width) d/dy; in the time, (v₀ + u − c)^−l Π_{i<l} (d/ds − i).
+                        let (mut by_s, mut factor) = ([0.0_f64; PROTOTYPE_J], 1.0_f64);
+                        for m in 0..PROTOTYPE_J {
+                            by_s[m] = factor * by_y[m];
+                            factor *= -2.0 / width;
+                        }
+                        let reach = grid.scale + u - grid.breaks[read];
+                        let mut stirling = [0.0_f64; PROTOTYPE_J];
+                        stirling[0] = 1.0;
+                        let mut power = 1.0_f64;
+                        for l in 0..PROTOTYPE_J {
+                            if l > 0 {
+                                // Π_{i<l}(y − i) from Π_{i<l−1}: multiply by (y − (l − 1)).
+                                for m in (0..=l).rev() {
+                                    stirling[m] = if m > 0 { stirling[m - 1] } else { 0.0 } - (l as f64 - 1.0) * stirling[m];
+                                }
+                                power /= reach;
+                            }
+                            sums[l] += power * (0..=l).map(|m| stirling[m] * by_s[m]).sum::<f64>();
+                        }
+                        prototype_terms += 1;
+                    }
+                    prototype_sum += sums.iter().map(|value| value.abs()).sum::<f64>();
+                }
+            }
+            prototype_seconds += began.elapsed().as_secs_f64();
+        }
         reached = x;
         // In flight the fill within a time and its price changes fall to
         // zero with the position (the trades and removals a lot still needs
@@ -3549,6 +3640,11 @@ fn calendar_collocation(
                 break;
             }
         }
+    }
+    if prototype {
+        eprintln!("certificate prototype: side {side}, order {order}, {segments} segments, {points} quadrature points, panels halved {} times, {reached} positions: the J = {PROTOTYPE_J} derivative integrals of table A at {} cells took {prototype_seconds:.2} s of the position loop's {:.2} s ({:.1} point reads a cell and position; the series {:.1} MiB; checksum {prototype_sum:.6e})",
+            grid.halvings + more_halvings, 8 * order * segments, position_loop.elapsed().as_secs_f64(),
+            prototype_terms as f64 / (reached.max(1) * 8 * order * segments) as f64, (prototype_series.len() * 8) as f64 / 1048576.0);
     }
     fill_seconds.truncate(reached);
     mean_time.truncate(reached);
