@@ -991,8 +991,8 @@ fn run() -> Result<()> {
     }
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
     let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
-    for (_, reason) in &first.decision.omissions {
-        *reasons.entry(reason.clone()).or_default() += 1;
+    for omission in &first.decision.omissions {
+        *reasons.entry(omission.reason()).or_default() += 1;
     }
     eprintln!("choice {:?}; omissions by reason: {reasons:?}; peak RSS {:.1} MiB", first.decision.choice, peak_rss_mib());
     // The Learner's stage between two cuts (`learner.rs`): the decision
@@ -1032,8 +1032,8 @@ fn run() -> Result<()> {
             solving.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
         let second = state.decide(now_ns, resource_pressure::check_solver_memory)?;
         let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
-        for (_, reason) in &second.decision.omissions {
-            *reasons.entry(reason.clone()).or_default() += 1;
+        for omission in &second.decision.omissions {
+            *reasons.entry(omission.reason()).or_default() += 1;
         }
         eprintln!("after the cover solve: choice {:?}; omissions by reason: {reasons:?}", second.decision.choice);
         if thickbook || deepqueue {

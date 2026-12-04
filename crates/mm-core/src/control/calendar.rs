@@ -2780,8 +2780,9 @@ mod tests {
     /// with cash 1 per long lot, read at 1 s left: 0.9 s into the cycle, or
     /// with a 0.2 s window as early as 0.7 s. Between the node at or below
     /// 0.7 s (0.5 s, nothing filled) and the first at or above 0.9 s (1 s,
-    /// half a lot filled) half a lot may move: the error rises by 0.5. At
-    /// the earlier times no fill lies in the window.
+    /// half a lot filled) half a lot may move. The bound also accounts
+    /// for all cycle mass potentially switching from the running cash
+    /// term to the successor read, at up to two units of cash per path.
     #[test]
     fn the_settlements_window_prices_the_fills_inside_it() {
         let (cycle, allocation) = (cycle(), accepted());
@@ -2795,7 +2796,7 @@ mod tests {
         let exact = calendar_values(&inputs(0.0), 1.0, 1.0, 0.0, None, &mut work).unwrap();
         let windowed = calendar_values(&inputs(0.2), 1.0, 1.0, 0.0, None, &mut work).unwrap();
         let last = |output: &CalendarOutput| output.value_errors.last().unwrap()[0];
-        assert!((last(&windowed) - last(&exact) - 0.5).abs() < 1e-12, "{} {}", last(&windowed), last(&exact));
+        assert!((last(&windowed) - last(&exact) - (0.5 + 2.0)).abs() < 1e-12, "{} {}", last(&windowed), last(&exact));
         assert_eq!(windowed.at_now, exact.at_now);
     }
 

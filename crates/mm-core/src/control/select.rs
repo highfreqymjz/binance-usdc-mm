@@ -2097,14 +2097,14 @@ impl JointTable {
         let upper = self.fills.partition_point(|&b| b > a);
         let lower = self.fills.partition_point(|&b| b > 1.0 - a);
         let (all, high, low) = (&row[count], &row[upper], &row[lower]);
-        let most = |kind: usize| a * high[kind] + (all[kind + 2] - high[kind + 2]);
+        let most = |sum: usize, weighted: usize| a * high[sum] + (all[weighted] - high[weighted]);
         let error = if all[4].is_finite() {
-            most(4)
+            most(4, 5)
         } else {
             f64::INFINITY
         };
         let fewest = |kind: usize| (a - 1.0) * low[kind] + low[kind + 2];
-        Ok([fewest(0) + most(1), most(0) + fewest(1), error])
+        Ok([fewest(0) + most(1, 3), most(0, 2) + fewest(1), error])
     }
 }
 
@@ -3572,10 +3572,10 @@ impl LiveScan<'_> {
                         other_present,
                         target_alternatives,
                         other_alternatives,
-                        &mut vertices,
-                        &mut row_extremes,
-                        &mut state_bounds,
-                        &mut side_bounds,
+                        vertices,
+                        row_extremes,
+                        state_bounds,
+                        side_bounds,
                         work,
                     )
                     .spent()?;
@@ -4015,6 +4015,7 @@ fn row_ranges(
         for other_states in other.as_slice() {
             let q: [f64; 3] = [0, 1, 2].map(|j| other_states[j].0.max(0.0));
             couplings(p, q, vertices, work)?;
+            work.charge(count.saturating_mul(vertices.len()))?;
             for coupling in vertices.iter() {
                 for offset in 0..count {
                     let (mut least, mut greatest, mut read) = (0.0, 0.0, 0.0);
@@ -4063,6 +4064,7 @@ fn relaxed_row_bounds(
     // Per own state: min_j least, max_j greatest, max_j error; then the
     // side's bounds over its alternatives.
     for (transpose, marginals) in [(false, target), (true, other)] {
+        work.charge(count.saturating_mul(9 + 3 * marginals.as_slice().len()))?;
         let (own, opposite) = if transpose {
             (other_present, target_present)
         } else {
@@ -7390,7 +7392,7 @@ mod tests {
     use super::super::fill::conditional_share_parts;
     use super::super::quota::QuotaTable;
     use super::{
-        Baseline, Cause, Caused, Fold, JointTable, Marginals, RemainderLot, Shifted, StatusFacts,
+        Baseline, Cause, Caused, Fold, JointTable, Marginals, QuantityRows, RemainderLot, Shifted, StatusFacts,
         action_error, centered_branch, couplings, exceeds_error, live_status, reach_ends,
         relaxed_row_bounds, row_ranges, solver_resource_exhausted,
     };
@@ -7584,7 +7586,8 @@ mod tests {
     fn the_live_labels_follow_the_certificate() {
         let facts = |chosen: bool, certified: bool| StatusFacts {
             chosen,
-            certified,
+            chosen_certified: certified,
+            all_values_certified: certified,
             ranking_unproven: false,
             search_incomplete: false,
             model_unidentified: false,
@@ -7651,6 +7654,10 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    fn one_quantity_rows(values: impl IntoIterator<Item = f64>) -> QuantityRows {
+        QuantityRows { values: values.into_iter().collect(), width: 1 }
     }
 
     /// "最小数学关闭证据" (#407 C): a bid and an ask of one lot each, each
@@ -7795,9 +7802,7 @@ mod tests {
     #[test]
     fn a_candidate_and_its_baseline_share_one_theta() {
         let alone = [1.0, 0.0, 0.0];
-        let cells = |value: &dyn Fn(usize) -> f64| -> Vec<Vec<f64>> {
-            (0..9).map(|cell| vec![value(cell)]).collect()
-        };
+        let cells = |value: &dyn Fn(usize) -> f64| one_quantity_rows((0..9).map(value));
         let with = cells(&|cell| alone[cell % 3] + 0.02);
         let relative = cells(&|cell| alone[cell % 3] + 0.02 - alone[cell % 3]);
         let baseline = cells(&|cell| alone[cell % 3]);
@@ -7808,8 +7813,10 @@ mod tests {
         other.states[1] = share(1.0);
         other.count = 2;
         let (mut vertices, mut work) = (Vec::new(), usize::MAX);
-        let mut range = |cells: &Vec<Vec<f64>>| {
-            let mut extremes: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0]);
+        let mut range = |cells: &QuantityRows| {
+            let mut extremes = one_quantity_rows([0.0; 3]);
+            let mut state_bounds = one_quantity_rows([0.0; 9]);
+            let mut side_bounds = one_quantity_rows([0.0; 3]);
             row_ranges(
                 [cells, cells, &exact],
                 1,
@@ -7819,6 +7826,8 @@ mod tests {
                 &other,
                 &mut vertices,
                 &mut extremes,
+                &mut state_bounds,
+                &mut side_bounds,
                 &mut work,
             )
             .unwrap();
@@ -7851,12 +7860,13 @@ mod tests {
         other.count = 2;
         let (mut vertices, mut work) = (Vec::new(), usize::MAX);
         for level in [0.0, 49.68, 1e6, 1e30] {
-            let low = vec![vec![centered_branch(0.030, level, [level, 0.010], 1)]; 9];
-            let high = low.clone();
-            let change = vec![vec![0.004]; 9];
-            let mut extremes: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0]);
+            let low = one_quantity_rows([centered_branch(0.030, level, [level, 0.010], 1); 9]);
+            let change = one_quantity_rows([0.004; 9]);
+            let mut extremes = one_quantity_rows([0.0; 3]);
+            let mut state_bounds = one_quantity_rows([0.0; 9]);
+            let mut side_bounds = one_quantity_rows([0.0; 3]);
             row_ranges(
-                [&low, &high, &change],
+                [&low, &low, &change],
                 1,
                 [true, false, false],
                 [true, false, true],
@@ -7864,6 +7874,8 @@ mod tests {
                 &other,
                 &mut vertices,
                 &mut extremes,
+                &mut state_bounds,
+                &mut side_bounds,
                 &mut work,
             )
             .unwrap();
@@ -8111,9 +8123,11 @@ mod tests {
         ends.states[1] = state(high);
         ends.count = 2;
         let present = [true, false, true];
-        let cells: Vec<Vec<f64>> = branches.iter().map(|&value| vec![value]).collect();
-        let exact: Vec<Vec<f64>> = vec![vec![0.0]; 9];
-        let mut extremes: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0]);
+        let cells = one_quantity_rows(branches);
+        let exact = one_quantity_rows([0.0; 9]);
+        let mut extremes = one_quantity_rows([0.0; 3]);
+        let mut state_bounds = one_quantity_rows([0.0; 9]);
+        let mut side_bounds = one_quantity_rows([0.0; 3]);
         relaxed_row_bounds(
             [&cells, &cells, &exact],
             1,
@@ -8122,6 +8136,8 @@ mod tests {
             &ends,
             &ends,
             &mut extremes,
+            &mut state_bounds,
+            &mut side_bounds,
             &mut work,
         )
         .unwrap();

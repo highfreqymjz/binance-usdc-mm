@@ -269,7 +269,9 @@ pub(crate) struct Event {
     pub mass: f64,
     pub time: u64,
     pub market: usize,
-    /// Operations in venue order, conditional on this single mark.
+    /// Operations in evidenced venue order, conditional on this single mark.
+    /// A Mark move with no identified order relative to same-time fills reads
+    /// the common pre-batch inventory and must precede those fills here.
     pub changes: Vec<Change>,
 }
 
@@ -553,17 +555,24 @@ fn propagate_until(
             || (0..2).any(|side| state.awaiting_receipt[side] && state.pending[side].is_none())
             || (0..2).any(|side| {
                 state.pending[side].is_some_and(|pending| {
-                    pending.generation == 0
-                        || match (pending.kind, state.orders[side]) {
-                            (CommandKind::Post, Some(_)) => true,
-                            (CommandKind::Cancel, Some(order)) => {
-                                order.generation != pending.generation
-                            }
-                            (CommandKind::Amend, Some(order)) => {
-                                order.generation >= pending.generation
-                            }
-                            _ => false,
+                    if pending.generation == 0 {
+                        return true;
+                    }
+                    match (pending.kind, state.orders[side], state.awaiting_receipt[side]) {
+                        (_, None, _) => false,
+                        (CommandKind::Cancel, Some(order), _) => {
+                            order.generation != pending.generation
                         }
+                        (CommandKind::Post | CommandKind::Amend, Some(order), true) => {
+                            order.generation != pending.generation
+                                && (pending.kind == CommandKind::Post
+                                    || order.generation > pending.generation)
+                        }
+                        (CommandKind::Post, Some(_), false) => true,
+                        (CommandKind::Amend, Some(order), false) => {
+                            order.generation >= pending.generation
+                        }
+                    }
                 })
             })
             || state
@@ -620,23 +629,16 @@ fn propagate_until(
             work.charge(row.changes.len())?;
             fills.clear();
             let weight = mass * row.mass;
-            // Mark variation belongs to the holding interval ending at this
-            // event. The fills carried by this same marked event therefore
-            // are not part of its left-limit exposure.
-            for change in row.changes.iter().copied() {
+            for &change in &row.changes {
                 if let Change::MarkVariation { ticks_squared } = change {
                     if !ticks_squared.is_finite() || ticks_squared < 0.0 {
                         return Err("invalid joint Official Mark variation".into());
                     }
                     risk.add(
-                        state.fills[0] as f64,
-                        state.fills[1] as f64,
+                        next.fills[0] as f64,
+                        next.fills[1] as f64,
                         weight * ticks_squared,
                     )?;
-                }
-            }
-            for &change in &row.changes {
-                if matches!(change, Change::MarkVariation { .. }) {
                     continue;
                 }
                 if let Some(fill) = next.apply(change)? {
@@ -735,6 +737,7 @@ mod tests {
             ..start()
         };
         let horizon = 4;
+        let mut budget = usize::MAX;
         let law = stopped_work(
             state,
             horizon,
@@ -752,7 +755,7 @@ mod tests {
                 }])
             },
             |_, _, _| Ok(0.0),
-            &mut usize::MAX.clone(),
+            &mut budget,
         )
         .unwrap();
         let empty_value = |remaining: u64| remaining as f64;
@@ -863,8 +866,59 @@ mod tests {
     }
 
     #[test]
+    fn applied_post_and_amend_can_resume_while_waiting_for_receipt() {
+        for kind in [CommandKind::Post, CommandKind::Amend] {
+            let mut state = start();
+            state.orders = [Some(Order { generation: 2, ahead: 0, remaining: 1 }), None];
+            state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2 });
+            state.awaiting_receipt[0] = true;
+            let mut budget = usize::MAX;
+            let law = stopped_work(
+                state,
+                1,
+                |_| Ok(vec![Event {
+                    mass: 1.0,
+                    time: 1,
+                    market: 0,
+                    changes: vec![
+                        Change::ServeGeneration { side: 0, generation: 2, lots: 1 },
+                        Change::Receipt { side: 0, command: 7 },
+                    ],
+                }]),
+                |_, _, _| Ok(0.0),
+                &mut budget,
+            )
+            .unwrap();
+            let (end, mass) = law.states.first_key_value().unwrap();
+            assert!(end.settled());
+            assert_eq!(end.inventory, 1);
+            assert_eq!(*mass, 1.0);
+        }
+    }
+
+    #[test]
+    fn mark_variation_uses_inventory_at_its_position_in_the_event() {
+        let serve = Change::Serve { side: 0, lots: 1 };
+        let mark = Change::MarkVariation { ticks_squared: 4.0 };
+        for (changes, expected) in [(vec![mark, serve], 0.0), (vec![serve, mark], 4.0)] {
+            let mut state = start();
+            state.orders = [Some(Order { generation: 1, ahead: 0, remaining: 1 }), None];
+            let mut budget = usize::MAX;
+            let law = propagate(
+                state,
+                1,
+                |_| Ok(vec![Event { mass: 1.0, time: 1, market: 0, changes: changes.clone() }]),
+                &mut budget,
+            )
+            .unwrap();
+            assert_eq!(law.risk.normalized_risk(0.0).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn common_mark_selects_the_conditional_second_service() {
         for (both, risk) in [(0.0, 1.0), (0.25, 0.5), (0.5, 0.0)] {
+            let mut budget = usize::MAX;
             let law = propagate(
                 start(),
                 2,
@@ -906,7 +960,7 @@ mod tests {
                         },
                     ])
                 },
-                &mut usize::MAX.clone(),
+                &mut budget,
             )
             .unwrap();
             let expectation =
@@ -914,10 +968,7 @@ mod tests {
             assert_eq!(law.tail(1, 1), both);
             assert_eq!(law.joint_tail(1, 1), both);
             assert_eq!(law.fill_product(), both);
-            assert_eq!(
-                law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).unwrap(),
-                2.0 * both
-            );
+            assert!(law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).is_err());
             assert_eq!(
                 law.inventory_curvature_cross_at(0, |_, q| Ok(-q.pow(2) as f64))
                     .unwrap(),

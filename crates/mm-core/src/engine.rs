@@ -4119,6 +4119,8 @@ impl State {
         {
             return Err("control snapshot review horizon or continuation coverage does not match the operating cut".into());
         }
+        // Cache the identity on installation or recovery, before the first Live decision.
+        snapshot.sha256()?;
         Ok(())
     }
 
