@@ -2708,42 +2708,14 @@ impl LiveScan<'_> {
                 if target_count > 1 && other_count > 1
                     && (target_alternatives.count > 1 || other_alternatives.count > 1)
                 {
-                    // Joint extrema can occur at interior marginal masses.
-                    // Bound each side by relaxing the opposite marginal,
-                    // then intersect the two bounds.
                     for offset in 0..count {
-                        let by_side = |marginals: &Marginals, transpose: bool| {
-                            let mut lower = [0.0; 3];
-                            let mut upper = [0.0; 3];
-                            let mut reads = [0.0_f64; 3];
-                            let (own, opposite) = if transpose { (other_present, target_present) }
-                                else { (target_present, other_present) };
-                            for i in (0..3).filter(|&i| own[i]) {
-                                lower[i] = f64::INFINITY;
-                                upper[i] = f64::NEG_INFINITY;
-                                for j in (0..3).filter(|&j| opposite[j]) {
-                                    let cell = if transpose { 3 * j + i } else { 3 * i + j };
-                                    lower[i] = lower[i].min(branches[cell][offset]);
-                                    upper[i] = upper[i].max(branches[cell][offset]);
-                                    reads[i] = reads[i].max(branch_reads[cell][offset]);
-                                }
-                            }
-                            let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, 0.0_f64];
-                            for states in marginals.as_slice() {
-                                let weighted = |values: [f64; 3]| -> f64 {
-                                    (0..3).map(|i| states[i].0 * values[i]).sum()
-                                };
-                                bounds[0] = bounds[0].min(weighted(lower));
-                                bounds[1] = bounds[1].max(weighted(upper));
-                                bounds[2] = bounds[2].max(weighted(reads));
-                            }
-                            bounds
-                        };
-                        let target = by_side(target_alternatives, false);
-                        let other = by_side(other_alternatives, true);
-                        row_low[offset] = target[0].max(other[0]);
-                        row_high[offset] = target[1].min(other[1]);
-                        row_reads[offset] = target[2].min(other[2]);
+                        let [low, high, reads] = relaxed_row_bounds(
+                            |cell| (branches[cell][offset], branch_reads[cell][offset]),
+                            target_present, other_present, target_alternatives, other_alternatives,
+                        );
+                        row_low[offset] = low;
+                        row_high[offset] = high;
+                        row_reads[offset] = reads;
                     }
                 } else {
                     for target_states in target_alternatives.as_slice() {
@@ -2832,6 +2804,49 @@ impl LiveScan<'_> {
     fn end_price_row(&self) {
         self.remainders[1].borrow_mut().entries.clear();
     }
+}
+
+/// The range of Σ_ij J_ij B_ij over every coupling J of every pair of
+/// marginals p ∈ `target`, q ∈ `other` (each the convex hull of its
+/// alternatives), with the largest reads: [lower, upper, reads] (#407 K7).
+/// `cell(3i + j)` is (B_ij, reads_ij). Each side is bounded with the
+/// opposite marginal relaxed, Σ_ij J_ij B_ij ≥ Σ_i p_i min_j B_ij, and the
+/// two bounds are intersected. Each bound is linear in its own marginal, so
+/// its extremum over the hull is at an alternative, and it holds at every
+/// marginal inside the hull, not only at the alternatives: the exact
+/// minimum over the couplings is convex in the marginals and can lie inside
+/// (final design §17, "冷启动拒单与相关性"), and it is never below this bound.
+fn relaxed_row_bounds(
+    cell: impl Fn(usize) -> (f64, f64), target_present: [bool; 3], other_present: [bool; 3],
+    target: &Marginals, other: &Marginals,
+) -> [f64; 3] {
+    let by_side = |marginals: &Marginals, transpose: bool| {
+        let mut lower = [0.0; 3];
+        let mut upper = [0.0; 3];
+        let mut reads = [0.0_f64; 3];
+        let (own, opposite) = if transpose { (other_present, target_present) } else { (target_present, other_present) };
+        for i in (0..3).filter(|&i| own[i]) {
+            lower[i] = f64::INFINITY;
+            upper[i] = f64::NEG_INFINITY;
+            for j in (0..3).filter(|&j| opposite[j]) {
+                let (value, read) = cell(if transpose { 3 * j + i } else { 3 * i + j });
+                lower[i] = lower[i].min(value);
+                upper[i] = upper[i].max(value);
+                reads[i] = reads[i].max(read);
+            }
+        }
+        let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, 0.0_f64];
+        for states in marginals.as_slice() {
+            let weighted = |values: [f64; 3]| -> f64 { (0..3).map(|i| states[i].0 * values[i]).sum() };
+            bounds[0] = bounds[0].min(weighted(lower));
+            bounds[1] = bounds[1].max(weighted(upper));
+            bounds[2] = bounds[2].max(weighted(reads));
+        }
+        bounds
+    };
+    let target = by_side(target, false);
+    let other = by_side(other, true);
+    [target[0].max(other[0]), target[1].min(other[1]), target[2].min(other[2])]
 }
 
 /// Optimize a linear objective over per-row mass capacities and one common
@@ -3446,10 +3461,19 @@ fn published_values_reach(
 /// reduce-only fills leave the inventory of the cut within a support: every
 /// inventory in it is valued.
 ///
-/// Outcome supports. A Post rejection share without a point law takes the
-/// two ends of its support (`fill::post_rejection_support`); every candidate
-/// is valued at each end beside Keep/Wait at the same end and wins only
-/// when positive at every one (`Decision::outcome_support`).
+/// Outcome supports. A Post rejection share ρ without a point law has an
+/// interval support [ρ_lo, ρ_hi] (`fill::post_rejection_support`), and a
+/// candidate's lower value holds at every ρ inside it, not only at its
+/// ends: the minimum over couplings is convex in the marginals and can lie
+/// inside (final design §17). A single new Post beside a fixed other side
+/// is linear in its per-row acceptance masses, and those masses are one
+/// linear program over every allocation whose total acceptance lies in
+/// [1 − ρ_hi, 1 − ρ_lo] (`allocate_acceptance`), so its minimum is over the
+/// whole support at once. Every other plan takes, per row, the Fréchet
+/// acceptance interval over the whole support (`new_post_acceptance`) and
+/// a bound linear in each side's marginal (`relaxed_row_bounds`), valid at
+/// every marginal of that interval. Keep/Wait sends no Post and does not
+/// depend on ρ (`Decision::outcome_support` records the support).
 ///
 /// Order. Keep/Wait, then Cancel of each resting order, then the Posts of
 /// each empty side (the side that reduces inventory first, each side from
@@ -4391,4 +4415,45 @@ fn score_live_candidates(
     });
     decision.desired_state = Some(desired);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Marginals, couplings, relaxed_row_bounds};
+
+    /// Final design §17 "冷启动拒单与相关性": a two-sided plan whose
+    /// exact value over the couplings, as a function of the acceptance
+    /// 1 − ρ shared by both Posts, is positive at both ends of the rejection
+    /// support and negative inside it. The row's bound is not positive, so
+    /// the plan cannot be selected; and it lies below the exact minimum at
+    /// every acceptance of the support.
+    #[test]
+    fn a_two_sided_plan_negative_inside_the_rejection_support_is_not_positive() {
+        // States 0 (live) and 2 (rejected); B_00 − B_02 − B_20 + B_22 = 1.
+        let mut branches = [0.0_f64; 9];
+        branches[0] = 0.8;
+        branches[2] = -0.05;
+        branches[6] = -0.05;
+        branches[8] = 0.1;
+        let (low, high) = (0.3_f64, 0.7_f64);
+        let marginal = |accepted: f64| [accepted, 0.0, 1.0 - accepted];
+        let mut vertices = Vec::new();
+        let mut work = usize::MAX;
+        let mut exact = |accepted: f64| -> f64 {
+            couplings(marginal(accepted), marginal(accepted), &mut vertices, &mut work).unwrap();
+            vertices.iter().map(|coupling| (0..9).map(|cell| coupling[cell] * branches[cell]).sum::<f64>())
+                .fold(f64::INFINITY, f64::min)
+        };
+        assert!(exact(low) > 0.0 && exact(high) > 0.0, "{} {}", exact(low), exact(high));
+        let inside = (0..=400).map(|step| exact(low + (high - low) * step as f64 / 400.0)).fold(f64::INFINITY, f64::min);
+        assert!(inside < 0.0, "{inside}");
+        let state = |accepted: f64| [(accepted, None), (0.0, None), (1.0 - accepted, None)];
+        let mut ends = Marginals::one(state(low));
+        ends.states[1] = state(high);
+        ends.count = 2;
+        let present = [true, false, true];
+        let [bound, _, _] = relaxed_row_bounds(|cell| (branches[cell], 0.0), present, present, &ends, &ends);
+        assert!(bound <= inside + 1e-12, "{bound} > {inside}");
+        assert!(bound <= 0.0, "{bound}");
+    }
 }
