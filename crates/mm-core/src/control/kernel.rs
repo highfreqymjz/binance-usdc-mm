@@ -5025,6 +5025,30 @@ impl SolvedContinuation {
         }))
     }
 
+    /// Position `position` of side `side` (0 the ask, 1 the bid) is neither
+    /// held nor was a solve to it ever started: read under one lock, so a
+    /// solve that starts or installs between the two reads is not missed.
+    fn owed(&self, side: usize, position: i64) -> bool {
+        self.0.lock().is_ok_and(|held| {
+            position > held.1[side] && !held.0.as_ref().is_some_and(|solved| solved.sides[side].covers(position))
+        })
+    }
+
+    /// Take over what `source` holds: its table, the depths its solves
+    /// started with and the depths its readers asked for. Only between laws
+    /// whose tables are the same function (`QueueServiceLaw::inherit_cover`).
+    fn inherit(&self, source: &Self) {
+        if std::sync::Arc::ptr_eq(&self.0, &source.0) {
+            return;
+        }
+        let Ok((table, attempted, requested)) = source.0.lock().map(|held| (held.0.clone(), held.1, held.2)) else { return };
+        if let Some(table) = table {
+            self.install(table);
+        }
+        self.attempt(attempted);
+        self.request(requested);
+    }
+
     fn attempt(&self, limits: [i64; 2]) {
         if let Ok(mut held) = self.0.lock() {
             for side in 0..2 {
@@ -5571,6 +5595,74 @@ impl QueueContinuation {
 }
 
 impl QueueServiceLaw {
+    /// The deepest queue positions (ask, bid) readers of the held table
+    /// asked for (`InventoryReview::request_queue_cover`); [0, 0] when none
+    /// did. A law built to replace this one takes them into its
+    /// `position_limits`, so the request outlives the law it was made on
+    /// (R3: merged background requests keep the cover still asked for).
+    pub fn requested_positions(&self) -> [i64; 2] {
+        self.continuation.requested()
+    }
+
+    /// The deepest position limits (ask, bid) a solve of this law's table
+    /// was started with; [0, 0] before the first. A solve may have ended at
+    /// its budget short of them: what is held is `covered_positions`.
+    pub fn attempted_positions(&self) -> [i64; 2] {
+        self.continuation.state().1
+    }
+
+    /// The deepest position the held table has a value for on each side
+    /// (ask, bid): None without a table, `i64::MAX` on a complete side
+    /// (every position has a value).
+    pub fn covered_positions(&self) -> Option<[i64; 2]> {
+        self.continuation.get().map(|solved| std::array::from_fn(|side| solved.sides[side].covered_to().unwrap_or(i64::MAX)))
+    }
+
+    /// The order at queue position `position` of side `side` (0 the ask,
+    /// 1 the bid) is still owed a solve that has not started: the held
+    /// table does not cover its position and no solve was started to a
+    /// depth that reaches it. False once such a solve has started, also one
+    /// that ended at its budget short of the position (it is not tried
+    /// again on this law, `InventoryReview::queue_continuation_requested`).
+    pub(crate) fn cover_owed(&self, side: usize, position: i64) -> bool {
+        side < 2 && self.continuation.owed(side, position)
+    }
+
+    /// Whether the table solved on `source` is this law's table as well:
+    /// the table is a function of `events`, `time`, `in_flight_seconds`,
+    /// the removal law and the quantity laws of the market law, and
+    /// `removal.position_limits` only says how deep a solve runs (position
+    /// x is solved from the positions up to x, whatever the limit). So two
+    /// laws equal in everything but `position_limits` agree bit for bit on
+    /// every position both hold.
+    pub fn same_table(&self, source: &QueueServiceLaw) -> bool {
+        let limits = |law: &QueueServiceLaw| QueueContinuationRemoval { position_limits: [0, 0], ..law.removal };
+        self.market_parameters_sha256 == source.market_parameters_sha256
+            && self.in_flight_seconds.to_bits() == source.in_flight_seconds.to_bits()
+            && limits(self) == limits(source)
+            && self.events == source.events
+            && self.time == source.time
+    }
+
+    /// Take over the cover of `source`, the law this one replaces. Under
+    /// `same_table` its held table, the depths its solves started with and
+    /// the depths its readers asked for all become this law's, and true is
+    /// returned. Otherwise (the usual case: a new review has new rows)
+    /// nothing solved carries over and only the depths asked for are
+    /// registered here, so the next `queue_continuation_requested` solves
+    /// this law to them; false is returned. The calendar's tables are not
+    /// inherited: they belong to a calendar grid, which is not serialized
+    /// and not compared.
+    pub fn inherit_cover(&self, source: &QueueServiceLaw) -> bool {
+        if self.same_table(source) {
+            self.continuation.inherit(&source.continuation);
+            true
+        } else {
+            self.continuation.request(source.continuation.requested());
+            false
+        }
+    }
+
     /// Whether `InventoryReview::queue_continuation_requested` would solve
     /// (`request_queue_cover` asked for positions that are not held and
     /// were not tried): the thread that owns the solves asks before it
@@ -8151,6 +8243,89 @@ mod cycle_row_tests {
             }
         }
         assert!(checked > 1000, "{checked}");
+    }
+
+    /// The cover a law's readers ask for and what a replacing law takes
+    /// over: asked positions are owed until a solve to them starts, a law
+    /// built with them in its limits covers them from its first solve, and
+    /// a law of the same table inherits the solved table itself.
+    #[test]
+    fn asked_cover_is_owed_until_a_solve_starts_and_is_inherited() {
+        let rows = vec![
+            row(0.08, 0.30, -1.0, 0.0, None, true, Some((1, false))),
+            row(0.07, 0.25, 1.0, 0.0, None, true, Some((-1, true))),
+            row(0.20, 0.10, 0.0, 0.2, Some((-1, 0)), false, None),
+            row(0.20, 0.05, 0.0, -0.1, Some((1, 0)), false, None),
+            row(0.45, 0.50, 0.25, 0.0, None, false, None),
+        ];
+        let pmfs = vec![ServicePmf { zero: 0.2, bins: vec![(1, 2, 0.15), (3, 5, 0.1)], tail: Some((6, 0.1, 0.5)) }];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { -1.5 })).collect();
+        let abs: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { 1.5 })).collect();
+        let removal = |limits: [i64; 2]| QueueContinuationRemoval {
+            per_lot_rates: [0.3, 0.4], ahead_odds: 1.5, level_lots: [8, 10], own_lots: 3, position_limits: limits,
+        };
+        let law = |limits: [i64; 2], rows: &[QueueEventRow]| super::QueueServiceLaw {
+            market_parameters_sha256: "market".into(), expected_seconds: 0.2, events: rows.to_vec(),
+            time: super::QueueTimeLaw {
+                decays: Vec::new(), rate: 1.0, excitation: Vec::new(), normalization: 1.0, horizon: 1.0,
+                carried_decays: Vec::new(), carried_base: 0.0, carried: Vec::new(), rows: Vec::new(),
+            },
+            in_flight_seconds: 0.3, removal: removal(limits), calendar: Default::default(), continuation: Default::default(),
+        };
+        // What `solve_queue_continuation` does with the law's slot.
+        let solve = |law: &super::QueueServiceLaw, need: [i64; 2]| {
+            let limits = std::array::from_fn(|side| law.removal.position_limits[side].max(need[side]));
+            law.continuation.attempt(limits);
+            let mut work = usize::MAX / 4;
+            let solved = queue_continuation(&law.events, law.in_flight_seconds, false, &pmfs, &impacts, &abs, &removal(limits), None, &mut work).unwrap();
+            law.continuation.install(std::sync::Arc::new(solved))
+        };
+        let first = law([12, 12], &rows);
+        assert_eq!(first.requested_positions(), [0, 0]);
+        assert_eq!(first.covered_positions(), None);
+        assert!(first.cover_owed(0, 5) && first.cover_owed(1, 30));
+        let shallow = solve(&first, [0, 0]);
+        assert_eq!(first.attempted_positions(), [12, 12]);
+        assert_eq!(first.covered_positions(), Some([12, 12]));
+        assert!(!first.cover_owed(0, 12) && first.cover_owed(0, 13) && first.cover_owed(1, 30));
+        assert!(!first.cover_requested());
+        // A reader asks deeper on the bid: owed and pending until the
+        // solve to it starts.
+        first.continuation.request([0, 30]);
+        assert_eq!(first.requested_positions(), [0, 30]);
+        assert!(first.cover_requested() && first.cover_owed(1, 30) && !first.cover_owed(0, 12));
+        let deep = solve(&first, first.requested_positions());
+        assert!(deep.sides[1].covers(30) && !first.cover_requested() && !first.cover_owed(1, 30));
+        assert!(first.cover_owed(1, 31));
+        assert_eq!(first.covered_positions(), Some([12, 30]));
+        // The deeper table agrees bit for bit with the shallower one on the
+        // positions both hold: what `inherit_cover` rests on.
+        for (side, (a, b)) in shallow.sides.iter().zip(&deep.sides).enumerate() {
+            for x in 1..=12 {
+                for table in 0..super::WINDOWS {
+                    assert_eq!(a.value(table, x).unwrap().to_bits(), b.value(table, x).unwrap().to_bits(), "side {side} x {x} table {table}");
+                }
+            }
+        }
+        // A law replacing it with other rows takes the asked depth only;
+        // built with it in its limits, its first solve covers it.
+        let mut other_rows = rows.clone();
+        other_rows[4].elapsed_seconds = 0.6;
+        let asked = first.requested_positions();
+        let next = law(std::array::from_fn(|side| asked[side].max(12)), &other_rows);
+        assert!(!next.same_table(&first) && !next.inherit_cover(&first));
+        assert_eq!(next.requested_positions(), [0, 30]);
+        assert_eq!(next.covered_positions(), None);
+        assert!(next.cover_requested());
+        let solved = solve(&next, [0, 0]);
+        assert!(solved.sides[1].covers(30) && !next.cover_requested() && !next.cover_owed(1, 30));
+        // A law of the same table (only its limits differ) takes the table.
+        let same = law([20, 20], &rows);
+        assert!(same.same_table(&first) && same.inherit_cover(&first));
+        assert_eq!(same.covered_positions(), Some([12, 30]));
+        assert_eq!(same.requested_positions(), [0, 30]);
+        assert!(std::sync::Arc::ptr_eq(&same.continuation.get().unwrap(), &deep));
+        assert!(same.cover_owed(0, 13) && !same.cover_owed(1, 30));
     }
 
     /// Every class of first row against the whole tables: the rows'
