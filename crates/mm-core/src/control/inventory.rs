@@ -3587,11 +3587,17 @@ mod tests {
             settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
         };
         let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
-        // Band 2·(2 small), each state's own value error once: 6 small.
+        // D = 2·(the difference's band + chord) + each state's own value
+        // error once + reference + rounding (`point_strip`). The scores are
+        // affine with equal slopes: no band and no chord. Each near pair
+        // carries its two small errors.
         let near = strip.step_error(-1..=1);
-        assert!(near <= 6.0 * small + 1e-12, "{near}");
-        // The pair with the far state carries its large error.
-        assert!(strip.step_error(1..=2) >= 2.0 * large);
+        assert!(near <= 2.0 * small + 1e-12, "{near}");
+        // The pair (1, 2) carries the large error of state 2 once and the
+        // small one of state 1 once: nothing less, and not the near states'
+        // or a multiple of its own.
+        let far = strip.step_error(1..=2);
+        assert!(far >= large + small && far <= large + small + 1e-12, "{far}");
     }
 
     /// #407 P0 B: a common level B of every value cancels in a signed
