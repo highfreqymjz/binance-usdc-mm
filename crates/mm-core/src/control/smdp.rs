@@ -112,6 +112,12 @@ pub struct ReviewLaw {
     /// The multichain bias solves (I − P) b = r − M g; only where every
     /// successor carries the same gain is M g = g_i E_i[τ].
     pub successor_seconds: Vec<f64>,
+    /// How far each entry of `successor_seconds` may be from the true
+    /// conditional moment, in total over the entries, their sum exact
+    /// (`kernel::CycleRow::seconds_slack`: the time to an own-side change
+    /// split between the improving and the receding changes by their
+    /// masses). It moves M g only between successors of different gains.
+    pub successor_seconds_slack: f64,
 }
 
 impl ReviewLaw {
@@ -138,6 +144,7 @@ impl ReviewLaw {
         }
         if self.successor_seconds.len() != self.successors.len()
             || self.successor_seconds.iter().any(|moment| !(moment.is_finite() && *moment >= 0.0))
+            || !(self.successor_seconds_slack.is_finite() && self.successor_seconds_slack >= 0.0)
         {
             return Err("SMDP successor duration moments must be one finite nonnegative moment per successor".into());
         }
@@ -798,7 +805,11 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     transient.solve(&mut values, work)?;
     let bias_inputs = transient.members.iter().map(|&state| {
         let law = laws[state];
-        let moments = law.moment_gain(&gain_error);
+        // The moments' allocation among the successors (`successor_seconds_
+        // slack`), at the spread of their gains.
+        let (least, largest) = law.successors.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+            |(low, high), &(target, _)| (low.min(gain[target]), high.max(gain[target])));
+        let moments = law.moment_gain(&gain_error) + law.successor_seconds_slack * (largest - least).max(0.0);
         let rounding = gamma(2 * law.successors.len() + 2) * (law.reward.abs() + law.successors.iter().zip(&law.successor_seconds)
             .map(|(&(target, probability), &moment)| (moment * gain[target]).abs() + if class[target].is_some() { probability * bias[target].abs() } else { 0.0 })
             .sum::<f64>());
