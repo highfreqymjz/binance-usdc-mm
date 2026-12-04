@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 38;
+pub const MODEL_SCHEMA_VERSION: u32 = 39;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -751,8 +751,25 @@ pub enum ShareSource {
 /// observed, so the law is the law of "proven effective by that time".
 ///
 /// The Learner publishes each law thinned to the resolution of its m + n
-/// samples (about √(m + n) points); `discretization` is, per law,
-/// sup |published − the law of the full samples|.
+/// samples (about √(m + n) points). Per law, sup |published − the law of
+/// the full samples| is published in its two parts, which are of different
+/// kinds (final design §4, §11):
+/// - `thinning`: what the thinning skipped, a numerical error of the
+///   published table. For a law thinned once (the resolution clock R, its
+///   direct part and every law scaled from them) it is zero at the law's
+///   own retained points: there the published value is the thinned law's.
+///   The resend law is convolved from thinned laws, so its thinning (every
+///   round's, at its weight) holds at every time.
+/// - `resolution`: the sample sketches' gaps (the local delays, the
+///   channel's round trips and the own answers, each at its weight) and
+///   the query or resend rounds not unrolled. It is the resolution of the
+///   evidence behind the law, a statistical prediction error of the
+///   identified model: it belongs to calibration and to how far a ranking
+///   can be trusted, not to the numerical error, and it stays at a retained
+///   point.
+/// `discretization()` is their sum: the whole distance of the published
+/// law from the full samples' law, for a reader that needs one number
+/// (the conditional clock of a command in flight).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
@@ -770,14 +787,17 @@ pub struct ConfirmationLatencyLaw {
     /// The direct-answer part of `answered`: settled by the venue's answer
     /// within the request timeout. `answered` less this is the query branch.
     pub direct_answered: [Vec<ConfirmationLatencyPoint>; 3],
-    /// sup |published − full-sample law| of `direct_answered`.
-    pub direct_discretization: [f64; 3],
+    /// The two parts of sup |published − full-sample law| of
+    /// `direct_answered`.
+    pub direct_thinning: [f64; 3],
+    pub direct_resolution: [f64; 3],
     /// The time law, from the first Cancel's cut, of a resting order
     /// leaving the book under the policy that sends a Cancel again whenever
     /// the venue refuses it (the reference cycle's policy): applied by a
     /// direct answer or found gone by the query, after any number of
-    /// resends. It tends to one; `discretization[1]` bounds its published
-    /// error, the unrolled remainder included. None before the first
+    /// resends. It tends to one; `thinning[1]` and `resolution[1]` bound
+    /// its published error (the unrolled remainder in the latter). None
+    /// before the first
     /// answered Cancel (the shares are Unknown).
     #[serde(deserialize_with = "Option::deserialize")]
     pub cancel_gone: Option<Vec<ConfirmationLatencyPoint>>,
@@ -797,13 +817,14 @@ pub struct ConfirmationLatencyLaw {
     /// `a` seconds before the cut and still unanswered is rejected with
     /// P = (F_rej(∞) − F_rej(a))/(1 − F_app(a) − F_term(a) − F_rej(a)).
     pub rejected: [Option<Vec<ConfirmationLatencyPoint>>; 3],
-    /// sup |published − full-sample law| of Post, Cancel, Amend and the
-    /// terminated amendments.
-    pub discretization: [f64; 4],
+    /// The two parts of sup |published − full-sample law| of Post, Cancel,
+    /// Amend and the terminated amendments (see the type's description).
+    pub thinning: [f64; 4],
+    pub resolution: [f64; 4],
     /// Post, Cancel and Amend: an upper bound, seconds from the cut, on
     /// E[settlement time | settled after the last published point of
     /// `answered`]. The mass past that point is the query rounds not
-    /// unrolled (within `discretization`); each further round adds one
+    /// unrolled (within `resolution`); each further round adds one
     /// request timeout with the channel's probability of no answer, so the
     /// bound is the local delay's largest atom plus the expected round of
     /// the remainder plus one timeout. None without a base law, or when no
@@ -812,6 +833,12 @@ pub struct ConfirmationLatencyLaw {
 }
 
 impl ConfirmationLatencyLaw {
+    /// sup |published − full-sample law| of Post, Cancel, Amend and the
+    /// terminated amendments: `thinning` + `resolution`, at most one.
+    pub fn discretization(&self) -> [f64; 4] {
+        std::array::from_fn(|law| (self.thinning[law] + self.resolution[law]).min(1.0))
+    }
+
     fn index(operation: CommandOperation) -> usize {
         match operation {
             CommandOperation::Post => 0,
@@ -999,7 +1026,9 @@ impl ConfirmationLatencyLaw {
         if self.request_timeout_seconds.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
             return Err("command request timeout is not a positive time".into());
         }
-        if self.discretization.iter().chain(&self.direct_discretization).any(|error| !(0.0..=1.0).contains(error)) {
+        if self.thinning.iter().chain(&self.resolution).chain(&self.direct_thinning).chain(&self.direct_resolution)
+            .any(|error| !(0.0..=1.0).contains(error))
+        {
             return Err("confirmation latency discretization outside the unit interval".into());
         }
         if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {

@@ -1228,11 +1228,11 @@ impl InventoryReview {
         }
         let clock = super::fill::CommandClock::of(execution);
         let (settled, tail_seconds) = clock.post_answer_clock()?;
-        // The published discretization is one number for the thinning (zero
-        // at a retained point) and for the sketches' gaps and the unrolled
-        // remainder (which stay at a retained point): the whole of it is
-        // allowed at every point until the law publishes the two apart.
-        let discretization = clock.discretization()?[0];
+        // The clock is read at its own retained points, where the thinning
+        // is zero (R is thinned once); the resolution of the evidence behind
+        // it (the sketches' gaps and the unrolled remainder) stays there
+        // (`ConfirmationLatencyLaw`).
+        let discretization = clock.resolution()?[0];
         // The splits a: the cut (nothing settled) and the clock's points,
         // each with its bound on P(s_P > a).
         let mut splits: Vec<(f64, f64)> = std::iter::once((0.0, 1.0))
@@ -6223,6 +6223,13 @@ pub(crate) struct TruncationError {
     /// `capital_seconds` with it, are empirical estimates in that part and
     /// certify nothing by themselves (final design §10).
     pub empirical_mass: f64,
+    /// How much of `mass` (before its cap at one) is the resolution of the
+    /// evidence behind the answer laws (`ConfirmationLatencyLaw::
+    /// resolution`: the sample sketches' gaps and the rounds not unrolled),
+    /// in (3) and (5): a statistical prediction error of the identified
+    /// command law, not a numerical one (final design §4, §11). The rest of
+    /// what those laws' discretization adds is their thinning.
+    pub statistical_mass: f64,
     pub seconds: f64,
     pub money: f64,
     pub capital_seconds: f64,
@@ -6420,13 +6427,15 @@ impl InventoryReview {
         }
         // The lower end holds for the accepted share the law was read at
         // only: a smaller accepted part may be the fastest answers.
-        // The steps are the published law's: it lies within its
-        // discretization d of the full one at every time, of which only the
-        // thinning's part is zero at a retained point (the sketches' gaps
-        // and the unrolled remainder stay there), so E[s_P; accepted] =
-        // ∫ (accepted − F(t)) dt up to the last step moves by at most d
-        // times that step's time: both ends are widened by it.
-        let widened = clock.discretization()?[0] * post_last;
+        // The steps are the published law's retained points: the mass the
+        // thinning skipped between two of them lies between their times,
+        // which the two ends above already bracket (each step's mass at
+        // the step before, or at the step). What stays at a retained point
+        // is the resolution of the evidence r (`ConfirmationLatencyLaw`):
+        // E[s_P; accepted] = ∫ (accepted − F(t)) dt up to the last step
+        // moves by at most r times that step's time, and both ends are
+        // widened by it.
+        let widened = clock.resolution()?[0] * post_last;
         let post = PostDelay {
             seconds: (if fixed { (early - widened).max(0.0) } else { 0.0 }, late + widened), last: post_last, never,
         };
@@ -6851,6 +6860,7 @@ fn truncated_cycle(
     // The Cancel answer law's discretization (`ConfirmationLatencyLaw`): every
     // read of the flight's answered share errs by at most it.
     let discretization = clock.discretization()?;
+    let resolution = clock.resolution()?;
     let rejected_discretization = clock.post_rejected_discretization()?;
     // The share of Cancels still unanswered at the last published window:
     // their fills after it are left out of the flights.
@@ -7271,6 +7281,11 @@ fn truncated_cycle(
             table_reads + 2.0 * live * terminal
         };
         error.empirical_mass = ((of_reads(&errors, &read_errors, &whole_errors) - of_reads(&proved_nodes, &proved_reads, &proved_whole)) / 2.0).max(0.0);
+        // The resolution's part of (3) and (5): the same terms with the
+        // answer laws' resolution in place of their whole discretization
+        // (the Post's enters twice: the touch before its answer and the
+        // rejections' receipts).
+        error.statistical_mass = (4.0 * resolution[1] * flying + 4.0 * resolution[0]) / 2.0;
         error.money = 2.0 * state_money * error.mass + mark_money;
         error.capital_seconds = margin_total * (error.seconds + 2.0 * v * error.mass) + margin_total * clock.post_delay(v, live)?.0;
         // (7) And no sum exceeds what the quantities themselves allow: the

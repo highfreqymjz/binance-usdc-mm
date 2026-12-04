@@ -657,13 +657,15 @@ fn run() -> Result<()> {
         operations: [scaled(0.98), scaled(1.0), scaled(0.98)],
         answered: [clock.clone(), clock.clone(), clock.clone()],
         direct_answered: [clock.clone(), clock.clone(), clock.clone()],
-        direct_discretization: [step; 3],
+        direct_thinning: [step; 3],
+        direct_resolution: [0.0; 3],
         cancel_gone: Some(clock.clone()),
         request_timeout_seconds: Some(0.3),
         basis: [basis(0), basis(1), basis(2)],
         amend_terminated: Some(scaled(0.0)),
         rejected: [Some(scaled(0.02)), Some(scaled(0.0)), Some(scaled(0.02))],
-        discretization: [step; 4],
+        thinning: [step; 4],
+        resolution: [0.0; 4],
         answered_tail_seconds: [Some(0.315); 3],
     };
     confirmation.validate()?;
