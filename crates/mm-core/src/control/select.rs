@@ -96,29 +96,22 @@ pub(crate) type OpportunityLaw = (f64, Vec<(f64, f64)>);
 /// that follows it).
 const PLAN_REQUESTS: u64 = 2;
 
-/// P(N ≥ m) for N ~ Poisson(mean), summed directly from its upper terms
-/// (never as 1 − Σ below, which cannot fall under binary64 precision):
-/// the first term from its logarithm, then each from the one before until
-/// a term no longer changes the sum. For m ≤ mean the tail is not small
-/// and only the fact that it is not negligible is used, so 1 is returned.
-fn poisson_upper_tail(mean: f64, m: u64, work: &mut dyn SolverWork) -> Result<f64> {
-    if m == 0 || m as f64 <= mean {
-        return Ok(1.0);
-    }
-    work.charge(usize::try_from(m).unwrap_or(usize::MAX))?;
-    let mut log_term = -mean;
-    for i in 1..=m {
-        log_term += (mean / i as f64).ln();
-    }
-    let (mut term, mut sum, mut i) = (log_term.exp(), 0.0_f64, m);
-    while term > f64::EPSILON * sum || sum == 0.0 {
-        if term == 0.0 { break; }
-        sum += term;
-        i += 1;
-        term *= mean / i as f64;
+/// For every r <= m, the r-th falling factorial of a Poisson count N
+/// has mean λ^r. Markov's inequality bounds P(N >= m) by the product
+/// λ/m * ... * λ/(m-r+1). Stop once the upper bound suffices to omit
+/// this count from the ODE. Round each operation outwards, including
+/// the conversion of a possibly large integer denominator.
+fn poisson_tail_bound(mean_upper: f64, mut m: u64, work: &mut dyn SolverWork) -> Result<f64> {
+    let mut upper = 1.0;
+    while m > 0 && upper > f64::EPSILON / PLAN_REQUESTS as f64 {
+        let denominator = (m as f64).next_down();
+        if denominator <= mean_upper { break; }
         work.charge(1)?;
+        let factor = (mean_upper / denominator).next_up();
+        upper = (upper * factor).next_up().min(upper);
+        m -= 1;
     }
-    Ok(sum.min(1.0))
+    Ok(upper)
 }
 
 /// The continuation value of a request window's quota (final design §4,
@@ -134,15 +127,15 @@ fn poisson_upper_tail(mean: f64, m: u64, work: &mut dyn SolverWork) -> Result<f6
 /// The n-th remaining request is used only if at least n opportunities
 /// arrive before the reset, so W(n) − W(n − 1) ≤ A⁺_max P(N ≥ n), N ~
 /// Poisson(λτ): a cost whose k A⁺_max P(N ≥ n − k + 1) is below the
-/// binary64 precision of A⁺_max is zero to that precision. The equation
+/// binary64 precision of A⁺_max is enclosed by that positive bound. The equation
 /// for W(j) involves W(1..j) only, so it is integrated for the counts up
-/// to the first that every plan's cost reads as zero from, and no further:
+/// to the first that bounds every plan's cost below that precision:
 /// the same values. Integration is RK4 with step doubling: the step is
 /// halved until the two results agree to the square root of binary64
 /// precision of A⁺_max, and their difference is the error.
 pub(crate) struct QuotaTable {
     top: f64,
-    mean: f64,
+    mean_upper: f64,
     /// W(1..), and the accumulated numeric error.
     values: Vec<f64>,
     error: f64,
@@ -157,15 +150,15 @@ impl QuotaTable {
         {
             return Err("Unknown: invalid opportunity law".into());
         }
-        let mean = lambda * tau;
-        let mut table = Self { top, mean, values: Vec::new(), error: 0.0 };
-        if top <= 0.0 || mean <= 0.0 || most == 0 {
+        let mean_upper = if *lambda == 0.0 || tau == 0.0 { 0.0 } else { (lambda * tau).next_up() };
+        let mut table = Self { top, mean_upper, values: Vec::new(), error: 0.0 };
+        if top <= 0.0 || mean_upper == 0.0 || most == 0 {
             return Ok(table);
         }
         // The counts read: n ≤ `most`, and below the first m whose tail
         // makes every plan's cost negligible (n − k + 1 < m, k ≤ PLAN_REQUESTS).
         let negligible = |m: u64, work: &mut dyn SolverWork| -> Result<bool> {
-            Ok(PLAN_REQUESTS as f64 * top * poisson_upper_tail(mean, m, work)? <= f64::EPSILON * top)
+            Ok(poisson_tail_bound(mean_upper, m, work)? <= f64::EPSILON / PLAN_REQUESTS as f64)
         };
         let (mut low, mut high) = (1_u64, most.saturating_add(1));
         if negligible(high, work)? {
@@ -244,10 +237,13 @@ impl QuotaTable {
         if k > n || k > PLAN_REQUESTS {
             return Err("a command spends more of a window than it has left".into());
         }
-        if self.top <= 0.0 || self.mean <= 0.0
-            || k as f64 * self.top * poisson_upper_tail(self.mean, n - k + 1, work)? <= f64::EPSILON * self.top
-        {
+        if self.top <= 0.0 || self.mean_upper == 0.0 {
             return Ok([0.0, 0.0]);
+        }
+        let tail = poisson_tail_bound(self.mean_upper, n - k + 1, work)?;
+        if tail <= f64::EPSILON / PLAN_REQUESTS as f64 {
+            // k is one or two, so scaling this probability by k is exact.
+            return Ok([0.0, (self.top * (k as f64 * tail)).next_up()]);
         }
         let at = |count: u64| -> Result<f64> {
             if count == 0 { return Ok(0.0); }
@@ -1925,7 +1921,7 @@ struct LiveScan<'a> {
     continuation: std::sync::Arc<kernel::QueueContinuationLaw>,
     /// The point quantity law of each aggregate-trade channel.
     pmfs: Vec<kernel::ServicePmf>,
-    values: super::inventory::PointValueStrip,
+    values: super::inventory::PointValueStrip<'a>,
     /// The point command laws, and the node of every command sent at this
     /// cut at every row (`kernel::InventoryReview::command_nodes`). New
     /// Posts construct their support without a point command node.
@@ -5930,6 +5926,36 @@ mod tests {
                 assert!(upper - lower <= 1e-4 * a[1]);
             }
         }
+    }
+
+    #[test]
+    fn small_quota_tails_enclose_the_positive_marginal() {
+        // With identical unit rewards, the j-th request is used exactly
+        // when at least j opportunities arrive. Sum those Poisson tails.
+        let mut work = usize::MAX;
+        let table = QuotaTable::solve(&(1.0, vec![(1.0, 1.0)]), 100, 1.0, &mut work).unwrap();
+        let tail = |j| {
+            let mut mass = (-1.0_f64).exp();
+            let mut total = 0.0;
+            for i in 1..=100 {
+                mass /= i as f64;
+                if i >= j { total += mass; }
+            }
+            total
+        };
+        for (n, k) in [(20, 1), (21, 2), (60, 1), (100, 2)] {
+            let exact: f64 = (n-k+1..=n).map(tail).sum();
+            let [lo, hi] = table.cost(n, k, &mut work).unwrap();
+            assert!(0.0 < exact && lo <= exact && exact <= hi && hi <= f64::EPSILON);
+        }
+        // Both the mean and the final monetary bound can underflow in
+        // binary64 even though the exact marginal is strictly positive.
+        let tiny = f64::from_bits(1);
+        let law = (tiny, vec![(1.0, tiny)]);
+        let table = QuotaTable::solve(&law, 2, 0.5, &mut work).unwrap();
+        assert_eq!(table.cost(2, 1, &mut work).unwrap(), [0.0, tiny]);
+        let reset = QuotaTable::solve(&law, 2, 0.0, &mut work).unwrap();
+        assert_eq!(reset.cost(2, 1, &mut work).unwrap(), [0.0, 0.0]);
     }
 
     /// A failure keeps the cause stated where it arose (R3 §11): a charge

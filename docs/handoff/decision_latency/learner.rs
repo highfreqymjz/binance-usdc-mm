@@ -2,7 +2,6 @@
 //! verbatim from the Trader sources.
 
 pub use serde::{Deserialize, Serialize};
-pub use std::collections::BTreeMap;
 pub use mm_core::{
     Result,
     control::{interval::Interval, model::{Model, Watermark}},
@@ -11,7 +10,7 @@ pub use mm_core::{
 };
 // The Learner's own reporting methods have no caller here.
 #[allow(dead_code)]
-#[path = "../../../exchange-connectors/src/model_lifecycle/learner/exit_value.rs"]
+#[path = "../../../crates/exchange-connectors/src/model_lifecycle/learner/exit_value.rs"]
 mod exit_value;
 
 /// The exit rows with the public disposal depth law learned from
