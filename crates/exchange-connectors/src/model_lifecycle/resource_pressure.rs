@@ -50,6 +50,10 @@ static OBSERVATION_EXPIRES_MS: AtomicU64 = AtomicU64::new(0);
 static MEMORY_PRESSURED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
+/// The tightest cgroup CPU quota over this process's hierarchy (`cpu.max`),
+/// in millionths of a core, plus one; 0 where no level sets one.
+#[cfg(target_os = "linux")]
+static CPU_QUOTA_PPM: AtomicU64 = AtomicU64::new(0);
 /// Share of the last observation interval in which some task, and every
 /// task, waited for I/O (`/proc/pressure/io` totals), in millionths, plus
 /// one; 0 while not measured.
@@ -236,6 +240,8 @@ pub(super) struct Cpu {
     pub process_ppm: u64,
     /// `utime + stime` of the learning thread's `/proc/self/task/<tid>/stat`.
     pub learning_ppm: u64,
+    /// The cgroup CPU quota (`cpu.max`, the tightest level), when one is set.
+    pub quota_ppm: Option<u64>,
 }
 
 /// `None` off Linux, before two samples, or while the observation is stale.
@@ -248,6 +254,7 @@ pub(super) fn cpu() -> Option<Cpu> {
             steal_ppm: STEAL_PPM.load(SeqCst),
             process_ppm: PROCESS_PPM.load(SeqCst),
             learning_ppm: LEARNING_PPM.load(SeqCst),
+            quota_ppm: CPU_QUOTA_PPM.load(SeqCst).checked_sub(1),
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -356,23 +363,7 @@ pub(crate) fn take_rss_window_peak() -> Option<u64> {
     }
 }
 
-/// CPU time the calling thread has consumed.
-pub(crate) fn thread_cpu_ns() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        // SAFETY: `time` is a valid out-pointer for the duration of the call.
-        let time = unsafe {
-            let mut time: libc::timespec = std::mem::zeroed();
-            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
-        }?;
-        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
-            .checked_add(u64::try_from(time.tv_nsec).ok()?)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
-}
+pub(crate) use mm_core::control::inventory::thread_cpu_ns;
 
 /// What the observer keeps between samples.
 #[cfg(target_os = "linux")]
@@ -575,7 +566,8 @@ fn observe_resources(counters: &mut Counters) {
     let (some, full) = io_shares.map_or((0, 0), |(some, full)| (some + 1, full + 1));
     IO_SOME_PPM.store(some, SeqCst);
     IO_FULL_PPM.store(full, SeqCst);
-    let (pressured, cpu_throttled, cgroup) = cgroup_pressure(counters, memory.and_then(|(_, full)| full));
+    let Cgroup { pressured, cpu_throttled, headroom: cgroup, cpu_quota_ppm } =
+        cgroup_pressure(counters, memory.and_then(|(_, full)| full));
     if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
         .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
         // SAFETY: `sysconf` reads a constant of the running kernel.
@@ -607,6 +599,7 @@ fn observe_resources(counters: &mut Counters) {
     HEADROOM.store(if pressured { 0 } else { headroom.unwrap_or(0) }, SeqCst);
     MEMORY_PRESSURED.store(pressured, SeqCst);
     CPU_THROTTLED.store(cpu_throttled, SeqCst);
+    CPU_QUOTA_PPM.store(cpu_quota_ppm.map_or(0, |quota| quota.saturating_add(1)), SeqCst);
     RESERVATION_LIMIT.store(limit, SeqCst);
     OBSERVATION_EXPIRES_MS.store(
         observed_ms.saturating_add(u64::try_from((OBSERVATION_INTERVAL * MAXIMUM_MISSED_OBSERVATIONS).as_millis()).unwrap_or(u64::MAX)),
@@ -616,14 +609,28 @@ fn observe_resources(counters: &mut Counters) {
     *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cumulative);
 }
 
-/// `(memory stalled, CPU throttled, memory headroom)` over the host and the
-/// cgroup hierarchy of this process. Memory stalled: every task waited for
-/// memory at some time since the last observation (a `full` stall total
-/// grew), or an enforced boundary is reached. `host_full_us` is the host's
-/// `full` memory stall total read for this observation.
+/// What one observation reads of the cgroup hierarchy (`cgroup_pressure`).
 #[cfg(target_os = "linux")]
-fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> (bool, bool, Option<u64>) {
+struct Cgroup {
+    /// Every task waited for memory at some time since the last observation
+    /// (a `full` stall total grew), or an enforced boundary is reached.
+    pressured: bool,
+    /// `nr_throttled` of some level's `cpu.stat` grew.
+    cpu_throttled: bool,
+    /// The least memory left below any level's `memory.high`/`memory.max`.
+    headroom: Option<u64>,
+    /// The tightest level's CPU quota, `cpu.max` quota over period, in
+    /// millionths of a core.
+    cpu_quota_ppm: Option<u64>,
+}
+
+/// The cgroup hierarchy of this process, and the host's memory stalls:
+/// `host_full_us` is the host's `full` memory stall total read for this
+/// observation.
+#[cfg(target_os = "linux")]
+fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> Cgroup {
     let mut headroom: Option<u64> = None;
+    let mut cpu_quota_ppm: Option<u64> = None;
     let grew = |stalls: &mut BTreeMap<PathBuf, u64>, path: PathBuf, full: Option<u64>| -> bool {
         let Some(full) = full else {
             stalls.remove(&path);
@@ -649,6 +656,15 @@ fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> (bool,
         let path = directory.join("memory.pressure");
         let full = pressure_totals(&path).and_then(|(_, full)| full);
         pressured |= grew(&mut counters.stalls, path, full);
+        // `cpu.max`: "<quota> <period>" in microseconds, or "max <period>".
+        if let Some(quota) = std::fs::read_to_string(directory.join("cpu.max")).ok().and_then(|text| {
+            let mut fields = text.split_whitespace();
+            let quota = fields.next()?.parse::<u64>().ok()?;
+            let period = fields.next()?.parse::<u64>().ok().filter(|&period| period != 0)?;
+            u64::try_from(u128::from(quota) * 1_000_000 / u128::from(period)).ok()
+        }) {
+            cpu_quota_ppm = Some(cpu_quota_ppm.map_or(quota, |tightest| tightest.min(quota)));
+        }
         let path = directory.join("cpu.stat");
         if let Some(throttled) = std::fs::read_to_string(&path).ok().and_then(|text| {
             text.lines().find_map(|line| {
@@ -668,7 +684,7 @@ fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> (bool,
     let current = |path: &PathBuf| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent));
     counters.throttled.retain(|path, _| current(path));
     counters.stalls.retain(|path, _| current(path) || path == Path::new("/proc/pressure/memory"));
-    (pressured, throttled_now, headroom)
+    Cgroup { pressured, cpu_throttled: throttled_now, headroom, cpu_quota_ppm }
 }
 
 /// Honor ancestor limits as well as the process's leaf. Mount roots can differ
