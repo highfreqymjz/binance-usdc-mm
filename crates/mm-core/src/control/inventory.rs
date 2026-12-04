@@ -1939,7 +1939,7 @@ impl InventoryPolicy {
             // are dominated one by one, which is what the bound on their
             // sum needs (`transient`).
             let longest = (0..count).filter_map(|at| self.states[at].reference_action.as_ref().map(|quote| {
-                laws[at].seconds + quote.cycle.as_deref().map_or(0.0, |cycle| cycle.post.seconds.1)
+                laws[at].seconds + quote.cycle.as_deref().map_or(0.0, |cycle| 0.5 * (cycle.post.seconds.1 - cycle.post.seconds.0))
             })).fold(0.0_f64, f64::max);
             // The transients as computed on the whole cycles (`responses`).
             let (terminal_band, funding_band) = if whole && quoting.iter().any(|&quotes| quotes) {
@@ -2234,7 +2234,17 @@ impl InventoryPolicy {
                     reward += holding[target?] * seconds;
                 }
             }
-            let review = ReviewLaw { reward, seconds: law.seconds, successors };
+            // The Post's answer delay s_P (`kernel::PostDelay`): the cycle of
+            // `rows` runs from the order's entry, the real one from the Post,
+            // s_P earlier, with the state's inventory and the quote's margin
+            // held meanwhile. Its time and holding are those the calendar
+            // books on the same cycle (`calendar::evaluate_cycle`, its
+            // `POST_DELAY` source the half width of E[s_P]'s bounds), so the
+            // line g t + b solves the calendar's own cycles: a gain that
+            // leaves s_P out drifts d = V − g t − b at a steady slope.
+            let post = 0.5 * (cycle.post.seconds.0 + cycle.post.seconds.1);
+            reward += (holding[at] - capital_weight * cycle.rejection.margin) * post;
+            let review = ReviewLaw { reward, seconds: law.seconds + post, successors };
             review.validate(count).ok().map(|()| (review, law.requests))
         };
         // The law of a cycle at `at` that is worst under `solution`'s values
