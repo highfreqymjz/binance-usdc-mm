@@ -867,6 +867,30 @@ pub(crate) struct PointValueStrip {
 }
 
 impl PointValueStrip {
+    /// Over one affine calendar segment, enclose the oscillation of each
+    /// adjacent inventory difference, including both sides of a settlement
+    /// and the pair's certified read error at both times.
+    pub(crate) fn marginal_clock_bound(&self) -> Option<((u64, u64), f64)> {
+        if self.proved_steps.is_none() || self.nodes.len() > 2 { return None }
+        let epoch = (self.nodes.first()?.to_bits(), self.nodes.last()?.to_bits());
+        let mut bound = 0.0_f64;
+        for (i, &error) in self.proved_steps.as_ref()?.iter().enumerate() {
+            let low = self.first_lots.checked_add(i64::try_from(i).ok()?)?;
+            let mut ends = [f64::INFINITY, f64::NEG_INFINITY];
+            for node in 0..self.nodes.len() {
+                for left in [false, true] {
+                    let x = self.node_value(node, low + 1, left).ok()? - self.node_value(node, low, left).ok()?;
+                    ends = [ends[0].min(x), ends[1].max(x)];
+                }
+            }
+            let round = 16.0 * f64::EPSILON * ends[0].abs().max(ends[1].abs());
+            let width = ((ends[1] - ends[0]).next_up() + (2.0 * error + round).next_up()).next_up();
+            if !width.is_finite() { return None }
+            bound = bound.max(width);
+        }
+        Some((epoch, bound))
+    }
+
     /// D: the bound on the error of a difference V(n + 1, t) − V(n, t) for
     /// any adjacent pair of the inventories `lots` (clipped to the strip),
     /// read at the mean of a random time in the window (#407 K6/K7). The

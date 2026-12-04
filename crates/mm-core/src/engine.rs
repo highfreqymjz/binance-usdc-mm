@@ -1229,6 +1229,8 @@ pub struct State {
     economic_observation_cache: OnceLock<(usize, std::result::Result<String, String>)>,
     #[serde(skip)]
     working_transition_cut_cache: OnceLock<Result<String>>,
+    #[serde(skip)]
+    surface_history: Arc<std::sync::Mutex<crate::control::select::SurfaceHistory>>,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
@@ -1843,6 +1845,7 @@ impl State {
             market_inputs: None,
             control: None,
             model_cuts_verified: false,
+            surface_history: Default::default(),
             control_cuts_verified: false,
             market_cut_receipt: None,
             previous_market_cut_receipt: None,
@@ -4568,7 +4571,7 @@ impl State {
                     }
                     Ok(())
                 },
-                None,
+                None, Some(&self.surface_history),
             )?;
             (decision, working_cut)
         };
@@ -4645,7 +4648,7 @@ impl State {
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let decision = crate::control::select::optimize_live_quotes(
             &inputs, model, control, record.decision.review_ns, std::time::Instant::now(), check_solver_resources,
-            |_, _| Err("a revaluation sends nothing".into()), Some(kind),
+            |_, _| Err("a revaluation sends nothing".into()), Some(kind), None,
         )?;
         if let crate::control::select::Choice::Unknown(reason) = &decision.choice {
             return Err(reason.clone());

@@ -244,7 +244,7 @@ impl QuotaTable {
 
 /// One unresolved Post, Cancel or Amend at the cut (final design §6: the
 /// old order can still fill until the command takes effect).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct PendingCommand {
     pub order_id: u64,
     pub operation: CommandOperation,
@@ -922,6 +922,35 @@ struct PostSide {
     /// Covered ticks left unvisited when the scan ran out of resources.
     uncovered: u32,
     budget_ended: bool,
+    bounded: u32,
+    capped: u32,
+}
+
+fn tick_count(range: &std::ops::RangeInclusive<i64>) -> u32 {
+    u32::try_from((i128::from(*range.end()) - i128::from(*range.start()) + 1).max(0)).unwrap_or(u32::MAX)
+}
+
+/// Pull the working/previously leading ticks forward, then cover each remaining tick once.
+fn price_order(range: std::ops::RangeInclusive<i64>, descending: bool, hints: [Option<i64>; 2]) -> impl Iterator<Item = i64> {
+    let first = hints[0].filter(|p| range.contains(p));
+    let second = hints[1].filter(|p| Some(*p) != first && range.contains(p));
+    let mut rest = range;
+    first.into_iter().chain(second).chain(std::iter::from_fn(move || loop {
+        let p = if descending { rest.next_back()? } else { rest.next()? };
+        if Some(p) != first && Some(p) != second { return Some(p) }
+    }))
+}
+
+/// The venue minimum is nonincreasing in price. Count the prefix without
+/// an admissible quantity without evaluating or visiting its price rows.
+fn below_minimum(inputs: &ControlInputs<'_>, range: &std::ops::RangeInclusive<i64>, cap: i64) -> Result<u32> {
+    let (mut low, mut end) = (i128::from(*range.start()), i128::from(*range.end()) + 1);
+    while low < end {
+        let middle = low + (end - low) / 2;
+        let atoms = (middle as i64).checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
+        if inputs.contract.minimum_post_lots(atoms)? > cap { low = middle + 1 } else { end = middle }
+    }
+    Ok(u32::try_from(low - i128::from(*range.start())).unwrap_or(u32::MAX))
 }
 
 /// Visit the executable Post prices of one side with depth coverage, one
@@ -934,10 +963,11 @@ struct PostSide {
 /// walk; the side is then not complete.
 fn visit_post_rows(
     inputs: &ControlInputs<'_>, model: &Model, side: i8, nearest_first: bool, retain_partial: bool,
+    live: Option<(i64, i64, Option<i64>)>,
     work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(PostRow, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<PostSide> {
-    let mut result = PostSide { complete: true, without_quantity: 0, uncovered: 0, budget_ended: false };
+    let mut result = PostSide { complete: true, without_quantity: 0, uncovered: 0, budget_ended: false, bounded: 0, capped: 0 };
     let Some(max_lots) = post_side_max_lots(inputs, model, side) else { return Ok(result) };
     let passive = passive_price_ticks(inputs, side);
     if passive.is_empty() {
@@ -962,22 +992,38 @@ fn visit_post_rows(
     }
     // A bid is nearest the opposite side at its highest tick.
     let descending = nearest_first && side > 0;
-    let (mut low, mut high) = (*covered.start(), *covered.end());
-    while low <= high {
-        let price = if descending { high } else { low };
-        if descending { high -= 1 } else { low += 1 }
+    let mut range = covered;
+    let mut hint = None;
+    if let Some((reach, room, preferred)) = live {
+        hint = preferred;
+        let (lo, hi) = (*range.start(), *range.end());
+        let tail = if side > 0 { lo..=hi.min(reach.saturating_sub(1)) } else { lo.max(reach.saturating_add(1))..=hi };
+        if !tail.is_empty() {
+            let minimum_above_cap = below_minimum(inputs, &tail, max_lots)?;
+            result.without_quantity = below_minimum(inputs, &tail, max_lots.min(room))?;
+            result.bounded = tick_count(&tail).saturating_sub(result.without_quantity);
+            let capacity = if side > 0 { inputs.bid_lots } else { inputs.ask_lots };
+            if capacity.is_some_and(|c| c.min(inputs.contract.limits.max_quantity / inputs.lot_atoms) > max_lots.min(room)) {
+                result.capped = tick_count(&tail).saturating_sub(minimum_above_cap);
+            }
+        }
+        range = if side > 0 { lo.max(reach)..=hi } else { lo..=hi.min(reach) };
+    }
+    let mut remaining = i128::from(*range.end()) - i128::from(*range.start()) + 1;
+    for price in price_order(range, descending, [hint, None]) {
         if let Err(reason) = work.charge(1) {
             if !retain_partial || !solver_resource_exhausted(&reason) {
                 return Err(reason);
             }
             result.complete = false;
             result.budget_ended = true;
-            result.uncovered = u32::try_from((i128::from(high) - i128::from(low) + 2).max(0)).unwrap_or(u32::MAX);
+            result.uncovered = u32::try_from(remaining).unwrap_or(u32::MAX);
             break;
         }
+        remaining -= 1;
         let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else { break };
         if max_lots < minimum {
-            result.without_quantity += 1;
+            result.without_quantity = result.without_quantity.saturating_add(1);
             continue;
         }
         let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
@@ -995,7 +1041,7 @@ fn visit_post_rows(
             && inputs.lot_atoms == inputs.contract.limits.units.lot;
         if !visit(row, work)? {
             result.complete = false;
-            result.uncovered = u32::try_from((i128::from(high) - i128::from(low) + 1).max(0)).unwrap_or(u32::MAX);
+            result.uncovered = u32::try_from(remaining).unwrap_or(u32::MAX);
             break;
         }
     }
@@ -1048,7 +1094,7 @@ fn visit_posts(
     for side in [1_i8, -1] {
         let index = usize::from(side > 0);
         if occupied[index] { continue; }
-        complete[index] = visit_post_rows(inputs, model, side, false, false, work, &mut |row, work| {
+        complete[index] = visit_post_rows(inputs, model, side, false, false, None, work, &mut |row, work| {
             for lots in row.minimum..=row.max_lots {
                 row.visit_lots(inputs, lots, work, &mut visit)?;
             }
@@ -1226,6 +1272,7 @@ pub(crate) fn optimize_live_quotes(
     check_solver_resources: fn(usize) -> Result<()>,
     quote_legal: impl Fn(&Plan, u64) -> Result<()>,
     revalue: Option<&CandidateKind>,
+    history: Option<&std::sync::Mutex<SurfaceHistory>>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns.checked_sub(inputs.now_ns).filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")?;
@@ -1292,7 +1339,7 @@ pub(crate) fn optimize_live_quotes(
         if let super::snapshot::ContinuationApproximation::LocalReview { queue_law, opportunities, .. } = &control.continuation.approximation {
             return score_live_candidates(
                 inputs, model, control, queue_law.as_deref(), opportunities, review_ns, horizon, &working, &mut decision, &mut work,
-                &check_reachable, &quote_legal, revalue,
+                &check_reachable, &quote_legal, revalue, history,
             );
         }
         // Only a published SMDP policy values actions (#485). An exact settled
@@ -3757,8 +3804,14 @@ impl RowForecast {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub depth_incomplete: bool,
     pub prices_valued: u32,
     pub prices_bounded: u32,
+    #[serde(default, skip_serializing_if = "zero_u64")]
+    pub quantities_pruned: u64,
+    #[serde(default, skip_serializing_if = "zero_u64")]
+    pub pair_quantities_pruned: u64,
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
     /// Candidate quantities left out because their reads cross closed
@@ -3797,6 +3850,8 @@ pub struct PostSideCoverage {
     pub valued: u32,
     /// Excluded by the proven upper bound (out of every row's reach).
     pub out_of_reach: u32,
+    #[serde(default, skip_serializing_if = "zero_u32")]
+    pub dominated: u32,
     /// No legal quantity: the side's capacity or inventory room is below
     /// the venue minimum at the price.
     pub no_legal_quantity: u32,
@@ -3940,6 +3995,8 @@ fn reach_ends(plan: &[Baseline], keep: &[Baseline], least_quota: f64) -> [f64; 2
 /// numerical and ranking errors of each (R3 §8); the first predictions at
 /// each end; and the follower it was valued with.
 struct RowResult {
+    peak: f64,
+    interval: [f64; 2],
     command: RowCommand,
     target: SideLaw,
     lowest: i64,
@@ -3978,6 +4035,36 @@ fn envelope(mut moments: impl Iterator<Item = FillMoments>) -> Result<FillMoment
 /// support (`ControlInputs::quota`): (the plan's requests, its first
 /// command beyond the plan without it), [lower, upper] each.
 type PlanQuota = Result<Vec<[[f64; 2]; 2]>>;
+
+fn zero_u64(value: &u64) -> bool { *value == 0 }
+fn zero_u32(value: &u32) -> bool { *value == 0 }
+
+/// One branch contains all quantities of one command at one price.
+/// A following Post changes both the value and the incremental-send gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SurfaceBranch {
+    side: i8,
+    price: i64,
+    amend: Option<u64>,
+    follower: Option<(i64, i64, QueueRef)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowCertificate {
+    domain: (i64, i64, QueueRef),
+    interval: [f64; 2],
+    quota: [f64; 2],
+    now_ns: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SurfaceHistory {
+    dependencies: String,
+    continuation: std::sync::Weak<kernel::QueueContinuationLaw>,
+    rows: std::collections::HashMap<SurfaceBranch, RowCertificate>,
+    // Old scores only order work. They have no authority at a new cut.
+    preferred: [[Option<i64>; 2]; 3],
+}
 
 /// The running state of one live search.
 struct Search<'s, 'a> {
@@ -4194,6 +4281,8 @@ impl Search<'_, '_> {
                 // boundary has no finite-horizon constant: left out alone.
                 let others = action.other.generations().map(|generation| generation.lots).max().unwrap_or(0)
                     + match action.target { SideLaw::Amend { old, .. } => old.lots, _ => 0 };
+                let mut peak = f64::NEG_INFINITY;
+                let mut interval = [f64::INFINITY, f64::NEG_INFINITY];
                 for offset in 0..count {
                     let reach = (*action.lots.start() + offset as i64 + others).saturating_add(self.obligated);
                     if self.scan.values.crosses_class(self.inventories.start().saturating_sub(reach)..=self.inventories.end().saturating_add(reach)) {
@@ -4202,9 +4291,19 @@ impl Search<'_, '_> {
                             "across closed classes far from every boundary: no finite-horizon constant".into()));
                         low[offset] = f64::NEG_INFINITY;
                         increment[offset] = f64::NEG_INFINITY;
+                        interval = [f64::NEG_INFINITY, f64::INFINITY];
                         continue;
                     }
                     let advantage = least_all[offset];
+                    peak = peak.max(advantage);
+                    if self.scan.certified {
+                        if advantage.is_finite() && high[offset].is_finite() && budget[offset].is_finite() {
+                            interval[0] = interval[0].min((advantage - budget[offset]).next_down());
+                            interval[1] = interval[1].max((high[offset] + budget[offset]).next_up());
+                        } else {
+                            interval = [f64::NEG_INFINITY, f64::INFINITY];
+                        }
+                    }
                     if exceeds_error(advantage, budget[offset]) && exceeds_error(increment[offset], increment_budget[offset]) {
                         self.ranked.push((advantage.to_bits(), std::cmp::Reverse(self.results.len()), std::cmp::Reverse(offset)));
                     } else if high[offset] + budget[offset] > 0.0 {
@@ -4222,6 +4321,7 @@ impl Search<'_, '_> {
                     }
                 }
                 self.results.push(RowResult {
+                    peak, interval,
                     command, target: action.target, lowest: *action.lots.start(), low, least: least_all, high, increment, error: budget,
                     joint_open: valued.iter().any(|valued| valued.values != valued.upper),
                     forecasts: valued.into_iter().map(|valued| valued.forecast).collect(),
@@ -4405,6 +4505,7 @@ fn score_live_candidates(
     check_reachable: &dyn Fn(&DesiredState) -> Result<()>,
     quote_legal: &dyn Fn(&Plan, u64) -> Result<()>,
     revalue: Option<&CandidateKind>,
+    history: Option<&std::sync::Mutex<SurfaceHistory>>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let continuation = control.active_continuation();
@@ -4896,239 +4997,8 @@ fn score_live_candidates(
     };
     let capacity = |side: i8| if side > 0 { inputs.bid_lots } else { inputs.ask_lots };
     let post_legal = |row: &PostRow, lots: i64| row.certified || row.legal(inputs, lots).unwrap_or(false);
-    // Posts on each empty side, the side that reduces inventory first,
-    // from the opposite touch outward. `follower` is the other side's Post
-    // that follows (its law and the plan without a first command). Returns
-    // the side's best single Post.
-    let first_side: i8 = if lots > 0 { -1 } else { 1 };
-    let scan_posts = |side: i8, follower: Option<(Leg, SideLaw)>, search: &mut Search<'_, '_>,
-                          decision: &mut Decision, work: &mut dyn SolverWork| -> Result<Option<(f64, Leg)>> {
-        let mut best: Option<(f64, Leg)> = None;
-        let room = room(side).min(own_lots);
-        let variable_slot = slot();
-        let post = usize::from(side > 0);
-        let visited = visit_post_rows(inputs, model, side, true, true, work, &mut |row, work| {
-            let maximum = row.max_lots.min(room);
-            if follower.is_none() {
-                search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(1);
-                if capacity(side).is_some_and(|capacity| capacity.min(inputs.contract.limits.max_quantity / inputs.lot_atoms) > maximum) {
-                    search.coverage.prices_support_capped += 1;
-                }
-                if maximum < row.minimum {
-                    search.coverage.prices_without_quantity += 1;
-                    search.coverage.posts[post].no_legal_quantity += 1;
-                    return Ok(true);
-                }
-                // Out of reach it fills nothing and its remainder is
-                // cancelled at the next decision (−ν_r ≤ 0) while it spends
-                // a request and margin over the step: Q ≤ Q(Keep/Wait).
-                if !reaches(side, row.price) {
-                    search.coverage.prices_bounded += 1;
-                    search.coverage.posts[post].out_of_reach += 1;
-                    return Ok(true);
-                }
-            } else if maximum < row.minimum || !reaches(side, row.price) {
-                // Such a first command adds nothing to the plan without it.
-                return Ok(true);
-            }
-            if !search.open {
-                search.coverage.prices_uncovered += u32::from(follower.is_none());
-                search.coverage.posts[post].uncovered += u32::from(follower.is_none());
-                return Ok(false);
-            }
-            let price = row.price;
-            let queue = match entry_queue(side, price) {
-                Ok(queue) => queue,
-                Err(reason) => {
-                    search.coverage.prices_unknown += u32::from(follower.is_none());
-                    decision.omissions.push((format!("post-{side}-{price}"), reason));
-                    return Ok(true);
-                }
-            };
-            let target = Generation {
-                slot: variable_slot, order: ScanOrder { side, price, queue, age: 0.0 }, lots: maximum, life: Life::Posted,
-            };
-            let valued_before = search.results.len();
-            let (valued, uncovered) = (search.coverage.prices_valued, search.coverage.prices_uncovered);
-            search.value(ScanAction {
-                target: SideLaw::One(target), lots: row.minimum..=maximum,
-                other: follower.map_or(side_of(-side), |(_, law)| law),
-                requests: if follower.is_some() { 2.0 } else { 1.0 }, transient: true, embedded: true,
-            }, RowCommand::Post { row }, follower.map(|(leg, _)| leg),
-                if follower.is_some() { &pair_quota } else { &post_quota },
-                &|| format!("post-{side}-{price}"), decision, work)?;
-            if follower.is_none() {
-                search.coverage.posts[post].valued += search.coverage.prices_valued - valued;
-                search.coverage.posts[post].uncovered += search.coverage.prices_uncovered - uncovered;
-            }
-            if let (None, Some(result)) = (follower, search.results.get(valued_before)) {
-                for (offset, &value) in result.low.iter().enumerate() {
-                    let lots = row.minimum + offset as i64;
-                    if best.is_none_or(|(known, _)| value > known) && post_legal(&row, lots) {
-                        best = Some((value, Leg { side, price, lots, queue }));
-                    }
-                }
-            }
-            Ok(search.open)
-        })?;
-        if visited.budget_ended {
-            search.open = false;
-            search.coverage.budget_ended = true;
-            decision.omissions.push((format!("post-{side}"), "the decision budget ended during price enumeration".into()));
-        }
-        if follower.is_none() {
-            // Covered prices whose venue minimum exceeds the side's capacity.
-            search.coverage.prices_without_quantity += visited.without_quantity;
-            search.coverage.posts[post].prices += visited.without_quantity;
-            search.coverage.posts[post].no_legal_quantity += visited.without_quantity;
-            search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(visited.uncovered);
-            search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(visited.uncovered);
-            search.coverage.posts[post].uncovered = search.coverage.posts[post].uncovered.saturating_add(visited.uncovered);
-        }
-        Ok(best)
-    };
-    let mut best_single: [Option<(f64, Leg)>; 2] = [None, None];
-    for side in [first_side, -first_side] {
-        if matches!(side_of(side), SideLaw::Empty) && !protected_sides.contains(&side) {
-            best_single[usize::from(side > 0)] = scan_posts(side, None, &mut search, decision, work)?;
-        }
-    }
-    // Amendments of each free resting order. The new generation joins the
-    // back of its level (the venue requeues every Modify). Out of reach it
-    // fills nothing and its remainder is cancelled at the next decision
-    // (−ν_r ≤ 0), so its value is at most that of the in-flight old
-    // generation alone, with the same request. A nonpositive bound excludes
-    // it even if every higher-ranked candidate fails the final legality check.
-    for (order, scan_order) in &free {
-        let passive = passive_price_ticks(inputs, order.side);
-        let (true, Some(_), Some(covered), true) = (inputs.amend_allowed, capacity(order.side), covered_price_ticks(inputs, order.side, &passive),
-            inputs.request_headroom > 0 && inputs.admitted(CommandOperation::Amend) != Some(0))
-        else { continue };
-        let old = generation(*scan_order, order.remaining_lots, Life::AmendInFlight);
-        let other = side_of(-order.side);
-        // The bound on the point advantage (the point end of each inventory
-        // of the support, R3 §8), less the least quota of an amendment over
-        // the support.
-        let least_quota = amend_quota.as_ref().ok()
-            .map(|costs| costs.iter().map(|cost| cost[0][0]).fold(f64::INFINITY, f64::min));
-        // [bound, floor]: the greatest and the least advantage of the old
-        // generation in flight alone, at the inventory of the support where
-        // each is smallest. An amendment to a price out of reach is worth at
-        // most that plan under every joint law, so its greatest advantage is
-        // at most `bound` and its least advantage at most `floor`.
-        let alone = scan.value_inventories(&ScanAction {
-            target: SideLaw::One(old), lots: old.lots..=old.lots, other, requests: 1.0, transient: false, embedded: false,
-        }, starting_inventories, work).and_then(|valued| Baseline::of(&valued)).ok()
-            .zip(least_quota).map(|(values, quota)| reach_ends(&values, &keep, quota));
-        let (bound, floor) = (alone.map(|ends| ends[0]), alone.map(|ends| ends[1]));
-        let mut unsigned = 0_u32;
-        let variable_slot = slot();
-        let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
-        let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
-        let maximum_total = own_lots.min(total.saturating_add(room(order.side)));
-        let (mut low, mut high) = (*covered.start(), *covered.end());
-        while low <= high {
-            // From the opposite touch outward.
-            let price = if order.side > 0 { high } else { low };
-            if order.side > 0 { high -= 1 } else { low += 1 }
-            if search.open {
-                if let Err(reason) = work.charge(1) {
-                    if !solver_resource_exhausted(&reason) { return Err(reason); }
-                    search.open = false;
-                    search.coverage.budget_ended = true;
-                    decision.omissions.push((format!("amend-{}", order.order_id), reason));
-                }
-            }
-            if !search.open {
-                let unvisited = u32::try_from((i128::from(high) - i128::from(low) + 2).max(0)).unwrap_or(u32::MAX);
-                search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(unvisited);
-                break;
-            }
-            if !reaches(order.side, price) && bound.is_some_and(|bound| bound <= 0.0) {
-                search.coverage.prices_bounded += 1;
-                continue;
-            }
-            // Not proven without an advantage, but none of its quantities
-            // can be signed: the least advantage of each, over the joint
-            // laws the two sides leave open, is at most `floor`. The row is
-            // left unvalued for want of a point law, and says so.
-            if !reaches(order.side, price) && floor.is_some_and(|floor| floor <= 0.0) {
-                search.coverage.prices_unknown += 1;
-                unsigned += 1;
-                continue;
-            }
-            let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
-            let minimum = inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total);
-            // Counted, never silent: no legal total at this price (the
-            // venue minimum above the room and the largest order), or no
-            // queue coverage to value the new generation from.
-            if maximum_total < minimum {
-                search.coverage.prices_without_quantity += 1;
-                continue;
-            }
-            let queue = match entry_queue(order.side, price) {
-                Ok(queue) => queue,
-                Err(reason) => {
-                    search.coverage.prices_unknown += 1;
-                    decision.omissions.push((format!("amend-{}-{price}", order.order_id), reason));
-                    continue;
-                }
-            };
-            let new = Generation {
-                slot: variable_slot, order: ScanOrder { side: order.side, price, queue, age: 0.0 },
-                lots: maximum_total - order.filled_lots, life: Life::Amended,
-            };
-            let order_id = order.order_id;
-            search.value(ScanAction {
-                target: SideLaw::Amend { new, old }, lots: minimum - order.filled_lots..=maximum_total - order.filled_lots,
-                other, requests: 1.0, transient: true, embedded: false,
-            }, RowCommand::Amend {
-                order_id, price, price_atoms, filled: order.filled_lots,
-                unchanged: (price == order.price_ticks).then_some(total),
-            }, None, &amend_quota, &|| format!("amend-{order_id}-{price}"), decision, work)?;
-        }
-        if unsigned > 0 {
-            decision.omissions.push((format!("amend-{}", order.order_id), format!(
-                "{unsigned} prices out of every row's reach are worth at most the old generation in flight alone, whose least advantage over the two sides' joint laws is not positive ({:.3e}; greatest {:.3e}): no quantity of them can be signed",
-                floor.unwrap_or(f64::NAN), bound.unwrap_or(f64::NAN))));
-        }
-    }
-    // Two-sided plans: both sides empty, nothing in flight, and room for
-    // the second command in every request window (the follower is sent
-    // before a window that admits one Post has reset only if it admits
-    // two). Per first side, the other side's best single Post follows; the
-    // plan without a first command is valued once.
-    if resting.is_empty() && protected_sides.is_empty() && inputs.request_headroom >= 2
-        && inputs.admitted(CommandOperation::Post).is_none_or(|admitted| admitted >= 2)
-    {
-        let singles: [u64; 2] = [-1_i8, 1].map(|side| search.results.iter()
-            .filter(|result| matches!(result.command, RowCommand::Post { row } if row.side == side))
-            .map(|result| result.low.len() as u64).sum());
-        search.coverage.pair_quantities_domain = singles[0].saturating_mul(singles[1]);
-        for side in [first_side, -first_side] {
-            let Some((_, leg)) = best_single[usize::from(-side > 0)] else { continue };
-            if best_single[usize::from(side > 0)].is_none() || !search.open { continue; }
-            let following = SideLaw::Following(generation(
-                ScanOrder { side: leg.side, price: leg.price, queue: leg.queue, age: 0.0 }, leg.lots, Life::Posted));
-            scan_posts(side, Some((leg, following)), &mut search, decision, work)?;
-        }
-    }
-
-    // The winner: the plan with the largest advantage over Keep/Wait beyond
-    // its ordering error whose first command also adds value beyond its own
-    // under its own continuation and is legal to send now. The rows are
-    // read where the scan left them; a command the Core refuses is set
-    // aside and the next best is tried. Without one the baseline stays
-    // (#407 K7): no command is sent for an advantage that is not positive.
-    let Search {
-        results, mut ranked, mut coverage, unresolved, relaxed, step_error, nearest, uncertified_negative, ..
-    } = search;
     let command_id = inputs.next_command_id;
-    let signed = ranked.len();
-    let mut chosen = None;
-    while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
-        let advantage = f64::from_bits(advantage);
-        let result = &results[index];
+    let executable = |result: &RowResult, offset: usize| -> Result<Option<(Candidate, Result<DesiredState>)>> {
         let quantity = result.lowest + offset as i64;
         let candidate = match result.command {
             RowCommand::Cancel { order_id } => {
@@ -5160,10 +5030,7 @@ fn score_live_candidates(
                 })
             }
         };
-        let Some(candidate) = candidate else {
-            // Not a legal quantity of its row under the venue's filters.
-            continue;
-        };
+        let Some(candidate) = candidate else { return Ok(None) };
         let legal = working.propose(inputs, &candidate).and_then(|desired| {
             check_reachable(&desired)?;
             quote_legal(&candidate.plan, review_ns)?;
@@ -5172,6 +5039,391 @@ fn score_live_candidates(
             }
             Ok(desired)
         });
+        Ok(Some((candidate, legal)))
+    };
+    // Posts on each empty side, the side that reduces inventory first,
+    // from the opposite touch outward. `follower` is the other side's Post
+    // that follows (its law and the plan without a first command). Returns
+    // the side's best single Post.
+    let first_side: i8 = if lots > 0 { -1 } else { 1 };
+    // Preview/replay can run beside the live worker. Contention is a cold search.
+    let mut held_history = history.and_then(|slot| slot.try_lock().ok());
+    let preferred = held_history.as_ref().map_or([[None; 2]; 3], |h| h.preferred);
+    let mut previous = std::collections::HashMap::new();
+    // Without an old order, time enters a single Post through its relative
+    // review and the calendar reads. Each lot has at most one immediate
+    // and one remainder read of weight <= 1; Wait has neither. Changing
+    // the time of both reads costs at most 2Q times their oscillation.
+    let calendar = if resting.is_empty() && held_history.is_some() {
+        scan.values.marginal_clock_bound()
+    } else { None };
+    if let Some(h) = held_history.as_mut() {
+        if scan.certified {
+            let order_depths: Vec<_> = resting.iter().map(|o| others_depth_lots(inputs, o.side, o.price_ticks)).collect();
+            let amend_depths: Vec<_> = inputs.pending.iter().filter_map(|c| {
+                let (price, _) = c.amend?;
+                let order = resting.iter().find(|o| o.order_id == c.order_id)?;
+                Some(others_depth_lots(inputs, order.side, price))
+            }).collect();
+            let dependencies = crate::joint::controller::fingerprint(&(
+                (&decision.model_sha256, &decision.basis_sha256, calendar.is_none().then_some(inputs.now_ns),
+                 (review_ns - inputs.now_ns, until.to_bits(), calendar.map(|(epoch, width)| (epoch, width.to_bits()))),
+                 &inputs.touch, &inputs.memory_h, &inputs.features, &inputs.orders, &inputs.pending),
+                (&inventories, lots, &window, order_depths, amend_depths, inputs.money_per_lot_tick,
+                 inputs.tick_atoms, inputs.lot_atoms, inputs.contract),
+            ))?;
+            if h.dependencies == dependencies && h.continuation.ptr_eq(&std::sync::Arc::downgrade(&scan.continuation)) {
+                previous = std::mem::take(&mut h.rows);
+            }
+            h.dependencies = dependencies;
+            h.continuation = std::sync::Arc::downgrade(&scan.continuation);
+        }
+        h.rows.clear();
+    }
+    let next_rows = std::cell::RefCell::new(std::collections::HashMap::new());
+    let leading = std::cell::Cell::new([[None::<(f64, i64)>; 2]; 3]);
+    let floor = std::cell::Cell::new(0.0_f64); // Keep/Wait is always feasible here.
+    let pruned_upper = std::cell::Cell::new(f64::NEG_INFINITY);
+    let pruned_single = std::cell::Cell::new([0_u64; 2]);
+    let quota_range = |quota: &PlanQuota| quota.as_ref().ok().and_then(|costs| {
+        let mut range = [f64::INFINITY, f64::NEG_INFINITY];
+        for [cost, _] in costs {
+            if !cost.iter().all(|x| x.is_finite()) { return None }
+            range[0] = range[0].min(cost[0]);
+            range[1] = range[1].max(cost[1]);
+        }
+        Some(range)
+    });
+    let post_cost = quota_range(&post_quota);
+    let pair_cost = quota_range(&pair_quota);
+    let amend_cost = quota_range(&amend_quota);
+    let value_branch = |search: &mut Search<'_, '_>, action: ScanAction, command, follower: Option<Leg>,
+                        quota: &PlanQuota, costs: Option<[f64; 2]>, seed_floor: f64,
+                        decision: &mut Decision, work: &mut dyn SolverWork| -> Result<()> {
+        let target = action.target.variable().ok_or("variable quote row has no target")?;
+        let (side, price) = (target.order.side, target.order.price);
+        let key = SurfaceBranch { side, price, amend: match command {
+            RowCommand::Amend { order_id, .. } => Some(order_id), _ => None,
+        }, follower: follower.map(|leg| (leg.price, leg.lots, leg.queue)) };
+        let domain = (*action.lots.start(), *action.lots.end(), target.order.queue);
+        let n = (domain.1 - domain.0 + 1) as u64;
+        let i = usize::from(side > 0);
+        let kind = if follower.is_some() { 2 } else { usize::from(key.amend.is_some()) };
+        if let Some((old, costs)) = previous.get(&key).filter(|c| c.domain == domain).zip(costs) {
+            // Every corner subtracts a quota in this envelope; outward rounding
+            // encloses removal of the old subtraction and the new subtraction.
+            let clock = if old.now_ns == inputs.now_ns { 0.0 }
+                else if follower.is_none() && key.amend.is_none() && resting.is_empty() {
+                    calendar.map_or(f64::INFINITY, |(_, width)| (2.0 * (domain.1 as f64).next_up() * width).next_up())
+                } else { f64::INFINITY };
+            let upper = (((old.interval[1].next_up() + old.quota[1]).next_up() - costs[0]).next_up() + clock).next_up();
+            if upper < floor.get().min(seed_floor) {
+                if follower.is_some() {
+                    search.coverage.pair_quantities_pruned = search.coverage.pair_quantities_pruned.saturating_add(n);
+                } else {
+                    search.coverage.prices_bounded = search.coverage.prices_bounded.saturating_add(1);
+                    search.coverage.quantities_pruned = search.coverage.quantities_pruned.saturating_add(n);
+                    if key.amend.is_none() {
+                        search.coverage.posts[i].dominated = search.coverage.posts[i].dominated.saturating_add(1);
+                        let mut counts = pruned_single.get();
+                        counts[i] += n;
+                        pruned_single.set(counts);
+                    }
+                }
+                pruned_upper.set(pruned_upper.get().max(upper));
+                next_rows.borrow_mut().insert(key, *old);
+                return Ok(());
+            }
+        }
+        let index = search.results.len();
+        search.value(action, command, follower, quota, &|| format!("{}-{side}-{price}",
+            if key.amend.is_some() { "amend" } else { "post" }), decision, work)?;
+        let Some(result) = search.results.get(index) else { return Ok(()) };
+        let best = result.peak;
+        let mut leaders = leading.get();
+        if best.is_finite() && leaders[kind][i].is_none_or(|(value, _)| best > value) {
+            leaders[kind][i] = Some((best, price));
+            leading.set(leaders);
+        }
+        if scan.certified {
+            if let Some(quota) = costs.filter(|_| result.interval[1].is_finite()) {
+                next_rows.borrow_mut().insert(key, RowCertificate { domain, interval: result.interval, quota, now_ns: inputs.now_ns });
+            }
+            if let Some(&(_, std::cmp::Reverse(at), std::cmp::Reverse(offset))) = search.ranked.peek() {
+                let leader = &search.results[at];
+                let lower = (leader.low[offset] - leader.error[offset]).next_down();
+                if lower > floor.get() && executable(leader, offset)?.is_some_and(|(_, legal)| legal.is_ok()) {
+                    floor.set(lower);
+                }
+            }
+        }
+        Ok(())
+    };
+    let scan_posts = |side: i8, follower: Option<(Leg, SideLaw)>, search: &mut Search<'_, '_>,
+                          decision: &mut Decision, work: &mut dyn SolverWork| -> Result<Option<(f64, Leg)>> {
+        let mut best: Option<(f64, Leg)> = None;
+        let room = room(side).min(own_lots);
+        let variable_slot = slot();
+        let post = usize::from(side > 0);
+        let live = (if side > 0 { reach_bid } else { reach_ask }, room, preferred[if follower.is_some() { 2 } else { 0 }][post]);
+        let visited = visit_post_rows(inputs, model, side, true, true, Some(live), work, &mut |row, work| {
+            let maximum = row.max_lots.min(room);
+            if follower.is_none() {
+                search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(1);
+                if capacity(side).is_some_and(|capacity| capacity.min(inputs.contract.limits.max_quantity / inputs.lot_atoms) > maximum) {
+                    search.coverage.prices_support_capped = search.coverage.prices_support_capped.saturating_add(1);
+                }
+                if maximum < row.minimum {
+                    search.coverage.prices_without_quantity = search.coverage.prices_without_quantity.saturating_add(1);
+                    search.coverage.posts[post].no_legal_quantity = search.coverage.posts[post].no_legal_quantity.saturating_add(1);
+                    return Ok(true);
+                }
+                // Out of reach it fills nothing and its remainder is
+                // cancelled at the next decision (−ν_r ≤ 0) while it spends
+                // a request and margin over the step: Q ≤ Q(Keep/Wait).
+                if !reaches(side, row.price) {
+                    search.coverage.prices_bounded = search.coverage.prices_bounded.saturating_add(1);
+                    search.coverage.posts[post].out_of_reach = search.coverage.posts[post].out_of_reach.saturating_add(1);
+                    return Ok(true);
+                }
+            } else if maximum < row.minimum || !reaches(side, row.price) {
+                // Such a first command adds nothing to the plan without it.
+                return Ok(true);
+            }
+            if !search.open {
+                search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(u32::from(follower.is_none()));
+                search.coverage.posts[post].uncovered = search.coverage.posts[post].uncovered.saturating_add(u32::from(follower.is_none()));
+                return Ok(false);
+            }
+            let price = row.price;
+            let queue = match entry_queue(side, price) {
+                Ok(queue) => queue,
+                Err(reason) => {
+                    search.coverage.prices_unknown = search.coverage.prices_unknown.saturating_add(u32::from(follower.is_none()));
+                    decision.omissions.push((format!("post-{side}-{price}"), reason));
+                    return Ok(true);
+                }
+            };
+            let target = Generation {
+                slot: variable_slot, order: ScanOrder { side, price, queue, age: 0.0 }, lots: maximum, life: Life::Posted,
+            };
+            let valued_before = search.results.len();
+            let (valued, uncovered) = (search.coverage.prices_valued, search.coverage.prices_uncovered);
+            value_branch(search, ScanAction {
+                target: SideLaw::One(target), lots: row.minimum..=maximum,
+                other: follower.map_or(side_of(-side), |(_, law)| law),
+                requests: if follower.is_some() { 2.0 } else { 1.0 }, transient: true, embedded: true,
+            }, RowCommand::Post { row }, follower.map(|(leg, _)| leg),
+                if follower.is_some() { &pair_quota } else { &post_quota },
+                if follower.is_some() { pair_cost } else { post_cost },
+                if follower.is_none() { best.map_or(f64::NEG_INFINITY, |(v, _)| v) } else { f64::INFINITY },
+                decision, work)?;
+            if follower.is_none() {
+                search.coverage.posts[post].valued = search.coverage.posts[post].valued.saturating_add(search.coverage.prices_valued - valued);
+                search.coverage.posts[post].uncovered = search.coverage.posts[post].uncovered.saturating_add(search.coverage.prices_uncovered - uncovered);
+            }
+            if let (None, Some(result)) = (follower, search.results.get(valued_before)) {
+                for (offset, &value) in result.low.iter().enumerate() {
+                    let lots = row.minimum + offset as i64;
+                    if best.is_none_or(|(known, _)| value > known) && post_legal(&row, lots) {
+                        best = Some((value, Leg { side, price, lots, queue }));
+                    }
+                }
+            }
+            Ok(search.open)
+        })?;
+        if visited.budget_ended {
+            search.open = false;
+            search.coverage.budget_ended = true;
+            decision.omissions.push((format!("post-{side}"), "the decision budget ended during price enumeration".into()));
+        }
+        if follower.is_none() {
+            // Covered prices whose venue minimum exceeds the side's capacity.
+            search.coverage.depth_incomplete |= !visited.complete && !visited.budget_ended && search.open;
+            search.coverage.prices_bounded = search.coverage.prices_bounded.saturating_add(visited.bounded);
+            search.coverage.prices_support_capped = search.coverage.prices_support_capped.saturating_add(visited.capped);
+            search.coverage.posts[post].out_of_reach = visited.bounded;
+            search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(visited.bounded);
+            search.coverage.prices_without_quantity = search.coverage.prices_without_quantity.saturating_add(visited.without_quantity);
+            search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(visited.without_quantity);
+            search.coverage.posts[post].no_legal_quantity = search.coverage.posts[post].no_legal_quantity.saturating_add(visited.without_quantity);
+            search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(visited.uncovered);
+            search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(visited.uncovered);
+            search.coverage.posts[post].uncovered = search.coverage.posts[post].uncovered.saturating_add(visited.uncovered);
+        }
+        Ok(best)
+    };
+    let mut best_single: [Option<(f64, Leg)>; 2] = [None, None];
+    for side in [first_side, -first_side] {
+        if matches!(side_of(side), SideLaw::Empty) && !protected_sides.contains(&side) {
+            best_single[usize::from(side > 0)] = scan_posts(side, None, &mut search, decision, work)?;
+        }
+    }
+    // Amendments of each free resting order. The new generation joins the
+    // back of its level (the venue requeues every Modify). Out of reach it
+    // fills nothing and its remainder is cancelled at the next decision
+    // (−ν_r ≤ 0), so its value is at most that of the in-flight old
+    // generation alone, with the same request. A nonpositive bound excludes
+    // it even if every higher-ranked candidate fails the final legality check.
+    for (order, scan_order) in &free {
+        let passive = passive_price_ticks(inputs, order.side);
+        let (true, Some(_), true) = (inputs.amend_allowed, capacity(order.side),
+            inputs.request_headroom > 0 && inputs.admitted(CommandOperation::Amend) != Some(0))
+        else { continue };
+        let Some(covered) = covered_price_ticks(inputs, order.side, &passive) else {
+            search.coverage.depth_incomplete |= !passive.is_empty();
+            continue;
+        };
+        search.coverage.depth_incomplete |= !passive.is_empty() && covered != passive;
+        let old = generation(*scan_order, order.remaining_lots, Life::AmendInFlight);
+        let other = side_of(-order.side);
+        // The bound on the point advantage (the point end of each inventory
+        // of the support, R3 §8), less the least quota of an amendment over
+        // the support.
+        let least_quota = amend_quota.as_ref().ok()
+            .map(|costs| costs.iter().map(|cost| cost[0][0]).fold(f64::INFINITY, f64::min));
+        // [bound, floor]: the greatest and the least advantage of the old
+        // generation in flight alone, at the inventory of the support where
+        // each is smallest. An amendment to a price out of reach is worth at
+        // most that plan under every joint law, so its greatest advantage is
+        // at most `bound` and its least advantage at most `floor`.
+        let alone = scan.value_inventories(&ScanAction {
+            target: SideLaw::One(old), lots: old.lots..=old.lots, other, requests: 1.0, transient: false, embedded: false,
+        }, starting_inventories, work).and_then(|valued| Baseline::of(&valued)).ok()
+            .filter(|_| scan.certified).zip(least_quota).map(|(values, quota)| {
+                let mut plan = values;
+                for (a, b) in plan.iter_mut().zip(&keep) {
+                    // Allow the entire branch spread when bounding a command
+                    // share, including that of the removed generation.
+                    let error = ((a.reads + b.reads).next_up() + (a.spread + b.spread).next_up()).next_up();
+                    a.value = a.value.map(|v| (v + error).next_up());
+                }
+                reach_ends(&plan, &keep, quota)
+            });
+        let (bound, floor) = (alone.map(|ends| ends[0]), alone.map(|ends| ends[1]));
+        let mut unsigned = 0_u32;
+        let variable_slot = slot();
+        let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
+        let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
+        let maximum_total = own_lots.min(total.saturating_add(room(order.side)));
+        let mut range = covered;
+        if bound.is_some_and(|v| v <= 0.0) || floor.is_some_and(|v| v <= 0.0) {
+            let (lo, hi) = (*range.start(), *range.end());
+            let tail = if order.side > 0 { lo..=hi.min(reach_bid.saturating_sub(1)) } else { lo.max(reach_ask.saturating_add(1))..=hi };
+            if bound.is_some_and(|v| v <= 0.0) {
+                search.coverage.prices_bounded = search.coverage.prices_bounded.saturating_add(tick_count(&tail));
+            } else {
+                unsigned = tick_count(&tail);
+                search.coverage.prices_unknown = search.coverage.prices_unknown.saturating_add(unsigned);
+            }
+            range = if order.side > 0 { lo.max(reach_bid)..=hi } else { lo..=hi.min(reach_ask) };
+        }
+        let mut remaining = i128::from(*range.end()) - i128::from(*range.start()) + 1;
+        for price in price_order(range, order.side > 0, [Some(order.price_ticks), preferred[1][usize::from(order.side > 0)]]) {
+            if search.open {
+                if let Err(reason) = work.charge(1) {
+                    if !solver_resource_exhausted(&reason) { return Err(reason); }
+                    search.open = false;
+                    search.coverage.budget_ended = true;
+                    decision.omissions.push((format!("amend-{}", order.order_id), reason));
+                }
+            }
+            if !search.open {
+                let unvisited = u32::try_from(remaining).unwrap_or(u32::MAX);
+                search.coverage.prices_uncovered = search.coverage.prices_uncovered.saturating_add(unvisited);
+                break;
+            }
+            remaining -= 1;
+            if !reaches(order.side, price) && bound.is_some_and(|bound| bound <= 0.0) {
+                search.coverage.prices_bounded = search.coverage.prices_bounded.saturating_add(1);
+                continue;
+            }
+            // Not proven without an advantage, but none of its quantities
+            // can be signed: the least advantage of each, over the joint
+            // laws the two sides leave open, is at most `floor`. The row is
+            // left unvalued for want of a point law, and says so.
+            if !reaches(order.side, price) && floor.is_some_and(|floor| floor <= 0.0) {
+                search.coverage.prices_unknown = search.coverage.prices_unknown.saturating_add(1);
+                unsigned += 1;
+                continue;
+            }
+            let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
+            let minimum = inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total);
+            // Counted, never silent: no legal total at this price (the
+            // venue minimum above the room and the largest order), or no
+            // queue coverage to value the new generation from.
+            if maximum_total < minimum {
+                search.coverage.prices_without_quantity = search.coverage.prices_without_quantity.saturating_add(1);
+                continue;
+            }
+            let queue = match entry_queue(order.side, price) {
+                Ok(queue) => queue,
+                Err(reason) => {
+                    search.coverage.prices_unknown = search.coverage.prices_unknown.saturating_add(1);
+                    decision.omissions.push((format!("amend-{}-{price}", order.order_id), reason));
+                    continue;
+                }
+            };
+            let new = Generation {
+                slot: variable_slot, order: ScanOrder { side: order.side, price, queue, age: 0.0 },
+                lots: maximum_total - order.filled_lots, life: Life::Amended,
+            };
+            let order_id = order.order_id;
+            value_branch(&mut search, ScanAction {
+                target: SideLaw::Amend { new, old }, lots: minimum - order.filled_lots..=maximum_total - order.filled_lots,
+                other, requests: 1.0, transient: true, embedded: false,
+            }, RowCommand::Amend {
+                order_id, price, price_atoms, filled: order.filled_lots,
+                unchanged: (price == order.price_ticks).then_some(total),
+            }, None, &amend_quota, amend_cost, f64::INFINITY, decision, work)?;
+        }
+        if unsigned > 0 {
+            decision.omissions.push((format!("amend-{}", order.order_id), format!(
+                "{unsigned} prices out of every row's reach are worth at most the old generation in flight alone, whose least advantage over the two sides' joint laws is not positive ({:.3e}; greatest {:.3e}): no quantity of them can be signed",
+                floor.unwrap_or(f64::NAN), bound.unwrap_or(f64::NAN))));
+        }
+    }
+    // Two-sided plans: both sides empty, nothing in flight, and room for
+    // the second command in every request window (the follower is sent
+    // before a window that admits one Post has reset only if it admits
+    // two). Per first side, the other side's best single Post follows; the
+    // plan without a first command is valued once.
+    if resting.is_empty() && protected_sides.is_empty() && inputs.request_headroom >= 2
+        && inputs.admitted(CommandOperation::Post).is_none_or(|admitted| admitted >= 2)
+    {
+        let singles: [u64; 2] = [-1_i8, 1].map(|side| search.results.iter()
+            .filter(|result| matches!(result.command, RowCommand::Post { row } if row.side == side))
+            .map(|result| result.low.len() as u64).sum::<u64>() + pruned_single.get()[usize::from(side > 0)]);
+        search.coverage.pair_quantities_domain = singles[0].saturating_mul(singles[1]);
+        for side in [first_side, -first_side] {
+            let Some((_, leg)) = best_single[usize::from(-side > 0)] else { continue };
+            if best_single[usize::from(side > 0)].is_none() || !search.open { continue; }
+            let following = SideLaw::Following(generation(
+                ScanOrder { side: leg.side, price: leg.price, queue: leg.queue, age: 0.0 }, leg.lots, Life::Posted));
+            scan_posts(side, Some((leg, following)), &mut search, decision, work)?;
+        }
+    }
+
+    if let Some(h) = held_history.as_mut() {
+        h.rows = next_rows.into_inner();
+        h.preferred = leading.get().map(|sides| sides.map(|leader| leader.map(|(_, price)| price)));
+    }
+    drop(held_history);
+    // The winner: the plan with the largest advantage over Keep/Wait beyond
+    // its ordering error whose first command also adds value beyond its own
+    // under its own continuation and is legal to send now. The rows are
+    // read where the scan left them; a command the Core refuses is set
+    // aside and the next best is tried. Without one the baseline stays
+    // (#407 K7): no command is sent for an advantage that is not positive.
+    let Search {
+        results, mut ranked, mut coverage, unresolved, relaxed, step_error, nearest, uncertified_negative, ..
+    } = search;
+    let signed = ranked.len();
+    let mut chosen = None;
+    while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
+        let advantage = f64::from_bits(advantage);
+        let result = &results[index];
+        let Some((candidate, legal)) = executable(result, offset)? else { continue };
         match legal {
             Ok(desired) => {
                 chosen = Some((advantage, index, offset, candidate, desired));
@@ -5200,12 +5452,12 @@ fn score_live_candidates(
             relaxed.0, relaxed.1)));
     }
     // The state labels (R3 §11).
-    let search_incomplete = coverage.budget_ended || coverage.prices_uncovered > 0 || coverage.prices_support_capped > 0
-        || coverage.pair_quantities_valued < coverage.pair_quantities_domain;
+    let search_incomplete = coverage.budget_ended || coverage.depth_incomplete || coverage.prices_uncovered > 0 || coverage.prices_support_capped > 0
+        || coverage.pair_quantities_valued.saturating_add(coverage.pair_quantities_pruned) < coverage.pair_quantities_domain;
     let model_unidentified = coverage.prices_unknown > 0 || coverage.cross_class_skipped > 0;
     let ranking_unproven = chosen.as_ref().is_some_and(|&(advantage, index, offset, ..)| {
         let floor = advantage - results[index].error[offset];
-        search_incomplete || results.iter().enumerate().any(|(at, result)| (0..result.high.len())
+        search_incomplete || pruned_upper.get() >= floor || results.iter().enumerate().any(|(at, result)| (0..result.high.len())
             .any(|other| (at, other) != (index, offset) && result.high[other] + result.error[other] >= floor))
     });
     // A winner signed against an empirical error estimate is positive by
