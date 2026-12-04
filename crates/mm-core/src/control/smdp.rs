@@ -854,11 +854,16 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
 /// anchor), so |β(q + 1) − β(q)| ≤ Σ_x |c_x| bound(x): one transposed
 /// solve per pair on the evaluation's factors, nothing accumulated in
 /// time. Returns per state i the bound for the pair (i, i + 1) where both
-/// are in one closed class (None otherwise), and per state the bound
-/// |γ| ≤ π · bound / π · t on its class's common rate.
+/// are in one closed class (None otherwise), per state the bound
+/// |γ| ≤ π · bound / π · t on its class's common rate, and per state its
+/// class's spread of β: 2 max_q |β(q) − β(anchor)|, each by the same
+/// transposed solve on e_q. An error that starts at zero at a boundary
+/// is γ t' + β + h with h homogeneous from −(γ t' + β) there, so its
+/// differences inside the class also carry h's, within that spread
+/// (the extremal principle, final design §10).
 pub fn difference_bounds(
     laws: &[&ReviewLaw], solution: &Solution, bound: &[f64], work: &mut dyn SolverWork,
-) -> Result<(Vec<Option<f64>>, Vec<Option<f64>>)> {
+) -> Result<(Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>)> {
     let n = laws.len();
     if bound.len() != n || solution.class.len() != n {
         return Err("SMDP difference bounds do not match the policy".into());
@@ -867,6 +872,7 @@ pub fn difference_bounds(
     reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
     let mut pairs = vec![None; n];
     let mut rates = vec![None; n];
+    let mut spreads = vec![None; n];
     let mut position = vec![usize::MAX; n];
     for (class, (&anchor, factored)) in solution.anchors.iter().zip(&solution.factors.classes).enumerate() {
         let members: Vec<usize> = (0..n).filter(|&state| solution.class[state] == Some(class)).collect();
@@ -903,11 +909,28 @@ pub fn difference_bounds(
             }
             pairs[state] = Some(total);
         }
+        // |β(q) − β(anchor)| per member q: y = A^{−T} e_q.
+        let mut widest = 0.0_f64;
+        for &state in &factored.members {
+            work.charge(factored.members.len().saturating_mul(4).max(1))?;
+            let mut y = vec![0.0; factored.members.len()];
+            y[position[state]] = 1.0;
+            factored.solve_transposed(&mut y, work)?;
+            let along: f64 = factored.members.iter().zip(&y).map(|(&member, &weight)| weight * laws[member].seconds).sum();
+            let total: f64 = members.iter().map(|&member| {
+                let own = if member == anchor { 0.0 } else { y[position[member]] };
+                (own - along * shares[member] / mean_time).abs() * bound[member]
+            }).sum();
+            widest = widest.max(total);
+        }
+        for &state in &members {
+            spreads[state] = Some(2.0 * widest);
+        }
         for &state in &factored.members {
             position[state] = usize::MAX;
         }
     }
-    Ok((pairs, rates))
+    Ok((pairs, rates, spreads))
 }
 
 /// The harmonic extension of one constant per closed class: that constant

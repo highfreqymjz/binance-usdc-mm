@@ -54,6 +54,7 @@ use super::kernel::{CycleAllocation, CycleTruncation, ReferenceCycle};
 use crate::Result;
 
 /// One state of the published policy as the calendar reads it.
+#[derive(Clone, Copy)]
 pub(crate) enum CalendarAction<'a> {
     /// No order: the inventory is kept and accrues `holding` per second.
     Wait,
@@ -205,11 +206,16 @@ impl CalendarStart {
 }
 
 pub(crate) struct CalendarOutput {
-    /// Per state, its local residual ρ at the last certified whole-cycle
-    /// step (zero for a state that waits), and the same without the Cancel
-    /// answer law's published steps (`CANCEL_STEPS`, `CANCEL_MONEY`,
-    /// `CANCEL_SECONDS`): for the error's split into a common gain and a
-    /// bounded relative part (`smdp::difference_bounds`).
+    /// Per state, the residual of one whole-cycle evaluation of the line
+    /// L = g t + b itself, ρ_far = R[L] (zero for a state that waits), and
+    /// the same without the Cancel answer law's published steps
+    /// (`CANCEL_STEPS`, `CANCEL_MONEY`, `CANCEL_SECONDS`). Far from the
+    /// operating end it does not depend on the time (the kernel and the
+    /// scheme are the same at every time; a settlement does not change
+    /// them), so its error is the Poisson part γ t + β of the error
+    /// equation (`smdp::difference_bounds`), once for the whole horizon.
+    /// The error system here carries only the rest, R[V̂] − R[L] = R[d̂]
+    /// (`evaluate_cycle` on the deviation d̂ = V̂ − L).
     pub residuals: [Vec<f64>; 2],
     /// The published times, increasing, from below the read window to `now`.
     pub nodes: Vec<f64>,
@@ -580,6 +586,7 @@ struct CycleAt<'a> {
 /// and E[σ; that end] of each number of lots filled (the rejected mass
 /// with none), its reward to its end and its shared time moment's slack
 /// (`kernel::CycleRow`).
+#[derive(Clone)]
 struct Mixed {
     masses: Vec<f64>,
     seconds: Vec<f64>,
@@ -1425,6 +1432,22 @@ pub(crate) fn calendar_values(
             }
         });
     }
+    // The deviation d = V − L's own evaluation (`CalendarOutput::
+    // residuals`): the same cycles with no reward, holding, request or
+    // capital weight, gain or bias, read on d̂. Each source is an upper
+    // bound linear or sublinear in what it reads, so evaluated on d̂ it
+    // bounds R[d̂]; what does not depend on the values read (the cycle's
+    // reward, the Cancel steps' money) is R[L]'s.
+    let zeros = vec![0.0; count];
+    let deviation_inputs = CalendarInputs {
+        lots: inputs.lots.clone(), actions: inputs.actions.clone(), holding: &zeros, terminal: inputs.terminal,
+        funding: inputs.funding.clone(), request_weight: 0.0, capital_weight: 0.0, gain: &zeros, bias: &zeros,
+        step_seconds: inputs.step_seconds, window: inputs.window, resolution: inputs.resolution, start: None, band: None,
+    };
+    let held_deviation: Vec<Option<CycleAt<'_>>> = held.iter().map(|held| held.as_ref().map(|held| CycleAt {
+        cycle: held.cycle, targets: held.targets.clone(), rewards: vec![0.0; held.rewards.len()],
+        law: Mixed { reward: 0.0, ..held.law.clone() },
+    })).collect();
     if quotes && !(shortest.is_finite() && shortest > 0.0) {
         return Err("Unknown: a published quote's cycle has no duration".into());
     }
@@ -1506,6 +1529,8 @@ pub(crate) fn calendar_values(
     let lots_bound = inputs.lots.iter().map(|lots| lots.unsigned_abs() as f64).fold(0.0_f64, f64::max);
     // The steepest slope of a published value per second left, so far.
     let mut slope_bound = gain_bound;
+    // The steepest slope of a deviation d̂ = V̂ − L, so far.
+    let mut deviation_slope_bound = 0.0_f64;
     // Each state's last slope (its predictor), the error system's last
     // solution and its certificate (`error_bounds`).
     let mut rates: Vec<f64> = inputs.gain.to_vec();
@@ -1583,6 +1608,9 @@ pub(crate) fn calendar_values(
     // constants (`error_bounds`): its bound, local residual, the row of W
     // (Σ mass × weight, the masses left out at one) and its own share.
     let mut constants: Vec<[f64; 4]> = vec![[0.0; 4]; count];
+    // The largest of each source of R[d̂] over the quoting states at the
+    // last certified step.
+    let mut last_transient_parts = [0.0_f64; SOURCES];
     let row_of = |rows: &[Vec<ErrorEdge>], rest: &[f64], at: usize| -> (f64, f64) {
         (rows[at].iter().map(|edge| edge.mass * edge.weight).sum::<f64>() + rest[at],
          rows[at].iter().filter(|edge| edge.to == at).map(|edge| edge.mass * edge.weight).sum::<f64>())
@@ -1672,7 +1700,7 @@ pub(crate) fn calendar_values(
             let recent: Vec<(f64, f64)> = inputs.funding.iter()
                 .filter(|&&(at, _)| time - span < at && at <= time && at > 0.0).copied().collect();
             let settled_inside: Vec<(f64, f64)> = recent.iter().map(|&(at, cash)| (time - at, cash)).collect();
-            let read_of = |to: usize, front: f64| -> WindowRead {
+            let points_of = |to: usize, front: f64| -> (Vec<(f64, f64)>, f64) {
                 // The window's knots by age, a settlement between a knot and
                 // `time` carried on the state's inventory.
                 let carried = |when: f64| recent.iter().filter(|&&(at, _)| when < at).map(|&(_, cash)| cash).sum::<f64>()
@@ -1710,7 +1738,7 @@ pub(crate) fn calendar_values(
                         points.push((span, deviation(to, low_end, end)));
                     }
                 }
-                WindowRead::of(&points, inputs.gain[to], error, taken)
+                (points, error)
             };
             // Each state's error bound below this time by age
             // (`ErrorRead`), and how far its bounds ever stood above those
@@ -1754,14 +1782,38 @@ pub(crate) fn calendar_values(
             } else {
                 next[at]
             }).collect();
-            let reads: Vec<Option<WindowRead>> = (0..count).map(|to| needed[to].then(|| read_of(to, fronts[to]))).collect();
+            let windows: Vec<Option<(Vec<(f64, f64)>, f64)>> = (0..count).map(|to| needed[to].then(|| points_of(to, fronts[to]))).collect();
+            let reads: Vec<Option<WindowRead>> = windows.iter().enumerate()
+                .map(|(to, window)| window.as_ref().map(|(points, error)| WindowRead::of(points, inputs.gain[to], *error, taken))).collect();
+            // The same windows of d̂ = V̂ − L (gain and bias taken off).
+            let deviation_reads: Vec<Option<WindowRead>> = windows.iter().enumerate().map(|(to, window)| window.as_ref().map(|(points, error)| {
+                let shifted: Vec<(f64, f64)> = points.iter().map(|&(age, deviated)| (age, deviated - inputs.bias[to])).collect();
+                WindowRead::of(&shifted, 0.0, *error, taken)
+            })).collect();
+            let deviation_ranges: Vec<f64> = reaches.iter().map(|reach| {
+                let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+                    |(low, high), &to| (low.min(deviation_lows[to] - inputs.bias[to]), high.max(deviation_highs[to] - inputs.bias[to])));
+                (high - low).max(0.0) + cash_range
+            }).collect();
             let mut evaluated: Vec<Option<Evaluated>> = (0..count).map(|_| None).collect();
+            let mut transients = vec![0.0_f64; count];
+            let mut transient_parts = [0.0_f64; SOURCES];
             for &at in &quoting {
                 let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
                 let older = reaches[at].iter().map(|&to| excess[to]).fold(0.0_f64, f64::max);
                 evaluated[at] = Some(evaluate_cycle(
                     inputs, cycle, at, time, &reads, &settled_inside, ranges[at] + older, slope_bound, Against::Nothing, work,
                 )?);
+                let deviation_cycle = held_deviation[at].as_ref().ok_or("calendar lost a quote's cycle")?;
+                let mut transient = evaluate_cycle(
+                    &deviation_inputs, deviation_cycle, at, time, &deviation_reads, &settled_inside, deviation_ranges[at] + older,
+                    deviation_slope_bound, Against::Nothing, work,
+                )?;
+                transient.sources[CANCEL_MONEY] = 0.0;
+                transients[at] = transient.sources.iter().sum();
+                for (largest, part) in transient_parts.iter_mut().zip(&transient.sources) {
+                    *largest = largest.max(*part);
+                }
             }
             // The values were read on the predicted step, the published
             // step ends at the values computed: a successor's read moves by
@@ -1822,7 +1874,11 @@ pub(crate) fn calendar_values(
                 }
                 result.sources[INTERPOLATION] = 0.25 * taken * kinks;
                 result.sources[PREDICTOR] = defect[at];
-                rho[at] = result.sources.iter().sum();
+                // The error system carries R[d̂] only (`CalendarOutput::
+                // residuals`): the deviation's own evaluation, with the
+                // step's interpolation and predictor (both of d̂: L has no
+                // kink and is predicted exactly).
+                rho[at] = transients[at] + result.sources[INTERPOLATION] + result.sources[PREDICTOR];
                 moving = moving.max(result.sources[INTERPOLATION] + result.sources[PREDICTOR]);
                 standing = standing.max(rho[at] - result.sources[INTERPOLATION] - result.sources[PREDICTOR]);
             }
@@ -1876,10 +1932,8 @@ pub(crate) fn calendar_values(
                 for &at in &quoting {
                     let (row, own) = row_of(&rows, &rest, at);
                     constants[at] = [solved[at], rho[at], row, own];
-                    output.residuals[0][at] = rho[at];
-                    output.residuals[1][at] = evaluated[at].as_ref().map_or(rho[at], |result|
-                        (rho[at] - result.sources[CANCEL_STEPS] - result.sources[CANCEL_MONEY] - result.sources[CANCEL_SECONDS]).max(0.0));
                 }
+                last_transient_parts = transient_parts;
                 steps = trial;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
@@ -1900,6 +1954,9 @@ pub(crate) fn calendar_values(
                 bound = solved;
                 for read in reads.iter().flatten() {
                     slope_bound = slope_bound.max(read.slopes.0.abs()).max(read.slopes.1.abs());
+                }
+                for read in deviation_reads.iter().flatten() {
+                    deviation_slope_bound = deviation_slope_bound.max(read.slopes.0.abs()).max(read.slopes.1.abs());
                 }
                 last_reads = reads;
                 last_masses = evaluated;
@@ -1995,9 +2052,25 @@ pub(crate) fn calendar_values(
         let row = largest.iter().map(|entry| entry.3).fold(0.0_f64, f64::max);
         largest.sort_by(|a, b| b.1.total_cmp(&a.1));
         largest.truncate(6);
-        eprintln!("calendar error system: ‖W‖∞ {row:.6}, z {chained:.3e}; largest bounds (lots, bound, ρ, row of W, own) {largest:?}");
+        eprintln!("calendar error system: ‖W‖∞ {row:.6}, z {chained:.3e}; largest bounds (lots, bound, ρ, row of W, own) {largest:?}; R[d̂] by source (largest over the states) {:?}",
+            SOURCE_NAMES.iter().zip(&last_transient_parts).filter(|(_, part)| **part > 0.0).map(|(name, part)| format!("{name} {part:.2e}")).collect::<Vec<_>>());
     };
     report(&constants.iter().map(|entry| entry.to_vec()).collect::<Vec<_>>());
+    // ρ_far = R[L] (`CalendarOutput::residuals`): one whole-cycle
+    // evaluation of the line itself, every window flat at the state's bias,
+    // at a time no cycle reaches the operating end from.
+    {
+        let span = window.seconds + post_last;
+        let reads: Vec<Option<WindowRead>> = (0..count).map(|to| needed[to]
+            .then(|| WindowRead::of(&[(0.0, inputs.bias[to]), (span, inputs.bias[to])], inputs.gain[to], 0.0, span))).collect();
+        for &at in &quoting {
+            let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
+            let line = evaluate_cycle(inputs, cycle, at, now.max(span), &reads, &[], 0.0, gain_bound, Against::Nothing, work)?;
+            let total: f64 = line.sources.iter().sum();
+            output.residuals[0][at] = total;
+            output.residuals[1][at] = (total - line.sources[CANCEL_STEPS] - line.sources[CANCEL_MONEY] - line.sources[CANCEL_SECONDS]).max(0.0);
+        }
+    }
     if inputs.band.is_some() {
         if let Some(band) = best.as_mut() {
             // One whole-cycle evaluation of the line g t + b itself
