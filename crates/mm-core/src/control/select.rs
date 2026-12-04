@@ -3309,20 +3309,12 @@ fn row_ranges(
     target: &Marginals, other: &Marginals, vertices: &mut Vec<[f64; 9]>, extremes: &mut [Vec<f64>; 3],
     work: &mut dyn SolverWork,
 ) -> Result<()> {
-    let [low, high, error] = cells;
     let target_count = target_present.iter().filter(|&&present| present).count();
     let other_count = other_present.iter().filter(|&&present| present).count();
     if target_count > 1 && other_count > 1 && (target.count > 1 || other.count > 1) {
-        for offset in 0..count {
-            // The nine cells of this quantity, gathered once for both sides.
-            let at: [(f64, f64, f64); 9] = std::array::from_fn(|cell| (low[cell][offset], high[cell][offset], error[cell][offset]));
-            let bounds = relaxed_row_bounds(|cell| at[cell], target_present, other_present, target, other);
-            for (extreme, bound) in extremes.iter_mut().zip(bounds) {
-                extreme[offset] = bound;
-            }
-        }
-        return Ok(());
+        return relaxed_row_bounds(cells, count, target_present, other_present, target, other, extremes, work);
     }
+    let [low, high, error] = cells;
     extremes[0][..count].fill(f64::INFINITY);
     extremes[1][..count].fill(f64::NEG_INFINITY);
     extremes[2][..count].fill(0.0);
@@ -3353,45 +3345,73 @@ fn row_ranges(
 
 /// The range of Σ_ij J_ij B_ij over every coupling J of every pair of
 /// marginals p ∈ `target`, q ∈ `other` (each the convex hull of its
-/// alternatives), with the largest reads: [lower, upper, reads] (#407 K7).
-/// `cell(3i + j)` is (least B_ij, greatest B_ij, reads_ij). Each side is bounded with the
+/// alternatives), with the largest error, by quantity into `extremes`:
+/// [lower, upper, error] (#407 K7). `cells` are [least B, greatest B,
+/// error] by cell 3i + j and quantity. Each side is bounded with the
 /// opposite marginal relaxed, Σ_ij J_ij B_ij ≥ Σ_i p_i min_j B_ij, and the
 /// two bounds are intersected. Each bound is linear in its own marginal, so
 /// its extremum over the hull is at an alternative, and it holds at every
 /// marginal inside the hull, not only at the alternatives: the exact
 /// minimum over the couplings is convex in the marginals and can lie inside
 /// (final design §17, "冷启动拒单与相关性"), and it is never below this bound.
+/// Every step runs over the quantities of one cell or state at a time.
 fn relaxed_row_bounds(
-    cell: impl Fn(usize) -> (f64, f64, f64), target_present: [bool; 3], other_present: [bool; 3],
-    target: &Marginals, other: &Marginals,
-) -> [f64; 3] {
-    let by_side = |marginals: &Marginals, transpose: bool| {
-        let mut lower = [0.0; 3];
-        let mut upper = [0.0; 3];
-        let mut reads = [0.0_f64; 3];
+    cells: [&[Vec<f64>]; 3], count: usize, target_present: [bool; 3], other_present: [bool; 3],
+    target: &Marginals, other: &Marginals, extremes: &mut [Vec<f64>; 3], work: &mut dyn SolverWork,
+) -> Result<()> {
+    let [low, high, error] = cells;
+    reserve_solver_items::<f64>(work, 12 * count)?;
+    // Per own state: min_j least, max_j greatest, max_j error; then the
+    // side's bounds over its alternatives.
+    let mut by_state: [[Vec<f64>; 3]; 3] = std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0; count]));
+    let mut side: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; count]);
+    for (transpose, marginals) in [(false, target), (true, other)] {
         let (own, opposite) = if transpose { (other_present, target_present) } else { (target_present, other_present) };
-        for i in (0..3).filter(|&i| own[i]) {
-            lower[i] = f64::INFINITY;
-            upper[i] = f64::NEG_INFINITY;
+        for (i, [lower, upper, reads]) in by_state.iter_mut().enumerate() {
+            if !own[i] {
+                lower.fill(0.0);
+                upper.fill(0.0);
+                reads.fill(0.0);
+                continue;
+            }
+            lower.fill(f64::INFINITY);
+            upper.fill(f64::NEG_INFINITY);
+            reads.fill(0.0);
             for j in (0..3).filter(|&j| opposite[j]) {
-                let (low, high, read) = cell(if transpose { 3 * j + i } else { 3 * i + j });
-                lower[i] = lower[i].min(low);
-                upper[i] = upper[i].max(high);
-                reads[i] = reads[i].max(read);
+                let cell = if transpose { 3 * j + i } else { 3 * i + j };
+                for offset in 0..count {
+                    lower[offset] = lower[offset].min(low[cell][offset]);
+                    upper[offset] = upper[offset].max(high[cell][offset]);
+                    reads[offset] = reads[offset].max(error[cell][offset]);
+                }
             }
         }
-        let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, 0.0_f64];
+        side[0].fill(f64::INFINITY);
+        side[1].fill(f64::NEG_INFINITY);
+        side[2].fill(0.0);
         for states in marginals.as_slice() {
-            let weighted = |values: [f64; 3]| -> f64 { (0..3).map(|i| states[i].0 * values[i]).sum() };
-            bounds[0] = bounds[0].min(weighted(lower));
-            bounds[1] = bounds[1].max(weighted(upper));
-            bounds[2] = bounds[2].max(weighted(reads));
+            let mass = [states[0].0, states[1].0, states[2].0];
+            for (kind, bound) in side.iter_mut().enumerate() {
+                let [first, second, third] = [&by_state[0][kind], &by_state[1][kind], &by_state[2][kind]];
+                for offset in 0..count {
+                    let weighted = mass[0] * first[offset] + mass[1] * second[offset] + mass[2] * third[offset];
+                    bound[offset] = if kind == 0 { bound[offset].min(weighted) } else { bound[offset].max(weighted) };
+                }
+            }
         }
-        bounds
-    };
-    let target = by_side(target, false);
-    let other = by_side(other, true);
-    [target[0].max(other[0]), target[1].min(other[1]), target[2].min(other[2])]
+        for offset in 0..count {
+            if transpose {
+                extremes[0][offset] = extremes[0][offset].max(side[0][offset]);
+                extremes[1][offset] = extremes[1][offset].min(side[1][offset]);
+                extremes[2][offset] = extremes[2][offset].min(side[2][offset]);
+            } else {
+                extremes[0][offset] = side[0][offset];
+                extremes[1][offset] = side[1][offset];
+                extremes[2][offset] = side[2][offset];
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Optimize a linear objective over per-row mass capacities and one common
@@ -5241,7 +5261,11 @@ mod tests {
         ends.states[1] = state(high);
         ends.count = 2;
         let present = [true, false, true];
-        let [bound, _, _] = relaxed_row_bounds(|cell| (branches[cell], branches[cell], 0.0), present, present, &ends, &ends);
+        let cells: Vec<Vec<f64>> = branches.iter().map(|&value| vec![value]).collect();
+        let exact: Vec<Vec<f64>> = vec![vec![0.0]; 9];
+        let mut extremes: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0]);
+        relaxed_row_bounds([&cells, &cells, &exact], 1, present, present, &ends, &ends, &mut extremes, &mut work).unwrap();
+        let bound = extremes[0][0];
         assert!(bound <= inside + 1e-12, "{bound} > {inside}");
         assert!(bound <= 0.0, "{bound}");
     }
