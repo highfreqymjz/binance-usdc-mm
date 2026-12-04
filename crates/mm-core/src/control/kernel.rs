@@ -5230,10 +5230,12 @@ pub(crate) struct ReferenceCycle {
 /// read at t − s_P − σ instead of t − σ moves by its slope times s_P, and
 /// the order's inventory and margin are held s_P longer). `seconds` bounds
 /// E[s_P; accepted] from below and above: the accepted answer law's steps
-/// taken at the start and at the end of their buckets (each retained point
-/// is the full law's own value there, so the mass between two points lies
-/// between their times, `ConfirmationLatencyLaw::discretization`), `last`
-/// its last step; `never` is the accepted share with no answer in the law.
+/// taken at the start and at the end of their buckets (the mass between
+/// two retained points lies between their times), each end widened by the
+/// law's published discretization times the last step's time (a retained
+/// point is the thinned law's own value, but that law lies within the
+/// sketches' gaps and the unrolled remainder of the full one,
+/// `ConfirmationLatencyLaw::discretization`), `last` its last step; `never` is the accepted share with no answer in the law.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PostDelay {
     pub seconds: (f64, f64),
@@ -5940,8 +5942,15 @@ impl InventoryReview {
         }
         // The lower end holds for the accepted share the law was read at
         // only: a smaller accepted part may be the fastest answers.
+        // The steps are the published law's: it lies within its
+        // discretization d of the full one at every time, of which only the
+        // thinning's part is zero at a retained point (the sketches' gaps
+        // and the unrolled remainder stay there), so E[s_P; accepted] =
+        // ∫ (accepted − F(t)) dt up to the last step moves by at most d
+        // times that step's time: both ends are widened by it.
+        let widened = clock.discretization()?[0] * post_last;
         let post = PostDelay {
-            seconds: (if fixed { early } else { 0.0 }, late), last: post_last, never,
+            seconds: (if fixed { (early - widened).max(0.0) } else { 0.0 }, late + widened), last: post_last, never,
         };
         let mut cycle = ReferenceCycle {
             side, rows, post, unanswered: flight.alive, cancel_discretization: clock.discretization()?[1],
