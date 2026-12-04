@@ -1099,6 +1099,35 @@ impl InventoryReview {
         self.solve_queue_continuation(law, need, None, false, work)
     }
 
+    /// The queue continuation held with `law`, without solving anything
+    /// (#407 K7: the decision worker reads what is held and names what it
+    /// lacks). None when no table was ever solved for this law. A held
+    /// table may end before a position the cut needs: each side's
+    /// `covered_to` says where, the reader omits what lies past it and
+    /// asks for it with `request_queue_cover`.
+    pub(crate) fn queue_continuation_held(&self, law: &QueueServiceLaw) -> Result<Option<std::sync::Arc<QueueContinuationLaw>>> {
+        if law.market_parameters_sha256 != self.market_parameters_sha256 {
+            return Err("Unknown: queue service law belongs to another market law".into());
+        }
+        Ok(law.continuation.get())
+    }
+
+    /// The positions (ask, bid) a reader of the held table lacked: kept
+    /// with the law until `queue_continuation_requested` solves to them.
+    pub(crate) fn request_queue_cover(&self, law: &QueueServiceLaw, need: [i64; 2]) {
+        law.continuation.request(need);
+    }
+
+    /// The held table solved to the deepest positions its readers asked for
+    /// (`request_queue_cover`), for the thread that owns the solves (the
+    /// Learner's stage, not the decision worker): the held one when it
+    /// already covers them or a solve to them already ended at its budget.
+    pub(crate) fn queue_continuation_requested(
+        &self, law: &QueueServiceLaw, work: &mut dyn SolverWork,
+    ) -> Result<std::sync::Arc<QueueContinuationLaw>> {
+        self.solve_queue_continuation(law, law.continuation.requested(), None, false, work)
+    }
+
     /// `queue_continuation_covering` with the calendar tables of the law's
     /// calendar (`QueueCalendar`), for the reference's cycles: held in the
     /// calendar's own slot, to the positions `need` only (a node at x reads
@@ -4696,7 +4725,7 @@ pub struct QueueEventRow {
 /// in those fields are equal: it takes no part in equality, serialization
 /// or fingerprints.
 #[derive(Clone, Default)]
-pub struct SolvedContinuation(std::sync::Arc<std::sync::Mutex<(Option<std::sync::Arc<QueueContinuationLaw>>, [i64; 2])>>);
+pub struct SolvedContinuation(std::sync::Arc<std::sync::Mutex<(Option<std::sync::Arc<QueueContinuationLaw>>, [i64; 2], [i64; 2])>>);
 
 impl SolvedContinuation {
     pub(super) fn get(&self) -> Option<std::sync::Arc<QueueContinuationLaw>> {
@@ -4706,7 +4735,24 @@ impl SolvedContinuation {
     /// The table held and the deepest position limits a solve was started
     /// with (ask, bid).
     fn state(&self) -> (Option<std::sync::Arc<QueueContinuationLaw>>, [i64; 2]) {
-        self.0.lock().map_or((None, [0, 0]), |held| held.clone())
+        self.0.lock().map_or((None, [0, 0]), |held| (held.0.clone(), held.1))
+    }
+
+    /// Record that a reader needs the positions `need` (ask, bid): the
+    /// deepest asked for stays, for the next solve off the reader's thread
+    /// (`InventoryReview::queue_continuation_requested`).
+    pub(super) fn request(&self, need: [i64; 2]) {
+        if let Ok(mut held) = self.0.lock() {
+            for side in 0..2 {
+                held.2[side] = held.2[side].max(need[side]);
+            }
+        }
+    }
+
+    /// The deepest positions readers asked for (ask, bid); zero when none
+    /// did.
+    pub(super) fn requested(&self) -> [i64; 2] {
+        self.0.lock().map_or([0, 0], |held| held.2)
     }
 
     fn attempt(&self, limits: [i64; 2]) {
@@ -4780,6 +4826,28 @@ pub(super) struct InFlight {
     pub weights: Vec<f64>,
     pub unanswered: f64,
     pub seconds: f64,
+    /// The estimated survival of the command at the age it was read at,
+    /// Ŝ(a): the denominator of the conditional law above.
+    pub alive: f64,
+}
+
+impl InFlight {
+    /// The most the conditional law above differs from the true one, in
+    /// total mass moved, when the command's answer CDF errs by at most
+    /// `discretization` uniformly (final design §4, the conditional clock of
+    /// a command in flight): min(1, 2 d / s_min) with s_min = max(0, Ŝ(a) −
+    /// d), a proved lower bound of the true survival at that age. Without a
+    /// positive s_min nothing is known of the conditional law and the error
+    /// is its whole mass, one. The caller passes the d of the law it read
+    /// `alive` from (the sum over competing causes when several end the
+    /// flight).
+    pub(super) fn conditional_error(&self, discretization: f64) -> f64 {
+        let floor = self.alive - discretization;
+        if !(discretization >= 0.0) || !(floor > 0.0) {
+            return 1.0;
+        }
+        (2.0 * discretization / floor).min(1.0)
+    }
 }
 
 impl QueueContinuationLaw {
@@ -4789,14 +4857,22 @@ impl QueueContinuationLaw {
     /// with steps at `knots` (increasing): each step of size w at θ is a
     /// window of θ − elapsed seconds with weight w / alive(elapsed), read
     /// linearly between the adjacent published windows. Unknown when a step
-    /// lies past the published windows.
+    /// lies past the published windows. When the estimated survival at
+    /// `elapsed` is zero the order is still live against the estimate and no
+    /// conditional law exists: its whole responsibility stays, as a command
+    /// that never answers (`unanswered` one, the order follows the Keep
+    /// policy), and `conditional_error` is one.
     pub(super) fn in_flight(
         &self, knots: &[f64], alive: &dyn Fn(f64) -> Result<f64>, elapsed: f64,
     ) -> Result<InFlight> {
         let nodes = self.windows.len() - 1;
-        let mut flight = InFlight { weights: vec![0.0; nodes + 1], unanswered: 0.0, seconds: 0.0 };
         let start = alive(elapsed)?;
-        if !(start > 0.0) {
+        if !(start >= 0.0 && start <= 1.0) {
+            return Err("Unknown: the command answer law's survival is not a probability".into());
+        }
+        let mut flight = InFlight { weights: vec![0.0; nodes + 1], unanswered: 0.0, seconds: 0.0, alive: start };
+        if start == 0.0 {
+            flight.unanswered = 1.0;
             return Ok(flight);
         }
         let mut previous = start;
@@ -5027,6 +5103,13 @@ impl QueueContinuation {
             None if x >= 1 => self.beyond[table],
             None => 0.0,
         })
+    }
+
+    /// The deepest position with a value, None when every position has one
+    /// (the table is complete): a reader of a held table omits what lies
+    /// past it (`InventoryReview::queue_continuation_held`).
+    pub(super) fn covered_to(&self) -> Option<i64> {
+        if self.complete { None } else { Some(self.positions as i64) }
     }
 
     /// Position x (and every convolution that reads up to it) has a value:
