@@ -2087,7 +2087,10 @@ fn quote_value(
     // Reward to min(σ, time) and the ends inside each node cell.
     if let Some(cut) = truncation {
         value += cut.profit - inputs.request_weight * cut.requests - inputs.capital_weight * cut.capital_seconds;
-        for k in 0..width {
+        // An inventory the cycle neither ends at nor passes may lie outside
+        // the lattice (an order whose largest fill leaves it): only the
+        // successors with mass or holding are read.
+        for k in (0..width).filter(|&k| cut.holding[k] != 0.0) {
             value += inputs.holding[target(k)?] * cut.holding[k];
         }
         error += cut.error.money + inputs.request_weight.abs() * cut.error.requests
@@ -2193,7 +2196,7 @@ fn quote_value(
     if let Some(cut) = truncation {
         let mut terminal_value = cut.terminal_profit - inputs.request_weight * cut.terminal_requests
             - inputs.capital_weight * cut.terminal_capital_seconds;
-        for k in 0..width {
+        for k in (0..width).filter(|&k| cut.terminal[k] != 0.0 || cut.terminal_holding[k] != 0.0) {
             let to = target(k)?;
             terminal_value += cut.terminal[k] * inputs.terminal[to] + inputs.holding[to] * cut.terminal_holding[k];
         }
@@ -2315,20 +2318,22 @@ mod tests {
     /// A cycle that rests 0.5 s (no fill) and then ends at its start
     /// inventory, paying 1 at its end (#663 fixtures).
     fn cycle() -> ReferenceCycle {
-        // A one-lot order (width two: nothing filled, one lot filled), the
-        // filled end carrying no mass.
-        let node = |seconds: f64, running: f64, ended: f64, profit: f64| CycleTruncation {
-            seconds, running: vec![running, 0.0], unanswered_rejection: 0.0, ended: vec![ended, 0.0], profit, requests: 0.0,
+        // A one-lot order (width two: nothing filled, one lot filled): it
+        // ends at 1 s, half unfilled and half with its lot filled (the
+        // filled end at the next inventory up, `side` 1).
+        let node = |seconds: f64, running: f64, ended: [f64; 2], filled: f64, profit: f64| CycleTruncation {
+            seconds, running: vec![running, 0.0], unanswered_rejection: 0.0, ended: ended.to_vec(), profit, requests: 0.0,
             capital_seconds: 0.0, holding: vec![seconds, 0.0], terminal: vec![running, 0.0],
             terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
-            terminal_holding: vec![0.0; 2], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
+            terminal_holding: vec![0.0; 2], filled_lots: filled, price_moves: 0.0, recede_moves: 0.0,
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, terminal_order_money: 0.0,
             terminal_order_seconds: 0.0, terminal_order_capital_seconds: 0.0,
             ended_error: vec![0.0; 2], running_error: 0.0,
             error: super::super::kernel::TruncationError::default(),
         };
-        // The whole cycle: it ends at 1 s with nothing filled, paid 1 there.
-        let mut cycle = cycle_of(&[(1.0, 1.0), (0.0, 0.0)], &[1.0, 0.0], vec![node(0.5, 1.0, 0.0, 0.0), node(1.0, 0.0, 1.0, 1.0)]);
+        // The whole cycle: it ends at 1 s, paid 1 there.
+        let mut cycle = cycle_of(&[(0.5, 0.5), (0.5, 0.5)], &[1.0, 0.0],
+            vec![node(0.5, 1.0, [0.0, 0.0], 0.0, 0.0), node(1.0, 0.0, [0.5, 0.5], 0.5, 1.0)]);
         cycle.rows[0].profit = 1.0;
         cycle
     }
@@ -2338,14 +2343,19 @@ mod tests {
     #[test]
     fn funding_before_the_first_node_is_booked() {
         let (cycle, allocation) = (cycle(), accepted());
+        // The quote at one lot, its filled end at two lots (a state that
+        // waits). At 0.25 s left the settlement there is at the cycle's
+        // start (elapsed 0, before its first node at 0.5 s): paid on the one
+        // lot held, 1; the state at two lots waits and is paid on its two.
         let inputs = CalendarInputs {
-            lots: vec![1], actions: vec![CalendarAction::Quote(&cycle, &allocation)], holding: &[0.0], terminal: &[0.0],
-            funding: vec![(0.25, 1.0)], request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0],
+            lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
+            funding: vec![(0.25, 1.0)], request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
         let values = calendar_values(&inputs, 1.0, 0.25, 0.0, None, &mut work).unwrap();
-        assert_eq!(values.at_now, [1.0]);
+        assert_eq!(values.at_now, [1.0, 2.0]);
     }
 
     /// #659 106ce6d1 / #663 27c19db5: the truncation's request error is
@@ -2356,9 +2366,12 @@ mod tests {
         let mut uncertain = cycle.clone();
         uncertain.truncated[0].error.requests = 1.0;
         let allocation = accepted();
+        // The quote at zero lots, its filled end at one lot (a state that
+        // waits).
         let inputs = |cycle| CalendarInputs {
-            lots: vec![0], actions: vec![CalendarAction::Quote(cycle, &allocation)], holding: &[0.0], terminal: &[0.0],
-            funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0],
+            lots: vec![0, 1], actions: vec![CalendarAction::Quote(cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
+            funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
