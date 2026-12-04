@@ -6323,8 +6323,13 @@ impl InventoryReview {
                 nodes.push(touch(v, work)?);
             }
             let post_touch = PostTouch { steps, never, calendar: solved.calendar.clone(), nodes };
+            // Per node, the mass of the rows whose time bucket starts before
+            // it: the step's first event cannot have come by then on any
+            // other row.
+            let started: Vec<f64> = solved.calendar.iter().map(|&v| law.events.iter().zip(&law.time.rows)
+                .filter(|(_, row)| row.lower_seconds < v).map(|(event, _)| event.probability).sum::<f64>().min(1.0)).collect();
             cycle.truncated = truncated_cycle(
-                &solved, table, &clock, queue, lots, live, joint, edge, s * u, &margins, &post_touch, rejected, work,
+                &solved, table, &clock, queue, lots, live, joint, edge, s * u, &margins, &post_touch, rejected, &started, work,
             )?;
         }
         Ok(cycle)
@@ -6562,7 +6567,7 @@ fn cancel_flight(
 fn truncated_cycle(
     solved: &QueueContinuationLaw, table: &QueueContinuation, clock: &super::fill::CommandClock<'_>,
     queue: i64, lots: i64, live: f64, joint: f64, edge: f64, money_per_tick: f64, margins: &[f64],
-    post_touch: &PostTouch, rejected: &[super::model::ConfirmationLatencyPoint], work: &mut dyn SolverWork,
+    post_touch: &PostTouch, rejected: &[super::model::ConfirmationLatencyPoint], started: &[f64], work: &mut dyn SolverWork,
 ) -> Result<Vec<CycleTruncation>> {
     let months = solved.calendar.len() - 1;
     if months == 0 {
@@ -6730,6 +6735,9 @@ fn truncated_cycle(
         previous_rejected = mass;
         seconds
     }).sum();
+    // The receipts' law is the rejection share times the clock R
+    // (`ConfirmationLatencyLaw::rejected`): its largest value is that share.
+    let receipts_share = rejected.last().map_or(0.0, |point| point.point).max(rejection).min(1.0);
     let mut rejected = rejected.iter().peekable();
     let (mut answered, mut holding, mut from) = (0.0, 0.0, 0.0);
     for g in 1..=months {
@@ -6836,7 +6844,12 @@ fn truncated_cycle(
                 // bound the steps' positive parts.
                 extra[j][3] += (later.abs_mark - answered * at[j].abs_mark).max(0.0) + 2.0 * answered * read_errors[j].abs_mark;
                 if j == count {
-                    terminal_mass += ((later.recede - answered * at[j].recede).max(0.0) + 2.0 * answered * read_errors[j].recede) * count as f64;
+                    // The two laws differ on the paths with a receding
+                    // change inside the flight alone (the Keep tables stop
+                    // there, the order in flight goes on filling): their
+                    // total variation is at most those paths' probability,
+                    // however many lots such a path still fills.
+                    terminal_mass += (later.recede - answered * at[j].recede).max(0.0) + 2.0 * answered * read_errors[j].recede;
                 }
                 terminal_mass += past * (whole[j].fill - keep[months][j].fill).max(0.0);
                 terminal_seconds += past * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
@@ -6849,7 +6862,7 @@ fn truncated_cycle(
             terminal_seconds += past * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds))
                 + (answered - past) * interpolation[1];
             (answered_steps, past_steps) = (answered, past);
-            terminal_mass += never * (((whole[count].recede - at[count].recede).max(0.0) + whole_errors[count].recede) * count as f64
+            terminal_mass += never * ((whole[count].recede - at[count].recede).max(0.0) + whole_errors[count].recede
                 + count as f64 * tails + summed(g, |lot| lot.fill) + whole_error(|lot| lot.fill));
             terminal_seconds += never * (count as f64 * tails * whole_rest + summed(g, |lot| lot.rest_seconds)
                 + whole_error(|lot| lot.rest_seconds));
@@ -7014,9 +7027,12 @@ fn truncated_cycle(
         // Each term: Σ |error| over the law's entries it moves (`moved`, twice
         // the probability it moves between states) and over the holdings.
         let mut moved = 0.0_f64;
+        // DIAGNOSTIC: the terms in the order they are added, (mass, seconds).
+        let mut terms: Vec<(f64, f64)> = Vec::new();
         let mut add = |mass: f64, seconds: f64| {
             moved += mass;
             error.seconds += seconds;
+            terms.push((mass, seconds));
         };
         // (1) The cell booking: the published law against the same law
         // booked at the cells' left ends; masses and seconds are monotone in
@@ -7069,7 +7085,7 @@ fn truncated_cycle(
         let flying = receded_total + improved_total + live * resting(&at[count], count);
         let flight_seconds = knots.last().copied().unwrap_or(0.0);
         add(
-            4.0 * discretization[1] * flying + 2.0 * unanswered_at_last * receded_total * count as f64,
+            4.0 * discretization[1] * flying + 2.0 * unanswered_at_last * receded_total,
             2.0 * discretization[1] * flying * flight_seconds + 2.0 * never * flying * whole_rest,
         );
         // (4) The terminal flight of a Keep order (above).
@@ -7084,7 +7100,11 @@ fn truncated_cycle(
         // with a holding error bounded by its CDF error integrated to v.
         let touched = post_touch.coupling(g)? + discretization[0];
         add(2.0 * touched, 2.0 * v * touched);
-        add(2.0 * rejected_discretization, rejection_last * rejected_discretization);
+        // The published receipts are the rejection share times the clock R
+        // (`ConfirmationLatencyLaw::rejected`), so they lie within that
+        // share of R's discretization of the full samples' law.
+        let receipts_gap = rejected_discretization * receipts_share;
+        add(2.0 * receipts_gap, rejection_last * receipts_gap);
         // (8) Acceptance and service are not independent (final design §6):
         // the true law is Σ_r α_r P_r(v) + Rej(v), α_r ∈ [0, π_r] with
         // Σ_r π_r − α_r = ρ in the support, Rej the rejected branch of mass ρ
@@ -7093,6 +7113,14 @@ fn truncated_cycle(
         // accepted parts differ by at most ρ + ρ_c in total, the rejected
         // ones by at most ρ + ρ_c: `joint` = ρ̄ + ρ_c, twice, and the time
         // each moved mass may hold to v.
+        // Both laws hold all their mass in the initial entry (the order
+        // resting unfilled, or its Post unanswered) until the step's first
+        // event or a rejection's receipt: they differ on what has left it
+        // by v alone, at most the mass of the rows whose time bucket
+        // starts before v (`started`) and, of the rejections' ρ̄ + ρ_c, the
+        // share whose receipt has come.
+        let received = if rejection > 0.0 { (answered / rejection).min(1.0) } else { 0.0 };
+        let joint = joint.min(started[g] + joint * received);
         add(2.0 * joint, 2.0 * v * joint);
         // (6) The law read at v (the ends by v, then the terminal flight's
         // ends) and the computed one both have mass one, so a value V read
@@ -7102,6 +7130,16 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
+        {
+            static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if std::env::var_os("K6_TRUNCATION_TERMS").is_some() && (g <= 4 || g == months || g == months / 2)
+                && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 28
+            {
+                eprintln!("TRUNCATION TERMS queue {queue} lots {count} node {g}/{months} v {v:.4e} s live {live:.4}: moved/2 by term in the order added (1 booking, 2 reads, 3 flights, 4 terminal flight, 5 Post touch, 5b rejected receipts, 8 joint) {:?}; total {:.3e}; seconds {:?}; state money {state_money:.3e}",
+                    terms.iter().map(|term| format!("{:.2e}", term.0 / 2.0)).collect::<Vec<_>>(), moved / 2.0,
+                    terms.iter().map(|term| format!("{:.2e}", term.1)).collect::<Vec<_>>());
+            }
+        }
         // Without the reads a reader prices by entry (`ended_error`): the
         // filled end's and the changes'. The resting law's (how the mass
         // still running lies over the lots filled, which reads A at every
@@ -7117,9 +7155,9 @@ fn truncated_cycle(
             let table_reads = 2.0 * (live * (2.0 * summed(g, |lot| lot.fill + lot.improve + lot.recede) + nodes[g].last().map_or(0.0, |lot| lot.fill))
                 + cells(|lot| lot.improve) + cells(|lot| lot.recede));
             let terminal = summed(g, |lot| lot.fill + lot.improve + lot.recede) + answered_steps * summed(g, |lot| lot.fill)
-                + 2.0 * answered_steps * reads[count].recede * count as f64
+                + 2.0 * answered_steps * reads[count].recede
                 + past_steps * (summed(months, |lot| lot.fill) + fills(limits)) + (answered_steps - past_steps) * fills(reads)
-                + never * (limits[count].recede * count as f64 + summed(g, |lot| lot.fill) + fills(limits));
+                + never * (limits[count].recede + summed(g, |lot| lot.fill) + fills(limits));
             table_reads + 2.0 * live * terminal
         };
         error.empirical_mass = ((of_reads(&errors, &read_errors, &whole_errors) - of_reads(&proved_nodes, &proved_reads, &proved_whole)) / 2.0).max(0.0);
