@@ -1572,6 +1572,14 @@ pub(crate) fn calendar_values(
     // step's chained cycles (`error_bounds`' z) and largest tail residual.
     let mut best: Option<Band> = None;
     let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
+    // Per quoting state at the last certified step, for the error system's
+    // constants (`error_bounds`): its bound, local residual, the row of W
+    // (Σ mass × weight, the masses left out at one) and its own share.
+    let mut constants: Vec<[f64; 4]> = vec![[0.0; 4]; count];
+    let row_of = |rows: &[Vec<ErrorEdge>], rest: &[f64], at: usize| -> (f64, f64) {
+        (rows[at].iter().map(|edge| edge.mass * edge.weight).sum::<f64>() + rest[at],
+         rows[at].iter().filter(|edge| edge.to == at).map(|edge| edge.mass * edge.weight).sum::<f64>())
+    };
     while previous_time < now {
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
@@ -1848,9 +1856,20 @@ pub(crate) fn calendar_values(
                 step = 0.5 * taken;
                 retry = true;
             } else if !certified {
+                let mut heaviest: Vec<(f64, f64, i64)> = quoting.iter().map(|&at| {
+                    let (row, own) = row_of(&rows, &rest, at);
+                    (row, own, inputs.lots[at])
+                }).collect();
+                heaviest.sort_by(|a, b| b.0.total_cmp(&a.0));
+                heaviest.truncate(5);
+                eprintln!("calendar error system without a certificate at {previous_time:.3} s left, step {taken:.3e} s: heaviest rows of W (Σ mass × weight, own share, lots) {heaviest:?}");
                 return Err(format!("Unknown: calendar recursion stopped (its error has no bound: the mass that reads inside a step of {taken:.3} s does not contract) at {previous_time:.0} s left, before {now:.0} s: later values not computed; computed {} times",
                     output.times).into());
             } else {
+                for &at in &quoting {
+                    let (row, own) = row_of(&rows, &rest, at);
+                    constants[at] = [solved[at], rho[at], row, own];
+                }
                 steps = trial;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
@@ -1956,6 +1975,19 @@ pub(crate) fn calendar_values(
         previous_time = time;
     }
     output.whole_seconds = step_time.as_secs_f64();
+    // The error system's constants at the last certified step: the
+    // largest row of W (‖W‖∞ over the quoting states; below one the system
+    // contracts by it per step), z (`chained`), and the states with the
+    // largest bounds (lots, bound, ρ, row of W, own share).
+    let report = |constants: &[Vec<f64>]| {
+        let mut largest: Vec<(i64, f64, f64, f64, f64)> = quoting.iter()
+            .map(|&at| (inputs.lots[at], constants[at][0], constants[at][1], constants[at][2], constants[at][3])).collect();
+        let row = largest.iter().map(|entry| entry.3).fold(0.0_f64, f64::max);
+        largest.sort_by(|a, b| b.1.total_cmp(&a.1));
+        largest.truncate(6);
+        eprintln!("calendar error system: ‖W‖∞ {row:.6}, z {chained:.3e}; largest bounds (lots, bound, ρ, row of W, own) {largest:?}");
+    };
+    report(&constants.iter().map(|entry| entry.to_vec()).collect::<Vec<_>>());
     if inputs.band.is_some() {
         if let Some(band) = best.as_mut() {
             // One whole-cycle evaluation of the line g t + b itself

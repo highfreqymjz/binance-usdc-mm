@@ -345,6 +345,16 @@ pub struct InventoryValues {
     /// with their own errors, the truncation law's own error, and an affine
     /// extension's range (zero at the terminal node, which is exact).
     value_errors: Vec<Vec<f64>>,
+    /// Whether `errors`, `value_errors` and `reference_error` are certified
+    /// bounds (final design §10, §11: empirical error estimates and strict
+    /// certificates are published apart). False on every publication now:
+    /// the calendar reads the kernel's collocation tables, whose
+    /// interpolation remainder and time quadrature are embedded estimates
+    /// with no certified remainder (`kernel::CalendarTables::proved`
+    /// carries no certificate yet), and those estimates enter the values'
+    /// errors here; the errors are then the empirical estimate of the
+    /// computation error, not a bound on it.
+    proved: bool,
     /// Per node, the Funding cash per long lot settled exactly there (zero
     /// elsewhere): the node's scores include it, so V just below the node
     /// (less time left: the settlement has passed) is its score less this
@@ -779,7 +789,7 @@ impl InventoryValues {
             .map(|pair| !self.comparable(start + pair, start + pair + 1)).collect();
         Ok(PointValueStrip {
             first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
-            settlements: self.settlements[first..=last].to_vec(), steps, cross,
+            settlements: self.settlements[first..=last].to_vec(), proved_steps: self.proved.then(|| steps.clone()), steps, cross,
         })
     }
 }
@@ -794,9 +804,12 @@ pub(crate) struct PointValueStrip {
     scores: Vec<f64>,
     /// Funding cash per long lot settled at each node (`InventoryValues::settlements`).
     settlements: Vec<f64>,
-    /// Per adjacent pair of states of the strip, the bound on the error of
-    /// their value difference (`step_error`).
+    /// Per adjacent pair of states of the strip, the error of their value
+    /// difference (`step_error`): an empirical estimate unless the values
+    /// are certified (`InventoryValues::proved`).
     steps: Vec<f64>,
+    /// The same, where it is a certified bound (`proved_step_error`).
+    proved_steps: Option<Vec<f64>>,
     /// Per adjacent pair, whether its difference crosses closed classes far
     /// from every boundary (`FarValues`): not known.
     cross: Vec<bool>,
@@ -821,11 +834,24 @@ impl PointValueStrip {
     /// the long-run solve's forward error and the scores' rounding, the
     /// calendar's cells and truncation, the transient after a boundary, the
     /// band and the chord. All of it enters the action difference's budget.
+    ///
+    /// It is the empirical estimate of that error (final design §10) unless
+    /// the values are certified: `proved_step_error` is the strict part.
     pub(crate) fn step_error(&self, lots: std::ops::RangeInclusive<i64>) -> f64 {
         let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
         let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
         // Pairs (n, n + 1) with both inside [first, last].
         self.steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max)
+    }
+
+    /// `step_error` where it is a certified bound (final design §10, §11:
+    /// strict certificates apart from empirical estimates); None while the
+    /// values carry no certificate (`InventoryValues::proved`).
+    pub(crate) fn proved_step_error(&self, lots: std::ops::RangeInclusive<i64>) -> Option<f64> {
+        let steps = self.proved_steps.as_ref()?;
+        let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
+        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
+        Some(steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max))
     }
 
     /// The bound on the error of Σ_i Δp_i V(i) for a signed successor
@@ -1560,7 +1586,7 @@ impl InventoryPolicy {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
                 nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![errors.clone()],
                 value_errors: vec![errors; 2], settlements: vec![0.0; 2],
-                clock_floor: earliest_clock, reference_error: vec![0.0; count],
+                clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false,
                 far: Some(FarValues {
                     constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(), gain_error: solution.gain_residual,
                     transient: bound.clone(), bound: error,
@@ -1642,7 +1668,7 @@ impl InventoryPolicy {
             value_errors: output.value_errors, settlements: output.settlements,
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
-            reference_error: vec![0.0; count],
+            reference_error: vec![0.0; count], proved: false,
             far: None,
             unknown_constants,
         };
@@ -3270,7 +3296,7 @@ mod tests {
         let values = InventoryValues {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
             errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors],
-            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], far: None, unknown_constants: None,
+            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, far: None, unknown_constants: None,
         };
         let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
         // Band 2·(2 small), each state's own value error once: 6 small.
@@ -3296,7 +3322,7 @@ mod tests {
                 horizon: 20.0, lots: vec![-1, 0, 1, 2], nodes: vec![0.0, 10.0, 20.0],
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
                 errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
-                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], far: None, unknown_constants: None,
+                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, far: None, unknown_constants: None,
             };
             let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
             // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).

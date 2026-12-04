@@ -5514,8 +5514,11 @@ pub(crate) struct FlightSlack {
 /// flight carried to its settled time (`flight` at `settled`: every answer
 /// step and in-flight window past), the edge per fill, the money of a
 /// lot-tick and the margin each lot adds (`margins`, from index 1)
-/// (`CycleRow`). Linear in `steps`: the rows' branches mix into the whole
-/// cycle's.
+/// (`CycleRow`). Linear in `steps`, so the rows' branches mix into the whole
+/// cycle's, but for `ended_seconds` entry by entry: the time to an
+/// own-side change is split between the improving and the receding
+/// changes by their masses, within `seconds_slack`; its sum over the
+/// entries is linear.
 fn cycle_branch(
     probability: f64, steps: &[ContinuationLot], flight: &Flight, settled: f64, edge: f64, money_per_tick: f64, margins: &[f64],
 ) -> CycleRow {
@@ -7881,10 +7884,21 @@ mod cycle_row_tests {
             assert!(close(mix(&|row| row.capital_seconds), whole.capital_seconds), "side {side} capital");
             for k in 0..=lots {
                 assert!(close(mix(&|row| row.ended[k]), whole.ended[k]), "side {side} ended {k}");
-                assert!(close(mix(&|row| row.ended_seconds[k]), whole.ended_seconds[k]), "side {side} ended seconds {k}");
                 assert!(close(mix(&|row| row.holding[k]), whole.holding[k]), "side {side} holding {k}");
                 assert!(close(mix(&|row| row.flight_fills[k]), whole.flight_fills[k]), "side {side} flight fills {k}");
             }
+            // The ends' time moments are not linear in the steps entry by
+            // entry: each lot's time to an own-side change is split between
+            // the improving and the receding changes by their masses
+            // (`CycleRow::seconds_slack`), and a row's masses are not the
+            // whole cycle's. Their sum over the entries has no split and
+            // mixes; entry by entry the two differ by at most the slack of
+            // each (an absolute sum over the entries).
+            let seconds_total = |row: &super::CycleRow| row.ended_seconds.iter().sum::<f64>();
+            assert!(close(mix(&seconds_total), seconds_total(&whole)), "side {side} ended seconds in all");
+            let apart: f64 = (0..=lots).map(|k| (mix(&|row| row.ended_seconds[k]) - whole.ended_seconds[k]).abs()).sum();
+            let slack = mix(&|row| row.seconds_slack) + whole.seconds_slack;
+            assert!(apart <= slack + 1e-12, "side {side} ended seconds apart {apart} past the slack {slack}");
             // The cycle's ends are one law (#407 P0 A: the joint law of its
             // end and its fills), every branch's too.
             for row in branches.iter().chain([&whole]) {
