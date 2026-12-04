@@ -197,7 +197,6 @@ fn emit_decision_notes(
                         "label": c.candidate.label,
                         "action": c.candidate.kind,
                         "score": c.score,
-                        "value": c.value,
                         "elapsed_seconds": c.elapsed_seconds,
                     })),
                     "baseline_score": baseline.score,
