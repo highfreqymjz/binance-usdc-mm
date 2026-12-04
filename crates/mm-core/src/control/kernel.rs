@@ -1344,7 +1344,10 @@ impl InventoryReview {
             1
         };
         let count = usize::try_from(lots.max(0)).map_err(|_| "reference cycle quantity overflow")?;
-        let mut total = knots.len().saturating_mul(search * 3).saturating_add(count.saturating_mul(windows + 4)) as f64;
+        let cancel_answers = clock.cancel_answers()?.len();
+        // The flight carried to its answer and what its reads leave open.
+        let mut total = (flight_work(cancel_answers, windows, count) + moment_work(cancel_answers, windows, count)
+            + knots.len() * search * 3) as f64;
         // The cycle per first row of the review (`reference_cycle`): each
         // lot through the row (`QueueContinuation::row_step`) over the
         // removal ahead until the row's time, at the deepest lot and the
@@ -1371,7 +1374,8 @@ impl InventoryReview {
         let posts = clock.post_answers(1.0)?.0.len();
         total += ((posts + months) * rows * (2 * KRONROD_NODES.len())) as f64;
         total += (months * (months + 1) * (count + 2) * 8 + months * (count + 2) * (count + 2) * 16) as f64;
-        let flight_work = ((knots.len() + windows + 2) * 3 * ((count + 2) * 8 + search)) as f64;
+        total += moment_work(cancel_answers, windows, count) as f64;
+        let flight_work = flight_work(cancel_answers, windows, count) as f64;
         let settled_at = knots.last().copied().unwrap_or(0.0).max(in_flight_seconds);
         let nodes: Vec<f64> = std::iter::once(0.0).chain(calendar.iter().copied()).collect();
         let mut unsettled: Vec<u64> = Vec::new();
@@ -5580,6 +5584,20 @@ pub(crate) struct CycleRow {
     /// with calendar nodes).
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
+    /// What the thinning of the Cancel answer law leaves open of this
+    /// row's cycle, absolute (not per unit of anything): the flight is
+    /// read as an expectation over the answer time at the published masses'
+    /// means (`cancel_flight`, `FlightMoment`), so these are second-order
+    /// in the masses' spread and zero where the flight's functions are
+    /// linear over each mass. `thinned_fills[k]` bounds the error of
+    /// P(F ≥ k) as `flight_fills[k]` bounds its variation; `thinned.money`
+    /// the error of the flight's money (edge and price change) as
+    /// `flight.money` its size; `thinned.seconds` the error of the ends'
+    /// time moments and of the seconds held and margined in the flight,
+    /// each of them within it. The law's `resolution` (statistical) still
+    /// reads the variations above.
+    pub thinned: FlightSlack,
+    pub thinned_fills: Vec<f64>,
     /// The mass of the row on which the policy's Cancel is never answered
     /// (the own-side changes times the answer law's share with no answer
     /// by its last step). The law above takes such an order as ended at
@@ -5605,10 +5623,12 @@ pub(crate) struct FlightSlack {
 /// flight carried to its settled time (`flight` at `settled`: every answer
 /// step and in-flight window past), the edge per fill, the money of a
 /// lot-tick and the margin each lot adds (`margins`, from index 1)
-/// (`CycleRow`). Linear in `steps`, so the rows' branches mix into the whole
-/// cycle's.
+/// (`CycleRow`), with what the flight's reads leave open of the answer
+/// law's thinning (`moment`). Linear in `steps`, so the rows' branches mix
+/// into the whole cycle's.
 fn cycle_branch(
-    probability: f64, steps: &[ContinuationLot], flight: &Flight, settled: f64, edge: f64, money_per_tick: f64, margins: &[f64],
+    probability: f64, steps: &[ContinuationLot], flight: &Flight, moment: &FlightMoment, settled: f64, edge: f64,
+    money_per_tick: f64, margins: &[f64],
 ) -> CycleRow {
     let count = steps.len();
     // The flight's ends by fills: answered by the settled time, or (the
@@ -5619,7 +5639,8 @@ fn cycle_branch(
     let mut row = CycleRow {
         probability, ended: vec![0.0; count + 1], ended_seconds: vec![0.0; count + 1], holding: vec![0.0; count + 1],
         profit: 0.0, requests: 1.0, capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(),
-        flight_fills: vec![0.0; count + 1], unanswered: 0.0,
+        flight_fills: vec![0.0; count + 1], thinned: FlightSlack::default(), thinned_fills: vec![0.0; count + 1],
+        unanswered: 0.0,
     };
     // Lot j's tables, lot 0 filled at the Post.
     let lot = |j: usize| if j == 0 { ContinuationLot { fill: 1.0, ..ContinuationLot::default() } } else { steps[j - 1] };
@@ -5689,7 +5710,21 @@ fn cycle_branch(
             let (filled, marked) = (flight.window[i], flight.window_mark[i].abs());
             row.flight_fills[j + i] += receded * filled;
             row.flight.money += receded * filled * edge.abs() + money_per_tick.abs() * (receded_mark.abs() * filled + receded * marked);
+            // The same reads' errors under the moment read: P(F ≥ j + i)
+            // reads the flight's fills of front position i, the money
+            // their edge and price change.
+            row.thinned_fills[j + i] += receded * moment.fills[i];
+            row.thinned.money += receded * moment.fills[i] * edge.abs()
+                + money_per_tick.abs() * (receded_mark.abs() * moment.fills[i] + receded * moment.mark[i]);
         }
+        // The ends' time moments read, per front position, the answer time
+        // times the fills and (the changes' own time) the fills alone, each
+        // position in two adjacent ends; the seconds held and margined read
+        // the front's time ∫K, again in two ends. Position 0 (the improving
+        // changes' whole read) is exact.
+        row.thinned.seconds += (0..=remaining).map(|i| {
+            2.0 * (receded * (moment.seconds[i] + moment.occupied[i]) + receded_seconds * moment.fills[i])
+        }).sum::<f64>();
     }
     row
 }
@@ -5740,6 +5775,9 @@ pub(crate) struct CycleLaw {
     pub seconds_slack: f64,
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
+    /// `CycleRow::thinned`, `thinned_fills` over the accepted rows.
+    pub thinned: FlightSlack,
+    pub thinned_fills: Vec<f64>,
     /// Σ over the accepted rows of `CycleRow::unanswered`.
     pub unanswered: f64,
 }
@@ -5762,7 +5800,8 @@ impl ReferenceCycle {
             rejected: allocation.rejected, rejected_seconds: allocation.rejected_seconds,
             profit: 0.0, requests: allocation.rejected,
             capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0, seconds_slack: 0.0,
-            flight: FlightSlack::default(), flight_fills: vec![0.0; width], unanswered: 0.0,
+            flight: FlightSlack::default(), flight_fills: vec![0.0; width],
+            thinned: FlightSlack::default(), thinned_fills: vec![0.0; width], unanswered: 0.0,
         };
         for (row, &mass) in self.rows.iter().zip(&allocation.accepted) {
             if mass == 0.0 {
@@ -5773,6 +5812,7 @@ impl ReferenceCycle {
                 law.ended_seconds[k] += mass * row.ended_seconds[k];
                 law.holding[k] += mass * row.holding[k];
                 law.flight_fills[k] += mass * row.flight_fills[k];
+                law.thinned_fills[k] += mass * row.thinned_fills[k];
             }
             law.profit += mass * row.profit;
             law.requests += mass * row.requests;
@@ -5781,6 +5821,8 @@ impl ReferenceCycle {
             law.unanswered += mass * row.unanswered;
             law.flight.seconds += mass * row.flight.seconds;
             law.flight.money += mass * row.flight.money;
+            law.thinned.seconds += mass * row.thinned.seconds;
+            law.thinned.money += mass * row.thinned.money;
         }
         law.seconds = law.ended_seconds.iter().sum::<f64>() + allocation.rejected_seconds;
         if !(law.seconds.is_finite() && law.seconds > 0.0 && law.profit.is_finite() && law.capital_seconds.is_finite()) {
@@ -6154,23 +6196,21 @@ impl InventoryReview {
         let solved = self.queue_continuation_calendar(&law, need, work)?;
         let side_index = usize::from(side > 0);
         let table = &solved.sides[side_index];
-        let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
-        let knots = clock.in_flight_knots()?;
+        let answers = clock.cancel_answers()?;
         // The Cancel flight carried to its answer: every answer step and
-        // in-flight window past. One binary-searched node per knot and
-        // breakpoint (`CommandClock::standing`), the windows read at each
-        // for every front position.
+        // in-flight window past. The windows are read at each answer mass
+        // and breakpoint for every front position, and each mass against
+        // every window for what its spread leaves open (`FlightMoment`).
         let windows = &solved.windows;
-        let last_knot = knots.last().copied().unwrap_or(0.0);
+        let last_knot = clock.in_flight_knots()?.last().copied().unwrap_or(0.0);
         if !(last_knot <= windows[windows.len() - 1]) {
             return Err("Unknown: the command answer law outlasts the published in-flight windows".into());
         }
-        let search = (usize::BITS - clock.points().leading_zeros()) as usize + 1;
-        work.charge((knots.len() + windows.len() + 2).saturating_mul(3)
-            .saturating_mul((count + 2).saturating_mul(8).saturating_add(search)))?;
-        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(14))?;
+        work.charge(flight_work(answers.len(), windows.len(), count).saturating_add(moment_work(answers.len(), windows.len(), count)))?;
+        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(18 + 3 * windows.len()))?;
         let settled = last_knot.max(windows[windows.len() - 1]);
-        let flight = cancel_flight(table, windows, &knots, &alive, count, settled, false)?;
+        let flight = cancel_flight(table, windows, &answers, last_knot, count, settled, false)?;
+        let moment = FlightMoment::of(table, windows, &answers, count)?;
         let u = self.money_per_lot_tick;
         let s = f64::from(side);
         let fee_per_lot = fee.per_lot(price).ok_or("Unknown: the maker fee of the reference quote has no exact value")?;
@@ -6210,9 +6250,11 @@ impl InventoryReview {
                 lot.add(&part, 1.0 / row.probability);
                 steps.push(lot);
             }
-            let row = cycle_branch(row.probability, &steps, &flight, settled, edge, s * u, &margins);
-            if row.ended.iter().chain(&row.ended_seconds).chain(&row.holding).chain(&row.flight_fills).any(|value| !value.is_finite())
-                || !(row.profit.is_finite() && row.capital_seconds.is_finite() && row.seconds_slack.is_finite())
+            let row = cycle_branch(row.probability, &steps, &flight, &moment, settled, edge, s * u, &margins);
+            if row.ended.iter().chain(&row.ended_seconds).chain(&row.holding).chain(&row.flight_fills).chain(&row.thinned_fills)
+                .any(|value| !value.is_finite())
+                || !(row.profit.is_finite() && row.capital_seconds.is_finite() && row.seconds_slack.is_finite()
+                    && row.thinned.seconds.is_finite() && row.thinned.money.is_finite())
             {
                 return Err("Unknown: reference cycle row is not finite".into());
             }
@@ -6241,7 +6283,7 @@ impl InventoryReview {
                 mass_error += 3.0 * error.fill + 4.0 * error.recede;
                 seconds_error += 2.0 * (error.rest_seconds + error.fill_seconds);
             }
-            let whole = cycle_branch(1.0, &steps, &flight, settled, edge, s * u, &margins);
+            let whole = cycle_branch(1.0, &steps, &flight, &moment, settled, edge, s * u, &margins);
             let total: f64 = rows.iter().map(|row| row.probability).sum();
             let mixed = |field: &dyn Fn(&CycleRow) -> f64| rows.iter().map(|row| row.probability * field(row)).sum::<f64>();
             let rounding = f64::EPSILON * (rows.len() * (count + 1)) as f64;
@@ -6390,6 +6432,19 @@ mod post_touch_tests {
     }
 }
 
+/// The work of one `cancel_flight`: the windows of every front position,
+/// then each answer mass and breakpoint of its two integrals against them.
+fn flight_work(answers: usize, windows: usize, count: usize) -> usize {
+    (count + 2).saturating_mul(3 * windows).saturating_add(
+        (answers + windows + 2).saturating_mul(3).saturating_mul((count + 2).saturating_mul(8)))
+}
+
+/// The work of one `FlightMoment::of`: every answer mass against every
+/// window, for every front position.
+fn moment_work(answers: usize, windows: usize, count: usize) -> usize {
+    (count + 2).saturating_mul(windows).saturating_mul(answers.saturating_mul(8).saturating_add(3))
+}
+
 /// The Cancel flight of a receding or improving end, θ seconds after the
 /// change (`truncated_cycle`, `cycle_branch`), per front position i = 0..=L
 /// (+1 a zero; position 0 is filled): the fills K and their price change
@@ -6402,9 +6457,14 @@ mod post_touch_tests {
 /// × a × K_a(i) (an order answered with i lots filled ends at a; one
 /// whose every lot filled before the answer ends at the answer too, its
 /// Cancel an open obligation until then). K is linear
-/// between the published windows and held at the last one past it; the
-/// answer law is constant between its steps (`knots`), `alive` its
-/// survival, right-continuous.
+/// between the published windows and held at the last one past it.
+///
+/// The answer law is read as an expectation over the answer time
+/// (`ConfirmationLatencyLaw`, its second kind of read): each retained
+/// point's mass (`answers`) counts as answered by θ when its point's time
+/// is (the published step law), and is read at its own mean time, where a
+/// function linear over the mass's support has its exact expectation.
+/// What the reads leave open is `FlightMoment`.
 struct Flight {
     answered: Vec<f64>, answered_mark: Vec<f64>, open: Vec<f64>, open_mark: Vec<f64>, occupied: Vec<f64>, alive: f64,
     later: Vec<f64>, later_mark: Vec<f64>, remaining: Vec<f64>,
@@ -6416,115 +6476,202 @@ struct Flight {
     window: Vec<f64>, window_mark: Vec<f64>,
 }
 
+/// (K, K^C, |K^C|⁺) of the front position i at each published window
+/// (zero at the first, time zero; all zero for position 0's K^C, its K
+/// one): the nodes of the flight's reads, linear between them.
+fn flight_windows(table: &QueueContinuation, windows: &[f64], i: usize, absolute: bool) -> Result<Vec<(f64, f64, f64)>> {
+    let mut values = Vec::with_capacity(windows.len());
+    values.push((0.0, 0.0, 0.0));
+    for node in 1..windows.len() {
+        let (k, k_mark) = table.window(node, i as i64)?;
+        values.push((k, k_mark, if absolute { table.window_abs(node, i as i64)? } else { 0.0 }));
+    }
+    Ok(values)
+}
+
+/// The most the reads of a Cancel flight carried to its answer are off for
+/// the thinning of the answer law, per front position i = 0..=L (+1 a
+/// zero), the flight read at the masses' means (`cancel_flight`):
+/// - `fills`, `mark`: E[K_T(i)] and E[K^C_T(i)] over the answer time T. K
+///   is linear between the published windows, so a mass whose support
+///   holds no window is read exactly; a window w inside it, where the
+///   slope changes by Δ, adds at most |Δ|·(E[(T − w)⁺] − (c − w)⁺), within
+///   `AnswerMass::hinge_gap`.
+/// - `seconds`: E[T·K_T(i)], the ends' time moment. Its second derivative
+///   between windows is twice K's slope there, and its slope changes by
+///   w·Δ at a window (`AnswerMass::curvature_gap`, or ½·sup|g″|·s² where
+///   that is less).
+/// - `occupied`: E[∫_0^T K_s(i) ds], the lot's time at the front: second
+///   derivative K's slope, no kink at a window.
+/// Position 0 (K = 1, the answer time itself) is exact: the means are the
+/// full law's. A flight cut at θ before its answer also counts the mass
+/// whose retained time is past θ as unanswered there; that is a read of
+/// the step law, within its `thinning`, and no part of this.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FlightMoment {
+    fills: Vec<f64>,
+    mark: Vec<f64>,
+    seconds: Vec<f64>,
+    occupied: Vec<f64>,
+}
+
+impl FlightMoment {
+    fn exact(count: usize) -> Self {
+        Self { fills: vec![0.0; count + 2], mark: vec![0.0; count + 2], seconds: vec![0.0; count + 2], occupied: vec![0.0; count + 2] }
+    }
+
+    fn of(
+        table: &QueueContinuation, windows: &[f64], answers: &[super::model::AnswerMass], count: usize,
+    ) -> Result<Self> {
+        let mut moment = Self::exact(count);
+        let last = windows.len() - 1;
+        if last == 0 {
+            return Ok(moment);
+        }
+        for i in 1..=count {
+            let values = flight_windows(table, windows, i, false)?;
+            // Slope of piece [w_j, w_{j+1}], zero past the last window.
+            let slope = |j: usize, pick: fn(&(f64, f64, f64)) -> f64| if j >= last { 0.0 } else {
+                (pick(&values[j + 1]) - pick(&values[j])) / (windows[j + 1] - windows[j])
+            };
+            let (k, mark): (fn(&(f64, f64, f64)) -> f64, fn(&(f64, f64, f64)) -> f64) = (|value| value.0, |value| value.1);
+            let steepest = (0..last).map(|j| slope(j, k).abs()).fold(0.0, f64::max);
+            for answer in answers {
+                let (mut fills, mut marks, mut kinks, mut seconds, mut occupied) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                for j in 1..=last {
+                    let gap = answer.hinge_gap(windows[j]);
+                    if gap > 0.0 {
+                        let change = (slope(j, k) - slope(j - 1, k)).abs();
+                        fills += change * gap;
+                        marks += (slope(j, mark) - slope(j - 1, mark)).abs() * gap;
+                        kinks += windows[j] * change * gap;
+                    }
+                }
+                for j in 0..last {
+                    let curved = slope(j, k).abs() * answer.curvature_gap(windows[j], windows[j + 1]);
+                    seconds += 2.0 * curved;
+                    occupied += curved;
+                }
+                let whole = 0.5 * steepest * answer.variance;
+                moment.fills[i] += answer.mass * fills;
+                moment.mark[i] += answer.mass * marks;
+                moment.seconds[i] += answer.mass * (seconds.min(2.0 * whole) + kinks);
+                moment.occupied[i] += answer.mass * occupied.min(whole);
+            }
+        }
+        Ok(moment)
+    }
+}
+
+/// `answers`: the masses of the Cancel's answer law from its sending
+/// (`CommandClock::cancel_answers`); `end`: the last step of any in-flight
+/// answer law, to which `remaining` runs.
 fn cancel_flight(
-    table: &QueueContinuation, windows: &[f64], knots: &[f64], alive: &dyn Fn(f64) -> Result<f64>, count: usize,
+    table: &QueueContinuation, windows: &[f64], answers: &[super::model::AnswerMass], end: f64, count: usize,
     theta: f64, absolute: bool,
 ) -> Result<Flight> {
     let last = windows.len() - 1;
     // (K, K^C, |K^C|⁺) of the front position i at flight time θ: linear
     // between the published windows, the last one past them; position 0 is
     // filled.
-    let read = |node: usize, i: usize| -> Result<(f64, f64, f64)> {
-        let (k, k_mark) = table.window(node, i as i64)?;
-        Ok((k, k_mark, if absolute { table.window_abs(node, i as i64)? } else { 0.0 }))
-    };
-    let window3 = |i: usize, theta: f64| -> Result<(f64, f64, f64)> {
+    let nodes: Vec<Vec<(f64, f64, f64)>> = (0..=count).map(|i| if i == 0 { Ok(Vec::new()) } else {
+        flight_windows(table, windows, i, absolute)
+    }).collect::<Result<_>>()?;
+    let window3 = |i: usize, theta: f64| -> (f64, f64, f64) {
         if i == 0 {
-            return Ok((1.0, 0.0, 0.0));
+            return (1.0, 0.0, 0.0);
         }
         if last == 0 || theta <= 0.0 {
-            return Ok((0.0, 0.0, 0.0));
+            return (0.0, 0.0, 0.0);
         }
         if theta >= windows[last] {
-            return read(last, i);
+            return nodes[i][last];
         }
         let at = windows.partition_point(|&window| window <= theta) - 1;
-        let low = if at == 0 { (0.0, 0.0, 0.0) } else { read(at, i)? };
-        let high = read(at + 1, i)?;
+        let (low, high) = (nodes[i][at], nodes[i][at + 1]);
         let share = (theta - windows[at]) / (windows[at + 1] - windows[at]);
-        Ok((low.0 + share * (high.0 - low.0), low.1 + share * (high.1 - low.1), low.2 + share * (high.2 - low.2)))
+        (low.0 + share * (high.0 - low.0), low.1 + share * (high.1 - low.1), low.2 + share * (high.2 - low.2))
     };
-    let window = |i: usize, theta: f64| -> Result<f64> { window3(i, theta).map(|(k, _, _)| k) };
+    let window = |i: usize, theta: f64| -> f64 { window3(i, theta).0 };
+    // Answered by θ on the published step law: the masses whose retained
+    // time is at or before it.
+    let by = |answer: &&super::model::AnswerMass| answer.seconds <= theta;
+    let alive_at = (1.0 - answers.iter().filter(by).map(|answer| answer.mass).sum::<f64>()).max(0.0);
     let mut flight = Flight {
         answered: vec![0.0; count + 2], answered_mark: vec![0.0; count + 2],
         open: vec![0.0; count + 2], open_mark: vec![0.0; count + 2], occupied: vec![0.0; count + 2],
-        alive: alive(theta)?,
+        alive: alive_at,
         later: vec![0.0; count + 2], later_mark: vec![0.0; count + 2], remaining: vec![0.0; count + 2],
         answered_abs: vec![0.0; count + 2], open_abs: vec![0.0; count + 2], later_abs: vec![0.0; count + 2],
         answered_seconds: vec![0.0; count + 2],
         window: vec![0.0; count + 2], window_mark: vec![0.0; count + 2],
     };
-    let mut previous = 1.0;
-    for &knot in knots.iter().filter(|&&knot| knot >= 0.0 && knot <= theta) {
-        let now = alive(knot)?.min(previous);
-        let mass = previous - now;
-        previous = now;
-        if mass > 0.0 {
-            for i in 0..=count {
-                let (k, k_mark, k_abs) = window3(i, knot)?;
-                flight.answered[i] += mass * k;
-                flight.answered_mark[i] += mass * k_mark;
-                flight.answered_abs[i] += mass * k_abs;
-                flight.answered_seconds[i] += mass * knot * k;
-            }
+    for answer in answers.iter().filter(by) {
+        for i in 0..=count {
+            let (k, k_mark, k_abs) = window3(i, answer.mean_seconds);
+            flight.answered[i] += answer.mass * k;
+            flight.answered_mark[i] += answer.mass * k_mark;
+            flight.answered_abs[i] += answer.mass * k_abs;
+            flight.answered_seconds[i] += answer.mass * answer.mean_seconds * k;
         }
     }
     for i in 0..=count {
-        let (k, k_mark, k_abs) = window3(i, theta)?;
+        let (k, k_mark, k_abs) = window3(i, theta);
         flight.open[i] = flight.alive * k;
         flight.open_mark[i] = flight.alive * k_mark;
         flight.open_abs[i] = flight.alive * k_abs;
         flight.window[i] = k;
         flight.window_mark[i] = k_mark;
     }
-    let mut previous = flight.alive;
-    for &knot in knots.iter().filter(|&&knot| knot > theta) {
-        let now = alive(knot)?.min(previous);
-        let mass = previous - now;
-        previous = now;
-        if mass > 0.0 {
-            for i in 0..=count {
-                let (k, k_mark, k_abs) = window3(i, knot)?;
-                flight.later[i] += mass * k;
-                flight.later_mark[i] += mass * k_mark;
-                flight.later_abs[i] += mass * k_abs;
-            }
+    let mut unanswered = flight.alive;
+    for answer in answers.iter().filter(|answer| !by(answer)) {
+        unanswered = (unanswered - answer.mass).max(0.0);
+        for i in 0..=count {
+            let (k, k_mark, k_abs) = window3(i, answer.mean_seconds);
+            flight.later[i] += answer.mass * k;
+            flight.later_mark[i] += answer.mass * k_mark;
+            flight.later_abs[i] += answer.mass * k_abs;
         }
     }
     for i in 0..=count {
-        let (k, k_mark, k_abs) = window3(i, f64::INFINITY)?;
-        flight.later[i] += previous * k;
-        flight.later_mark[i] += previous * k_mark;
-        flight.later_abs[i] += previous * k_abs;
+        let (k, k_mark, k_abs) = window3(i, f64::INFINITY);
+        flight.later[i] += unanswered * k;
+        flight.later_mark[i] += unanswered * k_mark;
+        flight.later_abs[i] += unanswered * k_abs;
     }
-    let end = knots.last().copied().unwrap_or(theta).max(theta);
-    let mut tail: Vec<f64> = windows.iter().chain(knots).copied().filter(|&point| point > theta && point < end).collect();
-    tail.push(theta);
-    tail.push(end);
-    tail.sort_by(f64::total_cmp);
-    tail.dedup();
-    for pair in tail.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let weight = alive(a)? * (b - a) / 2.0;
-        for i in 0..=count {
-            flight.remaining[i] += weight * (window(i, a)? + window(i, b)?);
+    // ∫ alive·K over [from, to]: the survival starts at `start` and steps
+    // down by each of `steps` (time, mass) at its time (the mass's mean,
+    // within the interval), K linear between the windows.
+    let integral = |from: f64, to: f64, start: f64, steps: &mut Vec<(f64, f64)>, into: &mut [f64]| {
+        if !(to > from) {
+            return;
         }
-    }
-    // Breakpoints of the integrand on [0, θ].
-    let mut points: Vec<f64> = windows.iter().chain(knots).copied().filter(|&point| point > 0.0 && point < theta).collect();
-    points.push(0.0);
-    points.push(theta);
-    points.sort_by(f64::total_cmp);
-    points.dedup();
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let live = alive(a)?;
-        let weight = live * (b - a) / 2.0;
-        for i in 0..=count {
-            let (low, high) = (window(i, a)?, window(i, b)?);
-            flight.occupied[i] += weight * (low + high);
+        steps.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let mut breaks: Vec<f64> = windows.iter().copied().filter(|&point| point > from && point < to).collect();
+        breaks.extend(steps.iter().map(|step| step.0).filter(|&point| point > from && point < to));
+        breaks.push(from);
+        breaks.push(to);
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        let (mut live, mut next) = (start, 0);
+        for pair in breaks.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            while next < steps.len() && steps[next].0 <= a {
+                live = (live - steps[next].1).max(0.0);
+                next += 1;
+            }
+            let weight = live * (b - a) / 2.0;
+            for (i, slot) in into.iter_mut().enumerate().take(count + 1) {
+                *slot += weight * (window(i, a) + window(i, b));
+            }
         }
-    }
+    };
+    let end = end.max(theta);
+    let mut after: Vec<(f64, f64)> = answers.iter().filter(|answer| !by(answer))
+        .map(|answer| (answer.mean_seconds.clamp(theta, end), answer.mass)).collect();
+    integral(theta, end, flight.alive, &mut after, &mut flight.remaining);
+    let mut before: Vec<(f64, f64)> = answers.iter().filter(by).map(|answer| (answer.mean_seconds.min(theta), answer.mass)).collect();
+    integral(0.0, theta, 1.0, &mut before, &mut flight.occupied);
     Ok(flight)
 }
 
@@ -6626,14 +6773,19 @@ fn truncated_cycle(
     let knots = clock.in_flight_knots()?;
     let windows = &solved.windows;
     let last = windows.len() - 1;
-    let flight = |theta: f64| cancel_flight(table, windows, &knots, &alive, count, theta, true);
+    // The flights read the Cancel's answer masses at their means
+    // (`cancel_flight`); what that leaves open of the law's thinning is one
+    // bound for every flight (`FlightMoment`, term (3) below).
+    let cancel_answers = clock.cancel_answers()?;
+    let last_knot = knots.last().copied().unwrap_or(0.0);
+    work.charge(moment_work(cancel_answers.len(), windows.len(), count))?;
+    reserve_solver_items::<f64>(work, (count + 2).saturating_mul(4))?;
+    let moment = FlightMoment::of(table, windows, &cancel_answers, count)?;
+    let flight = |theta: f64| cancel_flight(table, windows, &cancel_answers, last_knot, count, theta, true);
     let mut flights: std::collections::HashMap<u64, std::rc::Rc<Flight>> = std::collections::HashMap::new();
-    // A flight reads the windows at every knot and breakpoint for every
-    // front position, and the answer law (binary search) at each of those
-    // times.
-    let search = (usize::BITS - clock.points().leading_zeros()) as usize + 1;
-    let flight_work = (knots.len() + windows.len() + 2).saturating_mul(3)
-        .saturating_mul((count + 2).saturating_mul(8).saturating_add(search));
+    // A flight reads the windows at every answer mass and breakpoint for
+    // every front position.
+    let flight_work = flight_work(cancel_answers.len(), windows.len(), count);
     // Past every answer step and in-flight window (θ_s) a flight differs
     // only in the never-answered share's holding, which grows by
     // `slope[i]` = never · K_i(last window) per second (front position i):
@@ -6644,7 +6796,7 @@ fn truncated_cycle(
             return Ok(std::rc::Rc::clone(found));
         }
         work.charge(flight_work)?;
-        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
+        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(14 + 3 * windows.len()))?;
         let made = std::rc::Rc::new(flight(theta)?);
         flights.insert(theta.to_bits(), std::rc::Rc::clone(&made));
         Ok(made)
@@ -7107,6 +7259,13 @@ fn truncated_cycle(
         // law's discretization; the fills an unanswered Cancel would add past
         // the last window, at most its lots; the holding of a never-answered
         // Cancel past its last answer step, at most its whole Keep holding.
+        // The discretization covers which masses count as answered by a
+        // flight's time (the step law at that time) and the Keep order's
+        // terminal flight, read at the law's steps. Each mass is then read
+        // at its mean: a receding end with front positions i = 1.. moves
+        // at most 2 Σ_i (the fills' error of position i) between its ends,
+        // and each end's seconds by the positions' time errors
+        // (`FlightMoment`; the improving ends read position 0, exact).
         let receded_total: f64 = (1..=g).map(|h| (0..count).map(|j| {
             let (now, before) = (&keep[h], &keep[h - 1]);
             live * ((now[j + 1].recede - now[j].recede) - (before[j + 1].recede - before[j].recede)).abs()
@@ -7117,9 +7276,12 @@ fn truncated_cycle(
         }).sum::<f64>()).sum();
         let flying = receded_total + improved_total + live * resting(&at[count], count);
         let flight_seconds = knots.last().copied().unwrap_or(0.0);
+        let moment_fills: f64 = moment.fills.iter().sum();
+        let moment_seconds: f64 = moment.seconds.iter().zip(&moment.occupied).map(|(seconds, occupied)| seconds + occupied).sum();
         add(
-            4.0 * discretization[1] * flying + 2.0 * unanswered_at_last * receded_total,
-            2.0 * discretization[1] * flying * flight_seconds + 2.0 * never * flying * whole_rest,
+            4.0 * discretization[1] * flying + 2.0 * unanswered_at_last * receded_total + 4.0 * receded_total * moment_fills,
+            2.0 * discretization[1] * flying * flight_seconds + 2.0 * never * flying * whole_rest
+                + 2.0 * receded_total * (moment_seconds + flight_seconds * moment_fills),
         );
         // (4) The terminal flight of a Keep order (above).
         add(2.0 * live * terminal_mass, 2.0 * live * terminal_seconds);
@@ -8062,6 +8224,74 @@ mod cycle_row_tests {
         queue_continuation(rows, &time, in_flight_seconds, false, pmfs, impacts, abs, removal, None, &mut work).unwrap()
     }
 
+    /// A Cancel flight read at the means of a thinned answer law against
+    /// the same flight read at every sample of the full law: the fills,
+    /// their price change, the ends' time moment and the front's time
+    /// differ by at most `FlightMoment`, position 0 by nothing.
+    #[test]
+    fn a_flight_read_at_the_means_is_within_its_moment_bound() {
+        use super::super::model::AnswerMass;
+        let rows = [
+            row(0.08, 0.30, -1.0, 0.0, None, true, Some((1, false))),
+            row(0.07, 0.25, 1.0, 0.0, None, true, Some((-1, true))),
+            row(0.20, 0.10, 0.0, 0.2, Some((-1, 1)), false, None),
+            row(0.20, 0.05, 0.0, -0.1, Some((1, 0)), false, None),
+            row(0.45, 0.50, 0.25, 0.0, None, false, None),
+        ];
+        let pmfs = vec![
+            ServicePmf { zero: 0.2, bins: vec![(1, 2, 0.15), (3, 5, 0.1)], tail: Some((6, 0.1, 0.5)) },
+            ServicePmf { zero: 0.1, bins: vec![(1, 1, 0.3), (2, 4, 0.1)], tail: Some((5, 0.15, 0.6)) },
+        ];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { -1.5 })).collect();
+        let abs: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { 1.5 })).collect();
+        let removal = QueueContinuationRemoval {
+            per_lot_rates: [0.3, 0.4], ahead_odds: 1.5, level_lots: [8, 10], own_lots: 3, position_limits: [12, 12],
+        };
+        let solved = solved_under_poisson(&rows, 0.3, &pmfs, &impacts, &abs, &removal);
+        let windows = &solved.windows;
+        assert!(windows.len() > 3 && windows[0] == 0.0);
+        // The full law: 480 samples between 3 ms and 0.25 s, 2 % of them
+        // never answered. Thinned: every 24 samples one mass.
+        let full: Vec<AnswerMass> = {
+            let mut times: Vec<f64> = (0..480_u64).map(|index| {
+                let u = (index.wrapping_mul(2_654_435_761) % 1_000_003) as f64 / 1_000_003.0;
+                (0.003 - 0.04 * (1.0 - 0.998 * u).ln()).min(0.25)
+            }).collect();
+            times.sort_by(f64::total_cmp);
+            times.into_iter().map(|seconds| AnswerMass { seconds, mean_seconds: seconds, variance: 0.0, mass: 0.98 / 480.0 }).collect()
+        };
+        let thinned: Vec<AnswerMass> = full.chunks(24).map(|group| {
+            let mass: f64 = group.iter().map(|answer| answer.mass).sum();
+            let mean = group.iter().map(|answer| answer.mass * answer.seconds).sum::<f64>() / mass;
+            let variance = group.iter().map(|answer| answer.mass * (answer.seconds - mean).powi(2)).sum::<f64>() / mass;
+            AnswerMass { seconds: group[group.len() - 1].seconds, mean_seconds: mean, variance, mass }
+        }).collect();
+        let count = 3;
+        let settled = windows[windows.len() - 1].max(0.25);
+        for table in &solved.sides {
+            let exact = super::cancel_flight(table, windows, &full, 0.25, count, settled, false).unwrap();
+            let read = super::cancel_flight(table, windows, &thinned, 0.25, count, settled, false).unwrap();
+            let moment = super::FlightMoment::of(table, windows, &thinned, count).unwrap();
+            assert_eq!(super::FlightMoment::of(table, windows, &full, count).unwrap(), super::FlightMoment::exact(count));
+            assert!((exact.alive - 0.02).abs() < 1e-12 && (read.alive - exact.alive).abs() < 1e-12);
+            for i in 0..=count {
+                let rounding = 1e-13;
+                let pairs = [
+                    (read.answered[i] - exact.answered[i], moment.fills[i]),
+                    (read.answered_mark[i] - exact.answered_mark[i], moment.mark[i]),
+                    (read.answered_seconds[i] - exact.answered_seconds[i], moment.seconds[i]),
+                    (read.occupied[i] - exact.occupied[i], moment.occupied[i]),
+                ];
+                for (kind, (apart, bound)) in pairs.into_iter().enumerate() {
+                    assert!(apart.abs() <= bound + rounding, "position {i} kind {kind}: {apart:e} past {bound:e}");
+                    if i == 0 {
+                        assert_eq!(bound, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
     /// The bin sums published with the tables give, for a quantity law of
     /// the same bins but other masses (another cut's class law), bit for
     /// bit the convolution of the tables themselves.
@@ -8149,6 +8379,12 @@ mod cycle_row_tests {
             answered_seconds: vec![0.02, 0.008, 0.007, 0.006, 0.0],
             window: vec![1.0, 0.40, 0.35, 0.30, 0.0], window_mark: vec![0.0, 0.03, 0.06, 0.09, 0.0],
         };
+        // What the reads leave open, per front position: the rows' bounds
+        // mix into the whole cycle's as the variations do.
+        let moment = super::FlightMoment {
+            fills: vec![0.0, 0.004, 0.003, 0.002, 0.0], mark: vec![0.0, 0.001, 0.002, 0.003, 0.0],
+            seconds: vec![0.0, 0.0004, 0.0003, 0.0002, 0.0], occupied: vec![0.0, 0.0002, 0.0001, 0.0001, 0.0],
+        };
         let margins = [0.0, 1.0, 1.1, 1.25];
         for side in [-1_i8, 1] {
             let table = &solved.sides[usize::from(side > 0)];
@@ -8180,9 +8416,9 @@ mod cycle_row_tests {
                     None => table.lot(queue + j).unwrap(),
                 }).collect()
             };
-            let whole = cycle_branch(1.0, &steps(None), &flight, 0.3, 0.7, 1.3, &margins);
+            let whole = cycle_branch(1.0, &steps(None), &flight, &moment, 0.3, 0.7, 1.3, &margins);
             let branches: Vec<_> = (0..rows.len())
-                .map(|index| cycle_branch(rows[index].probability, &steps(Some(index)), &flight, 0.3, 0.7, 1.3, &margins)).collect();
+                .map(|index| cycle_branch(rows[index].probability, &steps(Some(index)), &flight, &moment, 0.3, 0.7, 1.3, &margins)).collect();
             let mix = |field: &dyn Fn(&super::CycleRow) -> f64| branches.iter().map(|row| row.probability * field(row)).sum::<f64>();
             let close = |ours: f64, theirs: f64| (ours - theirs).abs() <= 1e-12 * theirs.abs().max(1.0);
             assert!(close(mix(&|row| row.profit), whole.profit), "side {side} profit");
@@ -8192,6 +8428,7 @@ mod cycle_row_tests {
                 assert!(close(mix(&|row| row.ended[k]), whole.ended[k]), "side {side} ended {k}");
                 assert!(close(mix(&|row| row.holding[k]), whole.holding[k]), "side {side} holding {k}");
                 assert!(close(mix(&|row| row.flight_fills[k]), whole.flight_fills[k]), "side {side} flight fills {k}");
+                assert!(close(mix(&|row| row.thinned_fills[k]), whole.thinned_fills[k]), "side {side} thinned fills {k}");
             }
             // The ends' time moments by entry: each kind of end reads its
             // own time moment (S_R, and D − F − S_R for the improving
@@ -8223,7 +8460,8 @@ mod cycle_row_tests {
         use super::{CycleRow, FlightSlack, PostDelay, ReferenceCycle, RejectionLaw};
         let branch = |probability: f64| CycleRow {
             probability, ended: vec![0.5, 0.5], ended_seconds: vec![0.5, 0.5], holding: vec![1.0, 0.0], profit: 0.0, requests: 1.0,
-            capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2], unanswered: 0.0,
+            capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2],
+            thinned: FlightSlack::default(), thinned_fills: vec![0.0; 2], unanswered: 0.0,
         };
         let cycle = ReferenceCycle {
             side: 1, rows: vec![branch(0.2), branch(0.3), branch(0.5)],
