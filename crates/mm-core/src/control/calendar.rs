@@ -1662,7 +1662,14 @@ pub(crate) fn calendar_values(
     let mut last_reads: Vec<Option<WindowRead>> = Vec::new();
     let mut last_masses: Vec<Option<Evaluated>> = Vec::new();
     let mut last_whole = false;
+    // The step's last halving and the residual it was halved at (`pays`).
     let mut halved: Option<f64> = None;
+    // A band's recursion stops where its band is narrow enough, not known
+    // ahead: its span is estimated as W·2^k (W one read window), the least
+    // such at or above the time elapsed plus one window, only growing
+    // (`resolved`).
+    let band_window = (window.seconds + post_last).max(f64::MIN_POSITIVE);
+    let mut band_span = band_window;
     // A step just doubled: the step before it and its amplification; and
     // the longest step that did not amplify the errors more per second.
     let mut grown: Option<(f64, f64)> = None;
@@ -1961,26 +1968,51 @@ pub(crate) fn calendar_values(
             }
             let certified = amplified.is_some();
             // The step's own residual against what the gate resolves over
-            // the span at this rate, or the residual the step leaves alone.
-            let resolved = inputs.resolution * taken / (4.0 * (now - origin));
+            // the span the recursion runs, at this rate, or the residual the
+            // step leaves alone. The publication's recursion runs to `now`:
+            // each step may leave resolution·Δ/(4·(now − origin)), a quarter
+            // of the resolution in all. A band's runs to where its band is
+            // narrow enough, not known ahead: over the level k of its span
+            // estimate S_k = W·2^k each step may leave resolution·Δ/(4·S_k)
+            // · W/S_k; the level covers at most S_k/2 seconds, so it leaves
+            // at most resolution·2^{−k}/8, and every level together at most
+            // a quarter of the resolution, wherever the band stops.
+            let resolved = if inputs.band.is_some() {
+                while (time - origin) + band_window > band_span {
+                    band_span *= 2.0;
+                }
+                inputs.resolution * taken / (4.0 * band_span) * (band_window / band_span)
+            } else {
+                inputs.resolution * taken / (4.0 * (now - origin))
+            };
             let target = resolved.max(0.5 * standing);
             let ratio = moving / target.max(f64::MIN_POSITIVE);
-            // Halving must pay: a step whose half left the ratio where it
-            // was (a kink the window keeps) is not halved again.
-            let pays = halved.is_none_or(|before| ratio <= 0.75 * before);
+            // Halving must pay: after a halving the step's own residual must
+            // have fallen by at least half (its first order: a kink the
+            // window keeps, or a residual at the floor of the interpolation
+            // or of the rounding, does not), and it is never halved below
+            // the rounding of the values themselves, where the predictor's
+            // slope (a divided difference over the step) is rounding and a
+            // shorter explicit step is unstable, not more accurate. A step
+            // not halved further is taken with its residual in its error.
+            let rounding = 64.0 * f64::EPSILON * quoting.iter().map(|&at| values[at].abs()).fold(0.0_f64, f64::max);
+            let pays = halved.is_none_or(|before| moving <= 0.5 * before) && moving > rounding;
             let can_halve = taken > afforded.max(f64::MIN_POSITIVE) * 2.0 && taken > 4.0 * f64::EPSILON * time;
             if !certified && can_halve {
                 step = 0.5 * taken;
                 ceiling = ceiling.min(step);
                 retry = true;
             } else if certified && ratio > 1.0 && can_halve && pays {
-                halved = Some(ratio);
+                halved = Some(moving);
                 step = 0.5 * taken;
                 retry = true;
             } else if !certified {
                 return Err(format!("Unknown: calendar recursion stopped (its error has no bound: the mass that reads inside a step of {taken:.3} s does not contract) at {previous_time:.0} s left, before {now:.0} s: later values not computed; computed {} times",
                     output.times).into());
             } else {
+                if quoting.iter().any(|&at| evaluated[at].as_ref().is_some_and(|result| !result.value.is_finite()) || !solved[at].is_finite()) {
+                    return Err(format!("Unknown: calendar values are not finite at {time:.3} s left (step {taken:.3e} s): nothing is published").into());
+                }
                 steps = trial;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
@@ -2711,6 +2743,36 @@ mod tests {
         let low = edge(3.0, 3.0).read(Some(&read), 1.0, &read.tangents(1.0));
         assert!(low >= 8.0 - 1e-12, "{low}");
         assert!(read.weight(3.0) > 0.0 && read.weight(3.0) < 1.0);
+    }
+
+    /// With every local residual zero the whole-cycle recursion keeps its
+    /// certificate and runs to its clock: a quote at 0 lots whose cycle
+    /// ends after 1 s, half back at itself unfilled and half one lot filled
+    /// (a state that waits); no reward or holding, so g = b = 0 and V = 0.
+    /// From a settlement at 10 s to 200 s left the errors stay zero and
+    /// the step is never halved towards the rounding (#683 follow-up: it
+    /// was halved to 1e-11 s, where the explicit step diverged).
+    #[test]
+    fn a_zero_residual_recursion_runs_to_its_clock() {
+        let allocation = accepted();
+        let cycle = cycle_of(&[(0.5, 0.5), (0.5, 0.5)], &[1.0, 0.0], Vec::new());
+        let inputs = CalendarInputs {
+            lots: vec![0, 1], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+            gain: &[0.0, 0.0], bias: &[0.0, 0.0], step_seconds: 1.0,
+            window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }, resolution: 1e-4,
+            start: Some(CalendarStart {
+                time: 10.0, values: vec![0.0, 0.0], errors: vec![0.0; 2], line: vec![0.0, 0.0],
+                below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true], lacking: vec![false; 2], hull: 0.0,
+            }), band: None,
+        };
+        let mut work: usize = 1 << 26;
+        let output = calendar_values(&inputs, 300.0, 200.0, 190.0, None, &mut work).unwrap();
+        assert!(output.at_now.iter().all(|value| value.abs() <= 1e-12), "{:?}", output.at_now);
+        assert!(output.value_errors.iter().flatten().all(|error| error.is_finite() && *error <= 1e-12), "{:?}", output.value_errors.last());
+        // At most one step per rounding of the time left would be 1e13;
+        // the steps stay at the scale of the cycles.
+        assert!(output.times <= 2_000, "{} steps", output.times);
     }
 
     /// #407 P0 A, the conditional-duration counterexample read whole: a
