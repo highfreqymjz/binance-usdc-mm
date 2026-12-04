@@ -3239,23 +3239,28 @@ impl State {
         let mut running_bound = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
             review.borrow_mut().cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
         };
-        // Near a boundary the calendar the values need is solved once on its
-        // first nodes (the doubling grid, or the source's), with no
-        // refinement: its cells and truncation are published in the values'
-        // errors, inside the action difference's budget (R3 §7, §11), so
-        // an advantage within them orders nothing. It is requested inside the
-        // evaluation, before the scan and the materialization, so a
-        // refinement there would take their time (the lead's condition: only
-        // after the scan, the materialization and the evaluation, with time
-        // and memory free).
+        // Near a boundary the calendar the values need is solved by the
+        // kernel's collocation (`kernel::CalendarRequest`): without a
+        // separate error target (`refine`) the tables' error target is the
+        // stop target, and the kernel raises the collocation's order until
+        // its error estimate is within it. Its estimate and truncation are
+        // published in the values' errors, inside the action difference's
+        // budget (R3 §7, §11), so an advantage within them orders nothing.
         let refine: Option<f64> = None;
         let mut request_calendar = |deadline: Option<std::time::Instant>, work: &mut dyn SolverWork| -> Result<()> {
-            // Solved once (no refinement) the calendar runs on the solve's own
-            // budget: the values near a boundary need it. A refinement keeps
-            // to the stage's deadline (the kernel keeps its last finished
-            // calendar and stops refining when the next solve would not fit,
-            // `kernel::CalendarRequest`).
-            let deadline = if refine.is_some() { deadline } else { None };
+            // The raising of the order is bounded by the solve's own time
+            // and work, not by this stage's share of them: the kernel's
+            // first solve runs whatever it takes (the values near a
+            // boundary need a calendar), every later one only if the last
+            // measured solve, scaled to it, fits the work and the time the
+            // whole solve has left (`SolverWork::time_left`); it then keeps
+            // its last finished calendar and reports the estimate reached.
+            // The stage's share is not passed: at a renewal the plan gives
+            // this stage what it took before any calendar was solved in it
+            // (some 30 ms), which would leave every renewal the lowest
+            // order's tables.
+            let _ = deadline;
+            let deadline: Option<std::time::Instant> = None;
             let removal = model.execution.queue_removal.as_ref()
                 .ok_or("Unknown: no released law of the queue ahead leaving without a trade")?;
             let law = review.borrow_mut().queue_service_law(
