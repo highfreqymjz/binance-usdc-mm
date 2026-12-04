@@ -1965,6 +1965,25 @@ impl<'a> SideClasses<'a> {
     }
 }
 
+/// PROTOTYPE: T_k^(q)(y), k ≤ `degree`, q < `orders`, into out[q·(degree + 1) + k]:
+/// T_{k+1}^(q) = 2y T_k^(q) + 2q T_k^(q−1) − T_{k−1}^(q).
+fn chebyshev_derivatives(y: f64, degree: usize, orders: usize, out: &mut [f64]) {
+    let stride = degree + 1;
+    out[..orders * stride].fill(0.0);
+    out[0] = 1.0;
+    if degree >= 1 {
+        out[1] = y;
+        if orders > 1 {
+            out[stride + 1] = 1.0;
+        }
+    }
+    for k in 2..=degree {
+        for q in 0..orders {
+            out[q * stride + k] = 2.0 * y * out[q * stride + k - 1] + if q > 0 { 2.0 * q as f64 * out[(q - 1) * stride + k - 1] } else { 0.0 } - out[q * stride + k - 2];
+        }
+    }
+}
+
 /// Chebyshev–Lobatto points of degree n on [0, 1]: sin²(πj/2n), j = 0..=n.
 fn lobatto_points(n: usize) -> Vec<f64> {
     (0..=n).map(|j| (std::f64::consts::FRAC_PI_2 * j as f64 / n as f64).sin().powi(2)).collect()
@@ -2907,8 +2926,14 @@ fn calendar_collocation(
     let prototype = std::env::var_os("K6_CERTIFICATE_PROTOTYPE").is_some() && !in_flight;
     const PROTOTYPE_J: usize = 6;
     let node_transform = chebyshev(order);
-    let mut prototype_series = vec![0.0_f64; if prototype { points * segments * (order + 1) } else { 0 }];
-    let (mut prototype_seconds, mut prototype_sum, mut prototype_terms) = (0.0_f64, 0.0_f64, 0_usize);
+    let prototype_cache = std::env::var_os("K6_CERTIFICATE_CACHE").is_some();
+    let mut prototype_series = vec![0.0_f64; if prototype { points * (order + 1) } else { 0 }];
+    // Seconds of: the integrals, the midpoint derivatives, the top-order bounds, the per-position set-up.
+    let (mut prototype_seconds, mut prototype_terms) = ([0.0_f64; 4], 0_usize);
+    let mut prototype_piece_sups: Vec<f64> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut prototype_cells: Vec<Option<(Vec<(usize, Vec<f64>)>, Vec<(usize, [f64; 15], Vec<f64>)>)>> = Vec::new();
+    let (mut prototype_running, mut prototype_estimate, mut prototype_worst) = (0.0_f64, 0.0_f64, [0.0_f64; 5]);
     let (mut prototype_residual, mut prototype_defect) = (0.0_f64, 0.0_f64);
     // Per position and read (the table itself, then through each serving measure's quantity law), the
     // read's derivatives in the time at u = 0, orders < J; and the mismatch of each D^(j) with the central
@@ -3555,105 +3580,145 @@ fn calendar_collocation(
         values[(x - 1) * (nodes + 1) * CAL_KINDS..x * (nodes + 1) * CAL_KINDS].copy_from_slice(&solved[CAL_KINDS..(nodes + 2) * CAL_KINDS]);
         errors[(x - 1) * 2 * CAL_KINDS..(x - 1) * 2 * CAL_KINDS + CAL_KINDS].copy_from_slice(&error[0]);
         errors[(x - 1) * 2 * CAL_KINDS + CAL_KINDS..x * 2 * CAL_KINDS].copy_from_slice(&error[1]);
-        if prototype {
+        if prototype && segments == 1 {
+            const J: usize = PROTOTYPE_J;
             let began = std::time::Instant::now();
-            // Each point's read of A at the nodes of each segment (the known reads and the lot's own
-            // table), as the coefficients of T_k(y), y = 1 − 2z.
+            let degree = order + 1;
+            let span = grid.span(0);
+            // Each point's read of A at the nodes (the known reads and the lot's own table) as the
+            // coefficients of T_k(y), y = 1 − 2z; the lot's own table (P) and its reads through each
+            // quantity law the same way.
             for point in 0..points {
                 let from = &combined[point * (nodes + 2) * CAL_KINDS..(point + 1) * (nodes + 2) * CAL_KINDS];
-                for segment in 0..segments {
-                    let into = &mut prototype_series[(point * segments + segment) * (order + 1)..(point * segments + segment + 1) * (order + 1)];
-                    for (k, value) in into.iter_mut().enumerate() {
-                        *value = (0..=order).map(|j| {
-                            let node = segment * order + j;
-                            let read = if node == 0 { 0.0 } else { from[node * CAL_KINDS + CAL_FILL] + own[point][0] * solved[node * CAL_KINDS + CAL_FILL] };
-                            node_transform[k * (order + 1) + j] * read
-                        }).sum();
-                    }
+                let into = &mut prototype_series[point * degree..(point + 1) * degree];
+                for (k, value) in into.iter_mut().enumerate() {
+                    *value = (1..=order).map(|node| node_transform[k * degree + node]
+                        * (from[node * CAL_KINDS + CAL_FILL] + own[point][0] * solved[node * CAL_KINDS + CAL_FILL])).sum();
                 }
             }
-            let cells = 8 * order;
-            // Σ_k a_k T_k^(m)(y), m < J: T_{k+1}^(m) = 2y T_k^(m) + 2m T_k^(m−1) − T_{k−1}^(m).
-            let by_y = |series: &[f64], y: f64| -> [f64; PROTOTYPE_J] {
-                let mut derivatives = [[0.0_f64; PROTOTYPE_J]; 3];
-                derivatives[0][0] = 1.0;
-                derivatives[1][0] = y;
-                derivatives[1][1] = 1.0;
-                let mut out = [0.0_f64; PROTOTYPE_J];
-                out[0] = series[0] + series[1] * y;
-                out[1] = series[1];
-                for k in 2..series.len() {
-                    let (before, last) = (derivatives[(k - 2) % 3], derivatives[(k - 1) % 3]);
-                    let next = &mut derivatives[k % 3];
-                    for m in 0..PROTOTYPE_J {
-                        next[m] = 2.0 * y * last[m] + if m > 0 { 2.0 * m as f64 * last[m - 1] } else { 0.0 } - before[m];
-                        out[m] += series[k] * next[m];
-                    }
-                }
-                out
+            let series_of = |read: usize| -> Vec<f64> {
+                (0..=order).map(|k| (1..=order).map(|node| node_transform[k * degree + node] * if read == 0 {
+                    solved[node * CAL_KINDS + CAL_FILL]
+                } else {
+                    history[here + node * per_node + CAL_KINDS * read + CAL_FILL]
+                }).sum()).collect()
             };
-            // The same in s (d/ds = −(2/width) d/dy) and, for a read, in the time u:
-            // (v₀ + u − c)^−l Π_{i<l} (d/ds − i).
-            let by_s = |series: &[f64], y: f64, width: f64| -> [f64; PROTOTYPE_J] {
-                let (mut out, mut factor) = (by_y(series, y), 1.0_f64);
-                for value in out.iter_mut() {
-                    *value *= factor;
-                    factor *= -2.0 / width;
-                }
-                out
-            };
-            let by_u = |series: &[f64], u: f64, segment: usize| -> [f64; PROTOTYPE_J] {
-                let width = grid.span(segment);
-                let y = 1.0 - 2.0 * (((u - grid.breaks[segment]) / grid.scale).ln_1p() / width).clamp(0.0, 1.0);
-                let in_s = by_s(series, y, width);
-                let reach = grid.scale + u - grid.breaks[segment];
-                let (mut out, mut stirling, mut power) = ([0.0_f64; PROTOTYPE_J], [0.0_f64; PROTOTYPE_J], 1.0_f64);
-                stirling[0] = 1.0;
-                for l in 0..PROTOTYPE_J {
-                    if l > 0 {
-                        for m in (0..=l).rev() {
-                            stirling[m] = if m > 0 { stirling[m - 1] } else { 0.0 } - (l as f64 - 1.0) * stirling[m];
-                        }
-                        power /= reach;
-                    }
-                    out[l] = power * (0..=l).map(|m| stirling[m] * in_s[m]).sum::<f64>();
-                }
-                out
-            };
-            // The lot's own table as a series (P), one segment.
-            let own_series: Vec<f64> = (0..=order).map(|k| (1..=order).map(|j| node_transform[k * (order + 1) + j] * solved[j * CAL_KINDS + CAL_FILL]).sum()).collect();
-            let (mut interpolated, mut lagrange) = (vec![0.0_f64; order + 1], [0.0_f64; 15]);
-            // The reads of this position at u = 0: the table itself, and through each quantity law.
-            {
-                let into = &mut prototype_zero[(x - 1) * (1 + m) * PROTOTYPE_J..x * (1 + m) * PROTOTYPE_J];
-                into[..PROTOTYPE_J].copy_from_slice(&by_u(&own_series, 0.0, 0));
-                for at in 0..m {
-                    let through: Vec<f64> = (0..=order).map(|k| (1..=order)
-                        .map(|j| node_transform[k * (order + 1) + j] * history[here + j * per_node + CAL_KINDS * (1 + at) + CAL_FILL]).sum()).collect();
-                    into[(1 + at) * PROTOTYPE_J..(2 + at) * PROTOTYPE_J].copy_from_slice(&by_u(&through, 0.0, 0));
+            let read_series: Vec<Vec<f64>> = (0..=m).map(series_of).collect();
+            // Π_{i<l}(d/ds − i) as coefficients of (d/ds)^m, l ≤ J.
+            let mut first = [[0.0_f64; J + 1]; J + 1];
+            first[0][0] = 1.0;
+            for l in 1..=J {
+                for k in 0..=l {
+                    first[l][k] = if k > 0 { first[l - 1][k - 1] } else { 0.0 } - (l as f64 - 1.0) * first[l - 1][k];
                 }
             }
-            let law = time.analytic.ok_or("the certificate prototype needs the time law's analytic form")?;
-            let binomial = |top: usize, choose: usize| (0..choose).fold(1.0_f64, |value, i| value * (top - i) as f64 / (i + 1) as f64);
-            // Stirling numbers of the second kind S2(j, l), j, l ≤ J.
-            let mut second = [[0.0_f64; PROTOTYPE_J + 1]; PROTOTYPE_J + 1];
+            let mut second = [[0.0_f64; J + 1]; J + 1];
             second[0][0] = 1.0;
-            for j in 1..=PROTOTYPE_J {
-                for l in 1..=j {
-                    second[j][l] = l as f64 * second[j - 1][l] + second[j - 1][l - 1];
+            for a in 1..=J {
+                for l in 1..=a {
+                    second[a][l] = l as f64 * second[a - 1][l] + second[a - 1][l - 1];
                 }
             }
-            let mut cell_derivatives = vec![[0.0_f64; PROTOTYPE_J]; cells];
-            for segment in 0..segments.min(1) {
-                for cell in 0..cells {
-                    let z = (cell as f64 + 0.5) / cells as f64;
-                    let v = grid.time(segment, z);
-                    let (mut sums, mut direct_fill) = ([0.0_f64; PROTOTYPE_J], 0.0_f64);
-                    let mut add = |series: &[f64], u: f64, weight: f64, sums: &mut [f64; PROTOTYPE_J]| {
-                        for (sum, value) in sums.iter_mut().zip(by_u(series, u, grid.segment_of(u))) {
-                            *sum += weight * value;
-                        }
-                    };
+            let binomial = |top: usize, choose: usize| (0..choose).fold(1.0_f64, |value, i| value * (top - i) as f64 / (i + 1) as f64);
+            // The u-derivatives l < J of every T_k(y(u)) at the read's time u: out[l·degree + k].
+            let basis_at = |u: f64, out: &mut [f64], scratch: &mut [f64]| {
+                let y = 1.0 - 2.0 * ((u / grid.scale).ln_1p() / span).clamp(0.0, 1.0);
+                chebyshev_derivatives(y, order, J, scratch);
+                let reach = grid.scale + u;
+                for l in 0..J {
+                    for k in 0..degree {
+                        out[l * degree + k] = (0..=l).map(|q| first[l][q] * (-2.0 / span).powi(q as i32) * scratch[q * degree + k]).sum::<f64>() / reach.powi(l as i32);
+                    }
+                }
+            };
+            // The reads of this position at u = 0, orders < J: the table, then through each quantity law.
+            {
+                let (mut table, mut scratch) = (vec![0.0_f64; J * degree], vec![0.0_f64; J * degree]);
+                basis_at(0.0, &mut table, &mut scratch);
+                let into = &mut prototype_zero[(x - 1) * (1 + m) * J..x * (1 + m) * J];
+                for (read, series) in read_series.iter().enumerate() {
+                    for l in 0..J {
+                        into[read * J + l] = series.iter().zip(&table[l * degree..(l + 1) * degree]).map(|(a, b)| a * b).sum();
+                    }
+                }
+            }
+            // sup over each piece of the read's time (uniform in s) of every read's u-derivatives, orders
+            // ≤ J, by finite Taylor sums of the series at the piece's middle: the largest over the
+            // positions so far (a read after K removals is one of them).
+            let piece_count = (span / 0.1).ceil().max(1.0) as usize;
+            if prototype_piece_sups.is_empty() {
+                prototype_piece_sups = vec![0.0_f64; (1 + m) * piece_count * (J + 1)];
+            }
+            let all_orders = |series: &[f64], y: f64, half: f64, scratch: &mut Vec<f64>| -> [f64; J + 1] {
+                // sup over |s − s_mid| ≤ half of |Q^(q)(s)|, q ≤ J: Σ_i |Q^(q+i)(mid)| half^i / i!.
+                scratch.resize(degree * degree, 0.0);
+                chebyshev_derivatives(y, order, degree, scratch);
+                let at: Vec<f64> = (0..degree).map(|q| (2.0 / span).powi(q as i32)
+                    * series.iter().zip(&scratch[q * degree..(q + 1) * degree]).map(|(a, b)| a * b).sum::<f64>().abs()).collect();
+                let mut out = [0.0_f64; J + 1];
+                for (q, value) in out.iter_mut().enumerate() {
+                    let mut term = 1.0_f64;
+                    for i in 0..degree - q.min(order) {
+                        *value += at[(q + i).min(order)] * if q + i <= order { term } else { 0.0 };
+                        term *= half / (i + 1) as f64;
+                    }
+                }
+                out
+            };
+            let mut scratch_all = Vec::new();
+            for (read, series) in read_series.iter().enumerate() {
+                for piece in 0..piece_count {
+                    let (low, high) = (span * piece as f64 / piece_count as f64, span * (piece + 1) as f64 / piece_count as f64);
+                    let sups = all_orders(series, 1.0 - (low + high) / span, (high - low) / 2.0, &mut scratch_all);
+                    let reach = grid.scale * low.exp();
+                    for l in 0..=J {
+                        let bound = (0..=l).map(|q| first[l][q].abs() * sups[q]).sum::<f64>() / reach.powi(l as i32);
+                        let held = &mut prototype_piece_sups[(read * piece_count + piece) * (J + 1) + l];
+                        *held = held.max(bound);
+                    }
+                }
+            }
+            // max over K of |Δ^l g(K)|, l < J, of every vector g the mixtures read: each read's derivatives
+            // at u = 0 (orders < J) and each serving measure's tail.
+            let lots = ahead.unsigned_abs() as usize;
+            let vectors = (1 + m) * J + m;
+            let value_at = |removed: usize, vector: usize| -> f64 {
+                if vector < (1 + m) * J {
+                    prototype_zero[(x - 1 - removed) * (1 + m) * J + vector]
+                } else {
+                    pmfs[classes.serving[vector - (1 + m) * J]].tail(position - removed as i64)
+                }
+            };
+            let mut largest = vec![0.0_f64; vectors * J];
+            for l in 0..J.min(lots + 1) {
+                for removed in 0..=lots - l {
+                    for vector in 0..vectors {
+                        let difference = (0..=l).map(|q| if (l - q) % 2 == 0 { 1.0 } else { -1.0 } * binomial(l, q) * value_at(removed + q, vector)).sum::<f64>().abs();
+                        let held = &mut largest[vector * J + l];
+                        *held = held.max(difference);
+                    }
+                }
+            }
+            prototype_seconds[3] += began.elapsed().as_secs_f64();
+            let law = time.analytic.ok_or("the certificate prototype needs the time law's analytic form")?;
+            let cells = 8 * order;
+            if prototype_cells.len() != cells {
+                prototype_cells = (0..cells).map(|_| None).collect();
+            }
+            let step = span / cells as f64;
+            let mut cell_derivatives = vec![[0.0_f64; J]; cells];
+            let (mut interpolated, mut lagrange) = (vec![0.0_f64; degree], [0.0_f64; 15]);
+            let (mut certificate, mut certificate_parts) = (0.0_f64, (0.0_f64, 0.0_f64));
+            for cell in 0..cells {
+                let z = (cell as f64 + 0.5) / cells as f64;
+                let v = grid.time(0, z);
+                // (1) The integrals: the point reads of the cell (the full panels' points, then the panel
+                // that holds v in pieces of the read's time that double from v₀), each with the
+                // derivatives of the basis at its read's time; held from the first position when cached.
+                let clock = std::time::Instant::now();
+                if prototype_cells[cell].is_none() || !prototype_cache {
+                    let (mut full, mut part) = (Vec::new(), Vec::new());
+                    let mut scratch = vec![0.0_f64; J * degree];
                     for panel in 0..panels {
                         let (a, b) = (edges[panel], edges[panel + 1]);
                         if a >= v {
@@ -3661,38 +3726,27 @@ fn calendar_collocation(
                         }
                         if b <= v {
                             for index in 0..15 {
-                                let point = 15 * panel + index;
-                                add(&prototype_series[point * segments * (order + 1)..(point * segments + 1) * (order + 1)], v - point_seconds[point], 1.0, &mut sums);
-                                direct_fill += direct[point][CAL_FILL];
-                                prototype_terms += 1;
+                                let mut table = vec![0.0_f64; J * degree];
+                                basis_at(v - point_seconds[15 * panel + index], &mut table, &mut scratch);
+                                full.push((15 * panel + index, table));
                             }
                             continue;
                         }
-                        // The panel that holds v: [a, v] in pieces of the read's time u that double from
-                        // v₀ (the read is a series in ln(1 + u/v₀)), the step's part of the integrand
-                        // interpolated through the panel's 15 points.
                         let (center, half) = (a.midpoint(b), (b - a) / 2.0);
                         let (mut near, mut reach) = (0.0_f64, grid.scale);
                         while near < v - a {
                             let far = (near + reach).min(v - a);
                             let (middle, piece) = (v - near.midpoint(far), (far - near) / 2.0);
                             for &(node, weight, _) in &rule {
-                                let time = middle + piece * node;
-                                lagrange_basis(&kronrod_points, &kronrod_weights, (time - center) / half, &mut lagrange);
-                                interpolated.fill(0.0);
-                                let mut direct_rate = 0.0_f64;
-                                for (index, &ell) in lagrange.iter().enumerate() {
-                                    let point = 15 * panel + index;
-                                    let per_time = ell / (half * rule[index].1);
-                                    direct_rate += per_time * direct[point][CAL_FILL];
-                                    let series = &prototype_series[point * segments * (order + 1)..(point * segments + 1) * (order + 1)];
-                                    for (value, &held) in interpolated.iter_mut().zip(series) {
-                                        *value += per_time * held;
-                                    }
+                                let moment = middle + piece * node;
+                                lagrange_basis(&kronrod_points, &kronrod_weights, (moment - center) / half, &mut lagrange);
+                                let mut per_time = [0.0_f64; 15];
+                                for (index, value) in per_time.iter_mut().enumerate() {
+                                    *value = piece * weight * lagrange[index] / (half * rule[index].1);
                                 }
-                                add(&interpolated, v - time, piece * weight, &mut sums);
-                                direct_fill += piece * weight * direct_rate;
-                                prototype_terms += 1;
+                                let mut table = vec![0.0_f64; J * degree];
+                                basis_at(v - moment, &mut table, &mut scratch);
+                                part.push((panel, per_time, table));
                             }
                             near = far;
                             reach *= 2.0;
@@ -3700,99 +3754,213 @@ fn calendar_collocation(
                     }
                     for point in 15 * panels..points {
                         if point_seconds[point] < v {
-                            add(&prototype_series[point * segments * (order + 1)..(point * segments + 1) * (order + 1)], v - point_seconds[point], 1.0, &mut sums);
-                            direct_fill += direct[point][CAL_FILL];
+                            let mut table = vec![0.0_f64; J * degree];
+                            basis_at(v - point_seconds[point], &mut table, &mut scratch);
+                            full.push((point, table));
                         }
                     }
-                    let polynomial = by_s(&own_series, 1.0 - 2.0 * z, grid.span(segment));
-                    prototype_residual = prototype_residual.max((polynomial[0] - direct_fill - sums[0]).abs());
-                    // The classes' densities d_c = h_c S at v and their derivatives: each row's hazard on
-                    // its bucket, baseline + Σ_k c_k e^{−β_k t}; S′ = −λ S.
-                    let mut hazard = vec![vec![0.0_f64; width]; PROTOTYPE_J];
-                    for (index, (row, event)) in law.rows.iter().zip(rows).enumerate() {
-                        if row.atom > 0.0 || !(row.lower_seconds <= v && v < event.support_upper_seconds) {
-                            continue;
-                        }
-                        for (i, into) in hazard.iter_mut().enumerate() {
-                            let value = if i == 0 { row.baseline } else { 0.0 } + row.coefficients.iter().zip(&law.decays)
-                                .map(|(&coefficient, &decay)| coefficient * (-decay).powi(i as i32) * (-decay * v).exp()).sum::<f64>();
-                            classes.add(into, &CalendarPiece { row: index, mass: value, seconds: v, change_ticks: 0.0, carried_ticks: 0.0 }, 1.0)?;
+                    prototype_cells[cell] = Some((full, part));
+                }
+                let (full, part) = prototype_cells[cell].as_ref().ok_or("certificate prototype lost a cell")?;
+                let (mut sums, mut direct_fill) = ([0.0_f64; J], 0.0_f64);
+                for (point, table) in full {
+                    let series = &prototype_series[point * degree..(point + 1) * degree];
+                    for (l, sum) in sums.iter_mut().enumerate() {
+                        *sum += series.iter().zip(&table[l * degree..(l + 1) * degree]).map(|(a, b)| a * b).sum::<f64>();
+                    }
+                    direct_fill += direct[*point][CAL_FILL];
+                }
+                for (panel, per_time, table) in part {
+                    interpolated.fill(0.0);
+                    for (index, &share) in per_time.iter().enumerate() {
+                        let point = 15 * panel + index;
+                        direct_fill += share * direct[point][CAL_FILL];
+                        for (value, &held) in interpolated.iter_mut().zip(&prototype_series[point * degree..(point + 1) * degree]) {
+                            *value += share * held;
                         }
                     }
-                    let total: Vec<f64> = (0..PROTOTYPE_J).map(|i| if i == 0 { law.rate } else { 0.0 } + law.excitation.iter().zip(&law.decays)
-                        .map(|(&excited, &decay)| excited * (-decay).powi(i as i32) * (-decay * v).exp()).sum::<f64>()).collect();
-                    let mut alive = [0.0_f64; PROTOTYPE_J];
-                    alive[0] = (time.survival)(v);
-                    for k in 0..PROTOTYPE_J - 1 {
-                        alive[k + 1] = -(0..=k).map(|i| binomial(k, i) * total[i] * alive[k - i]).sum::<f64>();
+                    for (l, sum) in sums.iter_mut().enumerate() {
+                        *sum += interpolated.iter().zip(&table[l * degree..(l + 1) * degree]).map(|(a, b)| a * b).sum::<f64>();
                     }
-                    let density = |entry: usize, k: usize| (0..=k).map(|i| binomial(k, i) * hazard[i][entry] * alive[k - i]).sum::<f64>();
-                    // d^b/dt^b E[g(K_t)], K_t ~ Binomial(n, 1 − e^{−rt}), at v:
-                    // (−r)^b Σ_l S2(b, l) (−1)^l q^l n^(l) E_{n−l}[Δ^l g], by the positions' differences.
-                    let lots = ahead.unsigned_abs() as usize;
-                    let (rate, kept_share) = (per_lot, (-per_lot * v).exp());
-                    let mut mixtures: Vec<Vec<(u64, f64)>> = Vec::with_capacity(PROTOTYPE_J);
-                    for l in 0..PROTOTYPE_J.min(lots + 1) {
-                        mixtures.push(if uniform { vec![(0, 1.0)] } else { removal_mixture((lots - l) as u64, -(-rate * v).exp_m1(), f64::EPSILON, work)?.0 });
+                }
+                prototype_terms += full.len() + part.len();
+                prototype_seconds[0] += clock.elapsed().as_secs_f64();
+                // (2) The midpoint derivatives D^(j), j < J.
+                let clock = std::time::Instant::now();
+                let mut hazard = vec![vec![0.0_f64; width]; J];
+                let mut ceiling = vec![0.0_f64; width];
+                for (index, (row, event)) in law.rows.iter().zip(rows).enumerate() {
+                    if row.atom > 0.0 || !(row.lower_seconds <= v && v < event.support_upper_seconds) {
+                        continue;
                     }
-                    let mixed = |b: usize, g: &dyn Fn(usize) -> f64| -> f64 {
-                        let expect = |l: usize| mixtures[l].iter().map(|&(removed, weight)| {
-                            let removed = removed as usize;
-                            weight * (0..=l).map(|q| if (l - q) % 2 == 0 { 1.0 } else { -1.0 } * binomial(l, q) * g(removed + q)).sum::<f64>()
-                        }).sum::<f64>();
-                        if b == 0 {
-                            return expect(0);
-                        }
-                        if uniform {
-                            return 0.0;
-                        }
-                        (-rate).powi(b as i32) * (1..=b.min(lots)).map(|l| {
-                            let falling = (0..l).fold(1.0_f64, |value, i| value * (lots - i) as f64);
-                            second[b][l] * if l % 2 == 0 { 1.0 } else { -1.0 } * kept_share.powi(l as i32) * falling * expect(l)
-                        }).sum::<f64>()
-                    };
-                    // H^(l) = S^(l) + Σ_reads Σ_{i<l} (d_c m_{c,i})^(l−1−i) + the integral; D^(j) by the chain rule.
-                    let reach = grid.scale + v;
-                    let mut whole = [0.0_f64; PROTOTYPE_J];
-                    whole[0] = direct_fill + sums[0];
-                    for l in 1..PROTOTYPE_J {
-                        let mut value = sums[l];
-                        for (at, &measure) in classes.serving.iter().enumerate() {
-                            let tail_at = |removed: usize| pmfs[measure].tail(position - removed as i64);
-                            for k in 0..l {
-                                value += binomial(l - 1, k) * (density(classes.serve(at), k) + density(classes.ending(at), k)) * mixed(l - 1 - k, &tail_at);
+                    let piece = |mass: f64| CalendarPiece { row: index, mass, seconds: v, change_ticks: 0.0, carried_ticks: 0.0 };
+                    for (i, into) in hazard.iter_mut().enumerate() {
+                        let value = if i == 0 { row.baseline } else { 0.0 } + row.coefficients.iter().zip(&law.decays)
+                            .map(|(&coefficient, &decay)| coefficient * (-decay).powi(i as i32) * (-decay * v).exp()).sum::<f64>();
+                        classes.add(into, &piece(value), 1.0)?;
+                    }
+                    classes.add(&mut ceiling, &piece(row.baseline + row.coefficients.iter().map(|value| value.abs()).sum::<f64>()), 1.0)?;
+                }
+                let total_at = |moment: f64, i: usize, absolute: bool| if i == 0 { law.rate } else { 0.0 } + law.excitation.iter().zip(&law.decays)
+                    .map(|(&excited, &decay)| if absolute { excited.abs() * decay.powi(i as i32) } else { excited * (-decay).powi(i as i32) } * (-decay * moment).exp()).sum::<f64>();
+                let mut alive = [0.0_f64; J];
+                alive[0] = (time.survival)(v);
+                for k in 0..J - 1 {
+                    alive[k + 1] = -(0..=k).map(|i| binomial(k, i) * total_at(v, i, false) * alive[k - i]).sum::<f64>();
+                }
+                let density = |entry: usize, k: usize| (0..=k).map(|i| binomial(k, i) * hazard[i][entry] * alive[k - i]).sum::<f64>();
+                // E_{n−l}[Δ^l g] of every vector g, l < J, at v.
+                let depth = J.min(lots + 1);
+                let mut expected = vec![0.0_f64; vectors * J];
+                for l in 0..depth {
+                    let mixture = if uniform { vec![(0_u64, 1.0)] } else { removal_mixture((lots - l) as u64, -(-per_lot * v).exp_m1(), f64::EPSILON, work)?.0 };
+                    for (removed, weight) in mixture {
+                        for q in 0..=l {
+                            let share = weight * if (l - q) % 2 == 0 { 1.0 } else { -1.0 } * binomial(l, q);
+                            for vector in 0..vectors {
+                                expected[vector * J + l] += share * value_at(removed as usize + q, vector);
                             }
                         }
-                        for read in 0..=m {
-                            let entry = if read == 0 { SideClasses::LEAVE } else { classes.serve(read - 1) };
-                            for i in 0..l {
-                                let zero = |removed: usize| prototype_zero[((x - 1 - removed) * (1 + m) + read) * PROTOTYPE_J + i];
-                                let top = l - 1 - i;
-                                for k in 0..=top {
-                                    value += binomial(top, k) * density(entry, k) * mixed(top - k, &zero);
-                                }
+                    }
+                }
+                let kept_share = (-per_lot * v).exp();
+                let falling = |l: usize| (0..l).fold(1.0_f64, |value, i| value * (lots - i) as f64);
+                let mixed = |b: usize, vector: usize| -> f64 {
+                    if b == 0 {
+                        return expected[vector * J];
+                    }
+                    if uniform {
+                        return 0.0;
+                    }
+                    (-per_lot).powi(b as i32) * (1..=b.min(lots)).map(|l| second[b][l] * if l % 2 == 0 { 1.0 } else { -1.0 }
+                        * kept_share.powi(l as i32) * falling(l) * expected[vector * J + l]).sum::<f64>()
+                };
+                let reach = grid.scale + v;
+                let mut whole = [0.0_f64; J];
+                whole[0] = direct_fill + sums[0];
+                for l in 1..J {
+                    let mut value = sums[l];
+                    for at in 0..m {
+                        for k in 0..l {
+                            value += binomial(l - 1, k) * (density(classes.serve(at), k) + density(classes.ending(at), k)) * mixed(l - 1 - k, (1 + m) * J + at);
+                        }
+                    }
+                    for read in 0..=m {
+                        let entry = if read == 0 { SideClasses::LEAVE } else { classes.serve(read - 1) };
+                        for i in 0..l {
+                            let top = l - 1 - i;
+                            for k in 0..=top {
+                                value += binomial(top, k) * density(entry, k) * mixed(top - k, read * J + i);
                             }
                         }
-                        whole[l] = value;
                     }
-                    let derivatives = &mut cell_derivatives[cell];
-                    derivatives[0] = polynomial[0] - whole[0];
-                    for j in 1..PROTOTYPE_J {
-                        derivatives[j] = polynomial[j] - (1..=j).map(|l| second[j][l] * reach.powi(l as i32) * whole[l]).sum::<f64>();
+                    whole[l] = value;
+                }
+                // P and all its s-derivatives at the midpoint (for the Taylor sums of P^(J) too).
+                scratch_all.resize(degree * degree, 0.0);
+                chebyshev_derivatives(1.0 - 2.0 * z, order, degree, &mut scratch_all);
+                let polynomial: Vec<f64> = (0..degree).map(|q| (-2.0 / span).powi(q as i32)
+                    * read_series[0].iter().zip(&scratch_all[q * degree..(q + 1) * degree]).map(|(a, b)| a * b).sum::<f64>()).collect();
+                let derivatives = &mut cell_derivatives[cell];
+                derivatives[0] = polynomial[0] - whole[0];
+                for a in 1..J {
+                    derivatives[a] = polynomial[a] - (1..=a).map(|l| second[a][l] * reach.powi(l as i32) * whole[l]).sum::<f64>();
+                }
+                prototype_residual = prototype_residual.max(derivatives[0].abs());
+                prototype_seconds[1] += clock.elapsed().as_secs_f64();
+                // (3) The top-order term over the cell, every factor by its own bound.
+                let clock = std::time::Instant::now();
+                let (low, high) = (grid.time(0, cell as f64 / cells as f64), grid.time(0, (cell + 1) as f64 / cells as f64));
+                let half = step / 2.0;
+                let mut top = 0.0_f64;
+                let mut term = 1.0_f64;
+                for i in 0..degree.saturating_sub(J) {
+                    top += polynomial[J + i].abs() * term;
+                    term *= half / (i + 1) as f64;
+                }
+                // |h_c^(i)| and |S^(k)| for t ≥ the cell's lower end: every exponential at that end.
+                let mut hazard_bound = vec![vec![0.0_f64; width]; J];
+                for (index, (row, event)) in law.rows.iter().zip(rows).enumerate() {
+                    if row.atom > 0.0 || !(row.lower_seconds <= v && v < event.support_upper_seconds) {
+                        continue;
                     }
-                    prototype_sum += sums.iter().map(|value| value.abs()).sum::<f64>();
+                    for (i, into) in hazard_bound.iter_mut().enumerate() {
+                        let value = if i == 0 { row.baseline } else { 0.0 } + row.coefficients.iter().zip(&law.decays)
+                            .map(|(&coefficient, &decay)| coefficient.abs() * decay.powi(i as i32) * (-decay * low).exp()).sum::<f64>();
+                        classes.add(into, &CalendarPiece { row: index, mass: value, seconds: v, change_ticks: 0.0, carried_ticks: 0.0 }, 1.0)?;
+                    }
+                }
+                let mut alive_bound = [0.0_f64; J];
+                alive_bound[0] = (time.survival)(low);
+                for k in 0..J - 1 {
+                    alive_bound[k + 1] = (0..=k).map(|i| binomial(k, i) * total_at(low, i, true) * alive_bound[k - i]).sum::<f64>();
+                }
+                let density_bound = |entry: usize, k: usize| (0..=k).map(|i| binomial(k, i) * hazard_bound[i][entry] * alive_bound[k - i]).sum::<f64>();
+                let kept_bound = (-per_lot * low).exp();
+                let mixed_bound = |b: usize, vector: usize| -> f64 {
+                    if b == 0 {
+                        return largest[vector * J];
+                    }
+                    if uniform {
+                        return 0.0;
+                    }
+                    per_lot.powi(b as i32) * (1..=b.min(lots)).map(|l| second[b][l] * kept_bound.powi(l as i32) * falling(l) * largest[vector * J + l]).sum::<f64>()
+                };
+                // The reads' share of the step's mass on any stretch of its time: (S(t_a) − S(t_b)) times
+                // the most h_c/λ can be, its hazard at time zero over the least total rate.
+                let least_rate = law.rate.max(f64::MIN_POSITIVE);
+                let masses: Vec<f64> = (0..piece_count).map(|piece| {
+                    let (u_a, u_b) = (grid.scale * (span * piece as f64 / piece_count as f64).exp_m1(), grid.scale * (span * (piece + 1) as f64 / piece_count as f64).exp_m1());
+                    let (t_a, t_b) = ((low - u_b).max(0.0), (high - u_a).max(0.0));
+                    if t_b > t_a { ((time.survival)(t_a) - (time.survival)(t_b)).max(0.0) } else { 0.0 }
+                }).collect();
+                for l in 1..=J {
+                    let mut value = 0.0_f64;
+                    for at in 0..m {
+                        for k in 0..l {
+                            value += binomial(l - 1, k) * (density_bound(classes.serve(at), k) + density_bound(classes.ending(at), k)) * mixed_bound(l - 1 - k, (1 + m) * J + at);
+                        }
+                    }
+                    for read in 0..=m {
+                        let entry = if read == 0 { SideClasses::LEAVE } else { classes.serve(read - 1) };
+                        for i in 0..l {
+                            let above = l - 1 - i;
+                            for k in 0..=above {
+                                value += binomial(above, k) * density_bound(entry, k) * mixed_bound(above - k, read * J + i);
+                            }
+                        }
+                        let share = (ceiling[entry] / least_rate).min(1.0);
+                        value += share * (0..piece_count).map(|piece| masses[piece] * prototype_piece_sups[(read * piece_count + piece) * (J + 1) + l]).sum::<f64>();
+                    }
+                    top += second[J][l] * (grid.scale + high).powi(l as i32) * value;
+                }
+                let taylor: f64 = (0..J).scan(1.0_f64, |term, a| {
+                    let value = derivatives[a].abs() * *term;
+                    *term *= half / (a + 1) as f64;
+                    Some(value)
+                }).sum();
+                let top = top * (0..J).fold(1.0_f64, |term, a| term * half / (a + 1) as f64);
+                if taylor + top > certificate {
+                    (certificate, certificate_parts) = (taylor + top, (taylor, top));
+                }
+                prototype_seconds[2] += clock.elapsed().as_secs_f64();
+            }
+            for cell in 1..cells - 1 {
+                for a in 1..J {
+                    let difference = (cell_derivatives[cell + 1][a - 1] - cell_derivatives[cell - 1][a - 1]) / (2.0 * step);
+                    prototype_mismatch[a][0] += (difference - cell_derivatives[cell][a]).abs();
+                    prototype_mismatch[a][1] += cell_derivatives[cell][a].abs();
                 }
             }
-            let step = grid.span(0) / cells as f64;
-            for cell in 1..cells - 1 {
-                for j in 1..PROTOTYPE_J {
-                    let difference = (cell_derivatives[cell + 1][j - 1] - cell_derivatives[cell - 1][j - 1]) / (2.0 * step);
-                    prototype_mismatch[j][0] += (difference - cell_derivatives[cell][j]).abs();
-                    prototype_mismatch[j][1] += cell_derivatives[cell][j].abs();
-                }
+            // Through the positions as the solve's own errors are: (defect + lower mass × the largest so
+            // far) / (1 − the lot's own reads).
+            let certified = (certificate + lower_mass * prototype_running) / denominator;
+            prototype_running = prototype_running.max(certified);
+            if certified > prototype_worst[0] {
+                prototype_worst = [certified, certificate, certificate_parts.0, certificate_parts.1, x as f64];
             }
             prototype_defect = prototype_defect.max(defect[CAL_FILL]);
-            prototype_seconds += began.elapsed().as_secs_f64();
+            prototype_estimate = prototype_estimate.max(error[0][CAL_FILL]);
         }
         reached = x;
         // In flight the fill within a time and its price changes fall to
@@ -3811,11 +3979,15 @@ fn calendar_collocation(
             }
         }
     }
-    if prototype {
-        eprintln!("certificate prototype: side {side}, order {order}, {segments} segments, {points} quadrature points, panels halved {} times, {reached} positions: the J = {PROTOTYPE_J} derivative integrals of table A at {} cells took {prototype_seconds:.2} s of the position loop's {:.2} s ({:.1} point reads a cell and position; the series {:.1} MiB; checksum {prototype_sum:.6e}); the residual of A at the cells' midpoints at most {prototype_residual:.3e}, the solve's own estimate of it between the nodes {prototype_defect:.3e}; D^(j), j = 1..5, against the central difference of D^(j−1) over the neighbouring cells (Σ|difference| / Σ|D^(j)|): {:?}",
-            grid.halvings + more_halvings, 8 * order * segments, position_loop.elapsed().as_secs_f64(),
-            prototype_terms as f64 / (reached.max(1) * 8 * order * segments) as f64, (prototype_series.len() * 8) as f64 / 1048576.0,
-            (1..PROTOTYPE_J).map(|j| prototype_mismatch[j][0] / prototype_mismatch[j][1].max(f64::MIN_POSITIVE)).collect::<Vec<_>>());
+    if prototype && segments == 1 {
+        let held: usize = prototype_cells.iter().flatten().map(|(full, part)| full.iter().map(|entry| entry.1.len()).sum::<usize>() + part.iter().map(|entry| entry.2.len() + 15).sum::<usize>()).sum();
+        eprintln!("certificate prototype: side {side}, order {order}, {points} quadrature points, panels halved {} times, {reached} positions, {} cells, J = {PROTOTYPE_J}, basis derivatives {}: integrals {:.2} s, midpoint derivatives {:.2} s, top-order bounds {:.2} s, per-position set-up {:.2} s, of the position loop's {:.2} s ({:.1} point reads a cell; the cells' basis tables {:.1} MiB)",
+            grid.halvings + more_halvings, 8 * order, if prototype_cache { "held per cell" } else { "computed again at every position" },
+            prototype_seconds[0], prototype_seconds[1], prototype_seconds[2], prototype_seconds[3], position_loop.elapsed().as_secs_f64(),
+            prototype_terms as f64 / (reached.max(1) * 8 * order) as f64, (held * 8) as f64 / 1048576.0);
+        eprintln!("certificate prototype: side {side}, order {order}: table A's certificate {:.3e} at position {} (its residual bound {:.3e}: Taylor part {:.3e} + top-order part {:.3e}); the solve's estimate of the same error {prototype_estimate:.3e} (its residual estimate {prototype_defect:.3e}); the residual at the cells' midpoints at most {prototype_residual:.3e}; D^(j) against the central difference of D^(j−1), j = 1..5: {:?}",
+            prototype_worst[0], prototype_worst[4], prototype_worst[1], prototype_worst[2], prototype_worst[3],
+            (1..PROTOTYPE_J).map(|j| format!("{:.3}", prototype_mismatch[j][0] / prototype_mismatch[j][1].max(f64::MIN_POSITIVE))).collect::<Vec<_>>());
     }
     fill_seconds.truncate(reached);
     mean_time.truncate(reached);
