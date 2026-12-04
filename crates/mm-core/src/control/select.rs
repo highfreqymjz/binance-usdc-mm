@@ -5021,7 +5021,7 @@ fn score_live_candidates(
         let nearest = scan.steps.iter().copied().fold(f64::INFINITY, f64::min);
         decision.omissions.push(("numerical_unresolved".into(), format!(
             "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {nearest:.3e} to {step_error:.3e} over the decision's value window; the command laws' discretization {discretization:.3e}; ε_a {}): order nothing",
-            projection_error.map_or("not measured".to_string(), |error| format!("{error:.3e}")))));
+            projection_error.map_or("not measured, so unbounded: no advantage is signed against it".to_string(), |error| format!("{error:.3e}")))));
     }
     if relaxed.0 > 0 {
         decision.omissions.push(("advantage_relaxation".into(), format!(
