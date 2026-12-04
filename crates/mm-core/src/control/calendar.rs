@@ -1708,6 +1708,9 @@ pub(crate) fn calendar_values(
     // (`resolved`).
     let band_window = (window.seconds + post_last).max(f64::MIN_POSITIVE);
     let mut band_span = band_window;
+    // The band's narrowest width at its last mark, one read window apart
+    // (the band's stop when it no longer narrows).
+    let mut band_mark: Option<(f64, f64)> = None;
     // A step just doubled: the step before it and its amplification; and
     // the longest step that did not amplify the errors more per second.
     let mut grown: Option<(f64, f64)> = None;
@@ -2154,6 +2157,23 @@ pub(crate) fn calendar_values(
                 }
                 if width <= request.width || best.as_ref().is_some_and(|best| floor >= best.width) {
                     break;
+                }
+                // The band no longer narrowing: one read window W after the
+                // last mark, the narrowest band must have fallen below three
+                // quarters of the narrowest at the mark (the test a halved
+                // step meets, `pays`); else the recursion stops there and
+                // the band it has is published, not resolved (its width is
+                // what it is; `Band::resolved`).
+                let narrowest = best.as_ref().map_or(f64::INFINITY, |best| best.width);
+                match band_mark {
+                    None => band_mark = Some((time, narrowest)),
+                    Some((marked, width_then)) if time - marked >= band_window => {
+                        if !(narrowest < 0.75 * width_then) {
+                            break;
+                        }
+                        band_mark = Some((time, narrowest));
+                    }
+                    Some(_) => {}
                 }
             }
         }
