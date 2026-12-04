@@ -1055,6 +1055,23 @@ pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut 
     Ok(residuals)
 }
 
+/// The predictor's residual of one whole-cycle step (`calendar_values`):
+/// the values were read on the step predicted on each state's last slope,
+/// and the step ends at the values computed. A read inside the step moves
+/// by at most its successor's distance between the two, `off`, times the
+/// chord's weight on the step's end (at most one), times its crowd
+/// (`moved`, summed over the successors by mass); the Post's delay shifts
+/// every read by s_P ≤ `post` seconds, and a shift inside the step changes
+/// the read by at most the chord's slope change, `largest` / `taken`, times
+/// the shift, while a shift past the step reads values already computed:
+/// within twice the largest distance whatever the step. So the bound is
+/// `moved` + min(post / taken, 2) × `largest`, which does not grow as the
+/// step shrinks (a halved step never raises it).
+fn predictor_residual(moved: f64, largest: f64, post: f64, taken: f64) -> f64 {
+    let shift = if taken > 0.0 { (post / taken).min(2.0) } else { 2.0 };
+    moved + shift * largest
+}
+
 /// One state's error bound below a time t by the age a = t − τ: x over the
 /// step being computed (a < `taken`, unknown), and beyond it the bounds of
 /// the steps already computed (and of the start, below it), a step
@@ -1875,7 +1892,7 @@ pub(crate) fn calendar_values(
                     moved += mass * off * (1.0 + 0.25 * crowd);
                     largest = largest.max(off);
                 }
-                defect[at] = moved + cycle.cycle.post.seconds.1 * largest / taken;
+                defect[at] = predictor_residual(moved, largest, cycle.cycle.post.seconds.1, taken);
             }
             // The error system of the step (`error_bounds`).
             let lost_seconds = window.seconds * window.mass + window.beyond_seconds;
@@ -2475,6 +2492,45 @@ mod tests {
         let last = |output: &CalendarOutput| output.value_errors.last().unwrap()[0];
         assert!((last(&windowed) - last(&exact) - 0.5).abs() < 1e-12, "{} {}", last(&windowed), last(&exact));
         assert_eq!(windowed.at_now, exact.at_now);
+    }
+
+    /// #683 follow-up: the predictor's residual does not grow as the step
+    /// shrinks (it was `post × largest / taken`, which a halved step only
+    /// raised, until the error system lost its certificate).
+    #[test]
+    fn the_predictors_residual_is_bounded_as_the_step_shrinks() {
+        let (moved, largest, post) = (1.0e-6, 2.0e-6, 0.05);
+        let long = super::predictor_residual(moved, largest, post, 1.0);
+        assert!((long - (moved + 0.05 * largest)).abs() < 1e-18);
+        for taken in [1.0e-2, 1.0e-4, 1.0e-8, 0.0] {
+            let short = super::predictor_residual(moved, largest, post, taken);
+            assert!(short <= moved + 2.0 * largest + 1e-18, "{taken}: {short}");
+        }
+    }
+
+    /// With no local residual the error system has a certificate and the
+    /// errors stay where the step's reads put them: a quote back at itself
+    /// with mass 0.95 read at the mean age 1 s (the step 0.5 s, its earlier
+    /// bounds zero to 10 s: the read is x on the chord to (10, 0), weight
+    /// w = 1 − 0.5/9.5).
+    #[test]
+    fn a_zero_residual_keeps_a_certificate_and_a_zero_error() {
+        let read = super::ErrorRead::of(0.5, &[(0.5, 10.0, 0.0)]);
+        let weight = read.weight(1.0);
+        assert!((weight - (1.0 - 0.5 / 9.5)).abs() < 1e-15);
+        let edge = super::ErrorEdge { to: 0, mass: 0.95, low: 1.0, high: 1.0, known: read.known(1.0), weight };
+        let reads = vec![Some(read)];
+        let (mut bound, mut steps) = (vec![0.0], vec![1.0]);
+        let mut work: usize = 1 << 20;
+        let amplified = super::error_bounds(&[0], &[vec![edge]], &[0.0], &[0.0], &reads, &mut bound, &mut steps, &mut work).unwrap();
+        assert!(amplified.is_some_and(|z| z.is_finite() && z >= 1.0), "{amplified:?}");
+        assert!(bound[0] >= 0.0 && bound[0] <= 1e-300, "{}", bound[0]);
+        // A residual of 1e-12 keeps the same certificate and a bound of its
+        // order: x = 1e-12 + 0.95 w x.
+        let (mut bound, mut steps) = (vec![0.0], vec![1.0]);
+        let amplified = super::error_bounds(&[0], &[vec![edge]], &[0.0], &[1.0e-12], &reads, &mut bound, &mut steps, &mut work).unwrap();
+        assert!(amplified.is_some());
+        assert!(bound[0] >= 1.0e-12 && bound[0] <= 1.0e-12 / (1.0 - 0.95 * weight) * (1.0 + 1e-9), "{}", bound[0]);
     }
 
     /// #659 106ce6d1 / #663 27c19db5: the truncation's request error is
