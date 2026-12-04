@@ -735,16 +735,23 @@ struct Dependencies {
     model_available: bool,
     /// The own-order statistics behind the command and queue laws.
     execution: ExecutionInputs,
-    /// The touch laws' publication step is due against the touch-shift
-    /// count behind the solver's model, which this holds.
-    touch_due: Option<u64>,
+    /// The touch counts since those behind the solver's model refute its
+    /// touch laws; this holds the evidence they were refuted against.
+    touch_due: Option<super::learner::TouchEvidence>,
     /// The operating constraint prices (multipliers).
     constraints: Option<mm_core::control::reward::OperatingConstraints>,
 }
 
 impl Dependencies {
-    fn at(state: &State, learning: &Learning, minimum_records: u64, touch_evaluated: Option<u64>) -> Self {
-        Self {
+    fn at(
+        state: &State, learning: &Learning, confidence: f64, touch_evaluated: Option<super::learner::TouchEvidence>,
+    ) -> Result<Self> {
+        let current = learning.control.touch_evidence();
+        let touch_due = match touch_evaluated {
+            Some(evaluated) if evaluated.refuted_by(&current, confidence)? => Some(evaluated),
+            _ => None,
+        };
+        Ok(Self {
             incumbent: learning.public.incumbent().map(|candidate| {
                 (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
             }),
@@ -752,11 +759,9 @@ impl Dependencies {
             official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
             execution: learning.control.execution_inputs(),
-            touch_due: touch_evaluated.filter(|&evaluated| {
-                public_learner::cadence_due(learning.control.touch_shifts(), evaluated, minimum_records)
-            }),
+            touch_due,
             constraints: learning.control.constraints().cloned(),
-        }
+        })
     }
 
     /// The first input that differs from `later`, by name.
@@ -767,7 +772,7 @@ impl Dependencies {
             (self.official_mark_law != later.official_mark_law, "official_mark_law"),
             (self.model_available != later.model_available, "model_availability"),
             (self.execution != later.execution, "execution_statistics"),
-            (self.touch_due != later.touch_due, "touch_law_cadence"),
+            (self.touch_due != later.touch_due, "touch_law_refuted"),
             (self.constraints != later.constraints, "constraint_prices"),
         ].into_iter().find_map(|(differs, name)| differs.then_some(name))
     }
@@ -903,8 +908,8 @@ enum Outcome {
         /// left a state whose ordering it could not prove.
         evaluated_reference: bool,
         ordering_unproven: bool,
-        /// `ControlSolver::touch_shifts_evaluated` after the pass.
-        touch_evaluated: Option<u64>,
+        /// `ControlSolver::touch_evidence_evaluated` after the pass.
+        touch_evaluated: Option<super::learner::TouchEvidence>,
         /// `ControlSolver::unreleased_model` after the pass.
         unreleased_model: Option<String>,
         /// The command outcome counts this solve reconciled on its copy of
@@ -964,7 +969,7 @@ fn work(
                     evaluated_reference: background::units(Kind::ReferenceEvaluation) != evaluations,
                     ordering_unproven: solver.ordering_unproven(),
                     reference_stopped_by_budget: solver.take_reference_stopped_by_budget(),
-                    touch_evaluated: solver.touch_shifts_evaluated(),
+                    touch_evaluated: solver.touch_evidence_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
                     reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
                     exit_depth_required: solver.take_exit_depth_required(),
@@ -1161,8 +1166,8 @@ struct Driver {
     /// What the last pass waits for: while it holds, a later cut is no
     /// reason for another pass; a changed input or reference is.
     awaiting: Option<Awaits>,
-    /// `ControlSolver::touch_shifts_evaluated` after the last pass.
-    touch_evaluated: Option<u64>,
+    /// `ControlSolver::touch_evidence_evaluated` after the last pass.
+    touch_evaluated: Option<super::learner::TouchEvidence>,
     /// `ControlSolver::unreleased_model` after the last pass, and the one a
     /// pass has already been started for.
     unreleased_model: Option<String>,
@@ -1441,9 +1446,9 @@ impl Driver {
                 self.status.solves += 1;
                 self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
                 self.awaiting = awaits.filter(|_| self.solved.is_some());
-                // The pass consumed the touch laws' step it was started on
-                // if its model now stands on a later count; a model it could
-                // not rebuild leaves the step as it was judged.
+                // The pass consumed the touch laws' refutation it was started
+                // on if its model now stands on later counts; a model it
+                // could not rebuild leaves the refutation as it was judged.
                 if self.touch_evaluated != touch_evaluated && let Some(last) = &mut self.solved {
                     last.dependencies.touch_due = None;
                 }
@@ -1590,7 +1595,7 @@ impl Driver {
     fn start_due(&mut self) -> Result<()> {
         let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         if self.learning.failure.is_none() {
-            match self.learning.public.publish_adaptive(policy) {
+            match self.learning.public.publish(policy) {
                 Ok(changed) => self.decided |= changed,
                 Err(reason) => {
                     self.learning.failure.get_or_insert(format!("public adaptive law: {reason}"));
@@ -1617,7 +1622,7 @@ impl Driver {
         {
             let judging = Instant::now();
             let now_ns = state.clock_ns;
-            let dependencies = Dependencies::at(&state, &self.learning, policy.minimum_records, self.touch_evaluated);
+            let dependencies = Dependencies::at(&state, &self.learning, policy.statistical_confidence, self.touch_evaluated)?;
             let installed = state.applicable_installed_control(now_ns);
             let reference = Reference::at(&state, &installed, self.latest.as_deref());
             Self::watch(
@@ -1750,7 +1755,9 @@ impl Driver {
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());
             let started = Instant::now();
-            let encoded = self.learning.public.status(&self.contract, &self.learning.recovery);
+            let confidence = self.config.public_learning.as_ref()
+                .ok_or("learning requires the public policy")?.statistical_confidence;
+            let encoded = self.learning.public.status(&self.contract, &self.learning.recovery, confidence);
             self.learning.note_status_encoding(started);
             if let Ok(bytes) = encoded {
                 let path = crate::daemon::state_dir(&self.config).join(public_learner::STATUS);

@@ -251,6 +251,91 @@ impl ProspectiveMoments {
     }
 }
 
+/// The score test of a frozen law on the rows it predicted after its cut.
+/// Per response r with prediction error e = y − ŷ(x), the triangular factor
+/// R and z with RᵀR = Σ e² x xᵀ and Rᵀz = Σ e x, over the coordinates the law
+/// conditions on: ‖z‖² = Sᵀ V⁻¹ S, the score S = Σ e x of the law's own
+/// least-squares criterion against its heteroskedasticity-robust variance
+/// V. While the law holds, E[e | x] = 0 and ‖z‖² is asymptotically χ² on
+/// the coordinates the rows identify.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScoreTest {
+    triangular: [[[f64; COORDINATES]; COORDINATES]; RESPONSES],
+    transformed: [[f64; COORDINATES]; RESPONSES],
+}
+
+impl ScoreTest {
+    fn observe(&mut self, x: &[f64; COORDINATES], identified: &[bool; COORDINATES], error: &[f64; RESPONSES]) -> Result<()> {
+        for response in 0..RESPONSES {
+            let mut row: [f64; COORDINATES] = std::array::from_fn(|column| {
+                if identified[column] { error[response] * x[column] } else { 0.0 }
+            });
+            let mut unit = 1.0;
+            let (triangular, transformed) = (&mut self.triangular[response], &mut self.transformed[response]);
+            for column in 0..COORDINATES {
+                let pivot = triangular[column][column].hypot(row[column]);
+                if pivot == 0.0 { continue }
+                let cosine = triangular[column][column] / pivot;
+                let sine = row[column] / pivot;
+                triangular[column][column] = pivot;
+                for entry in column + 1..COORDINATES {
+                    let prior = triangular[column][entry];
+                    triangular[column][entry] = cosine * prior + sine * row[entry];
+                    row[entry] = cosine * row[entry] - sine * prior;
+                }
+                let prior = transformed[column];
+                transformed[column] = cosine * prior + sine * unit;
+                unit = cosine * unit - sine * prior;
+            }
+        }
+        if self.triangular.iter().flatten().flatten().chain(self.transformed.iter().flatten()).any(|value| !value.is_finite()) {
+            return Err("Official-Mark score test overflow".into());
+        }
+        Ok(())
+    }
+
+    /// Whether some response refutes the law at `confidence`, Bonferroni
+    /// over the responses. A coordinate whose pivot is negligible next to
+    /// the factor's scale is not identified by the rows and leaves the test.
+    fn refutes(&self, confidence: f64) -> Result<bool> {
+        let level = 1.0 - (1.0 - confidence) / RESPONSES as f64;
+        for (triangular, transformed) in self.triangular.iter().zip(&self.transformed) {
+            let scale = triangular.iter().flatten().map(|value| value.abs()).fold(0.0, f64::max);
+            let tolerance = scale * f64::EPSILON * COORDINATES as f64;
+            let (statistic, degrees) = (0..COORDINATES)
+                .filter(|&column| triangular[column][column] > tolerance)
+                .fold((0.0, 0), |(statistic, degrees), column| {
+                    (statistic + transformed[column] * transformed[column], degrees + 1)
+                });
+            if degrees > 0 && statistic > mm_core::joint::statistics::chi_squared_quantile(level, degrees)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod score_test_tests {
+    use super::{COORDINATES, ScoreTest};
+
+    #[test]
+    fn score_test_rejects_a_biased_law_and_keeps_an_unbiased_one() {
+        let identified = [true, true, false, false, false];
+        let mut unbiased = ScoreTest::default();
+        let mut biased = ScoreTest::default();
+        for index in 0..400 {
+            let x: [f64; COORDINATES] = [1.0, (index % 7) as f64 - 3.0, 0.0, 0.0, 0.0];
+            let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+            unbiased.observe(&x, &identified, &[sign, -sign, sign]).unwrap();
+            biased.observe(&x, &identified, &[sign + 0.5, -sign, sign]).unwrap();
+        }
+        assert!(!unbiased.refutes(0.99).unwrap());
+        assert!(biased.refutes(0.99).unwrap());
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FrozenMoments {
@@ -267,6 +352,8 @@ struct FrozenMoments {
     identified: [bool; COORDINATES],
     coefficients: [[f64; RESPONSES]; COORDINATES],
     prospective: ProspectiveMoments,
+    /// The score test of this law on the rows it predicted.
+    departure: ScoreTest,
     /// The coordinate-free renewal estimate ΣdM²/Σdt over the covered
     /// increments through the freeze cut. It applies where the current
     /// coordinates leave the fitted support, so the affine law would
@@ -1415,6 +1502,10 @@ impl Learning {
                     }
                     let prediction = frozen.predict(&previous.coordinates);
                     frozen.prospective.observe(prediction, observed, batch.record_sequence)?;
+                    if let Some(prediction) = prediction {
+                        let error = std::array::from_fn(|response| observed[response] - prediction[response]);
+                        frozen.departure.observe(&previous.coordinates, &frozen.identified, &error)?;
+                    }
                 }
                 self.moments.observe(previous.coordinates, observed)?;
                 let support = self.coordinate_support.get_or_insert(previous.coordinates.map(|value| [value, value]));
@@ -1439,18 +1530,22 @@ impl Learning {
         }
         self.previous = Some(current);
         // Validity: the law freezes as soon as the regression is identified on
-        // some coordinate subspace containing the intercept. Cadence, a
-        // resource bound only: a frozen law is refrozen once the completed
-        // increments since it reach its own training rows (each refreeze at
-        // least doubles the data, so the law's sampling error shrinks by at
-        // least √2), at most `minimum_records` of them, or at once when more
-        // coordinates become identified.
+        // some coordinate subspace containing the intercept. A frozen law is
+        // refrozen when what followed it refutes it: more coordinates became
+        // identified, it could not predict an observed increment (outside
+        // its coordinate box, or no renewal moments there), or its score
+        // test on the increments it predicted rejects it at
+        // `statistical_confidence` (`ScoreTest`). No increment count paces it.
         let identified = self.moments.identified(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0]));
-        let due = identified.as_ref().is_some_and(|(coordinates, _)| self.frozen.as_ref().is_none_or(|law| {
-            let completed = law.prospective.observations.saturating_add(law.prospective.unsupported_predictions);
-            completed >= law.training_rows.min(policy.minimum_records)
-                || coordinates.iter().zip(&law.identified).any(|(now, before)| *now && !before)
-        }));
+        let due = match (&identified, &self.frozen) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some((coordinates, _)), Some(law)) => {
+                coordinates.iter().zip(&law.identified).any(|(now, before)| *now && !before)
+                    || law.prospective.unsupported_predictions > 0
+                    || law.departure.refutes(policy.statistical_confidence)?
+            }
+        };
         if due && let Some((identified, coefficients)) = identified {
             self.complete_score()?;
             let market_basis_sha256 = self.market_basis_sha256.clone().ok_or("Official-Mark conditioning identity missing")?;
@@ -1465,7 +1560,7 @@ impl Learning {
             self.frozen = Some(FrozenMoments { sha256, market_basis_sha256,
                 training_information_sha256, coordinate_support, conditioning_history_sha256,
                 trained_through_sequence: batch.record_sequence, training_rows: self.moments.rows,
-                identified, coefficients, prospective: ProspectiveMoments::default(),
+                identified, coefficients, prospective: ProspectiveMoments::default(), departure: ScoreTest::default(),
                 renewal_rate: (self.observed_seconds > 0.0)
                     .then(|| self.realized_ticks_squared / self.observed_seconds)
                     .filter(|rate| rate.is_finite() && *rate >= 0.0) });
