@@ -176,15 +176,32 @@ impl QuotaTable {
         }
         let size = usize::try_from(most.min(high.saturating_add(PLAN_REQUESTS))).map_err(|_| "window quota overflow")?;
         reserve_solver_items::<f64>(work, size.saturating_mul(12))?;
+        // E[(A − m)⁺] = Σ_{A > m} share (A − m) = S₁(m) − m S₀(m), with S₀
+        // and S₁ the sums of share and of share × A over the atoms above
+        // m: the atoms in increasing advantage with those suffix sums, read
+        // at one binary search per count instead of one pass over the atoms.
+        // Every term of the sum is positive, so the difference of the two
+        // suffix sums errs by a few units of binary64 precision of A⁺_max,
+        // far inside the integration's own tolerance below.
+        work.charge(advantages.len().saturating_mul(usize::BITS as usize - advantages.len().leading_zeros() as usize + 1))?;
+        reserve_solver_items::<[f64; 2]>(work, advantages.len().saturating_mul(2).saturating_add(1))?;
+        let mut atoms: Vec<[f64; 2]> = advantages.iter().map(|&(share, advantage)| [advantage, share]).collect();
+        atoms.sort_unstable_by(|left, right| left[0].total_cmp(&right[0]));
+        let mut above = vec![[0.0_f64; 2]; atoms.len() + 1];
+        for (index, &[advantage, share]) in atoms.iter().enumerate().rev() {
+            above[index] = [above[index + 1][0] + share, above[index + 1][1] + share * advantage];
+        }
+        let search = usize::BITS as usize - atoms.len().leading_zeros() as usize + 1;
         let rate = |w: &[f64], out: &mut [f64]| {
             for index in 0..w.len() {
                 let below = if index == 0 { 0.0 } else { w[index - 1] };
                 let marginal = w[index] - below;
-                out[index] = lambda * advantages.iter().map(|&(share, advantage)| share * (advantage - marginal).max(0.0)).sum::<f64>();
+                let [mass, money] = above[atoms.partition_point(|atom| atom[0] <= marginal)];
+                out[index] = lambda * (money - marginal * mass).max(0.0);
             }
         };
         let rk4 = |w: &[f64], h: f64, work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            work.charge(size.saturating_mul(4 * advantages.len().max(1)))?;
+            work.charge(size.saturating_mul(4 * search))?;
             let (mut k1, mut k2, mut k3, mut k4) = (vec![0.0; size], vec![0.0; size], vec![0.0; size], vec![0.0; size]);
             rate(w, &mut k1);
             let step = |base: &[f64], slope: &[f64], scale: f64| base.iter().zip(slope).map(|(b, s)| b + scale * s).collect::<Vec<_>>();
@@ -5519,7 +5536,7 @@ fn score_live_candidates(
 #[cfg(test)]
 mod tests {
     use super::{
-        Baseline, Cause, Caused, Fold, JointTable, Marginals, RemainderLot, Shifted, StatusFacts, action_error, couplings, exceeds_error,
+        Baseline, Cause, Caused, Fold, QuotaTable, JointTable, Marginals, RemainderLot, Shifted, StatusFacts, action_error, couplings, exceeds_error,
         live_status, reach_ends, relative_cells, relaxed_row_bounds, row_ranges, solver_resource_exhausted,
     };
     use super::super::fill::conditional_share_error;
@@ -5553,6 +5570,36 @@ mod tests {
         }
         assert_eq!(conditional_share_error(0.99, 0.02), 1.0);
         assert_eq!(conditional_share_error(0.2, f64::NAN), 1.0);
+    }
+
+    /// The quota table against the closed form of its equation for one
+    /// remaining request and two advantages A₁ < A₂ (shares s₁, s₂):
+    /// W′ = λ [s₁ (A₁ − W)⁺ + s₂ (A₂ − W)⁺], W(0) = 0, which is
+    /// M (1 − e^{−λ(s₁+s₂)τ}) with M = (s₁A₁ + s₂A₂)/(s₁ + s₂) until W
+    /// reaches A₁ at τ₁ and A₂ − (A₂ − A₁) e^{−λ s₂ (τ − τ₁)} after it. The
+    /// cost of that request, W(1, τ), encloses it on both branches, with
+    /// the atoms given in either order.
+    #[test]
+    fn the_quota_table_follows_its_equation() {
+        let (lambda, a, s) = (0.8_f64, [1.0e-4_f64, 3.0e-4], [0.6_f64, 0.3]);
+        let mass = s[0] + s[1];
+        let mean = (s[0] * a[0] + s[1] * a[1]) / mass;
+        let crossing = -(1.0 - a[0] / mean).ln() / (lambda * mass);
+        let exact = |tau: f64| if tau <= crossing {
+            mean * (1.0 - (-lambda * mass * tau).exp())
+        } else {
+            a[1] - (a[1] - a[0]) * (-lambda * s[1] * (tau - crossing)).exp()
+        };
+        let mut work = usize::MAX;
+        for tau in [0.5 * crossing, crossing, 3.0 * crossing, 12.0] {
+            for atoms in [vec![(s[0], a[0]), (s[1], a[1])], vec![(s[1], a[1]), (s[0], a[0])]] {
+                let table = QuotaTable::solve(&(lambda, atoms), 1, tau, &mut work).unwrap();
+                let [lower, upper] = table.cost(1, 1, &mut work).unwrap();
+                let slack = 1e-7 * a[1];
+                assert!(lower - slack <= exact(tau) && exact(tau) <= upper + slack, "{tau}: {lower} {} {upper}", exact(tau));
+                assert!(upper - lower <= 1e-4 * a[1]);
+            }
+        }
     }
 
     /// A failure keeps the cause stated where it arose (R3 §11): a charge
