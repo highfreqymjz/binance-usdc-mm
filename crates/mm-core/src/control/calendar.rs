@@ -73,8 +73,15 @@ pub(crate) struct CalendarInputs<'a> {
     pub holding: &'a [f64],
     /// Point score of the terminal disposal of each state.
     pub terminal: &'a [f64],
-    /// (remaining seconds, cash per long lot) of each settlement.
+    /// (remaining seconds, cash per long lot) of each settlement, each at
+    /// the latest time it can happen.
     pub funding: Vec<(f64, f64)>,
+    /// The widest window of times a settlement can happen in, seconds
+    /// before the latest (`InventoryFunding::earliest_remaining_seconds`):
+    /// Funding is paid on the inventory held at the actual settlement
+    /// (final design §8), so the fills inside the window may or may not be
+    /// paid for.
+    pub funding_window: f64,
     /// ν_r and ν_c.
     pub request_weight: f64,
     pub capital_weight: f64,
@@ -159,12 +166,31 @@ pub(crate) struct Band {
 /// the Post; `mass` ≥ P(σ > W); `beyond_seconds` ≥ E[(σ − W)⁺] over the
 /// ends up to the last tail time read; `unresolved` ≥ the probability of
 /// no end by that time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CycleWindow {
     pub seconds: f64,
     pub mass: f64,
     pub beyond_seconds: f64,
     pub unresolved: f64,
+    /// ≥ ∫_T^∞ P(σ > s) ds past the last tail time T read: the Keep
+    /// phase's Chernoff bound over its decay rate there
+    /// (`kernel::InventoryReview::model_cycle_tail_parts`); None where a
+    /// share never ends (a Cancel never answered) or the bound does not
+    /// decay, and the ends' time past T has no bound.
+    pub beyond_last: Option<f64>,
+    /// The cycles' length tail read, (v, ≥ P(σ > v)), v increasing and the
+    /// tail nonincreasing: the mass a read window shorter than `seconds`
+    /// leaves outside it (near the operating end, where the window cannot
+    /// reach back a whole W) is the tail at its own span, not all of it.
+    pub tails: Vec<(f64, f64)>,
+}
+
+impl CycleWindow {
+    /// ≥ P(σ > span): the tail at the latest time read at or below `span`
+    /// (the tail does not increase), one below the first.
+    fn tail_at(&self, span: f64) -> f64 {
+        self.tails.iter().take_while(|&&(time, _)| time <= span).last().map_or(1.0, |&(_, tail)| tail)
+    }
 }
 
 pub(crate) struct CalendarStart {
@@ -215,7 +241,9 @@ pub(crate) struct CalendarOutput {
     /// equation (`smdp::difference_bounds`), once for the whole horizon.
     /// The error system here carries only the rest, R[V̂] − R[L] = R[d̂]
     /// (`evaluate_cycle` on the deviation d̂ = V̂ − L).
-    pub residuals: [Vec<f64>; 2],
+    /// The third: per state, the statistical part of that evaluation
+    /// (`Evaluated::statistical`), published apart.
+    pub residuals: [Vec<f64>; 3],
     /// The published times, increasing, from below the read window to `now`.
     pub nodes: Vec<f64>,
     /// Scores at each node (after a settlement there).
@@ -224,6 +252,16 @@ pub(crate) struct CalendarOutput {
     /// inside it beyond the hull of its two node scores, its node values'
     /// own errors included.
     pub errors: Vec<Vec<f64>>,
+    /// Per published segment and state, the largest bound on the state's
+    /// own value error at any time inside it, its two nodes included: the
+    /// part of `errors` that is not the computed values' distance from
+    /// their chord.
+    pub segment_errors: Vec<Vec<f64>>,
+    /// Per published segment and adjacent pair (n, n + 1), the computed
+    /// difference V̂(n + 1) − V̂(n) at the times inside it beyond the chord
+    /// of its two node differences (the right node at its left limit): the
+    /// band of the difference itself, without either value's own error.
+    pub pair_bands: Vec<Vec<f64>>,
     /// Funding cash per long lot settled at each published node.
     pub settlements: Vec<f64>,
     /// Per published node, each state's own value error.
@@ -245,6 +283,10 @@ pub(crate) struct CalendarOutput {
     /// residuals by source (`SOURCE_NAMES`), for the solve's log.
     pub sources: [f64; SOURCES],
     pub evaluations: usize,
+    /// The largest statistical part of a whole cycle's local residual
+    /// (`Evaluated::statistical`) over the evaluations whose values were
+    /// kept, and their sum: published apart, not in any error here.
+    pub statistical: (f64, f64),
     /// The seconds the whole-cycle times took, for the solve's log.
     pub whole_seconds: f64,
     /// With a band requested (`CalendarInputs::band`): the narrowest band
@@ -583,14 +625,15 @@ struct CycleAt<'a> {
 
 /// A cycle under one allocation of its acceptance, at its state: the mass
 /// and E[σ; that end] of each number of lots filled (the rejected mass
-/// with none), its reward to its end and its shared time moment's slack
-/// (`kernel::CycleRow`).
+/// with none) and its reward to its end (`kernel::CycleRow`).
 #[derive(Clone)]
 struct Mixed {
     masses: Vec<f64>,
+    /// The rejected mass (in `masses[0]`): its end is not shifted by the
+    /// Post's answer delay.
+    rejected: f64,
     seconds: Vec<f64>,
     reward: f64,
-    slack: f64,
     flight: super::kernel::FlightSlack,
     flight_fills: Vec<f64>,
 }
@@ -630,7 +673,7 @@ impl<'a> CycleAt<'a> {
         seconds[0] += published.rejected_seconds;
         Ok(Self {
             cycle, targets, rewards,
-            law: Mixed { masses, seconds, reward, slack: published.seconds_slack, flight: published.flight, flight_fills: published.flight_fills },
+            law: Mixed { masses, rejected: published.rejected, seconds, reward, flight: published.flight, flight_fills: published.flight_fills },
         })
     }
 }
@@ -744,6 +787,19 @@ impl WindowRead {
         }
     }
 
+    /// The least and the largest E[d̃] can be for a mass whose mean age
+    /// lies anywhere in [`from`, `to`]: the lower hull's least and the
+    /// upper hull's largest there (at the interval's ends or at a vertex
+    /// inside it, both hulls being piecewise linear).
+    fn range_over(&self, from: f64, to: f64) -> (f64, f64) {
+        let (from, to) = (from.clamp(0.0, self.span), to.clamp(0.0, self.span));
+        let inside = |hull: &[(f64, f64)], start: f64, pick: fn(f64, f64) -> f64| hull.iter()
+            .filter(|&&(age, _)| from < age && age < to).fold(start, |best, &(_, value)| pick(best, value));
+        let low = inside(&self.lower, hull_at(&self.lower, from).min(hull_at(&self.lower, to)), f64::min);
+        let high = inside(&self.upper, hull_at(&self.upper, from).max(hull_at(&self.upper, to)), f64::max);
+        (low, high)
+    }
+
     /// (middle, half width) of E[d̃] for a mass of mean age `mean`.
     fn read(&self, mean: f64) -> (f64, f64) {
         let mean = mean.clamp(0.0, self.span);
@@ -755,20 +811,19 @@ impl WindowRead {
 /// The sources of a whole-cycle value's local residual ρ (`Evaluated`),
 /// each an upper bound.
 const QUADRATURE: usize = 0;
-const MOMENTS: usize = 1;
-const ALLOCATION: usize = 2;
-const POST_DELAY: usize = 3;
-const TAIL: usize = 4;
-const SETTLEMENT: usize = 5;
-const INTERPOLATION: usize = 6;
-const PREDICTOR: usize = 7;
-const ROUNDING: usize = 8;
-const CANCEL_STEPS: usize = 9;
-const CANCEL_MONEY: usize = 10;
-const CANCEL_SECONDS: usize = 11;
-const SOURCES: usize = 12;
+const ALLOCATION: usize = 1;
+const POST_DELAY: usize = 2;
+const TAIL: usize = 3;
+const SETTLEMENT: usize = 4;
+const INTERPOLATION: usize = 5;
+const PREDICTOR: usize = 6;
+const ROUNDING: usize = 7;
+const CANCEL_STEPS: usize = 8;
+const CANCEL_MONEY: usize = 9;
+const CANCEL_SECONDS: usize = 10;
+const SOURCES: usize = 11;
 pub(crate) const SOURCE_NAMES: [&str; SOURCES] = [
-    "quadrature (the ends inside the read window, by their mass and mean)", "the two change kinds' shared time moment",
+    "quadrature (the ends inside the read window, by their mass and mean)",
     "the ranking of the rows against waiting", "the Post's answer delay", "the cycle's tail past the read window",
     "fills after a settlement inside the cycle", "interpolation inside the step", "the step's predictor", "rounding",
     "the Cancel answer law's published steps: the fills they may move", "their money", "their seconds",
@@ -788,6 +843,12 @@ struct Evaluated {
     masses: Vec<f64>,
     means: Vec<f64>,
     sources: [f64; SOURCES],
+    /// The statistical part of the local residual (not in `sources`, not in
+    /// the error system: R3 §4, §11, not a NumericalError): the answer
+    /// laws' resolution (`kernel::ReferenceCycle::cancel_resolution`,
+    /// `kernel::PostDelay::widened`) times the same variations as their
+    /// thinning's numerical part.
+    statistical: f64,
 }
 
 /// What the evaluation of a cycle compares: its own value, or its
@@ -855,7 +916,7 @@ fn evaluate_cycle(
             let allocation = cycle.worst(&accepted, (0.0, -inputs.request_weight), -inputs.capital_weight * cycle.rejection.margin, 0.0, work)?;
             let mut masses = vec![0.0; width];
             let mut seconds = vec![0.0; width];
-            let (mut reward, mut slack) = (0.0, 0.0);
+            let mut reward = 0.0;
             let mut flight = super::kernel::FlightSlack::default();
             let mut flight_fills = vec![0.0; width];
             for ((row, &mass), &row_reward) in cycle.rows.iter().zip(&allocation.accepted).zip(&held.rewards) {
@@ -863,7 +924,6 @@ fn evaluate_cycle(
                     continue;
                 }
                 reward += mass * row_reward;
-                slack += mass * row.seconds_slack;
                 flight.seconds += mass * row.flight.seconds;
                 flight.money += mass * row.flight.money;
                 for k in 0..width {
@@ -877,11 +937,11 @@ fn evaluate_cycle(
             masses[0] += allocation.rejected;
             seconds[0] += allocation.rejected_seconds;
             reward += -inputs.request_weight * allocation.rejected + per_second_own * allocation.rejected_seconds;
-            ranked = Mixed { masses, seconds, reward, slack, flight, flight_fills };
+            ranked = Mixed { masses, rejected: allocation.rejected, seconds, reward, flight, flight_fills };
             &ranked
         }
     };
-    let (mut masses, seconds, reward, slack) = (law.masses.clone(), &law.seconds, law.reward, law.slack);
+    let (mut masses, seconds, reward) = (law.masses.clone(), &law.seconds, law.reward);
     // The fills the Cancel answer law's steps may move (`kernel::CycleRow::
     // flight_fills`): one lot between adjacent successors at each number of
     // lots filled, whose values over the window differ by at most the
@@ -913,6 +973,32 @@ fn evaluate_cycle(
     let mut value = reward;
     let mut means = vec![0.0; width];
     let (mut duration, mut fills) = (0.0, 0.0);
+    // The Post's answer delay s_P (`kernel::PostDelay`) shifts the reads of
+    // the accepted orders' ends s_P further back. The kernel publishes only
+    // the partial expectation E[s_P; accepted] within [s_low, s_high] and
+    // the delay's last step, whatever the dependence of s_P on the cycle's
+    // end and fills: so each successor's mean shift c_k is only known to
+    // lie in [0, min(s_high / p_k, last)] (p_k c_k ≤ E[s_P; accepted] ≤
+    // s_high; a rejected or an unshifted mass has c_k = 0). Each mass's read
+    // over mean ages [μ, μ + that] (`WindowRead::range_over`), less its read
+    // at μ already counted, and the line's g·c_k over it. Read directly, not
+    // as a slope times s_P: a slope over a short step is not the change over
+    // s_P, and extrapolating it made the values diverge on short steps.
+    let (early, late) = cycle.post.seconds;
+    // The value is read at the point the long-run reference books (`inventory`
+    // `cycle_law`: E[s_P; accepted] at its midpoint, on the accepted ends in
+    // proportion to their mass, none on the rejected), so that g t + b solves
+    // these cycles; its error is that point's distance from either end of
+    // each successor's range.
+    let accepted = (1.0 - law.rejected).max(0.0);
+    let per_accepted = if accepted > 0.0 { 0.5 * (early + late) / accepted } else { 0.0 };
+    let mut shift_point = 0.0_f64;
+    let (mut shift_low, mut shift_high) = (0.0_f64, 0.0_f64);
+    // The same reads over the interval widened by the evidence's resolution
+    // (`PostDelay::widened`): what they add is statistical.
+    let widened = cycle.post.widened;
+    let (wide_early, wide_late) = ((early - widened).max(0.0), late + widened);
+    let (mut wide_low, mut wide_high) = (0.0_f64, 0.0_f64);
     for k in 0..width {
         if !(masses[k] > 0.0) {
             masses[k] = 0.0;
@@ -926,6 +1012,29 @@ fn evaluate_cycle(
         fills += k as f64 * masses[k];
         let (middle, half) = read.read(mean);
         value += inputs.gain[to] * (time * masses[k] - seconds[k]) + masses[k] * middle;
+        let accepted_share = if k == 0 { ((masses[0] - law.rejected) / masses[0]).clamp(0.0, 1.0) } else { 1.0 };
+        let point = per_accepted * accepted_share;
+        for (pass, (late, low_total, high_total)) in [(late, &mut shift_low, &mut shift_high), (wide_late, &mut wide_low, &mut wide_high)].into_iter().enumerate() {
+            let reach = (late / masses[k]).min(cycle.post.last.max(late)).max(point);
+            let (low, high) = read.range_over(mean, mean + reach);
+            let line = [0.0, -inputs.gain[to] * reach];
+            let (mut least, mut largest) = (low - middle + line[0].min(line[1]), high - middle + line[0].max(line[1]));
+            let mut at_point = read.read(mean + point).0 - middle - inputs.gain[to] * point;
+            if waiting {
+                // The state's own read at the same times, subtracted.
+                let (own_middle, _) = own.read(mean);
+                let (own_low, own_high) = own.range_over(mean, mean + reach);
+                let own_line = [0.0, -inputs.gain[at] * reach];
+                least -= own_high - own_middle + own_line[0].max(own_line[1]);
+                largest -= own_low - own_middle + own_line[0].min(own_line[1]);
+                at_point -= own.read(mean + point).0 - own_middle - inputs.gain[at] * point;
+            }
+            *low_total += masses[k] * least.min(at_point);
+            *high_total += masses[k] * largest.max(at_point);
+            if pass == 0 {
+                shift_point += masses[k] * at_point;
+            }
+        }
         sources[QUADRATURE] += masses[k] * half;
         if waiting && to != at {
             let (own_middle, own_half) = own.read(mean);
@@ -944,26 +1053,24 @@ fn evaluate_cycle(
     if waiting {
         value -= inputs.holding[at] * duration;
     }
-    // The two change kinds' shared time moment: the seconds it may move
-    // between successors, at the spread of their slopes.
-    sources[MOMENTS] = 0.5 * slack * (largest_slope - least_slope).max(0.0);
     // Against waiting the rows were ranked on the chords: the allocation
     // chosen is within the chords' distance from the hulls of the least,
     // over the mass the support lets it move (twice the largest rejected
     // share).
     sources[ALLOCATION] = if waiting { 4.0 * cycle.rejection.share.upper * envelope } else { 0.0 };
-    // The Post's answer delay s_P (`kernel::PostDelay`): every read lies
-    // s_P earlier, so the value falls by E[s_P × the slope read], within
-    // the slopes read times E[s_P]'s bounds whatever their dependence; the
-    // state's inventory and the quote's margin are held s_P longer (against
-    // waiting the holding cancels).
-    let (early, late) = cycle.post.seconds;
-    let products = [least_slope * early, least_slope * late, largest_slope * early, largest_slope * late];
-    let (least, largest) = products.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &product| (low.min(product), high.max(product)));
+    // The Post's answer delay s_P (`kernel::PostDelay`): the reads above,
+    // each successor within its own shift's range; and the state's
+    // inventory and the quote's margin are held s_P longer for an accepted
+    // order, E[s_P; accepted] within [s_low, s_high] (against waiting the
+    // holding cancels).
     let held_rate = if waiting { -inputs.capital_weight * cycle.rejection.margin } else { per_second_own };
     let (held_low, held_high) = if held_rate >= 0.0 { (held_rate * early, held_rate * late) } else { (held_rate * late, held_rate * early) };
-    value += 0.5 * (held_low + held_high) - 0.5 * (least + largest);
-    sources[POST_DELAY] = 0.5 * ((held_high - held_low) + (largest - least));
+    value += 0.5 * (held_low + held_high) + shift_point;
+    sources[POST_DELAY] = 0.5 * (held_high - held_low) + (shift_point - shift_low).max(shift_high - shift_point);
+    // The statistical widening: the same over [s_low − w, s_high + w], less
+    // the numerical interval's own.
+    let (wide_held_low, wide_held_high) = if held_rate >= 0.0 { (held_rate * wide_early, held_rate * wide_late) } else { (held_rate * wide_late, held_rate * wide_early) };
+    let mut statistical = (0.5 * (wide_held_high - wide_held_low) + (shift_point - wide_low).max(wide_high - shift_point) - sources[POST_DELAY]).max(0.0);
     // The cycle's tail past the read window (`CycleWindow`): its mass reads
     // a value outside the window's hull, within `range` (the deviations its
     // fills reach over every time computed, and how far their error bounds
@@ -971,15 +1078,45 @@ fn evaluate_cycle(
     // read lies further back by the tail's seconds at the steepest slope;
     // what has no end read is anywhere over the horizon.
     let window = &inputs.window;
-    let covered = if reads[at].as_ref().is_some_and(|read| read.span + 1e-9 * window.seconds >= window.seconds) { window.mass } else { 1.0 };
+    // The mass a read window leaves outside it. The tail is of σ from the
+    // order's entry, a read's age is σ + s_P: a window that spans W past
+    // the Post's last delay leaves the tail at W; a shorter one (its span
+    // cut by the operating end or the start) the tail at its span less
+    // that delay (`CycleWindow::tail_at`). W × that covers the ends' time
+    // past the span too (∫_s^W tail ≤ (W − s) tail(s)).
+    let (covered, short) = match reads[at].as_ref() {
+        Some(read) => {
+            let reached = read.span - cycle.post.last;
+            if reached + 1e-9 * window.seconds >= window.seconds {
+                (window.mass, false)
+            } else {
+                (window.tail_at(reached.max(0.0)).max(window.mass), true)
+            }
+        }
+        None => (1.0, true),
+    };
     sources[TAIL] = covered * range + 2.0 * slope_bound * (window.beyond_seconds + window.seconds * covered)
         + window.unresolved * (range + slope_bound * time);
+    // A window cut short by the operating end: the mass past it is the
+    // cycles that run into the end, whose orders still in the book there
+    // are closed through their terminal flight, priced per order as the
+    // cut cycles price the same event (`per_order` at the last truncation
+    // node, `quote_value`).
+    if short && inputs.start.is_none() {
+        let last = cycle.truncated.last()
+            .ok_or("Unknown: a whole cycle read near the operating end has no truncation to price its orders in flight there")?;
+        sources[TAIL] += covered * per_order(last, inputs.request_weight, inputs.capital_weight, holding_bound);
+    }
     // A settlement u seconds into the cycle is paid on the inventory held
     // then; the reads carry it on the inventory the cycle ends at, so the
     // fills after the settlement are paid for too: at u = 0 every fill,
     // inside the window any part of them, past it those of the tail.
+    // The settlement happens up to `funding_window` earlier than its latest
+    // time, so u lies within [u − w, u]: the fills' range over both ends.
+    let paid_range = |elapsed: f64| if elapsed <= 0.0 { (fills, fills) } else if elapsed < window.seconds { (0.0, fills) } else { (0.0, fills.min((width - 1) as f64 * window.mass)) };
     for &(elapsed, cash) in settled {
-        let (low, high) = if elapsed <= 0.0 { (fills, fills) } else if elapsed < window.seconds { (0.0, fills) } else { (0.0, fills.min((width - 1) as f64 * window.mass)) };
+        let (late, early) = (paid_range(elapsed), paid_range(elapsed - inputs.funding_window));
+        let (low, high) = (late.0.min(early.0), late.1.max(early.1));
         let paid = -cash * f64::from(cycle.side);
         value += paid * 0.5 * (low + high);
         sources[SETTLEMENT] += paid.abs() * 0.5 * (high - low);
@@ -989,13 +1126,17 @@ fn evaluate_cycle(
     // seconds they may move, at the steepest slope read and the holding and
     // margin held meanwhile; and those fills' own money.
     let steepest = least_slope.abs().max(largest_slope.abs());
-    sources[CANCEL_STEPS] = cycle.cancel_discretization * moved_fills;
-    sources[CANCEL_MONEY] = cycle.cancel_discretization * law.flight.money;
-    sources[CANCEL_SECONDS] = cycle.cancel_discretization * law.flight.seconds
-        * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin);
+    // Each by the law's thinning (the published table's numerical error);
+    // its resolution (the evidence's, statistical) times the same
+    // variations is published apart (`Evaluated::statistical`).
+    let seconds_variation = law.flight.seconds * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin);
+    sources[CANCEL_STEPS] = cycle.cancel_thinning * moved_fills;
+    sources[CANCEL_MONEY] = cycle.cancel_thinning * law.flight.money;
+    sources[CANCEL_SECONDS] = cycle.cancel_thinning * seconds_variation;
+    statistical += cycle.cancel_resolution * (moved_fills + law.flight.money + seconds_variation);
     sources[ROUNDING] = 8.0 * f64::EPSILON * (value.abs() + fronts.iter().zip(&masses).map(|(front, mass)| (front * mass).abs()).sum::<f64>()
         + inputs.gain.iter().fold(0.0_f64, |largest, gain| largest.max(gain.abs())) * duration);
-    Ok(Evaluated { value, masses, means, sources })
+    Ok(Evaluated { value, masses, means, sources, statistical })
 }
 
 /// ρ_far = R[L] per state (`CalendarOutput::residuals`): one whole-cycle
@@ -1005,12 +1146,12 @@ fn evaluate_cycle(
 /// defect: the calendar's cycles against the ones g and b solve) and its
 /// local residual, as published and without the Cancel answer law's
 /// published steps. Zero for a state that waits.
-pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut dyn SolverWork) -> Result<[Vec<f64>; 2]> {
+pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut dyn SolverWork) -> Result<[Vec<f64>; 3]> {
     let count = inputs.lots.len();
     let first = *inputs.lots.first().ok_or("empty calendar lattice")?;
     let index_of = |lots: i64| usize::try_from(lots - first).ok().filter(|&at| at < count);
     let gain_bound = inputs.gain.iter().fold(0.0_f64, |largest, gain| largest.max(gain.abs()));
-    let mut residuals = [vec![0.0; count], vec![0.0; count]];
+    let mut residuals = [vec![0.0; count], vec![0.0; count], vec![0.0; count]];
     let mut held: Vec<Option<CycleAt<'_>>> = Vec::with_capacity(count);
     let mut post_last = 0.0_f64;
     for at in 0..count {
@@ -1034,8 +1175,27 @@ pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut 
         let total: f64 = line.sources.iter().sum();
         residuals[0][at] = defect + total;
         residuals[1][at] = defect + (total - line.sources[CANCEL_STEPS] - line.sources[CANCEL_MONEY] - line.sources[CANCEL_SECONDS]).max(0.0);
+        residuals[2][at] = line.statistical;
     }
     Ok(residuals)
+}
+
+/// The predictor's residual of one whole-cycle step (`calendar_values`):
+/// the values were read on the step predicted along each state's gain line
+/// (its front at the step's start plus g times the step),
+/// and the step ends at the values computed. A read inside the step moves
+/// by at most its successor's distance between the two, `off`, times the
+/// chord's weight on the step's end (at most one), times its crowd
+/// (`moved`, summed over the successors by mass); the Post's delay shifts
+/// every read by s_P ≤ `post` seconds, and a shift inside the step changes
+/// the read by at most the chord's slope change, `largest` / `taken`, times
+/// the shift, while a shift past the step reads values already computed:
+/// within twice the largest distance whatever the step. So the bound is
+/// `moved` + min(post / taken, 2) × `largest`, which does not grow as the
+/// step shrinks (a halved step never raises it).
+fn predictor_residual(moved: f64, largest: f64, post: f64, taken: f64) -> f64 {
+    let shift = if taken > 0.0 { (post / taken).min(2.0) } else { 2.0 };
+    moved + shift * largest
 }
 
 /// One state's error bound below a time t by the age a = t − τ: x over the
@@ -1354,7 +1514,9 @@ fn error_bounds(
                     y = others + own(y);
                 }
                 if !y.is_finite() {
-                    return Ok(None);
+                    // A value or bound that is not finite is no missing
+                    // certificate: a shorter step would not bring it back.
+                    return Err("Unknown: calendar recursion stopped (its error bounds are not finite): later values not computed".into());
                 }
                 moved = moved.max((bound[i] - y).abs() / y.abs().max(f64::MIN_POSITIVE));
                 bound[i] = y;
@@ -1378,7 +1540,7 @@ fn error_bounds(
         bound[i] *= 1.0 + 8.0 * f64::EPSILON;
     }
     if quoting.iter().any(|&i| !bound[i].is_finite()) {
-        return Ok(None);
+        return Err("Unknown: calendar recursion stopped (its error bounds are not finite): later values not computed".into());
     }
     Ok(Some(quoting.iter().map(|&i| steps[i]).fold(1.0_f64, f64::max)))
 }
@@ -1444,9 +1606,10 @@ pub(crate) fn calendar_values(
             return Err("Unknown: a published quote's cycle has no calendar node (the queue stage stopped before the first)".into());
         }
     }
-    let window = inputs.window;
+    let window = &inputs.window;
     if quotes && !(window.seconds.is_finite() && window.seconds > 0.0 && (0.0..=1.0).contains(&window.mass)
-        && window.beyond_seconds.is_finite() && window.beyond_seconds >= 0.0 && (0.0..=1.0).contains(&window.unresolved))
+        && window.beyond_seconds.is_finite() && window.beyond_seconds >= 0.0 && (0.0..=1.0).contains(&window.unresolved)
+        && window.beyond_last.is_none_or(|last| last.is_finite() && last >= 0.0))
     {
         return Err("invalid calendar cycle window".into());
     }
@@ -1480,8 +1643,8 @@ pub(crate) fn calendar_values(
     let zeros = vec![0.0; count];
     let deviation_inputs = CalendarInputs {
         lots: inputs.lots.clone(), actions: inputs.actions.clone(), holding: &zeros, terminal: inputs.terminal,
-        funding: inputs.funding.clone(), request_weight: 0.0, capital_weight: 0.0, gain: &zeros, bias: &zeros,
-        step_seconds: inputs.step_seconds, window: inputs.window, resolution: inputs.resolution, start: None, band: None,
+        funding: inputs.funding.clone(), funding_window: inputs.funding_window, request_weight: 0.0, capital_weight: 0.0, gain: &zeros, bias: &zeros,
+        step_seconds: inputs.step_seconds, window: inputs.window.clone(), resolution: inputs.resolution, start: None, band: None,
     };
     let held_deviation: Vec<Option<CycleAt<'_>>> = held.iter().map(|held| held.as_ref().map(|held| CycleAt {
         cycle: held.cycle, targets: held.targets.clone(), rewards: vec![0.0; held.rewards.len()],
@@ -1543,9 +1706,10 @@ pub(crate) fn calendar_values(
         deviation_extremes: Extremes::default(), first: 0,
     };
     let mut output = CalendarOutput {
-        residuals: [vec![0.0; count], vec![0.0; count]],
-        nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
-        at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, whole_seconds: 0.0, band: None,
+        residuals: [vec![0.0; count], vec![0.0; count], vec![0.0; count]],
+        nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), segment_errors: Vec::new(), pair_bands: Vec::new(),
+        settlements: Vec::new(), value_errors: Vec::new(),
+        at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, statistical: (0.0, 0.0), whole_seconds: 0.0, band: None,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
     // t = 0: the terminal disposal, with a settlement at the operating end.
@@ -1570,9 +1734,7 @@ pub(crate) fn calendar_values(
     let mut slope_bound = gain_bound;
     // The steepest slope of a deviation d̂ = V̂ − L, so far.
     let mut deviation_slope_bound = 0.0_f64;
-    // Each state's last slope (its predictor), the error system's last
-    // solution and its certificate (`error_bounds`).
-    let mut rates: Vec<f64> = inputs.gain.to_vec();
+    // The error system's last solution and its certificate (`error_bounds`).
     let mut bound = errors.clone();
     // Per state, the largest error bound of any time so far (below the
     // start, the start's own).
@@ -1606,7 +1768,20 @@ pub(crate) fn calendar_values(
                 }).fold(0.0_f64, f64::max);
                 segment[at] + off
             }).collect();
+            let prior_errors = output.value_errors.last().map_or(&[][..], |errors| errors.as_slice());
+            let own: Vec<f64> = (0..count).map(|at|
+                segment[at].max(errors[at]).max(prior_errors.get(at).copied().unwrap_or(0.0))).collect();
+            let pairs: Vec<f64> = (0..count.saturating_sub(1)).map(|pair| {
+                let right = values[pair + 1] - values[pair] - settled * (inputs.lots[pair + 1] - inputs.lots[pair]) as f64;
+                let left = prior_scores[pair + 1] - prior_scores[pair];
+                inside.iter().map(|(between, computed)| {
+                    let share = (between - previous) / (time - previous);
+                    (computed[pair + 1] - computed[pair] - left - share * (right - left)).abs()
+                }).fold(0.0_f64, f64::max)
+            }).collect();
             output.errors.push(band);
+            output.segment_errors.push(own);
+            output.pair_bands.push(pairs);
         }
         output.nodes.push(time);
         output.scores.push(values.to_vec());
@@ -1634,7 +1809,22 @@ pub(crate) fn calendar_values(
     let mut last_reads: Vec<Option<WindowRead>> = Vec::new();
     let mut last_masses: Vec<Option<Evaluated>> = Vec::new();
     let mut last_whole = false;
+    // The step's last halving and the residual it was halved at (`pays`).
     let mut halved: Option<f64> = None;
+    // A step taken because halving no longer paid: the next one crosses
+    // what stopped it (a jump or kink a shorter step does not resolve) at
+    // its own length, its residual in its error, rather than halving again
+    // towards it and approaching it without end.
+    let mut crossing = false;
+    // A band's recursion stops where its band is narrow enough, not known
+    // ahead: its span is estimated as W·2^k (W one read window), the least
+    // such at or above the time elapsed plus one window, only growing
+    // (`resolved`).
+    let band_window = (window.seconds + post_last).max(f64::MIN_POSITIVE);
+    let mut band_span = band_window;
+    // The band's narrowest width at its last mark, one read window apart
+    // (the band's stop when it no longer narrows).
+    let mut band_mark: Option<(f64, f64)> = None;
     // A step just doubled: the step before it and its amplification; and
     // the longest step that did not amplify the errors more per second.
     let mut grown: Option<(f64, f64)> = None;
@@ -1718,7 +1908,7 @@ pub(crate) fn calendar_values(
         } else if quotes {
             let began = std::time::Instant::now();
             // The whole cycles (`evaluate_cycle`), read on a step predicted
-            // on each state's last slope; the distance of the values
+            // along each state's gain line; the distance of the values
             // computed from it is the predictor's residual.
             let floor_time = inputs.start.as_ref().map_or(0.0, |start| start.below[0].0);
             let span = (window.seconds + post_last).min(time - floor_time);
@@ -1804,9 +1994,19 @@ pub(crate) fn calendar_values(
                 let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (low.min(deviation_lows[to]), high.max(deviation_highs[to])));
                 (high - low).max(0.0) + cash_range
             }).collect();
-            // The predicted step: each quote on its last slope.
+            // The predicted step: each quote on its line's slope g from its
+            // last value (the deviation d held). Not on its last divided
+            // difference: with δ the values' error and W the weight of a
+            // step's value on the fronts it reads (row sums below one), the
+            // difference predictor gives δ_{n+1} = W (2 δ_n − δ_{n−1}), whose
+            // factor r solves r² − 2λr + λ = 0 for each eigenvalue λ of W:
+            // |r| > 1 for λ < 0 (λ = −½: r = −1.37), and the inventory
+            // chain's W has such λ (a walk q ↔ q ± 1), so short steps
+            // diverged. On the line, δ_{n+1} = W δ_n: |r| = |λ| < 1 at every
+            // step. The predictor's distance from the values computed is
+            // its residual (`predictor_residual`), whatever the prediction.
             let fronts: Vec<f64> = (0..count).map(|at| if held[at].is_some() {
-                values[at] + rates[at] * taken + settled * inputs.lots[at] as f64
+                values[at] + inputs.gain[at] * taken + settled * inputs.lots[at] as f64
             } else {
                 next[at]
             }).collect();
@@ -1857,7 +2057,7 @@ pub(crate) fn calendar_values(
                     moved += mass * off * (1.0 + 0.25 * crowd);
                     largest = largest.max(off);
                 }
-                defect[at] = moved + cycle.cycle.post.seconds.1 * largest / taken;
+                defect[at] = predictor_residual(moved, largest, cycle.cycle.post.seconds.1, taken);
             }
             // The error system of the step (`error_bounds`).
             let lost_seconds = window.seconds * window.mass + window.beyond_seconds;
@@ -1885,7 +2085,14 @@ pub(crate) fn calendar_values(
                     // Its ends inside the window have a mean age between
                     // its own less the tail's seconds and its own.
                     let high = result.means[k].min(read.span);
-                    let low = if window.unresolved > 0.0 { 0.0 } else { ((result.means[k] * mass - lost_seconds) / mass).clamp(0.0, high) };
+                    // E[σ; σ > W] ≤ W·P(σ > W) + ∫_W^T tail + ∫_T^∞ tail
+                    // (`CycleWindow::beyond_last`); without a bound on the
+                    // last part, the ends' mean age has none below.
+                    let low = match window.beyond_last {
+                        Some(last) => ((result.means[k] * mass - lost_seconds - last) / mass).clamp(0.0, high),
+                        None if window.unresolved > 0.0 => 0.0,
+                        None => ((result.means[k] * mass - lost_seconds) / mass).clamp(0.0, high),
+                    };
                     let (known, weight) = error_reads[to].as_ref().map_or(((0.0, 0.0), 1.0), |read| (read.known(low), read.weight(low)));
                     rows[at].push(ErrorEdge { to, mass, low, high, known, weight });
                 }
@@ -1926,27 +2133,56 @@ pub(crate) fn calendar_values(
             }
             let certified = amplified.is_some();
             // The step's own residual against what the gate resolves over
-            // the span at this rate, or the residual the step leaves alone.
-            let resolved = inputs.resolution * taken / (4.0 * (now - origin));
+            // the span the recursion runs, at this rate, or the residual the
+            // step leaves alone. The publication's recursion runs to `now`:
+            // each step may leave resolution·Δ/(4·(now − origin)), a quarter
+            // of the resolution in all. A band's runs to where its band is
+            // narrow enough, not known ahead: over the level k of its span
+            // estimate S_k = W·2^k each step may leave resolution·Δ/(4·S_k)
+            // · W/S_k; the level covers at most S_k/2 seconds, so it leaves
+            // at most resolution·2^{−k}/8, and every level together at most
+            // a quarter of the resolution, wherever the band stops.
+            let resolved = if inputs.band.is_some() {
+                while (time - origin) + band_window > band_span {
+                    band_span *= 2.0;
+                }
+                inputs.resolution * taken / (4.0 * band_span) * (band_window / band_span)
+            } else {
+                inputs.resolution * taken / (4.0 * (now - origin))
+            };
             let target = resolved.max(0.5 * standing);
             let ratio = moving / target.max(f64::MIN_POSITIVE);
-            // Halving must pay: a step whose half left the ratio where it
-            // was (a kink the window keeps) is not halved again.
-            let pays = halved.is_none_or(|before| ratio <= 0.75 * before);
+            // Halving must pay: after a halving the step's own residual must
+            // have fallen by at least half (its first order: a kink the
+            // window keeps, or a residual at the floor of the interpolation
+            // or of the rounding, does not), and it is never halved below
+            // the rounding of the values themselves, where the values a
+            // shorter step resolves are rounding and a shorter explicit
+            // step is unstable, not more accurate. A step
+            // not halved further is taken with its residual in its error.
+            let rounding = 64.0 * f64::EPSILON * quoting.iter().map(|&at| values[at].abs()).fold(0.0_f64, f64::max);
+            let pays = halved.is_none_or(|before| moving <= 0.5 * before) && moving > rounding;
             let can_halve = taken > afforded.max(f64::MIN_POSITIVE) * 2.0 && taken > 4.0 * f64::EPSILON * time;
             if !certified && can_halve {
                 step = 0.5 * taken;
                 ceiling = ceiling.min(step);
                 retry = true;
-            } else if certified && ratio > 1.0 && can_halve && pays {
-                halved = Some(ratio);
+            } else if certified && ratio > 1.0 && can_halve && pays && !crossing {
+                halved = Some(moving);
                 step = 0.5 * taken;
                 retry = true;
             } else if !certified {
                 return Err(format!("Unknown: calendar recursion stopped (its error has no bound: the mass that reads inside a step of {taken:.3} s does not contract) at {previous_time:.0} s left, before {now:.0} s: later values not computed; computed {} times",
                     output.times).into());
             } else {
+                if quoting.iter().any(|&at| evaluated[at].as_ref().is_some_and(|result| !result.value.is_finite()) || !solved[at].is_finite()) {
+                    return Err(format!("Unknown: calendar recursion stopped (values not finite at {time:.3} s left, step {taken:.3e} s): later values not computed").into());
+                }
                 steps = trial;
+                // Taken above its target because halving stopped paying: the
+                // next step crosses on; any step taken within its target
+                // ends the crossing.
+                crossing = ratio > 1.0 && halved.is_some() && !crossing;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
                     step = (2.0 * step).min(0.5 * window.seconds);
@@ -1959,6 +2195,7 @@ pub(crate) fn calendar_values(
                     for (total, part) in output.sources.iter_mut().zip(&result.sources) {
                         *total += part;
                     }
+                    output.statistical = (output.statistical.0.max(result.statistical), output.statistical.1 + result.statistical);
                 }
                 output.evaluations += quoting.len();
                 chained = amplified.unwrap_or(1.0);
@@ -1990,7 +2227,6 @@ pub(crate) fn calendar_values(
             return Err("Unknown: calendar values are not finite".into());
         }
         for at in 0..count {
-            rates[at] = (next[at] - settled * inputs.lots[at] as f64 - values[at]) / taken;
             lows[at] = lows[at].min(next[at]);
             highs[at] = highs[at].max(next[at]);
             let deviated = deviation(at, time, next[at]);
@@ -2036,6 +2272,24 @@ pub(crate) fn calendar_values(
                 }
                 if width <= request.width || best.as_ref().is_some_and(|best| floor >= best.width) {
                     break;
+                }
+                // The band no longer narrowing: one read window W after the
+                // last mark, the narrowest band must have fallen by at least
+                // half of the narrowest at the mark (the test a halved step
+                // must meet to pay, `pays`: the first order of what it
+                // resolves); else the recursion stops there and the band it
+                // has is published, not resolved (its width is what it is;
+                // `Band::resolved`).
+                let narrowest = best.as_ref().map_or(f64::INFINITY, |best| best.width);
+                match band_mark {
+                    None => band_mark = Some((time, narrowest)),
+                    Some((marked, width_then)) if time - marked >= band_window => {
+                        if !(narrowest <= 0.5 * width_then) {
+                            break;
+                        }
+                        band_mark = Some((time, narrowest));
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -2314,6 +2568,17 @@ fn quote_value(
             let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
             error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
         }
+        // The settlement up to `funding_window` earlier: the lots filled
+        // between the node at or below u − w and the first at or above u
+        // may or may not be held at it (every lot the order has past the
+        // last node).
+        if inputs.funding_window > 0.0 {
+            let filled = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].filled_lots);
+            let earliest = nodes.partition_point(|&node| node <= elapsed - inputs.funding_window).checked_sub(1);
+            let latest = nodes.partition_point(|&node| node < elapsed);
+            let moved = if latest < cycle.truncated.len() { filled(Some(latest)) - filled(earliest) } else { (width - 1) as f64 };
+            error += cash.abs() * moved.max(0.0);
+        }
     }
     Ok((value, error))
 }
@@ -2325,7 +2590,7 @@ mod tests {
     use super::super::kernel::{CycleRow, FlightSlack, PostDelay, RejectionLaw};
 
     /// No whole cycle is read in a test near the operating end.
-    const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 };
+    const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() };
 
     /// Every row accepted, nothing rejected.
     fn accepted() -> CycleAllocation {
@@ -2340,7 +2605,7 @@ mod tests {
             side: 1,
             rows: vec![CycleRow {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
-                holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0, seconds_slack: 0.0,
+                holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0,
                 flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()], unanswered: 0.0,
             }],
             rejection: RejectionLaw {
@@ -2348,8 +2613,8 @@ mod tests {
                 fixed: true, margin: 0.0,
             },
             window_seconds: 1.0,
-            post: PostDelay { seconds: (0.0, 0.0), last: 0.0, never: 0.0 },
-            unanswered: 0.0, cancel_discretization: 0.0,
+            post: PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 },
+            unanswered: 0.0, cancel_thinning: 0.0, cancel_resolution: 0.0,
             truncated,
         }
     }
@@ -2363,7 +2628,7 @@ mod tests {
     #[test]
     fn a_stopped_recursion_publishes_nothing() {
         let inputs = CalendarInputs {
-            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
+            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(), funding_window: 0.0,
             request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0], step_seconds: 0.25, window: NO_WINDOW,
             resolution: 1e-4, start: None, band: None,
         };
@@ -2407,12 +2672,77 @@ mod tests {
         let inputs = CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
-            funding: vec![(0.25, 1.0)], request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            funding: vec![(0.25, 1.0)], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
         let values = calendar_values(&inputs, 1.0, 0.25, 0.0, None, &mut work).unwrap();
         assert_eq!(values.at_now, [1.0, 2.0]);
+    }
+
+    /// A settlement that can happen up to `funding_window` before its latest
+    /// time is paid on the inventory held then (final design §8): the lots
+    /// filled inside the window may or may not be paid for. The quote at
+    /// one lot (its filled end at two, waiting), a settlement at 0.1 s left
+    /// with cash 1 per long lot, read at 1 s left: 0.9 s into the cycle, or
+    /// with a 0.2 s window as early as 0.7 s. Between the node at or below
+    /// 0.7 s (0.5 s, nothing filled) and the first at or above 0.9 s (1 s,
+    /// half a lot filled) half a lot may move: the error rises by 0.5. At
+    /// the earlier times no fill lies in the window.
+    #[test]
+    fn the_settlements_window_prices_the_fills_inside_it() {
+        let (cycle, allocation) = (cycle(), accepted());
+        let inputs = |window: f64| CalendarInputs {
+            lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
+            funding: vec![(0.1, 1.0)], funding_window: window, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
+        };
+        let mut work: usize = 1 << 20;
+        let exact = calendar_values(&inputs(0.0), 1.0, 1.0, 0.0, None, &mut work).unwrap();
+        let windowed = calendar_values(&inputs(0.2), 1.0, 1.0, 0.0, None, &mut work).unwrap();
+        let last = |output: &CalendarOutput| output.value_errors.last().unwrap()[0];
+        assert!((last(&windowed) - last(&exact) - 0.5).abs() < 1e-12, "{} {}", last(&windowed), last(&exact));
+        assert_eq!(windowed.at_now, exact.at_now);
+    }
+
+    /// #683 follow-up: the predictor's residual does not grow as the step
+    /// shrinks (it was `post × largest / taken`, which a halved step only
+    /// raised, until the error system lost its certificate).
+    #[test]
+    fn the_predictors_residual_is_bounded_as_the_step_shrinks() {
+        let (moved, largest, post) = (1.0e-6, 2.0e-6, 0.05);
+        let long = super::predictor_residual(moved, largest, post, 1.0);
+        assert!((long - (moved + 0.05 * largest)).abs() < 1e-18);
+        for taken in [1.0e-2, 1.0e-4, 1.0e-8, 0.0] {
+            let short = super::predictor_residual(moved, largest, post, taken);
+            assert!(short <= moved + 2.0 * largest + 1e-18, "{taken}: {short}");
+        }
+    }
+
+    /// With no local residual the error system has a certificate and the
+    /// errors stay where the step's reads put them: a quote back at itself
+    /// with mass 0.95 read at the mean age 1 s (the step 0.5 s, its earlier
+    /// bounds zero to 10 s: the read is x on the chord to (10, 0), weight
+    /// w = 1 − 0.5/9.5).
+    #[test]
+    fn a_zero_residual_keeps_a_certificate_and_a_zero_error() {
+        let read = super::ErrorRead::of(0.5, &[(0.5, 10.0, 0.0)]);
+        let weight = read.weight(1.0);
+        assert!((weight - (1.0 - 0.5 / 9.5)).abs() < 1e-15);
+        let edge = super::ErrorEdge { to: 0, mass: 0.95, low: 1.0, high: 1.0, known: read.known(1.0), weight };
+        let reads = vec![Some(read)];
+        let (mut bound, mut steps) = (vec![0.0], vec![1.0]);
+        let mut work: usize = 1 << 20;
+        let amplified = super::error_bounds(&[0], &[vec![edge]], &[0.0], &[0.0], &reads, &mut bound, &mut steps, &mut work).unwrap();
+        assert!(amplified.is_some_and(|z| z.is_finite() && z >= 1.0), "{amplified:?}");
+        assert!(bound[0] >= 0.0 && bound[0] <= 1e-300, "{}", bound[0]);
+        // A residual of 1e-12 keeps the same certificate and a bound of its
+        // order: x = 1e-12 + 0.95 w x.
+        let (mut bound, mut steps) = (vec![0.0], vec![1.0]);
+        let amplified = super::error_bounds(&[0], &[vec![edge]], &[0.0], &[1.0e-12], &reads, &mut bound, &mut steps, &mut work).unwrap();
+        assert!(amplified.is_some());
+        assert!(bound[0] >= 1.0e-12 && bound[0] <= 1.0e-12 / (1.0 - 0.95 * weight) * (1.0 + 1e-9), "{}", bound[0]);
     }
 
     /// #659 106ce6d1 / #663 27c19db5: the truncation's request error is
@@ -2428,7 +2758,7 @@ mod tests {
         let inputs = |cycle| CalendarInputs {
             lots: vec![0, 1], actions: vec![CalendarAction::Quote(cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
-            funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            funding: Vec::new(), funding_window: 0.0, request_weight: 3.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
@@ -2483,7 +2813,7 @@ mod tests {
     fn two_clock_inputs<'a>(cycle: &'a ReferenceCycle, allocation: &'a CycleAllocation) -> CalendarInputs<'a> {
         CalendarInputs {
             lots: vec![0, 1], actions: vec![CalendarAction::Quote(cycle, allocation), CalendarAction::Wait], holding: &[1.0, 30.0],
-            terminal: &[0.0, 0.0], funding: Vec::new(), request_weight: 0.0, capital_weight: 0.0,
+            terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
             gain: &[30.0, 30.0], bias: &[0.0, 0.0], step_seconds: 0.25, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         }
     }
@@ -2540,7 +2870,7 @@ mod tests {
     fn a_state_that_waits_for_ever_starts_exact() {
         let inputs = CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Wait, CalendarAction::Wait], holding: &[3.0, 5.0],
-            terminal: &[0.0, 0.0], funding: vec![(10.0, 2.0)], request_weight: 0.0, capital_weight: 0.0,
+            terminal: &[0.0, 0.0], funding: vec![(10.0, 2.0)], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
             gain: &[3.0, 5.0], bias: &[0.0, 0.0], step_seconds: 1.0, window: NO_WINDOW, resolution: 1e-4,
             start: Some(CalendarStart {
                 time: 10.0, values: vec![32.0, 54.0], errors: vec![0.0, 0.5], line: vec![0.0, 0.0],
@@ -2561,7 +2891,7 @@ mod tests {
     #[test]
     fn the_grid_is_charged_before_it_is_built() {
         let inputs = CalendarInputs {
-            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
+            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(), funding_window: 0.0,
             request_weight: 0.0, capital_weight: 0.0, gain: &[0.0], bias: &[0.0], step_seconds: 0.5, window: NO_WINDOW,
             resolution: 1e-4, start: None, band: None,
         };
@@ -2602,6 +2932,36 @@ mod tests {
         assert!(read.weight(3.0) > 0.0 && read.weight(3.0) < 1.0);
     }
 
+    /// With every local residual zero the whole-cycle recursion keeps its
+    /// certificate and runs to its clock: a quote at 0 lots whose cycle
+    /// ends after 1 s, half back at itself unfilled and half one lot filled
+    /// (a state that waits); no reward or holding, so g = b = 0 and V = 0.
+    /// From a settlement at 10 s to 200 s left the errors stay zero and
+    /// the step is never halved towards the rounding (#683 follow-up: it
+    /// was halved to 1e-11 s, where the explicit step diverged).
+    #[test]
+    fn a_zero_residual_recursion_runs_to_its_clock() {
+        let allocation = accepted();
+        let cycle = cycle_of(&[(0.5, 0.5), (0.5, 0.5)], &[1.0, 0.0], Vec::new());
+        let inputs = CalendarInputs {
+            lots: vec![0, 1], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+            gain: &[0.0, 0.0], bias: &[0.0, 0.0], step_seconds: 1.0,
+            window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() }, resolution: 1e-4,
+            start: Some(CalendarStart {
+                time: 10.0, values: vec![0.0, 0.0], errors: vec![0.0; 2], line: vec![0.0, 0.0],
+                below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true], lacking: vec![false; 2], hull: 0.0,
+            }), band: None,
+        };
+        let mut work: usize = 1 << 26;
+        let output = calendar_values(&inputs, 300.0, 200.0, 190.0, None, &mut work).unwrap();
+        assert!(output.at_now.iter().all(|value| value.abs() <= 1e-12), "{:?}", output.at_now);
+        assert!(output.value_errors.iter().flatten().all(|error| error.is_finite() && *error <= 1e-12), "{:?}", output.value_errors.last());
+        // At most one step per rounding of the time left would be 1e13;
+        // the steps stay at the scale of the cycles.
+        assert!(output.times <= 2_000, "{} steps", output.times);
+    }
+
     /// #407 P0 A, the conditional-duration counterexample read whole: a
     /// quote at 0 lots whose cycle ends, each with probability ½, one lot
     /// filled (a state that waits at 10 per second) or two (one that waits
@@ -2609,6 +2969,77 @@ mod tests {
     /// mean duration, 2 s, and V₀(t) = 2 h₀ + ½·10 (t − d₁) + ½·30 (t − d₂)
     /// differs by 20. Started at a settlement (no authorization end inside
     /// a cycle), each successor is read by its own first moment: exactly.
+
+    /// #691 review B1: the kernel publishes E[s_P; accepted] only, whatever
+    /// its dependence on the cycle's end and fills. Two successors, 0.9
+    /// unfilled at a flat value and 0.1 filled at a value falling c per
+    /// second of age, E[s_P] = 0.05 s: with every delay on the filled ends
+    /// the shift is −0.05 c, independent of them −0.005 c; the Post's delay
+    /// must enclose both. With the resolution's widening the numerical part
+    /// is unchanged and the widening is statistical only.
+    fn post_delay_shift(post: PostDelay) -> (f64, f64, f64) {
+        let c = 2.0;
+        let mut cycle = cycle_of(&[(0.9, 0.9), (0.1, 0.1)], &[1.0, 0.0], Vec::new());
+        cycle.post = post;
+        let allocation = accepted();
+        let inputs = CalendarInputs {
+            lots: vec![0, 1], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+            gain: &[0.0, 0.0], bias: &[0.0, 0.0], step_seconds: 1.0,
+            window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() },
+            resolution: 1e-4, start: None, band: None,
+        };
+        let index_of = |lots: i64| usize::try_from(lots).ok().filter(|&at| at < 2);
+        let held = CycleAt::of(&inputs, &cycle, &allocation, 0, &index_of).unwrap();
+        let reads = vec![
+            Some(WindowRead::of(&[(0.0, 0.0), (5.0, 0.0)], 0.0, 0.0, 1.0)),
+            Some(WindowRead::of(&[(0.0, 0.0), (5.0, -5.0 * c)], 0.0, 0.0, 1.0)),
+        ];
+        let mut work: usize = 1 << 20;
+        let result = evaluate_cycle(&inputs, &held, 0, 10.0, &reads, &[], 0.0, 0.0, Against::Nothing, &mut work).unwrap();
+        (result.value, result.sources[POST_DELAY], result.statistical)
+    }
+
+    #[test]
+    fn the_posts_delay_holds_whatever_its_dependence() {
+        let c = 2.0;
+        let (without, none, _) = post_delay_shift(PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 });
+        assert!(none.abs() <= 1e-15, "{none}");
+        // The last delay 0.6 s: every delay on the filled ends (0.5 s each)
+        // is a law the kernel's bounds allow. By hand: the value moves by
+        // the reference's point, 0.1 × (−0.05 c) = −0.005 c, within
+        // max(0.1 × 0.45 c, 0) = 0.045 c; widened by 0.02 the filled ends'
+        // range reaches 0.6 s, statistical 0.1 × 0.6 c − 0.005 c − 0.045 c.
+        let post = PostDelay { seconds: (0.05, 0.05), widened: 0.0, last: 0.6, never: 0.0 };
+        let (with, error, statistical) = post_delay_shift(post);
+        let shift = with - without;
+        for truth in [-0.05 * c, -0.005 * c] {
+            assert!((shift - truth).abs() <= error + 1e-12, "shift {shift} ± {error} against {truth}");
+        }
+        assert!(statistical.abs() <= 1e-15, "{statistical}");
+        // The resolution's widening: the same numerical part, the rest
+        // statistical, and the value at the same point.
+        let (widened, widened_error, widened_statistical) = post_delay_shift(PostDelay { widened: 0.02, ..post });
+        assert!((widened - with).abs() <= 1e-12 && (widened_error - error).abs() <= 1e-12, "{widened} {widened_error}");
+        assert!((widened_statistical - 0.01 * c).abs() <= 1e-12, "{widened_statistical}");
+        assert!((error - 0.045 * c).abs() <= 1e-12 && (shift + 0.005 * c).abs() <= 1e-12, "{shift} {error}");
+    }
+
+    /// #691 review B2: a short window leaves the tail at its span less the
+    /// Post's last delay, the nearest tail point at or below it (the tail
+    /// only falls), and one at most below the first point.
+    #[test]
+    fn a_short_window_leaves_the_tail_at_its_span() {
+        let window = CycleWindow {
+            seconds: 4.0, mass: 0.05, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0),
+            tails: vec![(1.0, 0.5), (2.0, 0.2), (4.0, 0.05)],
+        };
+        assert_eq!(window.tail_at(0.5), 1.0);
+        assert_eq!(window.tail_at(1.0), 0.5);
+        assert_eq!(window.tail_at(3.0), 0.2);
+        assert_eq!(window.tail_at(10.0), 0.05);
+    }
+
     #[test]
     fn each_successor_is_read_by_its_own_moment() {
         let mut work: usize = 1 << 24;
@@ -2618,9 +3049,9 @@ mod tests {
             let constant = 2.0 * 1.0 - 5.0 * one - 15.0 * two;
             let inputs = CalendarInputs {
                 lots: vec![0, 1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait, CalendarAction::Wait],
-                holding: &[1.0, 10.0, 30.0], terminal: &[0.0; 3], funding: Vec::new(), request_weight: 0.0, capital_weight: 0.0,
+                holding: &[1.0, 10.0, 30.0], terminal: &[0.0; 3], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
                 gain: &[20.0, 10.0, 30.0], bias: &[0.0; 3], step_seconds: 1.0,
-                window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 }, resolution: 1e-4,
+                window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() }, resolution: 1e-4,
                 start: Some(CalendarStart {
                     time: 10.0, values: vec![200.0 + constant, 100.0, 300.0], errors: vec![0.0; 3], line: vec![constant, 0.0, 0.0],
                     below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true, true], lacking: vec![false; 3], hull: 0.0,

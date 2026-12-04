@@ -4693,7 +4693,8 @@ fn score_live_candidates(
     // thread that owns the solves (`State::solve_requested_queue_cover`)
     // and read at a later cut; until then the positions past the held
     // table have no value, and whatever reads them is left out by name.
-    let Some(published) = review.queue_continuation_held(law)? else {
+    let (published, completed) = review.queue_continuation_held(law)?;
+    let Some(published) = published else {
         // A law read back from the WAL or a checkpoint: its table is
         // solved to the law's own limits, or deeper where this cut needs.
         let limits = law.removal.position_limits;
@@ -4716,23 +4717,23 @@ fn score_live_candidates(
     // entering its queue (its effect time, or the depth update after it,
     // has not arrived) gets its law from the next committed messages: the
     // decision waits for it (Unknown, no command).
-    if resting.iter().any(|order| order.queue_ahead.is_none() && order.queue_entering) {
-        return Err("Unknown: a resting order is still entering its queue".into());
-    }
     // A free order whose queue lies past the held table while the solve to
     // its own side and depth is still owed (requested above, not yet
-    // begun: `QueueServiceLaw::cover_owed`) is in the same place: its law
+    // published) is in the same place: its law
     // arrives with that solve. What another order or a candidate row asked
     // for has no part in it. Once a solve to its depth has ended short of
     // it, the order has no law and is cancelled below; that cancel needs no
     // valuation and is not held back by another order's wait.
-    let owed = |order: &OrderBelief| order.queue_ahead.as_ref().is_some_and(|belief|
-        law.cover_owed(usize::from(order.side > 0), belief.deepest().saturating_add(order.remaining_lots)));
+    let owed = |order: &OrderBelief| order.queue_ahead.as_ref().is_some_and(|belief| {
+        let side = usize::from(order.side > 0);
+        let position = belief.deepest().saturating_add(order.remaining_lots);
+        !published.sides[side].covers(position) && position > completed[side]
+    });
     let lawless = resting.iter().filter(|order| !in_flight(order) && !owed(order)).find_map(|order| match &order.queue_ahead {
-        None => Some((*order, "resting order lost its queue law")),
+        None if !order.queue_entering => Some((*order, "resting order lost its queue law")),
         Some(belief) if !published.sides[usize::from(order.side > 0)].covers(belief.deepest().saturating_add(order.remaining_lots)) =>
             Some((*order, "resting order's queue lies beyond the queue continuation")),
-        Some(_) => None,
+        _ => None,
     });
     if let Some((order, reason)) = lawless {
         if !inputs.cancel_allowed || inputs.request_headroom == 0 || inputs.admitted(CommandOperation::Cancel) == Some(0) {
@@ -4760,6 +4761,9 @@ fn score_live_candidates(
         });
         decision.desired_state = Some(desired);
         return Ok(());
+    }
+    if resting.iter().any(|order| order.queue_ahead.is_none() && order.queue_entering) {
+        return Err("Unknown: a resting order is still entering its queue".into());
     }
     // The decision waits for the owed solve (Unknown, no command): the
     // baseline Keep reads the remainder of this order, whose positions have

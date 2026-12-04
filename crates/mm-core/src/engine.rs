@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 178;
+pub const STATE_VERSION: u32 = 179;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3234,8 +3234,8 @@ impl State {
         };
         // The model cycle's tail from the order's entry: the whole cycles'
         // read window (`calendar::CycleWindow`).
-        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            review.borrow_mut().model_cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
+        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<(f64, f64, f64)>> {
+            review.borrow_mut().model_cycle_tail_parts(&model.execution, in_flight_seconds, seconds, work)
         };
         // Near a boundary the calendar the values need is solved by the
         // kernel's collocation (`kernel::CalendarRequest`): without a
@@ -3562,7 +3562,7 @@ impl State {
     }
 
     /// Whether the published queue law has a request its held table does
-    /// not cover and no solve has begun at (`QueueServiceLaw::
+    /// not cover and no solve has completed at (`QueueServiceLaw::
     /// cover_requested`): what `solve_requested_queue_cover` would solve.
     pub fn queue_cover_requested(published: &crate::control::snapshot::LocalContinuation) -> bool {
         matches!(&published.approximation, crate::control::snapshot::ContinuationApproximation::LocalReview { queue_law: Some(law), .. }
@@ -3575,8 +3575,8 @@ impl State {
     /// `kernel::InventoryReview::request_queue_cover`; the solves run on the
     /// thread that owns them). True when a solve ran: false where the
     /// published continuation has no queue law, nothing new was asked for
-    /// (`QueueServiceLaw::cover_requested`: a depth whose solve began, even
-    /// one its budget ended, is not tried again), or the review has ended.
+    /// (`QueueServiceLaw::cover_requested`: a completed partial result
+    /// counts, and a failed solve leaves the request pending), or the review has ended.
     /// The review is this cut's on the installed market law, which must be
     /// the law's (`kernel::InventoryReview::queue_continuation_requested`);
     /// the table is kept with the law in place of the held one.
