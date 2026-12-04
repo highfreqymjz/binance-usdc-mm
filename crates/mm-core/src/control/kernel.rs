@@ -4755,6 +4755,16 @@ impl SolvedContinuation {
         self.0.lock().map_or([0, 0], |held| held.2)
     }
 
+    /// A reader asked for positions the held table does not cover and no
+    /// solve was yet started to them: a solve to `requested` would do new
+    /// work. False once a solve to that depth has started, also one that
+    /// ended at its budget before reaching it (it is not tried again).
+    fn pending(&self) -> bool {
+        self.0.lock().is_ok_and(|held| (0..2).any(|side| {
+            held.2[side] > held.1[side] && !held.0.as_ref().is_some_and(|solved| solved.sides[side].covers(held.2[side]))
+        }))
+    }
+
     fn attempt(&self, limits: [i64; 2]) {
         if let Ok(mut held) = self.0.lock() {
             for side in 0..2 {
@@ -5290,6 +5300,14 @@ impl QueueContinuation {
 }
 
 impl QueueServiceLaw {
+    /// Whether `InventoryReview::queue_continuation_requested` would solve
+    /// (`request_queue_cover` asked for positions that are not held and
+    /// were not tried): the thread that owns the solves asks before it
+    /// builds a review for one.
+    pub(crate) fn cover_requested(&self) -> bool {
+        self.continuation.pending()
+    }
+
     /// The live decision's reads of V below its clock under this law: its
     /// review, at most `review_seconds` long (the authorized review every
     /// live decision is cut to, and at least this review's longest row),
