@@ -1724,8 +1724,8 @@ impl InventoryPolicy {
             let mut constants = constants_after(passed, work)?;
             // At the end V = the disposal (and its settlement); A = b + d∞.
             // Where d∞ is known, their distance; inside a closed class of
-            // quotes (d∞ not known, the differences contract), the range of
-            // V − b over the class.
+            // quotes (d∞ not known; its differences stay within their span,
+            // `transient`), the range of V − b over the class.
             let deviation = |at: usize| terminal[at] + at_end * self.states[at].lots as f64 - solution.bias[at];
             let mut class_range: std::collections::HashMap<usize, (f64, f64)> = std::collections::HashMap::new();
             for at in (0..count).filter(|&at| constants[at].is_none()) {
