@@ -2898,7 +2898,18 @@ impl State {
             .min(i64::from(continuation.maximum_gross_lots));
         let deepest = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| levels.take(2)
             .map(|(_, quantity)| *quantity / lot).max().unwrap_or(0).saturating_add(own_lots);
-        let position_limits = [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())];
+        // The positions the live decision asked of the source's queue law
+        // (`QueueServiceLaw::requested_positions`, registered off its own
+        // thread and solved by the Learner while that law serves) carry to
+        // the new law: R3, background requests merged, the coverage still
+        // applicable kept, so a law that replaces another does not drop them.
+        let source_queue_law = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
+            _ => None,
+        });
+        let requested = source_queue_law.as_ref().map(|law| law.requested_positions());
+        let position_limits = queue_position_limits(
+            [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())], requested);
         // The others' displayed lots at each touch: the level the lots ahead
         // of a position leave from (`QueueRemovalLaw::ahead_rate`).
         let tick = self.config.contract.units().tick;
@@ -3171,6 +3182,12 @@ impl State {
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
+        // The new law takes over the source's cover (`QueueServiceLaw::
+        // inherit_cover`): its held table where the two laws share their
+        // table, else the depths asked of it (already in `position_limits`).
+        if let (Ok(law), Some(source_law)) = (queue_law.as_ref(), source_queue_law.as_deref()) {
+            law.inherit_cover(source_law);
+        }
         // At a renewal the source's calendar (the one its reference cycles
         // were solved on, `LocalReview::calendar`; the published queue law
         // carries none) starts the order and panels and its measured cost
@@ -9628,6 +9645,34 @@ impl DecodedWalEvents {
             wire_bytes,
         });
         Ok(event)
+    }
+}
+
+/// The queue positions (ask, bid) a reference's queue service law is solved
+/// to: the touch's (`touch`: the displayed lots of the best level or the
+/// next, and the largest own order behind them), and on each side at least
+/// the deepest the live decision asked of the law it replaces (`requested`,
+/// `QueueServiceLaw::requested_positions`).
+fn queue_position_limits(touch: [i64; 2], requested: Option<[i64; 2]>) -> [i64; 2] {
+    let requested = requested.unwrap_or([0, 0]);
+    [touch[0].max(requested[0]), touch[1].max(requested[1])]
+}
+
+#[cfg(test)]
+mod queue_position_limit_tests {
+    use super::queue_position_limits;
+
+    /// #689 review B1: the positions the live decision registered on the
+    /// law in force survive its replacement: the new law is solved at least
+    /// as deep on each side, and no deeper than the touch where nothing was
+    /// asked.
+    #[test]
+    fn a_replaced_law_keeps_the_positions_asked_of_it() {
+        assert_eq!(queue_position_limits([120, 80], None), [120, 80]);
+        assert_eq!(queue_position_limits([120, 80], Some([0, 0])), [120, 80]);
+        // The ask side was asked deeper than the new touch, the bid not.
+        assert_eq!(queue_position_limits([120, 80], Some([450, 60])), [450, 80]);
+        assert_eq!(queue_position_limits([120, 80], Some([450, 900])), [450, 900]);
     }
 }
 
