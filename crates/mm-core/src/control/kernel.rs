@@ -6528,6 +6528,47 @@ fn cancel_flight(
     Ok(flight)
 }
 
+/// `TruncationError` term (4), the receding own-side change inside the
+/// terminal Cancel flight of a Keep order. The computed law reads the Keep
+/// tables, which end the order at a receding change; the order in flight
+/// goes on filling until its Cancel is answered. The two laws are one law
+/// on every path without a receding change inside the flight, so their
+/// total variation is at most those paths' probability, however many lots
+/// such a path still fills (it moves that probability once, between entries
+/// of the law, not once per lot): the Keep tables' receded mass at the
+/// flight's end `later` less the `answered` share of the one at its start
+/// `at`, and the reads' error on both.
+fn terminal_flight_gap(later: f64, at: f64, answered: f64, read_error: f64) -> f64 {
+    (later - answered * at).max(0.0) + 2.0 * answered * read_error
+}
+
+/// `TruncationError` term (5b), the rejections' receipts. The published
+/// receipts' law is ρ·R, the rejection share times the resolution clock R
+/// (`ConfirmationLatencyLaw::rejected`), and the full samples' is ρ·R of
+/// the unthinned clock: their distance is ρ times R's discretization, not
+/// R's discretization itself.
+fn receipts_gap(discretization: f64, share: f64) -> f64 {
+    discretization * share.clamp(0.0, 1.0)
+}
+
+/// `TruncationError` term (8) at a node v: of the mass `joint` = ρ̄ + ρ_c
+/// the joint law of acceptance and service may move between the accepted
+/// rows and the rejected branch, what the laws read at v can differ by.
+/// Moving m_r from row r to the rejected branch changes the law at v by
+/// m_r times the distance of the row's law at v and the rejected branch's.
+/// Both sit in the initial entry (the order unfilled and running) until
+/// they leave it: the row with its first event, which cannot come before
+/// its time bucket starts, the rejected branch with its receipt, come by v
+/// with probability `received` (the receipts' CDF F_rej(v)). So that
+/// distance is at most max(1[the bucket starts before v], F_rej(v)), and
+/// with m_r ≤ π_r and Σ m_r ≤ joint the sum is at most
+/// min(joint, Π(v)) + joint·F_rej(v), Π(v) = `started` the mass of the rows
+/// whose bucket starts before v. It is zero as v → 0 and `joint` once
+/// every row has started or every receipt has come.
+fn joint_moved(joint: f64, started: f64, received: f64) -> f64 {
+    joint.min(joint.min(started) + joint * received.clamp(0.0, 1.0))
+}
+
 /// The cycle of `reference_cycle` cut at every calendar node of `solved`
 /// (`CycleTruncation`). The cycle is the Keep phase of the continuation
 /// tables, then, on an own-side change, the policy's Cancel in flight:
@@ -6844,12 +6885,7 @@ fn truncated_cycle(
                 // bound the steps' positive parts.
                 extra[j][3] += (later.abs_mark - answered * at[j].abs_mark).max(0.0) + 2.0 * answered * read_errors[j].abs_mark;
                 if j == count {
-                    // The two laws differ on the paths with a receding
-                    // change inside the flight alone (the Keep tables stop
-                    // there, the order in flight goes on filling): their
-                    // total variation is at most those paths' probability,
-                    // however many lots such a path still fills.
-                    terminal_mass += (later.recede - answered * at[j].recede).max(0.0) + 2.0 * answered * read_errors[j].recede;
+                    terminal_mass += terminal_flight_gap(later.recede, at[j].recede, answered, read_errors[j].recede);
                 }
                 terminal_mass += past * (whole[j].fill - keep[months][j].fill).max(0.0);
                 terminal_seconds += past * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
@@ -7027,12 +7063,9 @@ fn truncated_cycle(
         // Each term: Σ |error| over the law's entries it moves (`moved`, twice
         // the probability it moves between states) and over the holdings.
         let mut moved = 0.0_f64;
-        // DIAGNOSTIC: the terms in the order they are added, (mass, seconds).
-        let mut terms: Vec<(f64, f64)> = Vec::new();
         let mut add = |mass: f64, seconds: f64| {
             moved += mass;
             error.seconds += seconds;
-            terms.push((mass, seconds));
         };
         // (1) The cell booking: the published law against the same law
         // booked at the cells' left ends; masses and seconds are monotone in
@@ -7103,7 +7136,7 @@ fn truncated_cycle(
         // The published receipts are the rejection share times the clock R
         // (`ConfirmationLatencyLaw::rejected`), so they lie within that
         // share of R's discretization of the full samples' law.
-        let receipts_gap = rejected_discretization * receipts_share;
+        let receipts_gap = receipts_gap(rejected_discretization, receipts_share);
         add(2.0 * receipts_gap, rejection_last * receipts_gap);
         // (8) Acceptance and service are not independent (final design §6):
         // the true law is Σ_r α_r P_r(v) + Rej(v), α_r ∈ [0, π_r] with
@@ -7113,14 +7146,9 @@ fn truncated_cycle(
         // accepted parts differ by at most ρ + ρ_c in total, the rejected
         // ones by at most ρ + ρ_c: `joint` = ρ̄ + ρ_c, twice, and the time
         // each moved mass may hold to v.
-        // Both laws hold all their mass in the initial entry (the order
-        // resting unfilled, or its Post unanswered) until the step's first
-        // event or a rejection's receipt: they differ on what has left it
-        // by v alone, at most the mass of the rows whose time bucket
-        // starts before v (`started`) and, of the rejections' ρ̄ + ρ_c, the
-        // share whose receipt has come.
+        // At v only what has left the initial entry differs (`joint_moved`).
         let received = if rejection > 0.0 { (answered / rejection).min(1.0) } else { 0.0 };
-        let joint = joint.min(started[g] + joint * received);
+        let joint = joint_moved(joint, started[g], received);
         add(2.0 * joint, 2.0 * v * joint);
         // (6) The law read at v (the ends by v, then the terminal flight's
         // ends) and the computed one both have mass one, so a value V read
@@ -7130,16 +7158,6 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
-        {
-            static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if std::env::var_os("K6_TRUNCATION_TERMS").is_some() && (g <= 4 || g == months || g == months / 2)
-                && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 28
-            {
-                eprintln!("TRUNCATION TERMS queue {queue} lots {count} node {g}/{months} v {v:.4e} s live {live:.4}: moved/2 by term in the order added (1 booking, 2 reads, 3 flights, 4 terminal flight, 5 Post touch, 5b rejected receipts, 8 joint) {:?}; total {:.3e}; seconds {:?}; state money {state_money:.3e}",
-                    terms.iter().map(|term| format!("{:.2e}", term.0 / 2.0)).collect::<Vec<_>>(), moved / 2.0,
-                    terms.iter().map(|term| format!("{:.2e}", term.1)).collect::<Vec<_>>());
-            }
-        }
         // Without the reads a reader prices by entry (`ended_error`): the
         // filled end's and the changes'. The resting law's (how the mass
         // still running lies over the lots filled, which reads A at every
@@ -7914,6 +7932,94 @@ impl AggregateQuantityLaw {
             return Err("Unknown: aggregate quantity law lacks positive total weight".into());
         }
         Ok(Self { marks: marks.clone() })
+    }
+}
+
+#[cfg(test)]
+mod truncation_term_tests {
+    use super::{joint_moved, receipts_gap, terminal_flight_gap};
+
+    /// (4) on a closed form. An order of `count` lots in a Cancel flight of
+    /// d seconds: fills of one lot at rate f, a receding own-side change at
+    /// rate r. The Keep law stops filling at the change, the order in
+    /// flight fills to d. The total variation of the two laws of the lots
+    /// filled is at most the probability of a change inside the flight,
+    /// whatever `count`; the bound multiplied by `count` was not needed.
+    #[test]
+    fn terminal_flight_laws_differ_by_the_receding_paths_alone() {
+        let poisson = |mean: f64, k: usize| (0..k).fold((-mean).exp(), |p, i| p * mean / (i + 1) as f64);
+        for (count, f, r, d) in [(1_usize, 3.0, 2.0, 0.5), (8, 40.0, 2.0, 0.5), (128, 400.0, 0.7, 0.3), (128, 400.0, 30.0, 0.3)] {
+            // Lots filled, capped at count: to d (in flight), and to the
+            // sooner of d and the change (Keep).
+            let capped = |mean: f64| {
+                let mut law: Vec<f64> = (0..count).map(|k| poisson(mean, k)).collect();
+                law.push((1.0 - law.iter().sum::<f64>()).max(0.0));
+                law
+            };
+            let flight = capped(f * d);
+            let steps = 20_000;
+            let mut keep: Vec<f64> = flight.iter().map(|p| p * (-r * d).exp()).collect();
+            for step in 0..steps {
+                let (a, b) = (d * step as f64 / steps as f64, d * (step + 1) as f64 / steps as f64);
+                let weight = (-r * a).exp() - (-r * b).exp();
+                for (slot, p) in keep.iter_mut().zip(capped(f * 0.5 * (a + b))) {
+                    *slot += weight * p;
+                }
+            }
+            let variation = 0.5 * flight.iter().zip(&keep).map(|(a, b)| (a - b).abs()).sum::<f64>();
+            let receded = 1.0 - (-r * d).exp();
+            let bound = terminal_flight_gap(receded, 0.0, 1.0, 0.0);
+            assert_eq!(bound, receded);
+            assert!(variation <= bound + 1e-9, "count {count}: {variation} > {bound}");
+            assert!(variation > 0.0);
+        }
+        // The share answered at the flight's start has its own receded mass
+        // taken off, and the reads' error counts on both reads.
+        assert_eq!(terminal_flight_gap(0.3, 0.2, 0.5, 0.01), 0.3 - 0.1 + 0.01);
+        assert_eq!(terminal_flight_gap(0.1, 0.2, 1.0, 0.0), 0.0);
+    }
+
+    /// (5b): the receipts' law ρ·R thinned as R is lies within ρ times R's
+    /// largest skipped rise of the unthinned ρ·R.
+    #[test]
+    fn rejected_receipts_scale_the_clock_discretization() {
+        let clock: Vec<(f64, f64)> = (1..=60).map(|i| (0.001 * i as f64, 1.0 - (-0.07 * i as f64).exp())).collect();
+        let kept: Vec<(f64, f64)> = clock.iter().copied().filter(|point| (point.0 * 1000.0).round() as usize % 7 == 0).collect();
+        let read = |law: &[(f64, f64)], t: f64| law.iter().rev().find(|point| point.0 <= t).map_or(0.0, |point| point.1);
+        let gap = |share: f64| clock.iter().map(|point| share * (point.1 - read(&kept, point.0))).fold(0.0, f64::max);
+        let discretization = gap(1.0);
+        assert!(discretization > 0.0);
+        for share in [0.0, 0.004, 0.25, 1.0] {
+            assert!((gap(share) - receipts_gap(discretization, share)).abs() <= 1e-15, "share {share}");
+        }
+        assert_eq!(receipts_gap(discretization, 1.5), discretization);
+    }
+
+    /// (8) against the largest distance any admissible move makes on a
+    /// small step: rows of mass π with bucket starts, a move m (m_r ≤ π_r,
+    /// Σ m_r ≤ ρ̄ + ρ_c) between rows and the rejected branch, each row
+    /// away from the initial entry at v with any probability up to one once
+    /// its bucket has started, the rejected branch with F_rej(v).
+    #[test]
+    fn joint_law_moves_only_what_left_the_initial_entry() {
+        let rows = [(0.5, 0.0), (0.3, 0.2), (0.2, 1.5)];
+        for joint in [0.04, 0.35, 0.9] {
+            for (v, received) in [(1e-9, 0.0), (0.1, 0.0), (0.1, 0.4), (0.5, 0.4), (2.0, 0.4), (2.0, 1.0), (1e-9, 1.0)] {
+                let started: f64 = rows.iter().filter(|row| row.1 < v).map(|row| row.0).sum();
+                // The worst move puts its mass on started rows first
+                // (distance 1), the rest on the others (distance F_rej).
+                let on_started = f64::min(joint, started);
+                let worst = on_started + (joint - on_started).min(1.0 - started) * received;
+                let bound = joint_moved(joint, started, received);
+                assert!(worst <= bound + 1e-15, "joint {joint} v {v}: {worst} > {bound}");
+                assert!(bound <= joint);
+            }
+        }
+        // v → 0 before any receipt: nothing has left the initial entry.
+        assert_eq!(joint_moved(0.04, 0.0, 0.0), 0.0);
+        // Every row started, or every receipt come: the whole of it.
+        assert_eq!(joint_moved(0.04, 1.0, 0.0), 0.04);
+        assert_eq!(joint_moved(0.04, 0.0, 1.0), 0.04);
     }
 }
 
