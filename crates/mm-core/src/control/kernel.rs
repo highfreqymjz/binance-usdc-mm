@@ -5983,12 +5983,15 @@ pub(crate) struct CycleTruncation {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TruncationError {
     pub mass: f64,
-    /// `mass` without the tables' reads (2): the booking (1), the flights
-    /// (3), the terminal flight (4), the Post's delay and rejections (5)
-    /// and the joint law (8) alone, capped at one as `mass` is. A reader
-    /// that prices the tables' reads by entry (`CycleTruncation::
-    /// ended_error`, `running_error`) takes this one beside them, so the
-    /// reads are counted once.
+    /// `mass` without the tables' reads that `CycleTruncation::ended_error`
+    /// holds by entry (of (2): the filled end's read of A at the last lot
+    /// and the changes' reads of E^I and E^R), capped at one as `mass` is:
+    /// the booking (1), the flights (3), the terminal flight (4), the
+    /// Post's delay and rejections (5), the joint law (8), and of (2) the
+    /// resting law's reads (the mass still running over the lots filled:
+    /// A, E^I and E^R at every lot), which no entry of `ended_error`
+    /// carries. A reader that prices the ends' reads by entry takes this
+    /// one beside them, so each read is counted at least once.
     pub mass_without_reads: f64,
     /// How much of `mass` (before its cap at one) rests on the calendar
     /// tables' embedded estimates rather than on their proved parts
@@ -6993,7 +6996,11 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
-        error.mass_without_reads = ((moved - reads_mass) / 2.0).clamp(0.0, 1.0);
+        // Without the reads a reader prices by entry (`ended_error`): the
+        // filled end's and the changes'. The resting law's (how the mass
+        // still running lies over the lots filled, which reads A at every
+        // lot) has no entry there and stays.
+        error.mass_without_reads = ((moved - 2.0 * (live * last_fill + changes)) / 2.0).clamp(0.0, 1.0);
         // The same sums of the tables' errors in (2) and (4), with the
         // estimates and with their proved parts.
         let of_reads = |nodes: &[Vec<CalendarLot>], reads: &[CalendarLot], limits: &[CalendarLot]| -> f64 {
