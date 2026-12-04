@@ -14,11 +14,12 @@
 //! - a cycle read at an elapsed time e between two truncation nodes is read
 //!   at the node below, and the change over the cell is bounded by the
 //!   increments of monotone quantities (`cell_bound`);
-//! - the ends inside a node cell (c_{h−1}, c_h] are read at their
-//!   conditional mean time (from E[min(σ, v)] and the running mass at the
-//!   two nodes), so the affine part g·σ of every value is booked exactly;
-//!   they cost their mass times each value's movement off its affine line
-//!   over the cell and the spread of the gains read;
+//! - the ends inside a node cell (c_{h−1}, c_h]: each successor by its own
+//!   mass, its value the chord of its deviation d = V − g t over the cell's
+//!   read interval (the affine part exact) within the residual off that
+//!   chord, and the successors' first moments any allocation of the known
+//!   total moment of the cell (`moment_range`): no successor is given the
+//!   row's common mean time (#407 P0 A);
 //! - a value read between two calendar times is interpolated on its
 //!   deviation d = V − g t − b from the affine line (exact for the affine
 //!   part), within the range of the two neighbours' deviations, their
@@ -194,10 +195,9 @@ struct History {
     values: std::collections::VecDeque<Vec<f64>>,
     errors: std::collections::VecDeque<Vec<f64>>,
     /// Per state, its least and largest deviation over the kept times
-    /// (`reach_deviation_ranges`), and of its value (`reach_value_ranges`).
-    /// `first` is the sequence of the oldest kept time.
+    /// (`reach_deviation_ranges`). `first` is the sequence of the oldest
+    /// kept time.
     deviation_extremes: Extremes,
-    value_extremes: Extremes,
     first: u64,
 }
 
@@ -239,14 +239,14 @@ impl Extremes {
     }
 
     /// Per state, the range of the entries of the states `reaches[at]` over
-    /// the window, within `all`.
-    fn reach_ranges(&self, reaches: &[Vec<usize>], all: f64) -> Vec<f64> {
+    /// the window (unbounded where the window holds none of them).
+    fn reach_ranges(&self, reaches: &[Vec<usize>]) -> Vec<f64> {
         reaches.iter().map(|reach| {
             let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (
                 self.lows.get(to).and_then(|queue| queue.front()).map_or(low, |&(_, least)| low.min(least)),
                 self.highs.get(to).and_then(|queue| queue.front()).map_or(high, |&(_, largest)| high.max(largest)),
             ));
-            if low <= high { (high - low).min(all) } else { all }
+            if low <= high { high - low } else { f64::INFINITY }
         }).collect()
     }
 }
@@ -280,7 +280,6 @@ impl History {
     fn push(&mut self, inputs: &CalendarInputs<'_>, time: f64, values: &[f64], errors: &[f64], kept: usize) {
         let sequence = self.first + self.times.len() as u64;
         self.deviation_extremes.push(sequence, values.iter().enumerate().map(|(at, value)| value - inputs.gain[at] * time - inputs.bias[at]));
-        self.value_extremes.push(sequence, values.iter().copied());
         self.times.push_back(time);
         self.values.push_back(values.to_vec());
         self.errors.push_back(errors.to_vec());
@@ -289,7 +288,6 @@ impl History {
             self.values.pop_front();
             self.errors.pop_front();
             self.deviation_extremes.pop(self.first);
-            self.value_extremes.pop(self.first);
             self.first += 1;
         }
     }
@@ -298,13 +296,7 @@ impl History {
     /// over the kept times: the window a cycle of `at` started now reads
     /// (`amplitude`). No range over every state stands in for it (#407 P0 A).
     fn reach_deviation_ranges(&self, reaches: &[Vec<usize>]) -> Vec<f64> {
-        self.deviation_extremes.reach_ranges(reaches, f64::INFINITY)
-    }
-
-    /// Per state, the range of the values of the states `reaches[at]` over
-    /// the kept times, within `all`.
-    fn reach_value_ranges(&self, reaches: &[Vec<usize>], all: &[f64]) -> Vec<f64> {
-        self.value_extremes.reach_ranges(reaches, f64::INFINITY).into_iter().zip(all).map(|(window, &all)| window.min(all)).collect()
+        self.deviation_extremes.reach_ranges(reaches)
     }
 
     /// The kept times strictly inside (low, high).
@@ -362,30 +354,28 @@ struct CellReads {
 }
 
 fn cell_reads(history: &History, gain: f64, low: f64, high: f64, time: f64, read: &dyn Fn(f64) -> (f64, f64)) -> CellReads {
-    let mut points = vec![low];
-    points.extend(history.knots_within(low, high));
-    if high > low {
-        points.push(high);
-    }
     let deviation = |when: f64, value: f64| value - gain * when;
-    let (first, first_error) = read(low);
-    let (last, last_error) = read(high);
-    let (left, right) = (deviation(low, first), deviation(high, last));
+    // Each point read once: the interval's ends and the kept times inside.
+    let mut reads: Vec<(f64, f64, f64)> = Vec::new();
+    for when in std::iter::once(low).chain(history.knots_within(low, high)).chain((high > low).then_some(high)) {
+        let (value, error) = read(when);
+        reads.push((when, deviation(when, value), error));
+    }
+    let (left, right) = (reads[0].1, reads[reads.len() - 1].1);
     let chord_slope = if high > low { (right - left) / (high - low) } else { 0.0 };
     let mut residual = (0.0_f64, 0.0_f64);
-    let mut error = first_error.max(last_error);
-    for (index, &when) in points.iter().enumerate() {
-        let (value, read_error) = read(when);
-        let off = deviation(when, value) - left - chord_slope * (when - low);
+    let mut error = 0.0_f64;
+    for (index, &(when, deviated, read_error)) in reads.iter().enumerate() {
+        let off = deviated - left - chord_slope * (when - low);
         residual = (residual.0.min(off), residual.1.max(off));
         error = error.max(read_error);
-        if let Some(&next) = points.get(index + 1) {
+        if let Some(&(next, _, _)) = reads.get(index + 1) {
             error = error.max(read(0.5 * (when + next)).1);
         }
     }
     CellReads {
         intercept: gain * time + left + chord_slope * (time - low), slope: gain + chord_slope, residual, error,
-        points: 2 * points.len() + 2,
+        points: 2 * reads.len(),
     }
 }
 
@@ -511,8 +501,8 @@ pub(crate) fn calendar_values(
     let mut kept = times.iter().filter(|&&time| time <= lag + inputs.step_seconds).count().max(2);
     loop {
         // Per kept time and state: its value, its error and, at most, an
-        // entry of each of its four extreme queues.
-        match reserve_solver_items::<f64>(work, kept.saturating_mul(count).saturating_mul(10)) {
+        // entry of each of its two extreme queues.
+        match reserve_solver_items::<f64>(work, kept.saturating_mul(count).saturating_mul(6)) {
             Ok(()) => break,
             Err(reason) if solver_resource_exhausted(&reason) && kept > 2 => kept = (kept / 2).max(2),
             Err(reason) => return Err(reason),
@@ -532,7 +522,7 @@ pub(crate) fn calendar_values(
     let reach_work = reaches.iter().map(Vec::len).sum::<usize>();
     let mut history = History {
         times: Default::default(), values: Default::default(), errors: Default::default(),
-        deviation_extremes: Extremes::default(), value_extremes: Extremes::default(), first: 0,
+        deviation_extremes: Extremes::default(), first: 0,
     };
     // The published part: from the last time at or below `low`.
     let from = times.partition_point(|&time| time <= low).saturating_sub(1);
@@ -562,8 +552,8 @@ pub(crate) fn calendar_values(
     let mut previous_time = origin;
     // Per state, the range of its values computed so far: a quote's cycle
     // reads only the states its fills reach, so a mass whose read is not
-    // resolved is within the range of those states' values
-    // (`reach_range`), not of every state's.
+    // resolved is within the range of those states' values over every time
+    // computed (`ranges`), not of every state's.
     let (mut lows, mut highs) = (values.clone(), values.clone());
 
     for (index, &time) in times.iter().enumerate() {
@@ -594,28 +584,21 @@ pub(crate) fn calendar_values(
             }
             {
                 // The read window's deviation range (`amplitude`).
-                work.charge(history.times.len())?;
                 work.charge(reach_work)?;
                 let deviation_ranges = history.reach_deviation_ranges(&reaches);
                 let mut next = vec![0.0; count];
                 let mut next_errors = vec![0.0; count];
                 // Per quote, the range of the values its cycle's reads can
-                // take: over every time computed (a read before the kept
-                // history, a mass past the last node read), and over the
-                // read window, the step being computed included (a mass
-                // misplaced inside the cycle's truncation or a cell): the
-                // kept times' values, and inside the step the previous
-                // value's affine line within its amplitude.
-                let step = time - previous_time;
+                // take, over every time computed: a read before the kept
+                // history, a mass past the last node read, and a mass the
+                // truncation law misplaces (`TruncationError::mass` holds
+                // the running and terminal masses too, which read the
+                // terminal disposal or any earlier time: no window of the
+                // kept times bounds them, #677 review).
                 let ranges: Vec<f64> = reaches.iter().map(|reach| {
                     let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (low.min(lows[to]), high.max(highs[to])));
                     high - low
                 }).collect();
-                let amplitudes: Vec<f64> = (0..count)
-                    .map(|to| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_ranges[to])).collect();
-                let window_ranges: Vec<f64> = history.reach_value_ranges(&reaches, &ranges).into_iter().zip(&reaches).zip(&ranges)
-                    .map(|((window, reach), &all)| (window + gain_bound * step + reach.iter().map(|&to| amplitudes[to]).fold(0.0_f64, f64::max)).min(all))
-                    .collect();
                 for at in 0..count {
                     let (value, error) = match &inputs.actions[at] {
                         CalendarAction::Wait => {
@@ -624,7 +607,7 @@ pub(crate) fn calendar_values(
                         }
                         CalendarAction::Quote(cycle) => quote_value(
                             inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
-                            last_read, left_over, holding_bound, ranges[at], window_ranges[at], &index_of,
+                            last_read, left_over, holding_bound, ranges[at], &index_of,
                             &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_ranges[to]),
                             work,
                         )?,
@@ -705,7 +688,7 @@ pub(crate) fn calendar_values(
 fn quote_value(
     inputs: &CalendarInputs<'_>, cycle: &ReferenceCycle, at: usize, time: f64, previous_time: f64,
     values: &[f64], errors: &[f64], history: &History, nodes: &[f64], node: usize, last_read: usize, left_over: f64,
-    holding_bound: f64, value_range: f64, window_range: f64, index_of: &dyn Fn(i64) -> Option<usize>,
+    holding_bound: f64, value_range: f64, index_of: &dyn Fn(i64) -> Option<usize>,
     amplitude: &dyn Fn(usize, f64) -> f64, work: &mut dyn SolverWork,
 ) -> Result<(f64, f64)> {
     let q = inputs.lots[at];
@@ -740,7 +723,7 @@ fn quote_value(
         }
         error += cut.error.money + inputs.request_weight.abs() * cut.error.requests
             + inputs.capital_weight.abs() * cut.error.capital_seconds
-            + holding_bound * cut.error.seconds + window_range * cut.error.mass;
+            + holding_bound * cut.error.seconds + value_range * cut.error.mass;
     } else {
         // Before the first node only the Post has happened.
         value -= inputs.request_weight;
@@ -812,7 +795,7 @@ fn quote_value(
             && nodes[h] < time
         {
             let bound = cell_bound(&cycle.truncated[h], next, inputs.request_weight, inputs.capital_weight, holding_bound);
-            error += bound.reward + bound.terminal + (bound.ended + bound.running) * window_range;
+            error += bound.reward + bound.terminal + (bound.ended + bound.running) * value_range;
         }
     } else if let Some(first) = cycle.truncated.first() {
         // Before the first node: the whole first cell is unresolved.
@@ -828,7 +811,7 @@ fn quote_value(
         };
         let bound = cell_bound(&start, first, inputs.request_weight, inputs.capital_weight, holding_bound);
         value += inputs.terminal[at];
-        error += bound.reward + bound.terminal + (bound.ended + bound.running + 1.0) * window_range;
+        error += bound.reward + bound.terminal + (bound.ended + bound.running + 1.0) * value_range;
     }
     // Funding settled while the cycle runs, whether or not `time` has
     // reached the first node (#663 012cc792: a settlement before the first

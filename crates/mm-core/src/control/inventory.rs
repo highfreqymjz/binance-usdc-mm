@@ -852,11 +852,15 @@ impl PointValueStrip {
         if !(total.abs() <= 4.0 * (masses.len() + self.width) as f64 * f64::EPSILON * absolute) {
             return Err(format!("Unknown: a signed successor measure of mass {total:e}, not zero").into());
         }
+        // Only the pairs between the lowest and the highest inventory the
+        // measure moves carry mass across them: below the lowest the sum
+        // above is the whole measure, zero but for its rounding.
+        let lowest = delta.iter().position(|&mass| mass != 0.0).unwrap_or(self.width);
         let mut above = 0.0;
         let mut error = 0.0;
         for pair in (0..self.width.saturating_sub(1)).rev() {
             above += delta[pair + 1];
-            if above != 0.0 {
+            if above != 0.0 && pair >= lowest {
                 if self.cross[pair] {
                     return Err("Unknown: a signed successor measure crosses closed classes far from every boundary".into());
                 }
