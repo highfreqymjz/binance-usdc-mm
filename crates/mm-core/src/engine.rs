@@ -2903,10 +2903,11 @@ impl State {
         // thread and solved by the Learner while that law serves) carry to
         // the new law: R3, background requests merged, the coverage still
         // applicable kept, so a law that replaces another does not drop them.
-        let requested = source.and_then(|source| match &source.approximation {
-            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(law.requested_positions()),
+        let source_queue_law = source.and_then(|source| match &source.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
             _ => None,
         });
+        let requested = source_queue_law.as_ref().map(|law| law.requested_positions());
         let position_limits = queue_position_limits(
             [deepest(&mut self.book.asks.iter()), deepest(&mut self.book.bids.iter().rev())], requested);
         // The others' displayed lots at each touch: the level the lots ahead
@@ -3181,6 +3182,12 @@ impl State {
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
+        // The new law takes over the source's cover (`QueueServiceLaw::
+        // inherit_cover`): its held table where the two laws share their
+        // table, else the depths asked of it (already in `position_limits`).
+        if let (Ok(law), Some(source_law)) = (queue_law.as_ref(), source_queue_law.as_deref()) {
+            law.inherit_cover(source_law);
+        }
         // At a renewal the source's calendar (the one its reference cycles
         // were solved on, `LocalReview::calendar`; the published queue law
         // carries none) starts the order and panels and its measured cost
