@@ -18,6 +18,27 @@ pub trait SolverWork {
     fn time_left(&self) -> Option<std::time::Duration> { None }
 }
 
+/// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
+/// what a stage of a solve needed, apart from the time it waited for the
+/// host or for the foreground (R3 §16.3, CPU and steal measured apart).
+/// `None` where the platform has no per-thread CPU clock.
+pub fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // SAFETY: `time` is a valid out-pointer for the duration of the call.
+        let time = unsafe {
+            let mut time: libc::timespec = std::mem::zeroed();
+            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
+        }?;
+        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(time.tv_nsec).ok()?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn constrain(&mut self, maximum: usize) { *self = (*self).min(maximum); }
@@ -1090,6 +1111,19 @@ impl ReferenceSolveReport {
         !self.budget_stops.is_empty()
     }
 
+    /// The CPU nanoseconds the solve needs at least, from the work its
+    /// stages completed (R3 §16.3: the background budget follows the work
+    /// done): each stage's need as its run shows it (`StageMeasure::need`),
+    /// and a stage that completed nothing at least the CPU it took. Stages
+    /// the solve never reached add nothing, so this bounds the need from
+    /// below. None when a stage's CPU was not measured.
+    pub fn cpu_need_ns(&self) -> Option<u64> {
+        let seconds = self.stages.iter()
+            .map(|stage| stage.need(None).or_else(|| stage.cpu()))
+            .sum::<Option<f64>>()?;
+        Some((seconds * 1e9).ceil() as u64)
+    }
+
     /// Keep the coverage of an improvement that ran after this evaluation
     /// but whose policy was not kept (it did not lead the evaluated one
     /// beyond both values' errors, #660 C7): its scan, its rounds, why it
@@ -1120,23 +1154,25 @@ impl ReferenceSolveReport {
 #[derive(Debug, Clone)]
 pub struct SolvePlan {
     deadline: Option<std::time::Instant>,
-    /// Each stage and its weight: its need in seconds where the last solve
-    /// measured it (`SolvePlan::new`), else its estimate at the measured rate.
+    /// Each stage and its weight: its CPU need in seconds where the last
+    /// solve measured it (`SolvePlan::new`), else its estimate at the
+    /// measured rate.
     stages: Vec<(&'static str, f64)>,
     /// Each stage's own estimated work (the unit every solve publishes in
     /// `StageMeasure::estimate`, so measures of different solves compare).
     estimates: Vec<f64>,
-    /// Seconds per unit of estimated work, from the last solve's stages that
-    /// ran to their end; None without one.
+    /// CPU seconds per unit of estimated work, from the last solve's stages
+    /// that ran to their end; None without one.
     rate: Option<f64>,
     /// Whether each stage's weight is its own measured need.
     measured_need: Vec<bool>,
     next: usize,
-    /// The stage begun last, when, and the solver work remaining then.
-    open: Option<(usize, std::time::Instant, usize)>,
-    /// Per stage: its seconds and the solver work it charged, and the share
-    /// of its work it completed.
-    measured: Vec<(Option<(f64, f64)>, f64)>,
+    /// The stage begun last: when, the thread's CPU time then, and the
+    /// solver work remaining then.
+    open: Option<(usize, std::time::Instant, Option<u64>, usize)>,
+    /// Per stage, once it ran: its wall and CPU seconds and the solver work
+    /// it charged; and the share of its work it completed.
+    measured: Vec<(Option<(f64, Option<f64>, f64)>, f64)>,
 }
 
 /// How the finite-horizon values of a solve treat the boundaries (#660,
@@ -1176,58 +1212,81 @@ pub(crate) struct FarParts {
 }
 
 /// One stage of a reference solve as it ran (`SolvePlan::measures`): its
-/// estimate, its wall seconds, the solver work it charged (`SolverWork`, the
-/// unit of its estimate), and the share of its work it completed (1 unless
-/// its time or the solver's resources stopped it). The next solve weighs
-/// its stages by these (`SolvePlan::new`).
+/// estimate, its wall seconds, the CPU seconds its thread received in them,
+/// the solver work it charged (`SolverWork`, the unit of its estimate), and
+/// the share of its work it completed (1 unless its time or the solver's
+/// resources stopped it). The next solve weighs its stages by their CPU
+/// (`SolvePlan::new`): the wall seconds also hold the time the stage stood
+/// still for the foreground, the CPU the hypervisor withheld and the
+/// preemption by the Trader's other threads, none of which is the stage's
+/// own need (R3 §16.3: CPU, steal and stage time measured apart). `None`
+/// where the thread's CPU clock could not be read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageMeasure {
     pub stage: String,
     pub estimate: f64,
     pub seconds: f64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub cpu_seconds: Option<f64>,
     pub charged: f64,
     pub completed: f64,
 }
 
+impl StageMeasure {
+    /// The stage's measured CPU seconds, when they and its estimate and
+    /// share are usable.
+    fn cpu(&self) -> Option<f64> {
+        self.cpu_seconds.filter(|cpu| cpu.is_finite() && *cpu >= 0.0)
+            .filter(|_| self.estimate.is_finite() && self.estimate >= 0.0 && self.completed.is_finite())
+    }
+
+    /// The CPU seconds the whole stage needs, as far as this run shows: its
+    /// CPU when it ran to its end, its CPU over the share it completed when
+    /// its time or the solver's resources stopped it, at least `at_rate` (a
+    /// stage that got almost no time measured almost nothing). None when it
+    /// completed nothing.
+    fn need(&self, at_rate: Option<f64>) -> Option<f64> {
+        let cpu = self.cpu()?;
+        if self.completed >= 1.0 {
+            Some(cpu)
+        } else if self.completed > 0.0 {
+            Some((cpu / self.completed).max(at_rate.unwrap_or(0.0)))
+        } else {
+            None
+        }
+    }
+}
+
 impl SolvePlan {
     /// The plan of `stages` (each with its estimated work), weighed by the
-    /// stages of the last solve as they ran, `last` (#660 C2, C6):
-    /// - the rate, seconds per unit of estimate, is the seconds of the last
+    /// CPU the stages of the last solve took as they ran, `last` (#660 C2,
+    /// C6; R3 §16.3 adaptive budget):
+    /// - the rate, CPU seconds per unit of estimate, is the CPU of the last
     ///   solve's stages that ran to their end over their estimates (each
     ///   solve publishes its own estimates, never its weights, so the rate
     ///   is in one unit across solves);
-    /// - a stage that ran to its end needs its seconds;
-    /// - a stage its time or the resources stopped needs at least its
-    ///   seconds over the share it completed, and never less than its
-    ///   estimate at the rate (a stage that got almost no time measured
-    ///   almost nothing);
+    /// - a stage needs what `StageMeasure::need` reads from its last run;
     /// - any other stage needs its estimate at the rate.
-    /// Without a rate the weights are the estimates.
+    /// Without a rate the weights are the estimates. A stage's share of the
+    /// wall time left is its CPU need among those of the stages still to
+    /// run: at whatever rate the host delivers over the rest of the solve,
+    /// each stage then gets the wall time its need takes at that rate.
     pub fn new(deadline: Option<std::time::Instant>, stages: Vec<(&'static str, f64)>, last: &[StageMeasure]) -> Result<Self> {
         if stages.is_empty() || stages.iter().any(|(_, work)| !(work.is_finite() && *work >= 0.0))
             || stages.iter().enumerate().any(|(at, (name, _))| stages[..at].iter().any(|(other, _)| other == name))
         {
             return Err("invalid reference solve plan".into());
         }
-        let usable = |measure: &&StageMeasure| measure.seconds.is_finite() && measure.seconds >= 0.0
-            && measure.estimate.is_finite() && measure.estimate >= 0.0 && measure.completed.is_finite();
-        let (seconds, estimates) = last.iter().filter(usable).filter(|measure| measure.completed >= 1.0)
-            .fold((0.0, 0.0), |(seconds, estimates), measure| (seconds + measure.seconds, estimates + measure.estimate));
+        let (seconds, estimates) = last.iter().filter(|measure| measure.completed >= 1.0)
+            .filter_map(|measure| Some((measure.cpu()?, measure.estimate)))
+            .fold((0.0, 0.0), |(seconds, estimates), (cpu, estimate)| (seconds + cpu, estimates + estimate));
         let rate = (seconds > 0.0 && estimates > 0.0).then(|| seconds / estimates);
         let mut weighed = Vec::with_capacity(stages.len());
         let mut measured_need = Vec::with_capacity(stages.len());
         for &(name, estimate) in &stages {
             let at_rate = rate.map(|rate| estimate * rate);
-            let need = last.iter().filter(usable).find(|measure| measure.stage == name).and_then(|measure| {
-                if measure.completed >= 1.0 {
-                    Some(measure.seconds)
-                } else if measure.completed > 0.0 {
-                    Some((measure.seconds / measure.completed).max(at_rate.unwrap_or(0.0)))
-                } else {
-                    None
-                }
-            });
+            let need = last.iter().find(|measure| measure.stage == name).and_then(|measure| measure.need(at_rate));
             measured_need.push(need.is_some() && rate.is_some());
             weighed.push((name, match (need, at_rate) {
                 (Some(need), Some(_)) => need,
@@ -1243,8 +1302,9 @@ impl SolvePlan {
     }
 
     fn close(&mut self, work: &dyn SolverWork) {
-        if let Some((at, started, remaining)) = self.open.take() {
-            self.measured[at].0 = Some((started.elapsed().as_secs_f64(), remaining.saturating_sub(work.remaining()) as f64));
+        if let Some((at, started, cpu_started, remaining)) = self.open.take() {
+            let cpu = cpu_started.zip(thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from) as f64 / 1e9);
+            self.measured[at].0 = Some((started.elapsed().as_secs_f64(), cpu, remaining.saturating_sub(work.remaining()) as f64));
         }
     }
 
@@ -1259,8 +1319,8 @@ impl SolvePlan {
     /// The stages that ran, as they ran (`StageMeasure`), the last closed.
     pub fn measures(&mut self, work: &dyn SolverWork) -> Vec<StageMeasure> {
         self.close(work);
-        self.stages.iter().zip(&self.estimates).zip(&self.measured).filter_map(|(((name, _), estimate), (ran, completed))| ran.map(|(seconds, charged)| StageMeasure {
-            stage: (*name).to_owned(), estimate: *estimate, seconds, charged, completed: *completed,
+        self.stages.iter().zip(&self.estimates).zip(&self.measured).filter_map(|(((name, _), estimate), (ran, completed))| ran.map(|(seconds, cpu_seconds, charged)| StageMeasure {
+            stage: (*name).to_owned(), estimate: *estimate, seconds, cpu_seconds, charged, completed: *completed,
         })).collect()
     }
 
@@ -1270,7 +1330,7 @@ impl SolvePlan {
             .map(|offset| self.next + offset).ok_or("reference solve stage out of its plan's order")?;
         self.next = at + 1;
         self.close(work);
-        self.open = Some((at, std::time::Instant::now(), work.remaining()));
+        self.open = Some((at, std::time::Instant::now(), thread_cpu_ns(), work.remaining()));
         let total: f64 = self.stages[at..].iter().map(|(_, work)| work).sum();
         let share = if total > 0.0 { self.stages[at].1 / total } else { 1.0 / (self.stages.len() - at) as f64 };
         let now = std::time::Instant::now();
@@ -2544,5 +2604,93 @@ where
             Ok(row)
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod adaptive_budget_tests {
+    use super::*;
+
+    fn measure(stage: &str, estimate: f64, seconds: f64, cpu_seconds: Option<f64>, completed: f64) -> StageMeasure {
+        StageMeasure { stage: stage.into(), estimate, seconds, cpu_seconds, charged: estimate, completed }
+    }
+
+    /// The share of the time left the first stage of `plan` is given.
+    fn first_share(plan: &mut SolvePlan, stage: &str, left: std::time::Duration) -> f64 {
+        let now = std::time::Instant::now();
+        let end = plan.begin(stage, &usize::MAX).unwrap().unwrap();
+        end.saturating_duration_since(now).as_secs_f64() / left.as_secs_f64()
+    }
+
+    #[test]
+    fn stages_are_weighed_by_their_cpu_not_their_wall_time() {
+        // The scan stood still for the foreground and lost CPU to steal:
+        // 9 s of its 10 s wall were not its own need.
+        let last = [measure("scan", 1.0, 10.0, Some(1.0), 1.0), measure("improvement", 1.0, 1.0, Some(1.0), 1.0)];
+        let left = std::time::Duration::from_secs(100);
+        let mut plan = SolvePlan::new(Some(std::time::Instant::now() + left), vec![("scan", 1.0), ("improvement", 1.0)], &last).unwrap();
+        let share = first_share(&mut plan, "scan", left);
+        assert!((share - 0.5).abs() < 0.01, "{share}");
+    }
+
+    #[test]
+    fn a_stopped_stage_needs_its_cpu_over_the_share_it_completed() {
+        let last = [measure("scan", 1.0, 2.0, Some(1.0), 0.25), measure("improvement", 1.0, 1.0, Some(1.0), 1.0)];
+        let left = std::time::Duration::from_secs(100);
+        let mut plan = SolvePlan::new(Some(std::time::Instant::now() + left), vec![("scan", 1.0), ("improvement", 1.0)], &last).unwrap();
+        let share = first_share(&mut plan, "scan", left);
+        // Needs 4 CPU seconds against the improvement's 1.
+        assert!((share - 0.8).abs() < 0.01, "{share}");
+    }
+
+    #[test]
+    fn a_stage_without_a_cpu_reading_is_weighed_by_its_estimate() {
+        let last = [measure("scan", 1.0, 10.0, None, 1.0), measure("improvement", 3.0, 1.0, None, 1.0)];
+        let left = std::time::Duration::from_secs(100);
+        let mut plan = SolvePlan::new(Some(std::time::Instant::now() + left), vec![("scan", 1.0), ("improvement", 3.0)], &last).unwrap();
+        let share = first_share(&mut plan, "scan", left);
+        assert!((share - 0.25).abs() < 0.01, "{share}");
+    }
+
+    #[test]
+    fn a_plan_measures_the_cpu_of_each_stage() {
+        let mut plan = SolvePlan::new(None, vec![("busy", 1.0), ("idle", 1.0)], &[]).unwrap();
+        plan.begin("busy", &usize::MAX).unwrap();
+        let started = std::time::Instant::now();
+        let mut spin = 0u64;
+        while started.elapsed() < std::time::Duration::from_millis(30) {
+            spin = std::hint::black_box(spin.wrapping_add(1));
+        }
+        plan.begin("idle", &usize::MAX).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let measures = plan.measures(&usize::MAX);
+        let [busy, idle] = &measures[..] else { panic!("{measures:?}") };
+        if let (Some(busy_cpu), Some(idle_cpu)) = (busy.cpu_seconds, idle.cpu_seconds) {
+            assert!(busy_cpu > 0.01 && busy_cpu <= busy.seconds + 1e-3, "{busy:?}");
+            assert!(idle_cpu < idle.seconds / 2.0, "{idle:?}");
+        } else {
+            assert!(thread_cpu_ns().is_none());
+        }
+    }
+
+    #[test]
+    fn a_stopped_solve_needs_at_least_what_its_completed_work_shows() {
+        let report = ReferenceSolveReport {
+            scan_complete: false, scanned_quotes: 0, refused_quotes: 0, warm_started_states: 0, improvement_rounds: 0,
+            improvement_stopped: SolveStop::TimeBudget { round: 1 }, materialized: 0, materialize_failed: 0, classes: 1,
+            residual: 0.0, gain_residual: 0.0, forward_error: 0.0, condition: 1.0, ordering: None, evaluation_failed: None,
+            materialization_stopped: None, values_stopped: None, queue_law_unavailable: None, far_from_boundary: false,
+            transient: None, near_boundary: None, windows_market_parameters_sha256: None, calendar_cell_target: None,
+            calendar_cells_reached: None, calendar_value_error: None, budget_stops: vec!["quote scan".into()],
+            stages: vec![
+                measure("waiting laws", 1.0, 3.0, Some(0.5), 1.0),
+                measure("quote scan", 1.0, 3.0, Some(1.0), 0.5),
+                measure("policy improvement", 1.0, 0.1, Some(0.25), 0.0),
+            ],
+        };
+        assert_eq!(report.cpu_need_ns(), Some(2_750_000_000));
+        let mut unmeasured = report.clone();
+        unmeasured.stages[0].cpu_seconds = None;
+        assert_eq!(unmeasured.cpu_need_ns(), None);
     }
 }
