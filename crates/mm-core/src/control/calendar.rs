@@ -755,6 +755,19 @@ impl WindowRead {
         }
     }
 
+    /// The least and the largest E[d̃] can be for a mass whose mean age
+    /// lies anywhere in [`from`, `to`]: the lower hull's least and the
+    /// upper hull's largest there (at the interval's ends or at a vertex
+    /// inside it, both hulls being piecewise linear).
+    fn range_over(&self, from: f64, to: f64) -> (f64, f64) {
+        let (from, to) = (from.clamp(0.0, self.span), to.clamp(0.0, self.span));
+        let inside = |hull: &[(f64, f64)], start: f64, pick: fn(f64, f64) -> f64| hull.iter()
+            .filter(|&&(age, _)| from < age && age < to).fold(start, |best, &(_, value)| pick(best, value));
+        let low = inside(&self.lower, hull_at(&self.lower, from).min(hull_at(&self.lower, to)), f64::min);
+        let high = inside(&self.upper, hull_at(&self.upper, from).max(hull_at(&self.upper, to)), f64::max);
+        (low, high)
+    }
+
     /// (middle, half width) of E[d̃] for a mass of mean age `mean`.
     fn read(&self, mean: f64) -> (f64, f64) {
         let mean = mean.clamp(0.0, self.span);
@@ -922,6 +935,14 @@ fn evaluate_cycle(
     let mut value = reward;
     let mut means = vec![0.0; width];
     let (mut duration, mut fills) = (0.0, 0.0);
+    // The Post's answer delay s_P (`kernel::PostDelay`) shifts every read
+    // s_P further back: each mass's read over mean ages [μ + s_low, μ + s_high]
+    // (`WindowRead::range_over`), less its read at μ already counted, and the
+    // line's g·s_P. Read directly, not as a slope times s_P: a slope over a
+    // short step is not the change over s_P, and extrapolating it made the
+    // values diverge on short steps.
+    let (early, late) = cycle.post.seconds;
+    let (mut shift_low, mut shift_high) = (0.0_f64, 0.0_f64);
     for k in 0..width {
         if !(masses[k] > 0.0) {
             masses[k] = 0.0;
@@ -935,6 +956,21 @@ fn evaluate_cycle(
         fills += k as f64 * masses[k];
         let (middle, half) = read.read(mean);
         value += inputs.gain[to] * (time * masses[k] - seconds[k]) + masses[k] * middle;
+        {
+            let (low, high) = read.range_over(mean + early, mean + late);
+            let line = [-inputs.gain[to] * early, -inputs.gain[to] * late];
+            let (mut least, mut largest) = (low - middle + line[0].min(line[1]), high - middle + line[0].max(line[1]));
+            if waiting {
+                // The state's own read at the same times, subtracted.
+                let (own_middle, _) = own.read(mean);
+                let (own_low, own_high) = own.range_over(mean + early, mean + late);
+                let own_line = [-inputs.gain[at] * early, -inputs.gain[at] * late];
+                least -= own_high - own_middle + own_line[0].max(own_line[1]);
+                largest -= own_low - own_middle + own_line[0].min(own_line[1]);
+            }
+            shift_low += masses[k] * least;
+            shift_high += masses[k] * largest;
+        }
         sources[QUADRATURE] += masses[k] * half;
         if waiting && to != at {
             let (own_middle, own_half) = own.read(mean);
@@ -963,13 +999,10 @@ fn evaluate_cycle(
     // the slopes read times E[s_P]'s bounds whatever their dependence; the
     // state's inventory and the quote's margin are held s_P longer (against
     // waiting the holding cancels).
-    let (early, late) = cycle.post.seconds;
-    let products = [least_slope * early, least_slope * late, largest_slope * early, largest_slope * late];
-    let (least, largest) = products.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &product| (low.min(product), high.max(product)));
     let held_rate = if waiting { -inputs.capital_weight * cycle.rejection.margin } else { per_second_own };
     let (held_low, held_high) = if held_rate >= 0.0 { (held_rate * early, held_rate * late) } else { (held_rate * late, held_rate * early) };
-    value += 0.5 * (held_low + held_high) - 0.5 * (least + largest);
-    sources[POST_DELAY] = 0.5 * ((held_high - held_low) + (largest - least));
+    value += 0.5 * (held_low + held_high) + 0.5 * (shift_low + shift_high);
+    sources[POST_DELAY] = 0.5 * ((held_high - held_low) + (shift_high - shift_low));
     // The cycle's tail past the read window (`CycleWindow`): its mass reads
     // a value outside the window's hull, within `range` (the deviations its
     // fills reach over every time computed, and how far their error bounds

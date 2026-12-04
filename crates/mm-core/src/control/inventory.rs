@@ -2394,10 +2394,19 @@ impl InventoryPolicy {
             let accepted: f64 = law.ended.iter().sum();
             // The cycle's seconds held at its inventories are its duration
             // after its entry (the joint law's ends' first moments): a law
-            // whose two disagree is not one law of the cycle.
+            // whose two disagree is not one law of the cycle. They agree up
+            // to rounding: each entry mixes the rows (a product and a sum per
+            // row) and each side sums its entries, so they differ by at most
+            // γ_N (Σ|holding| + Σ|ended_seconds|), N = 2 (entries + 1)(rows
+            // + 1), γ_N = N u / (1 − N u), u = 2⁻⁵³ (B group: 5.7e-14 against
+            // a bound of the order of 1e-11; the final sums' rounding alone,
+            // ε × entries × the duration, rejected exact laws).
             let held_seconds: f64 = law.holding.iter().sum();
             let ended_seconds: f64 = law.ended_seconds.iter().sum();
-            let tolerance = super::reward::branch_mass_tolerance(law.holding.len()) * ended_seconds.max(f64::MIN_POSITIVE);
+            let operations = 2.0 * (law.holding.len() + 1) as f64 * (cycle.rows.len() + 1) as f64;
+            let rounding = operations * (f64::EPSILON / 2.0);
+            let magnitude: f64 = law.holding.iter().chain(&law.ended_seconds).map(|seconds| seconds.abs()).sum();
+            let tolerance = rounding / (1.0 - rounding) * magnitude;
             if !((held_seconds - ended_seconds).abs() <= tolerance) {
                 eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends");
                 return None;
