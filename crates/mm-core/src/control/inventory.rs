@@ -2204,7 +2204,7 @@ impl InventoryPolicy {
         // anchor of the class that holds it.
         let anchor = index(0).ok_or("Unknown: zero inventory is outside the reference lattice")?;
         let waits: Vec<ReviewLaw> = self.states.iter().enumerate()
-            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)] }).collect();
+            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)], successor_seconds: vec![state.wait.1] }).collect();
         // Reward per second of holding each inventory with no order: its
         // price drift, path risk and margin, from its own Wait law.
         let holding: Vec<f64> = waits.iter().map(|wait| wait.reward / wait.seconds).collect();
@@ -2221,19 +2221,7 @@ impl InventoryPolicy {
             let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
             reward += holding[at] * law.rejected_seconds;
             let mut successors = Vec::with_capacity(law.ended.len());
-            // The rejected mass ends back at `at`, with the unfilled.
-            for (filled, (&ended, &seconds)) in law.ended.iter().zip(&law.holding).enumerate() {
-                let target = usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count);
-                let mass = ended + if filled == 0 { law.rejected } else { 0.0 };
-                // An inventory the cycle neither ends at nor passes may lie
-                // outside the lattice.
-                if mass > 0.0 {
-                    successors.push((target?, mass));
-                }
-                if seconds != 0.0 {
-                    reward += holding[target?] * seconds;
-                }
-            }
+            let mut successor_seconds = Vec::with_capacity(law.ended.len());
             // The Post's answer delay s_P (`kernel::PostDelay`): the cycle of
             // `rows` runs from the order's entry, the real one from the Post,
             // s_P earlier, with the state's inventory and the quote's margin
@@ -2243,8 +2231,31 @@ impl InventoryPolicy {
             // line g t + b solves the calendar's own cycles: a gain that
             // leaves s_P out drifts d = V − g t − b at a steady slope.
             let post = 0.5 * (cycle.post.seconds.0 + cycle.post.seconds.1);
+            let accepted: f64 = law.ended.iter().sum();
+            // The rejected mass ends back at `at`, with the unfilled; each
+            // successor's duration moment M_k = E[σ; F = k] (the joint law's
+            // `ended_seconds`), the rejections' waits at k = 0, and s_P on
+            // the accepted ends in proportion to their mass: the kernel gives
+            // E[s_P; accepted] only, not its covariance with F, which moves
+            // M g only between successors of different gains (none inside a
+            // closed class).
+            for (filled, (&ended, &seconds)) in law.ended.iter().zip(&law.holding).enumerate() {
+                let target = usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count);
+                let mass = ended + if filled == 0 { law.rejected } else { 0.0 };
+                // An inventory the cycle neither ends at nor passes may lie
+                // outside the lattice.
+                if mass > 0.0 {
+                    successors.push((target?, mass));
+                    let delay = if accepted > 0.0 { post * ended / accepted } else { 0.0 };
+                    successor_seconds.push(law.ended_seconds[filled] + delay
+                        + if filled == 0 { law.rejected_seconds } else { 0.0 });
+                }
+                if seconds != 0.0 {
+                    reward += holding[target?] * seconds;
+                }
+            }
             reward += (holding[at] - capital_weight * cycle.rejection.margin) * post;
-            let review = ReviewLaw { reward, seconds: law.seconds + post, successors };
+            let review = ReviewLaw { reward, seconds: successor_seconds.iter().sum(), successors, successor_seconds };
             review.validate(count).ok().map(|()| (review, law.requests))
         };
         // The law of a cycle at `at` that is worst under `solution`'s values
@@ -2729,21 +2740,11 @@ impl InventoryPolicy {
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
             let whole = policy.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
                 .all(|cycle| cycle.unanswered <= 0.0 && cycle.post.never <= 0.0);
-            let (parts, near, inside) = policy.far_test(horizon, now, remaining.lower, window, &published, allocations, whole, &reference, constraints, value_windows, work)?;
-            let (parts, near) = (Some(parts), near.or_else(|| inside.clone()));
-            // A recursion that starts at the settlement below the read window
-            // reads every cycle whole (`calendar::calendar_values`): only one
-            // that starts at the operating end closes cycles there, or one
-            // whose command laws leave a share never answered, needs them
-            // cut at the calendar's nodes.
-            let low = (remaining.lower - window).max(0.0);
-            let from_settlement = whole && parts.as_ref().and_then(|parts| parts.start.as_ref()).is_some_and(|start| start.time <= low);
-            if let Some(reason) = &near && from_settlement {
-                eprintln!("inventory values near a boundary: {reason}; the recursion starts at the settlement below the read window, every cycle read whole");
-            }
-            if let Some(reason) = &near && !from_settlement && !value_windows.calendar_ready.get() {
-                eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
-                value_windows.calendar_ready.set(true);
+            // The calendar of the published quotes (`ValueWindows::calendar`),
+            // and each one valued again on it, kept only when every one is.
+            macro_rules! solve_calendar {
+                () => {{
+                    value_windows.calendar_ready.set(true);
                 // The published quotes valued again on the calendar, kept
                 // only when every one of them is.
                 // The calendar near a boundary (`ValueWindows::calendar`
@@ -2774,6 +2775,34 @@ impl InventoryPolicy {
                     }
                     Err(reason) => return Err(reason),
                 }
+                }};
+            }
+            // The terminal disposal's response (`far_test`, `responses`) is
+            // computed on the cycles cut at the calendar's nodes near the
+            // operating end: without them the transient after the end has no
+            // band and its start no bound narrower than the span (#407 P0 A).
+            if whole && !value_windows.calendar_ready.get() && policy.states.iter()
+                .filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
+                .any(|cycle| cycle.truncated.is_empty())
+            {
+                eprintln!("inventory values: the calendar is solved for the terminal disposal's response");
+                solve_calendar!();
+            }
+            let (parts, near, inside) = policy.far_test(horizon, now, remaining.lower, window, &published, allocations, whole, &reference, constraints, value_windows, work)?;
+            let (parts, near) = (Some(parts), near.or_else(|| inside.clone()));
+            // A recursion that starts at the settlement below the read window
+            // reads every cycle whole (`calendar::calendar_values`): only one
+            // that starts at the operating end closes cycles there, or one
+            // whose command laws leave a share never answered, needs them
+            // cut at the calendar's nodes.
+            let low = (remaining.lower - window).max(0.0);
+            let from_settlement = whole && parts.as_ref().and_then(|parts| parts.start.as_ref()).is_some_and(|start| start.time <= low);
+            if let Some(reason) = &near && from_settlement {
+                eprintln!("inventory values near a boundary: {reason}; the recursion starts at the settlement below the read window, every cycle read whole");
+            }
+            if let Some(reason) = &near && !from_settlement && !value_windows.calendar_ready.get() {
+                eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
+                solve_calendar!();
             }
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its error.

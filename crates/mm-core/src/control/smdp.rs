@@ -101,6 +101,11 @@ pub struct ReviewLaw {
     pub seconds: f64,
     /// (successor state index, probability); probabilities sum to one.
     pub successors: Vec<(usize, f64)>,
+    /// Per successor (same order), its conditional duration moment
+    /// M_ij = E_i[τ 1{J = j}] (R3 §9): nonnegative, summing to `seconds`.
+    /// The multichain bias solves (I − P) b = r − M g; only where every
+    /// successor carries the same gain is M g = g_i E_i[τ].
+    pub successor_seconds: Vec<f64>,
 }
 
 impl ReviewLaw {
@@ -125,7 +130,22 @@ impl ReviewLaw {
         if !((total - 1.0).abs() <= tolerance) {
             return Err(format!("SMDP successor law is not normalized: total {total}"));
         }
+        if self.successor_seconds.len() != self.successors.len()
+            || self.successor_seconds.iter().any(|moment| !(moment.is_finite() && *moment >= 0.0))
+        {
+            return Err("SMDP successor duration moments must be one finite nonnegative moment per successor".into());
+        }
+        let moments: f64 = self.successor_seconds.iter().sum();
+        if !((moments - self.seconds).abs() <= tolerance * self.seconds) {
+            return Err(format!("SMDP successor duration moments sum to {moments}, not the duration {}", self.seconds));
+        }
         Ok(())
+    }
+
+    /// Σ_j M_ij g_j: the gain accrued over the action at its successors'
+    /// gains, each over its own conditional duration (R3 §9).
+    pub fn moment_gain(&self, gain: &[f64]) -> f64 {
+        self.successors.iter().zip(&self.successor_seconds).map(|(&(target, _), &moment)| moment * gain[target]).sum()
     }
 
     /// P b for this action.
@@ -138,10 +158,12 @@ impl ReviewLaw {
         self.expected_successor(&solution.gain)
     }
 
-    /// R + P b − g_i τ at origin state i: the action's total value there, up
-    /// to the state's own bias, which is common to every action at i.
-    pub fn score(&self, origin: usize, solution: &Solution) -> f64 {
-        self.reward + self.expected_successor(&solution.bias) - solution.gain[origin] * self.seconds
+    /// r + P b − M g at the action's origin: its total value there, up to
+    /// the state's own bias, which is common to every action at it (R3 §9:
+    /// within a gain layer the multichain improvement compares
+    /// r_a + P_a b − M_a g − b_i; in one class M g = g τ).
+    pub fn score(&self, _origin: usize, solution: &Solution) -> f64 {
+        self.reward + self.expected_successor(&solution.bias) - self.moment_gain(&solution.gain)
     }
 }
 
@@ -648,7 +670,7 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
         gain[state] = values[at];
     }
     let mut values: Vec<f64> = transient.members.iter()
-        .map(|&state| laws[state].reward - gain[state] * laws[state].seconds + absorbed(&bias, state)).collect();
+        .map(|&state| laws[state].reward - laws[state].moment_gain(&gain) + absorbed(&bias, state)).collect();
     transient.solve(&mut values, work)?;
     for (at, &state) in transient.members.iter().enumerate() {
         bias[state] = values[at];
@@ -657,7 +679,7 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     let edges: usize = laws.iter().map(|law| law.successors.len()).sum();
     work.charge(n.saturating_add(edges).saturating_mul(3))?;
     let residuals: Vec<f64> = laws.iter().enumerate().map(|(state, law)| {
-        law.reward + law.expected_successor(&bias) - bias[state] - gain[state] * law.seconds
+        law.reward + law.expected_successor(&bias) - bias[state] - law.moment_gain(&gain)
     }).collect();
     let residual = residuals.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
     let gain_residual = laws.iter().enumerate()
