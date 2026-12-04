@@ -2811,9 +2811,8 @@ impl LiveScan<'_> {
         // (`branch`), and that branch's value by the other side's state.
         let mut branch_delta: Vec<Vec<f64>> = (0..9).map(|_| vec![0.0; count]).collect();
         let (mut alone, mut alone_reads) = ([0.0_f64; 3], [0.0_f64; 3]);
-        // [least, greatest, error] of a row by quantity, of the values and
-        // of their differences from the plan without the target.
-        let mut row_extremes: [[Vec<f64>; 3]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0_f64; count]));
+        // [least, greatest, error] of a row by quantity.
+        let mut row_extremes: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0_f64; count]);
         let mut states: Vec<(Marginals, Marginals)> = Vec::with_capacity(ends.len());
         let mut vertices: Vec<[f64; 9]> = Vec::new();
         // The other side's one state with mass one (`side_states`): an
@@ -3005,50 +3004,60 @@ impl LiveScan<'_> {
                 continue;
             }
             // The range of Σ J B over the joint masses of this row, per end,
-            // with the largest reads; and the spread of the present branches.
-            // For an embedded action the same over the cells' differences
-            // from the plan without the target, B(i, j) − B_without(j): one
-            // joint law J for both plans (#407 C, the same θ), whose other
-            // side's marginal is the compared plan's own, so
+            // with the largest error; and the spread of the present branches.
+            // Then, for an embedded action, the same over the cells'
+            // differences from the plan without the target, B(i, j) −
+            // B_without(j): one joint law J for both plans (#407 C, the same
+            // θ), whose other side's marginal is the compared plan's own, so
             // Σ_ij J_ij [B(i, j) − B_without(j)] is the action's difference
             // from it under that law, and a cell without the target is zero.
-            let absolute = |cell: usize, offset: usize| (branches[cell][offset], branch_upper[cell][offset], branch_reads[cell][offset]);
-            let relative = |cell: usize, offset: usize| if target_state[cell / 3].is_none() {
-                (0.0, 0.0, 0.0)
-            } else {
-                (branches[cell][offset] - alone[cell % 3], branch_upper[cell][offset] - alone[cell % 3], branch_delta[cell][offset])
-            };
-            let cells: [&dyn Fn(usize, usize) -> (f64, f64, f64); 2] = [&absolute, &relative];
-            let cells = &cells[..if action.embedded { 2 } else { 1 }];
-            for (end, (target_alternatives, other_alternatives)) in states.iter().enumerate() {
-                row_ranges(
-                    cells, count, target_present, other_present, target_alternatives, other_alternatives, &mut vertices,
-                    &mut row_extremes, work,
-                )?;
-                let valued = &mut valued[end];
-                // Σ_r π_r × the spread of the cells a command share can move
-                // mass between.
-                let spread = |cell: &dyn Fn(usize, usize) -> (f64, f64, f64), offset: usize| {
-                    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-                    for i in (0..3).filter(|&i| target_alternatives.as_slice().iter().any(|states| states[i].0 > 0.0)) {
-                        for j in (0..3).filter(|&j| other_present[j]) {
-                            let (least, greatest, _) = cell(3 * i + j, offset);
-                            low = low.min(least);
-                            high = high.max(greatest);
+            for relative in [false, true] {
+                if relative {
+                    if !action.embedded { break; }
+                    for cell in 0..9 {
+                        let (low, high, change) = (&mut branches[cell], &mut branch_upper[cell], &mut branch_delta[cell]);
+                        if target_state[cell / 3].is_none() {
+                            low.fill(0.0);
+                            high.fill(0.0);
+                            change.fill(0.0);
+                        } else {
+                            let without = alone[cell % 3];
+                            for (low, high) in low.iter_mut().zip(high.iter_mut()) {
+                                *low -= without;
+                                *high -= without;
+                            }
                         }
                     }
-                    if commanded && high > low { row.probability * (high - low) } else { 0.0 }
-                };
-                for offset in 0..count {
-                    valued.values[offset] += row.probability * row_extremes[0][0][offset];
-                    valued.upper[offset] += row.probability * row_extremes[0][1][offset];
-                    valued.reads[offset] += row.probability * row_extremes[0][2][offset];
-                    valued.spread[offset] += spread(cells[0], offset);
-                    if let Some(gain) = &mut valued.gain {
-                        gain.low[offset] += row.probability * row_extremes[1][0][offset];
-                        gain.high[offset] += row.probability * row_extremes[1][1][offset];
-                        gain.error[offset] += row.probability * row_extremes[1][2][offset];
-                        gain.spread[offset] += spread(cells[1], offset);
+                }
+                let errors = if relative { &branch_delta } else { &branch_reads };
+                for (end, (target_alternatives, other_alternatives)) in states.iter().enumerate() {
+                    row_ranges(
+                        [&branches, &branch_upper, errors], count, target_present, other_present, target_alternatives,
+                        other_alternatives, &mut vertices, &mut row_extremes, work,
+                    )?;
+                    let valued = &mut valued[end];
+                    let (low, high, error, spread) = match (relative, &mut valued.gain) {
+                        (true, Some(gain)) => (&mut gain.low, &mut gain.high, &mut gain.error, &mut gain.spread),
+                        _ => (&mut valued.values, &mut valued.upper, &mut valued.reads, &mut valued.spread),
+                    };
+                    // The cells a command share can move mass between.
+                    let reachable: [bool; 3] = [0, 1, 2].map(|i| target_alternatives.as_slice().iter().any(|states| states[i].0 > 0.0));
+                    for offset in 0..count {
+                        low[offset] += row.probability * row_extremes[0][offset];
+                        high[offset] += row.probability * row_extremes[1][offset];
+                        error[offset] += row.probability * row_extremes[2][offset];
+                        if commanded {
+                            let (mut least, mut greatest) = (f64::INFINITY, f64::NEG_INFINITY);
+                            for i in (0..3).filter(|&i| reachable[i]) {
+                                for j in (0..3).filter(|&j| other_present[j]) {
+                                    least = least.min(branches[3 * i + j][offset]);
+                                    greatest = greatest.max(branch_upper[3 * i + j][offset]);
+                                }
+                            }
+                            if greatest > least {
+                                spread[offset] += row.probability * (greatest - least);
+                            }
+                        }
                     }
                 }
             }
@@ -3107,59 +3116,55 @@ impl LiveScan<'_> {
 }
 
 /// [least, greatest, error] by quantity, into `extremes`, of Σ_ij J_ij C_ij
-/// over the joint masses J of one live row, for each set of cells C in
-/// `cells` (`cell(3i + j, offset)` = (least C, greatest C, error)): the
-/// values of an action, and their differences from the plan without its
-/// target (`LiveScan::value_action`). Every set is ranged over the same
-/// joint laws: when one side's state is determined, or each side has one
-/// marginal, the vertices of the transportation polytope of each pair of
-/// alternatives (`couplings`); when both sides are uncertain and a marginal
-/// has a support, the bound linear in each marginal (`relaxed_row_bounds`).
+/// over the joint masses J of one live row, for the cells C given as
+/// [least C, greatest C, error] by cell 3i + j and quantity: the values of
+/// an action, or their differences from the plan without its target
+/// (`LiveScan::value_action`). When one side's state is determined, or each
+/// side has one marginal, the range is over the vertices of the
+/// transportation polytope of each pair of alternatives (`couplings`); when
+/// both sides are uncertain and a marginal has a support, it is the bound
+/// linear in each marginal (`relaxed_row_bounds`).
 #[allow(clippy::too_many_arguments)]
 fn row_ranges(
-    cells: &[&dyn Fn(usize, usize) -> (f64, f64, f64)], count: usize, target_present: [bool; 3], other_present: [bool; 3],
-    target: &Marginals, other: &Marginals, vertices: &mut Vec<[f64; 9]>, extremes: &mut [[Vec<f64>; 3]],
+    cells: [&[Vec<f64>]; 3], count: usize, target_present: [bool; 3], other_present: [bool; 3],
+    target: &Marginals, other: &Marginals, vertices: &mut Vec<[f64; 9]>, extremes: &mut [Vec<f64>; 3],
     work: &mut dyn SolverWork,
 ) -> Result<()> {
-    for extremes in &mut extremes[..cells.len()] {
-        extremes[0].fill(f64::INFINITY);
-        extremes[1].fill(f64::NEG_INFINITY);
-        extremes[2].fill(0.0);
-    }
+    let [low, high, error] = cells;
     let target_count = target_present.iter().filter(|&&present| present).count();
     let other_count = other_present.iter().filter(|&&present| present).count();
     if target_count > 1 && other_count > 1 && (target.count > 1 || other.count > 1) {
-        for (cell, extremes) in cells.iter().zip(extremes) {
-            for offset in 0..count {
-                let bounds = relaxed_row_bounds(|at| cell(at, offset), target_present, other_present, target, other);
-                for (extreme, bound) in extremes.iter_mut().zip(bounds) {
-                    extreme[offset] = bound;
-                }
+        for offset in 0..count {
+            // The nine cells of this quantity, gathered once for both sides.
+            let at: [(f64, f64, f64); 9] = std::array::from_fn(|cell| (low[cell][offset], high[cell][offset], error[cell][offset]));
+            let bounds = relaxed_row_bounds(|cell| at[cell], target_present, other_present, target, other);
+            for (extreme, bound) in extremes.iter_mut().zip(bounds) {
+                extreme[offset] = bound;
             }
         }
         return Ok(());
     }
+    extremes[0][..count].fill(f64::INFINITY);
+    extremes[1][..count].fill(f64::NEG_INFINITY);
+    extremes[2][..count].fill(0.0);
     for target_states in target.as_slice() {
         let p: [f64; 3] = [0, 1, 2].map(|i| target_states[i].0.max(0.0));
         for other_states in other.as_slice() {
             let q: [f64; 3] = [0, 1, 2].map(|j| other_states[j].0.max(0.0));
             couplings(p, q, vertices, work)?;
             for coupling in vertices.iter() {
-                for (cell, extremes) in cells.iter().zip(extremes.iter_mut()) {
-                    for offset in 0..count {
-                        let (mut low, mut high, mut read) = (0.0, 0.0, 0.0);
-                        for (at, &mass) in coupling.iter().enumerate() {
-                            if mass > 0.0 {
-                                let (least, greatest, error) = cell(at, offset);
-                                low += mass * least;
-                                high += mass * greatest;
-                                read += mass * error;
-                            }
+                for offset in 0..count {
+                    let (mut least, mut greatest, mut read) = (0.0, 0.0, 0.0);
+                    for (cell, &mass) in coupling.iter().enumerate() {
+                        if mass > 0.0 {
+                            least += mass * low[cell][offset];
+                            greatest += mass * high[cell][offset];
+                            read += mass * error[cell][offset];
                         }
-                        extremes[0][offset] = extremes[0][offset].min(low);
-                        extremes[1][offset] = extremes[1][offset].max(high);
-                        extremes[2][offset] = extremes[2][offset].max(read);
                     }
+                    extremes[0][offset] = extremes[0][offset].min(least);
+                    extremes[1][offset] = extremes[1][offset].max(greatest);
+                    extremes[2][offset] = extremes[2][offset].max(read);
                 }
             }
         }
@@ -4982,26 +4987,32 @@ mod tests {
     #[test]
     fn a_candidate_and_its_baseline_share_one_theta() {
         let alone = [1.0, 0.0, 0.0];
-        let with = |cell: usize| alone[cell % 3] + 0.02;
-        let absolute = |cell: usize, _: usize| (with(cell), with(cell), 0.0);
-        let relative = |cell: usize, _: usize| (with(cell) - alone[cell % 3], with(cell) - alone[cell % 3], 0.0);
-        let baseline = |cell: usize, _: usize| (alone[cell % 3], alone[cell % 3], 0.0);
-        let cells: [&dyn Fn(usize, usize) -> (f64, f64, f64); 3] = [&absolute, &relative, &baseline];
+        let cells = |value: &dyn Fn(usize) -> f64| -> Vec<Vec<f64>> { (0..9).map(|cell| vec![value(cell)]).collect() };
+        let with = cells(&|cell| alone[cell % 3] + 0.02);
+        let relative = cells(&|cell| alone[cell % 3] + 0.02 - alone[cell % 3]);
+        let baseline = cells(&|cell| alone[cell % 3]);
+        let exact = cells(&|_| 0.0);
         let present = Marginals::one([(1.0, None), (0.0, None), (0.0, None)]);
         let share = |theta: f64| [(theta, None), (0.0, None), (1.0 - theta, None)];
         let mut other = Marginals::one(share(0.0));
         other.states[1] = share(1.0);
         other.count = 2;
-        let mut extremes: [[Vec<f64>; 3]; 3] = std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0]));
         let (mut vertices, mut work) = (Vec::new(), usize::MAX);
-        row_ranges(&cells, 1, [true, false, false], [true, false, true], &present, &other, &mut vertices, &mut extremes, &mut work).unwrap();
-        let range = |set: usize| [extremes[set][0][0], extremes[set][1][0]];
-        assert!((range(1)[0] - 0.02).abs() < 1e-15 && (range(1)[1] - 0.02).abs() < 1e-15, "{:?}", range(1));
-        assert_eq!(range(2), [0.0, 1.0]);
-        let relaxed = range(0)[0] - range(2)[1];
+        let mut range = |cells: &Vec<Vec<f64>>| {
+            let mut extremes: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0]);
+            row_ranges(
+                [cells, cells, &exact], 1, [true, false, false], [true, false, true], &present, &other, &mut vertices,
+                &mut extremes, &mut work,
+            ).unwrap();
+            [extremes[0][0], extremes[1][0]]
+        };
+        let (with, relative, baseline) = (range(&with), range(&relative), range(&baseline));
+        assert!((relative[0] - 0.02).abs() < 1e-15 && (relative[1] - 0.02).abs() < 1e-15, "{relative:?}");
+        assert_eq!(baseline, [0.0, 1.0]);
+        let relaxed = with[0] - baseline[1];
         assert!((relaxed + 0.98).abs() < 1e-15, "{relaxed}");
         // The slack of the relaxation is at most the baseline's width.
-        assert!(range(1)[0] - relaxed <= range(2)[1] - range(2)[0] + 1e-15);
+        assert!(relative[0] - relaxed <= baseline[1] - baseline[0] + 1e-15);
     }
 
     /// "最小数学关闭证据" (#407 B): a common level B of both plans' values
