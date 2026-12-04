@@ -166,7 +166,7 @@ pub(crate) struct Band {
 /// the Post; `mass` ≥ P(σ > W); `beyond_seconds` ≥ E[(σ − W)⁺] over the
 /// ends up to the last tail time read; `unresolved` ≥ the probability of
 /// no end by that time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CycleWindow {
     pub seconds: f64,
     pub mass: f64,
@@ -178,6 +178,19 @@ pub(crate) struct CycleWindow {
     /// share never ends (a Cancel never answered) or the bound does not
     /// decay, and the ends' time past T has no bound.
     pub beyond_last: Option<f64>,
+    /// The cycles' length tail read, (v, ≥ P(σ > v)), v increasing and the
+    /// tail nonincreasing: the mass a read window shorter than `seconds`
+    /// leaves outside it (near the operating end, where the window cannot
+    /// reach back a whole W) is the tail at its own span, not all of it.
+    pub tails: Vec<(f64, f64)>,
+}
+
+impl CycleWindow {
+    /// ≥ P(σ > span): the tail at the latest time read at or below `span`
+    /// (the tail does not increase), one below the first.
+    fn tail_at(&self, span: f64) -> f64 {
+        self.tails.iter().take_while(|&&(time, _)| time <= span).last().map_or(1.0, |&(_, tail)| tail)
+    }
 }
 
 pub(crate) struct CalendarStart {
@@ -1010,7 +1023,15 @@ fn evaluate_cycle(
     // read lies further back by the tail's seconds at the steepest slope;
     // what has no end read is anywhere over the horizon.
     let window = &inputs.window;
-    let covered = if reads[at].as_ref().is_some_and(|read| read.span + 1e-9 * window.seconds >= window.seconds) { window.mass } else { 1.0 };
+    // The mass a read window leaves outside it: the tail at W when it spans
+    // W; a shorter one (its span cut by the operating end or the start)
+    // the tail at its own span (`CycleWindow::tail_at`). W × that covers
+    // the ends' time past the span too (∫_s^W tail ≤ (W − s) tail(s)).
+    let covered = match reads[at].as_ref() {
+        Some(read) if read.span + 1e-9 * window.seconds >= window.seconds => window.mass,
+        Some(read) => window.tail_at(read.span).max(window.mass),
+        None => 1.0,
+    };
     sources[TAIL] = covered * range + 2.0 * slope_bound * (window.beyond_seconds + window.seconds * covered)
         + window.unresolved * (range + slope_bound * time);
     // A settlement u seconds into the cycle is paid on the inventory held
@@ -1506,7 +1527,7 @@ pub(crate) fn calendar_values(
             return Err("Unknown: a published quote's cycle has no calendar node (the queue stage stopped before the first)".into());
         }
     }
-    let window = inputs.window;
+    let window = &inputs.window;
     if quotes && !(window.seconds.is_finite() && window.seconds > 0.0 && (0.0..=1.0).contains(&window.mass)
         && window.beyond_seconds.is_finite() && window.beyond_seconds >= 0.0 && (0.0..=1.0).contains(&window.unresolved)
         && window.beyond_last.is_none_or(|last| last.is_finite() && last >= 0.0))
@@ -1544,7 +1565,7 @@ pub(crate) fn calendar_values(
     let deviation_inputs = CalendarInputs {
         lots: inputs.lots.clone(), actions: inputs.actions.clone(), holding: &zeros, terminal: inputs.terminal,
         funding: inputs.funding.clone(), funding_window: inputs.funding_window, request_weight: 0.0, capital_weight: 0.0, gain: &zeros, bias: &zeros,
-        step_seconds: inputs.step_seconds, window: inputs.window, resolution: inputs.resolution, start: None, band: None,
+        step_seconds: inputs.step_seconds, window: inputs.window.clone(), resolution: inputs.resolution, start: None, band: None,
     };
     let held_deviation: Vec<Option<CycleAt<'_>>> = held.iter().map(|held| held.as_ref().map(|held| CycleAt {
         cycle: held.cycle, targets: held.targets.clone(), rewards: vec![0.0; held.rewards.len()],
@@ -2474,7 +2495,7 @@ mod tests {
     use super::super::kernel::{CycleRow, FlightSlack, PostDelay, RejectionLaw};
 
     /// No whole cycle is read in a test near the operating end.
-    const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) };
+    const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() };
 
     /// Every row accepted, nothing rejected.
     fn accepted() -> CycleAllocation {
@@ -2831,7 +2852,7 @@ mod tests {
             lots: vec![0, 1], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
             gain: &[0.0, 0.0], bias: &[0.0, 0.0], step_seconds: 1.0,
-            window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }, resolution: 1e-4,
+            window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() }, resolution: 1e-4,
             start: Some(CalendarStart {
                 time: 10.0, values: vec![0.0, 0.0], errors: vec![0.0; 2], line: vec![0.0, 0.0],
                 below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true], lacking: vec![false; 2], hull: 0.0,
@@ -2864,7 +2885,7 @@ mod tests {
                 lots: vec![0, 1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait, CalendarAction::Wait],
                 holding: &[1.0, 10.0, 30.0], terminal: &[0.0; 3], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
                 gain: &[20.0, 10.0, 30.0], bias: &[0.0; 3], step_seconds: 1.0,
-                window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }, resolution: 1e-4,
+                window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() }, resolution: 1e-4,
                 start: Some(CalendarStart {
                     time: 10.0, values: vec![200.0 + constant, 100.0, 300.0], errors: vec![0.0; 3], line: vec![constant, 0.0, 0.0],
                     below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true, true], lacking: vec![false; 3], hull: 0.0,

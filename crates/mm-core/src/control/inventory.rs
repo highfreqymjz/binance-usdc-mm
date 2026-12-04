@@ -1695,7 +1695,7 @@ impl InventoryPolicy {
             funding_window: self.funding_window(),
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-            gain: &solution.gain, bias: &solution.bias, step_seconds, window: cycle_window, resolution: windows.resolution,
+            gain: &solution.gain, bias: &solution.bias, step_seconds, window: cycle_window.clone(), resolution: windows.resolution,
             // Near a boundary the recursion starts at the settlement below
             // the read window (the segment's transient bound carried as its
             // error), not at the operating end.
@@ -1853,9 +1853,10 @@ impl InventoryPolicy {
             let beyond_seconds: f64 = (cut..times.len() - 1).map(|at| tails[at] * (times[at + 1] - times[at])).sum();
             super::calendar::CycleWindow {
                 seconds: times[cut], mass: tails[cut], beyond_seconds, unresolved: tails[tails.len() - 1], beyond_last,
+                tails: times.iter().copied().zip(tails.iter().copied()).collect(),
             }
         } else {
-            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }
+            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() }
         };
         Ok(CalendarBase { terminal, holding, step_seconds, window })
     }
@@ -1895,7 +1896,7 @@ impl InventoryPolicy {
                 funding_window: self.funding_window(),
                 request_weight: constraints.resources[super::reward::REQUESTS],
                 capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-                gain: &solution.gain, bias: &solution.bias, step_seconds, window, resolution: windows.resolution, start,
+                gain: &solution.gain, bias: &solution.bias, step_seconds, window: window.clone(), resolution: windows.resolution, start,
                 band: Some(BandRequest { groups: classes, width }),
             };
             let band = match calendar_values(&inputs, horizon, low, low, None, work) {
