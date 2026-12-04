@@ -667,12 +667,14 @@ const INTERPOLATION: usize = 6;
 const PREDICTOR: usize = 7;
 const ROUNDING: usize = 8;
 const CANCEL_STEPS: usize = 9;
-const SOURCES: usize = 10;
+const CANCEL_MONEY: usize = 10;
+const CANCEL_SECONDS: usize = 11;
+const SOURCES: usize = 12;
 pub(crate) const SOURCE_NAMES: [&str; SOURCES] = [
     "quadrature (the ends inside the read window, by their mass and mean)", "the two change kinds' shared time moment",
     "the ranking of the rows against waiting", "the Post's answer delay", "the cycle's tail past the read window",
     "fills after a settlement inside the cycle", "interpolation inside the step", "the step's predictor", "rounding",
-    "the Cancel answer law's published steps",
+    "the Cancel answer law's published steps: the fills they may move", "their money", "their seconds",
 ];
 
 /// One quote's cycle valued at one time left t (the whole cycle read:
@@ -890,8 +892,10 @@ fn evaluate_cycle(
     // seconds they may move, at the steepest slope read and the holding and
     // margin held meanwhile; and those fills' own money.
     let steepest = least_slope.abs().max(largest_slope.abs());
-    sources[CANCEL_STEPS] = cycle.cancel_discretization * (moved_fills + law.flight.money
-        + law.flight.seconds * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin));
+    sources[CANCEL_STEPS] = cycle.cancel_discretization * moved_fills;
+    sources[CANCEL_MONEY] = cycle.cancel_discretization * law.flight.money;
+    sources[CANCEL_SECONDS] = cycle.cancel_discretization * law.flight.seconds
+        * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin);
     sources[ROUNDING] = 8.0 * f64::EPSILON * (value.abs() + fronts.iter().zip(&masses).map(|(front, mass)| (front * mass).abs()).sum::<f64>()
         + inputs.gain.iter().fold(0.0_f64, |largest, gain| largest.max(gain.abs())) * duration);
     Ok(Evaluated { value, masses, means, sources })
