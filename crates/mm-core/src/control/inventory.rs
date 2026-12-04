@@ -828,6 +828,44 @@ impl PointValueStrip {
         self.steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max)
     }
 
+    /// The bound on the error of Σ_i Δp_i V(i) for a signed successor
+    /// measure Δp = P_a − P_0 of total mass zero over the strip's
+    /// inventories at one window of times (#407 P0 B): with
+    /// H_k = Σ_{i > k} Δp_i, Σ_i Δp_i V(i) = Σ_k H_k (V(k + 1) − V(k)), so it
+    /// errs by at most Σ_k |H_k| D_k, D_k the bound on the k-th adjacent
+    /// difference (`step_error`); a common level of the values cancels and
+    /// each pair counts only by the mass that crosses it. `masses` lists
+    /// (lots, Δp) in any order, repeats added. Unknown when the measure's
+    /// mass is not zero (beyond its rounding), leaves the strip, or crosses
+    /// closed classes far from every boundary at a pair it moves mass over.
+    pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<f64> {
+        let mut delta = vec![0.0; self.width];
+        let mut absolute = 0.0;
+        for &(lots, mass) in masses {
+            let at = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+                .filter(|&at| at < self.width)
+                .ok_or("Unknown: a successor outside the decision's value window")?;
+            delta[at] += mass;
+            absolute += mass.abs();
+        }
+        let total: f64 = delta.iter().sum();
+        if !(total.abs() <= 4.0 * (masses.len() + self.width) as f64 * f64::EPSILON * absolute) {
+            return Err(format!("Unknown: a signed successor measure of mass {total:e}, not zero").into());
+        }
+        let mut above = 0.0;
+        let mut error = 0.0;
+        for pair in (0..self.width.saturating_sub(1)).rev() {
+            above += delta[pair + 1];
+            if above != 0.0 {
+                if self.cross[pair] {
+                    return Err("Unknown: a signed successor measure crosses closed classes far from every boundary".into());
+                }
+                error += above.abs() * self.steps[pair];
+            }
+        }
+        Ok(error)
+    }
+
     /// Whether a difference between adjacent inventories of `lots` (clipped
     /// to the strip) crosses closed classes far from every boundary: its
     /// value is not known (`FarValues`).
@@ -2804,5 +2842,39 @@ mod tests {
         assert!(near <= 6.0 * small + 1e-12, "{near}");
         // The pair with the far state carries its large error.
         assert!(strip.step_error(1..=2) >= 2.0 * large);
+    }
+
+    /// #407 P0 B: a common level B of every value cancels in a signed
+    /// successor measure of mass zero, and each pair's error counts by the
+    /// mass that crosses it: at B = 0, 49.68 and 10⁶ the bound is the same
+    /// (no Dmax × reads), and a measure that crosses only near pairs never
+    /// reads the far state's large error.
+    #[test]
+    fn a_signed_measure_reads_each_pair_by_its_crossing_mass() {
+        let (small, large) = (1.0e-6, 1.0);
+        let errors = vec![small, small, small, large];
+        let mut bounds = Vec::new();
+        for level in [0.0, 49.68, 1.0e6] {
+            let scores = |time: f64| vec![level + 1.0 + time, level + 2.0 + time, level + 3.0 + time, level + 4.0 + time];
+            let values = InventoryValues {
+                horizon: 20.0, lots: vec![-1, 0, 1, 2], nodes: vec![0.0, 10.0, 20.0],
+                scores: vec![scores(0.0), scores(10.0), scores(20.0)],
+                errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
+                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], far: None, unknown_constants: None,
+            };
+            let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
+            // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).
+            let near = strip.signed_error(&[(-1, -0.5), (1, 0.5)]).unwrap();
+            assert!((near - 0.5 * (strip.step_error(-1..=0) + strip.step_error(0..=1))).abs() <= 1e-15);
+            assert!(near < 1e-5, "{near}");
+            // Mass to the far state crosses its pair once, by that mass.
+            let far = strip.signed_error(&[(0, -0.25), (2, 0.25)]).unwrap();
+            assert!((far - 0.25 * (strip.step_error(0..=1) + strip.step_error(1..=2))).abs() <= 1e-12 * far);
+            assert!(strip.signed_error(&[(0, 0.5)]).is_err());
+            assert!(strip.signed_error(&[(0, -0.5), (3, 0.5)]).is_err());
+            bounds.push(near);
+        }
+        // The rounding of the larger scores aside, the level does not enter.
+        assert!(bounds.iter().all(|&bound| (bound - bounds[0]).abs() <= 1e-8), "{bounds:?}");
     }
 }
