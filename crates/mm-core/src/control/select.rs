@@ -1534,6 +1534,16 @@ impl std::hash::Hasher for MixHasher {
 
 type MixMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<MixHasher>>;
 
+/// The other order's law and `two_sided_lot` of target lots 1.. against it.
+type JointRow = (std::rc::Rc<Vec<RemainderLot>>, std::rc::Rc<Vec<f64>>);
+
+/// Values by position x from 0 and whether each was read.
+#[derive(Default)]
+struct Dense<T> {
+    values: Vec<T>,
+    read: Vec<bool>,
+}
+
 /// The shared point facts of one live decision (#407 K7): the public rows
 /// of this cut under the point conditional law, the published queue service
 /// law and its continuation, the published values V on the decision's
@@ -1600,11 +1610,12 @@ struct LiveScan<'a> {
     /// with no carried change): by (side, channel or usize::MAX, x). Every
     /// row, generation and quantity of the decision reads the same few
     /// positions; the carried change is linear and added by the reader.
-    lots: std::cell::RefCell<MixMap<(i8, usize, i64), kernel::ContinuationLot>>,
+    /// Dense by x from 0, with the positions already read.
+    lots: std::cell::RefCell<MixMap<(i8, usize), Dense<kernel::ContinuationLot>>>,
     /// `flown` with no carried or row price change, by (flight, side,
-    /// channel or usize::MAX, x): the flight is one of `flights`, the same
-    /// Rc for the whole decision.
-    flowns: std::cell::RefCell<MixMap<(usize, i8, usize, i64), (f64, f64)>>,
+    /// channel or usize::MAX), dense by x: the flight is one of `flights`,
+    /// the same Rc for the whole decision.
+    flowns: std::cell::RefCell<MixMap<(usize, i8, usize), Dense<(f64, f64)>>>,
     /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
     reference_ticks: f64,
     /// Point margin money by max(price, Mark tick) − Mark tick, then gross
@@ -1623,6 +1634,11 @@ struct LiveScan<'a> {
     /// Queue laws and values of the decision's fixed generations (0) and of
     /// the price row being scanned (1).
     remainders: [std::cell::RefCell<RemainderCache>; 2],
+    /// `two_sided_row` by (row, target side, other law, inventory, other
+    /// lots), for the other order of a fixed generation (0) and of the
+    /// price row being scanned (1); each entry holds its law, so its address
+    /// is not reused while the entry stands.
+    joints: [std::cell::RefCell<MixMap<(usize, i8, usize, i64, i64), JointRow>>; 2],
 }
 
 impl LiveScan<'_> {
@@ -1953,32 +1969,73 @@ impl LiveScan<'_> {
         Ok(flight)
     }
 
+    /// Σ_a w_a `flown_raw`(a + j) for every atom (a, w_a) of `atoms` and
+    /// j = 1..=`width` (`width` 0: the sum at x = a), from `flowns`:
+    /// element j − 1 (or 0). The reader adds the row's change: the carried
+    /// change of a served row, or the row's own price change of an unserved
+    /// one, moves every filled lot's mark by as much.
+    fn flown_range(
+        &self, side: i8, flight: &kernel::InFlight, served: Option<usize>, atoms: &[(i64, f64)], width: usize,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<(f64, f64)>> {
+        let key = (flight as *const kernel::InFlight as usize, side, served.unwrap_or(usize::MAX));
+        let mut dense = self.flowns.borrow_mut().remove(&key).unwrap_or_default();
+        let filled = Self::fill_dense(&mut dense, atoms, width, |x, work| self.flown_raw(side, flight, x, served, work), work);
+        let out = filled.map(|()| Self::read_dense(&dense, atoms, width, |acc: &mut (f64, f64), at, weight| {
+            acc.0 += weight * at.0;
+            acc.1 += weight * at.1;
+        }));
+        self.flowns.borrow_mut().insert(key, dense);
+        out
+    }
+
+    /// Fill `dense` at x = a + j over the atoms and j (`flown_range`).
+    fn fill_dense<T: Copy + Default>(
+        dense: &mut Dense<T>, atoms: &[(i64, f64)], width: usize, mut value: impl FnMut(i64, &mut dyn SolverWork) -> Result<T>,
+        work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let offsets = if width == 0 { 0..=0 } else { 1..=width as i64 };
+        let Some(high) = atoms.iter().map(|&(ahead, _)| ahead + offsets.end()).max() else { return Ok(()) };
+        let high = usize::try_from(high).map_err(|_| "negative queue position")?;
+        if dense.values.len() <= high {
+            reserve_solver_items::<(T, bool)>(work, high + 1 - dense.values.len())?;
+            dense.values.resize(high + 1, T::default());
+            dense.read.resize(high + 1, false);
+        }
+        for &(ahead, _) in atoms {
+            let first = usize::try_from(ahead + offsets.start()).map_err(|_| "negative queue position")?;
+            let last = usize::try_from(ahead + offsets.end()).map_err(|_| "negative queue position")?;
+            for x in first..=last {
+                if !dense.read[x] {
+                    dense.values[x] = value(x as i64, work)?;
+                    dense.read[x] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Σ_a w_a value(a + j) per j from a filled `dense` (`fill_dense`).
+    fn read_dense<T: Copy, A: Default + Clone>(
+        dense: &Dense<T>, atoms: &[(i64, f64)], width: usize, add: impl Fn(&mut A, T, f64),
+    ) -> Vec<A> {
+        let (first, count) = if width == 0 { (0, 1) } else { (1, width) };
+        let mut out = vec![A::default(); count];
+        for &(ahead, weight) in atoms {
+            let base = (ahead + first) as usize;
+            for (acc, &at) in out.iter_mut().zip(&dense.values[base..base + count]) {
+                add(acc, at, weight);
+            }
+        }
+        out
+    }
+
     /// (K, K_C) of the lot at position x through `flight`: the probability
     /// that it fills before the command takes effect and E[price change to
     /// that fill; filled] in ticks, the share of commands the law never
     /// answers following the Keep policy (W, C). With `served` the lot was
     /// left at x − S by the live row's aggregate on that channel, the
-    /// expectation over S < x with the row's change by S carried in.
-    fn flown(
-        &self, side: i8, flight: &kernel::InFlight, x: i64, row: &kernel::LivePointRow, served: Option<usize>,
-        work: &mut dyn SolverWork,
-    ) -> Result<(f64, f64)> {
-        let key = (flight as *const kernel::InFlight as usize, side, served.unwrap_or(usize::MAX), x);
-        let cached = self.flowns.borrow().get(&key).copied();
-        let (fill, mark) = match cached {
-            Some(flown) => flown,
-            None => {
-                let flown = self.flown_raw(side, flight, x, served, work)?;
-                self.flowns.borrow_mut().insert(key, flown);
-                flown
-            }
-        };
-        // The carried change of a served row, or the row's own price change
-        // of an unserved one, moves every filled lot's mark by as much.
-        Ok((fill, mark + fill * if served.is_some() { row.carried_ticks } else { row.price_change_ticks }))
-    }
-
-    /// `flown` without the row's change.
+    /// expectation over S < x with no change carried in (`flown_range`).
     fn flown_raw(
         &self, side: i8, flight: &kernel::InFlight, x: i64, served: Option<usize>, work: &mut dyn SolverWork,
     ) -> Result<(f64, f64)> {
@@ -2010,21 +2067,28 @@ impl LiveScan<'_> {
 
     /// The continuation lot at x (`lots`), without a carried change.
     fn lot_at(&self, side: i8, served: Option<usize>, x: i64, work: &mut dyn SolverWork) -> Result<kernel::ContinuationLot> {
-        let key = (side, served.unwrap_or(usize::MAX), x);
-        if let Some(lot) = self.lots.borrow().get(&key) {
-            return Ok(*lot);
-        }
+        Ok(self.lot_range(side, served, &[(x, 1.0)], 0, work)?[0])
+    }
+
+    /// Σ_a w_a lot(a + j) for j = 1..=`width` (`width` 0: the lot at each
+    /// atom a), without a carried change (`lots`).
+    fn lot_range(
+        &self, side: i8, served: Option<usize>, atoms: &[(i64, f64)], width: usize, work: &mut dyn SolverWork,
+    ) -> Result<Vec<kernel::ContinuationLot>> {
+        let key = (side, served.unwrap_or(usize::MAX));
+        let mut dense = self.lots.borrow_mut().remove(&key).unwrap_or_default();
         let table = &self.continuation.sides[usize::from(side > 0)];
-        let lot = match served {
+        let filled = Self::fill_dense(&mut dense, atoms, width, |x, work| match served {
             Some(measure) => {
                 let pmf = self.pmfs.get(measure).ok_or("queue service measure outside the market law")?;
                 work.charge(kernel::QueueContinuation::work(pmf))?;
-                table.lot_after(measure, pmf, self.review.impact_pmf(measure)?, 0.0, x)?
+                table.lot_after(measure, pmf, self.review.impact_pmf(measure)?, 0.0, x)
             }
-            None => table.lot(x)?,
-        };
-        self.lots.borrow_mut().insert(key, lot);
-        Ok(lot)
+            None => table.lot(x),
+        }, work);
+        let out = filled.map(|()| Self::read_dense(&dense, atoms, width, |acc: &mut kernel::ContinuationLot, at, weight| acc.add(&at, weight)));
+        self.lots.borrow_mut().insert(key, dense);
+        out
     }
 
     /// The queue law of `present` after live row `row` (#407 K6), lot by
@@ -2070,6 +2134,7 @@ impl LiveScan<'_> {
         // expectation over these atoms, each table read at its own position.
         let queue = self.queue_at(&present.order, row.elapsed_seconds, work)?;
         let now = |j: usize| filled_now.as_ref().map_or(0.0, |tails| tails[j][0]);
+        let atoms: Vec<(i64, f64)> = queue.atoms().collect();
         let (own_cut, own_after) = if side > 0 {
             (self.touch.bid_ticks, row.bid_after_ticks)
         } else {
@@ -2083,23 +2148,19 @@ impl LiveScan<'_> {
         let mut lots = Vec::with_capacity(width);
         if keep {
             let cancel = self.flight(Life::Cancelling, 0.0, work)?;
-            for j in 1..=width {
-                // The lot over the atoms a of the queue, at x = a + j.
-                let mut lot = kernel::ContinuationLot::default();
-                for (ahead, weight) in queue.atoms() {
-                    let x = ahead + j as i64;
-                    let raw = self.lot_at(side, served, x, work)?;
-                    let change = if served.is_some() { row.carried_ticks } else { row.price_change_ticks };
-                    let at = kernel::ContinuationLot {
-                        mark: raw.mark + raw.fill * change,
-                        recede_mark: raw.recede_mark + raw.recede * change,
-                        ..raw
-                    };
-                    lot.add(&at, weight);
-                }
-                // The Cancel flight in front of the receded touch, from that
-                // end's own time: its changes are in `recede_mark`.
-                let (flown, flown_mark) = self.flown(side, &cancel, j as i64, &kernel::LivePointRow { price_change_ticks: 0.0, ..*row }, None, work)?;
+            // The lot over the atoms a of the queue, at x = a + j, with the
+            // row's change carried into its marks (linear in the change).
+            let change = if served.is_some() { row.carried_ticks } else { row.price_change_ticks };
+            let over_queue = self.lot_range(side, served, &atoms, width, work)?;
+            // The Cancel flight in front of the receded touch, from that
+            // end's own time (no row change): its changes are in `recede_mark`.
+            let in_front = self.flown_range(side, &cancel, None, &[(0, 1.0)], width, work)?;
+            for (j, (raw, &(flown, flown_mark))) in (1..=width).zip(over_queue.iter().zip(&in_front)) {
+                let lot = kernel::ContinuationLot {
+                    mark: raw.mark + raw.fill * change,
+                    recede_mark: raw.recede_mark + raw.recede * change,
+                    ..*raw
+                };
                 let fill = lot.fill + lot.recede * flown;
                 // The conditional mean fill time lies within the tables'
                 // longest; a lot whose mean fill time lies past the
@@ -2123,21 +2184,17 @@ impl LiveScan<'_> {
             } else {
                 self.flight(present.life, age + row.elapsed_seconds, work)?
             };
-            for j in 1..=width {
-                let (mut flown, mut flown_mark) = (0.0, 0.0);
-                if reachable {
-                    // In front of a receded touch the other orders of the
-                    // level are gone: lot j is at j. Otherwise at a + j.
-                    if receded {
-                        (flown, flown_mark) = self.flown(side, &flight, j as i64, row, None, work)?;
-                    } else {
-                        for (ahead, weight) in queue.atoms() {
-                            let (fill, mark) = self.flown(side, &flight, ahead + j as i64, row, served, work)?;
-                            flown += weight * fill;
-                            flown_mark += weight * mark;
-                        }
-                    }
-                }
+            // In front of a receded touch the other orders of the level are
+            // gone: lot j is at j. Otherwise at a + j. The row's change
+            // moves every filled lot's mark by as much (linear).
+            let reached = match (reachable, receded) {
+                (false, _) => vec![(0.0, 0.0); width],
+                (true, true) => self.flown_range(side, &flight, None, &[(0, 1.0)], width, work)?,
+                (true, false) => self.flown_range(side, &flight, served, &atoms, width, work)?,
+            };
+            let change = if served.is_some() && !receded { row.carried_ticks } else { row.price_change_ticks };
+            for (j, &(flown, flown_mark)) in (1..=width).zip(&reached) {
+                let flown_mark = flown_mark + flown * change;
                 lots.push(RemainderLot {
                     fill: flown.clamp(0.0, 1.0), mark: flown_mark, time: later, successor: true,
                     capital: flight.seconds * (1.0 - now(j)),
@@ -2290,6 +2347,30 @@ impl LiveScan<'_> {
         Ok(total)
     }
 
+    /// `two_sided_lot` of target lots i = 1..=`highest` (element i − 1),
+    /// once per row, target side, other law and inventory (`joints`): every
+    /// price row on the target side reads the same other order.
+    fn two_sided_row(
+        &self, index: usize, target_side: i8, highest: i64, other: Option<(&Present, &std::rc::Rc<Vec<RemainderLot>>)>,
+        work: &mut dyn SolverWork,
+    ) -> Result<std::rc::Rc<Vec<f64>>> {
+        let count = usize::try_from(highest).map_err(|_| "negative target quantity")?;
+        let Some((order, law)) = other else { return Ok(std::rc::Rc::new(vec![0.0; count])) };
+        let key = (index, target_side, std::rc::Rc::as_ptr(law) as usize, self.inventory.get(), order.lots);
+        let cache = &self.joints[usize::from(order.transient)];
+        if let Some((_, row)) = cache.borrow().get(&key).filter(|(_, row)| row.len() >= count) {
+            return Ok(std::rc::Rc::clone(row));
+        }
+        reserve_solver_items::<f64>(work, count)?;
+        let mut row = Vec::with_capacity(count);
+        for i in 1..=highest {
+            row.push(self.two_sided_lot(index, target_side, i, Some((order, law.as_slice())), work)?);
+        }
+        let row = std::rc::Rc::new(row);
+        cache.borrow_mut().insert(key, (std::rc::Rc::clone(law), std::rc::Rc::clone(&row)));
+        Ok(row)
+    }
+
     /// Point value of the branches of live row `index` in which `target`
     /// is present with ℓ = `lowest`..=`target.lots` remaining lots, beside
     /// `other` on the opposite side, added to `out[ℓ − lowest]` (#407
@@ -2340,6 +2421,7 @@ impl LiveScan<'_> {
         };
         let other_with_law = other.zip(other_law.as_deref().map(Vec::as_slice));
         let other_later: f64 = other_with_law.map_or(0.0, |(order, law)| law.iter().take(order.lots as usize).map(|lot| lot.fill).sum());
+        let two_sided = self.two_sided_row(index, target.order.side, highest, other.zip(other_law.as_ref()), work)?;
         let other_at = |after: i64, work: &mut dyn SolverWork| -> Result<f64> {
             match other {
                 Some(order) => Ok(self.remainder(index, row, order, after, None, work)?[order.lots as usize]),
@@ -2370,7 +2452,7 @@ impl LiveScan<'_> {
                 let lot = own_law[k as usize - 1];
                 later += lot.fill;
                 if lot.fill > 0.0 {
-                    joint += lot.fill * self.two_sided_lot(index, side, k, other_with_law, work)?;
+                    joint += lot.fill * two_sided[k as usize - 1];
                 }
                 if k >= lowest {
                     let offset = (k - lowest) as usize;
@@ -2388,7 +2470,7 @@ impl LiveScan<'_> {
             let lot = own_law[k as usize - 1];
             later_sum += lot.fill;
             if lot.fill > 0.0 {
-                joint_sum += lot.fill * self.two_sided_lot(index, side, k, other_with_law, work)?;
+                joint_sum += lot.fill * two_sided[k as usize - 1];
             }
             if k >= lowest {
                 later.push(later_sum);
@@ -2803,6 +2885,7 @@ impl LiveScan<'_> {
     /// The price row's scan is over: drop the laws of its variable generation.
     fn end_price_row(&self) {
         self.remainders[1].borrow_mut().entries.clear();
+        self.joints[1].borrow_mut().clear();
     }
 }
 
@@ -3766,6 +3849,7 @@ fn score_live_candidates(
         row_values: Default::default(),
         curvatures: Default::default(),
         remainders: Default::default(),
+        joints: Default::default(),
     };
     // A new generation joins the back of its level: the others' displayed
     // lots there are ahead of it.
