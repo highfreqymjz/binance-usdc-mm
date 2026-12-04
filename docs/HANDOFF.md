@@ -89,7 +89,7 @@
 已做：#407 C(1)——two_sided_lot 不再乘两侧边际，新函数 `joint_lot_bounds` 取 Fréchet 区间两端：κ 同号时为 Monge 精确极值，变号时为声明的矩形放松；branch 新增 upper 输出，贯通到耦合、relaxed_row_bounds 与 single_post；回归：Bernoulli .5 三种耦合、2×2 手对运输多面体全部顶点；FINAL_SYSTEM_DESIGN §11 已同步。无序列化改动，check 0、mm-core 测试全过。
 基准（4 核）：resting P50/P99 101/141 ms、inflight 47/72 ms；**同机 main 对照被中断，开销未确认——接手第一步补对照**（main 同期约 54/39 ms P99）。
 待做（按序）：(2) Search::errors 接入 #677 的 `PointValueStrip::signed_error`，按时间单元传 ΔP；(3) 同 θ 的 inf_θ[J_a−J_0]，或声明 min−max 放松并记录松弛，回归用 θ+0.02 例子；然后 #409 加速（Ṽ 折叠、行前缀共享、跨 cut 增量）；最后汇报 #485 与 IMPLEMENTATION_STATUS。
-本地基准 decision_latency 从未提交，副本在 `/mnt/project-files/k7-handoff/decision_latency/`（#650 分支另有基准）。
+本地基准 decision_latency 从未进 workspace；源码已存仓库 `docs/handoff/decision_latency/`（main.rs、learner.rs、guard.sh）。用法：复制到 `crates/mm-core/examples/decision_latency/`（learner.rs 用 `#[path = "../../../exchange-connectors/..."]` 依赖该位置），`cargo build --release -p mm-core --example decision_latency`，在 `guard.sh` 下逐次运行；参数见 main.rs 文件头。按 #409 正文它只作热点定位，不进 CI、不长期保留。**接手后第一步：同机补 main 与 #678 的延迟对照。**
 
 ### 两个草稿 PR 的依赖
 #678 的 (2) 依赖 #677 的 signed_error：建议先复审合并 #677（注意它与 #675/#676 之后的 main 需合并一次），再让 #678 merge main 后接入。
