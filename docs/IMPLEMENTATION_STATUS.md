@@ -2,6 +2,13 @@
 
 唯一设计及数学/经营验收见 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。任务边界见 #406–411，#485 协调集成并汇总证据。此页记录进度与阻塞。
 
+## 2026-12-04 K7 动作差误差与标签（#678 已合并，#682）
+
+- 已合并（#678）：两侧后续成交联合尾取 Fréchet 可行支持（`JointTable`）；价值读数按每个相邻库存对自己的 D_k 计 Σ|w|D_k，新增一张单时与被比较方案共有的读数相消；新增一张单的候选在同一 θ 下求 Σ J·(B_a − B_0)；按对侧成交分布折叠 V（`Fold`）。
+- #682：ε_num 只含同一声明模型下的数值误差，分两项：价值读数（含每手余单在途窗口所读应答律的稀疏误差）与命令状态份额。参考漂移（`OrderingCheck::largest_projection_error`）不进 ε、不作全局门。在途命令份额按条件律 min(1, 2D/s_min)。新 Post 的拒单回执尾加 d₀×最后回执时间。
+- 证书：`PointValueStrip::proved_step_error` 对窗口内每一对都有值时 ε 取严格界，否则为经验估计；经验为正不标 `positive_economic_advantage`、不发单，经验为负不报 `no_positive_edge`，二者都记 `numerical_unresolved`（omission `empirically_positive` / `empirically_negative`）。main 上证书目前为空，所以普通报价单一律不发。
+- 未完成：决策线程仍同步调 `queue_continuation_covering`（下一 PR 改读持有表并登记需求）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列信念」整次 Unknown（短暂状态，所有候选都含这张单，实盘占比待量）；在途窗口的线性插值、`removal_bound`、续延表自身误差未计入 ε（随内核逐点窗口 PR）；`model_unidentified` 仍含估值失败的价格行，未按原因拆分。
+
 ## 2026-12-03 晚 K6 时间方向数值法修订（本地负责人接手后，main 079bbaef）
 
 - 云端线程已停，本地负责人会话接手；子会话 k6（#677，calendar/inventory/kernel/transient）与 k7（#678，select）在途。未部署，Trader 停机。
