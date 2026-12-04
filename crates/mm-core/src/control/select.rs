@@ -2167,6 +2167,18 @@ impl LiveScan<'_> {
         Ok(value)
     }
 
+    /// Whether the errors the strip publishes per pair (`pair_error`) are a
+    /// strict certificate (R3 §9: "经验误差估计与严格证书分别发布", "未认证
+    /// 读数不得冒充严格优势"). `PointValueStrip` publishes one error per
+    /// adjacent pair and no proved part beside it: the remainder terms of
+    /// the calendar recursion behind it are not proved, so it is an
+    /// empirical estimate. An advantage that exceeds it is positive by that
+    /// estimate only and orders nothing. This is the one place to read the
+    /// strip's proved part once it publishes one.
+    fn value_errors_certified(&self) -> bool {
+        false
+    }
+
     /// D of the adjacent pair (`low`, `low` + 1): the bound on the error of
     /// V(low + 1, t) − V(low, t) read at any time of the decision's window
     /// (`steps`).
@@ -5068,13 +5080,27 @@ fn score_live_candidates(
         search_incomplete || results.iter().enumerate().any(|(at, result)| (0..result.high.len())
             .any(|other| (at, other) != (index, offset) && result.high[other] + result.error[other] >= floor))
     });
+    // A winner signed against an empirical error estimate is positive by
+    // that estimate, not by a strict certificate (R3 §9, §11): it is
+    // recorded with its Â and ε, is not `positive_economic_advantage`, and
+    // no command is sent on it; its sign stays `numerical_unresolved`.
+    let empirical = match chosen.take_if(|_| !scan.value_errors_certified()) {
+        Some((advantage, index, offset, candidate, _)) => {
+            decision.omissions.push(("empirically_positive".into(), format!(
+                "{} leads {signed} candidates with Â {advantage:.3e} beyond ε {:.3e}, an empirical error estimate of the published values with no strict certificate: no command is sent on it",
+                candidate.label, results[index].error[offset])));
+            decision.advantage = None;
+            true
+        }
+        None => false,
+    };
     let status = LiveStatus {
         positive_economic_advantage: chosen.is_some(),
         ranking_unproven,
         search_incomplete,
         model_unidentified,
-        numerical_unresolved: unresolved > 0,
-        no_positive_edge: chosen.is_none() && !search_incomplete && !model_unidentified && unresolved == 0,
+        numerical_unresolved: unresolved > 0 || empirical,
+        no_positive_edge: chosen.is_none() && !empirical && !search_incomplete && !model_unidentified && unresolved == 0,
     };
     decision.live_status = Some(status);
     if let Some(bound) = &decision.advantage {
