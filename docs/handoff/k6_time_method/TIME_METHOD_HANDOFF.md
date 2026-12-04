@@ -40,3 +40,14 @@
 7. engine.rs 的 `calendar_cell_target` / `calendar_cells_reached`：#680 合并、变基后按新内核含义改。
 8. 变基到合入 #680 和联合律之后的 main。
 9. 测试只编译（`cargo check --tests`），没有运行。
+
+## 续：合入联合律 860dca0e（含 #680）和 engine 日历阶段分支后（头 5e5185ae）
+- 合并：只有 engine.rs 和 inventory.rs 冲突，两边都保留（wip2 的 allocations、整周期读法，加上阶段计划）。kernel.rs 未改。快照版本 69（main + 1）。
+- B 组 t7d paired，冷启动 + 续期一次：
+  - 结算响应的带：75 s 后宽 0.189，未解决；
+  - 远端仍是平凡界 1.30；
+  - 读窗内值误差 1.70；
+  - 参考求解冷启动 46.0 s、续期 51.8 s，峰值 RSS 196 → 218 MiB；
+  - 决策 Baseline。
+- 中间一次求值（报价更少的策略）的带宽是 1.1e-14，读窗值误差 2.6e-2，可用来对比，定位哪些报价状态撑宽了带。
+- 「0 s 步」排查：内核确认 `unanswered` / `post.never` 与有没有日历无关；日历层读的是 `truncated[h].seconds`，下标与 `nodes[h]` 对齐。两次运行 `whole_cycles` 都为真，走的都是整周期路径。剩下的嫌疑是步长减半：某一步残差过大时步长一路减半，可减到毫秒以下。下次跑要打印每次减半的步长和触发减半的残差来源。
