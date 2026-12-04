@@ -806,10 +806,12 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     let bias_inputs = transient.members.iter().map(|&state| {
         let law = laws[state];
         // The moments' allocation among the successors (`successor_seconds_
-        // slack`), at the spread of their gains.
+        // slack`): the moves δM sum to zero and their absolute sum is
+        // within the slack, so Σ δM g is within half of it times the spread
+        // of the successors' gains.
         let (least, largest) = law.successors.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
             |(low, high), &(target, _)| (low.min(gain[target]), high.max(gain[target])));
-        let moments = law.moment_gain(&gain_error) + law.successor_seconds_slack * (largest - least).max(0.0);
+        let moments = law.moment_gain(&gain_error) + 0.5 * law.successor_seconds_slack * (largest - least).max(0.0);
         let rounding = gamma(2 * law.successors.len() + 2) * (law.reward.abs() + law.successors.iter().zip(&law.successor_seconds)
             .map(|(&(target, probability), &moment)| (moment * gain[target]).abs() + if class[target].is_some() { probability * bias[target].abs() } else { 0.0 })
             .sum::<f64>());
