@@ -1180,10 +1180,9 @@ impl InventoryReview {
     /// review, so for every a < v
     ///   P(running at v) ≤ P(s_P > a) + model(v − a),
     /// with P(s_P > a) = 1 − R(a) read from the Post settlement clock R
-    /// (`CommandClock::post_answer_clock`, every outcome) at its retained
-    /// points, where the published clock is the full law's own value, and
-    /// past R's last point by Markov's inequality on the unsettled
-    /// remainder's mean settlement time. The
+    /// (`CommandClock::post_answer_clock`, every outcome) within its
+    /// published discretization, and past R's last point by Markov's
+    /// inequality on the unsettled remainder's mean settlement time. The
     /// bound takes the least over a ∈ {0}, R's points and, past them, v
     /// less the asked time below it, all below v. In [0, 1] and
     /// nonincreasing in v. Work: the model bound at every shifted time.
@@ -1198,14 +1197,15 @@ impl InventoryReview {
         }
         let clock = super::fill::CommandClock::of(execution);
         let (settled, tail_seconds) = clock.post_answer_clock()?;
+        // The published discretization is one number for the thinning (zero
+        // at a retained point) and for the sketches' gaps and the unrolled
+        // remainder (which stay at a retained point): the whole of it is
+        // allowed at every point until the law publishes the two apart.
+        let discretization = clock.discretization()?[0];
         // The splits a: the cut (nothing settled) and the clock's points,
-        // each with P(s_P > a) = 1 − R(a): at a retained point the
-        // published clock is the full law's own value (the thinning keeps
-        // each point as it stands and skips only the rises between two,
-        // `ConfirmationLatencyLaw::discretization`), so no allowance is
-        // added there and the bound has no floor past the last point.
+        // each with its bound on P(s_P > a).
         let mut splits: Vec<(f64, f64)> = std::iter::once((0.0, 1.0))
-            .chain(settled.iter().map(|point| (point.seconds, (1.0 - point.point).clamp(0.0, 1.0)))).collect();
+            .chain(settled.iter().map(|point| (point.seconds, (1.0 - point.point + discretization).clamp(0.0, 1.0)))).collect();
         // Past the clock's last point a_L the mass m left unsettled has a
         // mean settlement time within `tail_seconds` from the cut
         // (`ConfirmationLatencyLaw::answered_tail_seconds`), so by Markov's
