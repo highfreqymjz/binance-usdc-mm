@@ -1637,6 +1637,29 @@ impl JointTable {
     }
 }
 
+/// The published values folded over one order's fills at a live row (#409,
+/// `LiveScan::folded_remainder`): the row's aggregate fills k lots of that
+/// order with mass m_k and the other side's later fills then start from
+/// q + s k, so every read of theirs is Σ_k m_k V(n + s k, t). V is read on
+/// one segment of the value strip for every inventory at a time t
+/// (`PointValueStrip::segment`), so that mixture is the same read of the
+/// folded node rows X̃(n) = Σ_k m_k X(n + s k), which do not depend on the
+/// price row being scanned: each is folded once per live row and order and
+/// read by every price row of the other side. The error bounds D of the
+/// reads and the margin of the gross position fold the same way.
+struct Fold {
+    /// (s k, m_k) of the fills with positive mass, and Σ m_k.
+    masses: Vec<(i64, f64)>,
+    total: f64,
+    /// X̃ by (node, left limit) and inventory offset from the value window
+    /// (NaN: not folded yet).
+    rows: std::cell::RefCell<MixMap<(usize, bool), Vec<f64>>>,
+    /// D̃ by pair offset (NaN: not folded yet).
+    errors: std::cell::RefCell<Vec<f64>>,
+    /// Σ_k m_k margin(|q + s k| + j) by effective price index, then j.
+    capital: std::cell::RefCell<MixMap<usize, Vec<f64>>>,
+}
+
 /// Values by position x from 0 and whether each was read.
 #[derive(Default)]
 struct Dense<T> {
@@ -1739,6 +1762,8 @@ struct LiveScan<'a> {
     /// price row being scanned (1): every price row on the target side
     /// reads the same other order's table.
     joints: [std::cell::RefCell<MixMap<(usize, i8, usize, i64, i64), std::rc::Rc<JointTable>>>; 2],
+    /// `Fold` by (row, the served order's slot, its lots, inventory).
+    folds: std::cell::RefCell<MixMap<(usize, u32, i64, i64), std::rc::Rc<Fold>>>,
     /// D_k of each adjacent pair (value_base + k, value_base + k + 1) of
     /// the value window (`PointValueStrip::step_error`): the bound on every
     /// computation error of that value difference read anywhere in the
@@ -2434,6 +2459,135 @@ impl LiveScan<'_> {
         Ok(values)
     }
 
+    /// X̃(n) of `fold` at a node of the value strip (`Fold::rows`).
+    fn folded_node(&self, fold: &Fold, node: usize, left_limit: bool, lots: i64, work: &mut dyn SolverWork) -> Result<f64> {
+        let offset = usize::try_from(lots - self.value_base).map_err(|_| "Unknown: inventory outside the decision's value window")?;
+        let mut rows = fold.rows.borrow_mut();
+        let row = rows.entry((node, left_limit)).or_default();
+        if let Some(&value) = row.get(offset).filter(|value| !value.is_nan()) {
+            return Ok(value);
+        }
+        work.charge(fold.masses.len())?;
+        let mut value = 0.0;
+        for &(shift, mass) in &fold.masses {
+            value += mass * self.values.node_value(node, lots + shift, left_limit)?;
+        }
+        if row.len() <= offset {
+            reserve_solver_items::<f64>(work, self.steps.len() + 1 - row.len())?;
+            row.resize(self.steps.len() + 1, f64::NAN);
+        }
+        row[offset] = value;
+        Ok(value)
+    }
+
+    /// Σ_k m_k V(lots + s k, t) on the segment (node, share) of t.
+    fn folded_value(&self, fold: &Fold, (node, share): (usize, f64), lots: i64, work: &mut dyn SolverWork) -> Result<f64> {
+        let left = self.folded_node(fold, node, false, lots, work)?;
+        if share == 0.0 {
+            return Ok(left);
+        }
+        Ok(left + share * (self.folded_node(fold, node + 1, true, lots, work)? - left))
+    }
+
+    /// D̃ of the pair (`low`, `low` + 1): Σ_k m_k D(low + s k).
+    fn folded_error(&self, fold: &Fold, low: i64, work: &mut dyn SolverWork) -> Result<f64> {
+        let offset = usize::try_from(low - self.value_base).map_err(|_| "Unknown: inventory outside the decision's value window")?;
+        let mut errors = fold.errors.borrow_mut();
+        if let Some(&value) = errors.get(offset).filter(|value| !value.is_nan()) {
+            return Ok(value);
+        }
+        work.charge(fold.masses.len())?;
+        let mut value = 0.0;
+        for &(shift, mass) in &fold.masses {
+            value += mass * self.pair_error(low + shift)?;
+        }
+        if errors.len() <= offset {
+            reserve_solver_items::<f64>(work, self.steps.len() + 1 - errors.len())?;
+            errors.resize(self.steps.len() + 1, f64::NAN);
+        }
+        errors[offset] = value;
+        Ok(value)
+    }
+
+    /// Σ_k m_k margin(|q + s k| + j) of an order at `price`.
+    fn folded_capital(&self, fold: &Fold, price: i64, j: u64, work: &mut dyn SolverWork) -> Result<f64> {
+        let index = usize::try_from(price.max(self.mark_tick) - self.mark_tick).map_err(|_| "capital price overflow")?;
+        let at = usize::try_from(j).map_err(|_| "capital quantity overflow")?;
+        if let Some(&value) = fold.capital.borrow().get(&index).and_then(|row| row.get(at)) {
+            return Ok(value);
+        }
+        let q = self.inventory.get();
+        let mut known = fold.capital.borrow_mut().remove(&index).unwrap_or_default();
+        work.charge((at + 1 - known.len()).saturating_mul(fold.masses.len()))?;
+        reserve_solver_items::<f64>(work, at + 1 - known.len())?;
+        let filled = (|| {
+            for next in known.len() as u64..=j {
+                let mut value = 0.0;
+                for &(shift, mass) in &fold.masses {
+                    value += mass * self.capital_money(price, (q + shift).unsigned_abs() + next)?;
+                }
+                known.push(value);
+            }
+            Ok(known[at])
+        })();
+        fold.capital.borrow_mut().insert(index, known);
+        filled
+    }
+
+    /// Σ_k m_k U(ℓ; q + s k) for ℓ = `lowest`..=`highest` of `target`'s
+    /// queue law `law` after live row `index`, added to `out` with the
+    /// error bound of its reads in `errors`: `remainder_values` at every
+    /// inventory the fold leaves, in one pass over the lots. Each term of
+    /// U is linear in what it reads at the starting inventory (V at the
+    /// lot's time, the margin of the gross position) or does not depend on
+    /// it (the edge, the mark, the request), so the mixture reads the folds.
+    #[allow(clippy::too_many_arguments)]
+    fn folded_remainder(
+        &self, fold: &Fold, law: &[RemainderLot], index: usize, target: &Present, lowest: i64, out: &mut [f64],
+        errors: &mut [f64], work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let highest = target.lots;
+        if law.len() < highest as usize {
+            return Err("queue law does not cover its remainder".into());
+        }
+        work.charge((highest as usize).saturating_add(1))?;
+        let q = self.inventory.get();
+        let ScanOrder { side, price, .. } = target.order;
+        let s = i64::from(side);
+        let u = self.money_per_lot_tick;
+        let edge = self.edge(&target.order)?;
+        let margin = self.capital_weight != 0.0;
+        let row = self.rows.get(index).ok_or("live row index outside the review")?;
+        let successor = self.values.segment(self.remaining - row.elapsed_seconds)?;
+        let mut previous_capital = if margin { self.folded_capital(fold, price, 0, work)? } else { 0.0 };
+        let (mut accumulated, mut error) = (0.0, 0.0);
+        for j in 1..=highest {
+            let lot = &law[j as usize - 1];
+            if lot.fill > 0.0 {
+                let (high, low) = (q + s * j, q + s * (j - 1));
+                let segment = if lot.successor { successor } else { self.values.segment(lot.time)? };
+                let step = self.folded_value(fold, segment, high, work)? - self.folded_value(fold, segment, low, work)?;
+                accumulated += lot.fill * (fold.total * edge + step);
+                error += lot.fill * self.folded_error(fold, high.min(low), work)?;
+            }
+            accumulated += fold.total * s as f64 * u * lot.mark;
+            if margin {
+                let capital = self.folded_capital(fold, price, j as u64, work)?;
+                accumulated -= self.capital_weight * (capital - previous_capital) * lot.capital;
+                previous_capital = capital;
+            }
+            if j >= lowest {
+                let value = accumulated - fold.total * self.request_weight * lot.request;
+                if !(value.is_finite() && error.is_finite()) {
+                    return Err("Unknown: remainder queue value is not finite".into());
+                }
+                out[(j - lowest) as usize] += value;
+                errors[(j - lowest) as usize] += error;
+            }
+        }
+        Ok(())
+    }
+
     /// The two-sided terms of every target lot against the other order's
     /// later fills (#407 K3/K7 and C, final design §11), as the prefix
     /// table of the other order (`JointTable`), built once per row, target
@@ -2632,30 +2786,46 @@ impl LiveScan<'_> {
             let tails = self.tails(measure, &order.order, row.elapsed_seconds, order.lots, work)?;
             let edge = self.edge(&order.order)?;
             let [mut constant, mut common] = self.remainder(index, row, order, q, Some(measure), work)?[order.lots as usize];
-            let mut own_error = vec![0.0; out.len()];
-            for k in 0..=order.lots {
-                let at = tails[k as usize];
-                let after = q + s * k;
-                if k > 0 {
-                    constant += s as f64 * u * Self::reached_change(row.carried_ticks, at);
-                    if at[0] > 0.0 {
-                        common += at[0] * self.pair_error(after.min(after - s))?;
+            // The fold of this order's fills at the row, shared by every
+            // price row of the target's side.
+            let key = (index, order.slot, order.lots, q);
+            let known = self.folds.borrow().get(&key).cloned();
+            let fold = match known {
+                Some(fold) => fold,
+                None => {
+                    reserve_solver_items::<(i64, f64)>(work, order.lots as usize + 1)?;
+                    let mut masses = Vec::with_capacity(order.lots as usize + 1);
+                    for k in 0..=order.lots {
+                        let mass = if k < order.lots { tails[k as usize][0] - tails[k as usize + 1][0] } else { tails[k as usize][0] }.max(0.0);
+                        if mass > 0.0 {
+                            masses.push((s * k, mass));
+                        }
                     }
+                    let fold = std::rc::Rc::new(Fold {
+                        total: masses.iter().map(|&(_, mass)| mass).sum(), masses,
+                        rows: Default::default(), errors: Default::default(), capital: Default::default(),
+                    });
+                    self.folds.borrow_mut().insert(key, std::rc::Rc::clone(&fold));
+                    fold
                 }
-                let mass = if k < order.lots { at[0] - tails[k as usize + 1][0] } else { at[0] }.max(0.0);
-                if mass == 0.0 { continue; }
-                constant += mass * (self.row_value(index, after)? + k as f64 * edge);
-                let own = self.remainder(index, row, target, after, None, work)?;
-                for (offset, lots) in (lowest..=highest).enumerate() {
-                    let [value, error] = own[lots as usize];
-                    out[offset] += mass * value;
-                    upper[offset] += mass * value;
-                    own_error[offset] += mass * error;
+            };
+            for k in 1..=order.lots {
+                let at = tails[k as usize];
+                constant += s as f64 * u * Self::reached_change(row.carried_ticks, at);
+                if at[0] > 0.0 {
+                    let after = q + s * k;
+                    common += at[0] * self.pair_error(after.min(after - s))?;
                 }
             }
+            for &(shift, mass) in &fold.masses {
+                constant += mass * (self.row_value(index, q + shift)? + (shift * s) as f64 * edge);
+            }
+            let mut own = vec![0.0; out.len()];
+            let mut own_error = vec![0.0; out.len()];
+            self.folded_remainder(&fold, &own_law, index, target, lowest, &mut own, &mut own_error, work)?;
             for (offset, [low, high, joint_error]) in joint.into_iter().enumerate() {
-                out[offset] += constant + low;
-                upper[offset] += constant + high;
+                out[offset] += constant + own[offset] + low;
+                upper[offset] += constant + own[offset] + high;
                 reads[offset] += common + own_error[offset] + joint_error;
                 delta[offset] += own_error[offset] + joint_error;
             }
@@ -4209,6 +4379,7 @@ fn score_live_candidates(
         curvatures: Default::default(),
         remainders: Default::default(),
         joints: Default::default(),
+        folds: Default::default(),
         steps,
     };
     // A new generation joins the back of its level: the others' displayed
