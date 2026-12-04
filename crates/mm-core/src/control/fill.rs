@@ -29,47 +29,6 @@ impl FillMoments {
     }
 }
 
-/// The fill moments of own orders over the nodes of one review, from the
-/// shared tails of each node's price row (final design §8): with
-/// F = min(Q, K) and T_k = P(K ≥ k),
-///   P(F > 0) = T_1,  EF = Σ_k T_k,  EF² = Σ_k (2k − 1) T_k,
-/// each node weighted by the mass with which its order generation is live.
-///
-/// One node is one aggregate trade: it has one aggressor and one price, so
-/// it reaches the orders of one side only. The bid and ask fills of a node
-/// are never both positive, E[F_b F_a] = 0 at every node, and the moments of
-/// the two sides add: EY² = EF_b² + EF_a² − 2E[F_b F_a] with a zero cross
-/// term. Generations of the same side (the old and the amended generation
-/// of one order) are disjoint events of a node: their masses add.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct TailMoments {
-    fill: f64,
-    lots: f64,
-    squared: f64,
-}
-
-impl TailMoments {
-    /// One node of mass `weight`: `tails` gives T_k for k = 1, 2, … up to
-    /// the generation's quantity.
-    pub(super) fn add(&mut self, weight: f64, tails: impl Iterator<Item = f64>) {
-        for (index, tail) in tails.enumerate() {
-            if index == 0 {
-                self.fill += weight * tail;
-            }
-            self.lots += weight * tail;
-            self.squared += weight * (2 * index + 1) as f64 * tail;
-        }
-    }
-
-    pub(super) fn finish(self) -> FillMoments {
-        FillMoments {
-            probability: Interval::point(self.fill.clamp(0.0, 1.0)),
-            lots: Interval::point(self.lots),
-            lots_squared: Interval::point(self.squared),
-        }
-    }
-}
-
 /// The command under which an own order generation goes through a review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Life {

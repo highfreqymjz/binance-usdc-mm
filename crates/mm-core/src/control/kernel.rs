@@ -517,7 +517,7 @@ impl InventoryReview {
     ) -> Result<CommandNodes> {
         reserve_solver_items::<(RowSource, f64, f64)>(work, rows.len())?;
         let frames: Vec<_> = rows.iter().map(|row| (row.source, row.support_lower_seconds, row.support_upper_seconds)).collect();
-        self.command_nodes_of(clock, &frames, work)
+        self.command_nodes_of(clock, &frames, 0.0, work)
     }
 
     /// Upper bound on E[(receipt - review).max(0); rejected]. At time t,
@@ -568,10 +568,26 @@ impl InventoryReview {
         Ok(bound)
     }
 
-    /// `frames`: (source, start, end) of each row's time bucket. A command
+    /// `command_nodes` of a command sent `age` seconds before this review's
+    /// cut and still unanswered at it (#407 K7: an order in flight at the
+    /// cut): each node conditioned on no answer by `age`, against the row's
+    /// own time law shifted by the age.
+    pub(super) fn command_nodes_at_age(
+        &mut self, clock: &super::fill::CommandClock<'_>, rows: &[LivePointRow], age: f64, work: &mut dyn SolverWork,
+    ) -> Result<CommandNodes> {
+        if !(age.is_finite() && age >= 0.0) {
+            return Err("command age is not a time".into());
+        }
+        reserve_solver_items::<(RowSource, f64, f64)>(work, rows.len())?;
+        let frames: Vec<_> = rows.iter().map(|row| (row.source, row.support_lower_seconds, row.support_upper_seconds)).collect();
+        self.command_nodes_of(clock, &frames, age, work)
+    }
+
+    /// `frames`: (source, start, end) of each row's time bucket, `age` the
+    /// time the command was sent before the cut. A command
     /// law F steps at its retained answer times s_i; over a row whose event
     /// time τ lies in [a, b) with first-arrival mass m(a, x) on [a, x),
-    ///   E[F(τ) | row] = Σ_i ΔF_i P(τ ≥ s_i | row),
+    ///   E[F(age + τ) | row] = Σ_i ΔF_i P(τ ≥ s_i − age | row),
     ///   P(τ ≥ s | row) = 1 for s ≤ a, 0 for s ≥ b, 1 − m(a, s)/m(a, b) between:
     /// the point integrals of the row's own hazard at the law's steps, so
     /// the command competes with the public event inside the bucket by the
@@ -582,10 +598,12 @@ impl InventoryReview {
     /// per step inside a bucket, and per row and command life one pass over
     /// the answer law (`CommandClock::points`).
     fn command_nodes_of(
-        &mut self, clock: &super::fill::CommandClock<'_>, frames: &[(RowSource, f64, f64)], work: &mut dyn SolverWork,
+        &mut self, clock: &super::fill::CommandClock<'_>, frames: &[(RowSource, f64, f64)], age: f64, work: &mut dyn SolverWork,
     ) -> Result<CommandNodes> {
         use super::fill::Life;
         let steps = clock.step_seconds();
+        // The row time at which each step is reached: s_i − age.
+        let points: Vec<f64> = steps.iter().map(|&step| step - age).collect();
         work.charge(frames.len().saturating_mul(steps.len().saturating_add(4)))?;
         // The four lives below: per row, at most four passes over an answer
         // law (`CommandClock::node`), each walking the steps once.
@@ -605,7 +623,7 @@ impl InventoryReview {
             if source == RowSource::Deadline || buckets.iter().any(|bucket| bucket.0 == start && bucket.1 == end) {
                 continue;
             }
-            let inside: Vec<f64> = steps.iter().copied().filter(|&step| step > start && step < end).collect();
+            let inside: Vec<f64> = points.iter().copied().filter(|&point| point > start && point < end).collect();
             reserve_solver_items::<f64>(work, inside.len().saturating_mul(self.kernel.channels + 2))?;
             let mut cumulative: Vec<(f64, PointIntegrals)> = Vec::with_capacity(inside.len());
             let mut running: Option<PointIntegrals> = None;
@@ -622,7 +640,7 @@ impl InventoryReview {
                 .ok_or("Unknown: live review has no point hazards")?;
             buckets.push((start, end, cumulative, whole));
         }
-        // P(τ ≥ step | row) per row, aligned with `steps`.
+        // P(τ ≥ s_i − age | row) per row, aligned with `steps`.
         reserve_solver_items::<f64>(work, frames.len().saturating_mul(steps.len()))?;
         let mut reached: Vec<Vec<f64>> = Vec::with_capacity(frames.len());
         for &(source, start, end) in frames {
@@ -632,7 +650,7 @@ impl InventoryReview {
                 _ => 0.0,
             };
             let mut row = Vec::with_capacity(steps.len());
-            for &step in &steps {
+            for &step in &points {
                 row.push(if step <= start {
                     1.0
                 } else if step >= end || source == RowSource::Deadline || !(whole > 0.0) {
@@ -652,7 +670,7 @@ impl InventoryReview {
         let nodes = |life: Life| -> Result<Vec<super::fill::Standing>> {
             reached.iter().map(|row| {
                 let cursor = std::cell::Cell::new(0usize);
-                clock.standing_over(life, 0.0, &|step| {
+                clock.standing_over(life, age, &|step| {
                     let mut at = cursor.get();
                     if at >= steps.len() || steps[at] > step {
                         at = 0;
