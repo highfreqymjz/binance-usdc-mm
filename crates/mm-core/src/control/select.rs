@@ -3377,8 +3377,10 @@ impl RowForecast {
 /// counted once: every legal quantity of it valued (`prices_valued`),
 /// excluded by a proven upper bound (`prices_bounded`: out of every live
 /// row's reach), without a legal quantity at the cut
-/// (`prices_without_quantity`), without a point law (`prices_unknown`) or
-/// left unvalued when the decision budget ended (`prices_uncovered`).
+/// (`prices_without_quantity`), without a point law (`prices_unknown`: no
+/// law values it, or the support of a joint law without a point bounds its
+/// least advantage at or below zero) or left unvalued when the decision
+/// budget ended (`prices_uncovered`).
 /// Unvalued rows are not rows without an advantage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4561,12 +4563,19 @@ fn score_live_candidates(
         // the support.
         let least_quota = amend_quota.as_ref().ok()
             .map(|costs| costs.iter().map(|cost| cost[0][0]).fold(f64::INFINITY, f64::min));
-        let bound = scan.value_inventories(&ScanAction {
+        // [bound, floor]: the greatest and the least advantage of the old
+        // generation in flight alone, at the inventory of the support where
+        // each is smallest. An amendment to a price out of reach is worth at
+        // most that plan under every joint law, so its greatest advantage is
+        // at most `bound` and its least advantage at most `floor`.
+        let alone = scan.value_inventories(&ScanAction {
             target: SideLaw::One(old), lots: old.lots..=old.lots, other, requests: 1.0, transient: false, embedded: false,
         }, starting_inventories, work).and_then(|valued| Baseline::of(&valued)).ok()
-            .map(|values| values.iter().zip(&keep)
-                .map(|(value, keep)| value.value[1] - keep.value[0]).fold(f64::INFINITY, f64::min))
-            .zip(least_quota).map(|(bound, quota)| bound - quota);
+            .map(|values| [1, 0].map(|end| values.iter().zip(&keep)
+                .map(|(value, keep)| value.value[end] - keep.value[1 - end]).fold(f64::INFINITY, f64::min)))
+            .zip(least_quota).map(|(ends, quota)| ends.map(|end| end - quota));
+        let (bound, floor) = (alone.map(|ends| ends[0]), alone.map(|ends| ends[1]));
+        let mut unsigned = 0_u32;
         let variable_slot = slot();
         let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
         let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
@@ -4591,6 +4600,15 @@ fn score_live_candidates(
             }
             if !reaches(order.side, price) && bound.is_some_and(|bound| bound <= 0.0) {
                 search.coverage.prices_bounded += 1;
+                continue;
+            }
+            // Not proven without an advantage, but none of its quantities
+            // can be signed: the least advantage of each, over the joint
+            // laws the two sides leave open, is at most `floor`. The row is
+            // left unvalued for want of a point law, and says so.
+            if !reaches(order.side, price) && floor.is_some_and(|floor| floor <= 0.0) {
+                search.coverage.prices_unknown += 1;
+                unsigned += 1;
                 continue;
             }
             let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
@@ -4622,6 +4640,11 @@ fn score_live_candidates(
                 order_id, price, price_atoms, filled: order.filled_lots,
                 unchanged: (price == order.price_ticks).then_some(total),
             }, None, &amend_quota, &|| format!("amend-{order_id}-{price}"), decision, work)?;
+        }
+        if unsigned > 0 {
+            decision.omissions.push((format!("amend-{}", order.order_id), format!(
+                "{unsigned} prices out of every row's reach are worth at most the old generation in flight alone, whose least advantage over the two sides' joint laws is not positive ({:.3e}; greatest {:.3e}): no quantity of them can be signed",
+                floor.unwrap_or(f64::NAN), bound.unwrap_or(f64::NAN))));
         }
     }
     // Two-sided plans: both sides empty, nothing in flight, and room for
