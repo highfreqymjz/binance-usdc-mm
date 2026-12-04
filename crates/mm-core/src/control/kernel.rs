@@ -5687,9 +5687,14 @@ pub(crate) struct ReferenceCycle {
     /// `rows` take such a Cancel as answered at the flight's settled time
     /// (`CycleRow`); its order has no end read.
     pub unanswered: f64,
-    /// The Cancel answer law's published discretization: what each row's
-    /// `FlightSlack` is per unit of.
-    pub cancel_discretization: f64,
+    /// The two parts of the Cancel answer law's distance from the full
+    /// samples' law (`ConfirmationLatencyLaw::thinning`, `resolution`): the
+    /// thinning of the published table, a numerical error, and the
+    /// resolution of the evidence behind it, a statistical prediction error
+    /// of the identified command law (final design §4, §11). Each row's
+    /// `FlightSlack` and `flight_fills` are per unit of either.
+    pub cancel_thinning: f64,
+    pub cancel_resolution: f64,
     /// The cycle truncated at each calendar node of its queue service law
     /// (`QueueServiceLaw::calendar_seconds`), in node order. Solved only
     /// for a point rejection share, with acceptance and service multiplied
@@ -5706,14 +5711,19 @@ pub(crate) struct ReferenceCycle {
 /// the order's inventory and margin are held s_P longer). `seconds` bounds
 /// E[s_P; accepted] from below and above: the accepted answer law's steps
 /// taken at the start and at the end of their buckets (the mass between
-/// two retained points lies between their times), each end widened by the
-/// law's published discretization times the last step's time (a retained
-/// point is the thinned law's own value, but that law lies within the
-/// sketches' gaps and the unrolled remainder of the full one,
-/// `ConfirmationLatencyLaw::discretization`), `last` its last step; `never` is the accepted share with no answer in the law.
+/// two retained points lies between their times: that bracket holds what
+/// the law's thinning leaves open). `widened` is what the resolution of
+/// the evidence behind the law adds to either end, the law's `resolution`
+/// times the last step's time (a retained point is the thinned law's own
+/// value, but that law lies within the sketches' gaps and the unrolled
+/// remainder of the full one, `ConfirmationLatencyLaw::resolution`): a
+/// statistical prediction error of the identified command law, published
+/// apart from the numerical bracket (final design §4, §11). `last` is the
+/// law's last step; `never` the accepted share with no answer in the law.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PostDelay {
     pub seconds: (f64, f64),
+    pub widened: f64,
     pub last: f64,
     pub never: f64,
 }
@@ -6472,14 +6482,15 @@ impl InventoryReview {
         // the step before, or at the step). What stays at a retained point
         // is the resolution of the evidence r (`ConfirmationLatencyLaw`):
         // E[s_P; accepted] = ∫ (accepted − F(t)) dt up to the last step
-        // moves by at most r times that step's time, and both ends are
-        // widened by it.
+        // moves by at most r times that step's time, published beside the
+        // two ends (`PostDelay::widened`).
         let widened = clock.resolution()?[0] * post_last;
         let post = PostDelay {
-            seconds: (if fixed { (early - widened).max(0.0) } else { 0.0 }, late + widened), last: post_last, never,
+            seconds: (if fixed { early } else { 0.0 }, late), widened, last: post_last, never,
         };
         let mut cycle = ReferenceCycle {
-            side, rows, post, unanswered: flight.alive, cancel_discretization: clock.discretization()?[1],
+            side, rows, post, unanswered: flight.alive, cancel_thinning: clock.thinning()?[1],
+            cancel_resolution: clock.resolution()?[1],
             rejection: RejectionLaw {
                 share: support.share, clock: rejection_clock,
                 tail: ((total - below_receipts).max(0.0), last_receipt, tail_mean), fixed, margin: margins.iter().sum(),
@@ -8257,8 +8268,8 @@ mod cycle_row_tests {
                 share: super::Interval::new(0.1, 0.45).unwrap(),
                 clock: vec![(0.0, 0.1, 0.3), (0.1, 0.4, 0.3), (0.4, 1.5, 0.4)], tail: (0.0, 1.5, None), fixed: false, margin: 1.0,
             },
-            window_seconds: 1.0, post: PostDelay { seconds: (0.0, 0.0), last: 0.0, never: 0.0 }, unanswered: 0.0,
-            cancel_discretization: 0.0, truncated: Vec::new(),
+            window_seconds: 1.0, post: PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 }, unanswered: 0.0,
+            cancel_thinning: 0.0, cancel_resolution: 0.0, truncated: Vec::new(),
         };
         let accepted = [(0.0, 2.0), (0.0, -1.0), (0.0, 0.5)];
         let rejected = (0.0, 0.25);
