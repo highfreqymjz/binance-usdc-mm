@@ -2132,6 +2132,8 @@ fn quote_value(
             terminal: vec![0.0; width], terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
             terminal_holding: vec![0.0; width], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, error: Default::default(),
+            // Nothing has ended at zero elapsed time: exact.
+            ended_error: vec![0.0; width], running_error: 0.0,
             // The flight's per-order bounds hold at every node alike.
             terminal_order_money: first.terminal_order_money, terminal_order_seconds: first.terminal_order_seconds,
             terminal_order_capital_seconds: first.terminal_order_capital_seconds,

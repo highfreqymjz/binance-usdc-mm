@@ -1748,7 +1748,7 @@ impl InventoryPolicy {
         let CalendarBase { terminal, holding, step_seconds, window } = self.calendar_base(horizon, horizon, laws, constraints, windows, work)?;
         let width = windows.resolution / (2.0 * (settlements.len() + 1) as f64);
         let lots: Vec<i64> = self.states.iter().map(|state| state.lots).collect();
-        let mut run = |name: &str, funding: Vec<(f64, f64)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
+        let run = |name: &str, funding: Vec<(f64, f64)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
             let origin = start.as_ref().map_or(0.0, |start| start.time);
             let inputs = CalendarInputs {
                 lots: lots.clone(), actions: self.calendar_actions(allocations)?, holding: &holding, terminal: &terminal, funding,
