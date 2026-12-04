@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 39;
+pub const MODEL_SCHEMA_VERSION: u32 = 40;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -379,6 +379,83 @@ pub fn model_time(time_origin_ns: u64, at_ns: u64) -> Result<f64> {
 }
 
 #[cfg(test)]
+mod answer_mass_tests {
+    use super::AnswerMass;
+
+    /// (mass-normalized) mean and variance of a discrete law, as a mass on
+    /// [0, its last time].
+    fn mass_of(law: &[(f64, f64)]) -> AnswerMass {
+        let total: f64 = law.iter().map(|atom| atom.1).sum();
+        let mean = law.iter().map(|atom| atom.0 * atom.1).sum::<f64>() / total;
+        let variance = law.iter().map(|atom| (atom.0 - mean).powi(2) * atom.1).sum::<f64>() / total;
+        AnswerMass { seconds: law.iter().map(|atom| atom.0).fold(0.0, f64::max), mean_seconds: mean, variance, mass: total }
+    }
+
+    fn laws() -> Vec<Vec<(f64, f64)>> {
+        vec![
+            vec![(0.010, 0.5), (0.030, 0.5)],
+            vec![(0.004, 0.7), (0.011, 0.2), (0.090, 0.1)],
+            (1..=40).map(|i| (0.003 + 0.002 * f64::from(i), 1.0 / f64::from(i))).collect(),
+            vec![(0.020, 1.0)],
+        ]
+    }
+
+    /// E[(T − k)⁺] − (c − k)⁺ of every law is within the hinge gap of its
+    /// mean and variance, at every kink; and the two-point law at c ± s
+    /// with the kink at c reaches it.
+    #[test]
+    fn hinge_gap_bounds_every_law_of_its_moments() {
+        for law in laws() {
+            let mass = mass_of(&law);
+            for step in 0..=120 {
+                let kink = 0.001 * f64::from(step);
+                let expected = law.iter().map(|atom| (atom.0 - kink).max(0.0) * atom.1).sum::<f64>() / mass.mass;
+                let gap = expected - (mass.mean_seconds - kink).max(0.0);
+                assert!(gap >= -1e-15 && gap <= mass.hinge_gap(kink) + 1e-15, "kink {kink}: {gap} past {}", mass.hinge_gap(kink));
+            }
+        }
+        let even = mass_of(&[(0.010, 0.5), (0.030, 0.5)]);
+        assert!((even.hinge_gap(0.020) - 0.005).abs() < 1e-15);
+        // Linear over the support: a kink at or past the last time.
+        assert_eq!(even.hinge_gap(0.030), 0.0);
+        assert_eq!(even.hinge_gap(0.0), 0.0);
+    }
+
+    /// A function linear between kinks, read at the mean: within the sum of
+    /// its slope changes times the hinge gaps. One with a second derivative
+    /// between kinks (t·K(t) for a piecewise linear K): within the pieces'
+    /// curvature gaps, or ½·sup|g″|·s², plus its slope changes'.
+    #[test]
+    fn reads_at_the_mean_are_within_the_gaps() {
+        let knots = [0.0, 0.008, 0.020, 0.050];
+        let values = [0.0, 0.30, 0.42, 0.45];
+        let slope = |j: usize| if j + 1 < knots.len() { (values[j + 1] - values[j]) / (knots[j + 1] - knots[j]) } else { 0.0 };
+        let k = |t: f64| {
+            let j = knots.iter().rposition(|&knot| knot <= t).unwrap_or(0);
+            values[j] + slope(j) * (t - knots[j])
+        };
+        for law in laws() {
+            let mass = mass_of(&law);
+            let over = |g: &dyn Fn(f64) -> f64| law.iter().map(|atom| g(atom.0) * atom.1).sum::<f64>() / mass.mass;
+            let kinks: f64 = (1..knots.len()).map(|j| (slope(j) - slope(j - 1)).abs() * mass.hinge_gap(knots[j])).sum();
+            let off = (over(&k) - k(mass.mean_seconds)).abs();
+            assert!(off <= kinks + 1e-15, "{off} past {kinks}");
+            let timed = |t: f64| t * k(t);
+            let curved: f64 = (0..knots.len() - 1).map(|j| 2.0 * slope(j).abs() * mass.curvature_gap(knots[j], knots[j + 1])).sum();
+            let steepest = (0..knots.len() - 1).map(|j| 2.0 * slope(j).abs()).fold(0.0, f64::max);
+            let jumps: f64 = (1..knots.len()).map(|j| knots[j] * (slope(j) - slope(j - 1)).abs() * mass.hinge_gap(knots[j])).sum();
+            let off = (over(&timed) - timed(mass.mean_seconds)).abs();
+            assert!(off <= curved.min(0.5 * steepest * mass.variance) + jumps + 1e-15, "{off}");
+        }
+        // The curvature gap of the whole support is at least the true
+        // ½·s² of a quadratic there, and never negative.
+        let mass = mass_of(&laws()[2]);
+        assert!(mass.curvature_gap(0.0, mass.seconds) >= 0.5 * mass.variance - 1e-15);
+        assert_eq!(mass.curvature_gap(0.2, 0.3), 0.0);
+    }
+}
+
+#[cfg(test)]
 mod memory_tests {
     use super::*;
     use crate::joint::hawkes::{Channel, MarkBin, MarkLaw};
@@ -650,7 +727,9 @@ pub struct ExecutionLaw {
     pub evidence: ExecutionEvidence,
 }
 
-/// One retained point of a command's answer-time law.
+/// One retained point of a command's answer-time law: the law at
+/// `seconds`, and the first two moments of the mass the point adds over
+/// the point before it (`ConfirmationLatencyLaw`, the two kinds of read).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyPoint {
@@ -660,6 +739,76 @@ pub struct ConfirmationLatencyPoint {
     /// command of the operation has been answered with this outcome within
     /// it (#407 K2 point command law).
     pub point: f64,
+    /// c: the mean answer time, seconds from the cut, of the mass this
+    /// point adds (`point` less the point before it), computed by the
+    /// Learner from every atom of the full samples' law in it. Every such
+    /// atom lies in [0, `seconds`], so 0 ≤ c ≤ `seconds`. `seconds` itself
+    /// for a point that adds no mass.
+    pub mean_seconds: f64,
+    /// s²: the variance, seconds², of the answer time within that mass, at
+    /// most c·(`seconds` − c) (a law on [0, `seconds`] of mean c). A law
+    /// convolved from published laws (the resend law) carries the sums of
+    /// its factors' means and variances, exactly (independent sums), and
+    /// the merged groups' by the law of total variance.
+    pub variance: f64,
+}
+
+impl ConfirmationLatencyPoint {
+    /// A point whose added mass is one atom at its own time.
+    pub fn at(seconds: f64, point: f64) -> Self {
+        Self { seconds, point, mean_seconds: seconds, variance: 0.0 }
+    }
+}
+
+/// The mass one retained point of an answer law adds, as an expectation
+/// read takes it (`ConfirmationLatencyLaw::masses`): `mass` of answers by
+/// `seconds`, of mean time `mean_seconds` and variance `variance`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnswerMass {
+    pub seconds: f64,
+    pub mean_seconds: f64,
+    pub variance: f64,
+    pub mass: f64,
+}
+
+impl AnswerMass {
+    /// The most E[(T − k)⁺] exceeds (c − k)⁺ for an answer time T of this
+    /// mass's mean c and variance s² on [0, `seconds`]: zero for a kink at
+    /// or past `seconds` or at or before zero (the function is linear on
+    /// the support), otherwise ½(√(s² + (c − k)²) − |c − k|), the largest
+    /// Jensen gap of a hinge over every law of that mean and variance. An
+    /// expectation of a function with a slope change Δ at k read at c is off
+    /// by at most |Δ| times it, per unit of mass.
+    pub fn hinge_gap(&self, kink: f64) -> f64 {
+        if !(kink > 0.0 && kink < self.seconds) || !(self.variance > 0.0) {
+            return 0.0;
+        }
+        let apart = (self.mean_seconds - kink).abs();
+        // √(s² + a²) − a = s²/(√(s² + a²) + a), without cancellation.
+        0.5 * self.variance / ((self.variance + apart * apart).sqrt() + apart)
+    }
+
+    /// ∫_a^b of `hinge_gap`'s bound over the kinks k in [a, b] ∩ (0,
+    /// `seconds`): what a function of second derivative within ±1 on [a, b]
+    /// adds to the gap of its expectation read at c, per unit of mass, kink
+    /// by kink at each one's own worst law. One law's gaps integrate to s²/2
+    /// over all kinks, so a reader takes the smaller of this sum over its
+    /// pieces and ½·sup|g″|·s².
+    pub fn curvature_gap(&self, from: f64, to: f64) -> f64 {
+        let (from, to) = (from.max(0.0), to.min(self.seconds));
+        if !(to > from) || !(self.variance > 0.0) {
+            return 0.0;
+        }
+        // ∫ ½(√(s² + x²) − |x|) dx, x = k − c: the antiderivative
+        // ¼(x√(s² + x²) + s² asinh(x/s) − x|x|), odd in x.
+        let deviation = self.variance.sqrt();
+        let primitive = |x: f64| {
+            let root = (self.variance + x * x).sqrt();
+            // x(√(s² + x²) − |x|) = x s²/(√(s² + x²) + |x|).
+            0.25 * (x * self.variance / (root + x.abs()) + self.variance * (x / deviation).asinh())
+        };
+        (primitive(to - self.mean_seconds) - primitive(from - self.mean_seconds)).max(0.0)
+    }
 }
 
 /// Where the answer law of one command operation comes from (final design
@@ -751,13 +900,31 @@ pub enum ShareSource {
 /// observed, so the law is the law of "proven effective by that time".
 ///
 /// The Learner publishes each law thinned to the resolution of its m + n
-/// samples (about √(m + n) points). Per law, sup |published − the law of
-/// the full samples| is published in its two parts, which are of different
-/// kinds (final design §4, §11):
+/// samples (about √(m + n) points), and with each retained point the mean
+/// and the variance of the answer time within the mass the point adds
+/// (`ConfirmationLatencyPoint::mean_seconds`, `variance`), computed from
+/// every atom of the full samples' law. A published law is read in one of
+/// two ways, each with its own numerical error:
+/// - A value of the law at a time (the share answered by a time, a
+///   command's conditional clock at its age, a tail): the step law
+///   (`seconds`, `point`), within `thinning` of the full samples' law.
+/// - An expectation E[g(T)] of a function of the answer time T (a flight's
+///   fills, marks and seconds over its answers): each point's mass
+///   (`masses`) read at its mean c. The means are the full law's, so a
+///   linear g is read exactly; a g with a second derivative within ±G is
+///   off by at most ½·G·s² per unit of mass, and a slope change Δ at a time
+///   k inside a mass's support by at most |Δ|·½(√(s² + (c − k)²) − |c − k|)
+///   (`AnswerMass::curvature_gap`, `hinge_gap`). The reader, who knows g,
+///   forms the bound; `thinning` takes no part in it.
+///
+/// Per law, sup |published − the law of the full samples| of the first
+/// read is published in its two parts, which are of different kinds (final
+/// design §4, §11):
 /// - `thinning`: what the thinning skipped, a numerical error of the
-///   published table. For a law thinned once (the resolution clock R, its
-///   direct part and every law scaled from them) it is zero at the law's
-///   own retained points: there the published value is the thinned law's.
+///   published step law: the largest rise skipped between two retained
+///   points. For a law thinned once (the resolution clock R, its direct
+///   part and every law scaled from them) it is zero at the law's own
+///   retained points: there the published value is the thinned law's.
 ///   The resend law is convolved from thinned laws, so its thinning (every
 ///   round's, at its weight) holds at every time.
 /// - `resolution`: the sample sketches' gaps (the local delays, the
@@ -856,6 +1023,26 @@ impl ConfirmationLatencyLaw {
         }
         let before = points.partition_point(|point| point.seconds <= seconds);
         Some(before.checked_sub(1).map_or(0.0, |index| points[index].point))
+    }
+
+    /// The masses the retained points of a published law add, in time
+    /// order, for an expectation read (the type's description): zero-mass
+    /// points are left out.
+    pub fn masses(points: &[ConfirmationLatencyPoint]) -> Vec<AnswerMass> {
+        let mut held = 0.0_f64;
+        points.iter().filter_map(|point| {
+            let mass = point.point - held;
+            held = held.max(point.point);
+            (mass > 0.0).then_some(AnswerMass {
+                seconds: point.seconds, mean_seconds: point.mean_seconds, variance: point.variance, mass,
+            })
+        }).collect()
+    }
+
+    /// `masses` of the resend law of a Cancel (`cancel_gone`). None before
+    /// the first answered Cancel.
+    pub fn cancel_gone_masses(&self) -> Option<Vec<AnswerMass>> {
+        self.cancel_gone.as_deref().map(Self::masses)
     }
 
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
@@ -1007,6 +1194,16 @@ impl ConfirmationLatencyLaw {
             for point in points {
                 if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
                     return Err("confirmation latency point outside its support".into());
+                }
+                // The added mass lies in [0, seconds]: its mean does, and
+                // its variance is at most c(seconds − c), within the
+                // rounding of the sums it was formed from.
+                let slack = 64.0 * f64::EPSILON * point.seconds.max(f64::MIN_POSITIVE);
+                if !(point.mean_seconds >= -slack && point.mean_seconds <= point.seconds + slack)
+                    || !(point.variance >= 0.0
+                        && point.variance <= point.mean_seconds.max(0.0) * (point.seconds - point.mean_seconds).max(0.0) + slack * point.seconds)
+                {
+                    return Err("confirmation latency point's mean or variance outside its mass's support".into());
                 }
             }
             if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds || pair[0].point > pair[1].point) {

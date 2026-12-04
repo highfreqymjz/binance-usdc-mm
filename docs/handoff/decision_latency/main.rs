@@ -663,13 +663,25 @@ fn run() -> Result<()> {
         let mut points = Vec::new();
         let mut level = step;
         while level < 1.0 - 1e-12 {
-            points.push(P { seconds: 0.003 - 0.012 * (1.0 - level).ln(), point: level });
+            // The round trip is 3 ms plus an exponential of mean 12 ms: the
+            // mean and the variance of the mass between two levels are the
+            // exponential's between their quantiles a < b,
+            // E[x^n; a < x ≤ b] from Γ(n + 1, ·) in closed form.
+            let (mean, scale) = (0.012_f64, 0.003_f64);
+            let (a, b) = (-mean * (1.0 - (level - step).max(0.0)).ln(), -mean * (1.0 - level).ln());
+            let (sa, sb) = ((-a / mean).exp(), (-b / mean).exp());
+            let first = ((a + mean) * sa - (b + mean) * sb) / (sa - sb);
+            let second = ((a * a + 2.0 * mean * a + 2.0 * mean * mean) * sa - (b * b + 2.0 * mean * b + 2.0 * mean * mean) * sb) / (sa - sb);
+            points.push(P { seconds: scale + b, point: level, mean_seconds: scale + first, variance: (second - first * first).max(0.0) });
             level += step;
         }
-        points.push(P { seconds: 0.3, point: 1.0 });
+        // Past the last level: the exponential's tail, all of it by the
+        // timeout (its mass past 300 ms is below 1e-10 of the whole).
+        let from = points.last().map_or(0.003, |point: &P| point.seconds);
+        points.push(P { seconds: 0.3, point: 1.0, mean_seconds: from + 0.012, variance: 0.012 * 0.012 });
         points
     };
-    let scaled = |share: f64| -> Vec<P> { clock.iter().map(|p| P { seconds: p.seconds, point: share * p.point }).collect() };
+    let scaled = |share: f64| -> Vec<P> { clock.iter().map(|p| P { point: share * p.point, ..p.clone() }).collect() };
     let shares = [(0.02, None), (0.0, None), (0.02, Some(0.0))];
     let basis = |operation: usize| CommandLawBasis {
         source: CommandLawSource::CalibratedChannelResponseClock,

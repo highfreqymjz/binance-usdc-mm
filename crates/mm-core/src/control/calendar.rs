@@ -2606,7 +2606,8 @@ mod tests {
             rows: vec![CycleRow {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
                 holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0,
-                flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()], unanswered: 0.0,
+                flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()],
+                thinned: FlightSlack::default(), thinned_fills: vec![0.0; ended.len()], unanswered: 0.0,
             }],
             rejection: RejectionLaw {
                 share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),

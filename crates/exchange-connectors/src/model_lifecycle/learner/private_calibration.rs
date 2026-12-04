@@ -587,13 +587,40 @@ struct AnswerClock {
     step: f64,
 }
 
-/// The atoms (seconds, mass) of a published step law.
-fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<(f64, f64)> {
+/// A piece of an answer law's mass: `mass` of answers by `seconds`, of
+/// mean time `mean` and variance `variance` (a sample is one at its own
+/// time, with no variance).
+#[derive(Debug, Clone, Copy)]
+struct Atom {
+    seconds: f64,
+    mean: f64,
+    variance: f64,
+    mass: f64,
+}
+
+impl Atom {
+    fn sample(seconds: f64, mass: f64) -> Self {
+        Self { seconds, mean: seconds, variance: 0.0, mass }
+    }
+
+    /// The sum of two independent answer times, one of each piece: by the
+    /// sum of their ends, the means and the variances added.
+    fn plus(&self, other: &Self) -> Self {
+        Self {
+            seconds: self.seconds + other.seconds, mean: self.mean + other.mean,
+            variance: self.variance + other.variance, mass: self.mass * other.mass,
+        }
+    }
+}
+
+/// The pieces of a published step law: each retained point's added mass
+/// with its published mean and variance.
+fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
     let mut held = 0.0;
     points.iter().map(|point| {
         let mass = (point.point - held).max(0.0);
         held = point.point;
-        (point.seconds, mass)
+        Atom { seconds: point.seconds, mean: point.mean_seconds, variance: point.variance, mass }
     }).collect()
 }
 
@@ -605,6 +632,13 @@ fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<(f64, f64)> {
 /// `applied`, refused with `refused`; a resend's cut is the refusal. So
 /// gone = Σ_k applied·refused^k·R^{*(k+1)}, unrolled while refused^(k+1) exceeds
 /// one grid step `step`; each convolution is thinned on the same grid.
+/// A round's pieces are the pairs of the round before's and the clock's:
+/// the sum of two independent answer times, so each pair's mean and
+/// variance are the sums of its two pieces' (`Atom::plus`), and every
+/// thinning merges pieces by the law of total variance (`thin`). The
+/// published means and variances of the resend law are therefore those of
+/// the full samples' resend law within each retained point's mass, exactly,
+/// whatever the thinning skipped.
 /// Before each round its convolution buffer is charged to the solver's
 /// memory (`resource_pressure::check_solver_memory`); a round the host
 /// cannot take is not unrolled, nor one after the published error has
@@ -623,11 +657,11 @@ fn resend_law(
     }
     let clock = atoms_of(resolved);
     let mut current = clock.clone();
-    let mut gone: Vec<(f64, f64)> = Vec::new();
+    let mut gone: Vec<Atom> = Vec::new();
     let (mut weight, mut thinned, mut unresolved, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     loop {
         rounds += 1.0;
-        gone.extend(current.iter().map(|(seconds, mass)| (*seconds, applied * weight * mass)));
+        gone.extend(current.iter().map(|atom| Atom { mass: applied * weight * atom.mass, ..*atom }));
         thinned += applied * weight * rounds * error.0;
         unresolved += applied * weight * rounds * error.1;
         weight *= refused;
@@ -639,14 +673,14 @@ fn resend_law(
         }
         let atoms = current.len().saturating_mul(clock.len());
         if crate::model_lifecycle::resource_pressure::check_solver_memory(
-            atoms.saturating_add(current.len()).saturating_mul(std::mem::size_of::<(f64, f64)>()),
+            atoms.saturating_add(current.len()).saturating_mul(std::mem::size_of::<Atom>()),
         ).is_err() {
             break;
         }
-        let mut next: Vec<(f64, f64)> = Vec::with_capacity(atoms);
-        for (first, first_mass) in &current {
-            for (second, second_mass) in &clock {
-                next.push((first + second, first_mass * second_mass));
+        let mut next: Vec<Atom> = Vec::with_capacity(atoms);
+        for first in &current {
+            for second in &clock {
+                next.push(first.plus(second));
             }
         }
         let (points, thinning) = thin(next, step);
@@ -657,28 +691,56 @@ fn resend_law(
     (points, ((thinning + thinned).clamp(0.0, 1.0), (unresolved + weight).clamp(0.0, 1.0)))
 }
 
-/// A step law from its atoms (seconds, mass), thinned: a point is kept once
-/// the law has risen by `step` since the last kept one, and the last step
-/// always. Returns the points and the largest rise skipped between two
-/// kept points (sup |published − law|, the law being monotone).
-fn thin(mut atoms: Vec<(f64, f64)>, step: f64) -> (Vec<ConfirmationLatencyPoint>, f64) {
-    atoms.sort_by(|left, right| left.0.total_cmp(&right.0));
+/// A step law from its pieces, thinned: a point is kept once the law has
+/// risen by `step` since the last kept one, and the last step always.
+/// Returns the points and the largest rise skipped between two kept points
+/// (sup |published − law|, the law being monotone). Each kept point
+/// carries the mean and the variance of the answer time within the mass it
+/// adds, from every piece in it (all of them, the skipped ones too): the
+/// mean of the pieces' means, and by the law of total variance the mean of
+/// their variances plus the variance of their means, each at its mass.
+/// The sums are taken about the first piece's mean, so the variance does
+/// not cancel against the square of a large time.
+fn thin(mut atoms: Vec<Atom>, step: f64) -> (Vec<ConfirmationLatencyPoint>, f64) {
+    atoms.sort_by(|left, right| left.seconds.total_cmp(&right.seconds));
     let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
     let (mut cumulative, mut held, mut thinning) = (0.0_f64, 0.0_f64, 0.0_f64);
+    // Of the pieces since the last kept point, about `origin`: their mass,
+    // Σ m (c − origin) and Σ m (s² + (c − origin)²).
+    let (mut origin, mut mass, mut first, mut second) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut index = 0;
     while index < atoms.len() {
-        let seconds = atoms[index].0;
+        let seconds = atoms[index].seconds;
         // The law just before this time, then at it.
         let left = cumulative;
-        while index < atoms.len() && atoms[index].0 == seconds {
-            cumulative += atoms[index].1;
+        while index < atoms.len() && atoms[index].seconds == seconds {
+            let atom = &atoms[index];
+            if atom.mass > 0.0 {
+                if mass == 0.0 {
+                    origin = atom.mean;
+                }
+                let apart = atom.mean - origin;
+                mass += atom.mass;
+                first += atom.mass * apart;
+                second += atom.mass * (atom.variance + apart * apart);
+            }
+            cumulative += atom.mass;
             index += 1;
         }
         let value = cumulative.min(1.0);
         if value - held >= step || index == atoms.len() {
             thinning = thinning.max(left.min(1.0) - held);
-            points.push(ConfirmationLatencyPoint { seconds, point: value });
+            let (mean_seconds, variance) = if mass > 0.0 {
+                let apart = first / mass;
+                // Within the support [0, seconds] whatever the rounding.
+                let mean = (origin + apart).clamp(0.0, seconds);
+                (mean, (second / mass - apart * apart).clamp(0.0, mean * (seconds - mean)))
+            } else {
+                (seconds, 0.0)
+            };
+            points.push(ConfirmationLatencyPoint { seconds, point: value, mean_seconds, variance });
             held = value;
+            (mass, first, second) = (0.0, 0.0, 0.0);
         }
     }
     (points, thinning)
@@ -913,17 +975,17 @@ impl CommandCalibration {
         let survival = |weight: f64, ratio: f64| ((total - weight).max(1.0) / total).powf(ratio);
         // One pass of local delays × channel round trips, in `direct` and
         // `resolved` both for the first pass, in `resolved` alone after.
-        let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<(f64, f64)>());
+        let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<Atom>());
         crate::model_lifecycle::resource_pressure::check_solver_memory(pass.saturating_mul(2))?;
-        let mut direct: Vec<(f64, f64)> = Vec::new();
-        let mut resolved: Vec<(f64, f64)> = Vec::new();
+        let mut direct: Vec<Atom> = Vec::new();
+        let mut resolved: Vec<Atom> = Vec::new();
         for (delay, share) in &local {
             let mut before = 0.0;
             for (seconds, weight) in &channel {
                 let mass = (survival(before, ratio) - survival(before + weight, ratio)) * base_weight * share;
                 before += weight;
-                direct.push((delay + seconds, mass));
-                resolved.push((delay + seconds, mass));
+                direct.push(Atom::sample(delay + seconds, mass));
+                resolved.push(Atom::sample(delay + seconds, mass));
             }
         }
         let within = total - 1.0;
@@ -940,7 +1002,7 @@ impl CommandCalibration {
                 for (seconds, weight) in &channel {
                     let mass = remaining * (survival(before, 1.0) - survival(before + weight, 1.0)) * base_weight * share;
                     before += weight;
-                    resolved.push((delay + round * timeout + seconds, mass));
+                    resolved.push(Atom::sample(delay + round * timeout + seconds, mass));
                 }
             }
             remaining *= survival(within, 1.0);
@@ -959,10 +1021,10 @@ impl CommandCalibration {
             remaining = 1.0;
         }
         crate::model_lifecycle::resource_pressure::check_solver_memory(
-            (own.resolved.atoms.len() + own.direct.atoms.len()).saturating_mul(std::mem::size_of::<(f64, f64)>()),
+            (own.resolved.atoms.len() + own.direct.atoms.len()).saturating_mul(std::mem::size_of::<Atom>()),
         )?;
-        direct.extend(own.direct.atoms.iter().map(|(seconds, weight)| (*seconds, weight * base_weight)));
-        resolved.extend(own.resolved.atoms.iter().map(|(seconds, weight)| (*seconds, weight * base_weight)));
+        direct.extend(own.direct.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
+        resolved.extend(own.resolved.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
         // The sketches' gaps: the local delays and the channel's round trips
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
@@ -994,8 +1056,7 @@ impl CommandCalibration {
             ..ConfirmationLatencyLaw::default()
         };
         let scaled = |points: &[ConfirmationLatencyPoint], share: f64| -> Vec<ConfirmationLatencyPoint> {
-            points.iter().map(|point| ConfirmationLatencyPoint { seconds: point.seconds, point: share * point.point })
-                .collect()
+            points.iter().map(|point| ConfirmationLatencyPoint { point: share * point.point, ..point.clone() }).collect()
         };
         for operation in 0..3 {
             let clock = self.clock(operation)?;
@@ -2265,6 +2326,89 @@ impl Revaluations {
                 self.failed = self.failed.saturating_add(1);
                 self.last_failure = Some("the frozen decision lacks its chosen candidate".into());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod moment_thinning_tests {
+    use super::*;
+
+    /// 600 samples of equal weight at scattered times between 3 ms and
+    /// about 90 ms.
+    fn samples() -> Vec<Atom> {
+        (0..600_u64).map(|index| {
+            let u = (index.wrapping_mul(2_654_435_761) % 1_000_003) as f64 / 1_000_003.0;
+            Atom::sample(0.003 - 0.012 * (1.0 - 0.999 * u).ln(), 1.0 / 600.0)
+        }).collect()
+    }
+
+    /// (mass, mean, second moment about zero) of a law from its pieces.
+    fn moments<'a>(atoms: impl Iterator<Item = &'a Atom>) -> (f64, f64, f64) {
+        let (mut mass, mut first, mut second) = (0.0, 0.0, 0.0);
+        for atom in atoms {
+            mass += atom.mass;
+            first += atom.mass * atom.mean;
+            second += atom.mass * (atom.variance + atom.mean * atom.mean);
+        }
+        (mass, first, second)
+    }
+
+    /// Every retained point carries the mean and the variance of the
+    /// samples between it and the point before it, all of them.
+    #[test]
+    fn a_thinned_law_keeps_each_mass_mean_and_variance() {
+        let full = samples();
+        let (points, thinning) = thin(full.clone(), 1.0 / 25.0);
+        assert!(points.len() > 10 && points.len() < 40 && thinning > 0.0);
+        let mut from = f64::NEG_INFINITY;
+        for (point, piece) in points.iter().zip(atoms_of(&points)) {
+            let (mass, first, second) = moments(full.iter().filter(|atom| atom.seconds > from && atom.seconds <= point.seconds));
+            assert!((piece.mass - mass).abs() < 1e-12);
+            assert!((point.mean_seconds - first / mass).abs() < 1e-13, "mean at {}", point.seconds);
+            assert!((point.variance - (second / mass - (first / mass).powi(2))).abs() < 1e-13, "variance at {}", point.seconds);
+            assert!(point.mean_seconds <= point.seconds && point.variance >= 0.0);
+            from = point.seconds;
+        }
+        // So the law's own first two moments are the full samples'.
+        let (published, full) = (moments(atoms_of(&points).iter()), moments(full.iter()));
+        assert!((published.1 - full.1).abs() < 1e-13 && (published.2 - full.2).abs() < 1e-14);
+    }
+
+    /// The resend law convolved from the thinned clock has, round for
+    /// round, the first two moments of the one convolved from the full
+    /// samples: Σ_k a·r^k·R^{*(k+1)} with R of mean μ and variance σ² has
+    /// mass Σ a r^k, mean Σ a r^k (k + 1) μ and second moment
+    /// Σ a r^k ((k + 1) σ² + (k + 1)² μ²), whatever the thinning skipped.
+    #[test]
+    fn the_resend_law_keeps_the_full_laws_moments() {
+        let full = samples();
+        let (total, first, second) = moments(full.iter());
+        let (mean, variance) = (first / total, second / total - (first / total).powi(2));
+        let step = 1.0 / 25.0;
+        let (clock, _) = thin(full, step);
+        let (applied, refused) = (0.7, 0.3);
+        let (gone, _) = crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
+            resend_law(&clock, (0.0, 0.0), applied, refused, step)
+        });
+        let published = moments(atoms_of(&gone).iter());
+        // The rounds unrolled, from the published mass.
+        let rounds = (1..40).find(|&rounds| {
+            (published.0 - applied * (1.0 - refused.powi(rounds)) / (1.0 - refused)).abs() < 1e-12
+        }).expect("the published mass is that of a whole number of rounds");
+        assert!(rounds >= 2);
+        let (mut first, mut second) = (0.0, 0.0);
+        for round in 0..rounds {
+            let (weight, sends) = (applied * refused.powi(round), f64::from(round + 1));
+            first += weight * sends * mean;
+            second += weight * (sends * variance + (sends * mean).powi(2));
+        }
+        assert!((published.1 - first).abs() < 1e-13, "{} against {first}", published.1);
+        assert!((published.2 - second).abs() < 1e-14, "{} against {second}", published.2);
+        // Each mass lies in [0, its point's time].
+        for point in &gone {
+            assert!(point.mean_seconds >= 0.0 && point.mean_seconds <= point.seconds);
+            assert!(point.variance >= 0.0 && point.variance <= point.mean_seconds * (point.seconds - point.mean_seconds) + 1e-18);
         }
     }
 }
