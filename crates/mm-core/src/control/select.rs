@@ -1541,6 +1541,8 @@ type MixMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefaul
 /// every row, and the operating weights. Every action and every quantity is
 /// valued from these: a queue law is built once per order and row, and all
 /// the quantities of a price row follow from one prefix pass per live row.
+
+
 struct LiveScan<'a> {
     review: &'a kernel::InventoryReview,
     rows: Vec<kernel::LivePointRow>,
@@ -1593,6 +1595,16 @@ struct LiveScan<'a> {
     fill_residual: &'a super::model::FillPriceResidualLaw,
     /// By (life, seconds since the command): `flight`.
     flights: std::cell::RefCell<MixMap<(u8, u64), std::rc::Rc<kernel::InFlight>>>,
+    /// The continuation lot at position x of a side, unserved (`lot`) or
+    /// after an aggregate of a channel that did not fill it (`lot_after`
+    /// with no carried change): by (side, channel or usize::MAX, x). Every
+    /// row, generation and quantity of the decision reads the same few
+    /// positions; the carried change is linear and added by the reader.
+    lots: std::cell::RefCell<MixMap<(i8, usize, i64), kernel::ContinuationLot>>,
+    /// `flown` with no carried or row price change, by (flight, side,
+    /// channel or usize::MAX, x): the flight is one of `flights`, the same
+    /// Rc for the whole decision.
+    flowns: std::cell::RefCell<MixMap<(usize, i8, usize, i64), (f64, f64)>>,
     /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
     reference_ticks: f64,
     /// Point margin money by max(price, Mark tick) − Mark tick, then gross
@@ -1606,6 +1618,8 @@ struct LiveScan<'a> {
     /// offset (NaN: not read yet): every action and price row reads the
     /// same few values.
     row_values: std::cell::RefCell<Vec<Vec<f64>>>,
+    /// κ of `curvature` by row and inventory offset (NaN: not read yet).
+    curvatures: std::cell::RefCell<Vec<Vec<f64>>>,
     /// Queue laws and values of the decision's fixed generations (0) and of
     /// the price row being scanned (1).
     remainders: [std::cell::RefCell<RemainderCache>; 2],
@@ -1890,7 +1904,21 @@ impl LiveScan<'_> {
 
     /// κ(n) = 2V(n) − V(n − 1) − V(n + 1) at live row `index`'s successor time.
     fn curvature(&self, index: usize, lots: i64) -> Result<f64> {
-        Ok(2.0 * self.row_value(index, lots)? - self.row_value(index, lots - 1)? - self.row_value(index, lots + 1)?)
+        let offset = usize::try_from(lots - self.value_base).map_err(|_| "Unknown: inventory outside the decision's value window")?;
+        if let Some(&value) = self.curvatures.borrow().get(index).and_then(|values| values.get(offset)).filter(|value| !value.is_nan()) {
+            return Ok(value);
+        }
+        let value = 2.0 * self.row_value(index, lots)? - self.row_value(index, lots - 1)? - self.row_value(index, lots + 1)?;
+        let mut values = self.curvatures.borrow_mut();
+        if values.len() <= index {
+            values.resize_with(self.rows.len(), Vec::new);
+        }
+        let values = &mut values[index];
+        if values.len() <= offset {
+            values.resize(offset + 1, f64::NAN);
+        }
+        values[offset] = value;
+        Ok(value)
     }
 
     fn at_or_inside(side: i8, price: i64, bid: i64, ask: i64) -> bool {
@@ -1935,6 +1963,25 @@ impl LiveScan<'_> {
         &self, side: i8, flight: &kernel::InFlight, x: i64, row: &kernel::LivePointRow, served: Option<usize>,
         work: &mut dyn SolverWork,
     ) -> Result<(f64, f64)> {
+        let key = (flight as *const kernel::InFlight as usize, side, served.unwrap_or(usize::MAX), x);
+        let cached = self.flowns.borrow().get(&key).copied();
+        let (fill, mark) = match cached {
+            Some(flown) => flown,
+            None => {
+                let flown = self.flown_raw(side, flight, x, served, work)?;
+                self.flowns.borrow_mut().insert(key, flown);
+                flown
+            }
+        };
+        // The carried change of a served row, or the row's own price change
+        // of an unserved one, moves every filled lot's mark by as much.
+        Ok((fill, mark + fill * if served.is_some() { row.carried_ticks } else { row.price_change_ticks }))
+    }
+
+    /// `flown` without the row's change.
+    fn flown_raw(
+        &self, side: i8, flight: &kernel::InFlight, x: i64, served: Option<usize>, work: &mut dyn SolverWork,
+    ) -> Result<(f64, f64)> {
         let table = &self.continuation.sides[usize::from(side > 0)];
         work.charge(flight.weights.len())?;
         let Some(measure) = served else {
@@ -1945,20 +1992,39 @@ impl LiveScan<'_> {
                 fill += weight * within;
                 mark += weight * within_mark;
             }
-            return Ok((fill, mark + fill * row.price_change_ticks));
+            return Ok((fill, mark));
         };
         let pmf = self.pmfs.get(measure).ok_or("queue service measure outside the market law")?;
         let impact = self.review.impact_pmf(measure)?;
         work.charge(kernel::QueueContinuation::work(pmf).saturating_mul(flight.weights.len()))?;
-        let lot = table.lot_after(measure, pmf, impact, row.carried_ticks, x)?;
+        let lot = self.lot_at(side, Some(measure), x, work)?;
         let (mut fill, mut mark) = (flight.unanswered * lot.fill, flight.unanswered * lot.mark);
         for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
             if weight == 0.0 { continue; }
-            let (within, within_mark) = table.window_after(node, measure, pmf, impact, row.carried_ticks, x)?;
+            let (within, within_mark) = table.window_after(node, measure, pmf, impact, 0.0, x)?;
             fill += weight * within;
             mark += weight * within_mark;
         }
         Ok((fill, mark))
+    }
+
+    /// The continuation lot at x (`lots`), without a carried change.
+    fn lot_at(&self, side: i8, served: Option<usize>, x: i64, work: &mut dyn SolverWork) -> Result<kernel::ContinuationLot> {
+        let key = (side, served.unwrap_or(usize::MAX), x);
+        if let Some(lot) = self.lots.borrow().get(&key) {
+            return Ok(*lot);
+        }
+        let table = &self.continuation.sides[usize::from(side > 0)];
+        let lot = match served {
+            Some(measure) => {
+                let pmf = self.pmfs.get(measure).ok_or("queue service measure outside the market law")?;
+                work.charge(kernel::QueueContinuation::work(pmf))?;
+                table.lot_after(measure, pmf, self.review.impact_pmf(measure)?, 0.0, x)?
+            }
+            None => table.lot(x)?,
+        };
+        self.lots.borrow_mut().insert(key, lot);
+        Ok(lot)
     }
 
     /// The queue law of `present` after live row `row` (#407 K6), lot by
@@ -2013,7 +2079,6 @@ impl LiveScan<'_> {
         let resting = present.life.after() == Life::Resting;
         let keep = resting && reachable && own_after == own_cut;
         let receded = own_after != own_cut;
-        let table = &self.continuation.sides[usize::from(side > 0)];
         let later = self.remaining - row.elapsed_seconds;
         let mut lots = Vec::with_capacity(width);
         if keep {
@@ -2023,20 +2088,12 @@ impl LiveScan<'_> {
                 let mut lot = kernel::ContinuationLot::default();
                 for (ahead, weight) in queue.atoms() {
                     let x = ahead + j as i64;
-                    let at = match served {
-                        Some(measure) => {
-                            let pmf = &self.pmfs[measure];
-                            work.charge(kernel::QueueContinuation::work(pmf))?;
-                            table.lot_after(measure, pmf, self.review.impact_pmf(measure)?, row.carried_ticks, x)?
-                        }
-                        None => {
-                            let lot = table.lot(x)?;
-                            kernel::ContinuationLot {
-                                mark: lot.mark + lot.fill * row.price_change_ticks,
-                                recede_mark: lot.recede_mark + lot.recede * row.price_change_ticks,
-                                ..lot
-                            }
-                        }
+                    let raw = self.lot_at(side, served, x, work)?;
+                    let change = if served.is_some() { row.carried_ticks } else { row.price_change_ticks };
+                    let at = kernel::ContinuationLot {
+                        mark: raw.mark + raw.fill * change,
+                        recede_mark: raw.recede_mark + raw.recede * change,
+                        ..raw
                     };
                     lot.add(&at, weight);
                 }
@@ -3677,12 +3734,13 @@ fn score_live_candidates(
         fill_residual: &model.execution.fill_price_residual,
         queues: Default::default(),
         tails: Default::default(),
-        flights: Default::default(),
+        flights: Default::default(), lots: Default::default(), flowns: Default::default(),
         reference_ticks: review.point_reference_ticks()?,
         capital: Default::default(),
         mark_tick: inputs.touch.margin_mark_atoms.div_euclid(inputs.tick_atoms),
         value_base: *window.start(),
         row_values: Default::default(),
+        curvatures: Default::default(),
         remainders: Default::default(),
     };
     // A new generation joins the back of its level: the others' displayed
