@@ -2494,9 +2494,6 @@ struct CompletedWindow {
     risk_rate: f64,
     request_rate: f64,
     capital_mean: f64,
-    /// The window booked the authorization's minimum Maker fills: its
-    /// profit and Maker rates, which need fill samples, stand as evidence.
-    sufficient: bool,
     /// The normalising signal scale √(v + ε) and the saturation of each
     /// multiplier after this window, in `CONSTRAINTS` order. A zero scale
     /// marks a multiplier this window did not update: its violation was not
@@ -2602,9 +2599,6 @@ impl OperatingWindows {
         let risk_rate = self.quadratic_variation / seconds;
         let request_rate = self.attempted_requests as f64 / seconds;
         let capital_mean = self.capital_seconds / seconds;
-        // Profit and Maker rates need fill samples; the constraint
-        // violations do not.
-        let sufficient = fills >= authorization.minimum_window_fills;
         // Each multiplier moves on every completed window that observes its
         // own violation: the economic request count and the margin held by
         // the position and the own orders are exact in every window; the
@@ -2666,7 +2660,6 @@ impl OperatingWindows {
             risk_rate,
             request_rate,
             capital_mean,
-            sufficient,
             signal_scale,
             saturated,
         });
