@@ -1441,11 +1441,6 @@ pub struct VenueReconciliation {
     pub equity: Option<VenueEquity>,
 }
 
-impl VenueReconciliation {
-    pub fn cash_residual_18(&self) -> Option<i128> {
-        self.venue_cash_18.checked_sub(self.ledger_cash_18)
-    }
-}
 
 /// The venue's margin balance (wallet plus unrealized PnL, rounded down to a
 /// money atom) at an operating cut, the Mark it values the position at, and
@@ -2250,11 +2245,6 @@ impl State {
             }
         }
         Ok(obligations)
-    }
-
-    pub fn executable_order_quantity(&self) -> Result<i64> {
-        let (low, high) = self.reachable_inventory_from(&self.execution_obligations()?)?;
-        high.checked_sub(low).ok_or_else(|| "joint order quantity overflow".into())
     }
 
     fn reachable_inventory_from(&self, obligations: &BTreeMap<u64, OwnDisplay>) -> Result<(i64, i64)> {
@@ -5448,11 +5438,6 @@ impl State {
         }
         band.quote_bounds(mark.price_atoms, gate.safety_margin_bp)
     }
-    /// Fees are authoritative eligibility facts and QVI wealth inputs. This
-    /// boundary checks lawful passive execution without a second economic policy.
-    pub fn passive_quote_eligibility(&self, action: &Action, now_ns: u64) -> Result<()> {
-        self.passive_quote_eligibility_from(action, now_ns, None)
-    }
 
     fn passive_quote_eligibility_from(
         &self,
@@ -6652,16 +6637,6 @@ impl State {
     pub fn recovery_order_ids(&self) -> impl Iterator<Item = u64> + '_ {
         let indexes = self.order_indexes();
         indexes.active.iter().chain(indexes.terminal_pending.iter()).copied()
-    }
-
-    /// Compare committed order facts while excluding the command's target order.
-    pub fn other_orders_unchanged(&self, after: &Self, target: u64) -> bool {
-        use imbl::ordmap::DiffItem;
-
-        self.orders.diff(&after.orders).all(|change| match change {
-            DiffItem::Add(id, _) | DiffItem::Remove(id, _) => *id == target,
-            DiffItem::Update { old: (id, _), .. } => *id == target,
-        })
     }
 
     fn pending_command_index(&self) -> &PendingCommandIndex {
@@ -9761,19 +9736,6 @@ impl MarketCutReceipt {
     }
 }
 
-impl State {
-    /// Whether a verified Core installation covered these public evidence cuts.
-    pub fn has_market_cut_receipt(
-        &self,
-        trained: (u64, &str),
-        scored: Option<(u64, &str)>,
-    ) -> bool {
-        self.market_cut_receipt.iter().chain(self.previous_market_cut_receipt.iter()).any(|receipt| {
-            (receipt.trained_through.sequence, receipt.trained_through.chain_sha256.as_str()) == trained
-                && receipt.scored_through.as_ref().map(|cut| (cut.sequence, cut.chain_sha256.as_str())) == scored
-        })
-    }
-}
 
 /// Only installations committed by a writer that verified the named cuts
 /// carry provenance forward across a checkpoint or WAL reclamation.
