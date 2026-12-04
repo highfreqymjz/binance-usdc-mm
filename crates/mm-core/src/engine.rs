@@ -3544,6 +3544,14 @@ impl State {
         Ok((Some(certified), values))
     }
 
+    /// Whether the published queue law has a request its held table does
+    /// not cover and no solve has begun at (`QueueServiceLaw::
+    /// cover_requested`): what `solve_requested_queue_cover` would solve.
+    pub fn queue_cover_requested(published: &crate::control::snapshot::LocalContinuation) -> bool {
+        matches!(&published.approximation, crate::control::snapshot::ContinuationApproximation::LocalReview { queue_law: Some(law), .. }
+            if law.cover_requested())
+    }
+
     /// Solve the queue positions the live decision found missing from the
     /// published queue law's held table (#407 K7, final design §16: the
     /// decision worker reads only what is held and names what it lacks,
