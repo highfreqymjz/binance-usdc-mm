@@ -1378,7 +1378,7 @@ pub(crate) fn calendar_values(
     let reach_work = reaches.iter().map(Vec::len).sum::<usize>();
     let mut history = History {
         times: Default::default(), values: Default::default(), errors: Default::default(), intervals: Default::default(),
-        deviation_extremes: Extremes::default(), value_extremes: Extremes::default(), first: 0,
+        deviation_extremes: Extremes::default(), first: 0,
     };
     let mut output = CalendarOutput {
         nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
@@ -1521,7 +1521,6 @@ pub(crate) fn calendar_values(
             let search = (usize::BITS - history.times.len().leading_zeros()) as usize + 1;
             work.charge(count.saturating_mul(nodes.len().max(1).saturating_mul(width.saturating_mul(2 * search).max(1))
                 .saturating_add(inputs.funding.len())))?;
-            work.charge(history.times.len())?;
             work.charge(reach_work)?;
             let deviation_ranges = history.reach_deviation_ranges(&reaches);
             let ranges: Vec<f64> = reaches.iter().map(|reach| {
@@ -1530,14 +1529,11 @@ pub(crate) fn calendar_values(
             }).collect();
             let amplitudes: Vec<f64> = (0..count)
                 .map(|to| amplitude(inputs, &nodes, to, taken, holding_bound, gain_bound, deviation_ranges[to])).collect();
-            let window_ranges: Vec<f64> = history.reach_value_ranges(&reaches, &ranges).into_iter().zip(&reaches).zip(&ranges)
-                .map(|((window, reach), &all)| (window + gain_bound * taken + reach.iter().map(|&to| amplitudes[to]).fold(0.0_f64, f64::max)).min(all))
-                .collect();
             for &at in &quoting {
                 let CalendarAction::Quote(cycle, _) = &inputs.actions[at] else { continue };
                 let (value, error) = quote_value(
                     inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
-                    last_read, left_over, holding_bound, ranges[at], window_ranges[at], &index_of,
+                    last_read, left_over, holding_bound, ranges[at], &index_of,
                     &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_ranges[to]),
                     work,
                 )?;
