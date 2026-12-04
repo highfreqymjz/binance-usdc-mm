@@ -2305,18 +2305,20 @@ mod tests {
     /// A cycle that rests 0.5 s (no fill) and then ends at its start
     /// inventory, paying 1 at its end (#663 fixtures).
     fn cycle() -> ReferenceCycle {
+        // A one-lot order (width two: nothing filled, one lot filled), the
+        // filled end carrying no mass.
         let node = |seconds: f64, running: f64, ended: f64, profit: f64| CycleTruncation {
-            seconds, running: vec![running], unanswered_rejection: 0.0, ended: vec![ended], profit, requests: 0.0,
-            capital_seconds: 0.0, holding: vec![seconds], terminal: vec![running],
+            seconds, running: vec![running, 0.0], unanswered_rejection: 0.0, ended: vec![ended, 0.0], profit, requests: 0.0,
+            capital_seconds: 0.0, holding: vec![seconds, 0.0], terminal: vec![running, 0.0],
             terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
-            terminal_holding: vec![0.0], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
+            terminal_holding: vec![0.0; 2], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, terminal_order_money: 0.0,
             terminal_order_seconds: 0.0, terminal_order_capital_seconds: 0.0,
-            ended_error: vec![0.0], running_error: 0.0,
+            ended_error: vec![0.0; 2], running_error: 0.0,
             error: super::super::kernel::TruncationError::default(),
         };
         // The whole cycle: it ends at 1 s with nothing filled, paid 1 there.
-        let mut cycle = cycle_of(&[(1.0, 1.0)], &[1.0], vec![node(0.5, 1.0, 0.0, 0.0), node(1.0, 0.0, 1.0, 1.0)]);
+        let mut cycle = cycle_of(&[(1.0, 1.0), (0.0, 0.0)], &[1.0, 0.0], vec![node(0.5, 1.0, 0.0, 0.0), node(1.0, 0.0, 1.0, 1.0)]);
         cycle.rows[0].profit = 1.0;
         cycle
     }
