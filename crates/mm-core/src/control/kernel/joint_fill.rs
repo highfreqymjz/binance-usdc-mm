@@ -79,8 +79,8 @@ pub(crate) struct State {
 }
 
 /// The command identity and the generation whose venue outcome is expected.
-/// Keeping both in the state prevents a late receipt from being applied to
-/// whichever order happens to occupy the side later.
+/// For Amend, generation is the proposed replacement; the command kind
+/// also keeps the exact generation it targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PendingCommand {
     pub id: u64,
@@ -92,7 +92,7 @@ pub(crate) struct PendingCommand {
 pub(crate) enum CommandKind {
     Post,
     Cancel,
-    Amend,
+    Amend { previous_generation: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -211,11 +211,6 @@ impl State {
                 if self.awaiting_receipt[side] {
                     return Err("joint command generation mismatch".into());
                 }
-                if matches!(change, Change::Resolve { .. }) {
-                    self.pending[side] = None;
-                } else {
-                    self.awaiting_receipt[side] = true;
-                }
                 match effect {
                     Effect::Reject => {}
                     Effect::Cancel
@@ -230,23 +225,28 @@ impl State {
                         return Err("joint cancel effect does not match its command".into());
                     }
                     Effect::Replace(next) => {
-                        let old_generation_is_live = order.is_some_and(|old| {
-                            old.generation < next.generation
-                                && (pending.kind != CommandKind::Amend
-                                    || old.generation < pending.generation)
-                        });
+                        let can_replace = match pending.kind {
+                            CommandKind::Post => order.is_none(),
+                            CommandKind::Cancel => false,
+                            CommandKind::Amend { previous_generation } => {
+                                previous_generation < next.generation
+                                    && order.is_some_and(|old| old.generation == previous_generation)
+                            }
+                        };
                         if next.remaining == 0
+                            || next.generation == 0
                             || next.generation != pending.generation
-                            || pending.kind == CommandKind::Cancel
-                            || (pending.kind == CommandKind::Post && order.is_some())
-                            || (pending.kind == CommandKind::Amend && !old_generation_is_live)
-                            || (pending.kind == CommandKind::Post && next.generation == 0)
-                            || order.is_some_and(|old| old.generation >= next.generation)
+                            || !can_replace
                         {
                             return Err("invalid replacement generation".into());
                         }
                         *order = Some(next);
                     }
+                }
+                if matches!(change, Change::Resolve { .. }) {
+                    self.pending[side] = None;
+                } else {
+                    self.awaiting_receipt[side] = true;
                 }
             }
             Change::Receipt { command, .. } => {
@@ -558,19 +558,19 @@ fn propagate_until(
                     if pending.generation == 0 {
                         return true;
                     }
-                    match (pending.kind, state.orders[side], state.awaiting_receipt[side]) {
-                        (_, None, _) => false,
-                        (CommandKind::Cancel, Some(order), _) => {
-                            order.generation != pending.generation
+                    let generation = state.orders[side].map(|order| order.generation);
+                    let awaiting = state.awaiting_receipt[side];
+                    match pending.kind {
+                        CommandKind::Cancel => generation.is_some_and(|g| g != pending.generation),
+                        CommandKind::Post => {
+                            generation.is_some_and(|g| !awaiting || g != pending.generation)
                         }
-                        (CommandKind::Post | CommandKind::Amend, Some(order), true) => {
-                            order.generation != pending.generation
-                                && (pending.kind == CommandKind::Post
-                                    || order.generation > pending.generation)
-                        }
-                        (CommandKind::Post, Some(_), false) => true,
-                        (CommandKind::Amend, Some(order), false) => {
-                            order.generation >= pending.generation
+                        CommandKind::Amend { previous_generation } => {
+                            previous_generation == 0
+                                || previous_generation >= pending.generation
+                                || generation.is_some_and(|g| {
+                                    g != previous_generation && !(awaiting && g == pending.generation)
+                                })
                         }
                     }
                 })
@@ -815,7 +815,7 @@ mod tests {
                 kind: if matches!(effect, Effect::Cancel) {
                     CommandKind::Cancel
                 } else {
-                    CommandKind::Amend
+                    CommandKind::Amend { previous_generation: old.generation }
                 },
                 generation: if matches!(effect, Effect::Cancel) {
                     old.generation
@@ -866,8 +866,40 @@ mod tests {
     }
 
     #[test]
+    fn amendment_requires_the_exact_original_generation() {
+        let mut state = start();
+        state.orders = [Some(Order { generation: 1, ahead: 0, remaining: 1 }), None];
+        state.pending[0] = Some(PendingCommand {
+            id: 7,
+            kind: CommandKind::Amend { previous_generation: 2 },
+            generation: 3,
+        });
+        let effect = Change::Resolve {
+            side: 0,
+            command: 7,
+            effect: Effect::Replace(Order { generation: 3, ahead: 0, remaining: 1 }),
+        };
+        let before = state;
+        assert!(state.apply(effect).is_err());
+        assert_eq!(state, before);
+
+        let mut budget = usize::MAX;
+        assert!(stopped_work(state, 1, |_| unreachable!(), |_, _, _| Ok(0.0), &mut budget)
+            .is_err());
+
+        state.pending[0].as_mut().unwrap().kind = CommandKind::Amend { previous_generation: 1 };
+        state.apply(Change::ServeGeneration { side: 0, generation: 1, lots: 1 }).unwrap();
+        let filled = state;
+        assert!(state.apply(effect).is_err());
+        assert_eq!(state, filled);
+        state.apply(Change::Resolve { side: 0, command: 7, effect: Effect::Reject }).unwrap();
+        assert!(state.settled());
+        assert_eq!(state.inventory, 1);
+    }
+
+    #[test]
     fn applied_post_and_amend_can_resume_while_waiting_for_receipt() {
-        for kind in [CommandKind::Post, CommandKind::Amend] {
+        for kind in [CommandKind::Post, CommandKind::Amend { previous_generation: 1 }] {
             let mut state = start();
             state.orders = [Some(Order { generation: 2, ahead: 0, remaining: 1 }), None];
             state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2 });
