@@ -16,7 +16,7 @@ struct Observation {
     receive_ns: u64,
     price_atoms: i64,
     /// The Mark's venue precision below the atom (`OfficialMark::residual`);
-    /// absent in checkpoints written before it was kept.
+    /// absent where the venue gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     residual: Option<mm_core::facts::SubAtoms>,
     epoch: u64,
@@ -346,9 +346,7 @@ struct FrozenMoments {
     market_basis_sha256: String,
     trained_through_sequence: u64,
     training_rows: u64,
-    /// Coordinates the law conditions on. Earlier releases froze only laws
-    /// identified on every coordinate, which is the default.
-    #[serde(default = "every_coordinate", skip_serializing_if = "is_every_coordinate")]
+    /// Coordinates the law conditions on.
     identified: [bool; COORDINATES],
     coefficients: [[f64; RESPONSES]; COORDINATES],
     prospective: ProspectiveMoments,
@@ -362,27 +360,16 @@ struct FrozenMoments {
     renewal_rate: Option<f64>,
 }
 
-fn every_coordinate() -> [bool; COORDINATES] { [true; COORDINATES] }
-
-fn is_every_coordinate(identified: &[bool; COORDINATES]) -> bool { identified.iter().all(|value| *value) }
-
 impl FrozenMoments {
-    /// Identity of a frozen law. A law on every coordinate keeps the identity
-    /// earlier releases gave it.
+    /// Identity of a frozen law.
     fn identity(
         market_basis_sha256: &str, conditioning_history_sha256: &str, training_information_sha256: &str,
         coordinate_support: [[f64; 2]; COORDINATES], trained_through_sequence: u64, training_rows: u64,
         identified: [bool; COORDINATES], coefficients: [[f64; RESPONSES]; COORDINATES],
     ) -> Result<String> {
-        if is_every_coordinate(&identified) {
-            fingerprint(&("official-mark-discrete-conditional-moments-v3",
-                market_basis_sha256, &Some(conditioning_history_sha256), training_information_sha256,
-                coordinate_support, trained_through_sequence, training_rows, coefficients))
-        } else {
-            fingerprint(&("official-mark-discrete-conditional-moments-v4",
-                market_basis_sha256, &Some(conditioning_history_sha256), training_information_sha256,
-                coordinate_support, trained_through_sequence, training_rows, identified, coefficients))
-        }
+        fingerprint(&("official-mark-discrete-conditional-moments-v5",
+            market_basis_sha256, conditioning_history_sha256, training_information_sha256,
+            coordinate_support, trained_through_sequence, training_rows, identified, coefficients))
     }
 }
 

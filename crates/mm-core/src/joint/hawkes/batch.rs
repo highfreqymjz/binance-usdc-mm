@@ -1,13 +1,7 @@
 //! A marked count law on explicitly covered receive intervals.
 use super::{EventKind, ExactEvent, Mark, MarkContext, Memory, Parameters, warmed_memory};
 use crate::Result;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// Empty probability of a Poisson count with this integrated mean.
-pub(crate) fn empty_probability(mean: f64) -> f64 {
-    (-mean).exp()
-}
 
 type MarkCounts = BTreeMap<(usize, i64, i64), usize>;
 
@@ -17,127 +11,6 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
         *counts.entry((channel, mark.quantity, mark.offset)).or_insert(0) += 1;
     }
     counts
-}
-
-/// Observed totals and sums of their predictable means and variances.
-/// These diagnostics describe the prospective count law without rescaling times.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CountCalibration {
-    pub batches: usize,
-    pub channels: Vec<ChannelCountCalibration>,
-    pub empty_batches: usize,
-    pub expected_empty_batches: f64,
-    pub empty_batch_variance: f64,
-    /// Σw and Σw² of the batch weights w = Π ρ over later intervals, with
-    /// ρ = exp(−κ Δt) from the learned forgetting rate (1 without it).
-    /// The effective number of batches is (Σw)² / Σw².
-    #[serde(default)]
-    pub weight_sum: f64,
-    #[serde(default)]
-    pub weight_square_sum: f64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ChannelCountCalibration {
-    pub observed_marks: usize,
-    /// Also the sum of conditional count variances under the Poisson law.
-    pub expected_marks: f64,
-    /// R' = ρ R + (N − Λ) and its predictable variance V' = ρ² V + Λ.
-    /// A diagnostic and update signal for the current law, not a gate.
-    #[serde(default)]
-    pub discounted_residual: f64,
-    #[serde(default)]
-    pub discounted_variance: f64,
-}
-
-impl CountCalibration {
-    pub fn is_valid(&self) -> bool {
-        let batch_count = self.batches as f64;
-        let roundoff = batch_count.max(1.0) * 1e-12;
-        self.empty_batches <= self.batches
-            && self.expected_empty_batches.is_finite()
-            && self.expected_empty_batches >= 0.0
-            && self.expected_empty_batches <= batch_count + roundoff
-            && self.empty_batch_variance.is_finite()
-            && self.empty_batch_variance >= 0.0
-            && self.empty_batch_variance <= batch_count * 0.25 + roundoff
-            && (self.batches == 0 || !self.channels.is_empty())
-            && (self.batches != 0 || self.channels.is_empty()
-                && self.empty_batches == 0
-                && self.expected_empty_batches == 0.0
-                && self.empty_batch_variance == 0.0)
-            && self.weight_sum.is_finite()
-            && self.weight_sum >= 0.0
-            && self.weight_square_sum.is_finite()
-            && self.weight_square_sum >= 0.0
-            && self.channels.iter().all(|channel| {
-                channel.expected_marks.is_finite()
-                    && channel.expected_marks >= 0.0
-                    && channel.discounted_residual.is_finite()
-                    && channel.discounted_variance.is_finite()
-                    && channel.discounted_variance >= 0.0
-            })
-    }
-
-    /// (Σw)² / Σw²: the number of equally weighted independent batches with
-    /// the same variance of a weighted mean.
-    pub fn effective_batches(&self) -> f64 {
-        if self.weight_square_sum > 0.0 {
-            self.weight_sum * self.weight_sum / self.weight_square_sum
-        } else {
-            0.0
-        }
-    }
-
-    pub(in crate::joint) fn begin_interval(&mut self, means: &[f64], rho: f64) -> Result<()> {
-        if means.is_empty() || means.iter().any(|mean| !mean.is_finite() || *mean < 0.0)
-            || !(0.0..=1.0).contains(&rho)
-        {
-            return Err("invalid batch count means".into());
-        }
-        let mut next = self.clone();
-        if next.channels.is_empty() {
-            next.channels.resize_with(means.len(), ChannelCountCalibration::default);
-        }
-        let log_empty = -means.iter().sum::<f64>();
-        if !log_empty.is_finite() {
-            return Err("total batch count mean overflows".into());
-        }
-        let empty = empty_probability(-log_empty);
-        next.batches = next.batches.checked_add(1).ok_or("batch count overflows")?;
-        if next.channels.len() != means.len() {
-            return Err("batch calibration channel count changed".into());
-        }
-        next.weight_sum = rho * next.weight_sum + 1.0;
-        next.weight_square_sum = rho * rho * next.weight_square_sum + 1.0;
-        for (summary, mean) in next.channels.iter_mut().zip(means) {
-            summary.expected_marks += mean;
-            summary.discounted_residual = rho * summary.discounted_residual - mean;
-            summary.discounted_variance = rho * rho * summary.discounted_variance + mean;
-            if !summary.expected_marks.is_finite() {
-                return Err("expected batch mark count overflows".into());
-            }
-        }
-        next.empty_batches = next.empty_batches.checked_add(1).ok_or("empty batch count overflows")?;
-        next.expected_empty_batches += empty;
-        next.empty_batch_variance += empty * -log_empty.exp_m1();
-        if !next.is_valid() {
-            return Err("invalid batch calibration update".into());
-        }
-        *self = next;
-        Ok(())
-    }
-
-    pub(in crate::joint) fn observe_marks(&mut self, channel: usize, count: usize, first: bool) -> Result<()> {
-        let summary = self.channels.get_mut(channel).ok_or("batch calibration channel missing")?;
-        summary.observed_marks = summary.observed_marks.checked_add(count).ok_or("mark count overflows")?;
-        summary.discounted_residual += count as f64;
-        if first {
-            self.empty_batches = self.empty_batches.checked_sub(1).ok_or("empty batch count underflows")?;
-        }
-        Ok(())
-    }
 }
 
 /// The law uses the integrated intensity of the common pre-batch memory.

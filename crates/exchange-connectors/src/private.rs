@@ -29,7 +29,6 @@ pub struct Fill {
     pub fee: Option<i128>,
     /// The reported fee minus `fee`, exactly, in `10^-18` money units
     /// (`mm_core::rounded_atoms`): the rounding is kept, not lost.
-    #[serde(default)]
     pub fee_residual: i128,
     pub fee_currency: Option<String>,
     pub maker: Option<bool>,

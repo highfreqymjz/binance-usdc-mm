@@ -63,11 +63,11 @@ pub struct OrderBelief {
     /// Upper bound on the external lots ahead of this generation at its own
     /// price. Later arrivals at the price join behind it under price-time
     /// priority, so the bound only falls: the running minimum of the level.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub same_level_ahead_lots: Option<i64>,
     /// The belief over the external lots ahead of this resting generation
     /// (final design §6). None until the generation is seen resting on a
-    /// covered level, and in a state written before the belief existed.
+    /// covered level.
 #[serde(deserialize_with = "Option::deserialize")]
     pub queue_ahead: Option<QueueBelief>,
     /// What the belief was conditioned on, kept for the next message and

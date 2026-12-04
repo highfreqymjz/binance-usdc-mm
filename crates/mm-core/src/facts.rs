@@ -185,9 +185,8 @@ pub struct OfficialMark {
     pub price_atoms: i64,
     pub receive_ns: u64,
     /// Venue precision below the atom: the exact venue price is
-    /// `price_atoms + residual`. Absent in records written before the field
-    /// existed, in marks taken from account evidence and in the index
-    /// price: no finer precision is known.
+    /// `price_atoms + residual`. Absent in marks taken from account evidence
+    /// and in the index price: no finer precision is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual: Option<SubAtoms>,
 }

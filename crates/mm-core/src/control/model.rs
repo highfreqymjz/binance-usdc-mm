@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 37;
+pub const MODEL_SCHEMA_VERSION: u32 = 38;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -56,7 +56,6 @@ pub enum MarketFeature {
 pub struct MarketQualification {
     pub events: u64,
     pub exposure_seconds: f64,
-    pub count_calibration: crate::joint::hawkes::batch::CountCalibration,
     /// Likelihood of the sequence of predictable online parameters.
     pub log_likelihood: f64,
     pub scored_through: Watermark,
@@ -304,10 +303,6 @@ impl MarketLaw {
                 || q.exposure_seconds <= 0.0
                 || !q.log_likelihood.is_finite()
                 || q.events == 0
-                || q.count_calibration.channels.len() != self.parameters.channels.len()
-                || q.count_calibration.channels.iter().try_fold(0u64, |total, channel| {
-                    total.checked_add(u64::try_from(channel.observed_marks).ok()?)
-                }) != Some(q.events)
             {
                 return Err("invalid market qualification".into());
             }
@@ -622,41 +617,6 @@ impl QueueRemovalLaw {
         }
         evidence.information.validate()
     }
-}
-
-pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandEffectCell {
-    /// Terminal Cancel, terminal rejection of a Post, amend cancelled,
-    /// result outstanding, and unresolved.
-    pub probabilities: [Interval; COMMAND_NON_FILL_OUTCOMES],
-    pub settled_fills: Vec<CommandFillOutcome>,
-}
-
-impl CommandEffectCell {
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandFillShape {
-    /// Total settled fill across the command's referenced order identity.
-    pub lots: i64,
-    pub terminal: bool,
-    pub amended_generation: bool,
-    /// Portion of the total executed on the old generation of a confirmed amend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_generation_lots: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandFillOutcome {
-    pub shape: CommandFillShape,
-    pub probability: Interval,
-    pub maker_fee_millibp: i64,
-    pub fee_rounding_scale: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -978,12 +938,6 @@ impl ConfirmationLatencyLaw {
         Self::point_cdf(points, seconds)
     }
 
-    /// `answered_point` over a random time, as `confirmed_point_over`.
-    pub fn answered_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        let points = &self.answered[Self::index(operation)];
-        (!points.is_empty()).then(|| Self::point_cdf_over(points, reached))
-    }
-
     /// Point P(a resting order has left the book within `seconds` of its
     /// first Cancel's cut, refused Cancels sent again) (`cancel_gone`).
     /// None before the first answered Cancel.
@@ -1290,19 +1244,5 @@ impl Model {
     }
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {
         self.market.model_time(at_ns)
-    }
-    /// Absolute nanoseconds of model time `time`, rounded up.
-    pub fn deadline_ns(&self, time: f64) -> Result<u64> {
-        if !time.is_finite() || time < 0.0 {
-            return Err("invalid model deadline".into());
-        }
-        let offset = (time * 1e9).ceil();
-        if offset > (1u64 << 53) as f64 {
-            return Err("model deadline exceeds precision domain".into());
-        }
-        self.market
-            .time_origin_ns
-            .checked_add(offset as u64)
-            .ok_or_else(|| "model deadline overflow".into())
     }
 }

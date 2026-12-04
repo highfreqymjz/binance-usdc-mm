@@ -200,7 +200,6 @@ pub struct Coverage {
     pub equivalent_cash: i128,
     /// `mm_core::recovery::Snapshot::equivalent_cash_tolerance`, from the
     /// account adapter (`binance_account::Observation`).
-    #[serde(default)]
     pub equivalent_cash_tolerance: i128,
     pub position: i64,
     pub evidence_hashes: Vec<String>,

@@ -6,12 +6,6 @@ use crate::{
 use imbl::ordmap::DiffItem;
 use serde_json::{Value, json};
 
-/// Horizons (s) of the public trade markouts of the Official Mark risk
-/// evidence (`control::mark_risk`).
-pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
-/// Capacity of the public trade markouts still waiting for their horizon.
-pub const MAX_PENDING_MARKOUTS: usize = 65_536;
-
 /// Emit the increments consumed by the control Learner at this Core cut.
 pub fn execution_increments(before: &State, event: &Event, after: &State) -> Vec<Value> {
     let mut out = Vec::new();
