@@ -126,6 +126,13 @@ pub enum ContinuationApproximation {
         /// and no live order remainder has a value.
         #[serde(deserialize_with = "Option::deserialize")]
         queue_law: Option<std::sync::Arc<super::kernel::QueueServiceLaw>>,
+        /// The queue calendar the reference's cycles were read on (the
+        /// queue law above carries none): the next renewal starts its order
+        /// and panels from it (`kernel::CalendarRequest::previous`). Not
+        /// serialized and no part of equality: a snapshot read back starts
+        /// afresh.
+        #[serde(skip)]
+        calendar: super::kernel::QueueCalendar,
         /// The law of future economic command opportunities under the
         /// published reference policy: λ and A of the request-quota value.
         opportunities: std::sync::Arc<super::inventory::OpportunityLaw>,
@@ -218,7 +225,7 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview {
-                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, policy, choices, solve,
+                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, policy, choices, solve, calendar: _,
             } => {
                 solve.validate()?;
                 match queue_law {

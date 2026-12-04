@@ -1159,16 +1159,19 @@ pub struct ReferenceSolveReport {
     pub near_boundary: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub windows_market_parameters_sha256: Option<String>,
-    /// The calendar's precision (`kernel::CalendarRequest::cell_target`):
-    /// requested, reached (the largest cell's variation), and the largest
-    /// value error it gave at the clock next to the inventory (the values
-    /// the gate's adjacent differences read). Far from every boundary, carried
-    /// from the solve that measured them. The next solve chooses its
-    /// request from these (`engine`, hysteresis).
+    /// The queue calendar's error estimate reached (`kernel::QueueCalendar::
+    /// reached`): the largest error a cycle's law carries from its table
+    /// reads. Empirical, not a certificate (final design §10: the
+    /// collocation's interpolation remainder and time quadrature are
+    /// embedded estimates; the kernel publishes their proved parts apart,
+    /// `CalendarTables::proved`, and no certified remainder yet). Far from
+    /// every boundary, carried from the solve that measured it.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub calendar_cell_target: Option<f64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub calendar_cells_reached: Option<f64>,
+    pub calendar_estimate: Option<f64>,
+    /// The largest value error at the clock next to the inventory (the
+    /// values the gate's adjacent differences read) on that calendar. It
+    /// carries the calendar's empirical part (`TruncationError::
+    /// empirical_mass`), so it is an estimate, not a bound.
     #[serde(deserialize_with = "Option::deserialize")]
     pub calendar_value_error: Option<f64>,
     /// The stages that ended at their time or at the solver's resources
@@ -2196,6 +2199,10 @@ impl InventoryPolicy {
         } else {
             ["evaluation", "evaluation calendar values", "evaluation calendar values of the reverted policy", "evaluation opportunity law"]
         };
+        // The queue calendar's own stage, before the first calendar values
+        // (`ValueWindows::calendar`): begun only when a calendar is solved,
+        // so a solve that needs none leaves it unmeasured.
+        let calendar_stage = if improve { "queue calendar" } else { "evaluation queue calendar" };
         let first = self.states.first().ok_or("empty inventory lattice")?.lots;
         let index = move |lots: i64| -> Option<usize> {
             usize::try_from(i128::from(lots) - i128::from(first)).ok().filter(|&at| at < count)
@@ -2731,8 +2738,12 @@ impl InventoryPolicy {
         // is solved, on the calendar requested then (once) and the published
         // quotes valued again on it (their cycles cut at its nodes).
         type Scan<'s> = dyn FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)> + 's;
+        // `stage`: the calendar values' stage; `calendar`: the queue
+        // calendar's stage before it, None where that one has passed (the
+        // calendar is then solved on the values' stage).
         let evaluate = |policy: &mut Self, published_laws: &[Option<ReviewLaw>], allocations: &[Option<CycleAllocation>],
-                        deadline: Option<std::time::Instant>, scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
+                        plan: &mut SolvePlan, stage: &'static str, calendar: Option<&'static str>,
+                        scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
                 .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
             let reference = super::smdp::evaluate(&published, anchor, work)?;
@@ -2740,11 +2751,16 @@ impl InventoryPolicy {
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
             let whole = policy.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
                 .all(|cycle| cycle.unanswered <= 0.0 && cycle.post.never <= 0.0);
+            let (mut calendar_solved, mut begun) = (None, None);
             // The calendar of the published quotes (`ValueWindows::calendar`),
             // and each one valued again on it, kept only when every one is.
             macro_rules! solve_calendar {
                 () => {{
                     value_windows.calendar_ready.set(true);
+                    let deadline = plan.begin(calendar.unwrap_or(stage), work)?;
+                    if calendar.is_none() {
+                        begun = Some(deadline);
+                    }
                 // The published quotes valued again on the calendar, kept
                 // only when every one of them is.
                 // The calendar near a boundary (`ValueWindows::calendar`
@@ -2763,6 +2779,7 @@ impl InventoryPolicy {
                     }
                     Ok(cycles)
                 });
+                calendar_solved = Some(solved.is_ok());
                 match solved {
                     Ok(cycles) => for (at, cycle) in cycles {
                         if let Some(published) = &mut policy.states[at].reference_action {
@@ -2793,6 +2810,13 @@ impl InventoryPolicy {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
                 solve_calendar!();
             }
+            if let (Some(solved), Some(calendar)) = (calendar_solved, calendar) {
+                plan.complete(calendar, if solved { 1.0 } else { 0.0 });
+            }
+            let deadline = match begun {
+                Some(deadline) => deadline,
+                None => plan.begin(stage, work)?,
+            };
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its error.
             let far_publication = inside.is_none() && (near.is_none() || value_windows.calendar_failed.get());
@@ -2902,7 +2926,7 @@ impl InventoryPolicy {
         let mut published_allocations: Vec<Option<CycleAllocation>>;
         (published_laws, published_requests, published_allocations) = joint(&self, &seed, work)?;
         let (mut values, at_now, slope, compared, mut reference, mut values_stopped, completed, mut measured_windows, mut near_boundary) =
-            evaluate(&mut self, &published_laws, &published_allocations, plan.begin(stages[1], work)?, &mut scan, work)?;
+            evaluate(&mut self, &published_laws, &published_allocations, &mut *plan, stages[1], Some(calendar_stage), &mut scan, work)?;
         plan.complete(stages[1], completed);
         let mut advantage = advantages(&self, &values, &at_now, &slope, &compared, work)?;
         // The decomposition of the best published quote's advantage and of
@@ -2952,7 +2976,7 @@ impl InventoryPolicy {
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
             (published_laws, published_requests, published_allocations) = joint(&self, &reference, work)?;
             let (again, at_now, slope, compared, again_reference, again_stopped, completed, again_windows, again_near) =
-                evaluate(&mut self, &published_laws, &published_allocations, plan.begin(stages[2], work)?, &mut scan, work)?;
+                evaluate(&mut self, &published_laws, &published_allocations, &mut *plan, stages[2], None, &mut scan, work)?;
             near_boundary = again_near;
             plan.complete(stages[2], completed);
             values = again;
@@ -3110,8 +3134,7 @@ impl InventoryPolicy {
             transient: measured_windows,
             near_boundary,
             windows_market_parameters_sha256: None,
-            calendar_cell_target: None,
-            calendar_cells_reached: None,
+            calendar_estimate: None,
             calendar_value_error: None,
         };
         Ok((self, values, opportunities, report, choices))
@@ -3215,8 +3238,8 @@ mod adaptive_budget_tests {
             improvement_stopped: SolveStop::TimeBudget { round: 1 }, materialized: 0, materialize_failed: 0, classes: 1,
             residual: 0.0, gain_residual: 0.0, forward_error: 0.0, condition: 1.0, ordering: None, evaluation_failed: None,
             materialization_stopped: None, values_stopped: None, queue_law_unavailable: None, far_from_boundary: false,
-            transient: None, near_boundary: None, windows_market_parameters_sha256: None, calendar_cell_target: None,
-            calendar_cells_reached: None, calendar_value_error: None, budget_stops: vec!["quote scan".into()],
+            transient: None, near_boundary: None, windows_market_parameters_sha256: None, calendar_estimate: None,
+            calendar_value_error: None, budget_stops: vec!["quote scan".into()],
             stages: vec![
                 measure("waiting laws", 1.0, 3.0, Some(0.5), 1.0),
                 measure("quote scan", 1.0, 3.0, Some(1.0), 0.5),
