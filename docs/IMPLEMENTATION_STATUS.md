@@ -11,6 +11,7 @@
 - 估值失败带类型：`Unvalued { cause, reason }`，`Cause` 为 Model / Coverage / Numerical / Budget，没有从裸字符串的转换，每个失败点在发生处写明原因。Coverage 记入 `search_incomplete`，Numerical 记入 `numerical_unresolved`，`model_unidentified` 只剩缺律和跨闭类差分。序列化无改动（`prices_unknown` 仍是 Model 与 Numerical 两类行的合计）。
 - 额度续值表：`QuotaTable::solve` 的速率项 E[(A − m)⁺] 改按排序后的后缀和一次二分读出，积分方法与容差不变（数学上相同，浮点求和顺序不同）。本机无单场景 P50/P99 83.1/84.9 → 34.4/35.9 ms，计数不变（4 行、1357 个数量、0 定号、828 误差内）。改后采样占比：V 读数 18%，行内两侧循环 17%，队列逐手律 13%，额度表 11%，两侧联合表 7%，分配 5%。
 - 基准（`docs/handoff/decision_latency`）在首次决策后按 Learner 的入口补解登记的深度；计时段内 `queue continuation:` 求解 0 次。resting / inflight 两个场景在当前 main 的参考下基准线读到跨闭类差分，整个决策 Unknown（0.18 / 0.23 ms，没有估值），不是有效延迟数字。
+- 应答律离散化两部分（#688 之后，分支 `claude/k7-error-parts`，叠在持有表只读 PR 上）：ε 的命令分量和在途条件律误差只取 thinning（发布表的数值误差）；resolution（证据分辨率，已识别模型的统计误差）不进 ε。条件律误差按加法拆：分母下界 s_min 用两者之和，数值部分 2T/s_min、统计部分 2R/s_min，s_min 不为正时两部分都是 1。统计部分对每个优势的影响没有逐候选计算：只要本次决策读到过正的统计部分，赢家一律标 `ranking_unproven` 并写 `statistical_error` omission。拒单回执尾仍用两者之和（它是代价上界，不是 ε）。
 - 未完成：额度续值表仍是决策线程上每次决策一次的积分（τ 每次不同，不能跨决策复用同一结果；要挪到后台需要按 τ 发布轨迹并改序列化）；无严格证书时不能在保持标签不变的前提下跳过估值（`model_unidentified`、`search_incomplete` 和经验 Â 都来自估值本身）；两侧都有单时 Cancel/Amend 受基准 Fréchet 宽度限制证不出正优势，需 kernel 发布联合律；「在簿订单还没有队列律」仍让整个决策 Unknown；在途窗口之间按线性读的插值误差未计入 ε；kernel.rs 里 `queue_continuation`、`queue_continuation_covering` 已无调用者，由内核会话删除。
 
 ## 2026-12-03 晚 K6 时间方向数值法修订（本地负责人接手后，main 079bbaef）
