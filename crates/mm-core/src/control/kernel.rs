@@ -3032,7 +3032,13 @@ fn queue_continuation(
         // Σ_x tail(x)·S/least_own over the positions (`removal_bound`). A
         // calendar node's lower table only leaves out nonnegative reads and
         // stays a lower bound; its upper table may fall short by that much.
+        // The bin sums of each measure's tables, admitted as memory and work
+        // after the tables; without them a read convolves the tables.
+        let reads = serving.iter().zip(&series)
+            .filter_map(|(&measure, tables)| Some((measure, BinReads::new(tables, &pmfs[measure], nodes, positions, work)?)))
+            .collect();
         sides.push(QueueContinuation {
+            reads,
             channels: serving.into_iter().zip(series).collect(),
             positions,
             complete,
@@ -3804,6 +3810,10 @@ pub(super) struct ContinuationLot {
 #[derive(Debug)]
 pub(super) struct QueueContinuation {
     channels: Vec<(usize, Vec<Series>)>,
+    /// Per serving measure, its tables' bin sums at every position
+    /// (`BinReads`): a convolution with a quantity law of the same bins is
+    /// then one product per bin. Empty where memory was not admitted.
+    reads: Vec<(usize, BinReads)>,
     pub(super) positions: usize,
     /// The tables reached their settled limit. Otherwise their sums stopped
     /// resolving the precision the stopping rule waits for at `positions`,
@@ -3884,7 +3894,118 @@ impl ContinuationLot {
     }
 }
 
+/// The bin sums of a serving measure's tables that `ServicePmf::convolve`
+/// reads at position x with last = x − 1 (`QueueContinuation::lot_after`
+/// and `window_after`): for each read table and each bin [lower, upper]
+/// with lower ≤ x − 1, Σ_{i=x−min(upper, x−1)}^{x−lower} f(i), and for the
+/// geometric tail from `tail_start` ≤ x − 1, Σ_{i=1}^{x−start} r^{x−start−i}
+/// f(i). They depend only on the published tables and the bins, which the
+/// quantity law of every cut shares; a cut's law brings only the masses,
+/// so each convolution becomes the same products in the same order.
+#[derive(Debug)]
+pub(super) struct BinReads {
+    bins: Vec<(i64, i64)>,
+    tail_start: Option<i64>,
+    ratio: f64,
+    positions: usize,
+    /// Read tables per position; per table its bins and then the tail.
+    tables: usize,
+    values: Vec<f64>,
+}
+
+impl BinReads {
+    /// The tables read through a quantity law: W, C, F, D, R, C_R and
+    /// (K, K^C) of each in-flight window.
+    fn table_count(nodes: usize) -> usize {
+        ABS_MARK + 2 * nodes
+    }
+
+    /// The read slot of `table`, if it is read through a quantity law.
+    fn slot(table: usize, nodes: usize) -> Option<usize> {
+        if table < ABS_MARK {
+            return Some(table);
+        }
+        let window = table.checked_sub(WINDOWS)?;
+        let (node, kind) = (window / WINDOW_TABLES, window % WINDOW_TABLES);
+        (node < nodes && kind < 2).then_some(ABS_MARK + 2 * node + kind)
+    }
+
+    /// The bin sums of `series` at x = 1..=`positions` for the bins of
+    /// `pmf`; None when the work or memory is not admitted (the reads then
+    /// convolve the tables directly).
+    fn new(series: &[Series], pmf: &ServicePmf, nodes: usize, positions: usize, work: &mut dyn SolverWork) -> Option<Self> {
+        let tables = Self::table_count(nodes);
+        let width = pmf.bins.len() + 1;
+        let count = positions.checked_mul(tables)?.checked_mul(width)?;
+        if super::inventory::reserve_solver_items::<f64>(work, count).is_err() || work.charge(count).is_err() {
+            return None;
+        }
+        let tail_start = pmf.tail.map(|(start, ..)| start);
+        let mut values = Vec::with_capacity(count);
+        for x in 1..=positions as i64 {
+            let last = x - 1;
+            for table in (0..series.len()).filter(|&table| Self::slot(table, nodes).is_some()) {
+                let f = &series[table];
+                for &(lower, upper, _) in &pmf.bins {
+                    let high = upper.min(last);
+                    values.push(if last >= 1 && lower <= high { f.range(x - high, x - lower) } else { 0.0 });
+                }
+                values.push(match tail_start {
+                    Some(start) if last >= 1 && start <= last => f.geometric_range(x - last, x - start),
+                    _ => 0.0,
+                });
+            }
+        }
+        (values.len() == count).then(|| Self {
+            bins: pmf.bins.iter().map(|&(lower, upper, _)| (lower, upper)).collect(),
+            tail_start, ratio: pmf.ratio(), positions, tables, values,
+        })
+    }
+
+    /// Whether `pmf` has these bins, tail and ratio.
+    fn serves(&self, pmf: &ServicePmf) -> bool {
+        pmf.ratio() == self.ratio && pmf.tail.map(|(start, ..)| start) == self.tail_start
+            && pmf.bins.len() == self.bins.len()
+            && pmf.bins.iter().zip(&self.bins).all(|(&(lower, upper, _), &bin)| (lower, upper) == bin)
+    }
+
+    /// `pmf.convolve(table, x, x − 1)` from the bin sums: the same terms,
+    /// in the same order, as `ServicePmf::convolve`.
+    fn convolve(&self, pmf: &ServicePmf, slot: usize, x: i64) -> f64 {
+        let last = x - 1;
+        if last < 1 {
+            return 0.0;
+        }
+        let width = self.bins.len() + 1;
+        let at = ((x as usize - 1) * self.tables + slot) * width;
+        let sums = &self.values[at..at + width];
+        let mut total = 0.0;
+        for (&(lower, upper, mass), &sum) in pmf.bins.iter().zip(sums) {
+            if lower <= upper.min(last) {
+                total += mass * sum;
+            }
+        }
+        if let Some((_, mass, _)) = pmf.tail.filter(|&(start, ..)| start <= last) {
+            total += mass * sums[width - 1];
+        }
+        total
+    }
+}
+
 impl QueueContinuation {
+    /// `pmf.convolve(tables[table], x, x − 1)`, from the bin sums where they
+    /// hold this position and these bins.
+    fn convolve(&self, measure: usize, tables: &[Series], pmf: &ServicePmf, table: usize, x: i64) -> Result<f64> {
+        let nodes = (self.calendar_base - WINDOWS) / WINDOW_TABLES;
+        if let Some((_, reads)) = self.reads.iter().find(|(serving, _)| *serving == measure)
+            && let Some(slot) = BinReads::slot(table, nodes)
+            && x >= 1 && x as usize <= reads.positions && reads.serves(pmf)
+        {
+            return Ok(reads.convolve(pmf, slot, x));
+        }
+        pmf.convolve(&tables[table], x, x - 1)
+    }
+
     fn value(&self, table: usize, x: i64) -> Result<f64> {
         self.require(x)?;
         Ok(match self.channels.first() {
@@ -3970,10 +4091,10 @@ impl QueueContinuation {
         self.require(x)?;
         let tables = self.tables(measure)?;
         let after = |table: usize| -> Result<f64> {
-            Ok(pmf.convolve(&tables[table], x, x - 1)? + pmf.zero() * tables[table].value(x))
+            Ok(self.convolve(measure, tables, pmf, table, x)? + pmf.zero() * tables[table].value(x))
         };
         let marked = |table: usize| -> Result<f64> {
-            Ok(impact.convolve(&tables[table], x, x - 1)? + impact.zero() * tables[table].value(x))
+            Ok(self.convolve(measure, tables, impact, table, x)? + impact.zero() * tables[table].value(x))
         };
         let (fill, recede) = (after(FILL)?, after(RECEDE)?);
         Ok(ContinuationLot {
@@ -3995,9 +4116,9 @@ impl QueueContinuation {
         let tables = self.tables(measure)?;
         let first = WINDOWS + WINDOW_TABLES * (node - 1);
         let (k, k_mark) = (&tables[first], &tables[first + 1]);
-        let passed = pmf.convolve(k, x, x - 1)? + pmf.zero() * k.value(x);
-        Ok((passed, pmf.convolve(k_mark, x, x - 1)? + pmf.zero() * k_mark.value(x)
-            + impact.convolve(k, x, x - 1)? + impact.zero() * k.value(x) + carried * passed))
+        let passed = self.convolve(measure, tables, pmf, first, x)? + pmf.zero() * k.value(x);
+        Ok((passed, self.convolve(measure, tables, pmf, first + 1, x)? + pmf.zero() * k_mark.value(x)
+            + self.convolve(measure, tables, impact, first, x)? + impact.zero() * k.value(x) + carried * passed))
     }
 
     /// Work of one `lot_after` or `window_after` with this quantity law.
@@ -6223,6 +6344,58 @@ mod cycle_row_tests {
             probability, elapsed_seconds: elapsed, support_upper_seconds: 2.0 * elapsed, price_change_ticks: change,
             carried_ticks: carried, trade, touch_changed, shift,
         }
+    }
+
+    /// The bin sums published with the tables give, for a quantity law of
+    /// the same bins but other masses (another cut's class law), bit for
+    /// bit the convolution of the tables themselves.
+    #[test]
+    fn bin_sums_read_as_the_convolution() {
+        let rows = [
+            row(0.08, 0.30, -1.0, 0.0, None, true, Some((1, false))),
+            row(0.07, 0.25, 1.0, 0.0, None, true, Some((-1, true))),
+            row(0.06, 0.20, 0.5, 0.0, None, true, Some((1, true))),
+            row(0.05, 0.35, -0.5, 0.0, None, true, Some((-1, false))),
+            row(0.12, 0.15, 0.0, 0.4, Some((-1, 0)), true, Some((1, false))),
+            row(0.10, 0.40, 0.0, -0.3, Some((1, 1)), true, Some((-1, true))),
+            row(0.20, 0.10, 0.0, 0.2, Some((-1, 1)), false, None),
+            row(0.17, 0.05, 0.0, -0.1, Some((1, 0)), false, None),
+            row(0.15, 0.50, 0.25, 0.0, None, false, None),
+        ];
+        let pmfs = vec![
+            ServicePmf { zero: 0.2, bins: vec![(1, 2, 0.15), (3, 5, 0.1)], tail: Some((6, 0.1, 0.5)) },
+            ServicePmf { zero: 0.1, bins: vec![(1, 1, 0.3), (2, 4, 0.1)], tail: Some((5, 0.15, 0.6)) },
+        ];
+        let impacts: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { -1.5 })).collect();
+        let abs: Vec<ServicePmf> = pmfs.iter().map(|pmf| pmf.weighted(|k| if k < 3 { 0.5 } else { 1.5 })).collect();
+        let removal = QueueContinuationRemoval {
+            per_lot_rates: [0.3, 0.4], ahead_odds: 1.5, level_lots: [8, 10], own_lots: 3, position_limits: [40, 40],
+        };
+        let mut work = usize::MAX / 4;
+        let solved = queue_continuation(
+            &rows, 0.3, &[], &[], &[], &[], [&[], &[]], &pmfs, &impacts, &abs, &removal, None, &mut work,
+        ).unwrap();
+        let mut checked = 0;
+        for side in &solved.sides {
+            let nodes = (side.calendar_base - super::WINDOWS) / super::WINDOW_TABLES;
+            assert!(nodes > 0 && !side.reads.is_empty());
+            for (measure, reads) in &side.reads {
+                let tables = side.tables(*measure).unwrap();
+                let cut = pmfs[*measure].weighted(|k| 1.0 / (1.0 + k as f64));
+                for x in 1..=reads.positions as i64 {
+                    for table in 0..tables.len() {
+                        let Some(slot) = super::BinReads::slot(table, nodes) else { continue };
+                        for law in [&cut, &impacts[*measure]] {
+                            let direct = law.convolve(&tables[table], x, x - 1).unwrap();
+                            assert_eq!(reads.convolve(law, slot, x).to_bits(), direct.to_bits(), "x {x} table {table}");
+                            assert_eq!(side.convolve(*measure, tables, law, table, x).unwrap().to_bits(), direct.to_bits());
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "{checked}");
     }
 
     /// Every class of first row against the whole tables: the rows'

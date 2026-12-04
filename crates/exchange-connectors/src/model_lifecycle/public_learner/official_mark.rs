@@ -296,7 +296,9 @@ impl ScoreTest {
     }
 
     /// Whether some response refutes the law at `confidence`, Bonferroni
-    /// over the responses. A coordinate whose pivot is negligible next to
+    /// over the responses. Checked again as rows arrive, the χ² quantile
+    /// is a refreeze heuristic, not a test level (`public_learner` module
+    /// documentation). A coordinate whose pivot is negligible next to
     /// the factor's scale is not identified by the rows and leaves the test.
     fn refutes(&self, confidence: f64) -> Result<bool> {
         let level = 1.0 - (1.0 - confidence) / RESPONSES as f64;

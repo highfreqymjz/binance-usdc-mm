@@ -286,13 +286,17 @@ struct Crossing {
 /// atoms it spans). Each standing profile is credited for the time it
 /// stood, discounted by exp(−κ·age):
 ///   P(D = d)                   = m_d / Σ m,
-///   E[Σ_{j≤m} dist_j ; D = d]  = cost[d][m−1] / Σ m              (m ≤ d),
-/// m_d the discounted seconds with D = d. K is the largest |q| any funded
+///   E[Σ_{j≤m} dist_j ; D ≥ m]  = covered[m] / Σ m,
+///   E[Σ_{j≤d} dist_j ; D = d]  = partial[d] / Σ m,
+/// m_d the discounted seconds with D = d. These two are all the disposal
+/// reads (`DisposalLaw`), so the costs are kept as those sums over d, never
+/// per (d, m): a profile with D = d adds its prefix sums to covered[1..=d]
+/// and its last one to partial[d]. K is the largest |q| any funded
 /// continuation has needed (`require`): only those inventories are ever
-/// disposed; deeper depth is one cell. The cost rows are allocated only for
-/// the d that occur. Peak memory per side: (K + 1) for the masses and ages
-/// plus Σ_{d occurring} d ≤ K(K+1)/2 cost cells, f64; the profile of one
-/// record holds at most K prefix sums per side. `changes` counts (discounted) how
+/// disposed; deeper depth is one cell. Memory per side: (K + 1) f64 for each
+/// of the masses, ages, partial sums and the three covered sums (`DepthSide`);
+/// the profile of one record holds at most K prefix sums per side, and one
+/// credit costs O(D). `changes` counts (discounted) how
 /// often the side's profile changed: Σ m over it is the mean time a
 /// displayed profile stands, the time between two independent draws of the
 /// law (`DisposalLaw`).
@@ -357,8 +361,17 @@ struct DepthSide {
     /// observed there since (declared: the same stationary law). Without any
     /// such observation the side's law is valid only up to `level` lots.
     truncated: Option<Truncated>,
-    /// cost[d][m − 1], m ≤ d, only for the d that occurred.
-    cost: BTreeMap<usize, Vec<f64>>,
+    /// covered[m] over the profiles with D = d < K, split by whether d is
+    /// below the truncated level (exact) or at or above it (scaled with the
+    /// spread mass, `EffectiveSide::cost_scale`), and over the last cell
+    /// D ≥ K (kept apart: when K grows, that cell's mass and costs leave for
+    /// the truncated mass, `grow`). Index m = 0..=K, cell 0 empty.
+    covered_exact: Vec<f64>,
+    covered_spread: Vec<f64>,
+    covered_last: Vec<f64>,
+    /// partial[d], d = 0..=K: the last prefix sum of the profiles with
+    /// D = d < K.
+    partial: Vec<f64>,
     changes: f64,
     forecast: Option<DepthForecast>,
     score: DepthScore,
@@ -383,6 +396,60 @@ struct EffectiveSide {
 }
 
 impl DepthSide {
+    /// Join mass known only as D ≥ `level` to the truncated mass, at the
+    /// lowest level it has.
+    fn truncate(&mut self, level: usize, seconds: f64, age: f64) {
+        if seconds > 0.0 || age != 0.0 {
+            let truncated = self.truncated.get_or_insert(Truncated { level, seconds: 0.0, age: 0.0 });
+            truncated.level = truncated.level.min(level);
+            truncated.seconds += seconds;
+            truncated.age += age;
+        }
+    }
+
+    /// Credit one standing profile (its prefix sums, counted up to
+    /// `counted_to` lots) with `weight` stored seconds and `age`.
+    fn credit(&mut self, prefix: &[f64], counted_to: usize, weight: f64, age: f64) {
+        let tracked = self.seconds.len() - 1;
+        let d = prefix.len();
+        if d == counted_to && d < tracked {
+            // Counted up to a smaller K that has grown since: the profile
+            // says only D ≥ that K.
+            self.truncate(d, weight, age);
+            return;
+        }
+        self.seconds[d] += weight;
+        self.age[d] += age;
+        let covered = if d == tracked {
+            &mut self.covered_last
+        } else {
+            if let Some(&last) = prefix.last() {
+                self.partial[d] += weight * last;
+            }
+            if self.truncated.as_ref().is_some_and(|truncated| d >= truncated.level) {
+                &mut self.covered_spread
+            } else {
+                &mut self.covered_exact
+            }
+        };
+        for (sum, value) in covered[1..].iter_mut().zip(prefix) {
+            *sum += weight * value;
+        }
+    }
+
+    /// E[Σ_{j≤m} dist; D ≥ m] for m = 0..=K and E[Σ_{j≤d} dist; D = d]
+    /// for d = 0..=K of the effective law, ticks, with its total stored mass.
+    /// Every cell at or above the truncated level, the last included,
+    /// carries the same spread scale.
+    fn costs(&self, effective: &EffectiveSide, total: f64) -> (Vec<f64>, Vec<f64>) {
+        let spread = effective.cost_scale[self.seconds.len() - 1];
+        let covered = self.covered_exact.iter().zip(&self.covered_spread).zip(&self.covered_last)
+            .map(|((exact, below_last), last)| (exact + spread * (below_last + last)) / total).collect();
+        let partial = self.partial.iter().zip(&effective.cost_scale)
+            .map(|(partial, scale)| partial * scale / total).collect();
+        (covered, partial)
+    }
+
     fn effective(&self) -> EffectiveSide {
         let tracked = self.seconds.len().saturating_sub(1);
         let mut effective = EffectiveSide {
@@ -441,6 +508,8 @@ struct Standing {
     since_ns: u64,
     book: (u64, u64),
     own: std::collections::BTreeMap<(i64, i64), i128>,
+    /// K the profiles were counted up to.
+    tracked: usize,
     /// Per side: prefix sums Σ_{j≤m} dist_j, m = 1..=D; None while the side
     /// is not covered.
     profiles: [Option<Vec<f64>>; 2],
@@ -467,7 +536,9 @@ impl ExitDepthLaw {
                 *age = factor * (*age + delta * *mass);
                 *mass *= factor;
             }
-            for cell in side.cost.values_mut().flatten() {
+            for cell in side.covered_exact.iter_mut().chain(&mut side.covered_spread)
+                .chain(&mut side.covered_last).chain(&mut side.partial)
+            {
                 *cell *= factor;
             }
             if let Some(truncated) = &mut side.truncated {
@@ -502,7 +573,7 @@ impl ExitDepthLaw {
 
     /// SHA-256 of the law's state from its binary64 bits, in a fixed order:
     /// basis, K, κ and its information, then per side the masses, ages,
-    /// cost rows (with their d), change count, truncated mass, forecast and
+    /// covered and partial sums, change count, truncated mass, forecast and
     /// scores. The identity of the disposal law at a cut, without the cost
     /// of serializing the cost table.
     fn digest(&self) -> String {
@@ -517,12 +588,8 @@ impl ExitDepthLaw {
         }
         for side in &self.sides {
             number(side.seconds.len() as f64);
-            side.seconds.iter().chain(&side.age).for_each(|&value| number(value));
-            number(side.cost.len() as f64);
-            for (&d, row) in &side.cost {
-                number(d as f64);
-                row.iter().for_each(|&value| number(value));
-            }
+            side.seconds.iter().chain(&side.age).chain(&side.covered_exact).chain(&side.covered_spread)
+                .chain(&side.covered_last).chain(&side.partial).for_each(|&value| number(value));
             number(side.changes);
             match &side.truncated {
                 Some(truncated) => [1.0, truncated.level as f64, truncated.seconds, truncated.age].into_iter().for_each(&mut number),
@@ -564,22 +631,22 @@ impl ExitDepthLaw {
 
     /// Extend K to `tracked`. The cells d < K and their costs are exact and
     /// stay; the old D ≥ K cell joins the side's truncated mass (at the
-    /// lowest level it has); κ, its information, the scores and the
-    /// outstanding forecasts are independent of K and stay.
+    /// lowest level it has) and its costs, which stop at K lots, are
+    /// dropped; κ, its information, the scores and the outstanding forecasts
+    /// are independent of K and stay.
     fn grow(&mut self, tracked: usize) {
         let old = self.tracked;
         for side in &mut self.sides {
             let (seconds, age) = (side.seconds[old], side.age[old]);
             side.seconds[old] = 0.0;
             side.age[old] = 0.0;
-            side.cost.remove(&old);
-            if seconds > 0.0 || age != 0.0 {
-                let truncated = side.truncated.get_or_insert(Truncated { level: old, seconds: 0.0, age: 0.0 });
-                truncated.seconds += seconds;
-                truncated.age += age;
+            side.covered_last.iter_mut().for_each(|cell| *cell = 0.0);
+            side.truncate(old, seconds, age);
+            for cells in [&mut side.seconds, &mut side.age, &mut side.covered_exact, &mut side.covered_spread,
+                &mut side.covered_last, &mut side.partial]
+            {
+                cells.resize(tracked + 1, 0.0);
             }
-            side.seconds.resize(tracked + 1, 0.0);
-            side.age.resize(tracked + 1, 0.0);
         }
         self.tracked = tracked;
     }
@@ -595,8 +662,11 @@ impl ExitDepthLaw {
         if self.basis != Some(basis) {
             *self = Self { basis: Some(basis), tracked, needed: Some(tracked), scale_ns: now, ..Self::default() };
             for side in &mut self.sides {
-                side.seconds = vec![0.0; tracked + 1];
-                side.age = vec![0.0; tracked + 1];
+                for cells in [&mut side.seconds, &mut side.age, &mut side.covered_exact, &mut side.covered_spread,
+                    &mut side.covered_last, &mut side.partial]
+                {
+                    *cells = vec![0.0; tracked + 1];
+                }
             }
         } else if tracked > self.tracked {
             self.grow(tracked);
@@ -612,13 +682,8 @@ impl ExitDepthLaw {
                 let middle = self.offset(standing.since_ns) + 0.5 * dt;
                 let weight = dt * (self.rate * middle).exp();
                 for (side, profile) in self.sides.iter_mut().zip(&standing.profiles) {
-                    let Some(prefix) = profile else { continue };
-                    let d = prefix.len();
-                    side.seconds[d] += weight;
-                    side.age[d] -= middle * weight;
-                    let cost = side.cost.entry(d).or_insert_with(|| vec![0.0; d]);
-                    for (sum, value) in cost.iter_mut().zip(prefix) {
-                        *sum += weight * value;
+                    if let Some(prefix) = profile {
+                        side.credit(prefix, standing.tracked, weight, -middle * weight);
                     }
                 }
             }
@@ -676,7 +741,7 @@ impl ExitDepthLaw {
                 }
             }
         }
-        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), profiles });
+        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), tracked, profiles });
     }
 
     /// Score one matured forecast and take the Newton step on κ.
@@ -859,12 +924,10 @@ impl DisposalLaw {
             .ok_or("Unknown: exit valuation lacks an eligible fee schedule")?;
         let taker_rate = fees.taker_fee_millibp as f64 / mm_core::contracts::FEE_RATE_DENOMINATOR as f64;
         let tracked = law.tracked().ok_or("Unknown: the displayed depth law has no observations yet")?;
-        // The tables this valuation builds: the law's cells and cost rows,
-        // the margins and, per side, the recursion's two value vectors.
-        let cost_cells: usize = law.sides.iter().map(|side| side.cost.values().map(Vec::len).sum::<usize>()).sum();
+        // The tables this valuation builds, each K + 1 binary64: per side
+        // the effective cells, costs, margins and the recursion's vectors.
         super::super::resource_pressure::check_solver_memory(
-            (tracked + 1).saturating_mul(std::mem::size_of::<f64>()).saturating_mul(24)
-                .saturating_add(cost_cells.saturating_mul(std::mem::size_of::<f64>())),
+            (tracked + 1).saturating_mul(std::mem::size_of::<f64>()).saturating_mul(24),
         )?;
         let margin_atoms = mark.margin_atoms()?;
         let margin = (0..=tracked).map(|lots| -> Result<f64> {
@@ -891,17 +954,7 @@ impl DisposalLaw {
                     continue;
                 }
                 let mass: Vec<f64> = effective.seconds.iter().map(|seconds| seconds / total).collect();
-                let mut covered_cost = vec![0.0; tracked + 1];
-                let mut partial_cost = vec![0.0; tracked + 1];
-                for (&d, costs) in side.cost.range(..=tracked) {
-                    let weight = effective.cost_scale[d] / total;
-                    for (m, cost) in costs.iter().enumerate().take(d) {
-                        covered_cost[m + 1] += cost * weight;
-                    }
-                    if let Some(last) = costs.last() {
-                        partial_cost[d] = last * weight;
-                    }
-                }
+                let (covered_cost, partial_cost) = side.costs(&effective, total);
                 let sign = if index == 0 { 1.0 } else { -1.0 };
                 let tau = (side.changes > 0.0).then(|| total / side.changes);
                 // A side whose recursion the solve budget cannot afford has
@@ -980,7 +1033,7 @@ impl DisposalLaw {
         // what the solve budget let each side compute.
         let computed: Vec<Option<(usize, bool)>> = sides.iter()
             .map(|side| side.as_ref().map(|side: &SideLaw| (side.valid, side.remainder.is_some()))).collect();
-        let identity = fingerprint(&("exit-depth-law-v5-independent-draw-truncated-at-window", law.digest(),
+        let identity = fingerprint(&("exit-depth-law-v6-independent-draw-truncated-at-window", law.digest(),
             contract, mark.price_atoms, margin_atoms, touch.bid_ticks, touch.ask_ticks,
             state.book.coverage.as_ref().map(|coverage| (coverage.bid_floor, coverage.ask_ceiling)),
             state.book.invalid.is_some(), fees.taker_fee_millibp, variance, horizon, computed))?;
@@ -1092,5 +1145,66 @@ impl DisposalLaw {
             return Err("Unknown: exit law has no branch".into());
         }
         Ok((TerminalExitValuation::ConditionalBranches(outcomes), at_bound))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The covered and partial sums give the costs of the per-(d, m) table
+    /// they replace, through a growth of K with a truncated cell and a
+    /// profile counted up to the old K, in O(K) memory per side.
+    #[test]
+    fn depth_costs_equal_the_per_depth_table_through_growth() {
+        let mut law = ExitDepthLaw { basis: Some((1, 1)), tracked: 4, needed: Some(4), ..ExitDepthLaw::default() };
+        for side in &mut law.sides {
+            for cells in [&mut side.seconds, &mut side.age, &mut side.covered_exact, &mut side.covered_spread,
+                &mut side.covered_last, &mut side.partial]
+            {
+                *cells = vec![0.0; 5];
+            }
+        }
+        // The table the sums replace: (d, weight, prefix) of every credit
+        // with D = d exactly, and the K the cells were counted to.
+        let mut table: Vec<(usize, f64, Vec<f64>)> = Vec::new();
+        let profile = |d: usize, seed: f64| (1..=d).map(|j| seed * j as f64 + 0.25 * (j * j) as f64).collect::<Vec<_>>();
+        let credits = [(0, 1.0), (2, 0.5), (4, 2.0), (1, 0.75), (3, 1.25), (4, 0.5), (2, 1.5)];
+        for (index, &(d, weight)) in credits.iter().enumerate() {
+            let prefix = profile(d, index as f64 + 1.0);
+            law.sides[0].credit(&prefix, 4, weight, -weight);
+            table.push((d, weight, prefix));
+        }
+        law.grow(7);
+        // The D ≥ 4 cell left for the truncated mass with its costs.
+        table.retain(|(d, _, _)| *d < 4);
+        let truncated_seconds = 2.5;
+        assert_eq!(law.sides[0].truncated.as_ref().map(|t| (t.level, t.seconds)), Some((4, truncated_seconds)));
+        // A profile counted up to the old K = 4 joins the truncated mass.
+        law.sides[0].credit(&profile(4, 9.0), 4, 0.5, -0.5);
+        assert_eq!(law.sides[0].truncated.as_ref().map(|t| t.seconds), Some(truncated_seconds + 0.5));
+        for (index, &(d, weight)) in [(5, 1.0), (7, 0.75), (2, 0.25), (6, 2.0), (4, 1.0)].iter().enumerate() {
+            let prefix = profile(d, index as f64 + 10.0);
+            law.sides[0].credit(&prefix, 7, weight, -weight);
+            table.push((d, weight, prefix));
+        }
+        let side = &law.sides[0];
+        let effective = side.effective();
+        let total: f64 = effective.seconds.iter().sum();
+        let (covered, partial) = side.costs(&effective, total);
+        for m in 1..=7 {
+            let expected: f64 = table.iter().filter(|(d, _, _)| *d >= m)
+                .map(|(d, weight, prefix)| effective.cost_scale[*d] * weight * prefix[m - 1]).sum::<f64>() / total;
+            assert!((covered[m] - expected).abs() <= 1e-12 * expected.abs().max(1.0), "covered {m}: {} {expected}", covered[m]);
+        }
+        for d in 1..7 {
+            let expected: f64 = table.iter().filter(|(cell, _, _)| *cell == d)
+                .map(|(_, weight, prefix)| effective.cost_scale[d] * weight * prefix[d - 1]).sum::<f64>() / total;
+            assert!((partial[d] - expected).abs() <= 1e-12 * expected.abs().max(1.0), "partial {d}: {} {expected}", partial[d]);
+        }
+        // Six vectors of K + 1 cells per side, whatever depths occurred.
+        for cells in [&side.seconds, &side.age, &side.covered_exact, &side.covered_spread, &side.covered_last, &side.partial] {
+            assert_eq!(cells.len(), 8);
+        }
     }
 }
