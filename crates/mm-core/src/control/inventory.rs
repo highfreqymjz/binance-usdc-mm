@@ -339,6 +339,16 @@ pub struct InventoryValues {
     /// of the recursion (chord, affine extension, carried from earlier
     /// segments).
     errors: Vec<Vec<f64>>,
+    /// Per segment and state, the bound on the state's own value error at
+    /// any time inside it, its nodes included (`calendar::CalendarOutput::
+    /// segment_errors`): the part of `errors` that is not the computed
+    /// values' distance from their chord.
+    segment_errors: Vec<Vec<f64>>,
+    /// Per segment and adjacent pair (n, n + 1), the computed difference
+    /// beyond the chord of its two node differences inside the segment
+    /// (`calendar::CalendarOutput::pair_bands`): a difference's band, not
+    /// the sum of its two values' bands.
+    pair_bands: Vec<Vec<f64>>,
     /// Per node and state, the bound on the error of that state's value
     /// there (`calendar::calendar_values`): its cycle read between truncation
     /// nodes, its ends booked at their cells' right ends, the values it reads
@@ -367,6 +377,12 @@ pub struct InventoryValues {
     /// difference of two states at one time does not (`relative`).
     common_rate: Vec<f64>,
     common_spread: Vec<f64>,
+    /// The statistical part of the whole cycles' local residuals (R3 §4,
+    /// §11: the answer laws' resolution, `calendar::Evaluated::
+    /// statistical`): the largest per cycle evaluation and its mean over
+    /// them. A prediction error of the identified model, not a numerical
+    /// one: in no error of these values, published apart.
+    statistical_residual: (f64, f64),
     /// Per node, the Funding cash per long lot settled exactly there (zero
     /// elsewhere): the node's scores include it, so V just below the node
     /// (less time left: the settlement has passed) is its score less this
@@ -596,13 +612,17 @@ impl InventoryValues {
             || self.settlements.len() != self.nodes.len()
             || self.scores.iter().chain(&self.value_errors).any(|node| node.len() != width || node.iter().any(|value| !value.is_finite()))
             || self.value_errors.iter().flatten().any(|error| *error < 0.0)
-            || self.errors.iter().any(|segment| segment.len() != width
+            || self.errors.iter().chain(&self.segment_errors).any(|segment| segment.len() != width
+                || segment.iter().any(|error| !(error.is_finite() && *error >= 0.0)))
+            || self.segment_errors.len() != self.errors.len() || self.pair_bands.len() != self.errors.len()
+            || self.pair_bands.iter().any(|segment| segment.len() != width.saturating_sub(1)
                 || segment.iter().any(|error| !(error.is_finite() && *error >= 0.0)))
             || self.reference_error.len() != width
             || self.reference_error.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.relative.len() != width.saturating_sub(1)
             || self.common_rate.len() != width || self.common_spread.len() != width
             || self.common_rate.iter().chain(&self.common_spread).any(|error| !(error.is_finite() && *error >= 0.0))
+            || ![self.statistical_residual.0, self.statistical_residual.1].iter().all(|part| part.is_finite() && *part >= 0.0)
             || self.relative.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
@@ -738,13 +758,15 @@ impl InventoryValues {
     /// finite-horizon publication adds a Funding node's cash before
     /// publishing that node, so the band above it already carries it.
     ///
-    /// The strip also carries the error of reading V in this window (#407
-    /// K6): for each inventory, the published bound on V's distance from the
-    /// chord of each segment (the width of the band beyond its two points),
-    /// plus the distance of the window's nodes from the one chord across the
-    /// window. V is within that sum of an affine function of time over the
-    /// window, so reading it at the mean of a random time in the window
-    /// differs from its expectation over that time by at most twice the sum.
+    /// The strip also carries the error of reading a difference of adjacent
+    /// values in this window (#407 K6): the computed difference's distance
+    /// from the chord of each segment (`pair_bands`), plus the distance of
+    /// the window's node differences from the one chord across the window.
+    /// The computed difference is within that sum of an affine function of
+    /// time over the window, so reading it at the mean of a random time in
+    /// the window differs from its expectation over that time by at most
+    /// twice the sum; the true difference differs from the computed one by
+    /// the two values' own errors (`segment_errors`), once each.
     pub(crate) fn point_strip(
         &self, lots: std::ops::RangeInclusive<i64>, earliest: f64, latest: f64, work: &mut dyn SolverWork,
     ) -> Result<PointValueStrip> {
@@ -762,10 +784,6 @@ impl InventoryValues {
         for node in first..=last {
             scores.extend_from_slice(&self.scores[node][start..=end]);
         }
-        // Per state: the band's reach beyond its two points over the window,
-        // its own largest over the window's segments.
-        let segments: Vec<f64> = (start..=end)
-            .map(|at| self.errors[first..last].iter().map(|segment| segment[at]).fold(0.0, f64::max)).collect();
         // Per adjacent pair (n, n + 1): the bound D_n on the error of the
         // difference V(n + 1) − V(n) read at the mean of a random time in
         // the window (`PointValueStrip::step_error`).
@@ -782,12 +800,20 @@ impl InventoryValues {
             let chord = (first + 1..=last).filter(|&node| node < last || self.settlements[node] != 0.0)
                 .map(|node| chord_at(node, difference(node)).max(chord_at(node, difference(node) - self.settlements[node])))
                 .fold(0.0, f64::max);
-            // Each state's own value error (`InventoryValues::value_errors`:
-            // the calendar's cells and truncation, the transient bound after
-            // a boundary): nothing is assumed to cancel between the two
-            // states of a pair.
-            let own = self.value_errors[first..=last].iter()
-                .map(|node| node[start + pair + 1] + node[start + pair]).fold(0.0, f64::max);
+            // The computed difference's own reach beyond each segment's chord
+            // (`pair_bands`): with the chord across the window, the computed
+            // difference is within their sum of one affine function of time.
+            let band = self.pair_bands[first..last].iter().map(|segment| segment[start + pair]).fold(0.0, f64::max);
+            // Each state's own value error at any time of the window (`segment_
+            // errors`, `value_errors` at the window's nodes: the calendar's
+            // cells and truncation, the transient bound after a boundary),
+            // once per state: the true difference is the computed one plus
+            // the two values' errors, which are not assumed to cancel.
+            let own = if first < last {
+                self.segment_errors[first..last].iter().map(|segment| segment[start + pair + 1] + segment[start + pair]).fold(0.0, f64::max)
+            } else {
+                self.value_errors[first][start + pair + 1] + self.value_errors[first][start + pair]
+            };
             // Each state's reference error once (`InventoryValues::
             // reference_error`: the forward error of the long-run solve, κ·u
             // included), and the rounding of the scores read and of their
@@ -798,9 +824,12 @@ impl InventoryValues {
             let largest = (first..=last).map(|node| scores[(node - first) * width + pair].abs()
                 .max(scores[(node - first) * width + pair + 1].abs())).fold(0.0_f64, f64::max);
             // Every bounded computation error enters the action difference's
-            // budget (R3 §7 four uncertainties, §11): the band, the chord,
-            // the values' own errors, the reference error and the rounding.
-            steps.push(2.0 * (segments[pair] + segments[pair + 1] + chord) + own + reference + 4.0 * f64::EPSILON * largest);
+            // budget (R3 §7 four uncertainties, §11): the computed
+            // difference's distance from one affine function of time (twice:
+            // read at the mean time, against its expectation over the time),
+            // the values' own errors once, the reference error and the
+            // rounding.
+            steps.push(2.0 * (band + chord) + own + reference + 4.0 * f64::EPSILON * largest);
         }
         if steps.iter().any(|step| !step.is_finite()) {
             return Err("Unknown: inventory value error is not finite".into());
@@ -1154,6 +1183,14 @@ pub struct ReferenceSolveReport {
     pub scan_complete: bool,
     pub scanned_quotes: usize,
     pub refused_quotes: usize,
+    /// The distinct reference cycles' laws (by state, cycle and allocation)
+    /// refused as not one law of their cycle by the solve's consistency
+    /// checks (the seconds held at the inventories
+    /// against the ends' first moments, beyond their rounding): counted
+    /// apart, so that a refusal is not read as another cause (#687: 5694
+    /// exact laws refused per solve looked like an improvement that ended
+    /// early).
+    pub inconsistent_laws: usize,
     /// States whose starting action came from the source reference
     /// (`WarmStart`); the others started at Wait.
     pub warm_started_states: usize,
@@ -1205,6 +1242,12 @@ pub struct ReferenceSolveReport {
     pub transient: Option<super::transient::TransientBound>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub near_boundary: Option<String>,
+    /// What became of each transient computed on the whole cycles below the
+    /// read window (`InventoryPolicy::responses`): the terminal disposal's
+    /// and the unit settlement's band, or why each was not computed. A
+    /// band not computed leaves the transient its embedded chain's bound
+    /// (`transient`); it is never replaced silently.
+    pub response_bands: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub windows_market_parameters_sha256: Option<String>,
     /// The queue calendar's error estimate reached (`kernel::QueueCalendar::
@@ -1331,11 +1374,13 @@ pub struct SolvePlan {
 pub(crate) struct ValueWindows<'a> {
     pub resolution: f64,
     pub running: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
-    /// The length tail of a cycle from its order's entry into the book
-    /// (`kernel::InventoryReview::model_cycle_running_bound`): the window of
-    /// the whole cycles' reads (`calendar::CycleWindow`), the Post's answer
-    /// delay read apart.
-    pub cycle_tail: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
+    /// The length tail of a cycle from its order's entry into the book, in
+    /// its parts (`kernel::InventoryReview::model_cycle_tail_parts`: per
+    /// time v the Keep phase's Chernoff bound, a rate it decays at past v,
+    /// and the Cancel's share never answered): the window of the whole
+    /// cycles' reads (`calendar::CycleWindow`), the Post's answer delay read
+    /// apart.
+    pub cycle_tail: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<(f64, f64, f64)>>>,
     /// Requests the calendar by the deadline of the stage it is needed in
     /// (the stage's values are computed after it).
     pub calendar: std::cell::RefCell<&'a mut dyn FnMut(Option<std::time::Instant>, &mut dyn SolverWork) -> Result<()>>,
@@ -1365,6 +1410,10 @@ pub(crate) struct FarParts {
     /// that boundary is the operating end, or a state's constant there is
     /// neither known nor one class's.
     start: Option<FarStart>,
+    /// What became of each transient computed on the whole cycles
+    /// (`InventoryPolicy::responses`): its band, or why there is none
+    /// (`ReferenceSolveReport::response_bands`).
+    bands: Vec<String>,
 }
 
 /// A transient computed on the whole cycles (`InventoryPolicy::responses`,
@@ -1556,6 +1605,24 @@ impl SolvePlan {
     }
 }
 
+/// `InventoryValues::statistical_residual` from the line's evaluation per
+/// state (`calendar::CalendarOutput::residuals`) and, near a boundary, the
+/// recursion's largest and sum over its evaluations: the largest of both,
+/// and the mean over the recursion's evaluations (else over the quoting
+/// states the line evaluated).
+fn statistical(line: &[f64], recursion: Option<((f64, f64), usize)>) -> (f64, f64) {
+    let quoting: Vec<f64> = line.iter().copied().filter(|part| *part > 0.0).collect();
+    let line_largest = quoting.iter().copied().fold(0.0_f64, f64::max);
+    let line_mean = if quoting.is_empty() { 0.0 } else { quoting.iter().sum::<f64>() / quoting.len() as f64 };
+    let statistical = match recursion {
+        Some(((largest, sum), evaluations)) if evaluations > 0 => (largest.max(line_largest), sum / evaluations as f64),
+        _ => (line_largest, line_mean),
+    };
+    eprintln!("inventory values: statistical part of the cycles' local residual (the answer laws' resolution, published apart): largest {:.3e}, mean {:.3e}",
+        statistical.0, statistical.1);
+    statistical
+}
+
 impl InventoryPolicy {
     /// Values of the fixed published policy on the finite calendar (#407 K6,
     /// final design §10): from the authorized terminal disposal at t = 0,
@@ -1585,7 +1652,7 @@ impl InventoryPolicy {
     /// A state of no closed class takes the largest of every class's. The
     /// bounds without the Cancel answer law's steps are logged beside.
     fn far_error(
-        &self, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution, residuals: &[Vec<f64>; 2], work: &mut dyn SolverWork,
+        &self, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution, residuals: &[Vec<f64>; 3], work: &mut dyn SolverWork,
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
         let count = self.states.len();
         let quoting = |at: usize| self.states[at].reference_action.is_some();
@@ -1606,6 +1673,12 @@ impl InventoryPolicy {
         let spread = |at: usize| spreads[at].unwrap_or(spread_cap);
         let relative = (0..count.saturating_sub(1)).map(|at| pairs[at].unwrap_or(pair_cap) + spread(at).max(spread(at + 1))).collect();
         Ok((relative, (0..count).map(|at| rates[at].unwrap_or(rate_cap)).collect(), (0..count).map(spread).collect()))
+    }
+
+    /// The widest window of times a settlement can happen in, seconds
+    /// before its latest (`calendar::CalendarInputs::funding_window`).
+    fn funding_window(&self) -> f64 {
+        self.funding.iter().map(|cash| (cash.earliest_remaining_seconds - cash.remaining_seconds).max(0.0)).fold(0.0_f64, f64::max)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1634,7 +1707,7 @@ impl InventoryPolicy {
             let CalendarBase { terminal, holding, step_seconds, window: cycle_window } = self.calendar_base(horizon, now, laws, constraints, windows, work)?;
             let line_inputs = CalendarInputs {
                 lots: self.states.iter().map(|state| state.lots).collect(), actions: self.calendar_actions(allocations)?, holding: &holding,
-                terminal: &terminal, funding: Vec::new(), request_weight: constraints.resources[super::reward::REQUESTS],
+                terminal: &terminal, funding: Vec::new(), funding_window: 0.0, request_weight: constraints.resources[super::reward::REQUESTS],
                 capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS], gain: &solution.gain, bias: &solution.bias,
                 step_seconds, window: cycle_window, resolution: windows.resolution, start: None, band: None,
             };
@@ -1653,11 +1726,14 @@ impl InventoryPolicy {
             let values = InventoryValues {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
                 nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![errors.clone()],
+                // Lines: no difference departs from its chord.
+                segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; count.saturating_sub(1)]],
                 value_errors: vec![errors; 2], settlements: vec![0.0; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false, relative,
                 // A far value is read at any time: its gain carries the far
                 // part's common rate beside its own certified error.
                 common_rate: common_rate.clone(), common_spread,
+                statistical_residual: statistical(&residuals[2], None),
                 far: Some(FarValues {
                     constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(),
                     gain_error: solution.gain_error + common_rate.iter().copied().fold(0.0_f64, f64::max),
@@ -1677,9 +1753,10 @@ impl InventoryPolicy {
         let actions = self.calendar_actions(allocations)?;
         let inputs = CalendarInputs {
             lots: self.states.iter().map(|state| state.lots).collect(), actions, holding: &holding, terminal: &terminal, funding,
+            funding_window: self.funding_window(),
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-            gain: &solution.gain, bias: &solution.bias, step_seconds, window: cycle_window, resolution: windows.resolution,
+            gain: &solution.gain, bias: &solution.bias, step_seconds, window: cycle_window.clone(), resolution: windows.resolution,
             // Near a boundary the recursion starts at the settlement below
             // the read window (the segment's transient bound carried as its
             // error), not at the operating end.
@@ -1715,8 +1792,18 @@ impl InventoryPolicy {
                 }
                 if node > 0 {
                     for at in 0..count {
+                        // The trivial bound is of the true value from the
+                        // published chord (the line within the span); a
+                        // state's own error in `segment_errors` is from its
+                        // computed values inside the segment, which stand
+                        // off that chord by its band less its own error
+                        // (`CalendarOutput::errors`): clamped, the own
+                        // error carries that distance too.
+                        let off = (output.errors[node - 1][at] - output.segment_errors[node - 1][at]).max(0.0);
                         let error = &mut output.errors[node - 1][at];
                         *error = error.min(segment[at].max(trivial[at]));
+                        let own = &mut output.segment_errors[node - 1][at];
+                        *own = own.min(segment[at].max(trivial[at]) + off);
                     }
                 }
                 segment = trivial;
@@ -1738,10 +1825,12 @@ impl InventoryPolicy {
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
+            segment_errors: output.segment_errors, pair_bands: output.pair_bands,
             value_errors: output.value_errors, settlements: output.settlements,
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count], proved: false, relative, common_rate, common_spread,
+            statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
         };
@@ -1798,10 +1887,32 @@ impl InventoryPolicy {
             }
             times.push(horizon);
             work.charge(times.len())?;
-            let tails = (windows.cycle_tail.borrow_mut())(&times, work)?;
-            if tails.len() != times.len() || tails.iter().any(|tail| !(0.0..=1.0).contains(tail)) {
+            let parts = (windows.cycle_tail.borrow_mut())(&times, work)?;
+            if parts.len() != times.len() || parts.iter().any(|&(chernoff, rate, unanswered)| !(chernoff >= 0.0 && chernoff.is_finite())
+                || !(rate >= 0.0 && rate.is_finite()) || !(0.0..=1.0).contains(&unanswered))
+            {
                 return Err("invalid cycle length tail".into());
             }
+            // P(σ > v) ≤ the Chernoff bound and the share never answered,
+            // within one and not above an earlier time's
+            // (`kernel::InventoryReview::model_cycle_running_bound`).
+            let mut tails = Vec::with_capacity(parts.len());
+            for &(chernoff, _, unanswered) in &parts {
+                let tail = (chernoff + unanswered).clamp(0.0, 1.0);
+                tails.push(tails.last().map_or(tail, |&before: &f64| before.min(tail)));
+            }
+            // E[(σ − T)⁺] past the last time T: within the Chernoff bound
+            // over its rate when nothing is left unanswered (the bound decays
+            // as chernoff·e^{−rate (s − T)}); none where a share never ends
+            // or the bound does not decay (`CycleWindow::beyond_last`).
+            let &(chernoff, rate, unanswered) = parts.last().ok_or("invalid cycle length tail")?;
+            let beyond_last = if tails[tails.len() - 1] <= 0.0 {
+                Some(0.0)
+            } else if unanswered <= 0.0 && rate > 0.0 {
+                Some(chernoff.min(1.0) / rate)
+            } else {
+                None
+            };
             let disposal_range = terminal.iter().copied().fold(f64::NEG_INFINITY, f64::max)
                 - terminal.iter().copied().fold(f64::INFINITY, f64::min);
             // Every cycle of the recursion's span leaves its tail: the
@@ -1814,10 +1925,11 @@ impl InventoryPolicy {
             let cut = tails.iter().position(|&tail| tail <= target).unwrap_or(tails.len() - 1);
             let beyond_seconds: f64 = (cut..times.len() - 1).map(|at| tails[at] * (times[at + 1] - times[at])).sum();
             super::calendar::CycleWindow {
-                seconds: times[cut], mass: tails[cut], beyond_seconds, unresolved: tails[tails.len() - 1],
+                seconds: times[cut], mass: tails[cut], beyond_seconds, unresolved: tails[tails.len() - 1], beyond_last,
+                tails: times.iter().copied().zip(tails.iter().copied()).collect(),
             }
         } else {
-            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 }
+            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() }
         };
         Ok(CalendarBase { terminal, holding, step_seconds, window })
     }
@@ -1841,12 +1953,13 @@ impl InventoryPolicy {
         &self, horizon: f64, low: f64, laws: &[&super::smdp::ReviewLaw], allocations: &[Option<super::kernel::CycleAllocation>],
         solution: &super::smdp::Solution, classes: &[Option<usize>], settlements: &[(f64, f64)], constraints: &OperatingConstraints,
         windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
-    ) -> Result<(Option<Response>, Option<Response>)> {
+    ) -> Result<(Option<Response>, Option<Response>, Vec<String>)> {
         use super::calendar::{BandRequest, CalendarInputs, CalendarStart, calendar_values};
         let count = self.states.len();
         if !(low > 0.0) {
-            return Ok((None, None));
+            return Ok((None, None, vec!["no response computed: the read window reaches the operating end, no boundary below it".into()]));
         }
+        let outcomes = std::cell::RefCell::new(Vec::new());
         let CalendarBase { terminal, holding, step_seconds, window } = self.calendar_base(horizon, horizon, laws, constraints, windows, work)?;
         let width = windows.resolution / (2.0 * (settlements.len() + 1) as f64);
         let lots: Vec<i64> = self.states.iter().map(|state| state.lots).collect();
@@ -1854,40 +1967,55 @@ impl InventoryPolicy {
             let origin = start.as_ref().map_or(0.0, |start| start.time);
             let inputs = CalendarInputs {
                 lots: lots.clone(), actions: self.calendar_actions(allocations)?, holding: &holding, terminal: &terminal, funding,
+                funding_window: self.funding_window(),
                 request_weight: constraints.resources[super::reward::REQUESTS],
                 capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-                gain: &solution.gain, bias: &solution.bias, step_seconds, window, resolution: windows.resolution, start,
+                gain: &solution.gain, bias: &solution.bias, step_seconds, window: window.clone(), resolution: windows.resolution, start,
                 band: Some(BandRequest { groups: classes, width }),
             };
             let band = match calendar_values(&inputs, horizon, low, low, None, work) {
                 Ok(output) => output.band,
                 Err(reason) if reason.starts_with("Unknown") => {
-                    eprintln!("inventory values: no band of the {name} response ({reason})");
+                    let outcome = format!("no band of the {name} response ({reason})");
+                    eprintln!("inventory values: {outcome}");
+                    outcomes.borrow_mut().push(outcome);
                     return Ok(None);
                 }
                 Err(reason) => return Err(reason),
             };
             let Some(band) = band else {
-                eprintln!("inventory values: no band of the {name} response within {:.0} s", low - origin);
+                let outcome = format!("no band of the {name} response within {:.0} s", low - origin);
+                eprintln!("inventory values: {outcome}");
+                outcomes.borrow_mut().push(outcome);
                 return Ok(None);
             };
-            eprintln!("inventory values: band of the {name} response {:.0} s after its boundary ({} whole-cycle times): width {:.3e} (requested {width:.3e}, {}), the values' own amplitude {:.3e}, tail {:.3e}/s",
+            let outcome = format!("band of the {name} response {:.0} s after its boundary ({} whole-cycle times): width {:.3e} (requested {width:.3e}, {}), the values' own amplitude {:.3e}, tail {:.3e}/s",
                 band.time - origin, band.steps, band.width, if band.resolved { "resolved" } else { "numerically unresolved" }, band.amplitude,
                 band.tail);
+            eprintln!("inventory values: {outcome}");
+            outcomes.borrow_mut().push(outcome);
             Ok(Some(Response {
                 from: band.time - origin, middle: band.middle.iter().map(|middle| middle / scale).collect(),
                 half: band.half.iter().map(|half| half / scale).collect(), tail: band.tail / scale,
             }))
         };
-        let cut = self.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
-            .all(|cycle| !cycle.truncated.is_empty());
-        let end = if cut {
+        // The terminal disposal's response closes the cycles that run into
+        // the end: it needs every published cycle cut at the calendar's
+        // nodes, which only a solved queue calendar gives (`ValueWindows::
+        // calendar`; `evaluate` tests again once it is solved).
+        let cycles: Vec<_> = self.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref())).collect();
+        let uncut = cycles.iter().filter(|cycle| cycle.truncated.is_empty()).count();
+        let end = if uncut == 0 {
             let funding = self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0)
                 .map(|cash| cash.point_cash_per_long_lot.map(|per_lot| (cash.remaining_seconds, per_lot))
                     .ok_or_else(|| -> String { "Unknown: a Funding settlement's cash has no point law".into() }))
                 .collect::<Result<Vec<_>>>()?;
             run("terminal disposal's", funding, None, 1.0, work)?
         } else {
+            let outcome = format!("no band of the terminal disposal's response: {uncut} of {} published cycles are not cut at the calendar's nodes (no queue calendar solved yet)",
+                cycles.len());
+            eprintln!("inventory values: {outcome}");
+            outcomes.borrow_mut().push(outcome);
             None
         };
         let largest = settlements.iter().map(|&(_, cash)| cash.abs()).fold(0.0_f64, f64::max);
@@ -1903,9 +2031,12 @@ impl InventoryPolicy {
                 };
                 run("settlement's", vec![(time, largest)], Some(start), largest, work)?
             }
-            _ => None,
+            _ => {
+                outcomes.borrow_mut().push("no settlement's response: no settlement with cash below the read window".into());
+                None
+            }
         };
-        Ok((end, unit))
+        Ok((end, unit, outcomes.into_inner()))
     }
 
     /// Whether the values of the policy `laws` (evaluated as `solution`) may
@@ -2044,11 +2175,39 @@ impl InventoryPolicy {
                 laws[at].seconds + quote.cycle.as_deref().map_or(0.0, |cycle| 0.5 * (cycle.post.seconds.1 - cycle.post.seconds.0))
             })).fold(0.0_f64, f64::max);
             // The transients as computed on the whole cycles (`responses`).
-            let (terminal_band, funding_band) = if whole && quoting.iter().any(|&quotes| quotes) {
-                self.responses(horizon, low, laws, allocations, solution, &classes, &boundaries[1..], constraints, windows, work)?
+            let (terminal_band, funding_band, mut bands) = if !whole {
+                (None, None, vec!["no response computed: a published cycle is not read whole (a share of its commands never answered)".into()])
+            } else if !quoting.iter().any(|&quotes| quotes) {
+                (None, None, vec!["no response computed: no state quotes".into()])
             } else {
-                (None, None)
+                self.responses(horizon, low, laws, allocations, solution, &classes, &boundaries[1..], constraints, windows, work)?
             };
+            // One unit response serves every settlement (R3 §10) only where
+            // the recursion after each is the same one shifted in time and
+            // scaled by its cash: its cash at every state is its point cash
+            // per long lot times the state's lots (no cash that is not
+            // linear in the inventory). The policy, its laws and the solve's
+            // constraints are one for the whole horizon here; a settlement
+            // that changed them would be a new segment. (Each settlement is
+            // placed at its latest time, as everywhere in the calendar.)
+            let mut unreused = None;
+            let funding_band = funding_band.filter(|_| {
+                let failed = self.funding.iter().filter(|cash| 0.0 < cash.remaining_seconds && cash.remaining_seconds <= low).find(|cash| {
+                    cash.point_cash_per_long_lot.is_none_or(|per_lot| cash.cash_by_state.len() != count
+                            || (0..count).any(|at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64)))
+                });
+                if let Some(cash) = failed {
+                    let outside = cash.point_cash_per_long_lot.and_then(|per_lot| (0..count.min(cash.cash_by_state.len()))
+                        .find(|&at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64))
+                        .map(|at| (self.states[at].lots, cash.cash_by_state[at], per_lot * self.states[at].lots as f64)));
+                    let outcome = format!("the settlement's response not reused: the settlement {:.0} s before the end is not a scaled shift of the unit response (a state's cash outside its point times its lots: {outside:?})",
+                        cash.remaining_seconds);
+                    eprintln!("inventory values: {outcome}");
+                    unreused = Some(outcome);
+                }
+                failed.is_none()
+            });
+            bands.extend(unreused);
             let mut tail = windows.running.borrow_mut();
             let mut capped = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
                 let tails = (**tail)(seconds, work)?;
@@ -2128,9 +2287,10 @@ impl InventoryPolicy {
             // from it), and the constants stay as they are.
             let moving: Vec<usize> = (0..count).filter(|&at| !waits_for_ever(at)).collect();
             let banded = |time: f64, until: f64, upto: usize, running: &mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>,
-                          work: &mut dyn SolverWork| -> Result<(f64, Option<Vec<f64>>)> {
+                          work: &mut dyn SolverWork| -> Result<(f64, Option<Vec<f64>>, Option<f64>)> {
                 let settled = &boundaries[1..upto];
                 let funded = funding_band.as_ref().filter(|band| settled.iter().all(|&(at, _)| time - at >= band.from));
+                let mut banded = None;
                 if let (Some(end), true) = (terminal_band.as_ref().filter(|band| time >= band.from), settled.is_empty() || funded.is_some()) {
                     let mut constants = end.middle.clone();
                     let mut errors: Vec<f64> = end.half.iter().map(|half| half + end.tail * (until - end.from)).collect();
@@ -2142,7 +2302,7 @@ impl InventoryPolicy {
                             }
                         }
                     }
-                    return Ok((moving.iter().map(|&at| errors[at]).fold(0.0_f64, f64::max), Some(constants)));
+                    banded = Some((moving.iter().map(|&at| errors[at]).fold(0.0_f64, f64::max), constants));
                 }
                 let mut error = contraction.bound(0.0, time, terminal_span, running, work)?.bound;
                 for (&(at, cash), &added) in settled.iter().zip(&increments) {
@@ -2155,7 +2315,13 @@ impl InventoryPolicy {
                         None => added,
                     };
                 }
-                Ok((error, None))
+                // The bands only where they are narrower than the embedded
+                // chain's bound.
+                Ok(match banded {
+                    Some((banded, constants)) if banded < error => (banded, Some(constants), None),
+                    Some((banded, _)) => (error, None, Some(banded)),
+                    None => (error, None, None),
+                })
             };
             // The start's error from the bands: with the constants, the
             // previous segment's line is the bands' and holds within the
@@ -2164,7 +2330,7 @@ impl InventoryPolicy {
             if let (Some(start), true) = (start.as_mut(), boundaries.len() >= 2) {
                 let upto = boundaries.len() - 1;
                 let (to, cash) = boundaries[upto];
-                let (error, banded_constants) = banded(to, to, upto, &mut *running, work)?;
+                let (error, banded_constants, _) = banded(to, to, upto, &mut *running, work)?;
                 if let (Some(banded_constants), Some(end)) = (banded_constants, terminal_band.as_ref()) {
                     let from = boundaries[1..upto].iter().filter_map(|&(at, _)| funding_band.as_ref().map(|band| at + band.from))
                         .fold(end.from, f64::max);
@@ -2204,7 +2370,21 @@ impl InventoryPolicy {
             let (boundary, _) = *boundaries.last().ok_or("no boundary below the read window")?;
             let mut bound = contraction.bound(boundary, low - boundary, span, &mut *running, work)?;
             bound.window = contraction.window(span, windows.resolution, horizon - boundary, &mut *running, work)?;
-            let (banded_error, banded_constants) = banded(low, now, boundaries.len(), &mut *running, work)?;
+            let (banded_error, banded_constants, wider) = banded(low, now, boundaries.len(), &mut *running, work)?;
+            if let Some(wider) = wider {
+                bands.push(format!("the bands not used at the read window: {wider:.3e}, wider than the embedded chain's bound {banded_error:.3e} carried from the end"));
+            }
+            // The bands also only where they are narrower than the bound
+            // carried segment by segment (`bound`), not only than the chain's
+            // from the end with each settlement's increment undamped.
+            let banded_constants = match banded_constants {
+                Some(constants) if banded_error < bound.bound => Some(constants),
+                Some(_) => {
+                    bands.push(format!("the bands not used at the read window: {banded_error:.3e}, not narrower than the bound carried by segment {:.3e}", bound.bound));
+                    None
+                }
+                None => None,
+            };
             let mut near = (!(bound.bound.min(banded_error) <= windows.resolution)).then(|| format!(
                 "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}; by the bands {banded_error:.3e}), above the ranking precision {:.3e}; window {:?}",
                 bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
@@ -2227,7 +2407,7 @@ impl InventoryPolicy {
                 bound.bound = bound.bound.min(banded_error);
             }
             let exact = (0..count).map(waits_for_ever).collect();
-            Ok((FarParts { bound, constants, classes, exact, start }, near, inside))
+            Ok((FarParts { bound, constants, classes, exact, start, bands }, near, inside))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
@@ -2310,7 +2490,7 @@ impl InventoryPolicy {
         // anchor of the class that holds it.
         let anchor = index(0).ok_or("Unknown: zero inventory is outside the reference lattice")?;
         let waits: Vec<ReviewLaw> = self.states.iter().enumerate()
-            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)], successor_seconds: vec![state.wait.1], successor_seconds_slack: 0.0 }).collect();
+            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)], successor_seconds: vec![state.wait.1] }).collect();
         // Reward per second of holding each inventory with no order: its
         // price drift, path risk and margin, from its own Wait law.
         let holding: Vec<f64> = waits.iter().map(|wait| wait.reward / wait.seconds).collect();
@@ -2322,6 +2502,9 @@ impl InventoryPolicy {
         // there (a rejected Post's wait at `at` included), and the inventory
         // it ends at; with its expected requests. None when a fill would
         // leave the lattice.
+        // The laws refused, each once: by its state, its cycle and its
+        // allocation (one law is valued again in later rounds).
+        let inconsistent = std::cell::RefCell::new(std::collections::HashSet::<(usize, usize, Vec<u64>)>::new());
         let cycle_law = |cycle: &ReferenceCycle, allocation: &CycleAllocation, at: usize| -> Option<(ReviewLaw, f64)> {
             let law = cycle.law(allocation).ok()?;
             let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
@@ -2354,7 +2537,9 @@ impl InventoryPolicy {
             let magnitude: f64 = law.holding.iter().chain(&law.ended_seconds).map(|seconds| seconds.abs()).sum();
             let tolerance = rounding / (1.0 - rounding) * magnitude;
             if !((held_seconds - ended_seconds).abs() <= tolerance) {
-                eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends");
+                eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends (apart {:.3e}, rounding {tolerance:.3e})", held_seconds - ended_seconds);
+                inconsistent.borrow_mut().insert((at, std::ptr::from_ref(cycle) as usize,
+                    allocation.accepted.iter().chain([&allocation.rejected, &allocation.rejected_seconds]).map(|share| share.to_bits()).collect()));
                 return None;
             }
             // The rejected mass ends back at `at`, with the unfilled; each
@@ -2380,7 +2565,7 @@ impl InventoryPolicy {
                 }
             }
             reward += (holding[at] - capital_weight * cycle.rejection.margin) * post;
-            let review = ReviewLaw { reward, seconds: law.seconds + post, successors, successor_seconds, successor_seconds_slack: law.seconds_slack };
+            let review = ReviewLaw { reward, seconds: law.seconds + post, successors, successor_seconds };
             review.validate(count).ok().map(|()| (review, law.requests))
         };
         // The law of a cycle at `at` that is worst under `solution`'s values
@@ -2913,7 +3098,7 @@ impl InventoryPolicy {
                 }};
             }
             let (parts, near, inside) = policy.far_test(horizon, now, remaining.lower, window, &published, allocations, whole, &reference, constraints, value_windows, work)?;
-            let (parts, near) = (Some(parts), near.or_else(|| inside.clone()));
+            let (mut parts, mut near, mut inside) = (Some(parts), near.or_else(|| inside.clone()), inside);
             // A recursion that starts at the settlement below the read window
             // reads every cycle whole (`calendar::calendar_values`): only one
             // that starts at the operating end closes cycles there, or one
@@ -2927,6 +3112,17 @@ impl InventoryPolicy {
             if let Some(reason) = &near && !from_settlement && !value_windows.calendar_ready.get() {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
                 solve_calendar!();
+                // The published cycles are now cut at the calendar's nodes:
+                // the terminal disposal's response is computed on them
+                // (`responses`), and the boundary tested again with it.
+                if calendar_solved == Some(true) {
+                    let (again, again_near, again_inside) = policy.far_test(horizon, now, remaining.lower, window, &published, allocations, whole,
+                        &reference, constraints, value_windows, work)?;
+                    if let Some(reason) = &again_near {
+                        eprintln!("inventory values near a boundary on the calendar: {reason}");
+                    }
+                    (parts, near, inside) = (Some(again), again_near.or_else(|| again_inside.clone()), again_inside);
+                }
             }
             if let (Some(solved), Some(calendar)) = (calendar_solved, calendar) {
                 plan.complete(calendar, if solved { 1.0 } else { 0.0 });
@@ -2938,6 +3134,7 @@ impl InventoryPolicy {
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its error.
             let far_publication = inside.is_none() && (near.is_none() || value_windows.calendar_failed.get());
+            let bands = parts.as_ref().map_or_else(Vec::new, |parts| parts.bands.clone());
             let computed = policy.finite_horizon_values(
                 horizon, now, remaining.lower, window, &published, allocations, &reference, constraints, value_windows, parts.clone(),
                 far_publication, if far_publication { deadline } else { None }, work,
@@ -2957,7 +3154,7 @@ impl InventoryPolicy {
                 }
                 (computed, _) => computed?,
             };
-            Ok::<_, String>((values, at_now, slope, compared, reference, stopped, completed, measured, near))
+            Ok::<_, String>((values, at_now, slope, compared, reference, stopped, completed, measured, (near, bands)))
         };
         // A quote's advantage at the clock over waiting at its state through
         // the same clock, and the bound on its error (#407 P0 A: one
@@ -3043,7 +3240,7 @@ impl InventoryPolicy {
         // calendar values are of the same law.
         let mut published_allocations: Vec<Option<CycleAllocation>>;
         (published_laws, published_requests, published_allocations) = joint(&self, &seed, work)?;
-        let (mut values, at_now, slope, compared, mut reference, mut values_stopped, completed, mut measured_windows, mut near_boundary) =
+        let (mut values, at_now, slope, compared, mut reference, mut values_stopped, completed, mut measured_windows, (mut near_boundary, mut response_bands)) =
             evaluate(&mut self, &published_laws, &published_allocations, &mut *plan, stages[1], Some(calendar_stage), &mut scan, work)?;
         plan.complete(stages[1], completed);
         let mut advantage = advantages(&self, &values, &at_now, &slope, &compared, work)?;
@@ -3093,9 +3290,10 @@ impl InventoryPolicy {
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
             (published_laws, published_requests, published_allocations) = joint(&self, &reference, work)?;
-            let (again, at_now, slope, compared, again_reference, again_stopped, completed, again_windows, again_near) =
+            let (again, at_now, slope, compared, again_reference, again_stopped, completed, again_windows, (again_near, again_bands)) =
                 evaluate(&mut self, &published_laws, &published_allocations, &mut *plan, stages[2], None, &mut scan, work)?;
             near_boundary = again_near;
+            response_bands = again_bands;
             plan.complete(stages[2], completed);
             values = again;
             reference = again_reference;
@@ -3232,7 +3430,7 @@ impl InventoryPolicy {
             stages: Vec::new(),
             scan_complete,
             scanned_quotes: quotes.len(),
-            refused_quotes: refused,
+            refused_quotes: refused, inconsistent_laws: inconsistent.borrow().len(),
             warm_started_states: warm_started,
             improvement_rounds: rounds,
             improvement_stopped: stopped,
@@ -3251,6 +3449,7 @@ impl InventoryPolicy {
             far_from_boundary: values.far.is_some(),
             transient: measured_windows,
             near_boundary,
+            response_bands,
             windows_market_parameters_sha256: None,
             calendar_estimate: None,
             calendar_value_error: None,
@@ -3352,11 +3551,11 @@ mod adaptive_budget_tests {
     #[test]
     fn a_stopped_solve_needs_at_least_what_its_completed_work_shows() {
         let report = ReferenceSolveReport {
-            scan_complete: false, scanned_quotes: 0, refused_quotes: 0, warm_started_states: 0, improvement_rounds: 0,
+            scan_complete: false, scanned_quotes: 0, refused_quotes: 0, inconsistent_laws: 0, warm_started_states: 0, improvement_rounds: 0,
             improvement_stopped: SolveStop::TimeBudget { round: 1 }, materialized: 0, materialize_failed: 0, classes: 1,
             residual: 0.0, gain_residual: 0.0, forward_error: 0.0, condition: 1.0, ordering: None, evaluation_failed: None,
             materialization_stopped: None, values_stopped: None, queue_law_unavailable: None, far_from_boundary: false,
-            transient: None, near_boundary: None, windows_market_parameters_sha256: None, calendar_estimate: None,
+            transient: None, near_boundary: None, response_bands: Vec::new(), windows_market_parameters_sha256: None, calendar_estimate: None,
             calendar_value_error: None, budget_stops: vec!["quote scan".into()],
             stages: vec![
                 measure("waiting laws", 1.0, 3.0, Some(0.5), 1.0),
@@ -3387,9 +3586,10 @@ mod tests {
         let errors = vec![0.0; 4];
         let at = |clock: f64, now: f64| InventoryValues {
             horizon: 20.0, lots: lots.clone(), nodes: vec![0.0, now], scores: vec![scores(0.0), scores(now)],
-            errors: vec![errors.clone()], value_errors: vec![errors.clone(), errors.clone()],
+            errors: vec![errors.clone()], segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; errors.len() - 1]],
+            value_errors: vec![errors.clone(), errors.clone()],
             settlements: vec![0.0; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
-            relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], far: None, unknown_constants: None,
+            relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
         };
         let (early, late) = (at(10.0, 10.0), at(20.0, 20.0));
         let (early_error, late_error) = (early.clock_error(0).unwrap(), late.clock_error(0).unwrap());
@@ -3413,15 +3613,22 @@ mod tests {
         let errors = vec![small, small, small, large];
         let values = InventoryValues {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
-            errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors],
-            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], far: None, unknown_constants: None,
+            errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
+            pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
+            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
         };
         let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
-        // Band 2·(2 small), each state's own value error once: 6 small.
+        // D = 2·(the difference's band + chord) + each state's own value
+        // error once + reference + rounding (`point_strip`). The scores are
+        // affine with equal slopes: no band and no chord. Each near pair
+        // carries its two small errors.
         let near = strip.step_error(-1..=1);
-        assert!(near <= 6.0 * small + 1e-12, "{near}");
-        // The pair with the far state carries its large error.
-        assert!(strip.step_error(1..=2) >= 2.0 * large);
+        assert!(near <= 2.0 * small + 1e-12, "{near}");
+        // The pair (1, 2) carries the large error of state 2 once and the
+        // small one of state 1 once: nothing less, and not the near states'
+        // or a multiple of its own.
+        let far = strip.step_error(1..=2);
+        assert!(far >= large + small && far <= large + small + 1e-12, "{far}");
     }
 
     /// #407 P0 B: a common level B of every value cancels in a signed
@@ -3439,8 +3646,9 @@ mod tests {
             let values = InventoryValues {
                 horizon: 20.0, lots: vec![-1, 0, 1, 2], nodes: vec![0.0, 10.0, 20.0],
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
-                errors: vec![errors.clone(), errors.clone()], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
-                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], far: None, unknown_constants: None,
+                errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
+                pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
+                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             };
             let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
             // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).
