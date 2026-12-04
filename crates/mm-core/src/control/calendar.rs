@@ -3078,8 +3078,14 @@ mod tests {
                 gain: &zeros, bias: &zeros, step_seconds: 1.0, window: window.clone(), resolution: 1e-4,
                 start: start(vec![c, 2.0 * c]), band,
             };
-            let mut work: usize = 1 << 26;
-            calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work).unwrap()
+            // A count of work units, not a clock: the same on any machine.
+            let budget: usize = 1 << 30;
+            let mut work = budget;
+            let banded = inputs.band.is_some();
+            let output = calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work)
+                .unwrap_or_else(|reason| panic!("unit response (band {banded}): {reason} after {} work units", budget - work));
+            eprintln!("unit response (band {banded}): {} times, {} work units", output.times, budget - work);
+            output
         };
         let band = unit(Some(BandRequest { groups: &groups, width: 1e-12, kind: BandKind::UnitResponse })).band.unwrap();
         assert_eq!(band.tail, 0.0);
@@ -3108,8 +3114,13 @@ mod tests {
                 gain: &zeros, bias: &zeros, step_seconds: 1.0, window: window.clone(), resolution: 1e-4,
                 start: start(vec![0.0, 0.0]), band,
             };
-            let mut work: usize = 1 << 26;
-            calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work).unwrap()
+            let budget: usize = 1 << 30;
+            let mut work = budget;
+            let banded = inputs.band.is_some();
+            let output = calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work)
+                .unwrap_or_else(|reason| panic!("line (band {banded}): {reason} after {} work units", budget - work));
+            eprintln!("line (band {banded}): {} times, {} work units", output.times, budget - work);
+            output
         };
         let drifting = line(Some(BandRequest { groups: &groups, width: 1e-12, kind: BandKind::Transient })).band.unwrap();
         let later = line(None);
