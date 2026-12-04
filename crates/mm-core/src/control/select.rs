@@ -2330,9 +2330,18 @@ impl LiveScan<'_> {
         // One binary-searched node per knot (`CommandClock::standing`).
         let search = (usize::BITS - self.clock.points().leading_zeros()) as usize + 1;
         work.charge(knots.len().saturating_mul(search.saturating_mul(3))).spent()?;
+        // Each failure under its own cause: the answer law has no point at
+        // a time (the model's), its survival at the age is no probability
+        // (the arithmetic's), or it outlasts the published windows (their
+        // coverage).
+        let alive = |seconds: f64| self.clock.standing(life, 0.0, seconds).map(|node| node.live);
+        let start = alive(elapsed).model()?;
+        if !(0.0..=1.0).contains(&start) {
+            return Err(Unvalued::numerical("Unknown: the command answer law's survival is not a probability"));
+        }
         let lawless = std::cell::Cell::new(false);
         let flight = std::rc::Rc::new(self.continuation.in_flight(
-            &knots, &|seconds| self.clock.standing(life, 0.0, seconds).map(|node| node.live).inspect_err(|_| lawless.set(true)), elapsed,
+            &knots, &|seconds| alive(seconds).inspect_err(|_| lawless.set(true)), elapsed,
         ).map_err(|reason| if lawless.get() { Unvalued::model(reason) } else { Unvalued::coverage(reason) })?);
         self.flights.borrow_mut().insert(key, std::rc::Rc::clone(&flight));
         Ok(flight)
@@ -2425,6 +2434,12 @@ impl LiveScan<'_> {
             Some((measure, ..)) => self.lot_at(side, Some(measure), x, work)?,
             None => table.lot(x).coverage()?,
         };
+        // Past the held table the position has no value (its coverage); a
+        // failure within it is a table without the row's service measure
+        // (the model's).
+        if !table.covers(x) {
+            return Err(Unvalued::coverage("Unknown: queue position past the held queue continuation"));
+        }
         // [fill, mark, their variations across the unanswered share and
         // every window]: the law's thinning can move the conditional mass
         // to any of them, also to one the estimate gives no weight.
@@ -2432,7 +2447,7 @@ impl LiveScan<'_> {
         let (mut fills, mut marks) = ([lot.fill; 2], [lot.mark; 2]);
         for (node, &weight) in flight.weights.iter().enumerate().skip(1) {
             let (within, within_mark) = match served {
-                Some((measure, pmf, impact)) => table.window_after(node, measure, pmf, impact, 0.0, x).coverage()?,
+                Some((measure, pmf, impact)) => table.window_after(node, measure, pmf, impact, 0.0, x).model()?,
                 None => table.window(node, x).coverage()?,
             };
             fill += weight * within;
@@ -2460,7 +2475,10 @@ impl LiveScan<'_> {
             Some(measure) => {
                 let pmf = self.pmfs.get(measure).ok_or("queue service measure outside the market law").numerical()?;
                 work.charge(kernel::QueueContinuation::work(pmf)).spent()?;
-                table.lot_after(measure, pmf, self.review.impact_pmf(measure).model()?, 0.0, x).coverage()
+                if !table.covers(x) {
+                    return Err(Unvalued::coverage("Unknown: queue position past the held queue continuation"));
+                }
+                table.lot_after(measure, pmf, self.review.impact_pmf(measure).model()?, 0.0, x).model()
             }
             None => table.lot(x).coverage(),
         }, work);
@@ -4650,7 +4668,7 @@ fn score_live_candidates(
         }
     }
     // The table held with the law, read as it is: nothing is solved on the
-    // decision worker (R3 §16). What the cut needs past it is named to the
+    // decision worker (R3 §4, fast and slow paths; §11). What the cut needs past it is named to the
     // thread that owns the solves (`State::solve_requested_queue_cover`)
     // and read at a later cut; until then the positions past the held
     // table have no value, and whatever reads them is left out by name.
@@ -5068,9 +5086,11 @@ fn score_live_candidates(
         let post = usize::from(side > 0);
         let visited = visit_post_rows(inputs, model, side, true, true, work, &mut |row, work| {
             let maximum = row.max_lots.min(room);
+            // The row is counted as capped once, whatever caps it.
+            let support_capped = capacity(side).is_some_and(|capacity| capacity.min(inputs.contract.limits.max_quantity / inputs.lot_atoms) > maximum);
             if follower.is_none() {
                 search.coverage.posts[post].prices = search.coverage.posts[post].prices.saturating_add(1);
-                if capacity(side).is_some_and(|capacity| capacity.min(inputs.contract.limits.max_quantity / inputs.lot_atoms) > maximum) {
+                if support_capped {
                     search.coverage.prices_support_capped += 1;
                 }
                 if maximum < row.minimum {
@@ -5112,12 +5132,15 @@ fn score_live_candidates(
                 request_cover(side, queue, maximum);
             }
             if held_lots < maximum && follower.is_none() {
-                decision.omissions.push((format!("post-{side}-{price}"), format!(
-                    "quantities above {held_lots} of {}..={maximum} end past the held queue continuation (requested): unvalued at this cut", row.minimum)));
+                decision.omissions.push((format!("post-{side}-{price}"), if held_lots < row.minimum {
+                    format!("every quantity of {}..={maximum} ends past the held queue continuation (requested): unvalued at this cut", row.minimum)
+                } else {
+                    format!("quantities above {held_lots} of {}..={maximum} end past the held queue continuation (requested): unvalued at this cut", row.minimum)
+                }));
                 if held_lots < row.minimum {
                     search.coverage.prices_uncovered += 1;
                     search.coverage.posts[post].uncovered += 1;
-                } else {
+                } else if !support_capped {
                     search.coverage.prices_support_capped += 1;
                 }
             }
@@ -5259,8 +5282,11 @@ fn score_live_candidates(
             let held_total = held_lots(order.side, queue).saturating_add(order.filled_lots);
             if held_total < maximum_total {
                 request_cover(order.side, queue, maximum_total - order.filled_lots);
-                decision.omissions.push((format!("amend-{}-{price}", order.order_id), format!(
-                    "totals above {held_total} of {minimum}..={maximum_total} end past the held queue continuation (requested): unvalued at this cut")));
+                decision.omissions.push((format!("amend-{}-{price}", order.order_id), if held_total < minimum {
+                    format!("every total of {minimum}..={maximum_total} ends past the held queue continuation (requested): unvalued at this cut")
+                } else {
+                    format!("totals above {held_total} of {minimum}..={maximum_total} end past the held queue continuation (requested): unvalued at this cut")
+                }));
                 if held_total < minimum {
                     search.coverage.prices_uncovered += 1;
                     continue;
