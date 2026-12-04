@@ -1387,6 +1387,27 @@ impl SideLaw {
         }
     }
 
+    /// The largest published discretization among the thinned answer laws
+    /// this side's states at a row are read from (`fill::CommandClock::
+    /// node`), `laws` = Post, Cancel, Amend, terminated amendments. A Post
+    /// sent at this cut or following it reads none: its acceptance is the
+    /// rejection support and its share in the book ranges from nothing to
+    /// all of it (`Marginals::post`), so no point of an answer law places
+    /// its masses and their whole support is already in the value's range.
+    fn discretization(&self, laws: [f64; 4]) -> f64 {
+        match *self {
+            Self::Empty | Self::Following(_) => 0.0,
+            Self::One(generation) => match generation.life {
+                Life::Resting => 0.0,
+                Life::Posted if generation.order.age == 0.0 => 0.0,
+                Life::Posted => laws[0],
+                Life::Cancelling => laws[1],
+                Life::Amended | Life::AmendInFlight => laws[2].max(laws[3]),
+            },
+            Self::Amend { .. } => laws[2].max(laws[3]),
+        }
+    }
+
     /// Whether the side's states at a row read a command law.
     fn commanded(&self) -> bool {
         match *self {
@@ -3879,7 +3900,14 @@ struct Search<'s, 'a> {
     /// (`PointValueStrip::step_error`), and d, the largest discretization of
     /// the answer laws.
     step_error: f64,
-    discretization: f64,
+    discretization: [f64; 4],
+    /// The command sides Keep/Wait reads its states from.
+    keep_sides: [SideLaw; 2],
+    /// Candidates whose advantage exceeds the value and command parts of ε
+    /// and is unsigned only for the projection part, and the nearest
+    /// unsigned candidate: (Â − ε_value − ε_command, Â, ε).
+    projection_only: usize,
+    nearest: Option<(f64, f64, [f64; 3])>,
     /// ε_a of the published reference, where measured.
     projection_error: Option<f64>,
     results: Vec<RowResult>,
@@ -3917,9 +3945,13 @@ impl Search<'_, '_> {
     ///   left: for an embedded action the reads common to it and the plan
     ///   without its target are already cancelled (`Gain::error`); otherwise
     ///   each plan's own reads (`Valued::reads`), nothing assumed to cancel.
-    /// - command: the command answer laws' discretization d moves a command
-    ///   share by at most d, the value by at most 2d × the spread of the
-    ///   row's branches.
+    /// - command: the published discretization d of a thinned answer law
+    ///   (sup |published − the law of the full samples|, about one over the
+    ///   square root of its sample count) moves a command share read from
+    ///   it by at most d, the value by at most 2d × the spread of the row's
+    ///   branches; d is the largest among the laws the compared plans'
+    ///   states are read from (`SideLaw::discretization`), zero where they
+    ///   read none.
     /// - projection: ε_a of the published reference's representative-market
     ///   projection, a structural approximation of the model on a whole
     ///   action total, once for each plan. Where the publisher measured
@@ -3932,8 +3964,8 @@ impl Search<'_, '_> {
     /// themselves; the statistical error of an identified model only labels
     /// the ranking (`LiveStatus::ranking_unproven`); obligations and
     /// authorizations bound the legal domain before any value is read.
-    fn errors(&self, value: f64, spread: f64) -> [f64; 3] {
-        action_error(value, spread, self.discretization, self.projection_error)
+    fn errors(&self, value: f64, spread: f64, discretization: f64) -> [f64; 3] {
+        action_error(value, spread, discretization, self.projection_error)
     }
 
     /// Value one price row over its whole quantity range within the
@@ -3994,6 +4026,7 @@ impl Search<'_, '_> {
                     (infinite(f64::INFINITY), infinite(f64::INFINITY), infinite(f64::NEG_INFINITY), infinite(f64::INFINITY));
                 // ε each quantity must beat, at the worst end (`errors`).
                 let (mut budget, mut increment_budget) = (infinite(0.0), infinite(0.0));
+                let mut parts = vec![[0.0_f64; 3]; count];
                 // The advantage over Keep/Wait and the value the first
                 // command adds to the plan without it, each [least,
                 // greatest] over the support left open, with its ε.
@@ -4016,15 +4049,17 @@ impl Search<'_, '_> {
                 // [J_a(θ) − J_0(θ)], rectangular in the two plans' unknowns;
                 // its slack, at most the baseline's own width max J_0 −
                 // min J_0, is recorded (`Search::relaxed`).
+                let read = action.target.discretization(self.discretization).max(action.other.discretization(self.discretization));
+                let read_keep = self.keep_sides.iter().map(|side| side.discretization(self.discretization)).fold(0.0, f64::max);
                 let compare = |corner: usize, valued: &Valued, offset: usize| -> Result<([f64; 2], [f64; 2], [f64; 3], [f64; 3])> {
                     let [quota, own_quota] = *quotas.get(corner).ok_or("request quota lacks an inventory of the support")?;
                     let keep = self.keep[corner];
                     let against = |baseline: &Baseline| (
                         [valued.values[offset] - baseline.value[1], valued.upper[offset] - baseline.value[0]],
-                        self.errors(valued.reads[offset] + baseline.reads, valued.spread[offset] + baseline.spread),
+                        self.errors(valued.reads[offset] + baseline.reads, valued.spread[offset] + baseline.spread, read.max(read_keep)),
                     );
                     let embedded = valued.gain.as_ref().map(|gain| (
-                        [gain.low[offset], gain.high[offset]], self.errors(gain.error[offset], gain.spread[offset]),
+                        [gain.low[offset], gain.high[offset]], self.errors(gain.error[offset], gain.spread[offset], read),
                     ));
                     // Against Keep/Wait: the plan without the target of a
                     // single embedded Post.
@@ -4049,6 +4084,9 @@ impl Search<'_, '_> {
                         least_all[offset] = least_all[offset].min(advantage[0]);
                         increment[offset] = increment[offset].min(added[0]);
                         high[offset] = high[offset].max(advantage[1]);
+                        if error.iter().sum::<f64>() > budget[offset] || corner == 0 {
+                            parts[offset] = error;
+                        }
                         budget[offset] = budget[offset].max(error.iter().sum());
                         increment_budget[offset] = increment_budget[offset].max(added_error.iter().sum());
                         low[offset] = low[offset].min(advantage[0]);
@@ -4085,6 +4123,13 @@ impl Search<'_, '_> {
                         // Within ε of a possible positive advantage, the
                         // greatest end included: its sign is not known.
                         self.unresolved += 1;
+                        let margin = advantage - parts[offset][0] - parts[offset][1];
+                        if margin > 0.0 {
+                            self.projection_only += 1;
+                        }
+                        if margin.is_finite() && self.nearest.is_none_or(|(known, ..)| margin > known) {
+                            self.nearest = Some((margin, advantage, parts[offset]));
+                        }
                     }
                 }
                 self.results.push(RowResult {
@@ -4659,7 +4704,8 @@ fn score_live_candidates(
     let mut search = Search {
         scan: &scan, starting_inventories, keep: keep.clone(), projection_error,
         step_error: scan.values.step_error(window.clone()),
-        discretization: scan.clock.discretization().map_or(0.0, |laws| laws.iter().copied().fold(0.0, f64::max)),
+        discretization: scan.clock.discretization().unwrap_or([0.0; 4]),
+        keep_sides: [side_of(first), side_of(-first)], projection_only: 0, nearest: None,
         results: Vec::new(), ranked: Default::default(),
         coverage: LiveScanCoverage { quantities_valued: 1, orders_in_flight, ..LiveScanCoverage::default() },
         unresolved: 0, relaxed: (0, 0.0), inventories: inventories.clone(), obligated,
@@ -4953,7 +4999,9 @@ fn score_live_candidates(
     // read where the scan left them; a command the Core refuses is set
     // aside and the next best is tried. Without one the baseline stays
     // (#407 K7): no command is sent for an advantage that is not positive.
-    let Search { results, mut ranked, mut coverage, unresolved, relaxed, step_error, discretization, projection_error, .. } = search;
+    let Search {
+        results, mut ranked, mut coverage, unresolved, relaxed, step_error, discretization, projection_error, projection_only, nearest, ..
+    } = search;
     let command_id = inputs.next_command_id;
     let mut chosen = None;
     while let Some((advantage, std::cmp::Reverse(index), std::cmp::Reverse(offset))) = ranked.pop() {
@@ -5018,10 +5066,12 @@ fn score_live_candidates(
             coverage.cross_class_skipped, coverage.quantities_valued, share * 100.0)));
     }
     if unresolved > 0 {
-        let nearest = scan.steps.iter().copied().fold(f64::INFINITY, f64::min);
+        let smallest = scan.steps.iter().copied().fold(f64::INFINITY, f64::min);
         decision.omissions.push(("numerical_unresolved".into(), format!(
-            "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {nearest:.3e} to {step_error:.3e} over the decision's value window; the command laws' discretization {discretization:.3e}; ε_a {}): order nothing",
-            projection_error.map_or("not measured, so unbounded: no advantage is signed against it".to_string(), |error| format!("{error:.3e}")))));
+            "{unresolved} candidates with a possible positive advantage lack Â − ε > 0 (ε = the reads of V the two plans do not share, each adjacent value difference at its own D: {smallest:.3e} to {step_error:.3e} over the decision's value window; the answer laws' discretization {discretization:?} for Post, Cancel, Amend and terminated amendments, charged only to the plans whose states read them; ε_a {}; nearest Â {}; {projection_only} of them exceed the value and command parts and lack only ε_a): order nothing",
+            projection_error.map_or("not measured, so unbounded: no advantage is signed against it".to_string(), |error| format!("{error:.3e}")),
+            nearest.map_or("none".to_string(), |(_, advantage, [value, command, projection])|
+                format!("{advantage:.3e} against ε = value {value:.3e} + command {command:.3e} + projection {projection:.3e}")))));
     }
     if relaxed.0 > 0 {
         decision.omissions.push(("advantage_relaxation".into(), format!(
