@@ -1610,6 +1610,12 @@ impl InventoryPolicy {
         Ok((relative, (0..count).map(|at| rates[at].unwrap_or(rate_cap)).collect(), (0..count).map(spread).collect()))
     }
 
+    /// The widest window of times a settlement can happen in, seconds
+    /// before its latest (`calendar::CalendarInputs::funding_window`).
+    fn funding_window(&self) -> f64 {
+        self.funding.iter().map(|cash| (cash.earliest_remaining_seconds - cash.remaining_seconds).max(0.0)).fold(0.0_f64, f64::max)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
@@ -1636,7 +1642,7 @@ impl InventoryPolicy {
             let CalendarBase { terminal, holding, step_seconds, window: cycle_window } = self.calendar_base(horizon, now, laws, constraints, windows, work)?;
             let line_inputs = CalendarInputs {
                 lots: self.states.iter().map(|state| state.lots).collect(), actions: self.calendar_actions(allocations)?, holding: &holding,
-                terminal: &terminal, funding: Vec::new(), request_weight: constraints.resources[super::reward::REQUESTS],
+                terminal: &terminal, funding: Vec::new(), funding_window: 0.0, request_weight: constraints.resources[super::reward::REQUESTS],
                 capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS], gain: &solution.gain, bias: &solution.bias,
                 step_seconds, window: cycle_window, resolution: windows.resolution, start: None, band: None,
             };
@@ -1679,6 +1685,7 @@ impl InventoryPolicy {
         let actions = self.calendar_actions(allocations)?;
         let inputs = CalendarInputs {
             lots: self.states.iter().map(|state| state.lots).collect(), actions, holding: &holding, terminal: &terminal, funding,
+            funding_window: self.funding_window(),
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
             gain: &solution.gain, bias: &solution.bias, step_seconds, window: cycle_window, resolution: windows.resolution,
@@ -1878,6 +1885,7 @@ impl InventoryPolicy {
             let origin = start.as_ref().map_or(0.0, |start| start.time);
             let inputs = CalendarInputs {
                 lots: lots.clone(), actions: self.calendar_actions(allocations)?, holding: &holding, terminal: &terminal, funding,
+                funding_window: self.funding_window(),
                 request_weight: constraints.resources[super::reward::REQUESTS],
                 capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
                 gain: &solution.gain, bias: &solution.bias, step_seconds, window, resolution: windows.resolution, start,

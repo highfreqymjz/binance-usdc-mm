@@ -73,8 +73,15 @@ pub(crate) struct CalendarInputs<'a> {
     pub holding: &'a [f64],
     /// Point score of the terminal disposal of each state.
     pub terminal: &'a [f64],
-    /// (remaining seconds, cash per long lot) of each settlement.
+    /// (remaining seconds, cash per long lot) of each settlement, each at
+    /// the latest time it can happen.
     pub funding: Vec<(f64, f64)>,
+    /// The widest window of times a settlement can happen in, seconds
+    /// before the latest (`InventoryFunding::earliest_remaining_seconds`):
+    /// Funding is paid on the inventory held at the actual settlement
+    /// (final design §8), so the fills inside the window may or may not be
+    /// paid for.
+    pub funding_window: f64,
     /// ν_r and ν_c.
     pub request_weight: f64,
     pub capital_weight: f64,
@@ -984,8 +991,12 @@ fn evaluate_cycle(
     // then; the reads carry it on the inventory the cycle ends at, so the
     // fills after the settlement are paid for too: at u = 0 every fill,
     // inside the window any part of them, past it those of the tail.
+    // The settlement happens up to `funding_window` earlier than its latest
+    // time, so u lies within [u − w, u]: the fills' range over both ends.
+    let paid_range = |elapsed: f64| if elapsed <= 0.0 { (fills, fills) } else if elapsed < window.seconds { (0.0, fills) } else { (0.0, fills.min((width - 1) as f64 * window.mass)) };
     for &(elapsed, cash) in settled {
-        let (low, high) = if elapsed <= 0.0 { (fills, fills) } else if elapsed < window.seconds { (0.0, fills) } else { (0.0, fills.min((width - 1) as f64 * window.mass)) };
+        let (late, early) = (paid_range(elapsed), paid_range(elapsed - inputs.funding_window));
+        let (low, high) = (late.0.min(early.0), late.1.max(early.1));
         let paid = -cash * f64::from(cycle.side);
         value += paid * 0.5 * (low + high);
         sources[SETTLEMENT] += paid.abs() * 0.5 * (high - low);
@@ -1487,7 +1498,7 @@ pub(crate) fn calendar_values(
     let zeros = vec![0.0; count];
     let deviation_inputs = CalendarInputs {
         lots: inputs.lots.clone(), actions: inputs.actions.clone(), holding: &zeros, terminal: inputs.terminal,
-        funding: inputs.funding.clone(), request_weight: 0.0, capital_weight: 0.0, gain: &zeros, bias: &zeros,
+        funding: inputs.funding.clone(), funding_window: inputs.funding_window, request_weight: 0.0, capital_weight: 0.0, gain: &zeros, bias: &zeros,
         step_seconds: inputs.step_seconds, window: inputs.window, resolution: inputs.resolution, start: None, band: None,
     };
     let held_deviation: Vec<Option<CycleAt<'_>>> = held.iter().map(|held| held.as_ref().map(|held| CycleAt {
@@ -2328,6 +2339,17 @@ fn quote_value(
             let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
             error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
         }
+        // The settlement up to `funding_window` earlier: the lots filled
+        // between the node at or below u − w and the first at or above u
+        // may or may not be held at it (every lot the order has past the
+        // last node).
+        if inputs.funding_window > 0.0 {
+            let filled = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].filled_lots);
+            let earliest = nodes.partition_point(|&node| node <= elapsed - inputs.funding_window).checked_sub(1);
+            let latest = nodes.partition_point(|&node| node < elapsed);
+            let moved = if latest < cycle.truncated.len() { filled(Some(latest)) - filled(earliest) } else { (width - 1) as f64 };
+            error += cash.abs() * moved.max(0.0);
+        }
     }
     Ok((value, error))
 }
@@ -2377,7 +2399,7 @@ mod tests {
     #[test]
     fn a_stopped_recursion_publishes_nothing() {
         let inputs = CalendarInputs {
-            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
+            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(), funding_window: 0.0,
             request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0], step_seconds: 0.25, window: NO_WINDOW,
             resolution: 1e-4, start: None, band: None,
         };
@@ -2421,12 +2443,38 @@ mod tests {
         let inputs = CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
-            funding: vec![(0.25, 1.0)], request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            funding: vec![(0.25, 1.0)], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
         let values = calendar_values(&inputs, 1.0, 0.25, 0.0, None, &mut work).unwrap();
         assert_eq!(values.at_now, [1.0, 2.0]);
+    }
+
+    /// A settlement that can happen up to `funding_window` before its latest
+    /// time is paid on the inventory held then (final design §8): the lots
+    /// filled inside the window may or may not be paid for. The quote at
+    /// one lot (its filled end at two, waiting), a settlement at 0.1 s left
+    /// with cash 1 per long lot, read at 1 s left: 0.9 s into the cycle, or
+    /// with a 0.2 s window as early as 0.7 s. Between the node at or below
+    /// 0.7 s (0.5 s, nothing filled) and the first at or above 0.9 s (1 s,
+    /// half a lot filled) half a lot may move: the error rises by 0.5. At
+    /// the earlier times no fill lies in the window.
+    #[test]
+    fn the_settlements_window_prices_the_fills_inside_it() {
+        let (cycle, allocation) = (cycle(), accepted());
+        let inputs = |window: f64| CalendarInputs {
+            lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
+            funding: vec![(0.1, 1.0)], funding_window: window, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
+        };
+        let mut work: usize = 1 << 20;
+        let exact = calendar_values(&inputs(0.0), 1.0, 1.0, 0.0, None, &mut work).unwrap();
+        let windowed = calendar_values(&inputs(0.2), 1.0, 1.0, 0.0, None, &mut work).unwrap();
+        let last = |output: &CalendarOutput| output.value_errors.last().unwrap()[0];
+        assert!((last(&windowed) - last(&exact) - 0.5).abs() < 1e-12, "{} {}", last(&windowed), last(&exact));
+        assert_eq!(windowed.at_now, exact.at_now);
     }
 
     /// #659 106ce6d1 / #663 27c19db5: the truncation's request error is
@@ -2442,7 +2490,7 @@ mod tests {
         let inputs = |cycle| CalendarInputs {
             lots: vec![0, 1], actions: vec![CalendarAction::Quote(cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
-            funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            funding: Vec::new(), funding_window: 0.0, request_weight: 3.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
@@ -2497,7 +2545,7 @@ mod tests {
     fn two_clock_inputs<'a>(cycle: &'a ReferenceCycle, allocation: &'a CycleAllocation) -> CalendarInputs<'a> {
         CalendarInputs {
             lots: vec![0, 1], actions: vec![CalendarAction::Quote(cycle, allocation), CalendarAction::Wait], holding: &[1.0, 30.0],
-            terminal: &[0.0, 0.0], funding: Vec::new(), request_weight: 0.0, capital_weight: 0.0,
+            terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
             gain: &[30.0, 30.0], bias: &[0.0, 0.0], step_seconds: 0.25, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         }
     }
@@ -2554,7 +2602,7 @@ mod tests {
     fn a_state_that_waits_for_ever_starts_exact() {
         let inputs = CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Wait, CalendarAction::Wait], holding: &[3.0, 5.0],
-            terminal: &[0.0, 0.0], funding: vec![(10.0, 2.0)], request_weight: 0.0, capital_weight: 0.0,
+            terminal: &[0.0, 0.0], funding: vec![(10.0, 2.0)], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
             gain: &[3.0, 5.0], bias: &[0.0, 0.0], step_seconds: 1.0, window: NO_WINDOW, resolution: 1e-4,
             start: Some(CalendarStart {
                 time: 10.0, values: vec![32.0, 54.0], errors: vec![0.0, 0.5], line: vec![0.0, 0.0],
@@ -2575,7 +2623,7 @@ mod tests {
     #[test]
     fn the_grid_is_charged_before_it_is_built() {
         let inputs = CalendarInputs {
-            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
+            lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(), funding_window: 0.0,
             request_weight: 0.0, capital_weight: 0.0, gain: &[0.0], bias: &[0.0], step_seconds: 0.5, window: NO_WINDOW,
             resolution: 1e-4, start: None, band: None,
         };
@@ -2632,7 +2680,7 @@ mod tests {
             let constant = 2.0 * 1.0 - 5.0 * one - 15.0 * two;
             let inputs = CalendarInputs {
                 lots: vec![0, 1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait, CalendarAction::Wait],
-                holding: &[1.0, 10.0, 30.0], terminal: &[0.0; 3], funding: Vec::new(), request_weight: 0.0, capital_weight: 0.0,
+                holding: &[1.0, 10.0, 30.0], terminal: &[0.0; 3], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
                 gain: &[20.0, 10.0, 30.0], bias: &[0.0; 3], step_seconds: 1.0,
                 window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }, resolution: 1e-4,
                 start: Some(CalendarStart {
