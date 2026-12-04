@@ -74,6 +74,9 @@ pub struct TransientBound {
 pub(crate) struct Contraction {
     /// (k, contraction), k increasing.
     pub powers: Vec<(u64, f64)>,
+    /// The cycles' length tail read so far, at whole powers of two seconds
+    /// (`tails`), times increasing.
+    read: std::cell::RefCell<Vec<(f64, f64)>>,
 }
 
 impl Contraction {
@@ -173,7 +176,7 @@ impl Contraction {
             }
             k = k.saturating_mul(2);
         }
-        Ok(Self { powers })
+        Ok(Self { powers, read: Default::default() })
     }
 
     /// The bound at `elapsed` after `boundary` with span `span`: the least
@@ -192,22 +195,79 @@ impl Contraction {
         }
         let mut times: Vec<f64> = self.powers.iter().rev().map(|&(k, _)| elapsed / k as f64).collect();
         times.dedup();
-        let tails = running(&times, work)?;
-        if tails.len() != times.len() || tails.iter().any(|tail| !(tail.is_finite() && *tail >= 0.0)) {
-            return Err("transient bound: invalid cycle length tail".into());
+        let tails = self.tails(&times, running, work)?;
+        // The steps' lengths, each dominated given the past by the tail
+        // `running` from any state, are dominated in sum by k independent
+        // copies of Y = min(length, u), and that by Ȳ, Y read up to the grid
+        // of the times above (0, u/k for each k, u): P(Ȳ ≥ the next grid
+        // time) = running at this one, nonincreasing.
+        let mut least = 1.0_f64;
+        let grid: Vec<(f64, f64)> = std::iter::once((0.0, 1.0))
+            .chain(times.iter().zip(&tails).map(|(&time, &tail)| { least = least.min(tail); (time, least) })).collect();
+        let mut support: Vec<(f64, f64)> = Vec::with_capacity(grid.len());
+        for pair in grid.windows(2) {
+            let ((_, above), (time, next)) = (pair[0], pair[1]);
+            let last = time >= elapsed;
+            let weight = if last { above } else { above - next };
+            if weight > 0.0 {
+                support.push((time, weight));
+            }
+            if last {
+                break;
+            }
         }
         for &(k, contraction) in &self.powers {
             let v_stop = elapsed / k as f64;
             let at = times.iter().position(|&time| time == v_stop).ok_or("transient bound: tail time lost")?;
-            let probability = (contraction + k as f64 * tails[at]).min(1.0);
+            // The first k steps take longer than u: a union bound over the
+            // steps at u/k, or Chernoff's bound on the sum of k copies of Ȳ,
+            // the lesser.
+            let longer = (k as f64 * tails[at]).min(sum_exceeds(&support, k, elapsed, work)?);
+            let probability = (contraction + longer).min(1.0);
             if span * probability < best.bound {
                 best = TransientBound {
-                    boundary, elapsed, steps: k, v_stop, running: tails[at], unabsorbed: contraction, span,
+                    boundary, elapsed, steps: k, v_stop, running: longer, unabsorbed: contraction, span,
                     bound: span * probability, window: None,
                 };
             }
         }
         Ok(best)
+    }
+
+    /// The cycles' length tail at `times` (increasing, positive): read at
+    /// the whole power of two seconds at or below each, where the tail is
+    /// at least as large (it does not increase), once per power over this
+    /// contraction's bounds, so the window's search and every boundary
+    /// read one short list of times.
+    fn tails(
+        &self, times: &[f64], running: &mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>, work: &mut dyn SolverWork,
+    ) -> Result<Vec<f64>> {
+        let floor = |time: f64| 2.0_f64.powi(time.log2().floor() as i32);
+        let mut read = self.read.borrow_mut();
+        let mut missing: Vec<f64> = times.iter().map(|&time| floor(time))
+            .filter(|&power| read.binary_search_by(|(known, _)| known.total_cmp(&power)).is_err()).collect();
+        missing.sort_unstable_by(f64::total_cmp);
+        missing.dedup();
+        if !missing.is_empty() {
+            let tails = running(&missing, work)?;
+            if tails.len() != missing.len() || tails.iter().any(|tail| !(tail.is_finite() && *tail >= 0.0)) {
+                return Err("transient bound: invalid cycle length tail".into());
+            }
+            reserve_solver_items::<(f64, f64)>(work, missing.len())?;
+            read.extend(missing.into_iter().zip(tails));
+            read.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            // Each read bounds every later time too.
+            let mut least = 1.0_f64;
+            for entry in read.iter_mut() {
+                least = least.min(entry.1);
+                entry.1 = least;
+            }
+        }
+        times.iter().map(|&time| {
+            let power = floor(time);
+            read.binary_search_by(|(known, _)| known.total_cmp(&power)).map(|at| read[at].1)
+                .map_err(|_| "transient bound: tail time lost".into())
+        }).collect()
     }
 
     /// The least elapsed time within `horizon` whose bound with span `span`
@@ -240,5 +300,81 @@ impl Contraction {
             }
         }
         Ok(Some(high))
+    }
+}
+
+/// P(Ȳ_1 + … + Ȳ_k ≥ u) for k independent copies of Ȳ, the law `support`
+/// (time, probability) on (0, u], by Chernoff's bound
+/// inf over θ ≥ 0 of exp(−θu) E[e^{θȲ}]^k: ln E[e^{θȲ}] is convex in θ, so
+/// the exponent's derivative −u + k E_θ[Ȳ] (the mean under the law tilted
+/// by e^{θȲ}) increases, and its root is found by doubling then bisection
+/// to the resolution of θ. Exactly 0 when k Ȳ's largest value is below u.
+pub(crate) fn sum_exceeds(support: &[(f64, f64)], k: u64, elapsed: f64, work: &mut dyn SolverWork) -> Result<f64> {
+    if !(elapsed > 0.0) || k == 0 {
+        return Ok(1.0);
+    }
+    let Some(&(largest, top)) = support.last() else { return Ok(0.0) };
+    let k = k as f64;
+    if k * largest < elapsed {
+        return Ok(0.0);
+    }
+    if k * largest == elapsed {
+        return Ok(top.powf(k).min(1.0));
+    }
+    // ln E[e^{θȲ}] and the tilted mean, shifted by the largest term.
+    let moments = |theta: f64| -> (f64, f64) {
+        let shift = support.iter().map(|&(time, weight)| weight.ln() + theta * time).fold(f64::NEG_INFINITY, f64::max);
+        let (mut total, mut first) = (0.0, 0.0);
+        for &(time, weight) in support {
+            let term = (weight.ln() + theta * time - shift).exp();
+            total += term;
+            first += term * time;
+        }
+        (shift + total.ln(), first / total)
+    };
+    let exponent = |theta: f64| -> f64 { -theta * elapsed + k * moments(theta).0 };
+    if k * moments(0.0).1 >= elapsed {
+        return Ok(1.0);
+    }
+    let rounds = |work: &mut dyn SolverWork| work.charge(support.len().max(1));
+    let (mut low, mut high) = (0.0_f64, 1.0 / elapsed);
+    loop {
+        rounds(work)?;
+        if k * moments(high).1 >= elapsed {
+            break;
+        }
+        low = high;
+        high *= 2.0;
+        if !high.is_finite() {
+            return Ok(exponent(low).exp().min(1.0));
+        }
+    }
+    loop {
+        let middle = low + (high - low) / 2.0;
+        if !(low < middle && middle < high) {
+            break;
+        }
+        rounds(work)?;
+        if k * moments(middle).1 >= elapsed { high = middle } else { low = middle }
+    }
+    Ok(exponent(low).min(exponent(high)).exp().min(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sum_exceeds;
+
+    /// Ȳ = 1 or 2 with probability ½: the sum of 10 copies is at least 18
+    /// with probability 56/1024 (8, 9 or 10 twos); Chernoff's bound is
+    /// above it and below the union bound, and the sum can never reach 21.
+    #[test]
+    fn chernoffs_bound_covers_the_exact_tail() {
+        let support = [(1.0, 0.5), (2.0, 0.5)];
+        let bound = sum_exceeds(&support, 10, 18.0, &mut usize::MAX).unwrap();
+        let exact = 56.0 / 1024.0;
+        assert!(bound >= exact && bound < 0.5, "{bound}");
+        assert_eq!(sum_exceeds(&support, 10, 21.0, &mut usize::MAX).unwrap(), 0.0);
+        assert!((sum_exceeds(&support, 10, 20.0, &mut usize::MAX).unwrap() - 0.5_f64.powi(10)).abs() < 1e-15);
+        assert_eq!(sum_exceeds(&support, 10, 15.0, &mut usize::MAX).unwrap(), 1.0);
     }
 }

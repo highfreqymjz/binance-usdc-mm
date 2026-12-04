@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 174;
+pub const STATE_VERSION: u32 = 175;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3513,7 +3513,7 @@ impl State {
                 solve.calendar_cell_target = Some(target);
                 solve.calendar_cells_reached = reached;
                 solve.calendar_value_error = (inputs.inventory_lots.saturating_sub(1)..=inputs.inventory_lots.saturating_add(1))
-                    .filter_map(|lots| values.at_clock(lots).ok().map(|(_, error)| error))
+                    .filter_map(|lots| values.clock_error(lots).ok())
                     .reduce(f64::max);
             }
             None => {
