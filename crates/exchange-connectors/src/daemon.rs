@@ -194,7 +194,7 @@ fn emit_decision_notes(
                     "basis_sha256": record.decision.basis_sha256,
                     "choice": record.decision.choice,
                     "chosen": chosen.map(|c| json!({
-                        "label": c.candidate.label,
+                        "label": c.candidate.label(),
                         "action": c.candidate.kind,
                         "score": c.score,
                         "elapsed_seconds": c.elapsed_seconds,
@@ -205,7 +205,10 @@ fn emit_decision_notes(
                     // Why candidates were left out, bounded: the reason a
                     // decision sends nothing is otherwise unrecorded.
                     "omission_reasons": record.decision.omissions.iter().take(4)
-                        .map(|(label, reason)| json!([label, reason.chars().take(200).collect::<String>()]))
+                        .map(|omission| json!([
+                            omission.label(),
+                            omission.reason().chars().take(200).collect::<String>()
+                        ]))
                         .collect::<Vec<_>>(),
                     "horizon_seconds": record.decision.horizon_seconds,
                     "review_ns": record.review_ns,

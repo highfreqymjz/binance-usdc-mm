@@ -10,7 +10,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 73;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 76;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -25,8 +25,9 @@ pub struct HorizonFundingSettlement {
     /// The conditional mean of the settled rate (#407 K4/K6): the venue's
     /// forecast plus the mean forecast error of the matched settlements
     /// (`LocalFundingPrediction::point_rate`); inside `rate`. Consumed by
-    /// `reward::funding_cash_point`.
+    /// the rate-support check. Settlement cash has its own joint prediction.
     pub point_rate: f64,
+    pub cash: crate::facts::SettlementCash,
     /// Weight of the matched settlements in `point_rate` (0: the venue's
     /// forecast alone, the prior; up to 1: the settlements' mean error).
     pub point_data_weight: f64,
@@ -136,6 +137,9 @@ pub enum ContinuationApproximation {
         /// The law of future economic command opportunities under the
         /// published reference policy: λ and A of the request-quota value.
         opportunities: std::sync::Arc<super::inventory::OpportunityLaw>,
+        /// Background request-quota value surface. The foreground only reads
+        /// this table at the current inventory and window state.
+        quota_values: std::sync::Arc<super::quota::QuotaValues>,
         /// The published reference policy as action geometry, one entry per
         /// state of the terminal lattice (None: Wait): what a later solve
         /// evaluates under its own laws or starts its improvement from.
@@ -209,7 +213,7 @@ impl LocalContinuation {
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
         let boundary = &self.inventory_boundary;
         crate::joint::controller::fingerprint(&(
-            "renewal-continuation-inputs-v5",
+            "renewal-continuation-inputs-v6-representative-memory",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
             &self.official_mark_risk,
@@ -225,7 +229,7 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview {
-                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, policy, choices, solve, calendar: _,
+                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, values_sha256, queue_law, opportunities, quota_values, policy, choices, solve, calendar: _,
             } => {
                 solve.validate()?;
                 match queue_law {
@@ -235,6 +239,7 @@ impl LocalContinuation {
                     _ => return Err("a local review needs its queue service law or the reason it has none".into()),
                 }
                 opportunities.validate(self.inventory_boundary.terminal.len())?;
+                quota_values.validate(opportunities)?;
                 let states = self.inventory_boundary.terminal.len();
                 if choices.len() != states || choices.iter().any(|choice| choice.law.validate(states).is_err()
                     || choice.runner_up.as_ref().is_some_and(|runner| runner.law.validate(states).is_err() || !runner.margin.is_finite()))
@@ -293,7 +298,12 @@ impl LocalContinuation {
             }
             for (settlement, cash) in funding.settlements.iter().zip(&self.inventory_boundary.funding) {
                 settlement.rate.validate()?;
-                if !settlement.rate.contains(settlement.point_rate)
+                settlement.cash.validate()?;
+                if cash.cash != settlement.cash
+                    || cash.cash_by_state.iter().zip(&self.inventory_boundary.terminal).any(|(bound, state)|
+                        !bound.contains(settlement.cash.at(state.lots)))
+                    || !settlement.point_data_weight.is_finite() || settlement.point_data_weight < 0.0
+                    || !settlement.rate.contains(settlement.point_rate)
                     || !is_sha256(&settlement.rate_evidence_sha256)
                     || settlement.earliest_ns != cash.earliest_ns || settlement.latest_ns != cash.settlement_ns
                 {

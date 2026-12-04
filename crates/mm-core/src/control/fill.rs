@@ -237,8 +237,8 @@ mod rejection_support_tests {
             confirmation_latency: Some(ConfirmationLatencyLaw {
                 answered: [
                     vec![
-                        ConfirmationLatencyPoint { seconds: 0.5, point: 0.5 },
-                        ConfirmationLatencyPoint { seconds: 1.5, point: 1.0 },
+                        ConfirmationLatencyPoint::at(0.5, 0.5),
+                        ConfirmationLatencyPoint::at(1.5, 1.0),
                     ],
                     Vec::new(),
                     Vec::new(),
@@ -340,6 +340,20 @@ impl<'a> CommandClock<'a> {
         self.rejection
     }
 
+    /// Lower bound on P(E=0 | applied) under the released clock. Only an
+    /// applied receipt at zero proves this. Divide by an upper bound on the
+    /// eventual applied incidence, including its unresolved tail. A marginal
+    /// settlement clock alone cannot locate accepted mass at the origin.
+    pub(super) fn immediate_entry_mass(&self, op: CommandOperation) -> f64 {
+        let Some(law) = self.latency else { return 0.0 };
+        let i = match op { CommandOperation::Post => 0, CommandOperation::Amend => 2, _ => return 0.0 };
+        if !law.basis[i].outcome_share_known { return 0.0; }
+        let Some(atom) = law.operations[i].first().filter(|p| p.seconds == 0.0) else { return 0.0 };
+        let accepted = if i == 0 { 1.0 - self.rejection.share.lower } else { 1.0 };
+        if accepted <= 0.0 { return 0.0; }
+        ((atom.point - law.discretization()[i]).max(0.0) / accepted).min(1.0)
+    }
+
     /// The rejection receipts of a new Post, F_rej = ρ·R (#409 M4), with
     /// the rejection share ρ a point. R tends to one: the mass past its last
     /// published point, the query rounds not unrolled, is within the
@@ -378,6 +392,19 @@ impl<'a> CommandClock<'a> {
 
     fn law(&self) -> Result<&'a ConfirmationLatencyLaw> {
         self.latency.ok_or_else(|| "Unknown: no point command confirmation law".into())
+    }
+
+    /// The masses of the law of a resting order leaving the book from its
+    /// first Cancel's cut (`ConfirmationLatencyLaw::cancel_gone`, the Cancel
+    /// sent again whenever refused), for an expectation over the answer
+    /// time of a Cancel sent at the cut: each retained point's mass with
+    /// the mean and the variance of the answer time within it
+    /// (`ConfirmationLatencyLaw::masses`). The share with no answer by the
+    /// last point is one less their sum. Unknown before the first answered
+    /// Cancel, as `standing` of a Cancelling order is.
+    pub(super) fn cancel_answers(&self) -> Result<Vec<super::model::AnswerMass>> {
+        self.law()?.cancel_gone_masses()
+            .ok_or_else(|| "Unknown: command law lacks a point at this time".into())
     }
 
     /// The steps of the Cancel and Amend answer laws: an order whose
@@ -584,6 +611,24 @@ impl<'a> CommandClock<'a> {
             }
         }
         Ok((steps, (accepted - answered).max(0.0)))
+    }
+
+    /// `post_answers` for an expectation over the answer time: per step
+    /// (the step's time, the mean answer time of the mass the published
+    /// point adds, the part of that mass within `accepted`, whether it is
+    /// the whole of it). The mean is that of the whole mass
+    /// (`ConfirmationLatencyLaw::masses`): a step the cap cuts has no mean
+    /// of its own, only its support, up to the step's time.
+    pub(super) fn post_answer_means(&self, accepted: f64) -> Result<Vec<(f64, f64, f64, bool)>> {
+        let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
+        for point in self.post_clock()? {
+            let now = point.point.min(accepted);
+            if now > answered {
+                steps.push((point.seconds, point.mean_seconds, now - answered, now == point.point));
+                answered = now;
+            }
+        }
+        Ok(steps)
     }
 
     /// The most a share of a generation's node (`node`) is off for the

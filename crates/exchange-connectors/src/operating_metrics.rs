@@ -1391,9 +1391,9 @@ impl OperatingMetrics {
                     if post.uncovered > 0 || (post.prices == 0 && scan.prices_uncovered > 0) {
                         mask |= bit(Gap::SearchUncovered);
                     }
-                    // `select` labels a post of a side `post-{side}-{price}`.
-                    let label = if side == BID { "post-1-" } else { "post--1-" };
-                    if decision.omissions.iter().any(|(omitted, _)| omitted.starts_with(label)) {
+                    if decision.omissions.iter().any(|omission| {
+                        omission.is_post_side(if side == BID { 1 } else { -1 })
+                    }) {
                         mask |= bit(Gap::CandidateRefused);
                     }
                     if post.no_legal_quantity > 0 && post.valued == 0 {

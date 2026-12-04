@@ -299,6 +299,10 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
             Interval { lower: point_rate - 1e-4, upper: point_rate + 1e-4 }
         };
         predictions.push(mm_core::facts::LocalFundingPrediction {
+            cash: mm_core::facts::SettlementCash {
+                per_long_lot: -point_rate * state.official_mark_point_money_per_lot()?.ok_or("missing benchmark mark")?,
+                conditional_per_long_lot: Default::default(),
+            },
             target_ms, rate, point_rate, point_data_weight: if paired { 30.0 } else { 0.0 },
             evidence_sha256: mm_core::joint::controller::fingerprint(&("bench-funding-prediction", forecast, history, target_ms, paired))?,
         });
@@ -663,13 +667,25 @@ fn run() -> Result<()> {
         let mut points = Vec::new();
         let mut level = step;
         while level < 1.0 - 1e-12 {
-            points.push(P { seconds: 0.003 - 0.012 * (1.0 - level).ln(), point: level });
+            // The round trip is 3 ms plus an exponential of mean 12 ms: the
+            // mean and the variance of the mass between two levels are the
+            // exponential's between their quantiles a < b,
+            // E[x^n; a < x ≤ b] from Γ(n + 1, ·) in closed form.
+            let (mean, scale) = (0.012_f64, 0.003_f64);
+            let (a, b) = (-mean * (1.0 - (level - step).max(0.0)).ln(), -mean * (1.0 - level).ln());
+            let (sa, sb) = ((-a / mean).exp(), (-b / mean).exp());
+            let first = ((a + mean) * sa - (b + mean) * sb) / (sa - sb);
+            let second = ((a * a + 2.0 * mean * a + 2.0 * mean * mean) * sa - (b * b + 2.0 * mean * b + 2.0 * mean * mean) * sb) / (sa - sb);
+            points.push(P { seconds: scale + b, point: level, mean_seconds: scale + first, variance: (second - first * first).max(0.0) });
             level += step;
         }
-        points.push(P { seconds: 0.3, point: 1.0 });
+        // Past the last level: the exponential's tail, all of it by the
+        // timeout (its mass past 300 ms is below 1e-10 of the whole).
+        let from = points.last().map_or(0.003, |point: &P| point.seconds);
+        points.push(P { seconds: 0.3, point: 1.0, mean_seconds: from + 0.012, variance: 0.012 * 0.012 });
         points
     };
-    let scaled = |share: f64| -> Vec<P> { clock.iter().map(|p| P { seconds: p.seconds, point: share * p.point }).collect() };
+    let scaled = |share: f64| -> Vec<P> { clock.iter().map(|p| P { point: share * p.point, ..p.clone() }).collect() };
     let shares = [(0.02, None), (0.0, None), (0.02, Some(0.0))];
     let basis = |operation: usize| CommandLawBasis {
         source: CommandLawSource::CalibratedChannelResponseClock,
@@ -704,6 +720,7 @@ fn run() -> Result<()> {
             per_lot_second: [0.02, 0.02],
             ahead_odds: 1.0,
             evidence: mm_core::control::model::QueueRemovalEvidence {
+                entry_cohorts: Vec::new(),
                 removed_lots: [6_000_000.0, 6_000_000.0], lot_seconds: [300_000_000.0, 300_000_000.0],
                 reached_generations: 300, unreached_generations: 100,
                 // θ = ln ω = 0 (uniform allocation) from 300 informative generations.
@@ -818,7 +835,7 @@ fn run() -> Result<()> {
             beliefs.insert(mm_core::joint::control::OrderKey { id, generation: 1 }, mm_core::control::execution::OrderBelief {
                 order_id: id, generation: 1, side, price_ticks, remaining_lots: 60,
                 queue_ahead_lots: Some(mm_core::control::interval::Interval { lower: 0.4 * level_lots as f64, upper: level_lots as f64 }),
-                same_level_ahead_lots: Some(level_lots),
+                same_level_ahead_lots: Some(level_lots), conditioned_effect_ms: None,
                 // A belief spread uniformly over 0.4–1 of the level ahead.
                 queue_ahead: Some(de(json!({ "atoms": (0..20).map(|k| {
                     let lots = (level_lots as f64 * (0.4 + 0.6 * f64::from(k) / 19.0)).round() as i64;
@@ -864,7 +881,7 @@ fn run() -> Result<()> {
         complete: true,
         regular: Some(mm_core::facts::FundingRateRange { settlements: 90, minimum_rate_atoms: -100_000_000_000_000, maximum_rate_atoms: 300_000_000_000_000 }),
         special: None,
-        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000 }),
+        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000, mark_price_18: None }),
     });
     // The latest venue request counter: 20 orders used in the current
     // 10 s window, at a server time just before the cut.

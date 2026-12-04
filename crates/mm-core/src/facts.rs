@@ -23,10 +23,40 @@ pub struct LocalFundingPrediction {
     pub rate: crate::control::interval::Interval,
     /// Conditional mean of the settled rate (the point law).
     pub point_rate: f64,
+    /// Estimated settlement cash in money per long lot. Conditional entries
+    /// use matched observations of position, settlement Mark and rate.
+    pub cash: SettlementCash,
     /// Weight of the matched settlements in `point_rate`; 0 is the venue's
     /// forecast alone (the prior).
     pub point_data_weight: f64,
     pub evidence_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlementCash {
+    pub per_long_lot: f64,
+    pub conditional_per_long_lot: BTreeMap<i64, f64>,
+}
+
+impl SettlementCash {
+    pub(crate) fn is_linear(&self) -> bool {
+        self.conditional_per_long_lot.iter()
+            .all(|(&lots, &rate)| lots == 0 || rate == self.per_long_lot)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.per_long_lot.is_finite() || self.conditional_per_long_lot.iter()
+            .any(|(&lots, value)| !value.is_finite() || !self.at(lots).is_finite())
+        {
+            return Err("invalid conditional Funding cash".into());
+        }
+        Ok(())
+    }
+
+    pub fn at(&self, lots: i64) -> f64 {
+        lots as f64 * self.conditional_per_long_lot.get(&lots).copied().unwrap_or(self.per_long_lot)
+    }
 }
 
 impl FundingForecast {
@@ -117,6 +147,8 @@ pub const SETTLED_FUNDING_RATE_SCALE: u8 = 18;
 pub struct FundingSettlementObservation {
     pub settlement_ms: u64,
     pub rate_atoms: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_price_18: Option<i128>,
 }
 
 impl FundingSettlementObservation {

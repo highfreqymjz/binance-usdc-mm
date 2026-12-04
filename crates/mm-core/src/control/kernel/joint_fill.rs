@@ -1,0 +1,767 @@
+//! Common-time fill law on a sparse frontier. The market node names the
+//! conditional law of the next marked event, including its holding time.
+use super::{Result, SolverWork, reserve_solver_items};
+use std::collections::BTreeMap;
+
+/// Conditional queue successors for one published trade measure. Keep the
+/// quantity class even when FIFO saturates: the price response and the next
+/// market state can distinguish classes at identical residual queue depth.
+/// The amount is capped only for FIFO; it is not the observed trade size.
+pub(super) fn service_atoms(
+    law: &super::ServicePmf,
+    position: i64,
+    work: &mut dyn SolverWork,
+    mut visit: impl FnMut(i64, i64, f64) -> Result<()>,
+) -> Result<()> {
+    if position < 0 {
+        return Err("negative FIFO service cap".into());
+    }
+    let mut emit = |class, service, mass: f64| -> Result<()> {
+        work.charge(1)?;
+        if !(mass >= 0.0 && mass.is_finite()) {
+            return Err("invalid service atom".into());
+        }
+        if mass > 0.0 {
+            visit(class, service, mass)?;
+        }
+        Ok(())
+    };
+    emit(0, 0, law.zero)?;
+    for &(first, last, unit_mass) in &law.bins {
+        if unit_mass == 0.0 {
+            continue;
+        }
+        for service in first..=last.min(position - 1) {
+            emit(first, service, unit_mass)?;
+        }
+        if last >= position {
+            let count = i128::from(last) - i128::from(first.max(position)) + 1;
+            emit(first, position, count as f64 * unit_mass)?;
+        }
+    }
+    if let Some((first, mut mass, ratio)) = law.tail {
+        if !(0.0..1.0).contains(&ratio) {
+            return Err("invalid geometric service ratio".into());
+        }
+        for service in first..position {
+            if mass == 0.0 {
+                break;
+            }
+            emit(first, service, mass)?;
+            mass *= ratio;
+        }
+        emit(first, position, mass / (1.0 - ratio))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Order {
+    pub generation: u64,
+    pub ahead: u64,
+    pub remaining: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct State {
+    /// Index of the full public conditioning state, including the book and
+    /// Hawkes memory. Interning may share only identical conditional laws.
+    pub market: usize,
+    pub time: u64,
+    pub orders: [Option<Order>; 2],
+    pub pending: [Option<u64>; 2],
+    /// A venue effect has occurred but the command receipt is still owed.
+    /// This survives a fill of the replacement or the removal of the old order.
+    pub awaiting_receipt: [bool; 2],
+    /// Bid and ask fills since this propagation's initial cut.
+    pub fills: [u64; 2],
+    pub inventory: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fill {
+    pub side: usize,
+    pub generation: u64,
+    pub lots: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    MarkVariation { ticks_squared: f64 },
+    RemoveAhead {
+        side: usize,
+        lots: u64,
+    },
+    Serve {
+        side: usize,
+        lots: u64,
+    },
+    ServeGeneration {
+        side: usize,
+        generation: u64,
+        lots: u64,
+    },
+    Apply {
+        side: usize,
+        command: u64,
+        effect: Effect,
+    },
+    Receipt {
+        side: usize,
+        command: u64,
+    },
+    Resolve {
+        side: usize,
+        command: u64,
+        effect: Effect,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Effect {
+    Reject,
+    Cancel,
+    Replace(Order),
+}
+
+impl State {
+    fn settled(&self) -> bool {
+        self.orders == [None; 2] && self.pending == [None; 2]
+    }
+
+    fn apply(&mut self, change: Change) -> Result<Option<Fill>> {
+        let side = match change {
+            Change::MarkVariation { .. } => return Ok(None),
+            Change::RemoveAhead { side, .. }
+            | Change::Serve { side, .. }
+            | Change::ServeGeneration { side, .. }
+            | Change::Apply { side, .. }
+            | Change::Receipt { side, .. }
+            | Change::Resolve { side, .. } => side,
+        };
+        let order = self
+            .orders
+            .get_mut(side)
+            .ok_or("unknown side of joint event")?;
+        if let Change::ServeGeneration { generation, .. } = change
+            && order.is_none_or(|working| working.generation != generation)
+        {
+            return Err("joint service generation mismatch".into());
+        }
+        match change {
+            Change::MarkVariation { .. } => unreachable!(),
+            Change::RemoveAhead { lots, .. } => {
+                if let Some(order) = order {
+                    order.ahead = order.ahead.saturating_sub(lots);
+                }
+            }
+            Change::Serve { lots, .. } | Change::ServeGeneration { lots, .. } => {
+                let Some(working) = order else {
+                    return Ok(None);
+                };
+                let fill = lots.saturating_sub(working.ahead).min(working.remaining);
+                let generation = working.generation;
+                working.ahead = working.ahead.saturating_sub(lots);
+                working.remaining -= fill;
+                self.fills[side] = self.fills[side]
+                    .checked_add(fill)
+                    .ok_or("joint fill overflow")?;
+                let quantity = i128::from(fill);
+                self.inventory = (i128::from(self.inventory)
+                    + if side == 0 { quantity } else { -quantity })
+                .try_into()
+                .map_err(|_| "joint inventory overflow")?;
+                if working.remaining == 0 {
+                    *order = None;
+                }
+                return Ok((fill > 0).then_some(Fill {
+                    side,
+                    generation,
+                    lots: fill,
+                }));
+            }
+            Change::Apply {
+                command, effect, ..
+            }
+            | Change::Resolve {
+                command, effect, ..
+            } => {
+                if self.pending[side] != Some(command) || self.awaiting_receipt[side] {
+                    return Err("joint command generation mismatch".into());
+                }
+                if matches!(change, Change::Resolve { .. }) {
+                    self.pending[side] = None;
+                } else {
+                    self.awaiting_receipt[side] = true;
+                }
+                match effect {
+                    Effect::Reject => {}
+                    Effect::Cancel => *order = None,
+                    Effect::Replace(next) => {
+                        if next.remaining == 0
+                            || order.is_some_and(|old| old.generation == next.generation)
+                        {
+                            return Err("invalid replacement generation".into());
+                        }
+                        *order = Some(next);
+                    }
+                }
+            }
+            Change::Receipt { command, .. } => {
+                if self.pending[side] != Some(command) || !self.awaiting_receipt[side] {
+                    return Err(
+                        "joint receipt precedes its outcome or belongs to another command".into(),
+                    );
+                }
+                self.pending[side] = None;
+                self.awaiting_receipt[side] = false;
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) struct Event {
+    pub mass: f64,
+    pub time: u64,
+    pub market: usize,
+    /// Operations in venue order, conditional on this single mark.
+    pub changes: Vec<Change>,
+}
+
+/// A single horizon retains residual order and command obligations. Scalar
+/// inventory reads are valid only when the other continuation coordinates
+/// coincide; callers needing those coordinates can read the states instead.
+pub(crate) struct TerminalLaw {
+    pub states: BTreeMap<State, f64>,
+    /// Expected sum of conditional edge rewards up to this horizon.
+    pub period_reward: f64,
+    pub risk: super::super::reward::PathRiskMoments,
+}
+
+impl TerminalLaw {
+    pub fn tail(&self, bid: u64, ask: u64) -> f64 {
+        self.joint_tail(bid, ask)
+    }
+
+    /// P(F_b >= bid, F_a >= ask), read directly from the sparse terminal
+    /// distribution. Calling this for selected lot pairs avoids allocating
+    /// a dense two-dimensional tail grid.
+    pub fn joint_tail(&self, bid: u64, ask: u64) -> f64 {
+        self.states
+            .iter()
+            .filter(|(s, _)| s.fills[0] >= bid && s.fills[1] >= ask)
+            .map(|(_, p)| p)
+            .sum()
+    }
+
+    pub fn fill_product(&self) -> f64 {
+        self.states
+            .iter()
+            .map(|(s, p)| p * s.fills[0] as f64 * s.fills[1] as f64)
+            .sum()
+    }
+
+    pub(crate) fn inventory_second_moment(&self) -> f64 {
+        self.states
+            .iter()
+            .map(|(state, mass)| mass * (state.inventory as f64).powi(2))
+            .sum()
+    }
+
+    /// Telescopes the sum of tail times curvature on each occupied fill
+    /// rectangle to four reads of the same inventory value function.
+    pub fn inventory_cross(
+        &self,
+        q: i64,
+        mut value: impl FnMut(i64) -> Result<f64>,
+    ) -> Result<f64> {
+        if let Some(first) = self.states.keys().next() {
+            if self
+                .states
+                .keys()
+                .any(|s| (s.time, s.market) != (first.time, first.market))
+            {
+                return Err(
+                    "joint inventory cross needs values at each successor time and market".into(),
+                );
+            }
+        }
+        self.inventory_cross_at(q, |_, inventory| value(inventory))
+    }
+
+    /// At a stopped atom all four reads use its own time and market.
+    /// This decomposition requires nested quantities with matching obligations.
+    pub fn inventory_cross_at(
+        &self,
+        q: i64,
+        mut value: impl FnMut(&State, i64) -> Result<f64>,
+    ) -> Result<f64> {
+        let mut cross = 0.0;
+        for (state, mass) in &self.states {
+            let [bid, ask] = state.fills.map(i128::from);
+            if bid == 0 || ask == 0 {
+                continue;
+            }
+            let read = |offset: i128| {
+                i64::try_from(i128::from(q) + offset)
+                    .map_err(|_| "joint inventory coordinate overflow")
+            };
+            let delta = (value(state, read(bid - ask)?)? - value(state, read(bid)?)?)
+                - (value(state, read(-ask)?)? - value(state, q)?);
+            cross += mass * delta;
+        }
+        if !cross.is_finite() {
+            return Err("invalid joint inventory value".into());
+        }
+        Ok(cross)
+    }
+
+    /// The same nested-quantity cross term as `inventory_cross_at`, written
+    /// as the joint-tail sum of discrete inventory curvature. Values are
+    /// read at each terminal atom's own market and time.
+    pub fn inventory_curvature_cross_at(
+        &self,
+        q: i64,
+        mut value: impl FnMut(&State, i64) -> Result<f64>,
+    ) -> Result<f64> {
+        let mut cross = 0.0;
+        for (state, mass) in &self.states {
+            for bid in 1..=state.fills[0] {
+                for ask in 1..=state.fills[1] {
+                    let inventory = i128::from(q) + i128::from(bid) - i128::from(ask);
+                    let inventory = i64::try_from(inventory)
+                        .map_err(|_| "joint inventory coordinate overflow")?;
+                    let lower = i64::try_from(i128::from(inventory) - 1)
+                        .map_err(|_| "joint inventory coordinate overflow")?;
+                    let upper = i64::try_from(i128::from(inventory) + 1)
+                        .map_err(|_| "joint inventory coordinate overflow")?;
+                    let kappa = 2.0 * value(state, inventory)?
+                        - value(state, lower)?
+                        - value(state, upper)?;
+                    cross += mass * kappa;
+                }
+            }
+        }
+        if !cross.is_finite() {
+            return Err("invalid joint inventory curvature".into());
+        }
+        Ok(cross)
+    }
+}
+
+/// Events include the no-arrival atom at the requested horizon. A state
+/// is settled only at that common time, including any outstanding command.
+pub(crate) fn propagate(
+    start: State,
+    horizon: u64,
+    events: impl FnMut(&State) -> Result<Vec<Event>>,
+    work: &mut dyn SolverWork,
+) -> Result<TerminalLaw> {
+    propagate_reward(start, horizon, events, |_, _, _| Ok(0.0), work)
+}
+
+/// The edge payoff sees the pre-event inventory, the marked holding time,
+/// and the successor obligations. Weight it before merging successors.
+pub(crate) fn propagate_reward(
+    start: State,
+    horizon: u64,
+    mut events: impl FnMut(&State) -> Result<Vec<Event>>,
+    reward: impl FnMut(&State, &Event, &State) -> Result<f64>,
+    work: &mut dyn SolverWork,
+) -> Result<TerminalLaw> {
+    let mut reward = reward;
+    propagate_until(
+        [(start, 1.0)],
+        horizon,
+        |_| false,
+        |state, _| events(state),
+        |state, event, next, _| reward(state, event, next),
+        work,
+    )
+}
+
+/// The shared conditional law up to min(settlement, deadline). Each atom
+/// retains its stopping time, including a receipt after the last own fill.
+pub(crate) fn stopped_work(
+    start: State,
+    horizon: u64,
+    mut events: impl FnMut(&State) -> Result<Vec<Event>>,
+    mut reward: impl FnMut(&State, &Event, &State) -> Result<f64>,
+    work: &mut dyn SolverWork,
+) -> Result<TerminalLaw> {
+    stopped_work_from(
+        [(start, 1.0)],
+        horizon,
+        |state, _| events(state),
+        |state, event, next, _| reward(state, event, next),
+        work,
+    )
+}
+
+/// Resolve all reachable work from one identified initial law. Initial
+/// masses are joint atoms, including the two queue positions and commands.
+pub(crate) fn stopped_work_from(
+    initial: impl IntoIterator<Item = (State, f64)>,
+    horizon: u64,
+    events: impl FnMut(&State, &mut dyn SolverWork) -> Result<Vec<Event>>,
+    reward: impl FnMut(&State, &Event, &State, &[Fill]) -> Result<f64>,
+    work: &mut dyn SolverWork,
+) -> Result<TerminalLaw> {
+    propagate_until(initial, horizon, State::settled, events, reward, work)
+}
+
+fn propagate_until(
+    initial: impl IntoIterator<Item = (State, f64)>,
+    horizon: u64,
+    settled: impl Fn(&State) -> bool,
+    mut events: impl FnMut(&State, &mut dyn SolverWork) -> Result<Vec<Event>>,
+    mut reward: impl FnMut(&State, &Event, &State, &[Fill]) -> Result<f64>,
+    work: &mut dyn SolverWork,
+) -> Result<TerminalLaw> {
+    let mut frontier = BTreeMap::<(u64, State), f64>::new();
+    let (mut count, mut initial_mass) = (0usize, 0.0);
+    let mut initial_time = None;
+    let mut initial_inventory = None;
+    for (state, mass) in initial {
+        work.charge(1)?;
+        if state.time > horizon
+            || *initial_time.get_or_insert(state.time) != state.time
+            || *initial_inventory.get_or_insert(state.inventory) != state.inventory
+            || state.fills != [0; 2]
+            || !(0.0..=1.0).contains(&mass)
+            || (0..2).any(|side| state.awaiting_receipt[side] && state.pending[side].is_none())
+            || state
+                .orders
+                .iter()
+                .flatten()
+                .any(|order| order.remaining == 0)
+        {
+            return Err("invalid initial joint state or mass".into());
+        }
+        count += 1;
+        initial_mass += mass;
+        if mass > 0.0 {
+            let entry = frontier.entry((state.time, state));
+            if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                reserve_solver_items::<((u64, State), f64)>(work, 1)?;
+            }
+            *entry.or_default() += mass;
+        }
+    }
+    if !initial_mass.is_finite() || (initial_mass - 1.0).abs() > 16.0 * f64::EPSILON * count as f64
+    {
+        return Err("initial joint mass does not sum to one".into());
+    }
+    let mut terminal = BTreeMap::new();
+    let mut fills = Vec::new();
+    let mut period_reward = 0.0;
+    let mut risk = super::super::reward::PathRiskMoments::ZERO;
+    while let Some(((_, state), mass)) = frontier.pop_first() {
+        work.charge(1)?;
+        if state.time == horizon || settled(&state) {
+            reserve_solver_items::<(State, f64)>(work, 1)?;
+            terminal.insert(state, mass);
+            continue;
+        }
+        let rows = events(&state, work)?;
+        work.charge(rows.len())?;
+        let total: f64 = rows.iter().map(|row| row.mass).sum();
+        if !total.is_finite() || (total - 1.0).abs() > 16.0 * f64::EPSILON * rows.len() as f64 {
+            return Err("joint event mass does not sum to one".into());
+        }
+        for row in rows {
+            if !(0.0..=1.0).contains(&row.mass) || row.time <= state.time || row.time > horizon {
+                return Err("invalid joint event mass or holding time".into());
+            }
+            if row.mass == 0.0 {
+                continue;
+            }
+            let mut next = State {
+                time: row.time,
+                market: row.market,
+                ..state
+            };
+            work.charge(row.changes.len())?;
+            fills.clear();
+            let weight = mass * row.mass;
+            for &change in &row.changes {
+                if let Change::MarkVariation { ticks_squared } = change {
+                    if !ticks_squared.is_finite() || ticks_squared < 0.0 {
+                        return Err("invalid joint Official Mark variation".into());
+                    }
+                    risk.add(next.fills[0] as f64, next.fills[1] as f64, weight * ticks_squared)?;
+                }
+                if let Some(fill) = next.apply(change)? {
+                    if fills.len() == fills.capacity() {
+                        reserve_solver_items::<Fill>(work, fills.capacity().max(1))?;
+                        fills.reserve_exact(fills.capacity().max(1));
+                    }
+                    fills.push(fill);
+                }
+            }
+            if weight == 0.0 {
+                continue;
+            }
+            period_reward += weight * reward(&state, &row, &next, &fills)?;
+            if !period_reward.is_finite() {
+                return Err("invalid joint period reward".into());
+            }
+            let entry = frontier.entry((next.time, next));
+            if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                reserve_solver_items::<((u64, State), f64)>(work, 1)?;
+            }
+            *entry.or_default() += weight;
+        }
+    }
+    Ok(TerminalLaw {
+        states: terminal,
+        period_reward,
+        risk,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start() -> State {
+        State {
+            market: 0,
+            time: 0,
+            orders: [Some(Order {
+                generation: 1,
+                ahead: 0,
+                remaining: 1,
+            }); 2],
+            pending: [None; 2],
+            awaiting_receipt: [false; 2],
+            fills: [0; 2],
+            inventory: 0,
+        }
+    }
+
+    #[test]
+    fn cross_uses_the_time_of_each_settled_pair() {
+        let mut budget = usize::MAX;
+        let law = stopped_work(
+            start(),
+            4,
+            |_| {
+                Ok([1, 3]
+                    .into_iter()
+                    .map(|time| Event {
+                        time,
+                        mass: 0.5,
+                        market: 0,
+                        changes: vec![
+                            Change::Serve { side: 0, lots: 1 },
+                            Change::Serve { side: 1, lots: 1 },
+                        ],
+                    })
+                    .collect())
+            },
+            |_, _, _| Ok(0.0),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(law.tail(1, 1), 1.0);
+        assert!(law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).is_err());
+        let cross = law
+            .inventory_cross_at(0, |s, q| Ok(-(s.time as f64) * q.pow(2) as f64))
+            .unwrap();
+        assert_eq!(cross, 4.0);
+    }
+
+    #[test]
+    fn unanswered_cancel_costs_one_second_even_without_fills() {
+        let state = State {
+            orders: [start().orders[0], None],
+            pending: [Some(7), None],
+            ..start()
+        };
+        let horizon = 4;
+        let law = stopped_work(
+            state,
+            horizon,
+            |s| {
+                assert_eq!(s.time, 0);
+                Ok(vec![Event {
+                    mass: 1.0,
+                    time: 1,
+                    market: 0,
+                    changes: vec![Change::Resolve {
+                        side: 0,
+                        command: 7,
+                        effect: Effect::Cancel,
+                    }],
+                }])
+            },
+            |_, _, _| Ok(0.0),
+            &mut usize::MAX.clone(),
+        )
+        .unwrap();
+        let empty_value = |remaining: u64| remaining as f64;
+        let stopped = law
+            .states
+            .iter()
+            .map(|(s, p)| p * empty_value(horizon - s.time))
+            .sum::<f64>();
+        assert_eq!(law.period_reward + stopped - empty_value(horizon), -1.0);
+    }
+
+    #[test]
+    fn merging_equal_terminal_states_preserves_holding_cost() {
+        let mut budget = usize::MAX;
+        let law = propagate_reward(
+            start(),
+            4,
+            |s| {
+                let service = |time, side, mass| Event {
+                    time,
+                    mass,
+                    market: 0,
+                    changes: vec![Change::Serve { side, lots: 1 }],
+                };
+                if s.time == 0 {
+                    Ok(vec![service(1, 0, 0.5), service(3, 0, 0.5)])
+                } else {
+                    Ok(vec![service(4, 1, 1.0)])
+                }
+            },
+            |s, event, _| Ok(-(s.inventory.pow(2) as f64) * (event.time - s.time) as f64),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(law.states.len(), 1);
+        assert_eq!(law.states.keys().next().unwrap().inventory, 0);
+        assert_eq!(law.period_reward, -2.0);
+    }
+
+    #[test]
+    fn partial_fill_before_command_effect_changes_the_same_time_value() {
+        let old = Order {
+            generation: 1,
+            ahead: 1,
+            remaining: 3,
+        };
+        let replacement = Order {
+            generation: 2,
+            ahead: 2,
+            remaining: 2,
+        };
+        let value = |effect: Option<Effect>| {
+            let mut state = start();
+            state.orders[0] = Some(old);
+            state.pending[0] = effect.map(|_| 7);
+            let mut budget = usize::MAX;
+            let law = propagate(
+                state,
+                3,
+                |s| {
+                    let changes = match s.time {
+                        0 => vec![Change::Serve { side: 0, lots: 2 }],
+                        1 => effect
+                            .into_iter()
+                            .map(|effect| Change::Resolve {
+                                side: 0,
+                                command: 7,
+                                effect,
+                            })
+                            .collect(),
+                        _ => vec![
+                            Change::RemoveAhead { side: 0, lots: 1 },
+                            Change::Serve { side: 0, lots: 2 },
+                        ],
+                    };
+                    Ok(vec![Event {
+                        mass: 1.0,
+                        time: s.time + 1,
+                        market: 0,
+                        changes,
+                    }])
+                },
+                &mut budget,
+            )
+            .unwrap();
+            let (end, mass) = law.states.first_key_value().unwrap();
+            assert_eq!(*mass, 1.0);
+            assert_eq!(end.pending[0], None);
+            assert_eq!(end.inventory, end.fills[0] as i64);
+            -end.inventory.pow(2)
+        };
+        assert_eq!(value(None), -9);
+        assert_eq!(value(Some(Effect::Reject)), -9);
+        assert_eq!(value(Some(Effect::Cancel)), -1);
+        assert_eq!(value(Some(Effect::Replace(replacement))), -4);
+    }
+
+    #[test]
+    fn common_mark_selects_the_conditional_second_service() {
+        for (both, risk) in [(0.0, 1.0), (0.25, 0.5), (0.5, 0.0)] {
+            let law = propagate(
+                start(),
+                2,
+                |state| {
+                    let hit = |side| vec![Change::Serve { side, lots: 1 }];
+                    if state.time == 0 {
+                        return Ok(vec![
+                            Event {
+                                mass: 0.5,
+                                time: 1,
+                                market: 1,
+                                changes: hit(0),
+                            },
+                            Event {
+                                mass: 0.5,
+                                time: 1,
+                                market: 0,
+                                changes: vec![],
+                            },
+                        ]);
+                    }
+                    let ask = if state.market == 1 {
+                        2.0 * both
+                    } else {
+                        1.0 - 2.0 * both
+                    };
+                    Ok(vec![
+                        Event {
+                            mass: ask,
+                            time: 2,
+                            market: 0,
+                            changes: hit(1),
+                        },
+                        Event {
+                            mass: 1.0 - ask,
+                            time: 2,
+                            market: 0,
+                            changes: vec![],
+                        },
+                    ])
+                },
+                &mut usize::MAX.clone(),
+            )
+            .unwrap();
+            let expectation =
+                |f: fn(&State) -> i64| law.states.iter().map(|(s, p)| p * f(s) as f64).sum::<f64>();
+            assert_eq!(law.tail(1, 1), both);
+            assert_eq!(law.joint_tail(1, 1), both);
+            assert_eq!(law.fill_product(), both);
+            assert_eq!(
+                law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).unwrap(),
+                2.0 * both
+            );
+            assert_eq!(
+                law.inventory_curvature_cross_at(0, |_, q| Ok(-q.pow(2) as f64))
+                    .unwrap(),
+                2.0 * both
+            );
+            assert_eq!(expectation(|s| s.fills[0] as i64), 0.5);
+            assert_eq!(expectation(|s| s.fills[1] as i64), 0.5);
+            assert_eq!(expectation(|s| (s.fills[0] * s.fills[1]) as i64), both);
+            assert_eq!(expectation(|s| s.inventory.pow(2)), risk);
+            assert_eq!(expectation(|s| -s.inventory.pow(2)), -risk);
+        }
+    }
+}

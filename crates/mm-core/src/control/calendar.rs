@@ -65,6 +65,31 @@ pub(crate) enum CalendarAction<'a> {
     Quote(&'a ReferenceCycle, &'a CycleAllocation),
 }
 
+#[derive(Clone)]
+pub(crate) enum FundingCash {
+    Linear(f64),
+    Conditional(crate::facts::SettlementCash),
+}
+
+impl FundingCash {
+    pub(crate) fn at(&self, lots: i64) -> f64 {
+        match self {
+            Self::Linear(per_lot) => *per_lot * lots as f64,
+            Self::Conditional(cash) => cash.at(lots),
+        }
+    }
+
+    fn max_step(&self, lots: i64, side: i64, width: usize) -> f64 {
+        match self {
+            Self::Linear(per_lot) => per_lot.abs(),
+            Self::Conditional(_) => (1..width).map(|k| {
+                let q = lots + side * k as i64;
+                (self.at(q) - self.at(q - side)).abs()
+            }).fold(0.0, f64::max),
+        }
+    }
+}
+
 pub(crate) struct CalendarInputs<'a> {
     /// The inventory of each state, consecutive lots.
     pub lots: Vec<i64>,
@@ -75,7 +100,7 @@ pub(crate) struct CalendarInputs<'a> {
     pub terminal: &'a [f64],
     /// (remaining seconds, cash per long lot) of each settlement, each at
     /// the latest time it can happen.
-    pub funding: Vec<(f64, f64)>,
+    pub funding: Vec<(f64, FundingCash)>,
     /// The widest window of times a settlement can happen in, seconds
     /// before the latest (`InventoryFunding::earliest_remaining_seconds`):
     /// Funding is paid on the inventory held at the actual settlement
@@ -262,8 +287,8 @@ pub(crate) struct CalendarOutput {
     /// of its two node differences (the right node at its left limit): the
     /// band of the difference itself, without either value's own error.
     pub pair_bands: Vec<Vec<f64>>,
-    /// Funding cash per long lot settled at each published node.
-    pub settlements: Vec<f64>,
+    /// Funding cash by inventory settled at each published node.
+    pub settlements: Vec<Vec<f64>>,
     /// Per published node, each state's own value error.
     pub value_errors: Vec<Vec<f64>>,
     /// V and ∂V/∂t at `now`, a node.
@@ -821,12 +846,14 @@ const ROUNDING: usize = 7;
 const CANCEL_STEPS: usize = 8;
 const CANCEL_MONEY: usize = 9;
 const CANCEL_SECONDS: usize = 10;
-const SOURCES: usize = 11;
+const EXECUTION_FEES: usize = 11;
+const SOURCES: usize = 12;
 pub(crate) const SOURCE_NAMES: [&str; SOURCES] = [
     "quadrature (the ends inside the read window, by their mass and mean)",
     "the ranking of the rows against waiting", "the Post's answer delay", "the cycle's tail past the read window",
     "fills after a settlement inside the cycle", "interpolation inside the step", "the step's predictor", "rounding",
     "the Cancel answer law's published steps: the fills they may move", "their money", "their seconds",
+    "Maker execution partition and fee rounding",
 ];
 
 /// One quote's cycle valued at one time left t (the whole cycle read:
@@ -866,7 +893,7 @@ enum Against {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_cycle(
     inputs: &CalendarInputs<'_>, held: &CycleAt<'_>, at: usize, time: f64, reads: &[Option<WindowRead>],
-    settled: &[(f64, f64)], range: f64, slope_bound: f64, against: Against, work: &mut dyn SolverWork,
+    settled: &[(f64, &FundingCash)], range: f64, slope_bound: f64, against: Against, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
     let cycle = held.cycle;
     let width = held.targets.len();
@@ -1113,8 +1140,36 @@ fn evaluate_cycle(
     // inside the window any part of them, past it those of the tail.
     // The settlement happens up to `funding_window` earlier than its latest
     // time, so u lies within [u − w, u]: the fills' range over both ends.
-    let paid_range = |elapsed: f64| if elapsed <= 0.0 { (fills, fills) } else if elapsed < window.seconds { (0.0, fills) } else { (0.0, fills.min((width - 1) as f64 * window.mass)) };
+    let paid_range = |elapsed: f64| {
+        if elapsed <= 0.0 {
+            return (fills, fills);
+        }
+        // The length tail is measured from entry. An accepted Post can
+        // spend part of the elapsed time waiting to enter. A cycle ending
+        // at the settlement may still owe cash on its pre-fill inventory,
+        // so use the tail's left limit at a coincident time.
+        let entry_age = (elapsed - cycle.post.last).max(0.0);
+        let tail = window.tail_at(entry_age.next_down());
+        (0.0, fills.min((width - 1) as f64 * tail))
+    };
     for &(elapsed, cash) in settled {
+        if let FundingCash::Conditional(_) = cash {
+            let q = inputs.lots[at];
+            let side = i64::from(cycle.side);
+            if elapsed == 0.0 {
+                for (k, mass) in masses.iter().enumerate() {
+                    value += mass * (cash.at(q) - cash.at(q + side * k as i64));
+                }
+            } else {
+                // Whole-cycle reads lack the conditional in-cycle inventory
+                // at this settlement. Bound the unearned cash by the
+                // adjacent cash change times the possibly unpaid fills.
+                sources[SETTLEMENT] += cash.max_step(q, side, width)
+                    * paid_range(elapsed - inputs.funding_window).1;
+            }
+            continue;
+        }
+        let FundingCash::Linear(cash) = cash else { unreachable!() };
         let (late, early) = (paid_range(elapsed), paid_range(elapsed - inputs.funding_window));
         let (low, high) = (late.0.min(early.0), late.1.max(early.1));
         let paid = -cash * f64::from(cycle.side);
@@ -1132,6 +1187,7 @@ fn evaluate_cycle(
     let seconds_variation = law.flight.seconds * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin);
     sources[CANCEL_STEPS] = cycle.cancel_thinning * moved_fills;
     sources[CANCEL_MONEY] = cycle.cancel_thinning * law.flight.money;
+    sources[EXECUTION_FEES] = fills * cycle.split_fee_width;
     sources[CANCEL_SECONDS] = cycle.cancel_thinning * seconds_variation;
     statistical += cycle.cancel_resolution * (moved_fills + law.flight.money + seconds_variation);
     sources[ROUNDING] = 8.0 * f64::EPSILON * (value.abs() + fronts.iter().zip(&masses).map(|(front, mass)| (front * mass).abs()).sum::<f64>()
@@ -1711,11 +1767,13 @@ pub(crate) fn calendar_values(
         settlements: Vec::new(), value_errors: Vec::new(),
         at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, statistical: (0.0, 0.0), whole_seconds: 0.0, band: None,
     };
-    let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
+    let settled_at = |time: f64, lots: i64| inputs.funding.iter()
+        .filter(|(at, _)| *at == time).map(|(_, cash)| cash.at(lots)).sum::<f64>();
     // t = 0: the terminal disposal, with a settlement at the operating end.
-    let end_cash = inputs.funding.iter().filter(|&&(at, _)| at <= 0.0).map(|&(_, cash)| cash).sum::<f64>();
+    let end_cash = |lots| inputs.funding.iter().filter(|(at, _)| *at <= 0.0)
+        .map(|(_, cash)| cash.at(lots)).sum::<f64>();
     let (mut values, mut errors): (Vec<f64>, Vec<f64>) = match &inputs.start {
-        None => ((0..count).map(|at| inputs.terminal[at] + end_cash * inputs.lots[at] as f64).collect(), vec![0.0; count]),
+        None => ((0..count).map(|at| inputs.terminal[at] + end_cash(inputs.lots[at])).collect(), vec![0.0; count]),
         Some(start) => (start.values.clone(), start.errors.clone()),
     };
     // The node index of each cycle cell below an elapsed time.
@@ -1727,9 +1785,8 @@ pub(crate) fn calendar_values(
     let deviation = |at: usize, time: f64, value: f64| value - inputs.gain[at] * time;
     let mut deviation_lows: Vec<f64> = (0..count).map(|at| deviation(at, origin, values[at])).collect();
     let mut deviation_highs = deviation_lows.clone();
-    // The settlements' cash a read may carry, per lot.
-    let cash_bound: f64 = inputs.funding.iter().filter(|&&(time, _)| origin <= time && time <= now).map(|&(_, cash)| cash.abs()).sum();
-    let lots_bound = inputs.lots.iter().map(|lots| lots.unsigned_abs() as f64).fold(0.0_f64, f64::max);
+    let cash_bound: f64 = inputs.funding.iter().filter(|(time, _)| origin <= *time && *time <= now)
+        .map(|(_, cash)| inputs.lots.iter().map(|&lots| cash.at(lots).abs()).fold(0.0, f64::max)).sum();
     // The steepest slope of a published value per second left, so far.
     let mut slope_bound = gain_bound;
     // The steepest slope of a deviation d̂ = V̂ − L, so far.
@@ -1752,16 +1809,16 @@ pub(crate) fn calendar_values(
     let mut segment = vec![0.0_f64; count];
     let publish = |output: &mut CalendarOutput, inside: &mut Vec<(f64, Vec<f64>)>, segment: &mut Vec<f64>,
                    time: f64, values: &[f64], errors: &[f64], work: &mut dyn SolverWork| -> Result<()> {
-        reserve_solver_items::<f64>(work, (output.nodes.len() + 1).saturating_mul(3 * count + 2))?;
+        reserve_solver_items::<f64>(work, (output.nodes.len() + 1).saturating_mul(4 * count + 2))?;
         if let (Some(prior_scores), Some(&previous)) = (output.scores.last(), output.nodes.last()) {
             // Inside the segment V stays within its chord (the right node at
             // its left limit, before a settlement there), the step bounds of
             // the times computed inside it, and their distance from the
             // chord.
-            let settled = settled_at(time);
+            let settled = |at: usize| settled_at(time, inputs.lots[at]);
             work.charge(count.saturating_mul(inside.len() + 1))?;
             let band: Vec<f64> = (0..count).map(|at| {
-                let right = values[at] - settled * inputs.lots[at] as f64;
+                let right = values[at] - settled(at);
                 let off = inside.iter().map(|(between, computed)| {
                     let share = (between - previous) / (time - previous);
                     (computed[at] - prior_scores[at] - share * (right - prior_scores[at])).abs()
@@ -1772,7 +1829,7 @@ pub(crate) fn calendar_values(
             let own: Vec<f64> = (0..count).map(|at|
                 segment[at].max(errors[at]).max(prior_errors.get(at).copied().unwrap_or(0.0))).collect();
             let pairs: Vec<f64> = (0..count.saturating_sub(1)).map(|pair| {
-                let right = values[pair + 1] - values[pair] - settled * (inputs.lots[pair + 1] - inputs.lots[pair]) as f64;
+                let right = values[pair + 1] - values[pair] - (settled(pair + 1) - settled(pair));
                 let left = prior_scores[pair + 1] - prior_scores[pair];
                 inside.iter().map(|(between, computed)| {
                     let share = (between - previous) / (time - previous);
@@ -1786,7 +1843,9 @@ pub(crate) fn calendar_values(
         output.nodes.push(time);
         output.scores.push(values.to_vec());
         output.value_errors.push(errors.to_vec());
-        output.settlements.push(if time == 0.0 { end_cash } else { settled_at(time) });
+        output.settlements.push(inputs.lots.iter().map(|&lots| {
+            if time == 0.0 { end_cash(lots) } else { settled_at(time, lots) }
+        }).collect());
         inside.clear();
         segment.iter_mut().for_each(|error| *error = 0.0);
         Ok(())
@@ -1860,7 +1919,7 @@ pub(crate) fn calendar_values(
         let wanted = if cut || !quotes { spacing } else { step };
         let time = if previous_time + wanted >= next_mandatory || next_mandatory - (previous_time + wanted) <= 1e-9 * wanted { next_mandatory } else { previous_time + wanted };
         let taken = time - previous_time;
-        let settled = settled_at(time);
+        let settled = |at: usize| settled_at(time, inputs.lots[at]);
         let mut next = vec![0.0; count];
         let mut next_errors = vec![0.0; count];
         let mut intervals = vec![0.0; count];
@@ -1868,7 +1927,7 @@ pub(crate) fn calendar_values(
         // reward exactly; a settlement here is paid on it.
         for at in 0..count {
             if held[at].is_none() {
-                next[at] = values[at] + inputs.holding[at] * taken + settled * inputs.lots[at] as f64;
+                next[at] = values[at] + inputs.holding[at] * taken + settled(at);
                 next_errors[at] = errors[at];
                 intervals[at] = errors[at];
             }
@@ -1915,14 +1974,14 @@ pub(crate) fn calendar_values(
             let knots = history.times.len() + 3;
             work.charge(count.saturating_mul(4 * knots))?;
             // The settlements inside the window: (their time left, cash).
-            let recent: Vec<(f64, f64)> = inputs.funding.iter()
-                .filter(|&&(at, _)| time - span < at && at <= time && at > 0.0).copied().collect();
-            let settled_inside: Vec<(f64, f64)> = recent.iter().map(|&(at, cash)| (time - at, cash)).collect();
+            let recent: Vec<_> = inputs.funding.iter()
+                .filter(|(at, _)| time - span < *at && *at <= time && *at > 0.0).collect();
+            let settled_inside: Vec<_> = recent.iter().map(|(at, cash)| (time - *at, cash)).collect();
             let points_of = |to: usize, front: f64| -> (Vec<(f64, f64)>, f64) {
                 // The window's knots by age, a settlement between a knot and
                 // `time` carried on the state's inventory.
-                let carried = |when: f64| recent.iter().filter(|&&(at, _)| when < at).map(|&(_, cash)| cash).sum::<f64>()
-                    * inputs.lots[to] as f64;
+                let carried = |when: f64| recent.iter().filter(|(at, _)| when < *at)
+                    .map(|(_, cash)| cash.at(inputs.lots[to])).sum::<f64>();
                 let mut points: Vec<(f64, f64)> = Vec::with_capacity(knots);
                 points.push((0.0, deviation(to, time, front)));
                 let low_end = time - span;
@@ -1989,7 +2048,7 @@ pub(crate) fn calendar_values(
                     excess[to] = (ever[to] - errors[to]).max(0.0);
                 }
             }
-            let cash_range = cash_bound * 2.0 * lots_bound;
+            let cash_range = cash_bound * 2.0;
             let ranges: Vec<f64> = reaches.iter().map(|reach| {
                 let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (low.min(deviation_lows[to]), high.max(deviation_highs[to])));
                 (high - low).max(0.0) + cash_range
@@ -2006,7 +2065,7 @@ pub(crate) fn calendar_values(
             // step. The predictor's distance from the values computed is
             // its residual (`predictor_residual`), whatever the prediction.
             let fronts: Vec<f64> = (0..count).map(|at| if held[at].is_some() {
-                values[at] + inputs.gain[at] * taken + settled * inputs.lots[at] as f64
+                values[at] + inputs.gain[at] * taken + settled(at)
             } else {
                 next[at]
             }).collect();
@@ -2298,7 +2357,7 @@ pub(crate) fn calendar_values(
             // settlement, the cut cycles' times, and otherwise the times
             // the published spacing apart; the others bound the band.
             let due = output.nodes.last().is_none_or(|&last| time - last >= spacing);
-            if time == low || time == now || settled != 0.0 || cut || due {
+            if time == low || time == now || inputs.funding.iter().any(|(at, _)| *at == time) || cut || due {
                 publish(&mut output, &mut inside, &mut segment, time, &values, &errors, work)?;
             } else {
                 inside.push((time, values.clone()));
@@ -2331,12 +2390,12 @@ pub(crate) fn calendar_values(
     if last_whole {
         let ranges: Vec<f64> = reaches.iter().map(|reach| {
             let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (low.min(deviation_lows[to]), high.max(deviation_highs[to])));
-            (high - low).max(0.0) + cash_bound * 2.0 * lots_bound
+            (high - low).max(0.0) + cash_bound * 2.0
         }).collect();
         let floor_time = inputs.start.as_ref().map_or(0.0, |start| start.below[0].0);
         let span = (window.seconds + post_last).min(now - floor_time);
-        let settled_inside: Vec<(f64, f64)> = inputs.funding.iter()
-            .filter(|&&(at, _)| now - span < at && at <= now && at > 0.0).map(|&(at, cash)| (now - at, cash)).collect();
+        let settled_inside: Vec<_> = inputs.funding.iter()
+            .filter(|(at, _)| now - span < *at && *at <= now && *at > 0.0).map(|(at, cash)| (now - *at, cash)).collect();
         for &at in &quoting {
             let (Some(cycle), Some(own)) = (held[at].as_ref(), last_masses[at].as_ref()) else { continue };
             let compared = evaluate_cycle(inputs, cycle, at, now, &last_reads, &settled_inside, ranges[at], slope_bound, Against::Waiting, work)?;
@@ -2454,6 +2513,7 @@ fn quote_value(
         let moment_error = cut.error.seconds + cell_end * mass_error(cut)
             + lower.map_or(0.0, |lower| lower.error.seconds + cell_start * mass_error(lower));
         let mut slopes = Vec::with_capacity(width);
+        let mut weighted_moment = 0.0;
         for (k, &mass) in masses.iter().enumerate() {
             if mass <= 0.0 {
                 continue;
@@ -2464,10 +2524,14 @@ fn quote_value(
             value += mass * (reads.intercept + 0.5 * (reads.residual.0 + reads.residual.1));
             error += mass * (0.5 * (reads.residual.1 - reads.residual.0) + reads.error);
             slopes.push((reads.slope, mass));
+            weighted_moment += reads.slope * (cut.ended_seconds[k] - lower.map_or(0.0, |cut| cut.ended_seconds[k]));
         }
         let (least, largest) = moment_range(&slopes, cell_start, cell_end, (moment - moment_error, moment + moment_error));
-        value -= 0.5 * (least + largest);
-        error += 0.5 * (largest - least);
+        // The central read uses the published successor's moment. Until
+        // every integration error has an enclosure, retain the feasible
+        // range of all moment allocations for the error about that read.
+        value -= weighted_moment;
+        error += (weighted_moment - least).abs().max((largest - weighted_moment).abs());
     }
     // The published ends' errors, by summation by parts (#407 P0 A,
     // FINAL_ALGORITHM §3): P(σ ≤ c_h, F = k) is within `ended_error[k]` of
@@ -2524,7 +2588,7 @@ fn quote_value(
         // Before the first node: the whole first cell is unresolved.
         let start = CycleTruncation {
             seconds: 0.0, running: { let mut running = vec![0.0; width]; if width > 0 { running[0] = 1.0; } running }, unanswered_rejection: 0.0,
-            ended: vec![0.0; width], profit: 0.0, requests: 1.0, capital_seconds: 0.0, holding: vec![0.0; width],
+            ended: vec![0.0; width], ended_seconds: vec![0.0; width], profit: 0.0, requests: 1.0, capital_seconds: 0.0, holding: vec![0.0; width],
             terminal: vec![0.0; width], terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
             terminal_holding: vec![0.0; width], filled_lots: 0.0, price_moves: 0.0, recede_moves: 0.0,
             terminal_filled_lots: 0.0, terminal_price_moves: 0.0, error: Default::default(),
@@ -2542,17 +2606,24 @@ fn quote_value(
     // reached the first node (#663 012cc792: a settlement before the first
     // node was not booked): on the inventory held at the settlement (the
     // ends before it carry it in their own values).
-    let span = inputs.lots.first().zip(inputs.lots.last()).map_or(0.0, |(low, high)| high.abs_diff(*low) as f64);
-    for &(settlement, cash) in &inputs.funding {
-        if !(0.0 < settlement && settlement <= time) {
+    for (settlement, cash) in &inputs.funding {
+        let settlement = *settlement;
+        if !(0.0 <= settlement && settlement <= time) {
             continue;
         }
+        // A settled cycle reads this cash in its successor, including
+        // at the operating endpoint. A cycle still running at that endpoint
+        // reads disposal cash directly, so book its pre-disposal Funding here.
+        work.charge(width.saturating_mul(3))?;
         let elapsed = time - settlement;
         let held_at = nodes.partition_point(|&node| node <= elapsed).checked_sub(1);
         let held = held_at.map(|h| &cycle.truncated[h]);
         let running: &[f64] = held.map_or(&[][..], |held| &held.running);
-        let base: f64 = if held.is_none() { q as f64 } else { 0.0 };
-        value += cash * (base + running.iter().enumerate().map(|(k, mass)| mass * (q + side * k as i64) as f64).sum::<f64>());
+        let origin = cash.at(q);
+        let base = if held.is_none() { origin } else { 0.0 };
+        let step = cash.max_step(q, side, width);
+        let largest = (0..width).map(|k| cash.at(q + side * k as i64).abs()).fold(0.0, f64::max);
+        value += base + running.iter().enumerate().map(|(k, mass)| mass * cash.at(q + side * k as i64)).sum::<f64>();
         if held.is_none() && elapsed > 0.0
             && let Some(first) = cycle.truncated.first()
         {
@@ -2560,13 +2631,20 @@ fn quote_value(
             // inventory may have moved by the lots filled by the first node,
             // or left the cycle with its ended mass and the law's own error.
             let ended = first.ended.iter().sum::<f64>();
-            error += cash.abs() * (first.filled_lots + span * (ended + 2.0 * (first.error.mass_without_reads + first.running_error)));
+            error += step * first.filled_lots + largest * (ended + 2.0 * (first.error.mass_without_reads + first.running_error));
         }
-        if let Some(h) = held_at
-            && let Some(next) = cycle.truncated.get(h + 1)
-        {
-            let bound = cell_bound(&cycle.truncated[h], next, 0.0, 0.0, 0.0);
-            error += cash.abs() * bound.running * (q.unsigned_abs() as f64 + width as f64);
+        let mass_error = |cut: &CycleTruncation| cut.error.mass_without_reads + cut.running_error;
+        if let Some(h) = held_at {
+            let current = &cycle.truncated[h];
+            error += largest * mass_error(current);
+            if elapsed > nodes[h] {
+                if let Some(next) = cycle.truncated.get(h + 1) {
+                    let bound = cell_bound(current, next, 0.0, 0.0, 0.0);
+                    error += largest * (2.0 * bound.running + mass_error(next));
+                } else {
+                    error += 2.0 * largest * running.iter().sum::<f64>();
+                }
+            }
         }
         // The settlement up to `funding_window` earlier: the lots filled
         // between the node at or below u − w and the first at or above u
@@ -2577,7 +2655,19 @@ fn quote_value(
             let earliest = nodes.partition_point(|&node| node <= elapsed - inputs.funding_window).checked_sub(1);
             let latest = nodes.partition_point(|&node| node < elapsed);
             let moved = if latest < cycle.truncated.len() { filled(Some(latest)) - filled(earliest) } else { (width - 1) as f64 };
-            error += cash.abs() * moved.max(0.0);
+            error += step * moved.max(0.0);
+            // A cycle may also have ended between the two settlement
+            // times, moving cash between this term and the successor read.
+            let ended = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].ended.iter().sum::<f64>());
+            let departed = if latest < cycle.truncated.len() {
+                let cut = &cycle.truncated[latest];
+                (ended(Some(latest)) - ended(earliest)).max(0.0) + mass_error(cut)
+                    + earliest.map_or(0.0, |h| mass_error(&cycle.truncated[h]))
+            } else {
+                (1.0 - ended(earliest)).max(0.0)
+                    + earliest.map_or(0.0, |h| mass_error(&cycle.truncated[h]))
+            };
+            error += largest * departed.min(1.0);
         }
     }
     Ok((value, error))
@@ -2603,10 +2693,12 @@ mod tests {
     fn cycle_of(ended: &[(f64, f64)], holding: &[f64], truncated: Vec<CycleTruncation>) -> ReferenceCycle {
         ReferenceCycle {
             side: 1,
+            split_fee_width: 0.0,
             rows: vec![CycleRow {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
                 holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0,
-                flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()], unanswered: 0.0,
+                flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()],
+                thinned: FlightSlack::default(), thinned_fills: vec![0.0; ended.len()], unanswered: 0.0,
             }],
             rejection: RejectionLaw {
                 share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),
@@ -2645,6 +2737,7 @@ mod tests {
         // filled end at the next inventory up, `side` 1).
         let node = |seconds: f64, running: f64, ended: [f64; 2], filled: f64, profit: f64| CycleTruncation {
             seconds, running: vec![running, 0.0], unanswered_rejection: 0.0, ended: ended.to_vec(), profit, requests: 0.0,
+            ended_seconds: ended.iter().map(|mass| seconds * mass).collect(),
             capital_seconds: 0.0, holding: vec![seconds, 0.0], terminal: vec![running, 0.0],
             terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
             terminal_holding: vec![0.0; 2], filled_lots: filled, price_moves: 0.0, recede_moves: 0.0,
@@ -2672,7 +2765,7 @@ mod tests {
         let inputs = CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
-            funding: vec![(0.25, 1.0)], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            funding: vec![(0.25, FundingCash::Linear(1.0))], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
@@ -2695,7 +2788,7 @@ mod tests {
         let inputs = |window: f64| CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
             holding: &[0.0, 0.0], terminal: &[0.0, 0.0],
-            funding: vec![(0.1, 1.0)], funding_window: window, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
+            funding: vec![(0.1, FundingCash::Linear(1.0))], funding_window: window, request_weight: 0.0, capital_weight: 0.0, gain: &[1.0, 0.0], bias: &[0.0, 0.0],
             step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
@@ -2780,6 +2873,7 @@ mod tests {
             let running = 1.0 - ended[0] - ended[1];
             CycleTruncation {
                 seconds: v, running: vec![running, 0.0], unanswered_rejection: 0.0, ended: ended.clone(), profit: 0.0,
+                ended_seconds: vec![ended[0] * back, ended[1] * filled],
                 requests: 0.0, capital_seconds: 0.0, holding: vec![0.5 * back.min(v) + 0.5 * filled.min(v), 0.0],
                 terminal: vec![running, 0.0], terminal_profit: 0.0, terminal_requests: 0.0, terminal_capital_seconds: 0.0,
                 terminal_holding: vec![0.0; 2], filled_lots: ended[1], price_moves: 0.0, recede_moves: 0.0,
@@ -2870,7 +2964,7 @@ mod tests {
     fn a_state_that_waits_for_ever_starts_exact() {
         let inputs = CalendarInputs {
             lots: vec![1, 2], actions: vec![CalendarAction::Wait, CalendarAction::Wait], holding: &[3.0, 5.0],
-            terminal: &[0.0, 0.0], funding: vec![(10.0, 2.0)], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+            terminal: &[0.0, 0.0], funding: vec![(10.0, FundingCash::Linear(2.0))], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
             gain: &[3.0, 5.0], bias: &[0.0, 0.0], step_seconds: 1.0, window: NO_WINDOW, resolution: 1e-4,
             start: Some(CalendarStart {
                 time: 10.0, values: vec![32.0, 54.0], errors: vec![0.0, 0.5], line: vec![0.0, 0.0],

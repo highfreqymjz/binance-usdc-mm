@@ -58,7 +58,7 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v5.json.gz";
+const CHECKPOINT: &str = "trader-learning-v6.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -168,7 +168,7 @@ fn identity(config: &ConfigFile) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v5",
+        "trader-learning-v6",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))

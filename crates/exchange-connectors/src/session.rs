@@ -582,7 +582,9 @@ impl Session {
                 eprintln!("decide took {} ms: {}", elapsed_ns / 1_000_000, match &result {
                     Ok(record) => format!("evaluated {:?} candidates {} omissions {:?} choice {:?}",
                         record.decision.evaluated_count, record.decision.candidate_count(),
-                        record.decision.omissions.iter().take(2).collect::<Vec<_>>(),
+                        record.decision.omissions.iter().take(2)
+                            .map(|omission| (omission.label(), omission.reason()))
+                            .collect::<Vec<_>>(),
                         record.decision.choice).chars().take(600).collect::<String>(),
                     Err(reason) => reason.chars().take(200).collect::<String>(),
                 });
@@ -1053,6 +1055,18 @@ impl Session {
     ) -> Result<private::FillBatch> {
         let update = &evidence.update;
         let mut batch = private::stage_fills(&self.binding, state, &evidence.fills)?;
+        if let Some(account) = evidence.account.as_ref().filter(|a| a.reason.as_deref() == Some("FUNDING_FEE"))
+            && let Some(transaction_ms) = evidence.transaction_ms
+            && let Some(positions) = &account.positions
+        {
+            let mut own = positions.iter().filter(|p| p.symbol.as_deref() == Some(&self.binding.contract.identity.instrument)
+                && p.position_side.as_deref() == Some("BOTH"));
+            if let Some(position) = own.next() && own.next().is_none() && let Some(amount) = &position.amount {
+                batch.facts.push(mm_core::input::Fact::FundingPosition {
+                    transaction_ms, quantity_atoms: mm_core::atoms(amount, self.binding.contract.units().quantity_decimals)?,
+                });
+            }
+        }
         // Keep the terminal in the very same canonical/WAL transaction as
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
@@ -1248,6 +1262,7 @@ impl Session {
                         }
                     }
                     batch.facts.push(mm_core::input::Fact::OrderTerminal {
+                        transaction_ms: Some(event_ms),
                         order: OrderKey {
                             id,
                             generation,

@@ -17,6 +17,8 @@ pub enum Fact {
     PublicObservation(PublicObservation),
     FundingForecast(facts::FundingForecast),
     FundingHistory(facts::FundingHistory),
+    /// Position explicitly reported in a private Funding account update.
+    FundingPosition { transaction_ms: u64, quantity_atoms: i64 },
     AuthorityObservation(AuthorityObservation),
     OfficialMark(facts::OfficialMark),
     ReferencePrice(facts::OfficialMark),
@@ -40,6 +42,8 @@ pub enum Fact {
     /// fills carried by that same message. Missing executions never become
     /// synthetic fills or resolve an outstanding command.
     OrderTerminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transaction_ms: Option<u64>,
         order: crate::joint::control::OrderKey,
         total: i64,
         filled: i64,
