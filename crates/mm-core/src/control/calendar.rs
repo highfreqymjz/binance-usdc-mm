@@ -596,14 +596,12 @@ struct CycleAt<'a> {
 
 /// A cycle under one allocation of its acceptance, at its state: the mass
 /// and E[σ; that end] of each number of lots filled (the rejected mass
-/// with none), its reward to its end and its shared time moment's slack
-/// (`kernel::CycleRow`).
+/// with none) and its reward to its end (`kernel::CycleRow`).
 #[derive(Clone)]
 struct Mixed {
     masses: Vec<f64>,
     seconds: Vec<f64>,
     reward: f64,
-    slack: f64,
     flight: super::kernel::FlightSlack,
     flight_fills: Vec<f64>,
 }
@@ -643,7 +641,7 @@ impl<'a> CycleAt<'a> {
         seconds[0] += published.rejected_seconds;
         Ok(Self {
             cycle, targets, rewards,
-            law: Mixed { masses, seconds, reward, slack: published.seconds_slack, flight: published.flight, flight_fills: published.flight_fills },
+            law: Mixed { masses, seconds, reward, flight: published.flight, flight_fills: published.flight_fills },
         })
     }
 }
@@ -768,20 +766,19 @@ impl WindowRead {
 /// The sources of a whole-cycle value's local residual ρ (`Evaluated`),
 /// each an upper bound.
 const QUADRATURE: usize = 0;
-const MOMENTS: usize = 1;
-const ALLOCATION: usize = 2;
-const POST_DELAY: usize = 3;
-const TAIL: usize = 4;
-const SETTLEMENT: usize = 5;
-const INTERPOLATION: usize = 6;
-const PREDICTOR: usize = 7;
-const ROUNDING: usize = 8;
-const CANCEL_STEPS: usize = 9;
-const CANCEL_MONEY: usize = 10;
-const CANCEL_SECONDS: usize = 11;
-const SOURCES: usize = 12;
+const ALLOCATION: usize = 1;
+const POST_DELAY: usize = 2;
+const TAIL: usize = 3;
+const SETTLEMENT: usize = 4;
+const INTERPOLATION: usize = 5;
+const PREDICTOR: usize = 6;
+const ROUNDING: usize = 7;
+const CANCEL_STEPS: usize = 8;
+const CANCEL_MONEY: usize = 9;
+const CANCEL_SECONDS: usize = 10;
+const SOURCES: usize = 11;
 pub(crate) const SOURCE_NAMES: [&str; SOURCES] = [
-    "quadrature (the ends inside the read window, by their mass and mean)", "the two change kinds' shared time moment",
+    "quadrature (the ends inside the read window, by their mass and mean)",
     "the ranking of the rows against waiting", "the Post's answer delay", "the cycle's tail past the read window",
     "fills after a settlement inside the cycle", "interpolation inside the step", "the step's predictor", "rounding",
     "the Cancel answer law's published steps: the fills they may move", "their money", "their seconds",
@@ -868,7 +865,7 @@ fn evaluate_cycle(
             let allocation = cycle.worst(&accepted, (0.0, -inputs.request_weight), -inputs.capital_weight * cycle.rejection.margin, 0.0, work)?;
             let mut masses = vec![0.0; width];
             let mut seconds = vec![0.0; width];
-            let (mut reward, mut slack) = (0.0, 0.0);
+            let mut reward = 0.0;
             let mut flight = super::kernel::FlightSlack::default();
             let mut flight_fills = vec![0.0; width];
             for ((row, &mass), &row_reward) in cycle.rows.iter().zip(&allocation.accepted).zip(&held.rewards) {
@@ -876,7 +873,6 @@ fn evaluate_cycle(
                     continue;
                 }
                 reward += mass * row_reward;
-                slack += mass * row.seconds_slack;
                 flight.seconds += mass * row.flight.seconds;
                 flight.money += mass * row.flight.money;
                 for k in 0..width {
@@ -890,11 +886,11 @@ fn evaluate_cycle(
             masses[0] += allocation.rejected;
             seconds[0] += allocation.rejected_seconds;
             reward += -inputs.request_weight * allocation.rejected + per_second_own * allocation.rejected_seconds;
-            ranked = Mixed { masses, seconds, reward, slack, flight, flight_fills };
+            ranked = Mixed { masses, seconds, reward, flight, flight_fills };
             &ranked
         }
     };
-    let (mut masses, seconds, reward, slack) = (law.masses.clone(), &law.seconds, law.reward, law.slack);
+    let (mut masses, seconds, reward) = (law.masses.clone(), &law.seconds, law.reward);
     // The fills the Cancel answer law's steps may move (`kernel::CycleRow::
     // flight_fills`): one lot between adjacent successors at each number of
     // lots filled, whose values over the window differ by at most the
@@ -957,9 +953,6 @@ fn evaluate_cycle(
     if waiting {
         value -= inputs.holding[at] * duration;
     }
-    // The two change kinds' shared time moment: the seconds it may move
-    // between successors, at the spread of their slopes.
-    sources[MOMENTS] = 0.5 * slack * (largest_slope - least_slope).max(0.0);
     // Against waiting the rows were ranked on the chords: the allocation
     // chosen is within the chords' distance from the hulls of the least,
     // over the mass the support lets it move (twice the largest rejected

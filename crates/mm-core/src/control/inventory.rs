@@ -2364,7 +2364,7 @@ impl InventoryPolicy {
         // anchor of the class that holds it.
         let anchor = index(0).ok_or("Unknown: zero inventory is outside the reference lattice")?;
         let waits: Vec<ReviewLaw> = self.states.iter().enumerate()
-            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)], successor_seconds: vec![state.wait.1], successor_seconds_slack: 0.0 }).collect();
+            .map(|(at, state)| ReviewLaw { reward: state.wait.0, seconds: state.wait.1, successors: vec![(at, 1.0)], successor_seconds: vec![state.wait.1] }).collect();
         // Reward per second of holding each inventory with no order: its
         // price drift, path risk and margin, from its own Wait law.
         let holding: Vec<f64> = waits.iter().map(|wait| wait.reward / wait.seconds).collect();
@@ -2425,7 +2425,7 @@ impl InventoryPolicy {
                 }
             }
             reward += (holding[at] - capital_weight * cycle.rejection.margin) * post;
-            let review = ReviewLaw { reward, seconds: law.seconds + post, successors, successor_seconds, successor_seconds_slack: law.seconds_slack };
+            let review = ReviewLaw { reward, seconds: law.seconds + post, successors, successor_seconds };
             review.validate(count).ok().map(|()| (review, law.requests))
         };
         // The law of a cycle at `at` that is worst under `solution`'s values
