@@ -769,7 +769,7 @@ impl InventoryValues {
     /// the two values' own errors (`segment_errors`), once each.
     pub(crate) fn point_strip(
         &self, lots: std::ops::RangeInclusive<i64>, earliest: f64, latest: f64, work: &mut dyn SolverWork,
-    ) -> Result<PointValueStrip> {
+    ) -> Result<PointValueStrip<'_>> {
         if !(earliest.is_finite() && latest.is_finite() && 0.0 <= earliest && earliest <= latest && latest <= self.horizon) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
@@ -779,17 +779,15 @@ impl InventoryValues {
         let width = end - start + 1;
         let count = (last - first + 1).saturating_mul(width);
         work.charge(count.saturating_mul(2))?;
-        reserve_solver_items::<f64>(work, count)?;
-        let mut scores = Vec::with_capacity(count);
-        for node in first..=last {
-            scores.extend_from_slice(&self.scores[node][start..=end]);
-        }
+        reserve_solver_items::<f64>(work, width.saturating_sub(1))?;
+        reserve_solver_items::<bool>(work, width.saturating_sub(1))?;
         // Per adjacent pair (n, n + 1): the bound D_n on the error of the
         // difference V(n + 1) − V(n) read at the mean of a random time in
         // the window (`PointValueStrip::step_error`).
         let mut steps = Vec::with_capacity(width.saturating_sub(1));
         for pair in 0..width.saturating_sub(1) {
-            let difference = |node: usize| scores[(node - first) * width + pair + 1] - scores[(node - first) * width + pair];
+            let state = start + pair;
+            let difference = |node: usize| self.scores[node][state + 1] - self.scores[node][state];
             let chord_at = |node: usize, value: f64| {
                 let share = (self.nodes[node] - self.nodes[first]) / (self.nodes[last] - self.nodes[first]);
                 (value - difference(first) - share * (difference(last) - difference(first))).abs()
@@ -821,8 +819,8 @@ impl InventoryValues {
             // of the pair over the window).
             let reference = self.reference_error[start + pair] + self.reference_error[start + pair + 1]
                 + self.relative.get(start + pair).copied().unwrap_or(0.0);
-            let largest = (first..=last).map(|node| scores[(node - first) * width + pair].abs()
-                .max(scores[(node - first) * width + pair + 1].abs())).fold(0.0_f64, f64::max);
+            let largest = self.scores[first..=last].iter().map(|row| row[state].abs()
+                .max(row[state + 1].abs())).fold(0.0_f64, f64::max);
             // Every bounded computation error enters the action difference's
             // budget (R3 §7 four uncertainties, §11): the computed
             // difference's distance from one affine function of time (twice:
@@ -839,8 +837,9 @@ impl InventoryValues {
         let cross = (0..width.saturating_sub(1))
             .map(|pair| !self.comparable(start + pair, start + pair + 1)).collect();
         Ok(PointValueStrip {
-            first_lots: *lots.start(), width, nodes: self.nodes[first..=last].to_vec(), scores,
-            settlements: self.settlements[first..=last].to_vec(), proved_steps: self.proved.then(|| steps.clone()), steps, cross,
+            first_lots: *lots.start(), width, start, nodes: &self.nodes[first..=last],
+            scores: &self.scores[first..=last], settlements: &self.settlements[first..=last],
+            proved: self.proved, steps, cross,
         })
     }
 }
@@ -848,25 +847,25 @@ impl InventoryValues {
 /// Point value scores of a window of inventories at the nodes that cover a
 /// window of remaining times (`InventoryValues::point_strip`), read
 /// linearly between adjacent nodes, with the error of such a read.
-pub(crate) struct PointValueStrip {
+pub(crate) struct PointValueStrip<'a> {
     first_lots: i64,
     width: usize,
-    nodes: Vec<f64>,
-    scores: Vec<f64>,
+    start: usize,
+    nodes: &'a [f64],
+    scores: &'a [Vec<f64>],
     /// Funding cash per long lot settled at each node (`InventoryValues::settlements`).
-    settlements: Vec<f64>,
+    settlements: &'a [f64],
     /// Per adjacent pair of states of the strip, the error of their value
     /// difference (`step_error`): an empirical estimate unless the values
     /// are certified (`InventoryValues::proved`).
     steps: Vec<f64>,
-    /// The same, where it is a certified bound (`proved_step_error`).
-    proved_steps: Option<Vec<f64>>,
+    proved: bool,
     /// Per adjacent pair, whether its difference crosses closed classes far
     /// from every boundary (`FarValues`): not known.
     cross: Vec<bool>,
 }
 
-impl PointValueStrip {
+impl PointValueStrip<'_> {
     /// D: the bound on the error of a difference V(n + 1, t) − V(n, t) for
     /// any adjacent pair of the inventories `lots` (clipped to the strip),
     /// read at the mean of a random time in the window (#407 K6/K7). The
@@ -899,10 +898,7 @@ impl PointValueStrip {
     /// strict certificates apart from empirical estimates); None while the
     /// values carry no certificate (`InventoryValues::proved`).
     pub(crate) fn proved_step_error(&self, lots: std::ops::RangeInclusive<i64>) -> Option<f64> {
-        let steps = self.proved_steps.as_ref()?;
-        let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
-        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
-        Some(steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max))
+        self.proved.then(|| self.step_error(lots))
     }
 
     /// The bound on the error of Σ_i Δp_i V(i) for a signed successor
@@ -992,7 +988,8 @@ impl PointValueStrip {
         let state = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
             .filter(|&state| state < self.width)
             .ok_or("Unknown: inventory outside the decision's value window")?;
-        let score = *self.scores.get(node * self.width + state).ok_or("value strip node outside its window")?;
+        let row = self.scores.get(node).ok_or("value strip node outside its window")?;
+        let score = row[self.start + state];
         Ok(if left_limit { score - self.settlements[node] * lots as f64 } else { score })
     }
 }
