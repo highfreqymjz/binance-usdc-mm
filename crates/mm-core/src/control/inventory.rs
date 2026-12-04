@@ -1154,6 +1154,13 @@ pub struct ReferenceSolveReport {
     pub scan_complete: bool,
     pub scanned_quotes: usize,
     pub refused_quotes: usize,
+    /// The reference cycles' laws refused as not one law of their cycle by
+    /// the solve's consistency checks (the seconds held at the inventories
+    /// against the ends' first moments, beyond their rounding): counted
+    /// apart, so that a refusal is not read as another cause (#687: 5694
+    /// exact laws refused per solve looked like an improvement that ended
+    /// early).
+    pub inconsistent_laws: usize,
     /// States whose starting action came from the source reference
     /// (`WarmStart`); the others started at Wait.
     pub warm_started_states: usize,
@@ -2376,6 +2383,7 @@ impl InventoryPolicy {
         // there (a rejected Post's wait at `at` included), and the inventory
         // it ends at; with its expected requests. None when a fill would
         // leave the lattice.
+        let inconsistent = std::cell::Cell::new(0usize);
         let cycle_law = |cycle: &ReferenceCycle, allocation: &CycleAllocation, at: usize| -> Option<(ReviewLaw, f64)> {
             let law = cycle.law(allocation).ok()?;
             let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
@@ -2408,7 +2416,8 @@ impl InventoryPolicy {
             let magnitude: f64 = law.holding.iter().chain(&law.ended_seconds).map(|seconds| seconds.abs()).sum();
             let tolerance = rounding / (1.0 - rounding) * magnitude;
             if !((held_seconds - ended_seconds).abs() <= tolerance) {
-                eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends");
+                eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends (apart {:.3e}, rounding {tolerance:.3e})", held_seconds - ended_seconds);
+                inconsistent.set(inconsistent.get() + 1);
                 return None;
             }
             // The rejected mass ends back at `at`, with the unfilled; each
@@ -3286,7 +3295,7 @@ impl InventoryPolicy {
             stages: Vec::new(),
             scan_complete,
             scanned_quotes: quotes.len(),
-            refused_quotes: refused,
+            refused_quotes: refused, inconsistent_laws: inconsistent.get(),
             warm_started_states: warm_started,
             improvement_rounds: rounds,
             improvement_stopped: stopped,
@@ -3406,7 +3415,7 @@ mod adaptive_budget_tests {
     #[test]
     fn a_stopped_solve_needs_at_least_what_its_completed_work_shows() {
         let report = ReferenceSolveReport {
-            scan_complete: false, scanned_quotes: 0, refused_quotes: 0, warm_started_states: 0, improvement_rounds: 0,
+            scan_complete: false, scanned_quotes: 0, refused_quotes: 0, inconsistent_laws: 0, warm_started_states: 0, improvement_rounds: 0,
             improvement_stopped: SolveStop::TimeBudget { round: 1 }, materialized: 0, materialize_failed: 0, classes: 1,
             residual: 0.0, gain_residual: 0.0, forward_error: 0.0, condition: 1.0, ordering: None, evaluation_failed: None,
             materialization_stopped: None, values_stopped: None, queue_law_unavailable: None, far_from_boundary: false,
