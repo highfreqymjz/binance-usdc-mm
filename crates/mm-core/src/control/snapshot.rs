@@ -10,7 +10,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 69;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 70;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
