@@ -47,7 +47,7 @@ const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 25;
+const CANDIDATE_VERSION: u32 = 26;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
