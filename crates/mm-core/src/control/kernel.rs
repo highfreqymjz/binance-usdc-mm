@@ -1182,10 +1182,10 @@ impl InventoryReview {
         let clock = super::fill::CommandClock::of(execution);
         let (settled, tail_seconds) = clock.post_answer_clock()?;
         // The clock is read at its own retained points, where the thinning
-        // is zero (R is thinned once); the resolution of the evidence behind
-        // it (the sketches' gaps and the unrolled remainder) stays there
-        // (`ConfirmationLatencyLaw`).
-        let discretization = clock.resolution()?[0];
+        // is zero (R is thinned once); the rounds it leaves out and the
+        // resolution of the evidence behind it (the sketches' gaps) stay
+        // there (`ConfirmationLatencyLaw`).
+        let discretization = clock.resolution()?[0] + clock.truncation()?[0];
         // The splits a: the cut (nothing settled) and the clock's points,
         // each with its bound on P(s_P > a).
         let mut splits: Vec<(f64, f64)> = std::iter::once((0.0, 1.0))
@@ -5585,9 +5585,10 @@ pub(crate) struct ReferenceCycle {
     /// `rows` take such a Cancel as answered at the flight's settled time
     /// (`CycleRow`); its order has no end read.
     pub unanswered: f64,
-    /// The two parts of the Cancel answer law's distance from the full
-    /// samples' law (`ConfirmationLatencyLaw::thinning`, `resolution`): the
-    /// thinning of the published table, a numerical error, and the
+    /// The two kinds of the Cancel answer law's distance from the full
+    /// samples' law (`ConfirmationLatencyLaw`): the numerical one, the
+    /// thinning of the published table and the rounds it leaves out
+    /// (`thinning` + `truncation`), and the
     /// resolution of the evidence behind it, a statistical prediction error
     /// of the identified command law (final design §4, §11). Each row's
     /// `FlightSlack` and `flight_fills` are per unit of either.
@@ -6230,10 +6231,11 @@ pub(crate) struct TruncationError {
     pub empirical_mass: f64,
     /// How much of `mass` (before its cap at one) is the resolution of the
     /// evidence behind the answer laws (`ConfirmationLatencyLaw::
-    /// resolution`: the sample sketches' gaps and the rounds not unrolled),
-    /// in (3) and (5): a statistical prediction error of the identified
-    /// command law, not a numerical one (final design §4, §11). The rest of
-    /// what those laws' discretization adds is their thinning.
+    /// resolution`: the sample sketches' gaps), in (3) and (5): a
+    /// statistical prediction error of the identified command law, not a
+    /// numerical one (final design §4, §11). The rest of what those laws'
+    /// discretization adds is numerical: their thinning and the rounds
+    /// they leave out (`truncation`).
     pub statistical_mass: f64,
     pub seconds: f64,
     pub money: f64,
@@ -6443,7 +6445,7 @@ impl InventoryReview {
             seconds: (if fixed { early } else { 0.0 }, late), widened, last: post_last, never,
         };
         let mut cycle = ReferenceCycle {
-            side, rows, post, unanswered: flight.alive, cancel_thinning: clock.thinning()?[1],
+            side, rows, post, unanswered: flight.alive, cancel_thinning: clock.thinning()?[1] + clock.truncation()?[1],
             cancel_resolution: clock.resolution()?[1],
             rejection: RejectionLaw {
                 share: support.share, clock: rejection_clock,

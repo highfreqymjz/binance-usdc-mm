@@ -581,9 +581,9 @@ struct AnswerClock {
     /// `ConfirmationLatencyLaw::answered_tail_seconds`.
     tail_seconds: Option<f64>,
     direct: Vec<ConfirmationLatencyPoint>,
-    /// (thinning, resolution) of `resolved` and of `direct`
+    /// (thinning, truncation, resolution) of `resolved` and of `direct`
     /// (`ConfirmationLatencyLaw`).
-    discretization: [(f64, f64); 2],
+    discretization: [(f64, f64, f64); 2],
     step: f64,
 }
 
@@ -631,7 +631,8 @@ fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
 /// resolution clock R (`resolved`, from its cut) and applied with share
 /// `applied`, refused with `refused`; a resend's cut is the refusal. So
 /// gone = Σ_k applied·refused^k·R^{*(k+1)}, unrolled while refused^(k+1) exceeds
-/// one grid step `step`; each convolution is thinned on the same grid.
+/// binary64 of the unit mass (the rounds after it add nothing a sum of
+/// masses can hold); each convolution is thinned on the grid `step`.
 /// A round's pieces are the pairs of the round before's and the clock's:
 /// the sum of two independent answer times, so each pair's mean and
 /// variance are the sums of its two pieces' (`Atom::plus`), and every
@@ -642,33 +643,36 @@ fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
 /// Before each round its convolution buffer is charged to the solver's
 /// memory (`resource_pressure::check_solver_memory`); a round the host
 /// cannot take is not unrolled, nor one after the published error has
-/// reached the whole unit. Returns the law and the two parts of
+/// reached the whole unit. Returns the law and the three parts of
 /// sup |published − gone| (`ConfirmationLatencyLaw`): the thinning, each
-/// round's at its weight; and the resolution, the remainder not unrolled
-/// (its whole mass). R's own two parts `error` go through the k-fold
+/// round's at its weight; the truncation, the remainder not unrolled (its
+/// whole mass: a cut of the known series, a numerical error); and the
+/// resolution, R's own. R's three parts `error` go through the k-fold
 /// convolution each into its own (a convolution of laws each within d of
 /// its own is within the sum of the d, so round k carries (k + 1)·error).
 /// With no Cancel applied the law is zero everywhere, exactly.
 fn resend_law(
-    resolved: &[ConfirmationLatencyPoint], error: (f64, f64), applied: f64, refused: f64, step: f64,
-) -> (Vec<ConfirmationLatencyPoint>, (f64, f64)) {
+    resolved: &[ConfirmationLatencyPoint], error: (f64, f64, f64), applied: f64, refused: f64, step: f64,
+) -> (Vec<ConfirmationLatencyPoint>, (f64, f64, f64)) {
     if !(applied > 0.0) {
-        return (Vec::new(), (0.0, 0.0));
+        return (Vec::new(), (0.0, 0.0, 0.0));
     }
     let clock = atoms_of(resolved);
     let mut current = clock.clone();
     let mut gone: Vec<Atom> = Vec::new();
-    let (mut weight, mut thinned, mut unresolved, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut weight, mut thinned, mut cut, mut unresolved, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     loop {
         rounds += 1.0;
         gone.extend(current.iter().map(|atom| Atom { mass: applied * weight * atom.mass, ..*atom }));
         thinned += applied * weight * rounds * error.0;
-        unresolved += applied * weight * rounds * error.1;
+        cut += applied * weight * rounds * error.1;
+        unresolved += applied * weight * rounds * error.2;
         weight *= refused;
-        // Stop once the remainder is within one grid step, or once the
-        // published error is already the whole unit (further rounds cannot
-        // narrow it), or once the host cannot hold the next round.
-        if !(weight > step) || current.is_empty() || thinned + unresolved + weight >= 1.0 {
+        // Stop once the remainder is below binary64 of the unit mass, or
+        // once the published error is already the whole unit (further
+        // rounds cannot narrow it), or once the host cannot hold the next
+        // round.
+        if !(weight > f64::EPSILON) || current.is_empty() || thinned + cut + unresolved + weight >= 1.0 {
             break;
         }
         let atoms = current.len().saturating_mul(clock.len());
@@ -688,7 +692,7 @@ fn resend_law(
         current = atoms_of(&points);
     }
     let (points, thinning) = thin(gone, step);
-    (points, ((thinning + thinned).clamp(0.0, 1.0), (unresolved + weight).clamp(0.0, 1.0)))
+    (points, ((thinning + thinned).clamp(0.0, 1.0), (cut + weight).clamp(0.0, 1.0), unresolved.clamp(0.0, 1.0)))
 }
 
 /// A step law from its pieces, thinned: a point is kept once the law has
@@ -948,7 +952,7 @@ impl CommandCalibration {
     /// hold is not formed, and the model in force stays.
     fn clock(&self, operation: usize) -> Result<AnswerClock> {
         let empty = || AnswerClock {
-            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [(0.0, 0.0); 2], step: 1.0,
+            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [(0.0, 0.0, 0.0); 2], step: 1.0,
         };
         let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
             return Ok(empty());
@@ -995,8 +999,19 @@ impl CommandCalibration {
         // further timeout.
         let mut remaining = survival(within, ratio);
         let mut round = 1.0;
-        while remaining * base_weight > step && channel.len() > 0 {
-            crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
+        // Unrolled until what is left is below binary64 of the unit mass:
+        // each round is one pass of the same atoms at a weight smaller by
+        // the channel's mass past the timeout.
+        while remaining * base_weight > f64::EPSILON && channel.len() > 0 {
+            // A round the law's own grid needs must be held (a law the host
+            // cannot hold is not formed); one past it is left out when the
+            // host cannot take it, and published as the truncation.
+            let held = crate::model_lifecycle::resource_pressure::check_solver_memory(pass);
+            if remaining * base_weight > step {
+                held?;
+            } else if held.is_err() {
+                break;
+            }
             for (delay, share) in &local {
                 let mut before = 0.0;
                 for (seconds, weight) in &channel {
@@ -1037,8 +1052,12 @@ impl CommandCalibration {
             tail_seconds,
             direct,
             discretization: [
-                (resolved_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0)),
-                (direct_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.direct)).clamp(0.0, 1.0)),
+                // The query rounds not unrolled are a cut of the known
+                // series (numerical); the sketches' gaps are the evidence's
+                // resolution (statistical).
+                (resolved_thinning.clamp(0.0, 1.0), (base_weight * remaining).clamp(0.0, 1.0),
+                    (base_gap + own_gap(&own.resolved)).clamp(0.0, 1.0)),
+                (direct_thinning.clamp(0.0, 1.0), 0.0, (base_gap + own_gap(&own.direct)).clamp(0.0, 1.0)),
             ],
             step,
         })
@@ -1067,18 +1086,19 @@ impl CommandCalibration {
                 law.rejected[operation] = Some(scaled(&clock.resolved, rejection));
                 if operation == 2 {
                     law.amend_terminated = Some(scaled(&clock.resolved, termination));
-                    (law.thinning[3], law.resolution[3]) = clock.discretization[0];
+                    (law.thinning[3], law.truncation[3], law.resolution[3]) = clock.discretization[0];
                 }
             }
-            (law.thinning[operation], law.resolution[operation]) = clock.discretization[0];
-            (law.direct_thinning[operation], law.direct_resolution[operation]) = clock.discretization[1];
+            (law.thinning[operation], law.truncation[operation], law.resolution[operation]) = clock.discretization[0];
+            (law.direct_thinning[operation], _, law.direct_resolution[operation]) = clock.discretization[1];
             if operation == 1 && let Some((refused, _)) = known && !clock.resolved.is_empty() {
                 let (gone, error) =
                     resend_law(&clock.resolved, clock.discretization[0], 1.0 - refused, refused, clock.step);
                 law.cancel_gone = Some(gone);
                 // Each part bounds both the Cancel's own law and the resend law.
                 law.thinning[1] = law.thinning[1].max(error.0);
-                law.resolution[1] = law.resolution[1].max(error.1);
+                law.truncation[1] = law.truncation[1].max(error.1);
+                law.resolution[1] = law.resolution[1].max(error.2);
             }
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
@@ -2388,15 +2408,16 @@ mod moment_thinning_tests {
         let step = 1.0 / 25.0;
         let (clock, _) = thin(full, step);
         let (applied, refused) = (0.7, 0.3);
-        let (gone, _) = crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
-            resend_law(&clock, (0.0, 0.0), applied, refused, step)
+        let (gone, error) = crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
+            resend_law(&clock, (0.0, 0.0, 0.0), applied, refused, step)
         });
         let published = moments(atoms_of(&gone).iter());
-        // The rounds unrolled, from the published mass.
-        let rounds = (1..40).find(|&rounds| {
-            (published.0 - applied * (1.0 - refused.powi(rounds)) / (1.0 - refused)).abs() < 1e-12
-        }).expect("the published mass is that of a whole number of rounds");
+        // The rounds unrolled: until the remainder refused^k is below
+        // binary64 of the unit mass.
+        let rounds = (1..).find(|&rounds| !(refused.powi(rounds) > f64::EPSILON)).unwrap();
         assert!(rounds >= 2);
+        assert!((published.0 - applied * (1.0 - refused.powi(rounds)) / (1.0 - refused)).abs() < 1e-12);
+        assert!(error.1 <= f64::EPSILON && error.2 == 0.0);
         let (mut first, mut second) = (0.0, 0.0);
         for round in 0..rounds {
             let (weight, sends) = (applied * refused.powi(round), f64::from(round + 1));

@@ -700,6 +700,12 @@ impl<'a> CommandClock<'a> {
         Ok(self.law()?.thinning)
     }
 
+    /// The rounds the published laws leave out, a numerical error that
+    /// stays at a retained point (`ConfirmationLatencyLaw::truncation`).
+    pub(super) fn truncation(&self) -> Result<[f64; 4]> {
+        Ok(self.law()?.truncation)
+    }
+
     pub(super) fn resolution(&self) -> Result<[f64; 4]> {
         Ok(self.law()?.resolution)
     }

@@ -684,6 +684,7 @@ fn run() -> Result<()> {
         amend_terminated: Some(scaled(0.0)),
         rejected: [Some(scaled(0.02)), Some(scaled(0.0)), Some(scaled(0.02))],
         thinning: [step; 4],
+        truncation: [0.0; 4],
         resolution: [0.0; 4],
         answered_tail_seconds: [Some(0.315); 3],
     };
