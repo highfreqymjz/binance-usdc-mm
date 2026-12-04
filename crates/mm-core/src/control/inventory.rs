@@ -1331,11 +1331,13 @@ pub struct SolvePlan {
 pub(crate) struct ValueWindows<'a> {
     pub resolution: f64,
     pub running: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
-    /// The length tail of a cycle from its order's entry into the book
-    /// (`kernel::InventoryReview::model_cycle_running_bound`): the window of
-    /// the whole cycles' reads (`calendar::CycleWindow`), the Post's answer
-    /// delay read apart.
-    pub cycle_tail: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
+    /// The length tail of a cycle from its order's entry into the book, in
+    /// its parts (`kernel::InventoryReview::model_cycle_tail_parts`: per
+    /// time v the Keep phase's Chernoff bound, a rate it decays at past v,
+    /// and the Cancel's share never answered): the window of the whole
+    /// cycles' reads (`calendar::CycleWindow`), the Post's answer delay read
+    /// apart.
+    pub cycle_tail: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<(f64, f64, f64)>>>,
     /// Requests the calendar by the deadline of the stage it is needed in
     /// (the stage's values are computed after it).
     pub calendar: std::cell::RefCell<&'a mut dyn FnMut(Option<std::time::Instant>, &mut dyn SolverWork) -> Result<()>>,
@@ -1798,10 +1800,32 @@ impl InventoryPolicy {
             }
             times.push(horizon);
             work.charge(times.len())?;
-            let tails = (windows.cycle_tail.borrow_mut())(&times, work)?;
-            if tails.len() != times.len() || tails.iter().any(|tail| !(0.0..=1.0).contains(tail)) {
+            let parts = (windows.cycle_tail.borrow_mut())(&times, work)?;
+            if parts.len() != times.len() || parts.iter().any(|&(chernoff, rate, unanswered)| !(chernoff >= 0.0 && chernoff.is_finite())
+                || !(rate >= 0.0 && rate.is_finite()) || !(0.0..=1.0).contains(&unanswered))
+            {
                 return Err("invalid cycle length tail".into());
             }
+            // P(σ > v) ≤ the Chernoff bound and the share never answered,
+            // within one and not above an earlier time's
+            // (`kernel::InventoryReview::model_cycle_running_bound`).
+            let mut tails = Vec::with_capacity(parts.len());
+            for &(chernoff, _, unanswered) in &parts {
+                let tail = (chernoff + unanswered).clamp(0.0, 1.0);
+                tails.push(tails.last().map_or(tail, |&before: &f64| before.min(tail)));
+            }
+            // E[(σ − T)⁺] past the last time T: within the Chernoff bound
+            // over its rate when nothing is left unanswered (the bound decays
+            // as chernoff·e^{−rate (s − T)}); none where a share never ends
+            // or the bound does not decay (`CycleWindow::beyond_last`).
+            let &(chernoff, rate, unanswered) = parts.last().ok_or("invalid cycle length tail")?;
+            let beyond_last = if tails[tails.len() - 1] <= 0.0 {
+                Some(0.0)
+            } else if unanswered <= 0.0 && rate > 0.0 {
+                Some(chernoff.min(1.0) / rate)
+            } else {
+                None
+            };
             let disposal_range = terminal.iter().copied().fold(f64::NEG_INFINITY, f64::max)
                 - terminal.iter().copied().fold(f64::INFINITY, f64::min);
             // Every cycle of the recursion's span leaves its tail: the
@@ -1814,10 +1838,10 @@ impl InventoryPolicy {
             let cut = tails.iter().position(|&tail| tail <= target).unwrap_or(tails.len() - 1);
             let beyond_seconds: f64 = (cut..times.len() - 1).map(|at| tails[at] * (times[at + 1] - times[at])).sum();
             super::calendar::CycleWindow {
-                seconds: times[cut], mass: tails[cut], beyond_seconds, unresolved: tails[tails.len() - 1],
+                seconds: times[cut], mass: tails[cut], beyond_seconds, unresolved: tails[tails.len() - 1], beyond_last,
             }
         } else {
-            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 }
+            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }
         };
         Ok(CalendarBase { terminal, holding, step_seconds, window })
     }

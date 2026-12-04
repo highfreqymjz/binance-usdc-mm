@@ -165,6 +165,12 @@ pub(crate) struct CycleWindow {
     pub mass: f64,
     pub beyond_seconds: f64,
     pub unresolved: f64,
+    /// ≥ ∫_T^∞ P(σ > s) ds past the last tail time T read: the Keep
+    /// phase's Chernoff bound over its decay rate there
+    /// (`kernel::InventoryReview::model_cycle_tail_parts`); None where a
+    /// share never ends (a Cancel never answered) or the bound does not
+    /// decay, and the ends' time past T has no bound.
+    pub beyond_last: Option<f64>,
 }
 
 pub(crate) struct CalendarStart {
@@ -1446,7 +1452,8 @@ pub(crate) fn calendar_values(
     }
     let window = inputs.window;
     if quotes && !(window.seconds.is_finite() && window.seconds > 0.0 && (0.0..=1.0).contains(&window.mass)
-        && window.beyond_seconds.is_finite() && window.beyond_seconds >= 0.0 && (0.0..=1.0).contains(&window.unresolved))
+        && window.beyond_seconds.is_finite() && window.beyond_seconds >= 0.0 && (0.0..=1.0).contains(&window.unresolved)
+        && window.beyond_last.is_none_or(|last| last.is_finite() && last >= 0.0))
     {
         return Err("invalid calendar cycle window".into());
     }
@@ -1885,7 +1892,14 @@ pub(crate) fn calendar_values(
                     // Its ends inside the window have a mean age between
                     // its own less the tail's seconds and its own.
                     let high = result.means[k].min(read.span);
-                    let low = if window.unresolved > 0.0 { 0.0 } else { ((result.means[k] * mass - lost_seconds) / mass).clamp(0.0, high) };
+                    // E[σ; σ > W] ≤ W·P(σ > W) + ∫_W^T tail + ∫_T^∞ tail
+                    // (`CycleWindow::beyond_last`); without a bound on the
+                    // last part, the ends' mean age has none below.
+                    let low = match window.beyond_last {
+                        Some(last) => ((result.means[k] * mass - lost_seconds - last) / mass).clamp(0.0, high),
+                        None if window.unresolved > 0.0 => 0.0,
+                        None => ((result.means[k] * mass - lost_seconds) / mass).clamp(0.0, high),
+                    };
                     let (known, weight) = error_reads[to].as_ref().map_or(((0.0, 0.0), 1.0), |read| (read.known(low), read.weight(low)));
                     rows[at].push(ErrorEdge { to, mass, low, high, known, weight });
                 }
@@ -2325,7 +2339,7 @@ mod tests {
     use super::super::kernel::{CycleRow, FlightSlack, PostDelay, RejectionLaw};
 
     /// No whole cycle is read in a test near the operating end.
-    const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 };
+    const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) };
 
     /// Every row accepted, nothing rejected.
     fn accepted() -> CycleAllocation {
@@ -2620,7 +2634,7 @@ mod tests {
                 lots: vec![0, 1, 2], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait, CalendarAction::Wait],
                 holding: &[1.0, 10.0, 30.0], terminal: &[0.0; 3], funding: Vec::new(), request_weight: 0.0, capital_weight: 0.0,
                 gain: &[20.0, 10.0, 30.0], bias: &[0.0; 3], step_seconds: 1.0,
-                window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 }, resolution: 1e-4,
+                window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0) }, resolution: 1e-4,
                 start: Some(CalendarStart {
                     time: 10.0, values: vec![200.0 + constant, 100.0, 300.0], errors: vec![0.0; 3], line: vec![constant, 0.0, 0.0],
                     below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true, true], lacking: vec![false; 3], hull: 0.0,

@@ -3217,8 +3217,8 @@ impl State {
         };
         // The model cycle's tail from the order's entry: the whole cycles'
         // read window (`calendar::CycleWindow`).
-        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            review.borrow_mut().model_cycle_running_bound(&model.execution, in_flight_seconds, seconds, work)
+        let mut cycle_tail = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<(f64, f64, f64)>> {
+            review.borrow_mut().model_cycle_tail_parts(&model.execution, in_flight_seconds, seconds, work)
         };
         // Near a boundary the calendar the values need is solved by the
         // kernel's collocation (`kernel::CalendarRequest`): without a
