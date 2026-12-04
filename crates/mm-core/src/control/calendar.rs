@@ -1381,7 +1381,9 @@ fn error_bounds(
                     y = others + own(y);
                 }
                 if !y.is_finite() {
-                    return Ok(None);
+                    // A value or bound that is not finite is no missing
+                    // certificate: a shorter step would not bring it back.
+                    return Err("Unknown: calendar recursion stopped (its error bounds are not finite): later values not computed".into());
                 }
                 moved = moved.max((bound[i] - y).abs() / y.abs().max(f64::MIN_POSITIVE));
                 bound[i] = y;
@@ -1405,7 +1407,7 @@ fn error_bounds(
         bound[i] *= 1.0 + 8.0 * f64::EPSILON;
     }
     if quoting.iter().any(|&i| !bound[i].is_finite()) {
-        return Ok(None);
+        return Err("Unknown: calendar recursion stopped (its error bounds are not finite): later values not computed".into());
     }
     Ok(Some(quoting.iter().map(|&i| steps[i]).fold(1.0_f64, f64::max)))
 }
@@ -1684,6 +1686,9 @@ pub(crate) fn calendar_values(
     let mut best: Option<Band> = None;
     let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
     while previous_time < now {
+        // This step taken above its target (`crossing`): its slope is not
+        // the predictor's next (a jump over a short step is no slope).
+        let mut over_target = false;
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
             // The values past here are not computed: no bound on them
@@ -2016,13 +2021,14 @@ pub(crate) fn calendar_values(
                     output.times).into());
             } else {
                 if quoting.iter().any(|&at| evaluated[at].as_ref().is_some_and(|result| !result.value.is_finite()) || !solved[at].is_finite()) {
-                    return Err(format!("Unknown: calendar values are not finite at {time:.3} s left (step {taken:.3e} s): nothing is published").into());
+                    return Err(format!("Unknown: calendar recursion stopped (values not finite at {time:.3} s left, step {taken:.3e} s): later values not computed").into());
                 }
                 steps = trial;
                 // Taken above its target because halving stopped paying: the
                 // next step crosses on; any step taken within its target
                 // ends the crossing.
                 crossing = ratio > 1.0 && halved.is_some() && !crossing;
+                over_target = ratio > 1.0;
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
                     step = (2.0 * step).min(0.5 * window.seconds);
@@ -2066,7 +2072,9 @@ pub(crate) fn calendar_values(
             return Err("Unknown: calendar values are not finite".into());
         }
         for at in 0..count {
-            rates[at] = (next[at] - settled * inputs.lots[at] as f64 - values[at]) / taken;
+            if !over_target {
+                rates[at] = (next[at] - settled * inputs.lots[at] as f64 - values[at]) / taken;
+            }
             lows[at] = lows[at].min(next[at]);
             highs[at] = highs[at].max(next[at]);
             let deviated = deviation(at, time, next[at]);
