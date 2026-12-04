@@ -1156,6 +1156,36 @@ impl InventoryReview {
             &removal, deadline, work,
         )?;
         let uncut_work = budget.saturating_sub(work.remaining());
+        if std::env::var_os("K6_LIMIT_CHECK").is_some() {
+            // TEMPORARY: the limit-only solve against the uncut tables.
+            let began = std::time::Instant::now();
+            let limits = removal.position_limits;
+            let tables = law.time.with(&law.events, law.expected_seconds, |time| {
+                let grid = CalendarGrid::limit_only(time.scale)?;
+                [-1_i8, 1].iter().enumerate().map(|(index, &side)| calendar_collocation(
+                    side, &law.events, time, &grid, &prices.branch_service, &prices.branch_impact, &prices.branch_abs_impact,
+                    &removal, (solved.sides[index].positions as i64).min(limits[index].max(1)), None, work,
+                )).collect::<Result<Vec<_>>>()
+            })?;
+            for (index, tables) in tables.iter().enumerate() {
+                let mut gaps = [0.0_f64; 7];
+                let mut errors = [0.0_f64; 7];
+                for x in 1..=tables.positions as i64 {
+                    let ((whole, error), uncut) = (tables.whole(x)?, solved.sides[index].lot(x)?);
+                    for (at, (ours, theirs, bound)) in [
+                        (whole.fill, uncut.fill, error.fill), (whole.mark, uncut.mark, error.mark), (whole.fill_seconds, uncut.fill_seconds, error.fill_seconds),
+                        (whole.rest_seconds, uncut.rest_seconds, error.rest_seconds), (whole.recede, uncut.recede, error.recede),
+                        (whole.recede_mark, uncut.recede_mark, error.recede_mark), (whole.recede_seconds, uncut.recede_seconds, error.recede_seconds),
+                    ].into_iter().enumerate() {
+                        gaps[at] = gaps[at].max((ours - theirs).abs());
+                        errors[at] = errors[at].max(bound);
+                    }
+                }
+                eprintln!("LIMIT CHECK side {index}: {} positions; limit tables against the uncut ones differ by W, C, F, D, R, C_R, S_R {:?}; their own error estimates {:?}", tables.positions,
+                    gaps.map(|value| format!("{value:.3e}")), errors.map(|value| format!("{value:.3e}")));
+            }
+            eprintln!("LIMIT CHECK: both sides' limit-only solves took {:.3} s", began.elapsed().as_secs_f64());
+        }
         // The calendar tables of each side on the law's grid, from this
         // review's own time law (the review that built the law). The ask
         // ends by its share of the time left, as the uncut tables' sides do.
@@ -2029,6 +2059,16 @@ impl CalendarGrid {
         }
         let weights = (0..=order).map(|j| (if j % 2 == 0 { 1.0 } else { -1.0 }) * if j == 0 || j == order { 0.5 } else { 1.0 }).collect();
         Ok(Self { scale, breaks, order, halvings, lobatto: lobatto_points(order), weights })
+    }
+
+    /// The grid without a node: `calendar_collocation` on it solves the
+    /// limit v = ∞ alone, the whole Keep law under the step's time law
+    /// (`CalendarTables::whole`, `whole_by_row`).
+    pub(super) fn limit_only(scale: f64) -> Result<Self> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err("invalid calendar collocation grid".into());
+        }
+        Ok(Self { scale, breaks: vec![0.0], order: 2, halvings: 0, lobatto: lobatto_points(2), weights: vec![0.5, -1.0, 0.5] })
     }
 
     fn segments(&self) -> usize { self.breaks.len() - 1 }
