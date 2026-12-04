@@ -15,6 +15,7 @@ pub mod kernel;
 pub mod mark_risk;
 pub mod market;
 pub mod model;
+pub mod quota;
 pub mod reward;
 pub mod select;
 pub mod smdp;

@@ -136,7 +136,8 @@ impl FundingPager {
             let funding_rate = row["fundingRate"].as_str().ok_or("missing fundingRate")?;
             let rate_atoms = mm_core::wide_atoms(funding_rate, mm_core::facts::SETTLED_FUNDING_RATE_SCALE)?;
             let mark_price = row["markPrice"].as_str().ok_or("missing funding markPrice")?;
-            if mm_core::wide_atoms(mark_price, 18)? <= 0 {
+            let settlement_mark = mm_core::wide_atoms(mark_price, 18)?;
+            if settlement_mark <= 0 {
                 return Err("invalid funding markPrice".into());
             }
             let identity = (funding_time, rate_type.to_owned());
@@ -162,7 +163,9 @@ impl FundingPager {
             }
             page_identities.insert(identity, digest);
             let range = if rate_type == "Regular" {
-                next.latest_regular = Some(FundingSettlementObservation { settlement_ms: funding_time, rate_atoms });
+                next.latest_regular = Some(FundingSettlementObservation {
+                    settlement_ms: funding_time, rate_atoms, mark_price_18: Some(settlement_mark),
+                });
                 &mut next.regular
             } else {
                 &mut next.special

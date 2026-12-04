@@ -254,12 +254,7 @@ pub struct InventoryFunding {
     pub settlement_ns: u64,
     pub remaining_seconds: f64,
     pub cash_by_state: Vec<Interval>,
-    /// The settlement's cash per long lot under the point law: the point
-    /// rate times the committed Official Mark (`reward::funding_cash_point`).
-    /// None when the rate evidence is an interval: the reference is then
-    /// Unknown, never the enclosure's center.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub point_cash_per_long_lot: Option<f64>,
+    pub cash: crate::facts::SettlementCash,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -355,28 +350,25 @@ pub struct InventoryValues {
     /// with their own errors, the truncation law's own error, and an affine
     /// extension's range (zero at the terminal node, which is exact).
     value_errors: Vec<Vec<f64>>,
-    /// Whether `errors`, `value_errors` and `reference_error` are certified
-    /// bounds (final design §10, §11: empirical error estimates and strict
-    /// certificates are published apart). False on every publication now:
-    /// the calendar reads the kernel's collocation tables, whose
-    /// interpolation remainder and time quadrature are embedded estimates
-    /// with no certified remainder (`kernel::CalendarTables::proved`
-    /// carries no certificate yet), and those estimates enter the values'
-    /// errors here; the errors are then the empirical estimate of the
-    /// computation error, not a bound on it.
+    /// Legacy snapshot field. It supplies no evidence for a numerical read.
     proved: bool,
+    /// A local, in-memory certificate for each time segment and adjacent
+    /// inventory pair. `None` means that pair has no strict bound. It is
+    /// omitted from snapshots so a deserialized legacy value can never
+    /// inherit a certificate whose dependencies were not revalidated.
+    #[serde(skip)]
+    strict_step_errors: Vec<Vec<Option<f64>>>,
     /// Per adjacent pair (n, n + 1) of the lattice, the far part of the
     /// error of their difference at one time (`calendar::CalendarOutput::
     /// residuals`, `smdp::difference_bounds`): not in `value_errors`'
-    /// differences, added to each pair's (`point_strip`). Zero where the
-    /// values carry no such part (far from every boundary, with no
-    /// calendar).
-    relative: Vec<f64>,
+    /// differences, added to each pair's (`point_strip`). Absent when the
+    /// fixed-policy bound does not cover the pair.
+    relative: Vec<Option<f64>>,
     /// Per state, the far part's common rate |γ| and spread (`far_error`):
     /// a value's own error at t seconds left adds |γ| t + spread; a
     /// difference of two states at one time does not (`relative`).
-    common_rate: Vec<f64>,
-    common_spread: Vec<f64>,
+    common_rate: Vec<Option<f64>>,
+    common_spread: Vec<Option<f64>>,
     /// The statistical part of the whole cycles' local residuals (R3 §4,
     /// §11: the answer laws' resolution, `calendar::Evaluated::
     /// statistical`): the largest per cycle evaluation and its mean over
@@ -387,7 +379,7 @@ pub struct InventoryValues {
     /// elsewhere): the node's scores include it, so V just below the node
     /// (less time left: the settlement has passed) is its score less this
     /// cash on the state's lots.
-    settlements: Vec<f64>,
+    settlements: Vec<Vec<f64>>,
     /// The least remaining time, seconds, of a clock these values serve:
     /// the nodes cover the live decision's reads below every clock down to
     /// this one (`finite_horizon_values`), and no further.
@@ -430,8 +422,8 @@ impl PartialEq for InventoryReadCache {
 struct InventoryReads {
     /// Node-major adjacent differences, including each node's left limit.
     differences: Vec<[f64; 2]>,
-    /// Node-major inventory curvatures. Funding cash is affine in inventory.
-    curvatures: Vec<f64>,
+    /// Node-major inventory curvatures, including the pre-settlement limits.
+    curvatures: Vec<[f64; 2]>,
     cross: Vec<bool>,
     /// A compact segment tree over time, with one entry per adjacent pair
     /// in each tree node. Children of [lo, hi) start at index + 1 and
@@ -462,7 +454,7 @@ impl InventoryReads {
         let hull = segments.saturating_mul(pairs).saturating_mul(2 * depth as usize);
         reserve_solver_buffers(work, &[
             (cells, std::mem::size_of::<[f64; 2]>()),
-            (nodes.saturating_mul(pairs.saturating_sub(1)), std::mem::size_of::<f64>()),
+            (nodes.saturating_mul(pairs.saturating_sub(1)), std::mem::size_of::<[f64; 2]>()),
             (tree, std::mem::size_of::<TimeError>()),
             (hull, std::mem::size_of::<usize>()),
             (segments, std::mem::size_of::<usize>()),
@@ -479,15 +471,16 @@ impl InventoryReads {
         };
         reads.time_errors.resize(tree, TimeError::default());
         reads.leaves.resize(segments, 0);
-        for (scores, &cash) in values.scores.iter().zip(&values.settlements) {
+        for (scores, cash) in values.scores.iter().zip(&values.settlements) {
             let from = reads.differences.len();
-            for adjacent in scores.windows(2) {
+            for (adjacent, cash) in scores.windows(2).zip(cash.windows(2)) {
                 let difference = adjacent[1] - adjacent[0];
-                reads.differences.push([difference, difference - cash]);
+                reads.differences.push([difference, difference - (cash[1] - cash[0])]);
             }
-            reads.curvatures.extend(reads.differences[from..].windows(2).map(|pair| pair[0][0] - pair[1][0]));
+            reads.curvatures.extend(reads.differences[from..].windows(2)
+                .map(|pair| [pair[0][0] - pair[1][0], pair[0][1] - pair[1][1]]));
         }
-        if reads.differences.iter().flatten().chain(&reads.curvatures).any(|score| !score.is_finite()) {
+        if reads.differences.iter().chain(&reads.curvatures).flatten().any(|score| !score.is_finite()) {
             return Err("Unknown: inventory value differences are not finite".into());
         }
         if pairs > 0 && segments > 0 {
@@ -609,7 +602,8 @@ impl InventoryReads {
             errors[1] = own[pair] + own[pair + 1];
         } else if last == first + 1 {
             let data = self.time_errors[self.leaves[first] * self.cross.len() + pair];
-            errors = [data.band, data.own, errors[2].max(data.largest), values.settlements[last].abs()];
+            let cash = &values.settlements[last];
+            errors = [data.band, data.own, errors[2].max(data.largest), (cash[pair + 1] - cash[pair]).abs()];
         } else {
             let left = self.differences[first * self.cross.len() + pair][0];
             let right = self.differences[last * self.cross.len() + pair][0];
@@ -619,7 +613,8 @@ impl InventoryReads {
             self.range_errors(values, 0, 0..values.nodes.len() - 1, &(first..last), pair, (left, right - left), &mut errors);
         }
         let [band, own, largest, chord] = errors;
-        let reference = values.reference_error[pair] + values.reference_error[pair + 1] + values.relative[pair];
+        let Some(relative) = values.relative[pair] else { return f64::INFINITY };
+        let reference = values.reference_error[pair] + values.reference_error[pair + 1] + relative;
         2.0 * (band + chord) + own + reference + 4.0 * f64::EPSILON * largest
     }
 }
@@ -710,7 +705,7 @@ impl InventoryBoundary {
                 settlement_ns: settlement.settlement_ns,
                 remaining_seconds: settlement.remaining_seconds,
                 cash_by_state,
-                point_cash_per_long_lot: settlement.point_cash_per_long_lot,
+                cash: settlement.cash.clone(),
             })
         }).collect::<Result<Vec<_>>>()?;
         let policy = InventoryPolicy {
@@ -752,7 +747,13 @@ impl InventoryBoundary {
             {
                 return Err("invalid inventory Funding schedule".into());
             }
-            for cash in &funding.cash_by_state { cash.validate()?; }
+            funding.cash.validate()?;
+            for (cash, state) in funding.cash_by_state.iter().zip(&self.terminal) {
+                cash.validate()?;
+                if !cash.contains(funding.cash.at(state.lots)) {
+                    return Err("Funding point cash is outside the inventory support".into());
+                }
+            }
             previous = Some(funding);
         }
         Ok(())
@@ -785,6 +786,10 @@ impl InventoryPolicy {
 impl InventoryValues {
     pub fn lots(&self) -> &[i64] {
         &self.lots
+    }
+
+    pub(super) fn time_knots(&self) -> &[f64] {
+        &self.nodes
     }
 
     /// The least remaining time the published nodes reach.
@@ -830,39 +835,45 @@ impl InventoryValues {
             || self.reference_error.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.relative.len() != width.saturating_sub(1)
             || self.common_rate.len() != width || self.common_spread.len() != width
-            || self.common_rate.iter().chain(&self.common_spread).any(|error| !(error.is_finite() && *error >= 0.0))
+            || self.common_rate.iter().chain(&self.common_spread).flatten().any(|error| !(error.is_finite() && *error >= 0.0))
             || ![self.statistical_residual.0, self.statistical_residual.1].iter().all(|part| part.is_finite() && *part >= 0.0)
-            || self.relative.iter().any(|error| !(error.is_finite() && *error >= 0.0))
+            || self.relative.iter().flatten().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.settlements.iter().any(|cash| !cash.is_finite())
+            || self.settlements.iter().any(|node| node.len() != width || node.iter().any(|cash| !cash.is_finite()))
             || self.far.as_ref().is_some_and(|far| far.constants.len() != width || far.classes.len() != width)
             || self.unknown_constants.as_ref().is_some_and(|classes| classes.len() != width)
+            || (!self.strict_step_errors.is_empty()
+                && (self.strict_step_errors.len() != self.errors.len()
+                    || self.strict_step_errors.iter().any(|segment| {
+                        segment.len() != width.saturating_sub(1)
+                            || segment.iter().flatten().any(|error| {
+                                !(error.is_finite() && *error >= 0.0)
+                            })
+                    })))
         { return Err("invalid published inventory values".into()); }
         // Settlements inside the range are nodes carrying their cash.
         for cash in boundary.funding.iter().filter(|cash| first < cash.remaining_seconds && cash.remaining_seconds <= last) {
             let node = self.nodes.binary_search_by(|time| time.total_cmp(&cash.remaining_seconds))
                 .map_err(|_| "published inventory values lack a Funding settlement node")?;
-            if self.settlements[node] == 0.0 && cash.point_cash_per_long_lot.is_some_and(|cash| cash != 0.0) {
+            if self.lots.iter().zip(&self.settlements[node]).any(|(&lots, &held)| held != cash.cash.at(lots)) {
                 return Err("published inventory values lack a Funding settlement's cash".into());
             }
         }
         if first == 0.0 {
             // The operating end's own settlements, summed in the order the
             // recursion sums them.
-            let mut at_end = 0.0;
-            for cash in boundary.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
-                at_end += cash.point_cash_per_long_lot.ok_or("published inventory values lack a settlement's point cash")?;
-            }
-            if self.settlements[0] != at_end {
-                return Err("published inventory values misstate the operating end's settlement".into());
-            }
-            for (&lots, &score) in self.lots.iter().zip(&self.scores[0]) {
+            for (at, (&lots, &score)) in self.lots.iter().zip(&self.scores[0]).enumerate() {
+                let at_end = boundary.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0)
+                    .map(|cash| cash.cash.at(lots)).sum::<f64>();
+                if self.settlements[0][at] != at_end {
+                    return Err("published inventory values misstate the operating end's settlement".into());
+                }
                 let index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
                     .map_err(|_| "published inventory exceeds authorized terminal disposal domain")?;
                 // The node at t = 0 is the point law's terminal disposal and
                 // a settlement at the operating end itself.
-                let settled = self.settlements[0] * lots as f64;
+                let settled = self.settlements[0][at];
                 if boundary.terminal[index].point.as_ref().and_then(|point| point_score(constraints, point))
                     .map(|disposal| disposal + settled) != Some(score)
                 {
@@ -892,12 +903,12 @@ impl InventoryValues {
         }
         let (state, _) = self.covered_indices((lots, lots))?;
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
-        Ok(self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node]))
+        Ok(self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node]).ok_or("Unknown: far value error is missing for this state")?)
     }
 
     /// The far part of a value's own error at `time` left (`common_rate`).
-    fn common(&self, state: usize, time: f64) -> f64 {
-        self.common_rate.get(state).copied().unwrap_or(0.0) * time + self.common_spread.get(state).copied().unwrap_or(0.0)
+    fn common(&self, state: usize, time: f64) -> Option<f64> {
+        Some(self.common_rate[state]? * time + self.common_spread[state]?)
     }
 
     /// Whether the difference of the values of states `a` and `b` is
@@ -922,15 +933,17 @@ impl InventoryValues {
             return Err("Unknown: the value lacks its closed class's finite-horizon constant, not computed".into());
         }
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
-        Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node])))
+        Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node]).ok_or("Unknown: far value error is missing for this state")?))
     }
 
     /// Far from every boundary (`FarValues`): the gain, bias, the window's
     /// bound and the gain's error of the state `lots`, and its class.
     pub fn far_at(&self, lots: i64) -> Option<Result<(f64, f64, f64, f64, Option<f64>)>> {
         let far = self.far.as_ref()?;
-        Some(self.covered_indices((lots, lots)).map(|(state, _)|
-            (far.gain[state], far.bias[state], far.bound, far.gain_error, far.constants[state])))
+        Some(self.covered_indices((lots, lots)).and_then(|(state, _)| {
+            let rate = self.common_rate[state].ok_or("Unknown: far gain error is missing for this state")?;
+            Ok((far.gain[state], far.bias[state], far.bound, (far.gain_error + rate).next_up(), far.constants[state]))
+        }))
     }
 
     pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
@@ -988,14 +1001,37 @@ impl InventoryValues {
         let depth = (usize::BITS - (last - first).leading_zeros()) as usize;
         work.charge(pairs.saturating_mul((depth * depth).max(1)))?;
         reserve_solver_items::<f64>(work, pairs)?;
-        let steps: Vec<_> = (start..end).map(|pair| reads.step_error(self, first, last, pair)).collect();
-        if steps.iter().any(|step| !step.is_finite()) {
-            return Err("Unknown: inventory value error is not finite".into());
-        }
+        let certified_steps: Vec<_> = (start..end)
+            .map(|pair| self.certified_step_error(first, last, pair))
+            .collect();
+        let steps: Vec<_> = (start..end)
+            .map(|pair| {
+                certified_steps[pair - start]
+                    .unwrap_or_else(|| reads.step_error(self, first, last, pair))
+            })
+            .collect();
         Ok(PointValueStrip {
             values: self, reads, first_lots: *lots.start(), start, first,
-            nodes: &self.nodes[first..=last], steps, cross: &reads.cross[start..end],
+            nodes: &self.nodes[first..=last], steps, certified_steps,
+            cross: &reads.cross[start..end],
         })
+    }
+
+    fn certified_step_error(&self, first: usize, last: usize, pair: usize) -> Option<f64> {
+        if self.strict_step_errors.is_empty() || pair + 1 >= self.lots.len() {
+            return None;
+        }
+        let segment_count = self.strict_step_errors.len();
+        let first_segment = first.saturating_sub(1).min(segment_count - 1);
+        let last_segment = last.min(segment_count - 1);
+        if first_segment > last_segment {
+            return None;
+        }
+        let mut bound = 0.0_f64;
+        for segment in first_segment..=last_segment {
+            bound = bound.max(*self.strict_step_errors[segment].get(pair)?.as_ref()?);
+        }
+        bound.is_finite().then_some(bound)
     }
 }
 
@@ -1007,6 +1043,7 @@ pub(crate) struct PointValueStrip<'a> {
     first: usize,
     nodes: &'a [f64],
     steps: Vec<f64>,
+    certified_steps: Vec<Option<f64>>,
     cross: &'a [bool],
 }
 
@@ -1043,8 +1080,27 @@ impl PointValueStrip<'_> {
         &self.steps
     }
 
+    pub(crate) fn certified_for(&self, lots: std::ops::RangeInclusive<i64>) -> bool {
+        let Some(first) = lots.start().checked_sub(self.first_lots)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        let Some(last) = lots.end().checked_sub(self.first_lots)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        if first > last || last >= self.certified_steps.len() {
+            return false;
+        }
+        self.certified_steps[first..=last].iter().all(Option::is_some)
+    }
+
+    /// Whether every adjacent pair in this already-local value strip has a
+    /// strict bound across its covered time window.
     pub(crate) fn certified(&self) -> bool {
-        self.values.proved
+        !self.certified_steps.is_empty() && self.certified_steps.iter().all(Option::is_some)
     }
 
     /// Over one affine calendar segment, enclose the oscillation of each
@@ -1078,40 +1134,132 @@ impl PointValueStrip<'_> {
     /// errs by at most Σ_k |H_k| D_k, D_k the bound on the k-th adjacent
     /// difference (`step_error`); a common level of the values cancels and
     /// each pair counts only by the mass that crosses it. `masses` lists
-    /// (lots, Δp) in any order, repeats added. Unknown when the measure's
-    /// mass is not zero (beyond its rounding), leaves the strip, or crosses
-    /// closed classes far from every boundary at a pair it moves mass over.
+    /// (lots, Δp) in any order, repeats added. Weight and cumulative-sum
+    /// rounding are enclosed outwards. A small total-mass remainder is
+    /// charged against a local absolute-value error bound. Unknown when the
+    /// remainder is too large, a required absolute bound is unavailable,
+    /// the measure leaves the strip, or it crosses closed classes far from
+    /// every boundary. The result inherits the published status of its
+    /// adjacent-pair errors and does not certify those inputs by itself.
     pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<f64> {
         let width = self.steps.len() + 1;
-        let mut delta = vec![0.0; width];
-        let mut absolute = 0.0;
+        let mut delta = vec![Interval::point(0.0); width];
+        let mut absolute = Interval::point(0.0);
+        let (mut lowest, mut highest) = (width, 0usize);
         for &(lots, mass) in masses {
-            let at = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+            if !mass.is_finite() {
+                return Err("Unknown: a signed successor mass is not finite".into());
+            }
+            let at = usize::try_from(i128::from(lots) - i128::from(self.first_lots))
+                .ok()
                 .filter(|&at| at < width)
                 .ok_or("Unknown: a successor outside the decision's value window")?;
-            delta[at] += mass;
-            absolute += mass.abs();
+            delta[at] = delta[at].add(Interval::point(mass))?;
+            absolute = absolute.add(Interval::point(mass.abs()))?;
+            if mass != 0.0 {
+                lowest = lowest.min(at);
+                highest = highest.max(at);
+            }
         }
-        let total: f64 = delta.iter().sum();
-        if !(total.abs() <= 4.0 * (masses.len() + width) as f64 * f64::EPSILON * absolute) {
-            return Err(format!("Unknown: a signed successor measure of mass {total:e}, not zero").into());
+        let total = Interval::sum(delta.iter().copied())?;
+        let total_magnitude = total.lower.abs().max(total.upper.abs());
+        let mass_tolerance = 4.0 * (masses.len() + width) as f64 * f64::EPSILON * absolute.upper;
+        if !(total_magnitude.is_finite() && total_magnitude <= mass_tolerance) {
+            return Err(format!(
+                "Unknown: a signed successor measure has mass magnitude up to {total_magnitude:e}, not zero"
+            ).into());
         }
-        // Only the pairs between the lowest and the highest inventory the
-        // measure moves carry mass across them: below the lowest the sum
-        // above is the whole measure, zero but for its rounding.
-        let lowest = delta.iter().position(|&mass| mass != 0.0).unwrap_or(width);
-        let mut above = 0.0;
-        let mut error = 0.0;
+        let mut error = Interval::point(0.0);
+        if total_magnitude > 0.0 {
+            if self
+                .values
+                .unknown_constants
+                .as_ref()
+                .is_some_and(|classes| {
+                    let end = self.start.saturating_add(width).min(classes.len());
+                    classes[self.start..end].iter().any(Option::is_some)
+                })
+            {
+                return Err(
+                    "Unknown: signed-mass rounding reads an unknown closed-class constant".into(),
+                );
+            }
+            let state_end = self.start.saturating_add(width).min(self.values.lots.len());
+            if self.values.far.as_ref().is_some_and(|far| {
+                far.constants[self.start..state_end]
+                    .iter()
+                    .any(Option::is_none)
+            }) {
+                return Err(
+                    "Unknown: signed-mass rounding reads an unknown far closed-class constant"
+                        .into(),
+                );
+            }
+            let node_end = self
+                .first
+                .saturating_add(self.nodes.len())
+                .min(self.values.nodes.len());
+            let segment_end = self
+                .first
+                .saturating_add(self.nodes.len().saturating_sub(1))
+                .min(self.values.segment_errors.len());
+            let mut absolute_value_error = 0.0_f64;
+            for state in self.start..state_end {
+                let mut state_error = Interval::point(self.values.reference_error[state]);
+                for node in self.first..node_end {
+                    state_error =
+                        state_error.max(Interval::point(self.values.value_errors[node][state]));
+                }
+                for segment in self.first..segment_end {
+                    let segment_error = Interval::point(self.values.segment_errors[segment][state])
+                        .add(Interval::point(self.values.errors[segment][state]))?;
+                    state_error = state_error.max(segment_error);
+                }
+                if self.values.far.is_some() {
+                    let rate = self.values.common_rate[state]
+                        .ok_or("Unknown: signed-mass rounding lacks a far value-rate bound")?;
+                    let spread = self.values.common_spread[state]
+                        .ok_or("Unknown: signed-mass rounding lacks a far value-spread bound")?;
+                    let far_error = Interval::point(rate)
+                        .mul(Interval::point(self.values.horizon))?
+                        .add(Interval::point(spread))?;
+                    state_error = state_error.add(far_error)?;
+                }
+                if !state_error.upper.is_finite() || state_error.lower < 0.0 {
+                    return Err(
+                        "Unknown: signed-mass rounding lacks a finite absolute value bound".into(),
+                    );
+                }
+                absolute_value_error = absolute_value_error.max(state_error.upper);
+            }
+            error = error.add(
+                Interval::new(0.0, total_magnitude)?
+                    .mul(Interval::new(0.0, absolute_value_error)?)?,
+            )?;
+        }
+        let mut above = Interval::point(0.0);
         for pair in (0..self.steps.len()).rev() {
-            above += delta[pair + 1];
-            if above != 0.0 && pair >= lowest {
+            above = above.add(delta[pair + 1])?;
+            if pair < lowest || pair >= highest {
+                continue;
+            }
+            let crossing = above.lower.abs().max(above.upper.abs());
+            if crossing > 0.0 {
                 if self.cross[pair] {
                     return Err("Unknown: a signed successor measure crosses closed classes far from every boundary".into());
                 }
-                error += above.abs() * self.steps[pair];
+                let step = self.steps[pair];
+                if !(step.is_finite() && step >= 0.0) {
+                    return Err(
+                        "Unknown: a signed successor measure crosses an unbounded inventory error"
+                            .into(),
+                    );
+                }
+                error = error
+                    .add(Interval::new(0.0, crossing)?.mul(Interval::new(0.0, step.next_up())?)?)?;
             }
         }
-        Ok(error)
+        Ok(error.upper)
     }
 
     /// Whether a difference between adjacent inventories of `lots` (clipped
@@ -1132,15 +1280,33 @@ impl PointValueStrip<'_> {
         Self::interpolate(at, |node, pre| self.node_difference(node, low, pre))
     }
 
+    /// A continuous time cell can collapse to its conditional first moment
+    /// only inside a single affine segment. Its upper endpoint has no mass.
+    pub(crate) fn affine_average(&self, lower: f64, upper: f64, mean: f64) -> Option<(usize, f64)> {
+        if !(lower <= mean && mean <= upper) {
+            return None;
+        }
+        let (node, share) = self.segment(lower).ok()?;
+        if lower == upper {
+            return Some((node, share));
+        }
+        let right = *self.nodes.get(node + 1)?;
+        if upper > right {
+            return None;
+        }
+        let left = self.nodes[node];
+        Some((node, (mean - left) / (right - left)))
+    }
+
     pub(crate) fn curvature_on(&self, at: (usize, f64), lots: i64) -> Result<f64> {
         let state = self.offset(lots)?;
         if state == 0 || state >= self.steps.len() {
             return Err("Unknown: inventory curvature outside the decision's value window".into());
         }
         let width = self.reads.cross.len() - 1;
-        Self::interpolate(at, |node, _| {
+        Self::interpolate(at, |node, left_limit| {
             let node = self.global_node(node)?;
-            Ok(self.reads.curvatures[node * width + self.start + state - 1])
+            Ok(self.reads.curvatures[node * width + self.start + state - 1][usize::from(left_limit)])
         })
     }
 
@@ -1180,7 +1346,7 @@ impl PointValueStrip<'_> {
         let state = self.start + self.offset(lots)?;
         let node = self.global_node(node)?;
         let score = self.values.scores[node][state];
-        Ok(if left_limit { score - self.values.settlements[node] * lots as f64 } else { score })
+        Ok(if left_limit { score - self.values.settlements[node][state] } else { score })
     }
 
     pub(crate) fn node_difference(&self, node: usize, low: i64, left_limit: bool) -> Result<f64> {
@@ -1855,11 +2021,10 @@ impl InventoryPolicy {
     /// (Σ|ΔD|ρ̄ and the class's spread of β), and per state its common
     /// rate |γ| and spread: a value's own error adds |γ| t + spread, a
     /// difference at one time only the pair's (γ t cancels in a class).
-    /// A state of no closed class takes the largest of every class's. The
-    /// bounds without the Cancel answer law's steps are logged beside.
+    /// Missing bounds retain the domain of the fixed-policy calculation.
     fn far_error(
         &self, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution, residuals: &[Vec<f64>; 3], work: &mut dyn SolverWork,
-    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    ) -> Result<(Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>)> {
         let count = self.states.len();
         let quoting = |at: usize| self.states[at].reference_action.is_some();
         let widest = |values: &[Option<f64>]| values.iter().flatten().copied().fold(0.0_f64, f64::max);
@@ -1875,10 +2040,11 @@ impl InventoryPolicy {
             }
         }
         let (pairs, rates, spreads) = published.ok_or("inventory values lack the far error's bounds")?;
-        let (rate_cap, spread_cap, pair_cap) = (widest(&rates), widest(&spreads), widest(&pairs));
-        let spread = |at: usize| spreads[at].unwrap_or(spread_cap);
-        let relative = (0..count.saturating_sub(1)).map(|at| pairs[at].unwrap_or(pair_cap) + spread(at).max(spread(at + 1))).collect();
-        Ok((relative, (0..count).map(|at| rates[at].unwrap_or(rate_cap)).collect(), (0..count).map(spread).collect()))
+        let relative = pairs.windows(2).enumerate().map(|(at, pair)| {
+            let total = (pair[0]? + spreads[at]?.max(spreads[at + 1]?)).next_up();
+            total.is_finite().then_some(total)
+        }).collect();
+        Ok((relative, rates, spreads))
     }
 
     /// The widest window of times a settlement can happen in, seconds
@@ -1893,7 +2059,7 @@ impl InventoryPolicy {
         allocations: &[Option<super::kernel::CycleAllocation>], solution: &super::smdp::Solution,
         constraints: &OperatingConstraints, windows: &ValueWindows<'_>, parts: Option<FarParts>, far: bool, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
     ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, Vec<Option<(f64, f64)>>, (Option<String>, f64, Option<super::transient::TransientBound>))> {
-        use super::calendar::{CalendarInputs, calendar_values};
+        use super::calendar::{CalendarInputs, FundingCash, calendar_values};
         let count = self.states.len();
         if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count
             || !(0.0 <= earliest_clock && earliest_clock <= now)
@@ -1934,15 +2100,16 @@ impl InventoryPolicy {
                 nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![errors.clone()],
                 // Lines: no difference departs from its chord.
                 segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; count.saturating_sub(1)]],
-                value_errors: vec![errors; 2], settlements: vec![0.0; 2],
+                value_errors: vec![errors; 2], settlements: vec![vec![0.0; count]; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false, relative,
+                strict_step_errors: Vec::new(),
                 // A far value is read at any time: its gain carries the far
                 // part's common rate beside its own certified error.
                 common_rate: common_rate.clone(), common_spread,
                 statistical_residual: statistical(&residuals[2], None),
                 far: Some(FarValues {
                     constants, classes, gain: solution.gain.clone(), bias: solution.bias.clone(),
-                    gain_error: solution.gain_error + common_rate.iter().copied().fold(0.0_f64, f64::max),
+                    gain_error: solution.gain_error,
                     transient: bound.clone(), bound: error,
                 }),
                 unknown_constants: None,
@@ -1950,9 +2117,14 @@ impl InventoryPolicy {
             };
             return Ok((values, at_now, solution.gain.clone(), vec![None; count], (None, 1.0, Some(bound))));
         }
-        let funding = self.funding.iter().map(|cash| cash.point_cash_per_long_lot.map(|per_lot| (cash.remaining_seconds, per_lot))
-            .ok_or_else(|| -> String { "Unknown: a Funding settlement's cash has no point law".into() }))
-            .collect::<Result<Vec<_>>>()?;
+        let funding = self.funding.iter().map(|settlement| {
+            let cash = if settlement.cash.is_linear() {
+                FundingCash::Linear(settlement.cash.per_long_lot)
+            } else {
+                FundingCash::Conditional(settlement.cash.clone())
+            };
+            (settlement.remaining_seconds, cash)
+        }).collect();
         let started = clamp.as_ref().and_then(|parts| parts.start.as_ref()).filter(|start| start.time <= low);
         let unknown_constants = started.map(|start| start.unknown.clone()).filter(|unknown| unknown.iter().any(Option::is_some));
         let CalendarBase { terminal, holding, step_seconds, window: cycle_window } =
@@ -2037,6 +2209,7 @@ impl InventoryPolicy {
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count], proved: false, relative, common_rate, common_spread,
+            strict_step_errors: Vec::new(),
             statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
@@ -2162,7 +2335,7 @@ impl InventoryPolicy {
         solution: &super::smdp::Solution, classes: &[Option<usize>], settlements: &[(f64, f64)], constraints: &OperatingConstraints,
         windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
     ) -> Result<(Option<Response>, Option<Response>, Vec<String>)> {
-        use super::calendar::{BandRequest, CalendarInputs, CalendarStart, calendar_values};
+        use super::calendar::{BandRequest, CalendarInputs, CalendarStart, FundingCash, calendar_values};
         let count = self.states.len();
         if !(low > 0.0) {
             return Ok((None, None, vec!["no response computed: the read window reaches the operating end, no boundary below it".into()]));
@@ -2171,7 +2344,7 @@ impl InventoryPolicy {
         let CalendarBase { terminal, holding, step_seconds, window } = self.calendar_base(horizon, horizon, laws, constraints, windows, work)?;
         let width = windows.resolution / (2.0 * (settlements.len() + 1) as f64);
         let lots: Vec<i64> = self.states.iter().map(|state| state.lots).collect();
-        let run = |name: &str, funding: Vec<(f64, f64)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
+        let run = |name: &str, funding: Vec<(f64, FundingCash)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
             let origin = start.as_ref().map_or(0.0, |start| start.time);
             let inputs = CalendarInputs {
                 lots: lots.clone(), actions: self.calendar_actions(allocations)?, holding: &holding, terminal: &terminal, funding,
@@ -2215,9 +2388,8 @@ impl InventoryPolicy {
         let uncut = cycles.iter().filter(|cycle| cycle.truncated.is_empty()).count();
         let end = if uncut == 0 {
             let funding = self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0)
-                .map(|cash| cash.point_cash_per_long_lot.map(|per_lot| (cash.remaining_seconds, per_lot))
-                    .ok_or_else(|| -> String { "Unknown: a Funding settlement's cash has no point law".into() }))
-                .collect::<Result<Vec<_>>>()?;
+                .map(|cash| (cash.remaining_seconds, FundingCash::Conditional(cash.cash.clone())))
+                .collect();
             run("terminal disposal's", funding, None, 1.0, work)?
         } else {
             let outcome = format!("no band of the terminal disposal's response: {uncut} of {} published cycles are not cut at the calendar's nodes (no queue calendar solved yet)",
@@ -2237,7 +2409,7 @@ impl InventoryPolicy {
                     // start: exact at every time a cycle reads.
                     below: vec![(time - horizon, 0.0)], exact: vec![true; count], lacking: vec![false; count], hull: 0.0,
                 };
-                run("settlement's", vec![(time, largest)], Some(start), largest, work)?
+                run("settlement's", vec![(time, FundingCash::Linear(largest))], Some(start), largest, work)?
             }
             _ => {
                 outcomes.borrow_mut().push("no settlement's response: no settlement with cash below the read window".into());
@@ -2317,17 +2489,15 @@ impl InventoryPolicy {
             }
             // The boundaries up to the read window, increasing: the operating
             // end, then each settlement at or below its start.
-            let mut boundaries: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+            let mut boundaries: Vec<(f64, Option<&crate::facts::SettlementCash>)> = vec![(0.0, None)];
             let mut settlements: Vec<&InventoryFunding> = self.funding.iter()
                 .filter(|cash| 0.0 < cash.remaining_seconds && cash.remaining_seconds <= low).collect();
             settlements.sort_by(|a, b| a.remaining_seconds.total_cmp(&b.remaining_seconds));
             for cash in settlements {
-                boundaries.push((cash.remaining_seconds,
-                    cash.point_cash_per_long_lot.ok_or("Unknown: a Funding settlement's cash has no point law")?));
+                boundaries.push((cash.remaining_seconds, Some(&cash.cash)));
             }
-            let at_end = self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0)
-                .map(|cash| cash.point_cash_per_long_lot.ok_or("Unknown: a Funding settlement's cash has no point law"))
-                .sum::<std::result::Result<f64, &str>>()?;
+            let mut passed: Vec<f64> = self.states.iter().map(|state| self.funding.iter()
+                .filter(|cash| cash.remaining_seconds <= 0.0).map(|cash| cash.cash.at(state.lots)).sum()).collect();
             // Each state's terminal disposal, and the classes of one Wait state.
             let terminal = (0..count).map(|at| self.terminal_points[at].as_ref().and_then(|terminal| point_score(constraints, terminal))
                 .ok_or_else(|| format!("Unknown: the terminal disposal of {} lots has no point law", self.states[at].lots)))
@@ -2342,15 +2512,15 @@ impl InventoryPolicy {
             // settlement from there to the end on its own inventory
             // (`FarValues`); a transient state the expectation over where it
             // is absorbed (`smdp::absorbed`).
-            let constants_after = |passed: f64, work: &mut dyn SolverWork| -> Result<Vec<Option<f64>>> {
+            let constants_after = |passed: &[f64], work: &mut dyn SolverWork| -> Result<Vec<Option<f64>>> {
                 let closed: Vec<Option<f64>> = (0..count).map(|at| waits_for_ever(at)
-                    .then(|| terminal[at] + passed * self.states[at].lots as f64 - solution.bias[at])).collect();
+                    .then(|| terminal[at] + passed[at] - solution.bias[at])).collect();
                 let (absorbed, unknown) = super::smdp::absorbed(laws, solution, &closed, work)?;
                 Ok((0..count).map(|at| (unknown[at] <= f64::EPSILON).then_some(absorbed[at])).collect())
             };
             // The inventory a state is absorbed at, for the settlements' jump.
             let lots_closed: Vec<Option<f64>> = (0..count).map(|at| waits_for_ever(at).then_some(self.states[at].lots as f64)).collect();
-            let (absorbed_lots, unknown_lots) = super::smdp::absorbed(laws, solution, &lots_closed, work)?;
+            let (absorbed_lots, _) = super::smdp::absorbed(laws, solution, &lots_closed, work)?;
             // A cycle in flight at a boundary: its Post's request, and the
             // disposal of the inventory its lots may reach in the flight.
             let in_flight = |cash: f64| -> f64 {
@@ -2383,12 +2553,15 @@ impl InventoryPolicy {
                 laws[at].seconds + quote.cycle.as_deref().map_or(0.0, |cycle| 0.5 * (cycle.post.seconds.1 - cycle.post.seconds.0))
             })).fold(0.0_f64, f64::max);
             // The transients as computed on the whole cycles (`responses`).
+            let linear_settlements: Vec<_> = boundaries[1..].iter().filter_map(|&(time, cash)| {
+                cash.filter(|cash| cash.is_linear()).map(|cash| (time, cash.per_long_lot))
+            }).collect();
             let (terminal_band, funding_band, mut bands) = if !whole {
                 (None, None, vec!["no response computed: a published cycle is not read whole (a share of its commands never answered)".into()])
             } else if !quoting.iter().any(|&quotes| quotes) {
                 (None, None, vec!["no response computed: no state quotes".into()])
             } else {
-                self.responses(horizon, low, laws, allocations, solution, &classes, &boundaries[1..], constraints, windows, work)?
+                self.responses(horizon, low, laws, allocations, solution, &classes, &linear_settlements, constraints, windows, work)?
             };
             // One unit response serves every settlement (R3 §10) only where
             // the recursion after each is the same one shifted in time and
@@ -2398,37 +2571,23 @@ impl InventoryPolicy {
             // constraints are one for the whole horizon here; a settlement
             // that changed them would be a new segment. (Each settlement is
             // placed at its latest time, as everywhere in the calendar.)
-            let mut unreused = None;
-            let funding_band = funding_band.filter(|_| {
-                let failed = self.funding.iter().filter(|cash| 0.0 < cash.remaining_seconds && cash.remaining_seconds <= low).find(|cash| {
-                    cash.point_cash_per_long_lot.is_none_or(|per_lot| cash.cash_by_state.len() != count
-                            || (0..count).any(|at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64)))
-                });
-                if let Some(cash) = failed {
-                    let outside = cash.point_cash_per_long_lot.and_then(|per_lot| (0..count.min(cash.cash_by_state.len()))
-                        .find(|&at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64))
-                        .map(|at| (self.states[at].lots, cash.cash_by_state[at], per_lot * self.states[at].lots as f64)));
-                    let outcome = format!("the settlement's response not reused: the settlement {:.0} s before the end is not a scaled shift of the unit response (a state's cash outside its point times its lots: {outside:?})",
-                        cash.remaining_seconds);
-                    eprintln!("inventory values: {outcome}");
-                    unreused = Some(outcome);
-                }
-                failed.is_none()
-            });
-            bands.extend(unreused);
+            let linear = linear_settlements.len() == boundaries.len() - 1;
+            let funding_band = funding_band.filter(|_| linear);
+            if !linear {
+                bands.push("conditional Funding uses inventory-specific settlement jumps".into());
+            }
             let mut tail = windows.running.borrow_mut();
             let mut capped = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
                 let tails = (**tail)(seconds, work)?;
                 Ok(tails.into_iter().zip(seconds).map(|(tail, &v)| if v > 0.0 { tail.min(longest / v) } else { tail }).collect())
             };
             let running: &mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>> = &mut capped;
-            let mut passed = at_end;
-            let mut constants = constants_after(passed, work)?;
+            let mut constants = constants_after(&passed, work)?;
             // At the end V = the disposal (and its settlement); A = b + d∞.
             // Where d∞ is known, their distance; inside a closed class of
             // quotes (d∞ not known; its differences stay within their span,
             // `transient`), the range of V − b over the class.
-            let deviation = |at: usize| terminal[at] + at_end * self.states[at].lots as f64 - solution.bias[at];
+            let deviation = |at: usize| terminal[at] + passed[at] - solution.bias[at];
             let mut class_range: std::collections::HashMap<usize, (f64, f64)> = std::collections::HashMap::new();
             for at in (0..count).filter(|&at| constants[at].is_none()) {
                 if let Some(class) = solution.class[at] {
@@ -2447,6 +2606,8 @@ impl InventoryPolicy {
             let mut start = None;
             for pair in boundaries.windows(2) {
                 let ((from, _), (to, cash)) = (pair[0], pair[1]);
+                let cash = cash.ok_or("missing Funding cash at a calendar boundary")?;
+                let jump_by_state: Vec<_> = self.states.iter().map(|state| cash.at(state.lots)).collect();
                 let carried = contraction.bound(from, to - from, span, &mut *running, work)?.bound;
                 // The values at this settlement, paid: the previous segment's
                 // line, within its transient carried here.
@@ -2461,7 +2622,7 @@ impl InventoryPolicy {
                     let line: Vec<f64> = (0..count).map(|at| solution.bias[at] + constants[at].unwrap_or(0.0)).collect();
                     FarStart {
                         time: to,
-                        values: (0..count).map(|at| solution.gain[at] * to + line[at] + cash * self.states[at].lots as f64).collect(),
+                        values: (0..count).map(|at| solution.gain[at] * to + line[at] + jump_by_state[at]).collect(),
                         // A state that waits for ever is its line exactly, on
                         // both sides of the settlement (`transient`): no
                         // transient is carried to it.
@@ -2471,14 +2632,24 @@ impl InventoryPolicy {
                         line, below: vec![(from, span), (to, carried)], hull: span,
                     }
                 });
-                passed += cash;
-                constants = constants_after(passed, work)?;
+                for (total, jump) in passed.iter_mut().zip(&jump_by_state) {
+                    *total += jump;
+                }
+                constants = constants_after(&passed, work)?;
                 // The settlement pays cash on the inventory held; the far
                 // values pay it on the inventory where the chain is absorbed.
-                let jump = (0..count).filter(|&at| unknown_lots[at] <= f64::EPSILON)
-                    .map(|at| (self.states[at].lots as f64 - absorbed_lots[at]).abs()).fold(0.0_f64, f64::max);
-                increments.push(cash.abs() * jump + in_flight(cash));
-                span = carried + cash.abs() * jump + in_flight(cash);
+                let closed: Vec<_> = (0..count).map(|at| waits_for_ever(at).then_some(jump_by_state[at])).collect();
+                let (absorbed_cash, unknown) = super::smdp::absorbed(laws, solution, &closed, work)?;
+                let (least, greatest) = jump_by_state.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+                    |(lo, hi), &jump| (lo.min(jump), hi.max(jump)));
+                let swing = greatest - least;
+                let jump = (0..count).map(|at| {
+                    if unknown[at] <= f64::EPSILON { (jump_by_state[at] - absorbed_cash[at]).abs() }
+                    else { swing }
+                }).fold(0.0_f64, f64::max);
+                let flight = if cash.is_linear() { in_flight(cash.per_long_lot) } else { in_flight(0.0) + swing };
+                increments.push(jump + flight);
+                span = carried + jump + flight;
             }
             // The bound from the bands (#407 P0 A), where they hold at
             // `time`, their tails grown to `until`, over the settlements
@@ -2504,6 +2675,7 @@ impl InventoryPolicy {
                     let mut errors: Vec<f64> = end.half.iter().map(|half| half + end.tail * (until - end.from)).collect();
                     if let Some(unit) = funded {
                         for &(at, cash) in settled {
+                            let cash = cash.ok_or("missing Funding cash at a calendar boundary")?.per_long_lot;
                             for state in 0..count {
                                 constants[state] += cash * unit.middle[state];
                                 errors[state] += cash.abs() * (unit.half[state] + unit.tail * (until - at - unit.from));
@@ -2516,6 +2688,7 @@ impl InventoryPolicy {
                 for (&(at, cash), &added) in settled.iter().zip(&increments) {
                     error += match funding_band.as_ref().filter(|band| !mixed && time - at >= band.from) {
                         Some(unit) => {
+                            let cash = cash.ok_or("missing Funding cash at a calendar boundary")?.per_long_lot;
                             let about = moving.iter().map(|&state| unit.half[state]
                                 + if known[state] { (unit.middle[state] - absorbed_lots[state]).abs() } else { 0.0 }).fold(0.0_f64, f64::max);
                             added.min(cash.abs() * (about + unit.tail * (until - at - unit.from)))
@@ -2544,7 +2717,8 @@ impl InventoryPolicy {
                         .fold(end.from, f64::max);
                     for &at in &moving {
                         start.line[at] = solution.bias[at] + banded_constants[at];
-                        start.values[at] = solution.gain[at] * to + start.line[at] + cash * self.states[at].lots as f64;
+                        let cash = cash.ok_or("missing Funding cash at a calendar boundary")?;
+                        start.values[at] = solution.gain[at] * to + start.line[at] + cash.at(self.states[at].lots);
                         start.errors[at] = error;
                         start.unknown[at] = None;
                     }
@@ -3383,7 +3557,10 @@ impl InventoryPolicy {
         let advantages = |policy: &Self, values: &InventoryValues, at_now: &[f64], slope: &[f64], compared: &[Option<(f64, f64)>],
                           work: &mut dyn SolverWork| -> Result<Vec<Option<(f64, f64)>>>
         {
-            let errors: Vec<f64> = values.value_errors.last().map_or_else(|| vec![0.0; count], |errors| errors.clone());
+            let errors = values
+                .value_errors
+                .last()
+                .ok_or("inventory values lack their final value-error row")?;
             let mut advantage = vec![None; count];
             for at in 0..count {
                 let Some(cycle) = policy.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()) else { continue };
@@ -3477,7 +3654,7 @@ impl InventoryPolicy {
                     reference.gain[at], &values.nodes[values.nodes.len().saturating_sub(3)..]);
                 eprintln!("inventory SMDP quote at {} lots: advantage {best:.6e} within {error:.3e}; V(now) {:.6e}, G {:?}, V−V(q) and G−G(q) at q−1 {:?} q+1 {:?}, settlements {:?}; quote {}; wait {}",
                     self.states[at].lots, at_now[at], terminal_at(at), neighbour(-1), neighbour(1),
-                    self.funding.iter().map(|cash| (cash.remaining_seconds, cash.point_cash_per_long_lot)).collect::<Vec<_>>(),
+                    self.funding.iter().map(|cash| (cash.remaining_seconds, cash.cash.at(self.states[at].lots))).collect::<Vec<_>>(),
                     parts(quote), parts(&waits[at]));
             }
         }
@@ -3803,17 +3980,18 @@ mod tests {
             vec![t, t + (i * 17 % 13) as f64, 2.0 * t + (i * 7 % 11) as f64, -t]
         }).collect();
         let errors: Vec<_> = (0..16).map(|i| vec![0.01 * (i % 7) as f64, 0.0, 0.1, 0.2]).collect();
-        let mut settlements = vec![0.0; 17];
-        settlements[3] = 0.75;
-        settlements[8] = -8.0;
-        settlements[16] = 0.125;
+        let mut settlements = vec![vec![0.0; 4]; 17];
+        for (node, per_lot) in [(3, 0.75), (8, -8.0), (16, 0.125)] {
+            settlements[node] = [-2, -1, 0, 1].map(|lots| f64::from(lots) * per_lot).to_vec();
+        }
         let values = InventoryValues {
             horizon: nodes[16], lots: vec![-2, -1, 0, 1], clock_floor: nodes[0],
             nodes, scores, errors: errors.clone(), segment_errors: errors,
             pair_bands: (0..16).map(|i| vec![0.02 * (i % 3) as f64, 0.1, 0.2]).collect(),
             value_errors: vec![vec![0.3, 0.2, 0.1, 0.0]; 17], settlements,
-            reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3],
-            common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0),
+            reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3],
+            strict_step_errors: Vec::new(),
+            common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0),
             far: None, unknown_constants: Some(vec![None, None, Some(0), Some(0)]), reads: Default::default(),
         };
         let payload = serde_json::to_string(&values).unwrap();
@@ -3841,7 +4019,8 @@ mod tests {
                     let mut chord: f64 = 0.0;
                     for node in first + 1..=last {
                         let share = (values.nodes[node] - values.nodes[first]) / (values.nodes[last] - values.nodes[first]);
-                        for score in [difference(node), difference(node) - values.settlements[node]] {
+                        let cash = &values.settlements[node];
+                        for score in [difference(node), difference(node) - (cash[pair + 1] - cash[pair])] {
                             chord = chord.max((score - difference(first) - share * (difference(last) - difference(first))).abs());
                         }
                     }
@@ -3873,7 +4052,7 @@ mod tests {
             scores: [0.0, 1.5, 3.0, 3.5, 4.0].map(|step| vec![0.0, step]).to_vec(),
             lots: vec![0, 1], errors: vec![vec![0.0; 2]; 4],
             segment_errors: vec![vec![0.0; 2]; 4], value_errors: vec![vec![0.0; 2]; 5],
-            pair_bands: vec![vec![0.0]; 4], settlements: vec![0.0; 5], relative: vec![0.0],
+            pair_bands: vec![vec![0.0]; 4], settlements: vec![vec![0.0; 2]; 5], relative: vec![Some(0.0)],
             reads: Default::default(), unknown_constants: None, ..values
         };
         tiny.prepare_reads(&mut work).unwrap();
@@ -3895,8 +4074,9 @@ mod tests {
             horizon: 20.0, lots: lots.clone(), nodes: vec![0.0, now], scores: vec![scores(0.0), scores(now)],
             errors: vec![errors.clone()], segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; errors.len() - 1]],
             value_errors: vec![errors.clone(), errors.clone()],
-            settlements: vec![0.0; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
-            relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            settlements: vec![vec![0.0; 4]; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
+            strict_step_errors: Vec::new(),
+            relative: vec![Some(1.0e-3); 3], common_rate: vec![Some(1.0e-2); 4], common_spread: vec![Some(5.0e-3); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             reads: Default::default(),
         };
         let (early, late) = (at(10.0, 10.0), at(20.0, 20.0));
@@ -3924,7 +4104,8 @@ mod tests {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
             errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
             pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
-            settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            strict_step_errors: Vec::new(),
             reads: Default::default(),
         };
         values.prepare_reads(&mut usize::MAX).unwrap();
@@ -3959,7 +4140,8 @@ mod tests {
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
                 errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
                 pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
-                settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+                settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+                strict_step_errors: Vec::new(),
                 reads: Default::default(),
             };
             values.prepare_reads(&mut usize::MAX).unwrap();

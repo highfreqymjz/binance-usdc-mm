@@ -56,6 +56,7 @@
 //! propagation into the transient biases are carried (`Solution::
 //! forward_error`, `gain_error`).
 use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items};
+use super::interval::Interval;
 use crate::Result;
 
 /// Why a policy has no evaluation, by kind (`SolveStop` reads it).
@@ -593,6 +594,53 @@ impl Factored {
     fn solve_transposed(&self, values: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
         self.matrix.as_ref().map_or(Ok(()), |matrix| matrix.solve_transposed(values, work))
     }
+
+    /// Verify the inverse bound on the original sparse operator, including
+    /// the rounding of the witness itself. For A = I-P and w positive,
+    /// Aw >= m > 0 implies A^-1 1 <= w/m.
+    fn dual_witness(&self, laws: &[&ReviewLaw], pos: &[usize], work: &mut dyn SolverWork) -> Result<(Vec<f64>, f64)> {
+        let mut w = vec![1.0; self.members.len()];
+        self.solve(&mut w, work)?;
+        let mut least = 1.0_f64;
+        for (i, &state) in self.members.iter().enumerate() {
+            work.charge(laws[state].successors.len() + 1)?;
+            if !(w[i] > 0.0 && w[i].is_finite()) { return Err("Unknown: invalid adjoint inverse witness".into()) }
+            let mut row = Interval::point(w[i]);
+            for &(j, p) in &laws[state].successors {
+                if !(p.is_finite() && p >= 0.0) { return Err("Unknown: invalid adjoint transition mass".into()) }
+                if pos[j] != usize::MAX { row = row.sub(Interval::point(w[pos[j]]).scale(p)?)?; }
+            }
+            least = least.min(row.lower);
+        }
+        if least <= 0.0 { return Err("Unknown: fixed policy has no verified adjoint inverse bound".into()) }
+        Ok((w, least))
+    }
+
+    /// For z = d-A^T*y, ||A^-T z||_1 <= |z|^T w/m. Verify against
+    /// the input rows, independent of pivot and substitution roundoff.
+    fn dual_enclosure(
+        &self, laws: &[&ReviewLaw], pos: &[usize], witness: &(Vec<f64>, f64),
+        rhs: &[Interval], work: &mut dyn SolverWork,
+    ) -> Result<Vec<Interval>> {
+        let mut y: Vec<_> = rhs.iter().map(|v| v.midpoint()).collect();
+        self.solve_transposed(&mut y, work)?;
+        let mut z = rhs.iter().zip(&y).map(|(&d, &x)| d.sub(Interval::point(x))).collect::<Result<Vec<_>>>()?;
+        for (i, &state) in self.members.iter().enumerate() {
+            work.charge(laws[state].successors.len() + 1)?;
+            for &(j, p) in &laws[state].successors {
+                if pos[j] != usize::MAX {
+                    z[pos[j]] = z[pos[j]].add(Interval::point(y[i]).scale(p)?)?;
+                }
+            }
+        }
+        let mut norm = Interval::point(0.0);
+        for (&r, &w) in z.iter().zip(&witness.0) {
+            norm = norm.add(Interval::point(r.lower.abs().max(r.upper.abs())).scale(w)?)?;
+        }
+        let radius = norm.div_positive(Interval::point(witness.1))?.upper;
+        let uncertainty = Interval::new(-radius, radius)?;
+        y.into_iter().map(|v| Interval::point(v).add(uncertainty)).collect()
+    }
 }
 
 /// The stationary law of the embedded chain on each closed class: the
@@ -855,67 +903,71 @@ pub fn difference_bounds(
     if bound.len() != n || solution.class.len() != n {
         return Err("SMDP difference bounds do not match the policy".into());
     }
-    let shares = stationary(laws, solution, work)?;
-    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
+    if bound.iter().any(|&r| !(r.is_finite() && r >= 0.0)) { return Err("invalid fixed-policy residual radii".into()) }
+    reserve_solver_items::<Interval>(work, n.saturating_mul(12))?;
+    let zero = Interval::point(0.0);
     let mut pairs = vec![None; n];
     let mut rates = vec![None; n];
     let mut spreads = vec![None; n];
     let mut position = vec![usize::MAX; n];
-    for (class, (&anchor, factored)) in solution.anchors.iter().zip(&solution.factors.classes).enumerate() {
-        let members: Vec<usize> = (0..n).filter(|&state| solution.class[state] == Some(class)).collect();
-        let mean_time: f64 = members.iter().map(|&state| shares[state] * laws[state].seconds).sum();
-        if !(mean_time > 0.0) {
-            continue;
-        }
-        let rate = members.iter().map(|&state| shares[state] * bound[state]).sum::<f64>() / mean_time;
-        for &state in &members {
-            rates[state] = Some(rate);
-        }
-        for (at, &state) in factored.members.iter().enumerate() {
-            position[state] = at;
-        }
-        for &state in &members {
-            let next = state + 1;
-            if next >= n || solution.class[next] != Some(class) {
-                continue;
+    for (&anchor, block) in solution.anchors.iter().zip(&solution.factors.classes) {
+        let mut members = block.members.clone();
+        members.push(anchor);
+        members.sort_unstable();
+        for (i, &q) in block.members.iter().enumerate() { position[q] = i; }
+        let witness = block.dual_witness(laws, &position, work)?;
+        let mut rhs = vec![zero; block.members.len()];
+        for &(q, p) in &laws[anchor].successors {
+            if q != anchor {
+                let slot = rhs.get_mut(position[q]).ok_or("adjoint anchor leaves its class")?;
+                *slot = slot.add(Interval::point(p))?;
             }
-            work.charge(factored.members.len().saturating_mul(4).max(1))?;
-            let mut y = vec![0.0; factored.members.len()];
-            if next != anchor {
-                y[position[next]] += 1.0;
-            }
-            if state != anchor {
-                y[position[state]] -= 1.0;
-            }
-            factored.solve_transposed(&mut y, work)?;
-            let along: f64 = factored.members.iter().zip(&y).map(|(&member, &weight)| weight * laws[member].seconds).sum();
-            let mut total = 0.0;
-            for &member in &members {
-                let own = if member == anchor { 0.0 } else { y[position[member]] };
-                total += (own - along * shares[member] / mean_time).abs() * bound[member];
-            }
-            pairs[state] = Some(total);
         }
-        // |β(q) − β(anchor)| per member q: y = A^{−T} e_q.
+        let visits = block.dual_enclosure(laws, &position, &witness, &rhs, work)?;
+        let visit = |q: usize| if q == anchor { Interval::point(1.0) } else { visits[position[q]].max(zero) };
+        let mut duration = zero;
+        let mut residual = zero;
+        for &q in &members {
+            duration = duration.add(visit(q).scale(laws[q].seconds)?)?;
+            residual = residual.add(visit(q).scale(bound[q])?)?;
+        }
+        let rate = residual.div_positive(duration)?.upper;
         let mut widest = 0.0_f64;
-        for &state in &factored.members {
-            work.charge(factored.members.len().saturating_mul(4).max(1))?;
-            let mut y = vec![0.0; factored.members.len()];
-            y[position[state]] = 1.0;
-            factored.solve_transposed(&mut y, work)?;
-            let along: f64 = factored.members.iter().zip(&y).map(|(&member, &weight)| weight * laws[member].seconds).sum();
-            let total: f64 = members.iter().map(|&member| {
-                let own = if member == anchor { 0.0 } else { y[position[member]] };
-                (own - along * shares[member] / mean_time).abs() * bound[member]
-            }).sum();
-            widest = widest.max(total);
+        let mut previous: Option<(usize, Vec<Interval>)> = None;
+        for &q in &members {
+            work.charge(members.len().saturating_mul(8))?;
+            rhs.fill(zero);
+            if q != anchor { rhs[position[q]] = Interval::point(1.0); }
+            let y = if q == anchor { vec![zero; rhs.len()] } else {
+                block.dual_enclosure(laws, &position, &witness, &rhs, work)?
+            };
+            let mut along = zero;
+            for (&state, &weight) in block.members.iter().zip(&y) {
+                along = along.add(weight.scale(laws[state].seconds)?)?;
+            }
+            let factor = along.div_positive(duration)?;
+            let mut coefficients = Vec::with_capacity(members.len());
+            let mut absolute = zero;
+            let mut difference = zero;
+            for (i, &state) in members.iter().enumerate() {
+                let own = if state == anchor { zero } else { y[position[state]] };
+                let c = own.sub(factor.mul(visit(state))?)?;
+                let magnitude = |v: Interval| Interval::point(v.lower.abs().max(v.upper.abs()));
+                absolute = absolute.add(magnitude(c).scale(bound[state])?)?;
+                if let Some((_, last)) = &previous {
+                    difference = difference.add(magnitude(c.sub(last[i])?).scale(bound[state])?)?;
+                }
+                coefficients.push(c);
+            }
+            if let Some((last, _)) = previous {
+                if last + 1 == q { pairs[last] = Some(difference.upper); }
+            }
+            widest = widest.max(absolute.upper);
+            rates[q] = Some(rate);
+            previous = Some((q, coefficients));
         }
-        for &state in &members {
-            spreads[state] = Some(2.0 * widest);
-        }
-        for &state in &factored.members {
-            position[state] = usize::MAX;
-        }
+        let spread = Interval::point(widest).scale(2.0)?.upper;
+        for q in members { spreads[q] = Some(spread); position[q] = usize::MAX; }
     }
     Ok((pairs, rates, spreads))
 }

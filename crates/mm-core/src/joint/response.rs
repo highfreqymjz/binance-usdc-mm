@@ -185,6 +185,31 @@ impl QuantityImpact {
         (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
     }
 
+    /// E[J | class, touch outcome] when the attributed-price and touch
+    /// outcomes cover the same observations. A row whose BBO is unchanged
+    /// has exactly zero midpoint jump. For a changed row, divide the
+    /// attributed jump sum by the weight of changed observations, rather
+    /// than reusing the unconditional class mean.
+    pub fn conditional_jump_ticks(&self, changed: bool) -> Option<f64> {
+        let probability = self.touch_change()?;
+        let scale = self.jump_weight.max(self.touch_weight);
+        let rounding = 8.0 * f64::EPSILON * scale;
+        if !(probability.is_finite() && (0.0..=1.0).contains(&probability))
+            || (self.jump_weight - self.touch_weight).abs() > rounding
+        {
+            return None;
+        }
+        if !changed {
+            return Some(0.0);
+        }
+        if self.touch_changed_weight <= 0.0 {
+            return (self.jump_ticks == 0.0).then_some(0.0);
+        }
+        let jump_sum = self.jump_ticks * self.jump_weight;
+        let conditional = jump_sum / self.touch_changed_weight;
+        conditional.is_finite().then_some(conditional)
+    }
+
     pub fn jump_standard_error(&self) -> Option<f64> {
         standard_error(self.jump_ticks, self.jump_ticks_squared, self.effective_jump_events)
     }
@@ -475,6 +500,93 @@ impl PriceResponse {
         Ok(potential)
     }
 
+    /// Calendar-time representative of the local affine closure. The installed
+    /// law certifies sum_k A_ijk as a conditional dominator (g <= 1).
+    /// Freeze the same channel mean jumps used in the response generator.
+    pub fn representative_memory(&self, law: &Parameters, features: &[f64]) -> Result<Vec<Vec<f64>>> {
+        let n = law.channels.len();
+        if n == 0 || self.impacts.len() != n || law.excitation.len() != n {
+            return Err("conditional memory channel dimension".into());
+        }
+        let baseline = law.baseline(features)?;
+        let mut rates = baseline.clone();
+        let mut marked_branching = Vec::with_capacity(n);
+        let mut marked_dominator = Vec::with_capacity(n);
+        for row in &law.excitation {
+            if row.len() != n {
+                return Err("conditional memory excitation dimension".into());
+            }
+            let mut branching_row = Vec::with_capacity(n);
+            let mut dominator_row = Vec::with_capacity(n);
+            for (parent, coefficients) in row.iter().enumerate() {
+                let gain = self.impacts[parent].excitation_strength;
+                if coefficients.len() != law.beta.len()
+                    || !(gain.is_finite() && (0.0..1.0).contains(&gain))
+                {
+                    return Err("invalid conditional memory mark mean".into());
+                }
+                let mut coefficient_sum = 0.0;
+                let mut upper_marked_sum = 0.0;
+                for &coefficient in coefficients {
+                    if !(coefficient.is_finite() && coefficient >= 0.0) {
+                        return Err("invalid conditional memory excitation".into());
+                    }
+                    coefficient_sum += coefficient;
+                    upper_marked_sum = super::numeric::nonnegative_add_upper(
+                        upper_marked_sum,
+                        super::numeric::nonnegative_product_upper(coefficient, gain)?,
+                    )?;
+                }
+                branching_row.push(coefficient_sum * gain);
+                dominator_row.push(upper_marked_sum);
+            }
+            marked_branching.push(branching_row);
+            marked_dominator.push(dominator_row);
+        }
+        // Certify the actual independent-mark branching matrix B̄_ij =
+        // Σ_k A_ijk E[g_j]. Parameters also carry the stronger unmarked
+        // dominator because 0 ≤ g < 1, but this check binds the representative
+        // solve to the marks used by its local affine closure.
+        super::numeric::stability_certificate(&marked_dominator, 0.0, 10_000)?;
+        let mut system = marked_branching
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, &value)| f64::from(i == j) - value)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let original = system.clone();
+        for k in 0..n {
+            let pivot = system[k][k];
+            if !(pivot > 0.0 && pivot.is_finite()) { return Err("invalid marked branching pivot".into()) }
+            let (upper, lower) = system.split_at_mut(k + 1);
+            for (i, row) in lower.iter_mut().enumerate() {
+                let factor = row[k] / pivot;
+                for j in k + 1..n { row[j] -= factor * upper[k][j]; }
+                rates[k + 1 + i] -= factor * rates[k];
+            }
+        }
+        for k in (0..n).rev() {
+            let rest: f64 = system[k][k + 1..].iter().zip(&rates[k + 1..]).map(|(a, x)| a*x).sum();
+            rates[k] = (rates[k] - rest) / system[k][k];
+            if !(rates[k].is_finite() && rates[k] >= 0.0) { return Err("invalid representative event rate".into()) }
+        }
+        for (row, &rhs) in original.iter().zip(&baseline) {
+            let (value, scale) = row.iter().zip(&rates).fold((0.0, rhs.abs()), |(value, scale), (&a, &x)| {
+                let term = a * x;
+                (value + term, scale + term.abs())
+            });
+            if !scale.is_finite() || (value - rhs).abs() > 8.0 * n as f64 * f64::EPSILON * scale {
+                return Err("representative memory solve failed its residual check".into());
+            }
+        }
+        Ok(rates.iter().zip(&self.impacts).map(|(rate, impact)|
+            vec![rate * impact.excitation_strength; law.beta.len()]).collect())
+    }
+
     /// Whether the numerical value of Ψ(L; h) at memory `memory_h` is
     /// accurate enough to use. Its numerical error estimate (the difference
     /// of two base steps, `ResponseOperator::horizon_error`) is judged
@@ -517,6 +629,11 @@ impl PriceResponse {
     /// `market_parameters_sha256` names (the caller holds that identity).
     /// Built at most once per value; a failed build is kept as well.
     pub fn operator(&self, law: &Parameters) -> Result<Arc<ResponseOperator>> {
+        if self.operator.0.get().is_none()
+            && super::controller::fingerprint(law)? != self.market_parameters_sha256
+        {
+            return Err("conditional price response belongs to another Hawkes parameter version".into());
+        }
         self.operator.0.get_or_init(|| {
             ResponseOperator::build(law, &self.impacts, self.maximum_seconds).map(Arc::new)
         }).clone()
@@ -791,10 +908,10 @@ impl ResponseOperator {
     }
 
     /// rowᵀe^{D·seconds} into `out`: with `row` = cᵀΦ(L), the response
-    /// cᵀΦ(L)e^{Dv} that the memory h_t is expected to carry v seconds
-    /// later, E[Ψ(L; h_(t+v)) | h_t] = Ψ(v + L; h_t) − Ψ(v; h_t), under the
-    /// same closed affine law as Ψ (the baseline term omitted alike). The
-    /// potential a position is expected to hold at a later cut (design K4).
+    /// cᵀΦ(L)e^{Dv} that transports a difference between two initial
+    /// memories under the same closed affine law. For absolute memory the
+    /// immigration term must also be included, for example by centering at
+    /// the stationary memory.
     /// Unknown beyond the cached horizon.
     pub fn propagated_row(&self, row: &[f64], seconds: f64, out: &mut [f64]) -> Result<()> {
         let n = self.dimension;

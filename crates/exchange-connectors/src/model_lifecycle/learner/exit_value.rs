@@ -31,9 +31,10 @@ pub(super) fn rows(
     // so the inventory that arrives at the operating end has been credited
     // α(s_T) = mid_T − M_T + Ψ(L; h_T) above its Official Mark value. The
     // exit below sweeps this cut's displayed book and marks at this cut's
-    // Official Mark, so the basis mid − M is this cut's too; the memory part
-    // is its expectation at the operating end under the response's own
-    // closed affine law, cᵀΦ(L)e^{D(T−t)}h_t. Without a published response
+    // Official Mark, so the basis mid − M is this cut's too. This is the
+    // boundary of the inventory reference at its representative memory.
+    // A conditional arrival adjustment belongs to the arriving branch.
+    // Without a published response
     // there is no prediction coordinate: no row has a point value in it
     // (Unknown at the rows), nothing was credited and nothing is removed.
     // The enclosure for the interval disposal, and the point in binary64
@@ -52,16 +53,10 @@ pub(super) fn rows(
             let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?).div_positive(scale)?;
             let doubled_mid = touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?;
             let parameters = &model.market.parameters;
-            let operator = response.operator(parameters)?;
             let market = state.market.as_ref().filter(|market| market.degraded.is_none())
-                .ok_or("Unknown: exit potential needs the market memory")?;
-            let mut memory = market.memory.clone();
-            memory.advance(parameters,
-                mm_core::control::model::model_time(model.market.time_origin_ns, state.clock_ns)?)?;
-            let seconds = funding.operating_end_ns.saturating_sub(state.clock_ns) as f64 / 1e9;
-            let mut row = vec![0.0; operator.dimension()];
-            operator.propagated_row(operator.horizon_row(), seconds, &mut row)?;
-            let memory_ticks = operator.decayed(&row, &memory.h, &parameters.beta, 0.0)?;
+                .ok_or("Unknown: reference exit potential needs market features")?;
+            let representative = response.representative_memory(parameters, &market.features)?;
+            let memory_ticks = response.potential_ticks(parameters, &representative)?;
             let per_tick_point = contract.notional(units.tick, units.lot)? as f64 / 10_f64.powi(i32::from(contract.money_decimals));
             let point = mm_core::control::inventory::rounding_point(touch.mark_ticks)
                 .map(|mark| (doubled_mid as f64 * 0.5 - mark + memory_ticks) * per_tick_point);
@@ -89,7 +84,7 @@ pub(super) fn rows(
         free_seconds: seconds(disposal_end),
         crossing: excluded.filter(|_| funding.first_excluded_earliest_ns <= cutoff).map(|settlement| Crossing {
             gap_seconds: seconds(funding.first_excluded_earliest_ns),
-            cash_per_long_lot: settlement.cash_per_long_lot,
+            cash: settlement.cash.clone(),
             after_seconds: seconds(settlement.following_ns.map_or(cutoff, |following| cutoff.min(following.saturating_sub(1)))),
         }),
     };
@@ -184,7 +179,7 @@ pub(super) fn rows(
             // the arrival basis. Hashing them, not the rows, keeps the same
             // identity at a fraction of the cost.
             conditional_exit_law_sha256: fingerprint(&(
-                "local-retained-inventory-exit-v5", disposal.identity(), &horizon, bounded,
+                "local-retained-inventory-exit-v6", disposal.identity(), &horizon, bounded,
                 through, end, cutoff, disposal_end,
                 rows.first().map(|row| row.inventory_lots), rows.last().map(|row| row.inventory_lots),
                 opening_mark, basis_per_lot,
@@ -249,9 +244,8 @@ impl DrawOperator<'_> {
 /// The next regular settlement the continuation does not value, as a
 /// remainder of the exit meets it (#407 K4/K6).
 pub(super) struct ExcludedSettlement {
-    /// Point Funding cash per lot held long at the settlement, money
-    /// (`reward::funding_cash_point`).
-    pub cash_per_long_lot: f64,
+    /// Signed cash conditional on the inventory still held at settlement.
+    pub cash: mm_core::facts::SettlementCash,
     /// The regular settlement after it, earliest possible time, when known.
     pub following_ns: Option<u64>,
 }
@@ -268,7 +262,7 @@ struct DisposalHorizon {
 struct Crossing {
     /// From the operating end to the earliest time of that settlement.
     gap_seconds: f64,
-    cash_per_long_lot: f64,
+    cash: mm_core::facts::SettlementCash,
     /// From the operating end to the cutoff or the settlement after it.
     after_seconds: f64,
 }
@@ -964,8 +958,8 @@ impl DisposalLaw {
                     (Some(tau), Some(v), Some(worst)) if tau > 0.0 => {
                         let (window, funding) = match &horizon.crossing {
                             Some(crossing) if horizon.free_seconds < crossing.after_seconds
-                                && crossing.gap_seconds <= tau => (crossing.after_seconds, crossing.cash_per_long_lot),
-                            _ => (horizon.free_seconds, 0.0),
+                                && crossing.gap_seconds <= crossing.after_seconds => (crossing.after_seconds, Some(crossing)),
+                            _ => (horizon.free_seconds, None),
                         };
                         let u = tick_money;
                         // Cash less fee of filling f lots at weighted distance cost c.
@@ -1010,8 +1004,18 @@ impl DisposalLaw {
                             }
                             values[m] = value;
                         }
-                        for (m, value) in values.iter_mut().enumerate() {
-                            value[0] += sign * m as f64 * funding;
+                        if let Some(crossing) = funding {
+                            // At a coincident timestamp settle on the inventory before the draw.
+                            let earlier = ((crossing.gap_seconds / tau).ceil() - 1.0).max(0.0) as u64;
+                            let (remaining, _) = DrawOperator::new(&mass[..tracked])
+                                .power_and_sum(earlier.min(draws), work)?;
+                            work.charge(tracked.saturating_mul(tracked))?;
+                            for (m, value) in values.iter_mut().enumerate() {
+                                for j in 1..=m {
+                                    let lots = if index == 0 { j as i64 } else { -(j as i64) };
+                                    value[0] += remaining[m - j] * crossing.cash.at(lots);
+                                }
+                            }
                         }
                         Some(values)
                     }
