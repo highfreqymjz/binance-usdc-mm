@@ -97,6 +97,60 @@ pub(crate) struct CalendarInputs<'a> {
     /// (`CalendarStart::below`); below its own boundary, within the range
     /// of the values computed (`History::read`).
     pub start: Option<CalendarStart>,
+    /// Stop where the values have left the transient of the start
+    /// (`BandRequest`) and return the band they stay in (`Band`) instead of
+    /// the published nodes.
+    pub band: Option<BandRequest<'a>>,
+}
+
+/// The request of the band of d = V − g t − b past the start's transient
+/// (`Band`, #407 P0 A: the extremal principle). `groups[i]`: the set of
+/// states state i's band is taken over, closed under the policy's
+/// transitions (a closed class and the states absorbed into it alone); None
+/// for a state that can reach several, whose band is over every state.
+/// `width`: the band's width at or below which the recursion stops.
+pub(crate) struct BandRequest<'a> {
+    pub groups: &'a [Option<usize>],
+    pub width: f64,
+}
+
+/// The band of d = V − g t − b at the calendar time `time` (#407 P0 A).
+///
+/// Past the reads of the start (every cycle read whole, its read window
+/// above the start) the true d obeys d_i(t) = Σ_k ∫ d_k(t − s) K_ik(ds)
+/// with K a probability over the successors of i and the ages of its read
+/// window (g and b solve the policy's long-run equation, so the affine part
+/// cancels), but for the cycles' tail past the window. So d at every later
+/// time stays between the least and the largest value it takes on one read
+/// window, over a set of states closed under the transitions: the extremal
+/// principle. The true d on the window ending at `time` lies within the
+/// computed d̂ ∓ its error bound e there, so at every later time
+///   min(d̂ − e) ≤ d ≤ max(d̂ + e)  (over the window and the state's set),
+/// less and plus the tail: per second left past `time` at most `tail` (one
+/// cycle's tail residual times the cycles chained in a second, `error_bounds`'
+/// z over the step). `middle` and `half` are that band's per state.
+///
+/// Valid for the whole-cycle reads only: the computed errors e are those of
+/// the Jensen hull reads (`WindowRead`, `ErrorRead`), which read no node.
+/// The band is of the reference's own cycles: `defect` is the largest
+/// distance, over the quoting states, of one whole-cycle evaluation of the
+/// line g t + b from the line itself, and `defect_residual` that
+/// evaluation's largest local residual: how far the cycles as the calendar
+/// reads them are from the ones g and b solve (zero when they are the same).
+pub(crate) struct Band {
+    pub time: f64,
+    pub middle: Vec<f64>,
+    pub half: Vec<f64>,
+    pub tail: f64,
+    /// Whether the widest band is within the width requested.
+    pub resolved: bool,
+    /// The widest band, and the amplitude of d̂ alone in it.
+    pub width: f64,
+    pub amplitude: f64,
+    pub defect: f64,
+    pub defect_residual: f64,
+    /// The whole-cycle times computed up to the stop.
+    pub steps: usize,
 }
 
 /// The window of a whole cycle's reads and the cycles' length tail past
@@ -182,6 +236,10 @@ pub(crate) struct CalendarOutput {
     pub evaluations: usize,
     /// The seconds the whole-cycle times took, for the solve's log.
     pub whole_seconds: f64,
+    /// With a band requested (`CalendarInputs::band`): the narrowest band
+    /// found up to the stop, None when no time's read window lay above the
+    /// start with every cycle read whole. The nodes are then not published.
+    pub band: Option<Band>,
 }
 
 /// The change of a cycle's reads over one cell of its truncation nodes,
@@ -345,6 +403,33 @@ impl History {
             self.deviation_extremes.pop(self.first);
             self.first += 1;
         }
+    }
+
+    /// Per set of `groups` (the last entry: every state), the least d̂ − e
+    /// and the largest d̂ + e over the kept times from the last at or below
+    /// `from` (d̂ = V̂ − g t − b on its chords, e each step's bound), the
+    /// least and largest d̂ alone, and the least e of a quoting state (a
+    /// state that waits has none of its own). None when no kept time is at
+    /// or below `from`.
+    fn band(&self, inputs: &CalendarInputs<'_>, groups: &[Option<usize>], sets: usize, from: f64) -> Option<Vec<[f64; 5]>> {
+        let first = self.times.partition_point(|&kept| kept <= from).checked_sub(1)?;
+        let mut bands = vec![[f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY]; sets + 1];
+        let deviation = |index: usize, at: usize| self.values[index][at] - inputs.gain[at] * self.times[index] - inputs.bias[at];
+        for index in first..self.times.len() {
+            for at in 0..groups.len() {
+                let here = deviation(index, at);
+                // The stretch below this time is on the chord from the time
+                // before it, within this time's step bound.
+                let (low, high) = if index > first { let before = deviation(index - 1, at); (here.min(before), here.max(before)) } else { (here, here) };
+                let error = self.intervals[index][at].max(self.errors[index][at]);
+                for set in groups[at].into_iter().chain([sets]) {
+                    let band = &mut bands[set];
+                    let least = if matches!(inputs.actions[at], CalendarAction::Quote(..)) { band[4].min(error) } else { band[4] };
+                    *band = [band[0].min(low - error), band[1].max(high + error), band[2].min(low), band[3].max(high), least];
+                }
+            }
+        }
+        Some(bands)
     }
 
     /// Per state, the range of the deviations of the states `reaches[at]`
@@ -1271,6 +1356,11 @@ pub(crate) fn calendar_values(
     {
         return Err("invalid calendar start".into());
     }
+    if inputs.band.as_ref().is_some_and(|band| band.groups.len() != count || band.groups.iter().flatten().any(|&set| set >= count)
+        || !(band.width.is_finite() && band.width > 0.0))
+    {
+        return Err("invalid calendar band request".into());
+    }
     let quotes = inputs.actions.iter().any(|action| matches!(action, CalendarAction::Quote(..)));
     // From the operating end the cycles still running there are closed at
     // it: within their nodes of it they are read cut at the nodes
@@ -1386,7 +1476,7 @@ pub(crate) fn calendar_values(
     };
     let mut output = CalendarOutput {
         nodes: Vec::new(), scores: Vec::new(), errors: Vec::new(), settlements: Vec::new(), value_errors: Vec::new(),
-        at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, whole_seconds: 0.0,
+        at_now: Vec::new(), slope: Vec::new(), times: 0, advantages: vec![None; count], sources: [0.0; SOURCES], evaluations: 0, whole_seconds: 0.0, band: None,
     };
     let settled_at = |time: f64| inputs.funding.iter().filter(|&&(at, _)| at == time).map(|&(_, cash)| cash).sum::<f64>();
     // t = 0: the terminal disposal, with a settlement at the operating end.
@@ -1478,6 +1568,10 @@ pub(crate) fn calendar_values(
     // the longest step that did not amplify the errors more per second.
     let mut grown: Option<(f64, f64)> = None;
     let mut ceiling = f64::INFINITY;
+    // The band requested (`Band`): the narrowest so far; the last whole
+    // step's chained cycles (`error_bounds`' z) and largest tail residual.
+    let mut best: Option<Band> = None;
+    let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
     while previous_time < now {
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
@@ -1772,6 +1866,8 @@ pub(crate) fn calendar_values(
                     }
                 }
                 output.evaluations += quoting.len();
+                chained = amplified.unwrap_or(1.0);
+                tail_residual = quoting.iter().filter_map(|&at| evaluated[at].as_ref()).map(|result| result.sources[TAIL]).fold(0.0_f64, f64::max);
                 bound = solved;
                 for read in reads.iter().flatten() {
                     slope_bound = slope_bound.max(read.slopes.0.abs()).max(read.slopes.1.abs());
@@ -1805,6 +1901,40 @@ pub(crate) fn calendar_values(
         work.charge(count)?;
         reserve_solver_items::<f64>(work, (history.times.len() + 1).saturating_mul(3 * count).saturating_add(inside.len().saturating_mul(count)))?;
         history.push(inputs, time, &values, &errors, &intervals, time - reach_back);
+        if let Some(request) = &inputs.band && last_whole && time - (window.seconds + post_last) >= origin {
+            // The band of d over the read window that ends here (`Band`):
+            // the recursion stops where the widest is within the width
+            // requested, or where no later one can be narrower than the
+            // narrowest so far (twice the least error bound of a quoting
+            // state on the window, which the later windows' are not below).
+            work.charge(history.times.len().saturating_mul(count))?;
+            if let Some(bands) = history.band(inputs, request.groups, count, time - (window.seconds + post_last)) {
+                let of = |at: usize| bands[request.groups[at].unwrap_or(count)];
+                // Judged on the states with a set of their own (a state
+                // that can reach several classes has every state's band).
+                let own = request.groups.iter().any(Option::is_some);
+                let (mut width, mut amplitude, mut floor) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for at in (0..count).filter(|&at| !own || request.groups[at].is_some()) {
+                    let band = of(at);
+                    width = width.max(band[1] - band[0]);
+                    amplitude = amplitude.max(band[3] - band[2]);
+                    if band[4].is_finite() {
+                        floor = floor.max(2.0 * band[4]);
+                    }
+                }
+                if best.as_ref().is_none_or(|best| width < best.width) {
+                    best = Some(Band {
+                        time, middle: (0..count).map(|at| 0.5 * (of(at)[0] + of(at)[1])).collect(),
+                        half: (0..count).map(|at| 0.5 * (of(at)[1] - of(at)[0])).collect(),
+                        tail: tail_residual * chained / taken, resolved: width <= request.width, width, amplitude,
+                        defect: 0.0, defect_residual: 0.0, steps: whole_steps,
+                    });
+                }
+                if width <= request.width || best.as_ref().is_some_and(|best| floor >= best.width) {
+                    break;
+                }
+            }
+        }
         if time >= low {
             // Published: the read window's start, the clock, every
             // settlement, the cut cycles' times, and otherwise the times
@@ -1826,6 +1956,23 @@ pub(crate) fn calendar_values(
         previous_time = time;
     }
     output.whole_seconds = step_time.as_secs_f64();
+    if inputs.band.is_some() {
+        if let Some(band) = best.as_mut() {
+            // One whole-cycle evaluation of the line g t + b itself
+            // (`Band::defect`): every window flat at the state's bias.
+            let span = window.seconds + post_last;
+            let reads: Vec<Option<WindowRead>> = (0..count).map(|to| needed[to]
+                .then(|| WindowRead::of(&[(0.0, inputs.bias[to]), (span, inputs.bias[to])], inputs.gain[to], 0.0, span))).collect();
+            for &at in &quoting {
+                let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
+                let line = evaluate_cycle(inputs, cycle, at, band.time, &reads, &[], 0.0, gain_bound, Against::Nothing, work)?;
+                band.defect = band.defect.max((line.value - inputs.gain[at] * band.time - inputs.bias[at]).abs());
+                band.defect_residual = band.defect_residual.max(line.sources.iter().sum());
+            }
+        }
+        output.band = best;
+        return Ok(output);
+    }
     if output.at_now.len() != count || output.nodes.len() < 2 {
         return Err("calendar values lack the current time".into());
     }
@@ -2074,7 +2221,7 @@ mod tests {
         let inputs = CalendarInputs {
             lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
             request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0], step_seconds: 0.25, window: NO_WINDOW,
-            resolution: 1e-4, start: None,
+            resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 30;
         let stopped = calendar_values(&inputs, 1.0, 0.5, 0.5, Some(std::time::Instant::now()), &mut work);
@@ -2107,7 +2254,7 @@ mod tests {
         let inputs = CalendarInputs {
             lots: vec![1], actions: vec![CalendarAction::Quote(&cycle, &allocation)], holding: &[0.0], terminal: &[0.0],
             funding: vec![(0.25, 1.0)], request_weight: 0.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0],
-            step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None,
+            step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
         let values = calendar_values(&inputs, 1.0, 0.25, 0.0, None, &mut work).unwrap();
@@ -2125,7 +2272,7 @@ mod tests {
         let inputs = |cycle| CalendarInputs {
             lots: vec![0], actions: vec![CalendarAction::Quote(cycle, &allocation)], holding: &[0.0], terminal: &[0.0],
             funding: Vec::new(), request_weight: 3.0, capital_weight: 0.0, gain: &[1.0], bias: &[0.0],
-            step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None,
+            step_seconds: 0.5, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 1 << 20;
         let baseline = calendar_values(&inputs(&cycle), 1.0, 0.5, 0.0, None, &mut work).unwrap();
@@ -2179,7 +2326,7 @@ mod tests {
         CalendarInputs {
             lots: vec![0, 1], actions: vec![CalendarAction::Quote(cycle, allocation), CalendarAction::Wait], holding: &[1.0, 30.0],
             terminal: &[0.0, 0.0], funding: Vec::new(), request_weight: 0.0, capital_weight: 0.0,
-            gain: &[30.0, 30.0], bias: &[0.0, 0.0], step_seconds: 0.25, window: NO_WINDOW, resolution: 1e-4, start: None,
+            gain: &[30.0, 30.0], bias: &[0.0, 0.0], step_seconds: 0.25, window: NO_WINDOW, resolution: 1e-4, start: None, band: None,
         }
     }
 
@@ -2240,7 +2387,7 @@ mod tests {
             start: Some(CalendarStart {
                 time: 10.0, values: vec![32.0, 54.0], errors: vec![0.0, 0.5], line: vec![0.0, 0.0],
                 below: vec![(0.0, 0.5), (10.0, 0.5)], exact: vec![true, false], lacking: vec![false, false], hull: 0.5,
-            }),
+            }), band: None,
         };
         let mut work: usize = 1 << 20;
         let output = calendar_values(&inputs, 20.0, 14.0, 12.0, None, &mut work).unwrap();
@@ -2258,7 +2405,7 @@ mod tests {
         let inputs = CalendarInputs {
             lots: vec![0], actions: vec![CalendarAction::Wait], holding: &[0.0], terminal: &[0.0], funding: Vec::new(),
             request_weight: 0.0, capital_weight: 0.0, gain: &[0.0], bias: &[0.0], step_seconds: 0.5, window: NO_WINDOW,
-            resolution: 1e-4, start: None,
+            resolution: 1e-4, start: None, band: None,
         };
         let mut work: usize = 10;
         let result = calendar_values(&inputs, 1e12, 1e12, 0.0, None, &mut work);
@@ -2319,7 +2466,7 @@ mod tests {
                 start: Some(CalendarStart {
                     time: 10.0, values: vec![200.0 + constant, 100.0, 300.0], errors: vec![0.0; 3], line: vec![constant, 0.0, 0.0],
                     below: vec![(0.0, 0.0), (10.0, 0.0)], exact: vec![false, true, true], lacking: vec![false; 3], hull: 0.0,
-                }),
+                }), band: None,
             };
             let output = calendar_values(&inputs, 20.0, 16.0, 12.0, None, &mut work).unwrap();
             assert!((output.at_now[0] - (320.0 + constant)).abs() <= 1e-9, "{} against {}", output.at_now[0], 320.0 + constant);
