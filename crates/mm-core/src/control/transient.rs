@@ -26,11 +26,17 @@
 //!   P ≤ ‖P_TT^k 1‖∞ + k · sup_z running_z(u/k),
 //!
 //! P_TT the chain restricted to its transient states (sub-stochastic), for
-//! every k ≥ 1; the bound takes the least over k = 2^j. A closed class of
-//! quotes (a recurrent class whose constant is not computed) contracts the
-//! differences inside it instead: |d(q) − d(q′)| ≤ δ(P^k) S with Dobrushin's
-//! coefficient δ(P^k) = max over pairs of the total variation between rows
-//! of P^k on the class, and the same union bound on the steps' times.
+//! every k ≥ 1; the bound takes the least over k = 2^j.
+//!
+//! A closed class of quotes (a recurrent class whose constant is not
+//! computed) has no such bound: two paths that hold the same state after k
+//! steps have in general spent different times, and from there are two
+//! shifted copies that meet the boundary in different cycles, so the
+//! embedded chain's Dobrushin coefficient does not bound their difference
+//! (`docs/handoff/k6_time_method/counter674.py`: two states with δ(P) = 0
+//! lasting 1 s and 2 s differ by ¼ after 3 s). Its transient is only within
+//! the span S: contraction one at every k (R3 §10: no extrapolation
+//! without a proven contraction).
 //!
 //! The window W of a boundary is the least elapsed time whose bound is
 //! within the ranking precision: the values are published far from every
@@ -56,7 +62,7 @@ pub struct TransientBound {
     pub steps: u64,
     pub v_stop: f64,
     pub running: f64,
-    /// ‖P_TT^k 1‖∞, or for a closed class of quotes Dobrushin's δ(P^k).
+    /// ‖P_TT^k 1‖∞; one with a closed class of quotes.
     pub unabsorbed: f64,
     /// S: the bound on |V − A| at the boundary.
     pub span: f64,
@@ -69,8 +75,8 @@ pub struct TransientBound {
 }
 
 /// The embedded chain's contraction per number of steps k = 2^j,
-/// j = 0..: ‖P_TT^k 1‖∞ over the transient states, and δ(P^k) over every
-/// closed class of quotes, the larger of the two.
+/// j = 0..: ‖P_TT^k 1‖∞ over the transient states; one where the policy
+/// has a closed class of quotes.
 pub(crate) struct Contraction {
     /// (k, contraction), k increasing.
     pub powers: Vec<(u64, f64)>,
@@ -99,8 +105,7 @@ impl Contraction {
         for &state in &transient {
             mass[state] = 1.0;
         }
-        // The closed classes of quotes, each as a dense row-stochastic
-        // matrix on its members, squared in turn: P^(2^j).
+        // A closed class of quotes does not contract (module head).
         let classes = solution.anchors.len();
         let mut members: Vec<Vec<usize>> = vec![Vec::new(); classes];
         for state in 0..n {
@@ -108,30 +113,9 @@ impl Contraction {
                 members[class].push(state);
             }
         }
-        let mut dense: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
-        for list in members.into_iter().filter(|list| list.len() > 1 && list.iter().any(|&state| quoting[state])) {
-            let m = list.len();
-            reserve_solver_items::<f64>(work, m.saturating_mul(m).saturating_mul(2))?;
-            let mut matrix = vec![0.0; m * m];
-            for (row, &state) in list.iter().enumerate() {
-                for &(target, probability) in &laws[state].successors {
-                    let column = list.binary_search(&target).map_err(|_| "transient bound: a closed class leaks")?;
-                    matrix[row * m + column] += probability;
-                }
-            }
-            dense.push((list, matrix));
+        if members.iter().any(|list| list.len() > 1 && list.iter().any(|&state| quoting[state])) {
+            return Ok(Self { powers: vec![(1, 1.0)], read: Default::default() });
         }
-        let dobrushin = |matrix: &[f64], m: usize, work: &mut dyn SolverWork| -> Result<f64> {
-            work.charge(m.saturating_mul(m).saturating_mul(m))?;
-            let mut largest = 0.0_f64;
-            for a in 0..m {
-                for b in a + 1..m {
-                    let variation: f64 = (0..m).map(|column| (matrix[a * m + column] - matrix[b * m + column]).abs()).sum::<f64>() / 2.0;
-                    largest = largest.max(variation);
-                }
-            }
-            Ok(largest.min(1.0))
-        };
         let mut powers = Vec::new();
         let mut steps_done: u64 = 0;
         let mut k: u64 = 1;
@@ -148,31 +132,10 @@ impl Contraction {
                 mass = next;
                 steps_done += 1;
             }
-            let mut contraction = transient.iter().map(|&state| mass[state]).fold(0.0_f64, f64::max);
-            for (list, matrix) in &dense {
-                contraction = contraction.max(dobrushin(matrix, list.len(), work)?);
-            }
+            let contraction = transient.iter().map(|&state| mass[state]).fold(0.0_f64, f64::max);
             powers.push((k, contraction.min(1.0)));
             if contraction <= floor {
                 break;
-            }
-            // Square every class's matrix for the next power of two.
-            for (list, matrix) in &mut dense {
-                let m = list.len();
-                work.charge(m.saturating_mul(m).saturating_mul(m))?;
-                let mut squared = vec![0.0; m * m];
-                for row in 0..m {
-                    for middle in 0..m {
-                        let left = matrix[row * m + middle];
-                        if left == 0.0 {
-                            continue;
-                        }
-                        for column in 0..m {
-                            squared[row * m + column] += left * matrix[middle * m + column];
-                        }
-                    }
-                }
-                *matrix = squared;
             }
             k = k.saturating_mul(2);
         }
@@ -193,8 +156,24 @@ impl Contraction {
         if !(elapsed > 0.0) || self.powers.is_empty() {
             return Ok(best);
         }
+        // The times the tail is read at: u/k for each computed k, and below
+        // the shortest of them its halves while the tail there is still
+        // below one (the steps' lengths below u/k for the largest k: without
+        // them every copy of Ȳ is at least that long and the largest k's sum
+        // always reaches u).
         let mut times: Vec<f64> = self.powers.iter().rev().map(|&(k, _)| elapsed / k as f64).collect();
         times.dedup();
+        for _ in 0..f64::MANTISSA_DIGITS {
+            let finer = 0.5 * times[0];
+            if !(finer > 0.0 && finer < times[0]) {
+                break;
+            }
+            let below_one = self.tails(&[finer], running, work)?[0] < 1.0;
+            times.insert(0, finer);
+            if !below_one {
+                break;
+            }
+        }
         let tails = self.tails(&times, running, work)?;
         // The steps' lengths, each dominated given the past by the tail
         // `running` from any state, are dominated in sum by k independent
