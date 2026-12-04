@@ -4719,16 +4719,16 @@ fn score_live_candidates(
     if resting.iter().any(|order| order.queue_ahead.is_none() && order.queue_entering) {
         return Err("Unknown: a resting order is still entering its queue".into());
     }
-    // An order whose queue lies past the held table while the solve to it
-    // is still owed (requested above, not yet begun) is in the same place:
-    // its law arrives with that solve, and the decision waits for it. Once
-    // a solve to that depth has ended short of it, the order has no law.
-    let past_held = |order: &OrderBelief| order.queue_ahead.as_ref().is_some_and(|belief|
-        !published.sides[usize::from(order.side > 0)].covers(belief.deepest().saturating_add(order.remaining_lots)));
-    if law.cover_requested() && resting.iter().any(|order| !in_flight(order) && past_held(order)) {
-        return Err("Unknown: a resting order's queue lies past the held queue continuation (requested, not solved on the decision worker)".into());
-    }
-    let lawless = resting.iter().filter(|order| !in_flight(order)).find_map(|order| match &order.queue_ahead {
+    // A free order whose queue lies past the held table while the solve to
+    // its own side and depth is still owed (requested above, not yet
+    // begun: `QueueServiceLaw::cover_owed`) is in the same place: its law
+    // arrives with that solve. What another order or a candidate row asked
+    // for has no part in it. Once a solve to its depth has ended short of
+    // it, the order has no law and is cancelled below; that cancel needs no
+    // valuation and is not held back by another order's wait.
+    let owed = |order: &OrderBelief| order.queue_ahead.as_ref().is_some_and(|belief|
+        law.cover_owed(usize::from(order.side > 0), belief.deepest().saturating_add(order.remaining_lots)));
+    let lawless = resting.iter().filter(|order| !in_flight(order) && !owed(order)).find_map(|order| match &order.queue_ahead {
         None => Some((*order, "resting order lost its queue law")),
         Some(belief) if !published.sides[usize::from(order.side > 0)].covers(belief.deepest().saturating_add(order.remaining_lots)) =>
             Some((*order, "resting order's queue lies beyond the queue continuation")),
@@ -4760,6 +4760,13 @@ fn score_live_candidates(
         });
         decision.desired_state = Some(desired);
         return Ok(());
+    }
+    // The decision waits for the owed solve (Unknown, no command): the
+    // baseline Keep reads the remainder of this order, whose positions have
+    // no value yet, so no candidate of either side has a baseline to be
+    // compared with.
+    if resting.iter().any(|order| !in_flight(order) && owed(order)) {
+        return Err("Unknown: a resting order's queue lies past the held queue continuation (requested, not solved on the decision worker)".into());
     }
     let unallocated = inputs.unallocated.clone().map_err(|reason| -> String { reason })?;
     let inventories = lots.checked_add(unallocated[0]).ok_or("inventory support overflow")?
