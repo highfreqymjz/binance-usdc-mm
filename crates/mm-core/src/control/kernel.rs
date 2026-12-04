@@ -5598,10 +5598,13 @@ fn cycle_branch(
                     + receded * (at(i, &ended_seconds) - at(i + 1, &ended_seconds));
                 row.holding[j + i] += receded * (flight.occupied[i] - flight.occupied[i + 1]);
             }
-            // Every remaining lot filled before the answer: the order ends
-            // at its last lot's fill.
+            // Every remaining lot filled before the answer: the Cancel is
+            // still an open obligation (final design §9: a cycle ends with
+            // every pending obligation confirmed), so the cycle ends at its
+            // answer, and holds the whole order filled until then.
             row.ended[count] += receded * ended[remaining];
-            row.ended_seconds[count] += receded_seconds * ended[remaining] + receded * flight.filled_seconds[remaining];
+            row.ended_seconds[count] += receded_seconds * ended[remaining] + receded * ended_seconds[remaining];
+            row.holding[count] += receded * flight.occupied[remaining];
             for i in 1..=remaining {
                 row.profit += receded * ended[i] * edge
                     + money_per_tick * (receded_mark * ended[i] + receded * ended_mark[i]);
@@ -5983,12 +5986,15 @@ pub(crate) struct CycleTruncation {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TruncationError {
     pub mass: f64,
-    /// `mass` without the tables' reads (2): the booking (1), the flights
-    /// (3), the terminal flight (4), the Post's delay and rejections (5)
-    /// and the joint law (8) alone, capped at one as `mass` is. A reader
-    /// that prices the tables' reads by entry (`CycleTruncation::
-    /// ended_error`, `running_error`) takes this one beside them, so the
-    /// reads are counted once.
+    /// `mass` without the tables' reads that `CycleTruncation::ended_error`
+    /// holds by entry (of (2): the filled end's read of A at the last lot
+    /// and the changes' reads of E^I and E^R), capped at one as `mass` is:
+    /// the booking (1), the flights (3), the terminal flight (4), the
+    /// Post's delay and rejections (5), the joint law (8), and of (2) the
+    /// resting law's reads (the mass still running over the lots filled:
+    /// A, E^I and E^R at every lot), which no entry of `ended_error`
+    /// carries. A reader that prices the ends' reads by entry takes this
+    /// one beside them, so each read is counted at least once.
     pub mass_without_reads: f64,
     /// How much of `mass` (before its cap at one) rests on the calendar
     /// tables' embedded estimates rather than on their proved parts
@@ -6281,9 +6287,9 @@ mod post_touch_tests {
 /// its answer: K and K^C mixed over the answers after θ (and the unanswered
 /// share at the last window), and ∫_θ^{last answer} alive K. The times of
 /// its ends: `answered_seconds`, Σ over the answers a ≤ θ of their mass
-/// × a × K_a(i) (an order answered with i lots filled ends at a), and
-/// `filled_seconds`, ∫_0^θ alive(τ) τ dK_τ(i) (its lot i filled at τ before
-/// the answer: with i its last lot the order ends there). K is linear
+/// × a × K_a(i) (an order answered with i lots filled ends at a; one
+/// whose every lot filled before the answer ends at the answer too, its
+/// Cancel an open obligation until then). K is linear
 /// between the published windows and held at the last one past it; the
 /// answer law is constant between its steps (`knots`), `alive` its
 /// survival, right-continuous.
@@ -6293,7 +6299,7 @@ struct Flight {
     /// |K^C|⁺ mixed as `answered_mark`, `open_mark`, `later_mark` (zero
     /// where the |·|⁺ tables are not asked for).
     answered_abs: Vec<f64>, open_abs: Vec<f64>, later_abs: Vec<f64>,
-    answered_seconds: Vec<f64>, filled_seconds: Vec<f64>,
+    answered_seconds: Vec<f64>,
     /// K and K^C at θ themselves.
     window: Vec<f64>, window_mark: Vec<f64>,
 }
@@ -6333,7 +6339,7 @@ fn cancel_flight(
         alive: alive(theta)?,
         later: vec![0.0; count + 2], later_mark: vec![0.0; count + 2], remaining: vec![0.0; count + 2],
         answered_abs: vec![0.0; count + 2], open_abs: vec![0.0; count + 2], later_abs: vec![0.0; count + 2],
-        answered_seconds: vec![0.0; count + 2], filled_seconds: vec![0.0; count + 2],
+        answered_seconds: vec![0.0; count + 2],
         window: vec![0.0; count + 2], window_mark: vec![0.0; count + 2],
     };
     let mut previous = 1.0;
@@ -6405,8 +6411,6 @@ fn cancel_flight(
         for i in 0..=count {
             let (low, high) = (window(i, a)?, window(i, b)?);
             flight.occupied[i] += weight * (low + high);
-            // K linear on [a, b]: ∫ τ dK = (K_b − K_a)(a + b)/2.
-            flight.filled_seconds[i] += live * (high - low) * (a + b) / 2.0;
         }
     }
     Ok(flight)
@@ -6747,6 +6751,11 @@ fn truncated_cycle(
                 extra[j][2] += never * (whole[j].rest_seconds - at[j].rest_seconds).max(0.0);
                 extra[j][3] += never * (whole[j].abs_mark - at[j].abs_mark).max(0.0);
             }
+            // An order filled in full inside its terminal flight ends at
+            // the Cancel's answer, not at the fill: the Keep tables hold
+            // no time for that state, at most the last answer step on the
+            // mass whose last lot fills in the flight.
+            terminal_seconds += knots.last().copied().unwrap_or(0.0) * extra[count][0].max(0.0);
             let open = resting(&at[count], count);
             let filled_after = |j: usize| -> f64 {
                 if j == 0 { open } else if j > count { 0.0 } else { open - resting(&at[j], j) + extra[j][0] }
@@ -6801,30 +6810,22 @@ fn truncated_cycle(
                     let k_at = |i: usize, table: &[f64]| if i > remaining { 0.0 } else { table[i] };
                     for i in 0..=remaining {
                         // Exactly i filled in the flight: answered by θ
-                        // (ended), or still in flight at θ (running, unless
-                        // every lot filled).
+                        // (ended), or still in flight at θ (running, also
+                        // with every lot filled: the cycle ends at the
+                        // Cancel's answer, an open obligation until then).
                         let answered = k_at(i, &flown.answered) - k_at(i + 1, &flown.answered);
                         let open = k_at(i, &flown.open) - k_at(i + 1, &flown.open);
                         target.ended[j + i] += receded * answered;
-                        if i == remaining {
-                            target.ended[j + i] += receded * open;
-                        } else {
-                            target.running[j + i] += receded * open;
-                            target.holding[j + i] += receded * (flown.occupied[i] - flown.occupied[i + 1]);
-                        }
+                        target.running[j + i] += receded * open;
+                        target.holding[j + i] += receded * (k_at(i, &flown.occupied) - k_at(i + 1, &flown.occupied));
                     }
-                    // Still in flight at v, not yet filled in full: its
-                    // Cancel was sent at the change and the lots go on
-                    // filling until it is answered. (An order filled in full
-                    // by v has ended: it is in `later` and in `open` alike.)
-                    let full = k_at(remaining, &flown.open);
+                    // Still in flight at v: its Cancel was sent at the
+                    // change and the lots go on filling until it is
+                    // answered.
                     for i in 0..=remaining {
-                        let after = (k_at(i, &flown.later) - full)
-                            - if i < remaining { k_at(i + 1, &flown.later) - full } else { 0.0 };
+                        let after = k_at(i, &flown.later) - k_at(i + 1, &flown.later);
                         target.terminal[j + i] += receded * after;
-                        if i < remaining {
-                            target.terminal_holding[j + i] += receded * (flown.remaining[i] - flown.remaining[i + 1]);
-                        }
+                        target.terminal_holding[j + i] += receded * (k_at(i, &flown.remaining) - k_at(i + 1, &flown.remaining));
                     }
                     for i in 1..=remaining {
                         let gained = flown.later[i] - flown.open[i];
@@ -6993,7 +6994,11 @@ fn truncated_cycle(
         // expected sum of absolute changes from any state), their capital
         // the margin to v, both over that moved probability.
         error.mass = (moved / 2.0).min(1.0);
-        error.mass_without_reads = ((moved - reads_mass) / 2.0).clamp(0.0, 1.0);
+        // Without the reads a reader prices by entry (`ended_error`): the
+        // filled end's and the changes'. The resting law's (how the mass
+        // still running lies over the lots filled, which reads A at every
+        // lot) has no entry there and stays.
+        error.mass_without_reads = ((moved - 2.0 * (live * last_fill + changes)) / 2.0).clamp(0.0, 1.0);
         // The same sums of the tables' errors in (2) and (4), with the
         // estimates and with their proved parts.
         let of_reads = |nodes: &[Vec<CalendarLot>], reads: &[CalendarLot], limits: &[CalendarLot]| -> f64 {
@@ -7865,7 +7870,7 @@ mod cycle_row_tests {
             open: vec![0.0; 5], open_mark: vec![0.0; 5], occupied: vec![0.02, 0.006, 0.005, 0.004, 0.0], alive: 0.0,
             later: vec![0.0; 5], later_mark: vec![0.0; 5], remaining: vec![0.0; 5],
             answered_abs: vec![0.0; 5], open_abs: vec![0.0; 5], later_abs: vec![0.0; 5],
-            answered_seconds: vec![0.02, 0.008, 0.007, 0.006, 0.0], filled_seconds: vec![0.0, 0.004, 0.003, 0.002, 0.0],
+            answered_seconds: vec![0.02, 0.008, 0.007, 0.006, 0.0],
             window: vec![1.0, 0.40, 0.35, 0.30, 0.0], window_mark: vec![0.0, 0.03, 0.06, 0.09, 0.0],
         };
         let margins = [0.0, 1.0, 1.1, 1.25];
