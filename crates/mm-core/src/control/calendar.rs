@@ -629,6 +629,9 @@ struct CycleAt<'a> {
 #[derive(Clone)]
 struct Mixed {
     masses: Vec<f64>,
+    /// The rejected mass (in `masses[0]`): its end is not shifted by the
+    /// Post's answer delay.
+    rejected: f64,
     seconds: Vec<f64>,
     reward: f64,
     flight: super::kernel::FlightSlack,
@@ -670,7 +673,7 @@ impl<'a> CycleAt<'a> {
         seconds[0] += published.rejected_seconds;
         Ok(Self {
             cycle, targets, rewards,
-            law: Mixed { masses, seconds, reward, flight: published.flight, flight_fills: published.flight_fills },
+            law: Mixed { masses, rejected: published.rejected, seconds, reward, flight: published.flight, flight_fills: published.flight_fills },
         })
     }
 }
@@ -934,7 +937,7 @@ fn evaluate_cycle(
             masses[0] += allocation.rejected;
             seconds[0] += allocation.rejected_seconds;
             reward += -inputs.request_weight * allocation.rejected + per_second_own * allocation.rejected_seconds;
-            ranked = Mixed { masses, seconds, reward, flight, flight_fills };
+            ranked = Mixed { masses, rejected: allocation.rejected, seconds, reward, flight, flight_fills };
             &ranked
         }
     };
@@ -970,13 +973,26 @@ fn evaluate_cycle(
     let mut value = reward;
     let mut means = vec![0.0; width];
     let (mut duration, mut fills) = (0.0, 0.0);
-    // The Post's answer delay s_P (`kernel::PostDelay`) shifts every read
-    // s_P further back: each mass's read over mean ages [μ + s_low, μ + s_high]
-    // (`WindowRead::range_over`), less its read at μ already counted, and the
-    // line's g·s_P. Read directly, not as a slope times s_P: a slope over a
-    // short step is not the change over s_P, and extrapolating it made the
-    // values diverge on short steps.
+    // The Post's answer delay s_P (`kernel::PostDelay`) shifts the reads of
+    // the accepted orders' ends s_P further back. The kernel publishes only
+    // the partial expectation E[s_P; accepted] within [s_low, s_high] and
+    // the delay's last step, whatever the dependence of s_P on the cycle's
+    // end and fills: so each successor's mean shift c_k is only known to
+    // lie in [0, min(s_high / p_k, last)] (p_k c_k ≤ E[s_P; accepted] ≤
+    // s_high; a rejected or an unshifted mass has c_k = 0). Each mass's read
+    // over mean ages [μ, μ + that] (`WindowRead::range_over`), less its read
+    // at μ already counted, and the line's g·c_k over it. Read directly, not
+    // as a slope times s_P: a slope over a short step is not the change over
+    // s_P, and extrapolating it made the values diverge on short steps.
     let (early, late) = cycle.post.seconds;
+    // The value is read at the point the long-run reference books (`inventory`
+    // `cycle_law`: E[s_P; accepted] at its midpoint, on the accepted ends in
+    // proportion to their mass, none on the rejected), so that g t + b solves
+    // these cycles; its error is that point's distance from either end of
+    // each successor's range.
+    let accepted = (1.0 - law.rejected).max(0.0);
+    let per_accepted = if accepted > 0.0 { 0.5 * (early + late) / accepted } else { 0.0 };
+    let mut shift_point = 0.0_f64;
     let (mut shift_low, mut shift_high) = (0.0_f64, 0.0_f64);
     // The same reads over the interval widened by the evidence's resolution
     // (`PostDelay::widened`): what they add is statistical.
@@ -996,20 +1012,28 @@ fn evaluate_cycle(
         fills += k as f64 * masses[k];
         let (middle, half) = read.read(mean);
         value += inputs.gain[to] * (time * masses[k] - seconds[k]) + masses[k] * middle;
-        for (early, late, low_total, high_total) in [(early, late, &mut shift_low, &mut shift_high), (wide_early, wide_late, &mut wide_low, &mut wide_high)] {
-            let (low, high) = read.range_over(mean + early, mean + late);
-            let line = [-inputs.gain[to] * early, -inputs.gain[to] * late];
+        let accepted_share = if k == 0 { ((masses[0] - law.rejected) / masses[0]).clamp(0.0, 1.0) } else { 1.0 };
+        let point = per_accepted * accepted_share;
+        for (pass, (late, low_total, high_total)) in [(late, &mut shift_low, &mut shift_high), (wide_late, &mut wide_low, &mut wide_high)].into_iter().enumerate() {
+            let reach = (late / masses[k]).min(cycle.post.last.max(late)).max(point);
+            let (low, high) = read.range_over(mean, mean + reach);
+            let line = [0.0, -inputs.gain[to] * reach];
             let (mut least, mut largest) = (low - middle + line[0].min(line[1]), high - middle + line[0].max(line[1]));
+            let mut at_point = read.read(mean + point).0 - middle - inputs.gain[to] * point;
             if waiting {
                 // The state's own read at the same times, subtracted.
                 let (own_middle, _) = own.read(mean);
-                let (own_low, own_high) = own.range_over(mean + early, mean + late);
-                let own_line = [-inputs.gain[at] * early, -inputs.gain[at] * late];
+                let (own_low, own_high) = own.range_over(mean, mean + reach);
+                let own_line = [0.0, -inputs.gain[at] * reach];
                 least -= own_high - own_middle + own_line[0].max(own_line[1]);
                 largest -= own_low - own_middle + own_line[0].min(own_line[1]);
+                at_point -= own.read(mean + point).0 - own_middle - inputs.gain[at] * point;
             }
-            *low_total += masses[k] * least;
-            *high_total += masses[k] * largest;
+            *low_total += masses[k] * least.min(at_point);
+            *high_total += masses[k] * largest.max(at_point);
+            if pass == 0 {
+                shift_point += masses[k] * at_point;
+            }
         }
         sources[QUADRATURE] += masses[k] * half;
         if waiting && to != at {
@@ -1034,19 +1058,19 @@ fn evaluate_cycle(
     // over the mass the support lets it move (twice the largest rejected
     // share).
     sources[ALLOCATION] = if waiting { 4.0 * cycle.rejection.share.upper * envelope } else { 0.0 };
-    // The Post's answer delay s_P (`kernel::PostDelay`): every read lies
-    // s_P earlier, so the value falls by E[s_P × the slope read], within
-    // the slopes read times E[s_P]'s bounds whatever their dependence; the
-    // state's inventory and the quote's margin are held s_P longer (against
-    // waiting the holding cancels).
+    // The Post's answer delay s_P (`kernel::PostDelay`): the reads above,
+    // each successor within its own shift's range; and the state's
+    // inventory and the quote's margin are held s_P longer for an accepted
+    // order, E[s_P; accepted] within [s_low, s_high] (against waiting the
+    // holding cancels).
     let held_rate = if waiting { -inputs.capital_weight * cycle.rejection.margin } else { per_second_own };
     let (held_low, held_high) = if held_rate >= 0.0 { (held_rate * early, held_rate * late) } else { (held_rate * late, held_rate * early) };
-    value += 0.5 * (held_low + held_high) + 0.5 * (shift_low + shift_high);
-    sources[POST_DELAY] = 0.5 * ((held_high - held_low) + (shift_high - shift_low));
+    value += 0.5 * (held_low + held_high) + shift_point;
+    sources[POST_DELAY] = 0.5 * (held_high - held_low) + (shift_point - shift_low).max(shift_high - shift_point);
     // The statistical widening: the same over [s_low − w, s_high + w], less
     // the numerical interval's own.
     let (wide_held_low, wide_held_high) = if held_rate >= 0.0 { (held_rate * wide_early, held_rate * wide_late) } else { (held_rate * wide_late, held_rate * wide_early) };
-    let mut statistical = (0.5 * ((wide_held_high - wide_held_low) + (wide_high - wide_low)) - sources[POST_DELAY]).max(0.0);
+    let mut statistical = (0.5 * (wide_held_high - wide_held_low) + (shift_point - wide_low).max(wide_high - shift_point) - sources[POST_DELAY]).max(0.0);
     // The cycle's tail past the read window (`CycleWindow`): its mass reads
     // a value outside the window's hull, within `range` (the deviations its
     // fills reach over every time computed, and how far their error bounds
@@ -1054,17 +1078,35 @@ fn evaluate_cycle(
     // read lies further back by the tail's seconds at the steepest slope;
     // what has no end read is anywhere over the horizon.
     let window = &inputs.window;
-    // The mass a read window leaves outside it: the tail at W when it spans
-    // W; a shorter one (its span cut by the operating end or the start)
-    // the tail at its own span (`CycleWindow::tail_at`). W × that covers
-    // the ends' time past the span too (∫_s^W tail ≤ (W − s) tail(s)).
-    let covered = match reads[at].as_ref() {
-        Some(read) if read.span + 1e-9 * window.seconds >= window.seconds => window.mass,
-        Some(read) => window.tail_at(read.span).max(window.mass),
-        None => 1.0,
+    // The mass a read window leaves outside it. The tail is of σ from the
+    // order's entry, a read's age is σ + s_P: a window that spans W past
+    // the Post's last delay leaves the tail at W; a shorter one (its span
+    // cut by the operating end or the start) the tail at its span less
+    // that delay (`CycleWindow::tail_at`). W × that covers the ends' time
+    // past the span too (∫_s^W tail ≤ (W − s) tail(s)).
+    let (covered, short) = match reads[at].as_ref() {
+        Some(read) => {
+            let reached = read.span - cycle.post.last;
+            if reached + 1e-9 * window.seconds >= window.seconds {
+                (window.mass, false)
+            } else {
+                (window.tail_at(reached.max(0.0)).max(window.mass), true)
+            }
+        }
+        None => (1.0, true),
     };
     sources[TAIL] = covered * range + 2.0 * slope_bound * (window.beyond_seconds + window.seconds * covered)
         + window.unresolved * (range + slope_bound * time);
+    // A window cut short by the operating end: the mass past it is the
+    // cycles that run into the end, whose orders still in the book there
+    // are closed through their terminal flight, priced per order as the
+    // cut cycles price the same event (`per_order` at the last truncation
+    // node, `quote_value`).
+    if short && inputs.start.is_none() {
+        let last = cycle.truncated.last()
+            .ok_or("Unknown: a whole cycle read near the operating end has no truncation to price its orders in flight there")?;
+        sources[TAIL] += covered * per_order(last, inputs.request_weight, inputs.capital_weight, holding_bound);
+    }
     // A settlement u seconds into the cycle is paid on the inventory held
     // then; the reads carry it on the inventory the cycle ends at, so the
     // fills after the settlement are paid for too: at u = 0 every fill,
@@ -1139,7 +1181,8 @@ pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut 
 }
 
 /// The predictor's residual of one whole-cycle step (`calendar_values`):
-/// the values were read on the step predicted on each state's last slope,
+/// the values were read on the step predicted along each state's gain line
+/// (its front at the step's start plus g times the step),
 /// and the step ends at the values computed. A read inside the step moves
 /// by at most its successor's distance between the two, `off`, times the
 /// chord's weight on the step's end (at most one), times its crowd
@@ -1865,7 +1908,7 @@ pub(crate) fn calendar_values(
         } else if quotes {
             let began = std::time::Instant::now();
             // The whole cycles (`evaluate_cycle`), read on a step predicted
-            // on each state's last slope; the distance of the values
+            // along each state's gain line; the distance of the values
             // computed from it is the predictor's residual.
             let floor_time = inputs.start.as_ref().map_or(0.0, |start| start.below[0].0);
             let span = (window.seconds + post_last).min(time - floor_time);
@@ -2113,9 +2156,9 @@ pub(crate) fn calendar_values(
             // have fallen by at least half (its first order: a kink the
             // window keeps, or a residual at the floor of the interpolation
             // or of the rounding, does not), and it is never halved below
-            // the rounding of the values themselves, where the predictor's
-            // slope (a divided difference over the step) is rounding and a
-            // shorter explicit step is unstable, not more accurate. A step
+            // the rounding of the values themselves, where the values a
+            // shorter step resolves are rounding and a shorter explicit
+            // step is unstable, not more accurate. A step
             // not halved further is taken with its residual in its error.
             let rounding = 64.0 * f64::EPSILON * quoting.iter().map(|&at| values[at].abs()).fold(0.0_f64, f64::max);
             let pays = halved.is_none_or(|before| moving <= 0.5 * before) && moving > rounding;
@@ -2231,16 +2274,17 @@ pub(crate) fn calendar_values(
                     break;
                 }
                 // The band no longer narrowing: one read window W after the
-                // last mark, the narrowest band must have fallen below three
-                // quarters of the narrowest at the mark (the test a halved
-                // step meets, `pays`); else the recursion stops there and
-                // the band it has is published, not resolved (its width is
-                // what it is; `Band::resolved`).
+                // last mark, the narrowest band must have fallen by at least
+                // half of the narrowest at the mark (the test a halved step
+                // must meet to pay, `pays`: the first order of what it
+                // resolves); else the recursion stops there and the band it
+                // has is published, not resolved (its width is what it is;
+                // `Band::resolved`).
                 let narrowest = best.as_ref().map_or(f64::INFINITY, |best| best.width);
                 match band_mark {
                     None => band_mark = Some((time, narrowest)),
                     Some((marked, width_then)) if time - marked >= band_window => {
-                        if !(narrowest < 0.75 * width_then) {
+                        if !(narrowest <= 0.5 * width_then) {
                             break;
                         }
                         band_mark = Some((time, narrowest));
@@ -2925,6 +2969,77 @@ mod tests {
     /// mean duration, 2 s, and V₀(t) = 2 h₀ + ½·10 (t − d₁) + ½·30 (t − d₂)
     /// differs by 20. Started at a settlement (no authorization end inside
     /// a cycle), each successor is read by its own first moment: exactly.
+
+    /// #691 review B1: the kernel publishes E[s_P; accepted] only, whatever
+    /// its dependence on the cycle's end and fills. Two successors, 0.9
+    /// unfilled at a flat value and 0.1 filled at a value falling c per
+    /// second of age, E[s_P] = 0.05 s: with every delay on the filled ends
+    /// the shift is −0.05 c, independent of them −0.005 c; the Post's delay
+    /// must enclose both. With the resolution's widening the numerical part
+    /// is unchanged and the widening is statistical only.
+    fn post_delay_shift(post: PostDelay) -> (f64, f64, f64) {
+        let c = 2.0;
+        let mut cycle = cycle_of(&[(0.9, 0.9), (0.1, 0.1)], &[1.0, 0.0], Vec::new());
+        cycle.post = post;
+        let allocation = accepted();
+        let inputs = CalendarInputs {
+            lots: vec![0, 1], actions: vec![CalendarAction::Quote(&cycle, &allocation), CalendarAction::Wait],
+            holding: &[0.0, 0.0], terminal: &[0.0, 0.0], funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+            gain: &[0.0, 0.0], bias: &[0.0, 0.0], step_seconds: 1.0,
+            window: CycleWindow { seconds: 4.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() },
+            resolution: 1e-4, start: None, band: None,
+        };
+        let index_of = |lots: i64| usize::try_from(lots).ok().filter(|&at| at < 2);
+        let held = CycleAt::of(&inputs, &cycle, &allocation, 0, &index_of).unwrap();
+        let reads = vec![
+            Some(WindowRead::of(&[(0.0, 0.0), (5.0, 0.0)], 0.0, 0.0, 1.0)),
+            Some(WindowRead::of(&[(0.0, 0.0), (5.0, -5.0 * c)], 0.0, 0.0, 1.0)),
+        ];
+        let mut work: usize = 1 << 20;
+        let result = evaluate_cycle(&inputs, &held, 0, 10.0, &reads, &[], 0.0, 0.0, Against::Nothing, &mut work).unwrap();
+        (result.value, result.sources[POST_DELAY], result.statistical)
+    }
+
+    #[test]
+    fn the_posts_delay_holds_whatever_its_dependence() {
+        let c = 2.0;
+        let (without, none, _) = post_delay_shift(PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 });
+        assert!(none.abs() <= 1e-15, "{none}");
+        // The last delay 0.6 s: every delay on the filled ends (0.5 s each)
+        // is a law the kernel's bounds allow. By hand: the value moves by
+        // the reference's point, 0.1 × (−0.05 c) = −0.005 c, within
+        // max(0.1 × 0.45 c, 0) = 0.045 c; widened by 0.02 the filled ends'
+        // range reaches 0.6 s, statistical 0.1 × 0.6 c − 0.005 c − 0.045 c.
+        let post = PostDelay { seconds: (0.05, 0.05), widened: 0.0, last: 0.6, never: 0.0 };
+        let (with, error, statistical) = post_delay_shift(post);
+        let shift = with - without;
+        for truth in [-0.05 * c, -0.005 * c] {
+            assert!((shift - truth).abs() <= error + 1e-12, "shift {shift} ± {error} against {truth}");
+        }
+        assert!(statistical.abs() <= 1e-15, "{statistical}");
+        // The resolution's widening: the same numerical part, the rest
+        // statistical, and the value at the same point.
+        let (widened, widened_error, widened_statistical) = post_delay_shift(PostDelay { widened: 0.02, ..post });
+        assert!((widened - with).abs() <= 1e-12 && (widened_error - error).abs() <= 1e-12, "{widened} {widened_error}");
+        assert!((widened_statistical - 0.01 * c).abs() <= 1e-12, "{widened_statistical}");
+        assert!((error - 0.045 * c).abs() <= 1e-12 && (shift + 0.005 * c).abs() <= 1e-12, "{shift} {error}");
+    }
+
+    /// #691 review B2: a short window leaves the tail at its span less the
+    /// Post's last delay, the nearest tail point at or below it (the tail
+    /// only falls), and one at most below the first point.
+    #[test]
+    fn a_short_window_leaves_the_tail_at_its_span() {
+        let window = CycleWindow {
+            seconds: 4.0, mass: 0.05, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0),
+            tails: vec![(1.0, 0.5), (2.0, 0.2), (4.0, 0.05)],
+        };
+        assert_eq!(window.tail_at(0.5), 1.0);
+        assert_eq!(window.tail_at(1.0), 0.5);
+        assert_eq!(window.tail_at(3.0), 0.2);
+        assert_eq!(window.tail_at(10.0), 0.05);
+    }
+
     #[test]
     fn each_successor_is_read_by_its_own_moment() {
         let mut work: usize = 1 << 24;

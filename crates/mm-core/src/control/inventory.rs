@@ -1183,8 +1183,9 @@ pub struct ReferenceSolveReport {
     pub scan_complete: bool,
     pub scanned_quotes: usize,
     pub refused_quotes: usize,
-    /// The reference cycles' laws refused as not one law of their cycle by
-    /// the solve's consistency checks (the seconds held at the inventories
+    /// The distinct reference cycles' laws (by state, cycle and allocation)
+    /// refused as not one law of their cycle by the solve's consistency
+    /// checks (the seconds held at the inventories
     /// against the ends' first moments, beyond their rounding): counted
     /// apart, so that a refusal is not read as another cause (#687: 5694
     /// exact laws refused per solve looked like an improvement that ended
@@ -1791,10 +1792,18 @@ impl InventoryPolicy {
                 }
                 if node > 0 {
                     for at in 0..count {
+                        // The trivial bound is of the true value from the
+                        // published chord (the line within the span); a
+                        // state's own error in `segment_errors` is from its
+                        // computed values inside the segment, which stand
+                        // off that chord by its band less its own error
+                        // (`CalendarOutput::errors`): clamped, the own
+                        // error carries that distance too.
+                        let off = (output.errors[node - 1][at] - output.segment_errors[node - 1][at]).max(0.0);
                         let error = &mut output.errors[node - 1][at];
                         *error = error.min(segment[at].max(trivial[at]));
                         let own = &mut output.segment_errors[node - 1][at];
-                        *own = own.min(segment[at].max(trivial[at]));
+                        *own = own.min(segment[at].max(trivial[at]) + off);
                     }
                 }
                 segment = trivial;
@@ -2166,7 +2175,7 @@ impl InventoryPolicy {
                 laws[at].seconds + quote.cycle.as_deref().map_or(0.0, |cycle| 0.5 * (cycle.post.seconds.1 - cycle.post.seconds.0))
             })).fold(0.0_f64, f64::max);
             // The transients as computed on the whole cycles (`responses`).
-            let (terminal_band, funding_band, bands) = if !whole {
+            let (terminal_band, funding_band, mut bands) = if !whole {
                 (None, None, vec!["no response computed: a published cycle is not read whole (a share of its commands never answered)".into()])
             } else if !quoting.iter().any(|&quotes| quotes) {
                 (None, None, vec!["no response computed: no state quotes".into()])
@@ -2181,6 +2190,7 @@ impl InventoryPolicy {
             // constraints are one for the whole horizon here; a settlement
             // that changed them would be a new segment. (Each settlement is
             // placed at its latest time, as everywhere in the calendar.)
+            let mut unreused = None;
             let funding_band = funding_band.filter(|_| {
                 let failed = self.funding.iter().filter(|cash| 0.0 < cash.remaining_seconds && cash.remaining_seconds <= low).find(|cash| {
                     cash.point_cash_per_long_lot.is_none_or(|per_lot| cash.cash_by_state.len() != count
@@ -2190,11 +2200,14 @@ impl InventoryPolicy {
                     let outside = cash.point_cash_per_long_lot.and_then(|per_lot| (0..count.min(cash.cash_by_state.len()))
                         .find(|&at| !cash.cash_by_state[at].contains(per_lot * self.states[at].lots as f64))
                         .map(|at| (self.states[at].lots, cash.cash_by_state[at], per_lot * self.states[at].lots as f64)));
-                    eprintln!("inventory values: the settlement {:.0} s before the end is not a scaled shift of the unit response (a state's cash outside its point times its lots: {outside:?}): no response reused",
+                    let outcome = format!("the settlement's response not reused: the settlement {:.0} s before the end is not a scaled shift of the unit response (a state's cash outside its point times its lots: {outside:?})",
                         cash.remaining_seconds);
+                    eprintln!("inventory values: {outcome}");
+                    unreused = Some(outcome);
                 }
                 failed.is_none()
             });
+            bands.extend(unreused);
             let mut tail = windows.running.borrow_mut();
             let mut capped = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
                 let tails = (**tail)(seconds, work)?;
@@ -2274,7 +2287,7 @@ impl InventoryPolicy {
             // from it), and the constants stay as they are.
             let moving: Vec<usize> = (0..count).filter(|&at| !waits_for_ever(at)).collect();
             let banded = |time: f64, until: f64, upto: usize, running: &mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>,
-                          work: &mut dyn SolverWork| -> Result<(f64, Option<Vec<f64>>)> {
+                          work: &mut dyn SolverWork| -> Result<(f64, Option<Vec<f64>>, Option<f64>)> {
                 let settled = &boundaries[1..upto];
                 let funded = funding_band.as_ref().filter(|band| settled.iter().all(|&(at, _)| time - at >= band.from));
                 let mut banded = None;
@@ -2305,8 +2318,9 @@ impl InventoryPolicy {
                 // The bands only where they are narrower than the embedded
                 // chain's bound.
                 Ok(match banded {
-                    Some((banded, constants)) if banded < error => (banded, Some(constants)),
-                    _ => (error, None),
+                    Some((banded, constants)) if banded < error => (banded, Some(constants), None),
+                    Some((banded, _)) => (error, None, Some(banded)),
+                    None => (error, None, None),
                 })
             };
             // The start's error from the bands: with the constants, the
@@ -2316,7 +2330,7 @@ impl InventoryPolicy {
             if let (Some(start), true) = (start.as_mut(), boundaries.len() >= 2) {
                 let upto = boundaries.len() - 1;
                 let (to, cash) = boundaries[upto];
-                let (error, banded_constants) = banded(to, to, upto, &mut *running, work)?;
+                let (error, banded_constants, _) = banded(to, to, upto, &mut *running, work)?;
                 if let (Some(banded_constants), Some(end)) = (banded_constants, terminal_band.as_ref()) {
                     let from = boundaries[1..upto].iter().filter_map(|&(at, _)| funding_band.as_ref().map(|band| at + band.from))
                         .fold(end.from, f64::max);
@@ -2356,7 +2370,21 @@ impl InventoryPolicy {
             let (boundary, _) = *boundaries.last().ok_or("no boundary below the read window")?;
             let mut bound = contraction.bound(boundary, low - boundary, span, &mut *running, work)?;
             bound.window = contraction.window(span, windows.resolution, horizon - boundary, &mut *running, work)?;
-            let (banded_error, banded_constants) = banded(low, now, boundaries.len(), &mut *running, work)?;
+            let (banded_error, banded_constants, wider) = banded(low, now, boundaries.len(), &mut *running, work)?;
+            if let Some(wider) = wider {
+                bands.push(format!("the bands not used at the read window: {wider:.3e}, wider than the embedded chain's bound {banded_error:.3e} carried from the end"));
+            }
+            // The bands also only where they are narrower than the bound
+            // carried segment by segment (`bound`), not only than the chain's
+            // from the end with each settlement's increment undamped.
+            let banded_constants = match banded_constants {
+                Some(constants) if banded_error < bound.bound => Some(constants),
+                Some(_) => {
+                    bands.push(format!("the bands not used at the read window: {banded_error:.3e}, not narrower than the bound carried by segment {:.3e}", bound.bound));
+                    None
+                }
+                None => None,
+            };
             let mut near = (!(bound.bound.min(banded_error) <= windows.resolution)).then(|| format!(
                 "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}; by the bands {banded_error:.3e}), above the ranking precision {:.3e}; window {:?}",
                 bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
@@ -2474,7 +2502,9 @@ impl InventoryPolicy {
         // there (a rejected Post's wait at `at` included), and the inventory
         // it ends at; with its expected requests. None when a fill would
         // leave the lattice.
-        let inconsistent = std::cell::Cell::new(0usize);
+        // The laws refused, each once: by its state, its cycle and its
+        // allocation (one law is valued again in later rounds).
+        let inconsistent = std::cell::RefCell::new(std::collections::HashSet::<(usize, usize, Vec<u64>)>::new());
         let cycle_law = |cycle: &ReferenceCycle, allocation: &CycleAllocation, at: usize| -> Option<(ReviewLaw, f64)> {
             let law = cycle.law(allocation).ok()?;
             let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
@@ -2508,7 +2538,8 @@ impl InventoryPolicy {
             let tolerance = rounding / (1.0 - rounding) * magnitude;
             if !((held_seconds - ended_seconds).abs() <= tolerance) {
                 eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends (apart {:.3e}, rounding {tolerance:.3e})", held_seconds - ended_seconds);
-                inconsistent.set(inconsistent.get() + 1);
+                inconsistent.borrow_mut().insert((at, std::ptr::from_ref(cycle) as usize,
+                    allocation.accepted.iter().chain([&allocation.rejected, &allocation.rejected_seconds]).map(|share| share.to_bits()).collect()));
                 return None;
             }
             // The rejected mass ends back at `at`, with the unfilled; each
@@ -3399,7 +3430,7 @@ impl InventoryPolicy {
             stages: Vec::new(),
             scan_complete,
             scanned_quotes: quotes.len(),
-            refused_quotes: refused, inconsistent_laws: inconsistent.get(),
+            refused_quotes: refused, inconsistent_laws: inconsistent.borrow().len(),
             warm_started_states: warm_started,
             improvement_rounds: rounds,
             improvement_stopped: stopped,
