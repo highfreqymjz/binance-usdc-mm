@@ -761,9 +761,9 @@ impl InventoryReview {
     /// target, Chebyshev–Lobatto points in logarithmic time on each). The
     /// order starts at the previous calendar's (8 without one) and is
     /// doubled, or the time quadrature's panels halved, whichever part of
-    /// the a-posteriori bound is the larger, until the bound over the
-    /// positions read is within the error target or the next solve does not
-    /// fit: its memory (`calendar_solve_bytes`, admitted before it runs) or
+    /// the a-posteriori bound is the larger, until the bound summed over
+    /// each cycle's positions is within the error target or the next solve
+    /// does not fit: its memory (`calendar_solve_bytes`, admitted before it runs) or
     /// its work and time (the last measured solve scaled by the estimates'
     /// ratio). The last finished one is kept, with the bound it reached
     /// (`QueueCalendar::reached`): a target not met is reported, the tables
@@ -934,22 +934,36 @@ impl InventoryReview {
                 }
                 measured = Some((before.saturating_sub(work.remaining()) as f64, estimate, started.elapsed()));
                 let _ = attempt.cost.set(measured.unwrap_or_default());
-                // The bound reached over the positions read (every position
-                // to `need` without them), and its parts.
+                // The bound reached: a cycle's law at any time (its order
+                // resting with k lots filled, filled, or ended by an own-side
+                // change) is read from the laws of the lots at its positions,
+                // so it errs by at most the sum over them of the lots' bounds
+                // (filled, ended by an improving or a receding change; each
+                // the larger of the truncated law's and the whole law's);
+                // the largest over the cycles (without their ranges, every
+                // position to `need` alone), and the bounds' parts.
                 let (mut reached, mut defect, mut quadrature) = (0.0_f64, 0.0_f64, 0.0_f64);
                 for (index, side) in solved.sides.iter().enumerate() {
                     let tables = side.calendar.as_ref().ok_or("queue continuation lost its calendar tables")?;
-                    let whole = [(1, request.need[index])];
-                    let ranges: &[(i64, i64)] = if reads[index].is_empty() { &whole } else { &reads[index] };
-                    work.charge(ranges.iter().map(|&(first, upper)| (upper - first + 1).max(0) as usize).sum::<usize>().saturating_mul(2 * CAL_KINDS))?;
-                    for &(first, upper) in ranges {
-                        for x in first..=upper.min(request.need[index]) {
-                            let (error, limit_error) = tables.error(x)?;
-                            for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
-                                reached = reached.max(error[kind]).max(limit_error[kind]);
-                            }
-                        }
+                    let need = usize::try_from(request.need[index].max(0)).map_err(|_| "calendar position overflow")?;
+                    work.charge(need.saturating_mul(2 * CAL_KINDS).saturating_add(reads[index].len()))?;
+                    reserve_solver_items::<f64>(work, need + 1)?;
+                    // Σ over the positions up to each of its lot's bound.
+                    let mut summed = Vec::with_capacity(need + 1);
+                    summed.push(0.0_f64);
+                    let mut single = 0.0_f64;
+                    for x in 1..=need {
+                        let (error, limit_error) = tables.error(x as i64)?;
+                        let lot: f64 = [CAL_FILL, CAL_IMPROVE, CAL_RECEDE].iter().map(|&kind| error[kind].max(limit_error[kind])).sum();
+                        single = single.max(lot);
+                        summed.push(summed[x - 1] + lot);
                     }
+                    reached = reached.max(if reads[index].is_empty() { single } else {
+                        reads[index].iter().map(|&(first, upper)| {
+                            let (first, upper) = ((first.max(1) as usize).min(need + 1), (upper.max(0) as usize).min(need));
+                            if first <= upper { summed[upper] - summed[first - 1] } else { 0.0 }
+                        }).fold(0.0, f64::max)
+                    });
                     defect = defect.max(tables.defect);
                     quadrature = quadrature.max(tables.quadrature + tables.left_out);
                 }
@@ -1286,7 +1300,7 @@ impl InventoryReview {
         let rows = self.rows.len();
         let posts = clock.post_answers(1.0)?.0.len();
         total += ((posts + months) * rows * (2 * KRONROD_NODES.len())) as f64;
-        total += (months * (months + 1)) as f64 * ((count + 2) * (count + 2) * 4) as f64;
+        total += (months * (months + 1) * (count + 2) * 8 + months * (count + 2) * (count + 2) * 16) as f64;
         let flight_work = ((knots.len() + windows + 2) * 3 * ((count + 2) * 8 + search)) as f64;
         let settled_at = knots.last().copied().unwrap_or(0.0).max(in_flight_seconds);
         let nodes: Vec<f64> = std::iter::once(0.0).chain(calendar.iter().copied()).collect();
@@ -1304,7 +1318,7 @@ impl InventoryReview {
         let answers = knots.len();
         // The Keep tables at every node and lot, and the terminal flight's
         // reads between nodes (each the interpolant over a segment's nodes).
-        total += ((months + 1) * (count + 1) * (4 * CAL_KINDS + 6) + months * (answers + 1) * (count + 1) * (months + 2) * CAL_KINDS) as f64;
+        total += ((months + 1) * (count + 1) * (4 * CAL_KINDS + 6) + months * ((answers + 1) * (months + 1) + (count + 1) * months * CAL_KINDS)) as f64;
         total += (ahead.max(0) as f64 + lots as f64) * 2.0;
         Ok(total)
     }
@@ -1486,11 +1500,12 @@ pub(super) struct CalendarLaw {
     /// Per node, the bound on a cycle still running at it
     /// (`QueueCalendar::running`).
     running: Vec<f64>,
-    /// The largest error bound of a lot's law (filled, ended by an
-    /// improving or a receding own-side change) at any time, over the
-    /// positions read (`QueueCalendar::reached`), and its parts: the defect
-    /// between the nodes, and the time quadrature's (its rules' difference
-    /// and what it leaves out).
+    /// The largest error bound of a cycle's law at any time from its table
+    /// reads: Σ over the positions it reads of its lots' bounds (filled,
+    /// ended by an improving or a receding own-side change;
+    /// `QueueCalendar::reached`), and the largest parts of a lot's bound:
+    /// the defect between the nodes, and the time quadrature's (its rules'
+    /// difference and what it leaves out).
     reached: std::sync::OnceLock<(f64, f64, f64)>,
     /// The solve's measured cost: (work charged, its estimate by
     /// `queue_continuation_work`, time taken).
@@ -1512,11 +1527,12 @@ pub(crate) struct CalendarRequest<'a> {
     /// first time whose `model_cycle_running_bound` is within it. Without
     /// `refine` it is also the tables' error target.
     pub stop_target: f64,
-    /// The error a lot's law may carry at any time (filled, ended by an
-    /// improving or a receding own-side change, at any position read): the
-    /// collocation's order is doubled, or its time quadrature's panels
-    /// halved, until the a-posteriori bound is within it or the next solve
-    /// does not fit. None: `stop_target`.
+    /// The error a cycle's law may carry at any time from its table reads:
+    /// the sum, over the positions the cycle reads, of the a-posteriori
+    /// bounds of its lots' laws (filled, ended by an improving or a
+    /// receding own-side change). The collocation's order is doubled, or
+    /// its time quadrature's panels halved, until that sum is within it for
+    /// every cycle or the next solve does not fit. None: `stop_target`.
     pub refine: Option<f64>,
     /// The calendar of the reference this one renews, if any: its order and
     /// panels start this choice, and its measured cost bounds the first
@@ -1524,8 +1540,9 @@ pub(crate) struct CalendarRequest<'a> {
     pub previous: Option<&'a QueueCalendar>,
     /// Per ask (0) and bid (1), the queue positions each reference cycle
     /// reads, (first, last): the lots ahead at its Post plus one, to that
-    /// plus its lots less one. Empty: every position to `need`. The error
-    /// reached is taken over them; every position to `need` is solved.
+    /// plus its lots less one. The error reached is summed over each (empty:
+    /// the largest of a single position to `need`); every position to
+    /// `need` is solved.
     pub reads: [&'a [(i64, i64)]; 2],
 }
 
@@ -1555,8 +1572,9 @@ impl QueueCalendar {
     }
 
     /// The precision reached: the largest a-posteriori error bound of a
-    /// lot's law at any time, over the positions read
-    /// (`calendar_collocation`). None where no calendar solve finished.
+    /// cycle's law at any time from its table reads, the sum over the
+    /// positions it reads of its lots' bounds (`CalendarRequest::refine`,
+    /// `calendar_collocation`). None where no calendar solve finished.
     pub fn reached(&self) -> Option<f64> {
         self.0.as_ref()?.reached.get().map(|reached| reached.0)
     }
@@ -2105,6 +2123,27 @@ impl CalendarTables {
         let mut basis = vec![0.0; self.grid.order + 1];
         self.grid.basis(segment, seconds, &mut basis);
         Some((segment, basis))
+    }
+
+    /// Σ over the nodes g ≥ 1 of `weights[g − 1]` times the kinds of the lot
+    /// at x there: a mixture of reads at several times, their `reader`
+    /// weights gathered on the nodes.
+    pub(super) fn mixed(&self, weights: &[f64], x: i64) -> Result<[f64; CAL_KINDS]> {
+        let mut kinds = [0.0; CAL_KINDS];
+        if x <= 0 {
+            return Ok(kinds);
+        }
+        let first = (self.require(x)? - 1) * (self.seconds.len() + 1) * CAL_KINDS;
+        for (node, &weight) in weights.iter().enumerate().take(self.seconds.len()) {
+            if weight == 0.0 {
+                continue;
+            }
+            let at = first + node * CAL_KINDS;
+            for (kind, value) in self.values[at..at + CAL_KINDS].iter().enumerate() {
+                kinds[kind] += weight * value;
+            }
+        }
+        Ok(kinds)
     }
 
     /// The kinds of the lot at x at the time of `reader`.
@@ -5434,9 +5473,12 @@ fn truncated_cycle(
         return Ok(Vec::new());
     }
     let count = usize::try_from(lots).map_err(|_| "reference cycle quantity overflow")?;
-    // Per node g, each cell h ≤ g booked twice (right and left end), each
-    // change of each lot j over the flight's fills i ≤ L − j.
-    work.charge(months.saturating_mul(months + 1).saturating_mul((count + 2).saturating_mul(count + 2)).saturating_mul(4))?;
+    // Per node g, each cell h ≤ g booked twice (right and left end): the
+    // cells settled before it together, the others (those within the
+    // flights' settling time of the node) each change of each lot j over
+    // the flight's fills i ≤ L − j.
+    work.charge(months.saturating_mul(months + 1).saturating_mul(count + 2).saturating_mul(8)
+        .saturating_add(months.saturating_mul((count + 2).saturating_mul(count + 2)).saturating_mul(16)))?;
     reserve_solver_items::<f64>(work, (months + 1).saturating_mul(count + 1).saturating_mul(8))?;
     let alive = |seconds: f64| clock.standing(super::fill::Life::Cancelling, 0.0, seconds).map(|node| node.live);
     let knots = clock.in_flight_knots()?;
@@ -5563,43 +5605,23 @@ fn truncated_cycle(
         .saturating_mul((count + 2).saturating_mul(8).saturating_add(search));
     // Past every answer step and in-flight window (θ_s) a flight differs
     // only in the never-answered share's holding, which grows by
-    // never · K(last window) per second: derived from the flight at θ_s.
+    // `slope[i]` = never · K_i(last window) per second (front position i):
+    // the flights are read at most at θ_s, the rest by that slope.
     let settled_at = knots.last().copied().unwrap_or(0.0).max(windows[last]);
     let mut flight_at = |theta: f64, work: &mut dyn SolverWork| -> Result<std::rc::Rc<Flight>> {
         if let Some(found) = flights.get(&theta.to_bits()) {
             return Ok(std::rc::Rc::clone(found));
         }
-        let made = if theta > settled_at {
-            let base = match flights.get(&settled_at.to_bits()) {
-                Some(found) => std::rc::Rc::clone(found),
-                None => {
-                    work.charge(flight_work)?;
-                    reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
-                    let made = std::rc::Rc::new(flight(settled_at)?);
-                    flights.insert(settled_at.to_bits(), std::rc::Rc::clone(&made));
-                    made
-                }
-            };
-            work.charge((count + 2).saturating_mul(16))?;
-            reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
-            let mut occupied = base.occupied.clone();
-            for (i, held) in occupied.iter_mut().enumerate().take(count + 1) {
-                *held += base.alive * (theta - settled_at) * window3(i, f64::INFINITY)?.0;
-            }
-            Flight {
-                answered: base.answered.clone(), answered_mark: base.answered_mark.clone(),
-                open: base.open.clone(), open_mark: base.open_mark.clone(), occupied, alive: base.alive,
-                later: base.later.clone(), later_mark: base.later_mark.clone(), remaining: base.remaining.clone(),
-                answered_abs: base.answered_abs.clone(), open_abs: base.open_abs.clone(), later_abs: base.later_abs.clone(),
-            }
-        } else {
-            work.charge(flight_work)?;
-            reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
-            flight(theta)?
-        };
-        let made = std::rc::Rc::new(made);
+        work.charge(flight_work)?;
+        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(12))?;
+        let made = std::rc::Rc::new(flight(theta)?);
         flights.insert(theta.to_bits(), std::rc::Rc::clone(&made));
         Ok(made)
+    };
+    let slope: Vec<f64> = {
+        let settled = flight_at(settled_at, work)?;
+        (0..count + 2).map(|i| if i <= count { window3(i, f64::INFINITY).map(|read| settled.alive * read.0) } else { Ok(0.0) })
+            .collect::<Result<_>>()?
     };
     // The Keep tables at every node and lot, lot 0 filled, with the most
     // each errs by there (`CalendarTables::enclosed`). Entry k is the
@@ -5633,17 +5655,6 @@ fn truncated_cycle(
         let (error, limit_error) = calendar.error(x)?;
         (whole[k], whole_errors[k], read_errors[k]) = (CalendarLot::of(&calendar.limit(x)?), CalendarLot::of(&limit_error), CalendarLot::of(&error));
     }
-    // The Keep tables at any time t ≥ 0: the interpolant between nodes,
-    // the last node past it (the cycle has ended there to the nodes'
-    // precision).
-    let keep_at = |t: f64| -> Result<Vec<CalendarLot>> {
-        let Some(reader) = calendar.reader(t) else {
-            return Ok(if t > 0.0 { keep[months].clone() } else { keep[0].clone() });
-        };
-        (0..=count).map(|k| if k == 0 { Ok(CalendarLot::default()) } else {
-            calendar.read(&reader, queue + k as i64).map(|kinds| CalendarLot::of(&kinds))
-        }).collect()
-    };
     // The Cancel answer steps from its sending, and the share never answered.
     let mut answers: Vec<(f64, f64)> = Vec::new();
     let mut previous = 1.0;
@@ -5656,10 +5667,12 @@ fn truncated_cycle(
     }
     let never = previous;
     // The terminal flight of a Keep order reads the Keep tables once per
-    // answer step, node and lot, each the interpolant over a segment's
-    // nodes.
-    work.charge(months.saturating_mul(answers.len() + 1).saturating_mul(count + 1)
-        .saturating_mul((calendar.grid.order + 1).saturating_mul(CAL_KINDS)))?;
+    // node and lot, mixed over the answer steps (each step's interpolation
+    // weights gathered on the nodes first).
+    work.charge(months.saturating_mul((answers.len() + 1).saturating_mul(calendar.grid.order + 1)
+        .saturating_add((count + 1).saturating_mul(months).saturating_mul(CAL_KINDS))))?;
+    reserve_solver_items::<f64>(work, months)?;
+    let mut node_weights = vec![0.0_f64; months];
     // A bound on the money any state of the cycle can still add, as an
     // absolute value (`TruncationError`): from a state, the expected
     // |money| of the rest of the cycle is at most its tables' values there
@@ -5781,29 +5794,45 @@ fn truncated_cycle(
         let (mut terminal_mass, mut terminal_seconds) = (0.0_f64, 0.0_f64);
         {
             let mut extra = vec![[0.0_f64; 4]; count + 1];
+            // The Keep tables at v + s mixed over the answer steps s: every
+            // table is linear in its nodes' values, so the mixture is one
+            // read with the steps' weights gathered on the nodes (a step
+            // past the last node reads that node).
+            node_weights.fill(0.0);
+            let (mut answered, mut past) = (0.0_f64, 0.0_f64);
             for &(step, mass) in &answers {
-                let t = v + step;
-                let later = keep_at(t)?;
-                for j in 1..=count {
-                    extra[j][0] += mass * (later[j].fill - at[j].fill);
-                    extra[j][1] += mass * (later[j].mark - at[j].mark);
-                    extra[j][2] += mass * (later[j].rest_seconds - at[j].rest_seconds);
-                    extra[j][3] += mass * (later[j].abs_mark - at[j].abs_mark).max(0.0);
-                }
-                terminal_mass += mass * (later[count].recede - at[count].recede).max(0.0) * count as f64;
-                if t >= solved.calendar[months] {
-                    for j in 1..=count {
-                        terminal_mass += mass * (whole[j].fill - keep[months][j].fill).max(0.0);
-                        terminal_seconds += mass * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
+                answered += mass;
+                match calendar.reader(v + step) {
+                    Some((segment, basis)) => for (j, &weight) in basis.iter().enumerate() {
+                        if segment * calendar.grid.order + j > 0 {
+                            node_weights[segment * calendar.grid.order + j - 1] += mass * weight;
+                        }
+                    },
+                    None => {
+                        past += mass;
+                        node_weights[months - 1] += mass;
                     }
-                    terminal_mass += mass * (summed(months, |lot| lot.fill) + whole_error(|lot| lot.fill));
-                    terminal_seconds += mass * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds));
-                } else {
-                    let [fill, seconds] = interpolation;
-                    terminal_mass += mass * fill;
-                    terminal_seconds += mass * seconds;
                 }
             }
+            for j in 1..=count {
+                let later = CalendarLot::of(&calendar.mixed(&node_weights, queue + j as i64)?);
+                extra[j][0] += later.fill - answered * at[j].fill;
+                extra[j][1] += later.mark - answered * at[j].mark;
+                extra[j][2] += later.rest_seconds - answered * at[j].rest_seconds;
+                // |C|⁺ and E^R do not decrease in time, so a step's
+                // difference of two reads is negative by at most their
+                // errors: the mixture's positive part and those errors
+                // bound the steps' positive parts.
+                extra[j][3] += (later.abs_mark - answered * at[j].abs_mark).max(0.0) + 2.0 * answered * read_errors[j].abs_mark;
+                if j == count {
+                    terminal_mass += ((later.recede - answered * at[j].recede).max(0.0) + 2.0 * answered * read_errors[j].recede) * count as f64;
+                }
+                terminal_mass += past * (whole[j].fill - keep[months][j].fill).max(0.0);
+                terminal_seconds += past * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
+            }
+            terminal_mass += past * (summed(months, |lot| lot.fill) + whole_error(|lot| lot.fill)) + (answered - past) * interpolation[0];
+            terminal_seconds += past * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds))
+                + (answered - past) * interpolation[1];
             terminal_mass += never * (((whole[count].recede - at[count].recede).max(0.0) + whole_errors[count].recede) * count as f64
                 + count as f64 * tails + summed(g, |lot| lot.fill) + whole_error(|lot| lot.fill));
             terminal_seconds += never * (count as f64 * tails * whole_rest + summed(g, |lot| lot.rest_seconds)
@@ -5833,18 +5862,25 @@ fn truncated_cycle(
         }
         // Changes by cell, each followed by its Cancel flight: booked at the
         // cell's right end v_h (the published law), and again at its left
-        // end v_{h−1} to bracket that booking (`TruncationError`).
+        // end v_{h−1} to bracket that booking (`TruncationError`). A flight
+        // of more than θ_s seconds (`settled_at`) is the one at θ_s but for
+        // the never-answered share's holding, which is linear in its time:
+        // the cells booked that long before v are booked together, by
+        // their masses' sum at the flight of θ_s and their first moment in
+        // the time past θ_s (`slope`), the others each at its own flight.
         let mut early = cut.clone();
         for (target, left) in [(&mut cut, false), (&mut early, true)] {
-        for h in 1..=g {
-            let (now, before) = (&keep[h], &keep[h - 1]);
-            let flown = flight_at(v - solved.calendar[if left { h - 1 } else { h }], work)?;
-            for j in 0..count {
-                let step = |lot: fn(&CalendarLot) -> f64| (lot(&now[j + 1]) - lot(&now[j])) - (lot(&before[j + 1]) - lot(&before[j]));
-                let improved = live * step(|lot| lot.improve);
-                let receded = live * step(|lot| lot.recede);
-                let receded_mark = live * step(|lot| lot.recede_mark);
-                let receded_abs = live * step(|lot| lot.abs_recede_mark);
+            let theta = |h: usize| v - solved.calendar[if left { h - 1 } else { h }];
+            // (improved, receded, receded price change, its absolute value)
+            // of lot j + 1's change with j filled, in cell h.
+            let step = |h: usize, j: usize| -> [f64; 4] {
+                let (now, before) = (&keep[h], &keep[h - 1]);
+                let of = |lot: fn(&CalendarLot) -> f64| live * ((lot(&now[j + 1]) - lot(&now[j])) - (lot(&before[j + 1]) - lot(&before[j])));
+                [of(|lot| lot.improve), of(|lot| lot.recede), of(|lot| lot.recede_mark), of(|lot| lot.abs_recede_mark)]
+            };
+            // The masses `[improved, receded, receded_mark, receded_abs]`
+            // of changes with j filled, each followed by the flight `flown`.
+            let book = |target: &mut CycleTruncation, j: usize, [improved, receded, receded_mark, receded_abs]: [f64; 4], flown: &Flight| {
                 let unfilled_margin: f64 = margins[j + 1..].iter().sum();
                 if improved != 0.0 {
                     target.ended[j] += improved * (1.0 - flown.alive);
@@ -5856,7 +5892,7 @@ fn truncated_cycle(
                     target.terminal_holding[j] += improved * flown.remaining[0];
                     target.terminal_capital_seconds += improved * unfilled_margin * flown.remaining[0];
                 }
-                if receded != 0.0 {
+                if receded != 0.0 || receded_mark != 0.0 || receded_abs != 0.0 {
                     let remaining = count - j;
                     let k_at = |i: usize, table: &[f64]| if i > remaining { 0.0 } else { table[i] };
                     for i in 0..=remaining {
@@ -5903,8 +5939,41 @@ fn truncated_cycle(
                         target.capital_seconds += receded * margins[j + i] * (flown.occupied[0] - flown.occupied[i]);
                     }
                 }
+            };
+            // The cells booked more than θ_s before v: the first ones.
+            let together = (1..=g).take_while(|&h| theta(h) > settled_at).count();
+            if together > 0 {
+                let flown = flight_at(settled_at, work)?;
+                for j in 0..count {
+                    let (mut masses, mut past) = ([0.0_f64; 4], [0.0_f64; 2]);
+                    for h in 1..=together {
+                        let cell = step(h, j);
+                        for (mass, add) in masses.iter_mut().zip(cell) {
+                            *mass += add;
+                        }
+                        past[0] += cell[0] * (theta(h) - settled_at);
+                        past[1] += cell[1] * (theta(h) - settled_at);
+                    }
+                    book(target, j, masses, &flown);
+                    // The holding past θ_s, of the changes' first moments.
+                    let unfilled_margin: f64 = margins[j + 1..].iter().sum();
+                    target.holding[j] += past[0] * slope[0];
+                    target.capital_seconds += past[0] * unfilled_margin * slope[0];
+                    let remaining = count - j;
+                    for i in 0..remaining {
+                        target.holding[j + i] += past[1] * (slope[i] - slope[i + 1]);
+                    }
+                    for i in 1..=remaining {
+                        target.capital_seconds += past[1] * margins[j + i] * (slope[0] - slope[i]);
+                    }
+                }
             }
-        }
+            for h in together + 1..=g {
+                let flown = flight_at(theta(h), work)?;
+                for j in 0..count {
+                    book(target, j, step(h, j), &flown);
+                }
+            }
         }
         cut.filled_lots = cut.running.iter().chain(&cut.ended).enumerate().map(|(index, mass)| (index % (count + 1)) as f64 * mass).sum();
         cut.terminal_filled_lots = cut.terminal.iter().enumerate().map(|(k, mass)| k as f64 * mass).sum();
