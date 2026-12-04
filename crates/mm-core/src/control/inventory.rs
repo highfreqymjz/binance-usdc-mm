@@ -1273,12 +1273,18 @@ pub struct SolvePlan {
 /// R3 §10): the ranking precision the transient of the boundary below the
 /// read window must be within for the values to be published far from
 /// every boundary (`FarValues`, `transient`); the cycles' length tail the
-/// bound reads (`kernel::InventoryReview::cycle_running_bound`); and, near
+/// bound reads (`kernel::InventoryReview::cycle_running_bound`), and the
+/// model cycle's from its entry; and, near
 /// a boundary, the request of the calendar the recursion needs, made once
 /// (`calendar_ready`).
 pub(crate) struct ValueWindows<'a> {
     pub resolution: f64,
     pub running: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
+    /// The length tail of a cycle from its order's entry into the book
+    /// (`kernel::InventoryReview::model_cycle_running_bound`): the window of
+    /// the whole cycles' reads (`calendar::CycleWindow`), the Post's answer
+    /// delay read apart.
+    pub cycle_tail: std::cell::RefCell<&'a mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>>,
     /// Requests the calendar by the deadline of the stage it is needed in
     /// (the stage's values are computed after it).
     pub calendar: std::cell::RefCell<&'a mut dyn FnMut(Option<std::time::Instant>, &mut dyn SolverWork) -> Result<()>>,
@@ -1308,6 +1314,26 @@ pub(crate) struct FarParts {
     /// that boundary is the operating end, or a state's constant there is
     /// neither known nor one class's.
     start: Option<FarStart>,
+}
+
+/// A transient computed on the whole cycles (`InventoryPolicy::responses`,
+/// `calendar::Band`): from `from` seconds after its boundary on, each
+/// state's d = V − g t − b is within `half` of `middle`, plus `tail` per
+/// second past it.
+struct Response {
+    from: f64,
+    middle: Vec<f64>,
+    half: Vec<f64>,
+    tail: f64,
+}
+
+/// What every calendar recursion of one policy reads
+/// (`InventoryPolicy::calendar_base`).
+struct CalendarBase {
+    terminal: Vec<f64>,
+    holding: Vec<f64>,
+    step_seconds: f64,
+    window: super::calendar::CycleWindow,
 }
 
 /// Where the calendar recursion may start (`FarParts::start`).
@@ -1498,10 +1524,11 @@ impl InventoryPolicy {
     /// it did.
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
-        &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw], solution: &super::smdp::Solution,
-        constraints: &OperatingConstraints, resolution: f64, parts: Option<FarParts>, far: bool, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
-    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, (Option<String>, f64, Option<super::transient::TransientBound>))> {
-        use super::calendar::{CalendarAction, CalendarInputs, calendar_values};
+        &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
+        allocations: &[Option<super::kernel::CycleAllocation>], solution: &super::smdp::Solution,
+        constraints: &OperatingConstraints, windows: &ValueWindows<'_>, parts: Option<FarParts>, far: bool, deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
+    ) -> Result<(InventoryValues, Vec<f64>, Vec<f64>, Vec<Option<(f64, f64)>>, (Option<String>, f64, Option<super::transient::TransientBound>))> {
+        use super::calendar::{CalendarInputs, calendar_values};
         let count = self.states.len();
         if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count
             || !(0.0 <= earliest_clock && earliest_clock <= now)
@@ -1537,33 +1564,21 @@ impl InventoryPolicy {
                 }),
                 unknown_constants: None,
             };
-            return Ok((values, at_now, solution.gain.clone(), (None, 1.0, Some(bound))));
+            return Ok((values, at_now, solution.gain.clone(), vec![None; count], (None, 1.0, Some(bound))));
         }
-        let terminal = self.states.iter().zip(&self.terminal_points).map(|(state, terminal)| terminal.as_ref()
-            .and_then(|terminal| point_score(constraints, terminal))
-            .ok_or_else(|| format!("Unknown: the terminal disposal of {} lots has no point law", state.lots)))
-            .collect::<Result<Vec<f64>>>()?;
-        let holding: Vec<f64> = self.states.iter().map(|state| state.wait.0 / state.wait.1).collect();
         let funding = self.funding.iter().map(|cash| cash.point_cash_per_long_lot.map(|per_lot| (cash.remaining_seconds, per_lot))
             .ok_or_else(|| -> String { "Unknown: a Funding settlement's cash has no point law".into() }))
             .collect::<Result<Vec<_>>>()?;
-        // The calendar step: each state's mean time between inventory
-        // changes under its published law, the shortest.
-        let step_seconds = laws.iter().enumerate().filter_map(|(at, law)| {
-            let moves: f64 = law.successors.iter().filter(|&&(target, _)| target != at).map(|&(_, probability)| probability).sum();
-            (moves > 0.0).then(|| law.seconds / moves)
-        }).fold(horizon, f64::min);
-        let actions = self.states.iter().map(|state| match state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()) {
-            Some(cycle) => CalendarAction::Quote(cycle),
-            None => CalendarAction::Wait,
-        }).collect();
         let started = clamp.as_ref().and_then(|parts| parts.start.as_ref()).filter(|start| start.time <= low);
         let unknown_constants = started.map(|start| start.unknown.clone()).filter(|unknown| unknown.iter().any(Option::is_some));
+        let CalendarBase { terminal, holding, step_seconds, window: cycle_window } =
+            self.calendar_base(horizon, now - started.map_or(0.0, |start| start.time), laws, constraints, windows, work)?;
+        let actions = self.calendar_actions(allocations)?;
         let inputs = CalendarInputs {
             lots: self.states.iter().map(|state| state.lots).collect(), actions, holding: &holding, terminal: &terminal, funding,
             request_weight: constraints.resources[super::reward::REQUESTS],
             capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
-            gain: &solution.gain, bias: &solution.bias, step_seconds,
+            gain: &solution.gain, bias: &solution.bias, step_seconds, window: cycle_window, resolution: windows.resolution,
             // Near a boundary the recursion starts at the settlement below
             // the read window (the segment's transient bound carried as its
             // error), not at the operating end.
@@ -1572,6 +1587,7 @@ impl InventoryPolicy {
                 line: start.line.clone(), below: start.below.clone(), exact: start.exact.clone(),
                 lacking: start.unknown.iter().map(Option::is_some).collect(), hull: start.hull,
             }),
+            band: None,
         };
         let mut output = calendar_values(&inputs, horizon, now, low, deadline, work)?;
         // Each error within its trivial bound (`transient`): the transient
@@ -1579,7 +1595,10 @@ impl InventoryPolicy {
         // at it, so the true V is within S of the long-run line
         // A = g t + b + d∞ where d∞ is known, and a computed value's error
         // within its distance from A plus S.
-        if let Some(parts) = &clamp {
+        // (The parts are of the boundary below the read window: with a
+        // settlement inside it the line above that is another.)
+        let settled_inside = self.funding.iter().any(|cash| low < cash.remaining_seconds && cash.remaining_seconds <= now);
+        if let Some(parts) = clamp.as_ref().filter(|_| !settled_inside) {
             let span = parts.bound.span;
             let mut segment = vec![f64::INFINITY; count];
             for (node, (&time, scores)) in output.nodes.iter().zip(&output.scores).enumerate() {
@@ -1602,8 +1621,18 @@ impl InventoryPolicy {
             }
         }
         let largest = output.value_errors.iter().flatten().copied().fold(0.0_f64, f64::max);
-        eprintln!("inventory calendar values: {} times, step {step_seconds:.3} s over {horizon:.0} s; published {} nodes over [{:.0}, {now:.0}] s, largest value error there {largest:.3e}",
-            output.times, output.nodes.len(), output.nodes[0]);
+        eprintln!("inventory calendar values: {} times over {horizon:.0} s (cycle window {:.3} s, tail {:.3e}, {:.3e} s past it, {:.3e} with no end read); published {} nodes over [{:.0}, {now:.0}] s {step_seconds:.3} s apart, largest value error there {largest:.3e}",
+            output.times, cycle_window.seconds, cycle_window.mass, cycle_window.beyond_seconds, cycle_window.unresolved,
+            output.nodes.len(), output.nodes[0]);
+        if output.evaluations > 0 {
+            // The whole cycles' local residual by source, per evaluation
+            // (#407: the error's sources, not only its size).
+            let each = output.evaluations as f64;
+            eprintln!("inventory calendar values: {} whole-cycle evaluations in {:.1} s; mean local residual by source: {}",
+                output.evaluations, output.whole_seconds,
+                super::calendar::SOURCE_NAMES.iter().zip(&output.sources).map(|(name, total)| format!("{name} {:.3e}", total / each))
+                    .collect::<Vec<_>>().join(", "));
+        }
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
@@ -1614,8 +1643,167 @@ impl InventoryPolicy {
             far: None,
             unknown_constants,
         };
-        let _ = resolution;
-        Ok((values, output.at_now, output.slope, (None, 1.0, None)))
+        Ok((values, output.at_now, output.slope, output.advantages, (None, 1.0, None)))
+    }
+
+    /// The calendar's actions: each published quote's cycle with the
+    /// allocation of its acceptance the policy is published at.
+    fn calendar_actions<'a>(&'a self, allocations: &'a [Option<super::kernel::CycleAllocation>]) -> Result<Vec<super::calendar::CalendarAction<'a>>> {
+        use super::calendar::CalendarAction;
+        self.states.iter().zip(allocations).map(|(state, allocation)| {
+            match (state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()), allocation) {
+                (Some(cycle), Some(allocation)) => Ok(CalendarAction::Quote(cycle, allocation)),
+                (Some(_), None) => Err(String::from("a published quote has no allocation of its acceptance")),
+                (None, _) => Ok(CalendarAction::Wait),
+            }
+        }).collect()
+    }
+
+    /// What every calendar recursion of the policy `laws` reads
+    /// (`calendar::CalendarInputs`): the terminal disposal's scores, the
+    /// holding rewards, the calendar step (each state's mean time between
+    /// inventory changes under its published law, the shortest), and the
+    /// window of a whole cycle's reads for a recursion over `span` seconds.
+    fn calendar_base(
+        &self, horizon: f64, span: f64, laws: &[&super::smdp::ReviewLaw], constraints: &OperatingConstraints, windows: &ValueWindows<'_>,
+        work: &mut dyn SolverWork,
+    ) -> Result<CalendarBase> {
+        let terminal = self.states.iter().zip(&self.terminal_points).map(|(state, terminal)| terminal.as_ref()
+            .and_then(|terminal| point_score(constraints, terminal))
+            .ok_or_else(|| format!("Unknown: the terminal disposal of {} lots has no point law", state.lots)))
+            .collect::<Result<Vec<f64>>>()?;
+        let holding: Vec<f64> = self.states.iter().map(|state| state.wait.0 / state.wait.1).collect();
+        let step_seconds = laws.iter().enumerate().filter_map(|(at, law)| {
+            let moves: f64 = law.successors.iter().filter(|&&(target, _)| target != at).map(|&(_, probability)| probability).sum();
+            (moves > 0.0).then(|| law.seconds / moves)
+        }).fold(horizon, f64::min);
+        // The window of a whole cycle's reads (`calendar::CycleWindow`): the
+        // cycles' length tail at the review's step doubled to the horizon,
+        // cut where its mass, over the cycles of the recursion's span,
+        // moves a value by less than a quarter of what the ranking resolves
+        // across the terminal disposal's range (the same quarter the
+        // calendar's precision takes, `kernel::CalendarRequest`); the
+        // tail's seconds past it are summed over the later times read, and
+        // what is left at the last has no end read.
+        let quoting = self.states.iter().any(|state| state.reference_action.is_some());
+        let window = if quoting {
+            let first = laws.iter().map(|law| law.seconds).fold(f64::INFINITY, f64::min);
+            let mut times = Vec::new();
+            let mut time = first;
+            while time.is_finite() && time > 0.0 && time < horizon {
+                times.push(time);
+                time *= 2.0;
+            }
+            times.push(horizon);
+            work.charge(times.len())?;
+            let tails = (windows.cycle_tail.borrow_mut())(&times, work)?;
+            if tails.len() != times.len() || tails.iter().any(|tail| !(0.0..=1.0).contains(tail)) {
+                return Err("invalid cycle length tail".into());
+            }
+            let disposal_range = terminal.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - terminal.iter().copied().fold(f64::INFINITY, f64::min);
+            // Every cycle of the recursion's span leaves its tail: the
+            // quarter is shared among the cycles the span holds at the
+            // shortest quote's mean.
+            let shortest = self.states.iter().zip(laws).filter(|(state, _)| state.reference_action.is_some())
+                .map(|(_, law)| law.seconds).fold(f64::INFINITY, f64::min);
+            let cycles = if shortest.is_finite() && shortest > 0.0 { (span / shortest).max(1.0) } else { 1.0 };
+            let target = windows.resolution / (4.0 * disposal_range.max(windows.resolution) * cycles);
+            let cut = tails.iter().position(|&tail| tail <= target).unwrap_or(tails.len() - 1);
+            let beyond_seconds: f64 = (cut..times.len() - 1).map(|at| tails[at] * (times[at + 1] - times[at])).sum();
+            super::calendar::CycleWindow {
+                seconds: times[cut], mass: tails[cut], beyond_seconds, unresolved: tails[tails.len() - 1],
+            }
+        } else {
+            super::calendar::CycleWindow { seconds: horizon, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0 }
+        };
+        Ok(CalendarBase { terminal, holding, step_seconds, window })
+    }
+
+    /// The transients of the policy `laws` computed on the whole cycles
+    /// (#407 P0 A, `calendar::Band`), each a recursion that stops where its
+    /// band is narrowest: the terminal disposal's (from the operating end
+    /// with no settlement, when the published cycles carry their truncations
+    /// at the calendar's nodes: the cycles that run into the end are cut
+    /// there), and one settlement's per unit of cash (from a settlement
+    /// paid on the long-run line; the cash the largest of `settlements`, the
+    /// band divided by it). The recursion is linear and the same at every
+    /// time past the end's reads, so the value at a time is the line, the
+    /// terminal response there and each settlement's cash times the unit
+    /// response at the time elapsed since it. Each band is requested within
+    /// its share of a quarter of what the ranking resolves, one share per
+    /// boundary below the read window. None where a recursion gave no band
+    /// before `low` (or its error has no bound).
+    #[allow(clippy::too_many_arguments)]
+    fn responses(
+        &self, horizon: f64, low: f64, laws: &[&super::smdp::ReviewLaw], allocations: &[Option<super::kernel::CycleAllocation>],
+        solution: &super::smdp::Solution, classes: &[Option<usize>], settlements: &[(f64, f64)], constraints: &OperatingConstraints,
+        windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
+    ) -> Result<(Option<Response>, Option<Response>)> {
+        use super::calendar::{BandRequest, CalendarInputs, CalendarStart, calendar_values};
+        let count = self.states.len();
+        if !(low > 0.0) {
+            return Ok((None, None));
+        }
+        let CalendarBase { terminal, holding, step_seconds, window } = self.calendar_base(horizon, horizon, laws, constraints, windows, work)?;
+        let width = windows.resolution / (2.0 * (settlements.len() + 1) as f64);
+        let lots: Vec<i64> = self.states.iter().map(|state| state.lots).collect();
+        let mut run = |name: &str, funding: Vec<(f64, f64)>, start: Option<CalendarStart>, scale: f64, work: &mut dyn SolverWork| -> Result<Option<Response>> {
+            let origin = start.as_ref().map_or(0.0, |start| start.time);
+            let inputs = CalendarInputs {
+                lots: lots.clone(), actions: self.calendar_actions(allocations)?, holding: &holding, terminal: &terminal, funding,
+                request_weight: constraints.resources[super::reward::REQUESTS],
+                capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
+                gain: &solution.gain, bias: &solution.bias, step_seconds, window, resolution: windows.resolution, start,
+                band: Some(BandRequest { groups: classes, width }),
+            };
+            let band = match calendar_values(&inputs, horizon, low, low, None, work) {
+                Ok(output) => output.band,
+                Err(reason) if reason.starts_with("Unknown") => {
+                    eprintln!("inventory values: no band of the {name} response ({reason})");
+                    return Ok(None);
+                }
+                Err(reason) => return Err(reason),
+            };
+            let Some(band) = band else {
+                eprintln!("inventory values: no band of the {name} response within {:.0} s", low - origin);
+                return Ok(None);
+            };
+            eprintln!("inventory values: band of the {name} response {:.0} s after its boundary ({} whole-cycle times): width {:.3e} (requested {width:.3e}, {}), the values' own amplitude {:.3e}, tail {:.3e}/s; the line's defect under the calendar's cycles {:.3e} (residual {:.3e})",
+                band.time - origin, band.steps, band.width, if band.resolved { "resolved" } else { "numerically unresolved" }, band.amplitude,
+                band.tail, band.defect, band.defect_residual);
+            Ok(Some(Response {
+                from: band.time - origin, middle: band.middle.iter().map(|middle| middle / scale).collect(),
+                half: band.half.iter().map(|half| half / scale).collect(), tail: band.tail / scale,
+            }))
+        };
+        let cut = self.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
+            .all(|cycle| !cycle.truncated.is_empty());
+        let end = if cut {
+            let funding = self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0)
+                .map(|cash| cash.point_cash_per_long_lot.map(|per_lot| (cash.remaining_seconds, per_lot))
+                    .ok_or_else(|| -> String { "Unknown: a Funding settlement's cash has no point law".into() }))
+                .collect::<Result<Vec<_>>>()?;
+            run("terminal disposal's", funding, None, 1.0, work)?
+        } else {
+            None
+        };
+        let largest = settlements.iter().map(|&(_, cash)| cash.abs()).fold(0.0_f64, f64::max);
+        let unit = match settlements.first() {
+            Some(&(time, _)) if largest > 0.0 && time < low => {
+                let start = CalendarStart {
+                    time,
+                    values: (0..count).map(|at| solution.gain[at] * time + solution.bias[at] + largest * lots[at] as f64).collect(),
+                    errors: vec![0.0; count], line: solution.bias.clone(),
+                    // The line below the settlement is this response's own
+                    // start: exact at every time a cycle reads.
+                    below: vec![(time - horizon, 0.0)], exact: vec![true; count], lacking: vec![false; count], hull: 0.0,
+                };
+                run("settlement's", vec![(time, largest)], Some(start), largest, work)?
+            }
+            _ => None,
+        };
+        Ok((end, unit))
     }
 
     /// Whether the values of the policy `laws` (evaluated as `solution`) may
@@ -1624,18 +1812,24 @@ impl InventoryPolicy {
     /// boundary below it, bounded by the embedded chain, is within the
     /// ranking precision at its start: the parts of such a publication, and
     /// why it is near a boundary when the bound is above the precision (the
-    /// calendar is solved then). Ok(Err(reason)) when the read window holds
-    /// a settlement (no such publication).
+    /// calendar is solved then); and, when the read window holds a
+    /// settlement (no such publication: the parts are those of the
+    /// boundary below the window, for the recursion's start), which.
+    ///
+    /// With every cycle read whole (`whole`, #407 P0 A) the transients are
+    /// also computed (`responses`): the bound is then the bands' where
+    /// they are narrower, and where the terminal disposal's band holds the
+    /// classes' constants are its middles.
     #[allow(clippy::too_many_arguments)]
     fn far_test(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
+        allocations: &[Option<super::kernel::CycleAllocation>], whole: bool,
         solution: &super::smdp::Solution, constraints: &OperatingConstraints, windows: &ValueWindows<'_>, work: &mut dyn SolverWork,
-    ) -> Result<std::result::Result<(FarParts, Option<String>), String>> {
+    ) -> Result<(FarParts, Option<String>, Option<String>)> {
         let count = self.states.len();
         let low = (earliest_clock - window).max(0.0);
-        if let Some(cash) = self.funding.iter().find(|cash| low < cash.remaining_seconds && cash.remaining_seconds <= now) {
-            return Ok(Err(format!("a settlement at {:.0} s lies inside the read window [{low:.0}, {now:.0}] s", cash.remaining_seconds)));
-        }
+        let inside = self.funding.iter().find(|cash| low < cash.remaining_seconds && cash.remaining_seconds <= now)
+            .map(|cash| format!("a settlement at {:.0} s lies inside the read window [{low:.0}, {now:.0}] s", cash.remaining_seconds));
         work.charge(count.saturating_mul(laws.iter().map(|law| law.successors.len()).max().unwrap_or(1).max(1)).saturating_mul(4))?;
         reserve_solver_items::<f64>(work, count.saturating_mul(8))?;
             // The closed class each state is absorbed into: its own, or for a
@@ -1737,14 +1931,34 @@ impl InventoryPolicy {
             let floor = windows.resolution / 2.0 / (disposal_range + in_flight(0.0)).max(windows.resolution);
             let contraction = super::transient::Contraction::of(laws, solution, &quoting, floor, limit.max(1), work)?;
             // The span at each boundary and the transient it leaves at the
-            // next one, from the operating end up.
-            let mut running = windows.running.borrow_mut();
+            // next one, from the operating end up. A step's length exceeds v
+            // with probability within the cycles' length tail and, by
+            // Markov's inequality, within the longest mean cycle over v (the
+            // Post's answer delay included), from any state and whatever
+            // the steps before it: the steps of the real embedded chain
+            // are dominated one by one, which is what the bound on their
+            // sum needs (`transient`).
+            let longest = (0..count).filter_map(|at| self.states[at].reference_action.as_ref().map(|quote| {
+                laws[at].seconds + quote.cycle.as_deref().map_or(0.0, |cycle| cycle.post.seconds.1)
+            })).fold(0.0_f64, f64::max);
+            // The transients as computed on the whole cycles (`responses`).
+            let (terminal_band, funding_band) = if whole && quoting.iter().any(|&quotes| quotes) {
+                self.responses(horizon, low, laws, allocations, solution, &classes, &boundaries[1..], constraints, windows, work)?
+            } else {
+                (None, None)
+            };
+            let mut tail = windows.running.borrow_mut();
+            let mut capped = |seconds: &[f64], work: &mut dyn SolverWork| -> Result<Vec<f64>> {
+                let tails = (**tail)(seconds, work)?;
+                Ok(tails.into_iter().zip(seconds).map(|(tail, &v)| if v > 0.0 { tail.min(longest / v) } else { tail }).collect())
+            };
+            let running: &mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>> = &mut capped;
             let mut passed = at_end;
             let mut constants = constants_after(passed, work)?;
             // At the end V = the disposal (and its settlement); A = b + d∞.
             // Where d∞ is known, their distance; inside a closed class of
-            // quotes (d∞ not known, the differences contract), the range of
-            // V − b over the class.
+            // quotes (d∞ not known; its differences stay within their span,
+            // `transient`), the range of V − b over the class.
             let deviation = |at: usize| terminal[at] + at_end * self.states[at].lots as f64 - solution.bias[at];
             let mut class_range: std::collections::HashMap<usize, (f64, f64)> = std::collections::HashMap::new();
             for at in (0..count).filter(|&at| constants[at].is_none()) {
@@ -1756,10 +1970,15 @@ impl InventoryPolicy {
             let mut span = (0..count).filter_map(|at| constants[at].map(|constant| (deviation(at) - constant).abs()))
                 .chain(class_range.values().map(|&(low, high)| high - low))
                 .fold(0.0_f64, f64::max) + in_flight(0.0);
+            let terminal_span = span;
+            // Per settlement, what it adds to the span at it.
+            let mut increments: Vec<f64> = Vec::with_capacity(boundaries.len());
+            let mixed = (0..count).any(|at| constants[at].is_none() && classes[at].is_none());
+            let known: Vec<bool> = constants.iter().map(Option::is_some).collect();
             let mut start = None;
             for pair in boundaries.windows(2) {
                 let ((from, _), (to, cash)) = (pair[0], pair[1]);
-                let carried = contraction.bound(from, to - from, span, &mut **running, work)?.bound;
+                let carried = contraction.bound(from, to - from, span, &mut *running, work)?.bound;
                 // The values at this settlement, paid: the previous segment's
                 // line, within its transient carried here.
                 // A closed class of quotes (and a transient state absorbed
@@ -1789,18 +2008,90 @@ impl InventoryPolicy {
                 // values pay it on the inventory where the chain is absorbed.
                 let jump = (0..count).filter(|&at| unknown_lots[at] <= f64::EPSILON)
                     .map(|at| (self.states[at].lots as f64 - absorbed_lots[at]).abs()).fold(0.0_f64, f64::max);
+                increments.push(cash.abs() * jump + in_flight(cash));
                 span = carried + cash.abs() * jump + in_flight(cash);
+            }
+            // The bound from the bands (#407 P0 A), where they hold at
+            // `time`, their tails grown to `until`, over the settlements
+            // `boundaries[1..upto]`: the terminal disposal's response and
+            // each settlement's (its cash times the unit response at its
+            // own elapsed time) add, the recursion being linear. With the
+            // terminal band and every settlement's: the bands' middles are
+            // the constants (returned per state), the error their half
+            // widths. Else the terminal transient is within its span as
+            // carried from the end, each settlement's within the less of
+            // what it adds to the span and its band about the published
+            // line (a class without its constant: about the band's middle,
+            // common to the class; a known constant: the band's distance
+            // from it), and the constants stay as they are.
+            let moving: Vec<usize> = (0..count).filter(|&at| !waits_for_ever(at)).collect();
+            let banded = |time: f64, until: f64, upto: usize, running: &mut dyn FnMut(&[f64], &mut dyn SolverWork) -> Result<Vec<f64>>,
+                          work: &mut dyn SolverWork| -> Result<(f64, Option<Vec<f64>>)> {
+                let settled = &boundaries[1..upto];
+                let funded = funding_band.as_ref().filter(|band| settled.iter().all(|&(at, _)| time - at >= band.from));
+                if let (Some(end), true) = (terminal_band.as_ref().filter(|band| time >= band.from), settled.is_empty() || funded.is_some()) {
+                    let mut constants = end.middle.clone();
+                    let mut errors: Vec<f64> = end.half.iter().map(|half| half + end.tail * (until - end.from)).collect();
+                    if let Some(unit) = funded {
+                        for &(at, cash) in settled {
+                            for state in 0..count {
+                                constants[state] += cash * unit.middle[state];
+                                errors[state] += cash.abs() * (unit.half[state] + unit.tail * (until - at - unit.from));
+                            }
+                        }
+                    }
+                    return Ok((moving.iter().map(|&at| errors[at]).fold(0.0_f64, f64::max), Some(constants)));
+                }
+                let mut error = contraction.bound(0.0, time, terminal_span, running, work)?.bound;
+                for (&(at, cash), &added) in settled.iter().zip(&increments) {
+                    error += match funding_band.as_ref().filter(|band| !mixed && time - at >= band.from) {
+                        Some(unit) => {
+                            let about = moving.iter().map(|&state| unit.half[state]
+                                + if known[state] { (unit.middle[state] - absorbed_lots[state]).abs() } else { 0.0 }).fold(0.0_f64, f64::max);
+                            added.min(cash.abs() * (about + unit.tail * (until - at - unit.from)))
+                        }
+                        None => added,
+                    };
+                }
+                Ok((error, None))
+            };
+            // The start's error from the bands: with the constants, the
+            // previous segment's line is the bands' and holds within the
+            // error from where the last band before it does.
+            let mut start_banded = false;
+            if let (Some(start), true) = (start.as_mut(), boundaries.len() >= 2) {
+                let upto = boundaries.len() - 1;
+                let (to, cash) = boundaries[upto];
+                let (error, banded_constants) = banded(to, to, upto, &mut *running, work)?;
+                if let (Some(banded_constants), Some(end)) = (banded_constants, terminal_band.as_ref()) {
+                    let from = boundaries[1..upto].iter().filter_map(|&(at, _)| funding_band.as_ref().map(|band| at + band.from))
+                        .fold(end.from, f64::max);
+                    for &at in &moving {
+                        start.line[at] = solution.bias[at] + banded_constants[at];
+                        start.values[at] = solution.gain[at] * to + start.line[at] + cash * self.states[at].lots as f64;
+                        start.errors[at] = error;
+                        start.unknown[at] = None;
+                    }
+                    start.below = vec![(from, error)];
+                    start.hull = error;
+                    start_banded = true;
+                } else if error < start.below[1].1 {
+                    for &at in &moving {
+                        start.errors[at] = error;
+                    }
+                    start.below[1].1 = error;
+                }
             }
             // Below the start, back to the boundary before it: the bound at
             // the elapsed times (to − from)/2^j, one per power of the
             // contraction, nonincreasing in the elapsed time (only the
             // last settlement's start is read).
-            if let (Some(start), Some(&[(from, _), _])) = (start.as_mut(), boundaries.len().checked_sub(2).map(|at| &boundaries[at..])) {
+            if let (Some(start), Some(&[(from, _), _]), false) = (start.as_mut(), boundaries.len().checked_sub(2).map(|at| &boundaries[at..]), start_banded) {
                 let (to, hull, carried) = (start.time, start.hull, start.below[1].1);
                 let mut below = vec![(from, hull)];
                 for j in (1..contraction.powers.len()).rev() {
                     let elapsed = (to - from) / (1u64 << j.min(63)) as f64;
-                    below.push((from + elapsed, contraction.bound(from, elapsed, hull, &mut **running, work)?.bound));
+                    below.push((from + elapsed, contraction.bound(from, elapsed, hull, &mut *running, work)?.bound));
                 }
                 below.push((to, carried));
                 for at in (0..below.len() - 1).rev() {
@@ -1809,13 +2100,32 @@ impl InventoryPolicy {
                 start.below = below;
             }
             let (boundary, _) = *boundaries.last().ok_or("no boundary below the read window")?;
-            let mut bound = contraction.bound(boundary, low - boundary, span, &mut **running, work)?;
-            bound.window = contraction.window(span, windows.resolution, horizon - boundary, &mut **running, work)?;
-            let near = (!(bound.bound <= windows.resolution)).then(|| format!(
-                "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}), above the ranking precision {:.3e}; window {:?}",
+            let mut bound = contraction.bound(boundary, low - boundary, span, &mut *running, work)?;
+            bound.window = contraction.window(span, windows.resolution, horizon - boundary, &mut *running, work)?;
+            let (banded_error, banded_constants) = banded(low, now, boundaries.len(), &mut *running, work)?;
+            let mut near = (!(bound.bound.min(banded_error) <= windows.resolution)).then(|| format!(
+                "the transient {:.0} s after the boundary at {boundary:.0} s is bounded by {:.3e} (k {}, unabsorbed {:.3e}, running {:.3e}, span {:.3e}; by the bands {banded_error:.3e}), above the ranking precision {:.3e}; window {:?}",
                 bound.elapsed, bound.bound, bound.steps, bound.unabsorbed, bound.running, bound.span, windows.resolution, bound.window));
+            if let Some(banded_constants) = banded_constants {
+                // Every transient below the read window is past its band:
+                // the values are the line with the bands' middles as the
+                // constants, within the bands. No recursion from the
+                // boundary narrows them (its error only grows from the
+                // start's, `calendar::Band`); above the ranking precision
+                // they are published as they are, numerically unresolved.
+                for &at in &moving {
+                    constants[at] = Some(banded_constants[at]);
+                }
+                if let Some(reason) = near.take() {
+                    eprintln!("inventory values numerically unresolved: {reason}; the bands are the narrowest the whole cycles' recursion gives");
+                }
+                bound.span = banded_error;
+                bound.bound = banded_error;
+            } else {
+                bound.bound = bound.bound.min(banded_error);
+            }
             let exact = (0..count).map(waits_for_ever).collect();
-            Ok(Ok((FarParts { bound, constants, classes, exact, start }, near)))
+            Ok((FarParts { bound, constants, classes, exact, start }, near, inside))
     }
 
     /// The reference policy and its published values (#407 K5/K6).
@@ -1910,19 +2220,18 @@ impl InventoryPolicy {
             let law = cycle.law(allocation).ok()?;
             let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
             reward += holding[at] * law.rejected_seconds;
-            let mut successors = Vec::with_capacity(law.reach.len() + 1);
+            let mut successors = Vec::with_capacity(law.ended.len());
             // The rejected mass ends back at `at`, with the unfilled.
-            let (mut above, mut rested) = (1.0, 0.0);
-            for filled in 0..=law.reach.len() {
-                let target = usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count)?;
-                let next = law.reach.get(filled).copied().unwrap_or(0.0);
-                if above - next > 0.0 {
-                    successors.push((target, above - next));
+            for (filled, (&ended, &seconds)) in law.ended.iter().zip(&law.holding).enumerate() {
+                let target = usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count);
+                let mass = ended + if filled == 0 { law.rejected } else { 0.0 };
+                // An inventory the cycle neither ends at nor passes may lie
+                // outside the lattice.
+                if mass > 0.0 {
+                    successors.push((target?, mass));
                 }
-                above = next;
-                if let Some(&rest) = law.rest.get(filled) {
-                    reward += holding[target] * (rest - rested);
-                    rested = rest;
+                if seconds != 0.0 {
+                    reward += holding[target?] * seconds;
                 }
             }
             let review = ReviewLaw { reward, seconds: law.seconds, successors };
@@ -1935,10 +2244,10 @@ impl InventoryPolicy {
         // comparison is linear in the allocation: each row's accepted law
         // and a rejection are valued by (P g, R + P b − g τ) at `at`.
         let worst_law = |cycle: &ReferenceCycle, at: usize, solution: &Solution, work: &mut dyn SolverWork|
-            -> Result<Option<(ReviewLaw, f64)>>
+            -> Result<Option<(ReviewLaw, f64, CycleAllocation)>>
         {
             let rows = cycle.rows.len();
-            work.charge(rows.saturating_mul(cycle.rows.first().map_or(0, |row| row.reach.len()) + 4))?;
+            work.charge(rows.saturating_mul(cycle.rows.first().map_or(0, |row| row.ended.len()) + 4))?;
             let mut accepted = Vec::with_capacity(rows);
             for row in 0..rows {
                 let mut unit = vec![0.0; rows];
@@ -1952,7 +2261,7 @@ impl InventoryPolicy {
             let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
             let tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
             let allocation = cycle.worst(&accepted, rejected, per_second, tolerance, work)?;
-            Ok(cycle_law(cycle, &allocation, at))
+            Ok(cycle_law(cycle, &allocation, at).map(|(law, requests)| (law, requests, allocation)))
         };
         // A fixed policy of cycles valued at its worst joint laws: the
         // allocation of each state against the policy's own values, until
@@ -1961,10 +2270,10 @@ impl InventoryPolicy {
         // its finitely many greedy allocations). `from` seeds the first
         // allocation.
         let robust = |cycles: &[Option<&ReferenceCycle>], from: &Solution, work: &mut dyn SolverWork|
-            -> std::result::Result<(Solution, Vec<Option<(ReviewLaw, f64)>>), SmdpFailure>
+            -> std::result::Result<(Solution, Vec<Option<(ReviewLaw, f64, CycleAllocation)>>), SmdpFailure>
         {
             let mut solution = from.clone();
-            let mut laws: Vec<Option<(ReviewLaw, f64)>> = vec![None; count];
+            let mut laws: Vec<Option<(ReviewLaw, f64, CycleAllocation)>> = vec![None; count];
             for round in 0..=count.saturating_add(2) {
                 let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
                 let gain_tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
@@ -1976,7 +2285,7 @@ impl InventoryPolicy {
                         .ok_or_else(|| SmdpFailure::from(String::from("SMDP policy quote left the lattice")))?;
                     let lower = match &laws[at] {
                         None => true,
-                        Some((current, _)) => {
+                        Some((current, _, _)) => {
                             let (gain, current_gain) = (candidate.0.expected_gain(&solution), current.expected_gain(&solution));
                             gain < current_gain - gain_tolerance
                                 || (gain <= current_gain + gain_tolerance
@@ -2072,7 +2381,7 @@ impl InventoryPolicy {
             // `policy[at]` is None for Wait or the scanned quote; a policy is
             // valued at its worst joint laws (`robust`).
             let evaluate_policy = |policy: &[Option<usize>], from: &Solution, work: &mut dyn SolverWork|
-                -> std::result::Result<(Solution, Vec<Option<(ReviewLaw, f64)>>), SmdpFailure>
+                -> std::result::Result<(Solution, Vec<Option<(ReviewLaw, f64, CycleAllocation)>>), SmdpFailure>
             {
                 let cycles: Vec<Option<&ReferenceCycle>> = policy.iter().map(|choice| choice.map(|k| &*quotes[k].0)).collect();
                 robust(&cycles, from, work)
@@ -2169,7 +2478,7 @@ impl InventoryPolicy {
                     for k in 0..quotes.len() {
                         match legal_at(&mut legality, at, k, work) {
                             Ok(true) => match worst_law(&quotes[k].0, at, &solution, work) {
-                                Ok(Some((law, _))) => ranked.push((Some(k), totals(&law, at))),
+                                Ok(Some((law, _, _))) => ranked.push((Some(k), totals(&law, at))),
                                 Ok(None) => {}
                                 Err(reason) if solver_resource_exhausted(&reason) => {
                                     stopped = SolveStop::Resources { reason };
@@ -2401,18 +2710,28 @@ impl InventoryPolicy {
         // is solved, on the calendar requested then (once) and the published
         // quotes valued again on it (their cycles cut at its nodes).
         type Scan<'s> = dyn FnMut(i64, Option<&ReferenceQuote>, usize, &mut dyn SolverWork) -> Result<(Vec<ReferenceQuote>, Option<usize>)> + 's;
-        let evaluate = |policy: &mut Self, published_laws: &[Option<ReviewLaw>], deadline: Option<std::time::Instant>,
-                        scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
+        let evaluate = |policy: &mut Self, published_laws: &[Option<ReviewLaw>], allocations: &[Option<CycleAllocation>],
+                        deadline: Option<std::time::Instant>, scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
                 .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
             let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
-            let (parts, mut near) = match policy.far_test(horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows, work)? {
-                Ok((parts, near)) => (Some(parts), near),
-                Err(reason) => (None, Some(reason)),
-            };
-            if let Some(reason) = &near && !value_windows.calendar_ready.get() {
+            let whole = policy.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
+                .all(|cycle| cycle.unanswered <= 0.0 && cycle.post.never <= 0.0);
+            let (parts, near, inside) = policy.far_test(horizon, now, remaining.lower, window, &published, allocations, whole, &reference, constraints, value_windows, work)?;
+            let (parts, near) = (Some(parts), near.or_else(|| inside.clone()));
+            // A recursion that starts at the settlement below the read window
+            // reads every cycle whole (`calendar::calendar_values`): only one
+            // that starts at the operating end closes cycles there, or one
+            // whose command laws leave a share never answered, needs them
+            // cut at the calendar's nodes.
+            let low = (remaining.lower - window).max(0.0);
+            let from_settlement = whole && parts.as_ref().and_then(|parts| parts.start.as_ref()).is_some_and(|start| start.time <= low);
+            if let Some(reason) = &near && from_settlement {
+                eprintln!("inventory values near a boundary: {reason}; the recursion starts at the settlement below the read window, every cycle read whole");
+            }
+            if let Some(reason) = &near && !from_settlement && !value_windows.calendar_ready.get() {
                 eprintln!("inventory values near a boundary: {reason}; the calendar is solved");
                 value_windows.calendar_ready.set(true);
                 // The published quotes valued again on the calendar, kept
@@ -2448,101 +2767,125 @@ impl InventoryPolicy {
             }
             // Near a boundary without a calendar, the long-run reference and
             // the transient bound as its error.
-            let far_publication = parts.is_some() && (near.is_none() || value_windows.calendar_failed.get());
-            if parts.is_none() && near.is_none() {
-                near = Some("no far-from-boundary publication".into());
-            }
+            let far_publication = inside.is_none() && (near.is_none() || value_windows.calendar_failed.get());
             let computed = policy.finite_horizon_values(
-                horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution, parts.clone(),
+                horizon, now, remaining.lower, window, &published, allocations, &reference, constraints, value_windows, parts.clone(),
                 far_publication, if far_publication { deadline } else { None }, work,
             );
             // A recursion stopped before the clock publishes nothing; the
             // long-run reference within the transient bound stands instead
             // as its error, and the stop is reported.
-            let (values, at_now, slope, (stopped, completed, measured)) = match (computed, parts) {
-                (Err(reason), Some(parts)) if !far_publication && reason.starts_with("Unknown: calendar recursion stopped") => {
+            let (values, at_now, slope, compared, (stopped, completed, measured)) = match (computed, parts) {
+                (Err(reason), Some(parts)) if !far_publication && inside.is_none() && reason.starts_with("Unknown: calendar recursion stopped") => {
                     eprintln!("inventory values: {reason}; the long-run reference within the transient bound instead");
                     value_windows.calendar_failed.set(true);
-                    let (values, at_now, slope, (_, _, measured)) = policy.finite_horizon_values(
-                        horizon, now, remaining.lower, window, &published, &reference, constraints, value_windows.resolution,
+                    let (values, at_now, slope, compared, (_, _, measured)) = policy.finite_horizon_values(
+                        horizon, now, remaining.lower, window, &published, allocations, &reference, constraints, value_windows,
                         Some(parts), true, deadline, work,
                     )?;
-                    (values, at_now, slope, (Some(reason), 0.0, measured))
+                    (values, at_now, slope, compared, (Some(reason), 0.0, measured))
                 }
                 (computed, _) => computed?,
             };
-            Ok::<_, String>((values, at_now, slope, reference, stopped, completed, measured, near))
+            Ok::<_, String>((values, at_now, slope, compared, reference, stopped, completed, measured, near))
         };
-        // r_a + Σ P_a [V(now) − τ_a ∂V/∂t] − V(now): an action's total over
-        // its own duration against the same values, less waiting's. A quote
-        // is its cycle at the joint law of its acceptance and its rows that
-        // is worst under these finite-horizon values (final design §6/§7,
-        // `ReferenceCycle::worst`): each row's accepted law totals with its
-        // own successors and duration, a rejection is one request back at
-        // the state, each second it waits for its receipt its holding reward
-        // and margin less the state's own ∂V/∂t; the total is linear in the
-        // allocation, so the greedy allocation is the infimum. Far from
-        // every boundary (`FarValues`) a quote whose successors leave its
-        // closed class reads the unknown difference of class constants: it
-        // has no advantage here, and keeps its place.
-        let advantages = |policy: &Self, values: &InventoryValues, at_now: &[f64], slope: &[f64], work: &mut dyn SolverWork|
-            -> Result<Vec<Option<f64>>>
+        // A quote's advantage at the clock over waiting at its state through
+        // the same clock, and the bound on its error (#407 P0 A: one
+        // conditional clock for both sides):
+        //   B − h_i E[σ] + Σ_j ∫ (V_j − V_i)(t − s) K_ij(ds),
+        // the infimum over the joint laws of its acceptance and its rows
+        // (final design §6/§7, `ReferenceCycle::worst`: linear in the
+        // allocation, so the greedy one). Where the calendar read the cycle
+        // whole it is the calendar's (`calendar::CalendarOutput::
+        // advantages`). Elsewhere (far from every boundary, or cut at the
+        // nodes near the operating end) each value is its line at the clock,
+        // V_j(t − s) = V_j(t) − s ∂V_j/∂t, each successor by its own mass and
+        // its own first moment of σ, within the published errors of the
+        // values that differ. A rejection is one request and the quote's
+        // margin until its receipt, back at the state. A quote whose
+        // successors leave its closed class where the classes' constants are
+        // not known has no advantage here, and keeps its place.
+        let advantages = |policy: &Self, values: &InventoryValues, at_now: &[f64], slope: &[f64], compared: &[Option<(f64, f64)>],
+                          work: &mut dyn SolverWork| -> Result<Vec<Option<(f64, f64)>>>
         {
-            let total = |law: &ReviewLaw, at: usize| -> f64 {
-                law.reward - at_now[at]
-                    + law.successors.iter().map(|&(target, probability)| probability * (at_now[target] - slope[target] * law.seconds)).sum::<f64>()
-            };
-            let within_class = |law: &ReviewLaw, at: usize| law.successors.iter().all(|&(target, _)| values.comparable(target, at));
+            let errors: Vec<f64> = values.value_errors.last().map_or_else(|| vec![0.0; count], |errors| errors.clone());
             let mut advantage = vec![None; count];
             for at in 0..count {
                 let Some(cycle) = policy.states[at].reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()) else { continue };
                 let rows = cycle.rows.len();
-                work.charge(rows.saturating_mul(cycle.rows.first().map_or(0, |row| row.reach.len()) + 4))?;
-                let mut accepted = Vec::with_capacity(rows);
+                let width = cycle.rows.first().map_or(0, |row| row.ended.len());
+                work.charge(rows.saturating_mul(2 * width + 4))?;
+                let targets: Vec<Option<usize>> = (0..width)
+                    .map(|filled| usize::try_from(at as i64 + i64::from(cycle.side) * filled as i64).ok().filter(|&target| target < count)).collect();
+                let reached = |row: &super::kernel::CycleRow| (0..width).filter(|&k| row.ended[k] != 0.0 || row.holding[k] != 0.0)
+                    .map(|k| targets[k]).collect::<Option<Vec<usize>>>();
                 let mut comparable = true;
-                for row in 0..rows {
-                    let mut unit = vec![0.0; rows];
-                    unit[row] = 1.0;
-                    let one = CycleAllocation { accepted: unit, rejected: 0.0, rejected_seconds: 0.0 };
-                    let (law, _) = cycle_law(cycle, &one, at).ok_or("SMDP policy quote left the lattice")?;
-                    comparable &= within_class(&law, at);
-                    accepted.push((0.0, total(&law, at)));
+                for row in &cycle.rows {
+                    let reached = reached(row).ok_or("SMDP policy quote left the lattice")?;
+                    comparable &= reached.iter().all(|&target| values.comparable(target, at));
                 }
                 if !comparable {
                     continue;
                 }
+                if let Some(compared) = compared[at] {
+                    advantage[at] = Some(compared);
+                    continue;
+                }
+                let mut accepted = Vec::with_capacity(rows);
+                for row in &cycle.rows {
+                    let mut total = row.profit - request_weight * row.requests - capital_weight * row.capital_seconds;
+                    for k in 0..width {
+                        let Some(target) = targets[k] else { continue };
+                        total += holding[target] * row.holding[k] + row.ended[k] * (at_now[target] - at_now[at])
+                            - (slope[target] - slope[at] + holding[at]) * row.ended_seconds[k];
+                    }
+                    accepted.push((0.0, total));
+                }
                 let rejected = (0.0, -request_weight);
-                let per_second = holding[at] - capital_weight * cycle.rejection.margin - slope[at];
+                let per_second = -capital_weight * cycle.rejection.margin;
                 let allocation = cycle.worst(&accepted, rejected, per_second, 0.0, work)?;
                 let worst = allocation.accepted.iter().zip(&accepted).map(|(mass, value)| mass * value.1).sum::<f64>()
                     + allocation.rejected * rejected.1 + per_second * allocation.rejected_seconds;
-                advantage[at] = Some(worst - total(&waits[at], at));
+                // The mass that leaves the state reads its successor's
+                // error and the state's own.
+                let read: f64 = cycle.rows.iter().zip(&allocation.accepted).map(|(row, mass)| {
+                    mass * (1..width).filter_map(|k| targets[k].map(|target| row.ended[k] * (errors[target] + errors[at]))).sum::<f64>()
+                }).sum();
+                advantage[at] = Some((worst, read));
             }
             Ok(advantage)
         };
         // The published quotes at their worst joint laws under the published
         // policy's own values (`robust`), with their expected requests.
-        let joint = |policy: &Self, seed: &Solution, work: &mut dyn SolverWork| -> Result<(Vec<Option<ReviewLaw>>, Vec<f64>)> {
+        type Joint = (Vec<Option<ReviewLaw>>, Vec<f64>, Vec<Option<CycleAllocation>>);
+        let joint = |policy: &Self, seed: &Solution, work: &mut dyn SolverWork| -> Result<Joint> {
             let cycles: Vec<Option<&ReferenceCycle>> = policy.states.iter()
                 .map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref())).collect();
             let (_, laws) = robust(&cycles, seed, work)?;
             let requests = laws.iter().map(|law| law.as_ref().map_or(0.0, |law| law.1)).collect();
-            Ok((laws.into_iter().map(|law| law.map(|law| law.0)).collect(), requests))
+            let (laws, allocations) = laws.into_iter().map(|law| match law {
+                Some((law, _, allocation)) => (Some(law), Some(allocation)),
+                None => (None, None),
+            }).unzip();
+            Ok((laws, requests, allocations))
         };
-        (published_laws, published_requests) = joint(&self, &seed, work)?;
-        let (mut values, at_now, slope, mut reference, mut values_stopped, completed, mut measured_windows, mut near_boundary) =
-            evaluate(&mut self, &published_laws, plan.begin(stages[1], work)?, &mut scan, work)?;
+        // The allocation each published quote's law is at: the finite
+        // calendar values are of the same law.
+        let mut published_allocations: Vec<Option<CycleAllocation>>;
+        (published_laws, published_requests, published_allocations) = joint(&self, &seed, work)?;
+        let (mut values, at_now, slope, compared, mut reference, mut values_stopped, completed, mut measured_windows, mut near_boundary) =
+            evaluate(&mut self, &published_laws, &published_allocations, plan.begin(stages[1], work)?, &mut scan, work)?;
         plan.complete(stages[1], completed);
-        let mut advantage = advantages(&self, &values, &at_now, &slope, work)?;
+        let mut advantage = advantages(&self, &values, &at_now, &slope, &compared, work)?;
         // The decomposition of the best published quote's advantage and of
         // the Wait it is judged against, for the solve's log: reward, the
         // successors' values now, their decline over the action's duration,
         // the state's own value; and the terminal disposal those values end
         // in, with the settlements inside the horizon.
         let best = advantage.iter().enumerate().filter_map(|(at, advantage)| advantage.map(|advantage| (at, advantage)))
-            .max_by(|left, right| left.1.total_cmp(&right.1));
+            .max_by(|left, right| left.1.0.total_cmp(&right.1.0));
         let at_zero = advantage[anchor].map(|advantage| (anchor, advantage));
-        for (at, best) in best.into_iter().chain(at_zero) {
+        for (at, (best, error)) in best.into_iter().chain(at_zero) {
             let terminal_at = |state: usize| self.terminal_points[state].as_ref().and_then(|terminal| point_score(constraints, terminal));
             let parts = |law: &ReviewLaw| {
                 let successors: f64 = law.successors.iter().map(|&(target, probability)| probability * at_now[target]).sum();
@@ -2557,13 +2900,18 @@ impl InventoryPolicy {
                     .map(|next| (at_now[next] - at_now[at], terminal_at(next).zip(terminal_at(at)).map(|(next, here)| next - here)));
                 eprintln!("inventory SMDP quote at {} lots: slope {:.6e}/s, gain {:.6e}/s, last nodes {:?}", self.states[at].lots, slope[at],
                     reference.gain[at], &values.nodes[values.nodes.len().saturating_sub(3)..]);
-                eprintln!("inventory SMDP quote at {} lots: advantage {best:.6e}; V(now) {:.6e}, G {:?}, V−V(q) and G−G(q) at q−1 {:?} q+1 {:?}, settlements {:?}; quote {}; wait {}",
+                eprintln!("inventory SMDP quote at {} lots: advantage {best:.6e} within {error:.3e}; V(now) {:.6e}, G {:?}, V−V(q) and G−G(q) at q−1 {:?} q+1 {:?}, settlements {:?}; quote {}; wait {}",
                     self.states[at].lots, at_now[at], terminal_at(at), neighbour(-1), neighbour(1),
                     self.funding.iter().map(|cash| (cash.remaining_seconds, cash.point_cash_per_long_lot)).collect::<Vec<_>>(),
                     parts(quote), parts(&waits[at]));
             }
         }
-        let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|advantage| !(advantage > 0.0))).collect();
+        // The quotes whose advantage's sign its error leaves open are
+        // reported; a quote without a positive advantage waits.
+        let unresolved = |advantage: &[Option<(f64, f64)>]| advantage.iter().flatten().filter(|(advantage, error)| advantage.abs() <= *error).count();
+        eprintln!("inventory SMDP: {} of {} published quotes' finite-horizon advantages have a sign within their error (unresolved)",
+            unresolved(&advantage), advantage.iter().flatten().count());
+        let reverted: Vec<usize> = (0..count).filter(|&at| advantage[at].is_some_and(|(advantage, _)| !(advantage > 0.0))).collect();
         if !reverted.is_empty() {
             // One judgement, one re-evaluation: the quotes without a
             // positive total advantage wait, and the policy that is left is
@@ -2574,19 +2922,21 @@ impl InventoryPolicy {
                 runner_cycles[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
-            (published_laws, published_requests) = joint(&self, &reference, work)?;
-            let (again, at_now, slope, again_reference, again_stopped, completed, again_windows, again_near) =
-                evaluate(&mut self, &published_laws, plan.begin(stages[2], work)?, &mut scan, work)?;
+            (published_laws, published_requests, published_allocations) = joint(&self, &reference, work)?;
+            let (again, at_now, slope, compared, again_reference, again_stopped, completed, again_windows, again_near) =
+                evaluate(&mut self, &published_laws, &published_allocations, plan.begin(stages[2], work)?, &mut scan, work)?;
             near_boundary = again_near;
             plan.complete(stages[2], completed);
             values = again;
             reference = again_reference;
             values_stopped = again_stopped;
             measured_windows = again_windows;
-            advantage = advantages(&self, &values, &at_now, &slope, work)?;
+            advantage = advantages(&self, &values, &at_now, &slope, &compared, work)?;
+            eprintln!("inventory SMDP: {} of {} published quotes' finite-horizon advantages have a sign within their error after that (unresolved)",
+                unresolved(&advantage), advantage.iter().flatten().count());
         }
         for (state, advantage) in self.states.iter_mut().zip(advantage) {
-            if let (Some(quote), Some(advantage)) = (&mut state.reference_action, advantage) {
+            if let (Some(quote), Some((advantage, _))) = (&mut state.reference_action, advantage) {
                 quote.advantage = advantage;
             }
         }
@@ -2600,7 +2950,7 @@ impl InventoryPolicy {
             runner_laws.push(match runner {
                 Some((geometry, None, by_gain)) => Some((geometry, waits[at].clone(), by_gain)),
                 Some((geometry, Some(cycle), by_gain)) => match worst_law(&cycle, at, &reference, work) {
-                    Ok(Some((law, _))) => Some((geometry, law, by_gain)),
+                    Ok(Some((law, _, _))) => Some((geometry, law, by_gain)),
                     Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
                     Ok(None) | Err(_) => None,
                 },
