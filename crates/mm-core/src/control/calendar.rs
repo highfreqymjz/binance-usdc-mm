@@ -1606,10 +1606,35 @@ fn error_bounds(
 /// The calendar values of the policy (`CalendarInputs`) over [0, horizon],
 /// published from the last calendar time at or below `low` to `now`.
 #[allow(clippy::too_many_arguments)]
+/// The solver's work with where the calendar recursion stands (the time
+/// computed, its step and the times computed so far): an exhausted budget
+/// says where it ran out.
+struct Progressed<'w> {
+    inner: &'w mut dyn SolverWork,
+    at: &'w std::cell::Cell<(f64, f64, usize)>,
+}
+
+impl SolverWork for Progressed<'_> {
+    fn remaining(&self) -> usize { self.inner.remaining() }
+    fn constrain(&mut self, maximum: usize) { self.inner.constrain(maximum) }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.inner.charge(amount).map_err(|reason| {
+            let (time, step, times) = self.at.get();
+            format!("{reason} (calendar at {time:.6} s left, step {step:.3e} s, {times} times computed)")
+        })
+    }
+    fn reserve(&mut self, additional_bytes: usize) -> Result<()> { self.inner.reserve(additional_bytes) }
+    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.inner.reserve_memory(additional_bytes) }
+    fn time_left(&self) -> Option<std::time::Duration> { self.inner.time_left() }
+}
+
 pub(crate) fn calendar_values(
     inputs: &CalendarInputs<'_>, horizon: f64, now: f64, low: f64,
     deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
 ) -> Result<CalendarOutput> {
+    let progress = std::cell::Cell::new((now, 0.0, 0usize));
+    let mut progressed = Progressed { inner: work, at: &progress };
+    let work: &mut dyn SolverWork = &mut progressed;
     let count = inputs.lots.len();
     if count == 0 || inputs.actions.len() != count || inputs.holding.len() != count || inputs.terminal.len() != count
         || inputs.gain.len() != count || inputs.bias.len() != count
@@ -1896,11 +1921,21 @@ pub(crate) fn calendar_values(
     // the longest step that did not amplify the errors more per second.
     let mut grown: Option<(f64, f64)> = None;
     let mut ceiling = f64::INFINITY;
+    // A ceiling holds while what set it can be read: one read window (and
+    // the Post's last delay) past the time it was set. A step that did not
+    // certify, or amplified more per second, did so for what its reads held
+    // then (a jump the window keeps, such as a settlement's cash at the
+    // start); past the window no read holds it, and the step may grow again.
+    let mut ceiling_until = f64::INFINITY;
     // The band requested (`Band`): the narrowest so far; the last whole
     // step's chained cycles (`error_bounds`' z) and largest tail residual.
     let mut best: Option<Band> = None;
     let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
     while previous_time < now {
+        if previous_time >= ceiling_until {
+            ceiling = f64::INFINITY;
+            ceiling_until = f64::INFINITY;
+        }
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
             // The values past here are not computed: no bound on them
@@ -1927,6 +1962,7 @@ pub(crate) fn calendar_values(
         let wanted = if cut || !quotes { spacing } else { step };
         let time = if previous_time + wanted >= next_mandatory || next_mandatory - (previous_time + wanted) <= 1e-9 * wanted { next_mandatory } else { previous_time + wanted };
         let taken = time - previous_time;
+        progress.set((time, taken, output.times));
         let settled = settled_at(time);
         let mut next = vec![0.0; count];
         let mut next_errors = vec![0.0; count];
@@ -2195,6 +2231,7 @@ pub(crate) fn calendar_values(
                 && amplified.is_none_or(|now| now > 2.0 * amplification)
             {
                 ceiling = before;
+                ceiling_until = time + band_window;
                 step = before;
                 continue;
             }
@@ -2233,6 +2270,7 @@ pub(crate) fn calendar_values(
             if !certified && can_halve {
                 step = 0.5 * taken;
                 ceiling = ceiling.min(step);
+                ceiling_until = time + band_window;
                 retry = true;
             } else if certified && ratio > 1.0 && can_halve && pays && !crossing {
                 halved = Some(moving);

@@ -161,7 +161,8 @@ impl SolverWork for ResourceLimitedWork {
 }
 
 pub(crate) fn solver_resource_exhausted(reason: &str) -> bool {
-    reason == "inventory solver budget exhausted"
+    // The calendar adds where it ran out (`calendar::Progressed`).
+    reason.starts_with("inventory solver budget exhausted")
         || reason.starts_with("Unknown: inventory solver resource admission stopped:")
 }
 
