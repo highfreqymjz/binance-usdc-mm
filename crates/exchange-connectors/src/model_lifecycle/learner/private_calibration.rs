@@ -581,7 +581,9 @@ struct AnswerClock {
     /// `ConfirmationLatencyLaw::answered_tail_seconds`.
     tail_seconds: Option<f64>,
     direct: Vec<ConfirmationLatencyPoint>,
-    discretization: [f64; 2],
+    /// (thinning, resolution) of `resolved` and of `direct`
+    /// (`ConfirmationLatencyLaw`).
+    discretization: [(f64, f64); 2],
     step: f64,
 }
 
@@ -606,31 +608,33 @@ fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<(f64, f64)> {
 /// Before each round its convolution buffer is charged to the solver's
 /// memory (`resource_pressure::check_solver_memory`); a round the host
 /// cannot take is not unrolled, nor one after the published error has
-/// reached the whole unit. Returns the law and
-/// sup |published − gone|: the remainder not unrolled (its whole mass),
-/// each round's thinning at its weight, and R's own discretization `error`
-/// through the k-fold convolution (a convolution of laws each within d of
+/// reached the whole unit. Returns the law and the two parts of
+/// sup |published − gone| (`ConfirmationLatencyLaw`): the thinning, each
+/// round's at its weight; and the resolution, the remainder not unrolled
+/// (its whole mass). R's own two parts `error` go through the k-fold
+/// convolution each into its own (a convolution of laws each within d of
 /// its own is within the sum of the d, so round k carries (k + 1)·error).
 /// With no Cancel applied the law is zero everywhere, exactly.
 fn resend_law(
-    resolved: &[ConfirmationLatencyPoint], error: f64, applied: f64, refused: f64, step: f64,
-) -> (Vec<ConfirmationLatencyPoint>, f64) {
+    resolved: &[ConfirmationLatencyPoint], error: (f64, f64), applied: f64, refused: f64, step: f64,
+) -> (Vec<ConfirmationLatencyPoint>, (f64, f64)) {
     if !(applied > 0.0) {
-        return (Vec::new(), 0.0);
+        return (Vec::new(), (0.0, 0.0));
     }
     let clock = atoms_of(resolved);
     let mut current = clock.clone();
     let mut gone: Vec<(f64, f64)> = Vec::new();
-    let (mut weight, mut bound, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64);
+    let (mut weight, mut thinned, mut unresolved, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     loop {
         rounds += 1.0;
         gone.extend(current.iter().map(|(seconds, mass)| (*seconds, applied * weight * mass)));
-        bound += applied * weight * rounds * error;
+        thinned += applied * weight * rounds * error.0;
+        unresolved += applied * weight * rounds * error.1;
         weight *= refused;
         // Stop once the remainder is within one grid step, or once the
         // published error is already the whole unit (further rounds cannot
         // narrow it), or once the host cannot hold the next round.
-        if !(weight > step) || current.is_empty() || bound + weight >= 1.0 {
+        if !(weight > step) || current.is_empty() || thinned + unresolved + weight >= 1.0 {
             break;
         }
         let atoms = current.len().saturating_mul(clock.len());
@@ -646,11 +650,11 @@ fn resend_law(
             }
         }
         let (points, thinning) = thin(next, step);
-        bound += applied * weight * thinning;
+        thinned += applied * weight * thinning;
         current = atoms_of(&points);
     }
     let (points, thinning) = thin(gone, step);
-    (points, (thinning + bound + weight).clamp(0.0, 1.0))
+    (points, ((thinning + thinned).clamp(0.0, 1.0), (unresolved + weight).clamp(0.0, 1.0)))
 }
 
 /// A step law from its atoms (seconds, mass), thinned: a point is kept once
@@ -882,7 +886,7 @@ impl CommandCalibration {
     /// hold is not formed, and the model in force stays.
     fn clock(&self, operation: usize) -> Result<AnswerClock> {
         let empty = || AnswerClock {
-            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [0.0; 2], step: 1.0,
+            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [(0.0, 0.0); 2], step: 1.0,
         };
         let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
             return Ok(empty());
@@ -971,8 +975,8 @@ impl CommandCalibration {
             tail_seconds,
             direct,
             discretization: [
-                (resolved_thinning + base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0),
-                (direct_thinning + base_gap + own_gap(&own.direct)).clamp(0.0, 1.0),
+                (resolved_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0)),
+                (direct_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.direct)).clamp(0.0, 1.0)),
             ],
             step,
         })
@@ -1002,16 +1006,18 @@ impl CommandCalibration {
                 law.rejected[operation] = Some(scaled(&clock.resolved, rejection));
                 if operation == 2 {
                     law.amend_terminated = Some(scaled(&clock.resolved, termination));
-                    law.discretization[3] = clock.discretization[0];
+                    (law.thinning[3], law.resolution[3]) = clock.discretization[0];
                 }
             }
-            law.discretization[operation] = clock.discretization[0];
-            law.direct_discretization[operation] = clock.discretization[1];
+            (law.thinning[operation], law.resolution[operation]) = clock.discretization[0];
+            (law.direct_thinning[operation], law.direct_resolution[operation]) = clock.discretization[1];
             if operation == 1 && let Some((refused, _)) = known && !clock.resolved.is_empty() {
                 let (gone, error) =
                     resend_law(&clock.resolved, clock.discretization[0], 1.0 - refused, refused, clock.step);
                 law.cancel_gone = Some(gone);
-                law.discretization[1] = law.discretization[1].max(error);
+                // Each part bounds both the Cancel's own law and the resend law.
+                law.thinning[1] = law.thinning[1].max(error.0);
+                law.resolution[1] = law.resolution[1].max(error.1);
             }
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
