@@ -296,23 +296,23 @@ mod rejection_support_tests {
     }
 }
 
-/// The most a share of the conditional law (F_c(t) − F_c(a))/S(a) is off
-/// when the estimated answers by the age sum to `answered` and their laws
-/// are within D = `thinning` + `resolution` in all: 2D/s_min with s_min =
-/// 1 − `answered` − D, a lower bound of the true survival that needs the
-/// whole distance. The bound is additive in its numerator, so it is
-/// returned as its two parts, each at most one: [2 thinning/s_min, the
-/// numerical error of the published tables; 2 resolution/s_min, the
-/// statistical error of the identified model] (final design §4, §11).
-/// Where the survival has no positive lower bound nothing is known of the
-/// conditional law and each part is one (`CommandClock::share_error`).
-pub(super) fn conditional_share_parts(answered: f64, thinning: f64, resolution: f64) -> [f64; 2] {
-    let floor = 1.0 - answered - (thinning + resolution);
-    if thinning >= 0.0 && resolution >= 0.0 && floor > 0.0 {
-        [(2.0 * thinning / floor).min(1.0), (2.0 * resolution / floor).min(1.0)]
-    } else {
-        [1.0, 1.0]
+/// Conditional CDF error for two successive comparisons: the published
+/// table against the unthinned model, then that model against its evidence.
+/// Each comparison uses its own survival floor. The published conditional
+/// law must exist for the caller to use either bound.
+pub(super) fn conditional_share_parts(survival: f64, thinning: f64, resolution: f64) -> [f64; 2] {
+    fn bound(distance: f64, survival_floor: f64) -> f64 {
+        if distance == 0.0 {
+            0.0
+        } else if distance.is_finite() && distance > 0.0 && survival_floor > 0.0 {
+            (2.0 * distance / survival_floor).min(1.0)
+        } else {
+            1.0
+        }
     }
+
+    let model_floor = survival - thinning;
+    [bound(thinning, model_floor), bound(resolution, model_floor - resolution)]
 }
 
 /// The point command laws of one execution law (final design §6): the Post
@@ -604,10 +604,8 @@ impl<'a> CommandClock<'a> {
     /// made up: the share keeps its whole feasible support, an error of
     /// one.
     ///
-    /// Returned as [numerical, statistical]: the part of each d that is the
-    /// thinning of the published table and the part that is the resolution
-    /// of its evidence (`conditional_share_parts`). Only the first is a
-    /// NumericalError of the declared model (final design §9, §11).
+    /// Returned as [numerical, statistical] using the separate comparisons
+    /// in `conditional_share_parts` (final design §9, §11).
     pub(super) fn share_error(&self, life: Life, age: f64) -> Result<[f64; 2]> {
         let law = self.law()?;
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
@@ -650,8 +648,12 @@ impl<'a> CommandClock<'a> {
                 Life::Amended | Life::AmendInFlight => d[2].max(d[3]),
             }));
         }
+        let survival = 1.0 - answered;
+        if !(survival > 0.0 && survival <= 1.0) {
+            return Err("Unknown: the published command clock has no conditional law at this age".into());
+        }
         let [thinning, resolution] = self.flight_discretization(life)?;
-        Ok(conditional_share_parts(answered, thinning, resolution))
+        Ok(conditional_share_parts(survival, thinning, resolution))
     }
 
     /// D of the answer laws a flight of this life is read from

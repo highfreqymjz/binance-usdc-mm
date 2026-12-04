@@ -5126,25 +5126,6 @@ pub(super) struct InFlight {
     pub alive: f64,
 }
 
-impl InFlight {
-    /// The most the conditional law above differs from the true one, in
-    /// total mass moved, when the command's answer CDF errs by at most
-    /// `discretization` uniformly (final design §4, the conditional clock of
-    /// a command in flight): min(1, 2 d / s_min) with s_min = max(0, Ŝ(a) −
-    /// d), a proved lower bound of the true survival at that age. Without a
-    /// positive s_min nothing is known of the conditional law and the error
-    /// is its whole mass, one. The caller passes the d of the law it read
-    /// `alive` from (the sum over competing causes when several end the
-    /// flight).
-    pub(super) fn conditional_error(&self, discretization: f64) -> f64 {
-        let floor = self.alive - discretization;
-        if !(discretization >= 0.0) || !(floor > 0.0) {
-            return 1.0;
-        }
-        (2.0 * discretization / floor).min(1.0)
-    }
-}
-
 impl QueueContinuationLaw {
 
     /// The exposure of an order that is still live `elapsed` seconds after
@@ -5152,11 +5133,8 @@ impl QueueContinuationLaw {
     /// with steps at `knots` (increasing): each step of size w at θ is a
     /// window of θ − elapsed seconds with weight w / alive(elapsed), read
     /// linearly between the adjacent published windows. Unknown when a step
-    /// lies past the published windows. When the estimated survival at
-    /// `elapsed` is zero the order is still live against the estimate and no
-    /// conditional law exists: its whole responsibility stays, as a command
-    /// that never answers (`unanswered` one, the order follows the Keep
-    /// policy), and `conditional_error` is one.
+    /// lies past the published windows or the estimated survival at
+    /// `elapsed` is zero.
     pub(super) fn in_flight(
         &self, knots: &[f64], alive: &dyn Fn(f64) -> Result<f64>, elapsed: f64,
     ) -> Result<InFlight> {
@@ -5165,11 +5143,10 @@ impl QueueContinuationLaw {
         if !(start >= 0.0 && start <= 1.0) {
             return Err("Unknown: the command answer law's survival is not a probability".into());
         }
-        let mut flight = InFlight { weights: vec![0.0; nodes + 1], unanswered: 0.0, seconds: 0.0, alive: start };
         if start == 0.0 {
-            flight.unanswered = 1.0;
-            return Ok(flight);
+            return Err("Unknown: the published command clock has no conditional law at this age".into());
         }
+        let mut flight = InFlight { weights: vec![0.0; nodes + 1], unanswered: 0.0, seconds: 0.0, alive: start };
         let mut previous = start;
         for &knot in knots.iter().filter(|&&knot| knot > elapsed) {
             let current = alive(knot)?.min(previous);
