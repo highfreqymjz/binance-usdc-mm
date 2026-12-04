@@ -3544,6 +3544,53 @@ impl State {
         Ok((Some(certified), values))
     }
 
+    /// Solve the queue positions the live decision found missing from the
+    /// published queue law's held table (#407 K7, final design §16: the
+    /// decision worker reads only what is held and names what it lacks,
+    /// `kernel::InventoryReview::request_queue_cover`; the solves run on the
+    /// thread that owns them). True when a solve ran: false where the
+    /// published continuation has no queue law, nothing new was asked for
+    /// (`QueueServiceLaw::cover_requested`: a depth whose solve began, even
+    /// one its budget ended, is not tried again), or the review has ended.
+    /// The review is this cut's on the installed market law, which must be
+    /// the law's (`kernel::InventoryReview::queue_continuation_requested`);
+    /// the table is kept with the law in place of the held one.
+    pub fn solve_requested_queue_cover(
+        &self,
+        now_ns: u64,
+        model: &Model,
+        published: &crate::control::snapshot::LocalContinuation,
+        started: std::time::Instant,
+        check_solver_resources: fn(usize) -> Result<()>,
+    ) -> Result<bool> {
+        use crate::control::inventory::ResourceLimitedWork;
+        use crate::control::snapshot::ContinuationApproximation;
+        let (law, review_end_ns) = match &published.approximation {
+            ContinuationApproximation::LocalReview { queue_law: Some(law), review_end_ns, .. } => (law, *review_end_ns),
+            _ => return Ok(false),
+        };
+        if review_end_ns <= now_ns || !law.cover_requested() {
+            return Ok(false);
+        }
+        if law.market_parameters_sha256 != model.market.parameters_sha256 {
+            return Err("Unknown: the published queue law belongs to another market law".into());
+        }
+        check_solver_resources(0)?;
+        let market = self.market.as_deref().ok_or("Unknown: queue cover solve lacks market state")?;
+        if let Some(reason) = &market.degraded {
+            return Err(format!("Unknown: queue cover solve lacks covered market memory: {reason}"));
+        }
+        let account = self.control_account_cut(now_ns)?;
+        let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        // The solve may take at most half the time the publication has left,
+        // as the reference solve does (`ResourceLimitedWork::budget`).
+        let mut work = ResourceLimitedWork::new(published.inventory_boundary.maximum_solver_work, check_solver_resources, started,
+            ResourceLimitedWork::budget(now_ns, review_end_ns))?;
+        let review = crate::control::select::reference_review(&inputs, model, published, review_end_ns, &mut work)?;
+        review.queue_continuation_requested(law, &mut work)?;
+        Ok(true)
+    }
+
     /// Check one passive reference quote at a counterfactual lot coordinate
     /// on the frozen account cut, retaining all executable order obligations.
     fn check_inventory_reference_quote(
