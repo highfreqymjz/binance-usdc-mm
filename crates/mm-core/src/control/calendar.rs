@@ -86,10 +86,10 @@ pub(crate) struct CalendarOutput {
     pub nodes: Vec<f64>,
     /// Scores at each node (after a settlement there).
     pub scores: Vec<Vec<f64>>,
-    /// Per published segment, the bound on every state's value inside it
-    /// beyond the hull of its two node scores, its node values' own errors
-    /// included.
-    pub errors: Vec<f64>,
+    /// Per published segment and state, the bound on the state's value
+    /// inside it beyond the hull of its two node scores, its node values'
+    /// own errors included.
+    pub errors: Vec<Vec<f64>>,
     /// Funding cash per long lot settled at each published node.
     pub settlements: Vec<f64>,
     /// Per published node, each state's own value error.
@@ -353,9 +353,9 @@ pub(crate) fn calendar_values(
     // The published buffers are admitted before they grow (#663 ffb88ef6).
     let published = at_now.saturating_sub(from) + 1;
     reserve_solver_buffers(work, &[
-        (published, std::mem::size_of::<[f64; 3]>()),
-        (published, std::mem::size_of::<[Vec<f64>; 2]>()),
-        (published.saturating_mul(count), std::mem::size_of::<[f64; 2]>()),
+        (published, std::mem::size_of::<[f64; 2]>()),
+        (published, std::mem::size_of::<[Vec<f64>; 3]>()),
+        (published.saturating_mul(count), std::mem::size_of::<[f64; 3]>()),
     ])?;
     let mut output = CalendarOutput {
         nodes: Vec::with_capacity(published), scores: Vec::with_capacity(published),
@@ -455,12 +455,14 @@ pub(crate) fn calendar_values(
                 let step = time - previous;
                 let settled = settled_at(time);
                 let deviation_range = history.deviation_range();
-                let segment = (0..count).map(|at| {
+                // Per state: a difference of two states reads each one's
+                // own band, not the largest of all (`PointValueStrip`).
+                let segment: Vec<f64> = (0..count).map(|at| {
                     let left = prior_scores[at] - inputs.gain[at] * previous;
                     let right = values[at] - settled * inputs.lots[at] as f64 - inputs.gain[at] * time;
                     errors[at].max(prior[at]) + (right - left).abs()
                         + amplitude(inputs, &nodes, at, step, holding_bound, gain_bound, deviation_range, ceiling - floor)
-                }).fold(0.0_f64, f64::max);
+                }).collect();
                 output.errors.push(segment);
             }
             output.nodes.push(time);
@@ -674,8 +676,15 @@ mod tests {
             error: super::super::kernel::TruncationError::default(),
         };
         ReferenceCycle {
-            side: 1, reach: vec![1.0], rest: vec![1.0], rejection_seconds: 0.0, profit: 1.0, requests: 0.0,
-            capital_seconds: 0.0, seconds: 1.0, window_seconds: 1.0,
+            side: 1,
+            rows: vec![super::super::kernel::CycleRow {
+                probability: 1.0, reach: vec![1.0], rest: vec![1.0], profit: 1.0, requests: 0.0, capital_seconds: 0.0,
+            }],
+            rejection: super::super::kernel::RejectionLaw {
+                share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),
+                fixed: true, margin: 0.0,
+            },
+            window_seconds: 1.0,
             truncated: vec![node(0.5, 1.0, 0.0, 0.0), node(1.0, 0.0, 1.0, 1.0)],
         }
     }
