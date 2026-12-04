@@ -2542,7 +2542,6 @@ struct OperatingWindows {
     /// Some event of the current window saw the Official Mark older than
     /// the price-band gate's maximum Mark age: the window's quadratic
     /// variation may miss Mark changes and does not estimate its risk rate.
-    #[serde(default)]
     mark_uncovered: bool,
     capital_seconds: f64,
     last_clock_ns: Option<u64>,
@@ -3553,7 +3552,6 @@ fn market_law(
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
         events: p.events,
         exposure_seconds: p.exposure_seconds,
-        count_calibration: p.count_calibration.clone(),
         log_likelihood: p.log_likelihood,
         scored_through: Watermark {
             sequence: p.scored_through.sequence,

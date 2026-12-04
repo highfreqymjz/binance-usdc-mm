@@ -22,7 +22,7 @@ use mm_core::{
     joint::{
         controller::fingerprint,
         fitting,
-        hawkes::{EventKind, Parameters, batch::CountCalibration},
+        hawkes::{EventKind, Parameters},
         numeric::FitOptions,
         online::OnlineFilter,
         statistics::chi_squared_quantile,
@@ -35,7 +35,7 @@ const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 24;
+const CANDIDATE_VERSION: u32 = 25;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -130,7 +130,6 @@ pub struct ProspectiveEvidence {
     pub scored_through: CoreWatermark,
     pub events: u64,
     pub exposure_seconds: f64,
-    pub count_calibration: CountCalibration,
     pub log_likelihood: f64,
     /// The same observations under the homogeneous Poisson law at the
     /// warmup fit's rates, with the same marks.
@@ -774,7 +773,7 @@ impl PublicState {
         // The trade stream's own learned forgetting rate (1/s), when an
         // online estimator of it is running.
         let forgetting_rate = self.checkpoint_candidates().find_map(|(_, filter)| {
-            filter?.stats.estimator.as_ref()?.forgetting.as_ref().map(|forgetting| forgetting.rate)
+            filter?.stats.estimator.as_ref().map(|estimator| estimator.forgetting.rate)
         });
         if coverage_open {
             self.official_mark.observe_trades(batch, forgetting_rate);
@@ -1006,25 +1005,22 @@ impl PublicState {
     /// likelihood of the sequence of its predictable online parameters and
     /// of the Poisson law on the same observations.
     fn prospective_evidence(&self, cut: &CoreWatermark) -> Result<Option<ProspectiveEvidence>> {
-        let Some((seed, learned)) = &self.trainer else {
+        let Some((seed, _)) = &self.trainer else {
             return Ok(None);
         };
         let stats = &seed.score.filter.stats;
         let events = stats.channels.iter().map(|channel| channel.events).sum::<u64>();
-        let Some(counts) = stats.count_calibration.as_ref().filter(|counts| {
-            usize::try_from(events).is_ok_and(|events| counts_match(counts, learned.channels.len(), events))
-                && events > 0 && stats.exposure_seconds > 0.0 && stats.exposure_seconds.is_finite()
-                && stats.log_likelihood().is_finite()
-        }) else {
+        if !(events > 0 && stats.exposure_seconds > 0.0 && stats.exposure_seconds.is_finite()
+            && stats.log_likelihood().is_finite())
+        {
             return Ok(None);
-        };
+        }
         let poisson = poisson_log_likelihood(stats, seed.poisson_rates()?)
             .ok_or("public trainer's Poisson reference likelihood is undefined")?;
         Ok(Some(ProspectiveEvidence {
             scored_through: cut.clone(),
             events,
             exposure_seconds: stats.exposure_seconds,
-            count_calibration: counts.clone(),
             log_likelihood: stats.log_likelihood(),
             poisson_log_likelihood: poisson,
         }))
@@ -1289,8 +1285,7 @@ impl PublicState {
                         || !evidence.poisson_log_likelihood.is_finite()
                         || !evidence.exposure_seconds.is_finite()
                         || evidence.exposure_seconds <= 0.0
-                        || !usize::try_from(evidence.events).is_ok_and(|events|
-                            counts_match(&evidence.count_calibration, candidate.parameters.channels.len(), events)))
+                        || evidence.events == 0)
                 {
                     return Err("invalid adaptive public scoring evidence".into());
                 }
@@ -1573,16 +1568,6 @@ fn public_segment(start: f64, covariates: [f64; 2]) -> fitting::EventWindow {
     }
 }
 
-/// The count calibration is a diagnostic of the prospective score, not a
-/// gate: it only has to describe the scored channels and events.
-fn counts_match(calibration: &CountCalibration, channels: usize, events: usize) -> bool {
-    calibration.is_valid()
-        && calibration.channels.len() == channels
-        && calibration.channels.iter().try_fold(0usize, |total, channel| {
-            total.checked_add(channel.observed_marks)
-        }) == Some(events)
-}
-
 fn fit(
     policy: &PublicLearning,
     contract: &str,
@@ -1638,7 +1623,7 @@ fn fit(
             note: fit.note,
         }),
     };
-    let mut filter = match fitted.seed {
+    let filter = match fitted.seed {
         Some((memory, covariates)) => OnlineFilter::from_observed_state(
             &candidate.parameters,
             ONLINE_CLOCK,
@@ -1648,7 +1633,6 @@ fn fit(
         )?,
         None => OnlineFilter::new(&candidate.parameters, ONLINE_CLOCK)?,
     };
-    filter.enable_batch_scoring();
     Ok(Scored {
         candidate,
         score: ProspectiveScore {

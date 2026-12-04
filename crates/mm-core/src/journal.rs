@@ -805,14 +805,6 @@ pub struct ReadPosition {
     frame_start: Option<u64>,
 }
 
-impl ReadPosition {
-    /// A segment transition also warrants persisting a consumer's bookmark.
-    pub fn checkpoint_due_after(self, prior: Self, bytes: u64) -> bool {
-        self.segment > prior.segment
-            || (self.segment == prior.segment && self.offset.saturating_sub(prior.offset) >= bytes)
-    }
-}
-
 impl RecordReader {
     /// Read and hash a frame while skipping allocation of its event payload.
     pub(crate) fn next_cut(&mut self) -> Option<Result<(u64, [u8; 32])>> {

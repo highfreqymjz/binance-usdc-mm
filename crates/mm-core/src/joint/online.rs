@@ -20,7 +20,7 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 9;
+pub const ONLINE_STATS_VERSION: u32 = 10;
 
 /// Time-discounted information and the forgetting rate κ (1/s) learned from
 /// the frozen forward likelihood.
@@ -87,7 +87,7 @@ pub const ONLINE_STATS_VERSION: u32 = 9;
 /// The sensitivities differentiate with κ held constant along the stream
 /// (real-time recurrent learning): the history of κ itself is not
 /// differentiated.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forgetting {
     /// κ in 1/s.
@@ -115,52 +115,23 @@ pub struct Forgetting {
 }
 
 impl Forgetting {
-    /// State for a fresh estimator, or for a checkpoint written before κ
-    /// existed. Prior masses keep the declared concentration at the current
-    /// probabilities (for a fresh estimator these are the masses
-    /// themselves). The accumulated information is taken to have accrued
-    /// uniformly over the `history` covered seconds (mean age history/2).
-    fn reconstruct(estimator: &ProjectedNaturalGradient, history: f64) -> Self {
-        let mean_age = 0.5 * history;
-        let concentration = ProjectedNaturalGradient::MARK_PRIOR_CONCENTRATION;
-        let mut information_sensitivity = Vec::new();
-        let mut information_age = Vec::new();
-        let mut parameter_sensitivity = Vec::new();
-        for r in &estimator.information_factors {
-            let n = (r.len() as f64).sqrt() as usize;
-            let mut excess = Vec::new();
-            ProjectedNaturalGradient::excess_information(r, n, &mut excess);
-            information_age.push(mean_age * (0..n).map(|i| excess[i * n + i]).sum::<f64>());
-            information_sensitivity.push(excess.into_iter().map(|value| -mean_age * value).collect());
-            parameter_sensitivity.push(vec![0.0; n]);
-        }
-        let mark_prior_category_mass: Vec<Vec<f64>> = estimator.mark_category_mass.iter().map(|mass| {
-            let total = mass.iter().sum::<f64>();
-            let scale = (concentration / total).min(1.0);
-            mass.iter().map(|value| value * scale).collect()
-        }).collect();
-        let tails = estimator.mark_tail_success_mass.iter().zip(&estimator.mark_tail_failure_mass);
-        let mark_prior_tail_success_mass = tails.clone()
-            .map(|(success, failure)| success * (concentration / (success + failure)).min(1.0)).collect::<Vec<_>>();
-        let mark_prior_tail_failure_mass = tails
-            .map(|(success, failure)| failure * (concentration / (success + failure)).min(1.0)).collect::<Vec<_>>();
-        let sensitivity = |mass: f64, prior: f64| -mean_age * (mass - prior).max(0.0);
+    /// State of a fresh estimator: κ = 0, nothing retained beyond the prior,
+    /// so every sensitivity and age is 0 and the prior masses are the masses.
+    fn fresh(estimator: &ProjectedNaturalGradient) -> Self {
+        let zeros = |values: &[f64]| vec![0.0; values.len()];
         Self {
             rate: 0.0,
             rate_information: 0.0,
-            information_sensitivity,
-            information_age,
-            parameter_sensitivity,
-            mark_category_sensitivity: estimator.mark_category_mass.iter().zip(&mark_prior_category_mass)
-                .map(|(mass, prior)| mass.iter().zip(prior).map(|(m, p)| sensitivity(*m, *p)).collect())
-                .collect(),
-            mark_tail_success_sensitivity: estimator.mark_tail_success_mass.iter()
-                .zip(&mark_prior_tail_success_mass).map(|(m, p)| sensitivity(*m, *p)).collect(),
-            mark_tail_failure_sensitivity: estimator.mark_tail_failure_mass.iter()
-                .zip(&mark_prior_tail_failure_mass).map(|(m, p)| sensitivity(*m, *p)).collect(),
-            mark_prior_category_mass,
-            mark_prior_tail_success_mass,
-            mark_prior_tail_failure_mass,
+            information_sensitivity: estimator.information_factors.iter().map(|r| zeros(r)).collect(),
+            information_age: vec![0.0; estimator.information_factors.len()],
+            parameter_sensitivity: estimator.information_factors.iter()
+                .map(|r| vec![0.0; (r.len() as f64).sqrt() as usize]).collect(),
+            mark_prior_category_mass: estimator.mark_category_mass.clone(),
+            mark_prior_tail_success_mass: estimator.mark_tail_success_mass.clone(),
+            mark_prior_tail_failure_mass: estimator.mark_tail_failure_mass.clone(),
+            mark_category_sensitivity: estimator.mark_category_mass.iter().map(|mass| zeros(mass)).collect(),
+            mark_tail_success_sensitivity: zeros(&estimator.mark_tail_success_mass),
+            mark_tail_failure_sensitivity: zeros(&estimator.mark_tail_failure_mass),
             forward_log_likelihood: 0.0,
             forward_rate_score: 0.0,
         }
@@ -308,10 +279,7 @@ pub struct ProjectedNaturalGradient {
     /// Beta sufficient masses for the geometric-tail success probability.
     pub mark_tail_success_mass: Vec<f64>,
     pub mark_tail_failure_mass: Vec<f64>,
-    /// Absent in checkpoints written before κ: reconstructed at the next
-    /// update with κ = 0, which continues the previous estimator.
-    #[serde(default)]
-    pub forgetting: Option<Forgetting>,
+    pub forgetting: Forgetting,
 }
 impl ProjectedNaturalGradient {
     // The fitted mark law contributes one prior pseudo-observation. This
@@ -354,9 +322,9 @@ impl ProjectedNaturalGradient {
             mark_category_mass,
             mark_tail_success_mass,
             mark_tail_failure_mass,
-            forgetting: None,
+            forgetting: Forgetting::default(),
         };
-        estimator.forgetting = Some(Forgetting::reconstruct(&estimator, 0.0));
+        estimator.forgetting = Forgetting::fresh(&estimator);
         estimator
     }
     fn valid_for(&self, parameters: &Parameters) -> bool {
@@ -384,7 +352,7 @@ impl ProjectedNaturalGradient {
                             r[i * n + i] > 0.0 && r[i * n..i * n + i].iter().all(|v| *v == 0.0)
                         })
                 })
-            && self.forgetting.as_ref().is_none_or(|forgetting| forgetting.valid_for(self))
+            && self.forgetting.valid_for(self)
     }
     /// The Wald distance of the law `published` from `estimate`, the law this
     /// estimator holds, in the estimator's own information metric, and its
@@ -469,10 +437,7 @@ impl ProjectedNaturalGradient {
         self.mark_category_mass.clone_from(mark_category_mass);
         self.mark_tail_success_mass.clone_from(mark_tail_success_mass);
         self.mark_tail_failure_mass.clone_from(mark_tail_failure_mass);
-        match (&mut self.forgetting, forgetting) {
-            (Some(target), Some(source)) => target.assign(source),
-            (target, source) => target.clone_from(source),
-        }
+        self.forgetting.assign(forgetting);
     }
     /// RᵀR − I₀, dense row major.
     fn excess_information(r: &[f64], n: usize, excess: &mut Vec<f64>) {
@@ -657,8 +622,6 @@ impl ProjectedNaturalGradient {
         Ok(())
     }
     /// Apply to a staged estimator. Publish the parameters only after validation.
-    /// `history` is the covered time already learned from, used only to
-    /// reconstruct κ state for a checkpoint written before it existed.
     ///
     /// Each step is O(Σ_target n³) in the per-target parameter count n plus
     /// one incremental stability certificate per tried step fraction
@@ -673,7 +636,6 @@ impl ProjectedNaturalGradient {
         memory: &Memory,
         features: &[f64],
         dt: f64,
-        history: f64,
         counts: &[u64],
         mark_counts: &[Vec<u64>],
         tail_excess: &[u64],
@@ -682,16 +644,7 @@ impl ProjectedNaturalGradient {
         if !dt.is_finite() || dt <= 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
         }
-        let mut forgetting = match self.forgetting.take() {
-            Some(forgetting) => forgetting,
-            None => {
-                let restored = Forgetting::reconstruct(self, if history.is_finite() { history.max(0.0) } else { 0.0 });
-                if !restored.valid_for(self) {
-                    return Err("online estimator: cannot restore forgetting state".into());
-                }
-                restored
-            }
-        };
+        let mut forgetting = std::mem::take(&mut self.forgetting);
         let kappa = forgetting.rate;
         let rho = (-kappa * dt).exp();
         if !(0.0..=1.0).contains(&rho) {
@@ -1061,7 +1014,7 @@ impl ProjectedNaturalGradient {
         {
             return Err("online estimator: nonfinite forgetting update".into());
         }
-        self.forgetting = Some(forgetting);
+        self.forgetting = forgetting;
         self.updates = self.updates.saturating_add(1);
         // The accepted candidate becomes the law; its storage is reused.
         std::mem::swap(parameters, candidate);
@@ -1309,30 +1262,6 @@ pub struct ChannelStats {
     pub compensator: f64,
 }
 
-/// Online moments of the superposed process's inter-event compensators.
-/// Tied or reordered events do not identify individual interarrival times.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RescalingStats {
-    pub samples: u64,
-    pub mean: f64,
-    pub squared_deviations: f64,
-    pub pending_compensator: f64,
-    pub last_event_time: Option<f64>,
-    pub unresolved_times: bool,
-}
-
-impl RescalingStats {
-    pub fn mean_and_standard_error(&self) -> Option<(f64, f64)> {
-        if self.unresolved_times || self.samples < 2 {
-            return None;
-        }
-        let n = self.samples as f64;
-        let standard_error = (self.squared_deviations / ((n - 1.0) * n)).sqrt();
-        (self.mean.is_finite() && standard_error.is_finite()).then_some((self.mean, standard_error))
-    }
-}
-
 /// Statistics and the live coordinates reported with them. A stream
 /// interruption clears the live coordinates before a new interval begins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1352,7 +1281,6 @@ pub struct OnlineStats {
     pub exposure_seconds: f64,
     pub covered_intervals: u64,
     pub channels: Vec<ChannelStats>,
-    pub rescaling: RescalingStats,
     /// Events with no positive finite intensity or no supported mark mass:
     /// counted, not scored.
     pub unsupported_events: u64,
@@ -1364,7 +1292,10 @@ pub struct OnlineStats {
     pub memory: Option<Memory>,
     /// Baseline features in force, including the intercept.
     pub features: Vec<f64>,
-    /// Predictable rates before the first change at the current time.
+    /// Mean predictable rate of each channel over the covered batch that
+    /// ends at the current time: an event of the batch is scored at its
+    /// Poisson count mean per second, so the likelihood of any two laws on
+    /// the same batches differs by their batch count likelihood ratio.
     pub left_rates: Vec<f64>,
     /// Events at the initial boundary seed memory without contributing a score.
     pub at_initial_boundary: bool,
@@ -1378,9 +1309,6 @@ pub struct OnlineStats {
     #[serde(deserialize_with = "Option::deserialize")]
     pub batch_time: Option<f64>,
     pub batch_marks: Vec<Vec<(i64, u64)>>,
-    /// Present for the covered count observation contract.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub count_calibration: Option<super::hawkes::batch::CountCalibration>,
 }
 impl OnlineStats {
     /// Log-likelihood of the covered marked stream under the law.
@@ -1504,7 +1432,6 @@ impl OnlineFilter {
                 exposure_seconds: 0.0,
                 covered_intervals: 0,
                 channels: vec![ChannelStats::default(); parameters.channels.len()],
-                rescaling: RescalingStats::default(),
                 unsupported_events: 0,
                 reordered: 0,
                 memory: None,
@@ -1515,15 +1442,11 @@ impl OnlineFilter {
                 unordered_batch_log_factorial: 0.0,
                 batch_time: None,
                 batch_marks: Vec::new(),
-                count_calibration: None,
             },
             pending_learning: None,
             baseline: BaselineCache::default(),
             workspace: LearningWorkspace::default(),
         })
-    }
-    pub fn enable_batch_scoring(&mut self) {
-        self.stats.count_calibration.get_or_insert_with(Default::default);
     }
     /// Check the serialized live coordinates before attaching them to a WAL cut.
     pub fn validate_checkpoint(&self, law: &Parameters, clock: &str, cut: u64) -> Result<()> {
@@ -1542,35 +1465,14 @@ impl OnlineFilter {
                     || !c.compensator.is_finite()
                     || c.compensator < 0.0
             })
-            || !stats.rescaling.mean.is_finite()
-            || stats.rescaling.mean < 0.0
-            || !stats.rescaling.squared_deviations.is_finite()
-            || stats.rescaling.squared_deviations < 0.0
-            || !stats.rescaling.pending_compensator.is_finite()
-            || stats.rescaling.pending_compensator < 0.0
             || !stats.unordered_batch_log_factorial.is_finite()
             || stats.unordered_batch_log_factorial < 0.0
             || stats.batch_time.is_some_and(|time| !time.is_finite())
             || stats.batch_marks.len() > stats.channels.len()
             || (stats.batch_time.is_none() && !stats.batch_marks.is_empty())
             || (stats.batch_time.is_some() && stats.batch_marks.len() != stats.channels.len())
-            || stats.count_calibration.as_ref().is_some_and(|calibration| {
-                !calibration.is_valid()
-                    || (calibration.batches > 0
-                        && calibration.channels.len() != law.channels.len())
-            })
             || stats.batch_marks.iter().flatten().any(|(quantity, count)| {
                 *quantity <= 0 || *count == 0
-            })
-            || stats.rescaling.last_event_time.is_some_and(|time| !time.is_finite())
-            || stats.rescaling.last_event_time.is_some_and(|time| {
-                stats.time.is_none_or(|current| time > current) || self.stats.memory.is_none()
-            })
-            || (self.stats.memory.is_none() && stats.rescaling.pending_compensator != 0.0)
-            || (stats.rescaling.samples == 0
-                && (stats.rescaling.mean != 0.0 || stats.rescaling.squared_deviations != 0.0))
-            || stats.rescaling.samples > stats.channels.iter().fold(stats.unsupported_events, |total, channel| {
-                total.saturating_add(channel.events)
             })
         {
             return Err(
@@ -1660,7 +1562,6 @@ impl OnlineFilter {
                 &group.start_memory,
                 &group.features,
                 dt,
-                self.stats.exposure_seconds - dt,
                 &group.counts,
                 &group.mark_counts,
                 &group.tail_excess,
@@ -1695,7 +1596,6 @@ impl OnlineFilter {
             self.finish_learning_interval(parameters)?;
             self.interrupt();
             self.stats.reordered = self.stats.reordered.saturating_add(1);
-            self.stats.rescaling.unresolved_times = true;
         }
         if self
             .pending_learning
@@ -1769,8 +1669,6 @@ impl OnlineFilter {
     /// silence, and the excitation before it is not known to still hold.
     pub fn interrupt(&mut self) {
         self.stats.memory = None;
-        self.stats.rescaling.pending_compensator = 0.0;
-        self.stats.rescaling.last_event_time = None;
         self.stats.at_initial_boundary = false;
         self.stats.features.clear();
         self.stats.left_rates.clear();
@@ -1814,7 +1712,6 @@ impl OnlineFilter {
         if self.stats.memory.as_ref().is_some_and(|memory| time < memory.time) {
             self.interrupt();
             self.stats.reordered = self.stats.reordered.saturating_add(1);
-            self.stats.rescaling.unresolved_times = true;
         }
         self.stats.watermark = self.stats.watermark.max(watermark);
         if self.stats.features.is_empty() {
@@ -1852,20 +1749,7 @@ impl OnlineFilter {
             let mut compensators = self.baseline.evaluate(parameters, &self.stats.features)?;
             let elapsed = time - memory.time;
             memory.compensate_and_advance(parameters, time, &mut compensators)?;
-            self.stats.left_rates.clear();
-            // Count calibration discounts with the learned forgetting rate.
-            let rho = self.stats.estimator.as_ref()
-                .and_then(|estimator| estimator.forgetting.as_ref())
-                .map_or(1.0, |forgetting| (-forgetting.rate * elapsed).exp());
-            if let Some(calibration) = self.stats.count_calibration.as_mut() {
-                calibration.begin_interval(&compensators, rho)?;
-                self.stats.left_rates.clone_from(&compensators);
-            } else {
-                self.stats.rescaling.pending_compensator += compensators.iter().sum::<f64>();
-                if !self.stats.rescaling.pending_compensator.is_finite() {
-                    return Err("online rescaling compensator overflow".into());
-                }
-            }
+            self.stats.left_rates = compensators.iter().map(|mean| mean / elapsed).collect();
             for (channel, increment) in self.stats.channels.iter_mut().zip(compensators) {
                 channel.compensator += increment;
             }
@@ -1875,36 +1759,7 @@ impl OnlineFilter {
             self.stats.batch_time = None;
             self.stats.batch_marks.clear();
         }
-        if !self.stats.at_initial_boundary
-            && self.stats.left_rates.is_empty()
-            && (!events.is_empty() || covariates.is_some())
-        {
-            let baseline = self.baseline.evaluate(parameters, &self.stats.features)?;
-            self.stats.left_rates = memory.rates_from_baseline(parameters, baseline)?;
-        }
         if !events.is_empty() {
-            if !self.stats.at_initial_boundary && self.stats.count_calibration.is_none() {
-                let rescaling = &mut self.stats.rescaling;
-                if events.len() != 1 || rescaling.last_event_time == Some(memory.time) {
-                    rescaling.unresolved_times = true;
-                }
-                // The interval from an arbitrary coverage boundary to its
-                // first event is censored. Only complete event-to-event
-                // intervals belong in the rescaling diagnostic.
-                if rescaling.last_event_time.is_some() {
-                    let observation = rescaling.pending_compensator;
-                    rescaling.samples = rescaling.samples.checked_add(1)
-                        .ok_or("online rescaling sample count overflow")?;
-                    let delta = observation - rescaling.mean;
-                    rescaling.mean += delta / rescaling.samples as f64;
-                    rescaling.squared_deviations += delta * (observation - rescaling.mean);
-                }
-                rescaling.pending_compensator = 0.0;
-                rescaling.last_event_time = Some(memory.time);
-                if !rescaling.mean.is_finite() || !rescaling.squared_deviations.is_finite() {
-                    return Err("online rescaling statistics overflow".into());
-                }
-            }
             for (channel, quantity) in events {
                 if self.stats.at_initial_boundary {
                     break;
@@ -1915,9 +1770,6 @@ impl OnlineFilter {
                             .marks
                             .log_probability(&Mark { quantity: *quantity, offset: 0 });
                         if mark_log_probability.is_finite() {
-                            if let Some(calibration) = &mut self.stats.count_calibration {
-                                calibration.observe_marks(*channel, 1, self.stats.batch_time != Some(time))?;
-                            }
                             self.stats.channels[*channel].events += 1;
                             self.stats.channels[*channel].log_intensity += rate.ln();
                             self.stats.channels[*channel].log_mark_probability += mark_log_probability;
