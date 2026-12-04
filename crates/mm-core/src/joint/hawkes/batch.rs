@@ -20,7 +20,7 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
 }
 
 /// Observed totals and sums of their predictable means and variances.
-/// These diagnostics describe the held-out count law without rescaling times.
+/// These diagnostics describe the prospective count law without rescaling times.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CountCalibration {
@@ -88,16 +88,6 @@ impl CountCalibration {
         } else {
             0.0
         }
-    }
-
-    fn observe(&mut self, counts: &MarkCounts, forecast: &Forecast) -> Result<()> {
-        self.begin_interval(&forecast.means, 1.0)?;
-        let mut first = true;
-        for (&(channel, _, _), &count) in counts {
-            self.observe_marks(channel, count, first)?;
-            first = false;
-        }
-        Ok(())
     }
 
     pub(in crate::joint) fn begin_interval(&mut self, means: &[f64], rho: f64) -> Result<()> {
@@ -205,7 +195,7 @@ impl Memory {
         start: f64,
         end: f64,
         counts: &MarkCounts,
-    ) -> Result<(f64, Forecast)> {
+    ) -> Result<f64> {
         if start != self.time {
             return Err("covered batch does not begin at the filtered endpoint".into());
         }
@@ -240,7 +230,7 @@ impl Memory {
             next.add_excitation(law, channel, gain)?;
         }
         *self = next;
-        Ok((likelihood, forecast))
+        Ok(likelihood)
     }
 }
 
@@ -287,46 +277,33 @@ pub(in crate::joint) fn prepare(
     Ok(batches)
 }
 
-/// Each law evolves its own memory over the shared observation path.
-/// Apply right-endpoint marks and covariates after scoring the interval.
-pub(in crate::joint) fn nll<const N: usize>(
-    laws: [&Parameters; N],
+/// Negative log-likelihood of the law on the covered batches. Apply
+/// right-endpoint marks and covariates after scoring each interval.
+pub(in crate::joint) fn nll(
+    law: &Parameters,
     model_start: f64,
-    score_after: f64,
     initial_features: &[f64],
     warmup: &[ExactEvent],
     origin_events: &[ExactEvent],
     batches: &[PreparedBatch],
-    mut calibration: Option<&mut CountCalibration>,
-) -> Result<[f64; N]> {
-    let mut states = Vec::with_capacity(N);
-    for law in laws {
-        let mut memory = warmed_memory(law, model_start, warmup)?;
-        for event in origin_events {
-            memory.excite(law, event.channel, &event.mark)?;
-        }
-        let context = MarkContext { bounds: vec![None; law.channels.len()] };
-        states.push((law, memory, context));
+) -> Result<f64> {
+    let mut memory = warmed_memory(law, model_start, warmup)?;
+    for event in origin_events {
+        memory.excite(law, event.channel, &event.mark)?;
     }
+    let context = MarkContext { bounds: vec![None; law.channels.len()] };
     let mut features = initial_features;
-    let mut nll = [0.0; N];
+    let mut nll = 0.0;
     for batch in batches {
-        for (index, ((law, memory, context), total)) in states.iter_mut().zip(&mut nll).enumerate() {
-            let (ll, forecast) = memory.observe_batch_counts(
-                law, features, context, batch.start, batch.end, &batch.counts,
-            )?;
-            if batch.end > score_after {
-                *total -= ll;
-                if index == 0 && let Some(calibration) = calibration.as_deref_mut() {
-                    calibration.observe(&batch.counts, &forecast)?;
-                }
-            }
-        }
+        let ll = memory.observe_batch_counts(
+            law, features, &context, batch.start, batch.end, &batch.counts,
+        )?;
+        nll -= ll;
         if let Some(next) = batch.features_after.as_deref() {
             features = next;
         }
     }
-    if nll.iter().any(|total| !total.is_finite()) {
+    if !nll.is_finite() {
         return Err("batch fit likelihood overflow".into());
     }
     Ok(nll)

@@ -476,6 +476,91 @@ impl MarketStatistics {
     }
 }
 
+/// The touch laws' sufficient statistics: best-quote shifts and the
+/// improving ones per side, over the covered touch exposure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TouchEvidence {
+    shifts: [u64; 2],
+    up: [u64; 2],
+    exposure_seconds: f64,
+}
+
+impl TouchEvidence {
+    fn of(evidence: &ExecutionEvidence) -> Self {
+        Self { shifts: evidence.touch_shifts, up: evidence.touch_shift_up, exposure_seconds: evidence.touch_exposure_seconds }
+    }
+
+    /// Whether what has been counted since this evidence (`current`)
+    /// refutes the touch laws estimated from it, at `confidence`: the score
+    /// test of the published laws on the later counts alone, predicted
+    /// before they were observed. Per side the shift count over the later
+    /// exposure ΔE is Poisson with mean r ΔE, r = n/E, and its improving
+    /// shifts are binomial with share u = up/n; the statistic
+    /// Σ (Δn − r ΔE)²/(r ΔE) + Σ (Δup − u Δn)²/(Δn u (1 − u)) is
+    /// asymptotically χ² on the terms with data. A count the published
+    /// laws give no probability (r = 0 or u ∈ {0, 1} contradicted), or
+    /// counts that restarted below the published ones, refute them outright.
+    pub(super) fn refuted_by(&self, current: &Self, confidence: f64) -> Result<bool> {
+        let elapsed = current.exposure_seconds - self.exposure_seconds;
+        if !(elapsed >= 0.0) || !(self.exposure_seconds > 0.0) {
+            return Ok(true);
+        }
+        let mut statistic = 0.0;
+        let mut degrees = 0;
+        for side in 0..2 {
+            let (Some(shifts), Some(up)) = (
+                current.shifts[side].checked_sub(self.shifts[side]),
+                current.up[side].checked_sub(self.up[side]),
+            ) else {
+                return Ok(true);
+            };
+            if elapsed > 0.0 {
+                let mean = self.shifts[side] as f64 / self.exposure_seconds * elapsed;
+                if mean > 0.0 {
+                    statistic += (shifts as f64 - mean).powi(2) / mean;
+                    degrees += 1;
+                } else if shifts > 0 {
+                    return Ok(true);
+                }
+            }
+            if shifts > 0 && self.shifts[side] > 0 {
+                let share = self.up[side] as f64 / self.shifts[side] as f64;
+                let expected = share * shifts as f64;
+                let variance = expected * (1.0 - share);
+                if variance > 0.0 {
+                    statistic += (up as f64 - expected).powi(2) / variance;
+                    degrees += 1;
+                } else if up as f64 != expected {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(degrees > 0 && statistic > mm_core::joint::statistics::chi_squared_quantile(confidence, degrees)?)
+    }
+}
+
+#[cfg(test)]
+mod touch_evidence_tests {
+    use super::TouchEvidence;
+
+    #[test]
+    fn later_counts_refute_touch_laws_only_beyond_their_sampling_error() {
+        let published = TouchEvidence { shifts: [100, 100], up: [50, 50], exposure_seconds: 100.0 };
+        let same = TouchEvidence { shifts: [200, 200], up: [100, 100], exposure_seconds: 200.0 };
+        assert!(!published.refuted_by(&same, 0.99).unwrap());
+        assert!(!published.refuted_by(&published, 0.99).unwrap());
+        let faster = TouchEvidence { shifts: [400, 200], up: [200, 100], exposure_seconds: 200.0 };
+        assert!(published.refuted_by(&faster, 0.99).unwrap());
+        let one_sided = TouchEvidence { shifts: [200, 200], up: [190, 100], exposure_seconds: 200.0 };
+        assert!(published.refuted_by(&one_sided, 0.99).unwrap());
+        let silent = TouchEvidence { shifts: [0, 100], up: [0, 50], exposure_seconds: 100.0 };
+        let first = TouchEvidence { shifts: [1, 100], up: [0, 50], exposure_seconds: 101.0 };
+        assert!(silent.refuted_by(&first, 0.99).unwrap());
+        let restarted = TouchEvidence { shifts: [10, 10], up: [5, 5], exposure_seconds: 10.0 };
+        assert!(published.refuted_by(&restarted, 0.99).unwrap());
+    }
+}
+
 // ---------------------------------------------------------------- execution statistics
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -3333,10 +3418,13 @@ impl LearnerState {
         self.execution.law_inputs()
     }
 
-    /// Touch shifts counted so far, both sides: the count the touch laws'
-    /// publication cadence runs on.
-    pub(super) fn touch_shifts(&self) -> u64 {
-        self.statistics.touch_shifts.iter().sum()
+    /// The touch counts so far: what the touch laws in force are tested on.
+    pub(super) fn touch_evidence(&self) -> TouchEvidence {
+        TouchEvidence {
+            shifts: self.statistics.touch_shifts,
+            up: self.statistics.touch_shift_up,
+            exposure_seconds: self.statistics.touch_exposure_seconds,
+        }
     }
 
     /// The operating constraint prices the next control is solved under.
@@ -4008,21 +4096,23 @@ impl ControlSolver {
                     // and is taken at once (final design §12: the update
                     // reaches the next valuation, not only a report);
                     // the touch laws, which move with every ticker, are
-                    // re-estimated at the public publication cadence of
-                    // `public_learner::cadence_due` in touch shifts.
-                    let unchanged = revised_market.is_none() && previous_model.is_some_and(|previous| {
-                        let prior = &previous.execution;
-                        execution.same_execution_parameters(prior)
-                            || (execution.same_command_parameters(prior)
-                                && execution.queue_removal.is_some() == prior.queue_removal.is_some()
-                                && execution.queue_removal.as_ref().map(|law| law.ahead_odds)
-                                    == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
-                                && !super::public_learner::cadence_due(
-                                    execution.evidence.touch_shifts.iter().sum(),
-                                    prior.evidence.touch_shifts.iter().sum(),
-                                    public.minimum_records,
-                                ))
-                    });
+                    // re-estimated when the counts since refute the ones in
+                    // force (`TouchEvidence::refuted_by`).
+                    let unchanged = revised_market.is_none() && match previous_model {
+                        Some(previous) => {
+                            let prior = &previous.execution;
+                            execution.same_execution_parameters(prior)
+                                || (execution.same_command_parameters(prior)
+                                    && execution.queue_removal.is_some() == prior.queue_removal.is_some()
+                                    && execution.queue_removal.as_ref().map(|law| law.ahead_odds)
+                                        == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
+                                    && !TouchEvidence::of(&prior.evidence).refuted_by(
+                                        &TouchEvidence::of(&execution.evidence),
+                                        public.statistical_confidence,
+                                    )?)
+                        }
+                        None => false,
+                    };
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
                     } else {
@@ -4634,10 +4724,10 @@ impl ControlSolver {
         self.awaits
     }
 
-    /// Touch shifts behind the touch laws of the model this solver holds:
-    /// the count their publication cadence is judged against.
-    pub(super) fn touch_shifts_evaluated(&self) -> Option<u64> {
-        self.model.as_ref().map(|(model, _)| model.execution.evidence.touch_shifts.iter().sum())
+    /// The touch counts behind the touch laws of the model this solver
+    /// holds: what later counts are tested against.
+    pub(super) fn touch_evidence_evaluated(&self) -> Option<TouchEvidence> {
+        self.model.as_ref().map(|(model, _)| TouchEvidence::of(&model.execution.evidence))
     }
 
     /// The model this solver holds when it is not the model of its latest

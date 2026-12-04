@@ -386,6 +386,74 @@ impl ProjectedNaturalGradient {
                 })
             && self.forgetting.as_ref().is_none_or(|forgetting| forgetting.valid_for(self))
     }
+    /// The Wald distance of the law `published` from `estimate`, the law this
+    /// estimator holds, in the estimator's own information metric, and its
+    /// degrees of freedom. Per target, ‖R (θ − θ₀)‖² with RᵀR the retained
+    /// information of the baseline weights and excitation; per channel the
+    /// multinomial Fisher form M Σ (p − p₀)²/p of the mark categories, M
+    /// their total mass, and N (s − s₀)²/(s (1 − s)) of the geometric tail,
+    /// N its success and failure mass. A published value off the estimate's
+    /// support (p = 0 where p₀ ≠ 0) is at infinite distance. Under the
+    /// estimate the statistic is asymptotically χ² with the returned degrees.
+    pub fn information_distance(&self, estimate: &Parameters, published: &Parameters) -> Result<(f64, usize)> {
+        if !self.valid_for(estimate)
+            || published.channels.len() != estimate.channels.len()
+            || published.excitation.len() != estimate.excitation.len()
+        {
+            return Err("information distance between laws of different structure".into());
+        }
+        let mut statistic = 0.0;
+        let mut degrees = 0usize;
+        for (target, r) in self.information_factors.iter().enumerate() {
+            let (channel, base) = (&estimate.channels[target], &published.channels[target]);
+            if channel.weights.len() != base.weights.len()
+                || estimate.excitation[target].len() != published.excitation[target].len()
+                || estimate.excitation[target].iter().zip(&published.excitation[target]).any(|(a, b)| a.len() != b.len())
+            {
+                return Err("information distance between laws of different structure".into());
+            }
+            let difference: Vec<f64> = channel.weights.iter().chain(estimate.excitation[target].iter().flatten())
+                .zip(base.weights.iter().chain(published.excitation[target].iter().flatten()))
+                .map(|(value, reference)| value - reference)
+                .collect();
+            let n = difference.len();
+            if n * n != r.len() {
+                return Err("information distance dimension mismatch".into());
+            }
+            for i in 0..n {
+                let projected = (i..n).map(|j| r[i * n + j] * difference[j]).sum::<f64>();
+                statistic += projected * projected;
+            }
+            degrees += n;
+        }
+        for (index, (channel, base)) in estimate.channels.iter().zip(&published.channels).enumerate() {
+            let (marks, reference) = (&channel.marks, &base.marks);
+            if marks.bins.len() != reference.bins.len() {
+                return Err("information distance between mark laws of different support".into());
+            }
+            let total = self.mark_category_mass[index].iter().sum::<f64>();
+            let categories = marks.bins.iter().map(|bin| bin.probability).chain(std::iter::once(marks.tail_probability))
+                .zip(reference.bins.iter().map(|bin| bin.probability).chain(std::iter::once(reference.tail_probability)));
+            for (probability, published_probability) in categories {
+                let difference = probability - published_probability;
+                if probability > 0.0 {
+                    statistic += total * difference * difference / probability;
+                } else if difference != 0.0 {
+                    return Ok((f64::INFINITY, degrees));
+                }
+            }
+            degrees += marks.bins.len();
+            let tail_mass = self.mark_tail_success_mass[index] + self.mark_tail_failure_mass[index];
+            let success = marks.tail_success;
+            let difference = success - reference.tail_success;
+            statistic += tail_mass * difference * difference / (success * (1.0 - success));
+            degrees += 1;
+        }
+        if statistic.is_nan() {
+            return Err("information distance is undefined".into());
+        }
+        Ok((statistic, degrees))
+    }
     /// Copy `source` into this estimator's storage.
     fn assign(&mut self, source: &Self) {
         let Self {
@@ -1903,6 +1971,45 @@ impl OnlineFilter {
 mod tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
+
+    #[test]
+    fn information_distance_is_zero_at_the_estimate_and_grows_with_departure() {
+        let law = Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.2]]],
+            channels: vec![Channel {
+                kind: EventKind::ConsumeAsk,
+                cap: 2.0,
+                weights: vec![0.0, 0.0],
+                mark_scale: 1.0,
+                marks: MarkLaw {
+                    bins: vec![crate::joint::hawkes::MarkBin { lower: 1, upper: 1, offset: 0, probability: 0.6 }],
+                    tail_start: 2,
+                    tail_probability: 0.4,
+                    tail_success: 0.5,
+                    tail_offset: 0,
+                },
+            }],
+        };
+        let estimator = ProjectedNaturalGradient::new(&law);
+        let (distance, degrees) = estimator.information_distance(&law, &law).unwrap();
+        // Two baseline weights and one excitation, one free mark category and the tail.
+        assert_eq!((distance, degrees), (0.0, 5));
+        let mut moved = law.clone();
+        moved.channels[0].weights[0] = 0.5;
+        // The fresh estimator's metric is the identity prior: 0.5².
+        let (distance, _) = estimator.information_distance(&law, &moved).unwrap();
+        assert!((distance - 0.25).abs() < 1e-12);
+        moved.channels[0].marks.bins[0].probability = 0.0;
+        moved.channels[0].marks.tail_probability = 1.0;
+        let (further, _) = estimator.information_distance(&law, &moved).unwrap();
+        assert!(further > distance);
+        let mut unsupported = law.clone();
+        unsupported.channels[0].marks.bins[0].probability = 0.0;
+        unsupported.channels[0].marks.tail_probability = 1.0;
+        let (infinite, _) = estimator.information_distance(&unsupported, &law).unwrap();
+        assert!(infinite.is_infinite());
+    }
 
     #[test]
     fn online_scoring_retains_left_limit_intensity_across_tied_arrivals() {

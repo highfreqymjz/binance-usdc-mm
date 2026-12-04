@@ -331,9 +331,6 @@ def initialize_public_learning(config, rules, origin):
             "maximum_inventory_lots": maximum_lots,
         },
         "maximum_market_age_ns": maximum_age,
-        "window_receipts": 16384,
-        "minimum_records": 8192,
-        "holdout_fraction": 0.25,
         "statistical_confidence": 0.99,
     }
 

@@ -49,19 +49,6 @@ pub(crate) fn timestamp_resolution_ns(times: impl Iterator<Item = u64>) -> Resul
     Ok(divisor.max(1) as f64 / 1_000_000_000.0)
 }
 
-/// The `holdout_fraction` quantile of the record end times `times`.
-pub fn split_of(mut times: Vec<f64>, holdout_fraction: f64) -> Result<Option<f64>> {
-    if !(holdout_fraction > 0.0 && holdout_fraction < 1.0) {
-        return Err("holdout fraction must be in (0, 1)".into());
-    }
-    if times.is_empty() {
-        return Ok(None);
-    }
-    let rank = ((times.len() as f64) * (1.0 - holdout_fraction)) as usize;
-    let (_, split, _) = times.select_nth_unstable_by(rank.saturating_sub(1), f64::total_cmp);
-    Ok(Some(*split))
-}
-
 /// One canonical aggregate trade message, in exchange lot units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

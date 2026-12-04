@@ -1,6 +1,8 @@
-//! Chronological fitting and holdout scoring for the public marked Hawkes law.
+//! Maximum-likelihood fitting of the public marked Hawkes law on covered
+//! observations. A fitted law is judged prospectively, on observations after
+//! its cut, by its consumer; nothing here is held out.
 use super::{
-    hawkes::{Channel, ContinuousHoldout, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Parameters},
+    hawkes::{Channel, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Parameters},
     numeric::{Fit, FitOptions, minimize},
 };
 use crate::Result;
@@ -73,8 +75,6 @@ pub struct HawkesRequest {
     /// Baseline cap as a multiple of the highest empirical channel rate.
     pub cap_multiple: f64,
     pub options: FitOptions,
-    /// Shared calibration cutoff. Events at the cutoff warm the holdout.
-    pub split_time: f64,
     /// Recording time resolution delta in seconds (timestamp granularity).
     pub time_resolution: f64,
     /// Number of baseline covariates (queue-reactive baseline
@@ -93,16 +93,9 @@ pub struct HawkesFit {
     pub parameters: Option<Parameters>,
     pub fit: Option<Fit>,
     pub train_events: usize,
-    pub holdout_events: usize,
-    pub holdout_log_likelihood: Option<f64>,
-    /// Same held-out data under a Poisson law at the training rates.
-    pub holdout_poisson_log_likelihood: Option<f64>,
-    /// Time-rescaling of the held-out superposed process: compensator
-    /// increments between events are Exp(1) under the fitted law.
-    pub holdout_calibration: Option<super::statistics::Calibration>,
-    /// Predictable count and empty-batch diagnostics on held-out covered intervals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holdout_batch_calibration: Option<super::hawkes::batch::CountCalibration>,
+    /// Each channel's event rate over the covered exposure: the homogeneous
+    /// Poisson law the fitted law is tested against prospectively.
+    pub poisson_rates: Vec<f64>,
     pub note: String,
 }
 fn logit(p: f64) -> f64 {
@@ -113,7 +106,7 @@ fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         return Err("mark edges must be ascending and start at 2 or more".into());
     }
     // Jeffreys (add one half) smoothing: a bin unseen in training keeps a
-    // finite likelihood on held-out data.
+    // finite likelihood on later observations.
     let mut counts = vec![0.5; edges.len() + 1];
     let mut tail_excess = 0.0;
     let mut tail_n = 0.0;
@@ -174,20 +167,16 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// * Ties in the scored interval require a batch observation likelihood.
 ///   Tied observations used solely to seed memory are allowed.
 /// * Memory: every window starts from the memory warmed by its `warmup`
-///   records, in training and held out;
-///   a window without warm-up starts from rest.
-/// * Held out: a window that continues a recorded window after the cutoff
-///   conditions its initial memory on the observed prefix, including events
-///   exactly at the cutoff.
-///
-/// Chain rule: ln L(split, end | F_split) = ln L(start, end) - ln L(start, split).
+///   records; a window without warm-up starts from rest.
+/// * Every covered observation enters the likelihood: the law's quality is
+///   scored on what follows its cut, predicted before it is observed.
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     fit_hawkes_observations(request, None, || {})
 }
 
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
-/// and include every covered empty interval. The training cut, observations
-/// and covariate changes inside a covered window must lie on batch endpoints.
+/// and include every covered empty interval. Observations and covariate
+/// changes inside a covered window must lie on batch endpoints.
 /// `between_evaluations` is called before each evaluation of the training
 /// objective: a caller that fits in the background may stand still there.
 pub fn fit_hawkes_batches(
@@ -199,12 +188,10 @@ pub fn fit_hawkes_batches(
         return Err("batch endpoints do not match observation windows".into());
     }
     for (window, ends) in request.windows.iter().zip(endpoints) {
-        let split = request.split_time.max(window.start).min(window.end);
         if ends.first().is_none_or(|end| *end <= window.start)
             || ends.last().copied() != Some(window.end)
             || ends.iter().any(|end| !end.is_finite())
             || ends.windows(2).any(|pair| pair[0] >= pair[1])
-            || split > window.start && !ends.contains(&split)
             || window.events.iter().any(|event| {
                 event.0 != window.start && ends.binary_search_by(|end| end.total_cmp(&event.0)).is_err()
             })
@@ -213,7 +200,7 @@ pub fn fit_hawkes_batches(
                     && ends.binary_search_by(|end| end.total_cmp(time)).is_err()
             })
         {
-            return Err("invalid covered batch endpoints, fit cutoff or covariate boundary".into());
+            return Err("invalid covered batch endpoints or covariate boundary".into());
         }
     }
     fit_hawkes_observations(request, Some(endpoints), between_evaluations)
@@ -224,9 +211,6 @@ fn fit_hawkes_observations(
     batch_endpoints: Option<&[Vec<f64>]>,
     between_evaluations: fn(),
 ) -> Result<HawkesFit> {
-    if !request.split_time.is_finite() {
-        return Err("invalid Hawkes calibration time cutoff".into());
-    }
     let n = request.kinds.len();
     if n == 0 || request.cap_multiple.is_nan() || request.cap_multiple <= 1.0 {
         return Err("Hawkes fit needs channels and a cap multiple above 1".into());
@@ -239,7 +223,6 @@ fn fit_hawkes_observations(
     let m = request.covariates;
     // Weights per channel: the constant, then one per covariate.
     let k = 1 + m;
-    let mut event_count = 0usize;
     for w in &request.windows {
         if (m == 0) != w.covariates.is_empty()
             || w.covariates.windows(2).any(|c| c[1].0 < c[0].0)
@@ -266,18 +249,13 @@ fn fit_hawkes_observations(
         {
             return Err("invalid Hawkes event window".into());
         }
-        event_count += w.events.iter().filter(|event| event.0 > w.start).count();
     }
     let empty = |note: &str| HawkesFit {
         status: NO_DATA.into(),
         parameters: None,
         fit: None,
         train_events: 0,
-        holdout_events: 0,
-        holdout_log_likelihood: None,
-        holdout_poisson_log_likelihood: None,
-        holdout_calibration: None,
-        holdout_batch_calibration: None,
+        poisson_rates: Vec::new(),
         note: note.into(),
     };
     if batch_endpoints.is_none() && request.windows.iter().any(|window| {
@@ -287,61 +265,37 @@ fn fit_hawkes_observations(
     }) {
         return Ok(empty("same-time observations require a batch likelihood"));
     }
-    if event_count < 4 * n {
-        return Ok(empty("fewer than four events per channel"));
-    }
     struct Part<'a> {
         window: &'a EventWindow,
-        split: f64,
         warmup: Vec<ExactEvent>,
         events: Vec<ExactEvent>,
-        training_end: usize,
         initial_features: Vec<f64>,
-        training_changes: Vec<(f64, Vec<f64>)>,
+        changes: Vec<(f64, Vec<f64>)>,
         batches: Option<Vec<super::hawkes::batch::PreparedBatch>>,
         origin_event_count: usize,
-        training_batch_count: usize,
     }
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
-        let split = request.split_time.clamp(window.start, window.end);
-        let training_end = window.events.partition_point(|event| event.0 <= split);
         let events = exact_events(&window.events);
+        let changes = window.changes(window.start, window.end);
         let batches = batch_endpoints.map(|rows| {
-            super::hawkes::batch::prepare(
-                window.start,
-                &events,
-                &rows[index],
-                window.changes(window.start, window.end),
-            )
+            super::hawkes::batch::prepare(window.start, &events, &rows[index], changes.clone())
         }).transpose()?;
-        let training_batch_count = batches.as_ref().map_or(0, |batches| {
-            batches.partition_point(|batch| batch.end <= split)
-        });
         let origin_event_count = events.partition_point(|event| event.time == window.start);
         Ok(Part {
             window,
-            split,
             warmup: exact_events(&window.warmup),
             events,
-            training_end,
             initial_features: window.features_at(window.start),
-            training_changes: if batches.is_none() {
-                window.changes(window.start, split)
-            } else {
-                Vec::new()
-            },
+            changes: if batches.is_none() { changes } else { Vec::new() },
             batches,
             origin_event_count,
-            training_batch_count,
         })
     }).collect::<Result<_>>()?;
-    let train = || parts.iter().filter(|part| part.split > part.window.start);
-    let holdout = || parts.iter().filter(|part| part.window.end > part.split);
-    let exposure: f64 = train().map(|part| part.split - part.window.start).sum();
+    let exposure: f64 = parts.iter().map(|part| part.window.end - part.window.start).sum();
     let mut counts = vec![0usize; n];
     let mut quantities = vec![Vec::new(); n];
-    for part in train() {
-        for event in &part.events[..part.training_end] {
+    for part in &parts {
+        for event in &part.events {
             if event.time > part.window.start {
                 counts[event.channel] += 1;
                 quantities[event.channel].push(event.mark.quantity);
@@ -349,7 +303,7 @@ fn fit_hawkes_observations(
         }
     }
     if counts.iter().any(|c| *c < 2) || exposure <= 0.0 {
-        return Ok(empty("a channel has fewer than two training events"));
+        return Ok(empty("a channel has fewer than two events"));
     }
     let rates: Vec<f64> = counts.iter().map(|c| *c as f64 / exposure).collect();
     let cap = rates.iter().cloned().fold(0.0, f64::max) * request.cap_multiple;
@@ -407,20 +361,17 @@ fn fit_hawkes_observations(
         super::numeric::stability_certificate(&p.integrated()?, 1e-6, 10_000)?;
         Ok(p)
     };
-    let train_nll = |p: &Parameters| -> Result<f64> {
-        train().try_fold(0.0, |acc, part| {
-            let training_events = &part.events[..part.training_end];
+    let nll = |p: &Parameters| -> Result<f64> {
+        parts.iter().try_fold(0.0, |acc, part| {
             let nll = if let Some(batches) = &part.batches {
                 super::hawkes::batch::nll(
-                    [p], part.window.start, part.window.start, &part.initial_features,
-                    &part.warmup, &part.events[..part.origin_event_count],
-                    &batches[..part.training_batch_count],
-                    None,
-                )?[0]
+                    p, part.window.start, &part.initial_features,
+                    &part.warmup, &part.events[..part.origin_event_count], batches,
+                )?
             } else {
                 super::hawkes::exact_nll_covariates(
-                    p, &part.initial_features, part.window.start, part.split,
-                    &part.warmup, training_events, &part.training_changes, None,
+                    p, &part.initial_features, part.window.start, part.window.end,
+                    &part.warmup, &part.events, &part.changes,
                 )?
             };
             Ok(acc + nll)
@@ -437,82 +388,18 @@ fn fit_hawkes_observations(
     start.extend(std::iter::repeat_n(0.0, n));
     let fit = minimize(&start, &request.options, |x| {
         between_evaluations();
-        train_nll(&decode(x)?)
+        nll(&decode(x)?)
     })?;
     let parameters = decode(&fit.parameters)?;
-    let holdout_events: usize = holdout().map(|part| part.events.len() - part.training_end).sum();
-    let mut batch_calibration = super::hawkes::batch::CountCalibration::default();
-    let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0
-        && (batch_endpoints.is_none() || holdout().next().is_none())
-    {
-        (None, None, None)
-    } else {
-        let mut poisson = parameters.clone();
-        for row in &mut poisson.excitation {
-            for a in row {
-                a[0] = 0.0;
-            }
-        }
-        for (c, r) in poisson.channels.iter_mut().zip(&rates) {
-            c.weights[0] = logit(r / cap);
-            c.weights[1..].iter_mut().for_each(|w| *w = 0.0);
-        }
-        let poisson_rates = poisson.baseline(&vec![1.0; k])?;
-        let mut residuals = Vec::new();
-        let mut fitted_ll = 0.0;
-        let mut reference_ll = 0.0;
-        for h in holdout() {
-            if let Some(batches) = &h.batches {
-                let [fitted_nll, reference_nll] = super::hawkes::batch::nll(
-                    [&parameters, &poisson], h.window.start, h.split, &h.initial_features,
-                    &h.warmup, &h.events[..h.origin_event_count], batches,
-                    Some(&mut batch_calibration),
-                )?;
-                fitted_ll -= fitted_nll;
-                reference_ll -= reference_nll;
-                continue;
-            }
-            // Events exactly at the cutoff update memory as unscored origin events.
-            let at_cut = h.events[..h.training_end].partition_point(|event| event.time < h.split);
-            let (before_cut, events) = h.events.split_at(at_cut);
-            let features = h.window.features_at(h.split);
-            let changes = h.window.changes(h.split, h.window.end);
-            let mut comparison = ContinuousHoldout {
-                poisson_rates: &poisson_rates,
-                poisson_nll: 0.0,
-                residuals: &mut residuals,
-                // Only a scored event at the training cutoff is a complete left endpoint.
-                has_left_event: h.split > h.window.start && at_cut < h.training_end,
-            };
-            fitted_ll -= super::hawkes::exact_nll_covariates(
-                &parameters, &features, h.split, h.window.end,
-                h.warmup.iter().chain(before_cut), events, &changes, Some(&mut comparison),
-            )?;
-            reference_ll -= comparison.poisson_nll;
-        }
-        (
-            Some(fitted_ll),
-            Some(reference_ll),
-            if batch_endpoints.is_some() {
-                None
-            } else {
-                super::statistics::time_rescaling(&residuals).ok()
-            },
-        )
-    };
     Ok(HawkesFit {
         status: FITTED.into(),
         fit: Some(fit),
         train_events: counts.iter().sum(),
-        holdout_events,
-        holdout_log_likelihood: holdout_ll,
-        holdout_poisson_log_likelihood: poisson_ll,
-        holdout_calibration: calibration,
-        holdout_batch_calibration: (batch_calibration.batches > 0).then_some(batch_calibration),
+        poisson_rates: rates,
         note: if batch_endpoints.is_some() {
             "common-left marked Poisson batch likelihood on explicit covered boundaries"
         } else {
-            "one shared decay capped by observation resolution and execution latency; held-out windows condition on their observed prefix"
+            "one shared decay capped by observation resolution and execution latency"
         }.into(),
         parameters: Some(parameters),
     })
@@ -521,6 +408,36 @@ fn fit_hawkes_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_reads_every_covered_event_and_reports_its_poisson_rates() {
+        let request = HawkesRequest {
+            kinds: vec![EventKind::ConsumeAsk, EventKind::ConsumeBid],
+            windows: vec![EventWindow {
+                start: 0.0,
+                end: 10.0,
+                events: vec![(1.0, 0, 1), (2.5, 1, 2), (3.0, 0, 3), (5.5, 1, 1), (7.0, 0, 2), (9.0, 1, 4)],
+                warmup: vec![],
+                covariates: vec![],
+            }],
+            mark_edges: vec![2],
+            cap_multiple: 2.0,
+            options: FitOptions {
+                iterations: 50,
+                initial_step: 0.25,
+                parameter_tolerance: 1e-6,
+                objective_tolerance: 1e-9,
+            },
+            time_resolution: 0.001,
+            covariates: 0,
+            execution_latency: 0.01,
+        };
+        let fit = fit_hawkes(&request).unwrap();
+        assert_eq!(fit.status, FITTED);
+        assert_eq!(fit.train_events, 6);
+        assert_eq!(fit.poisson_rates, vec![0.3, 0.3]);
+        assert!(fit.parameters.is_some());
+    }
 
     #[test]
     fn simultaneous_trades_do_not_qualify_for_continuous_time_fit() {
@@ -541,7 +458,6 @@ mod tests {
                 parameter_tolerance: 1e-6,
                 objective_tolerance: 1e-6,
             },
-            split_time: 2.0,
             time_resolution: 0.001,
             covariates: 0,
             execution_latency: 0.01,

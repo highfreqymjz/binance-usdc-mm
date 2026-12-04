@@ -572,13 +572,6 @@ fn warmed_memory<'a>(
     Ok(memory)
 }
 
-pub(super) struct ContinuousHoldout<'a> {
-    pub poisson_rates: &'a [f64],
-    pub poisson_nll: f64,
-    pub residuals: &'a mut Vec<f64>,
-    pub has_left_event: bool,
-}
-
 /// Score the recorded events with predictable intensities and exact compensation
 /// along the covariate path. The supplied prefix warms memory before the window.
 pub(super) fn exact_nll_covariates<'a>(
@@ -589,7 +582,6 @@ pub(super) fn exact_nll_covariates<'a>(
     warmup: impl IntoIterator<Item = &'a ExactEvent>,
     events: &[ExactEvent],
     changes: &[(f64, Vec<f64>)],
-    mut holdout: Option<&mut ContinuousHoldout<'_>>,
 ) -> Result<f64> {
     p.validate(0.0, 10000)?;
     if p.channels.iter().any(|channel| {
@@ -608,7 +600,6 @@ pub(super) fn exact_nll_covariates<'a>(
     let mut memory = warmed_memory(p, origin, warmup)?;
     let mut baseline = p.baseline(initial_features)?;
     let mut nll = 0.0;
-    let mut interval_compensator = 0.0;
     let mut compensators = Vec::new();
     let mut compensate = |memory: &mut Memory, baseline: &[f64], end: f64| -> Result<f64> {
         compensators.clear();
@@ -620,9 +611,6 @@ pub(super) fn exact_nll_covariates<'a>(
         }
         Ok(total)
     };
-    if let Some(holdout) = holdout.as_mut() {
-        holdout.poisson_nll = (end - origin) * holdout.poisson_rates.iter().sum::<f64>();
-    }
     for event in events {
         if event.time > end {
             return Err("training event after cutoff".into());
@@ -638,17 +626,13 @@ pub(super) fn exact_nll_covariates<'a>(
             && *at < event.time
         {
             if *at > memory.time {
-                let compensator = compensate(&mut memory, &baseline, *at)?;
-                nll += compensator;
-                interval_compensator += compensator;
+                nll += compensate(&mut memory, &baseline, *at)?;
             }
             baseline = p.baseline(new)?;
             next_change += 1;
         }
         if event.time > memory.time {
-            let compensator = compensate(&mut memory, &baseline, event.time)?;
-            nll += compensator;
-            interval_compensator += compensator;
+            nll += compensate(&mut memory, &baseline, event.time)?;
         }
         if event.mark.quantity <= 0 || event.channel >= p.channels.len() {
             return Err("invalid event mark".into());
@@ -662,18 +646,6 @@ pub(super) fn exact_nll_covariates<'a>(
                 return Err("unsupported event in likelihood".into());
             }
             nll -= rate.ln() + mark_log_probability;
-            if let Some(holdout) = holdout.as_mut() {
-                let poisson_rate = holdout.poisson_rates[event.channel];
-                if poisson_rate <= 0.0 {
-                    return Err("unsupported event in Poisson likelihood".into());
-                }
-                holdout.poisson_nll -= poisson_rate.ln() + mark_log_probability;
-                if holdout.has_left_event {
-                    holdout.residuals.push(interval_compensator);
-                }
-                holdout.has_left_event = true;
-            }
-            interval_compensator = 0.0;
         }
         memory.excite(p, event.channel, &event.mark)?;
     }
