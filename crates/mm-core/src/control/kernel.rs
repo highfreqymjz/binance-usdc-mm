@@ -1294,6 +1294,41 @@ impl InventoryReview {
         Ok(running_bounds(&steps, seconds, settling, unanswered))
     }
 
+    /// The two parts of `model_cycle_running_bound` at each time of
+    /// `seconds`, apart, for a reader that integrates the tail
+    /// (`calendar`'s mean age of a cycle's end): (chernoff, rate,
+    /// unanswered).
+    /// - `chernoff`: the Keep phase not over by v less the flights'
+    ///   settling time, the larger side's `keep_tail_bound`;
+    /// - `rate`: a θ > 0 with P(the Keep phase not over by s) ≤ chernoff ·
+    ///   e^{−θ(s − v)} for every s ≥ v, so ∫_v^∞ of that tail is at most
+    ///   chernoff/rate: the lesser of the two sides' Chernoff θ at v (each
+    ///   side's inequality holds at its own fixed θ for every time, and the
+    ///   larger side's bound at v bounds both). Zero where a side has no
+    ///   bound below one: then nothing bounds the integral.
+    /// - `unanswered`: the Cancels never answered, a share that does not
+    ///   decay; the same at every time.
+    /// The running bound is min over the earlier times of
+    /// clamp(chernoff + unanswered, 0, 1).
+    pub(crate) fn model_cycle_tail_parts(
+        &mut self, execution: &ExecutionLaw, in_flight_seconds: f64, seconds: &[f64], work: &mut dyn SolverWork,
+    ) -> Result<Vec<(f64, f64, f64)>> {
+        if seconds.iter().any(|v| !(v.is_finite() && *v > 0.0)) || seconds.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("cycle running bound times are not increasing positive seconds".into());
+        }
+        if seconds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (settling, unanswered) = cycle_settling(execution, in_flight_seconds)?;
+        let steps = self.step_pieces(seconds, work)?;
+        work.charge(seconds.len().saturating_mul(steps.len()).saturating_mul(8 * f64::MANTISSA_DIGITS as usize))?;
+        reserve_solver_items::<(f64, f64, f64)>(work, seconds.len())?;
+        Ok(seconds.iter().map(|&v| {
+            let sides = [-1_i8, 1].map(|side| keep_tail(&steps, side, v - settling));
+            (sides[0].0.max(sides[1].0), sides[0].1.min(sides[1].1), unanswered)
+        }).collect())
+    }
+
     /// The bytes a calendar solve holds: per position asked for (`need`,
     /// both sides) and serving measure, every uncut and window table's
     /// series (four words an entry, allocated once) and, with removal, the
@@ -1698,12 +1733,20 @@ struct StepPiece {
 /// binary64 resolution. Pieces cut at the calendar nodes (u ≤ 2t on a
 /// doubling grid) keep the bound within a factor 2 of the time's scale.
 fn keep_tail_bound(steps: &[StepPiece], side: i8, seconds: f64) -> f64 {
+    keep_tail(steps, side, seconds).0
+}
+
+/// `keep_tail_bound` with the θ it was taken at (zero where the bound is
+/// one). At a fixed θ the same inequality holds at every time, so for
+/// s ≥ `seconds` the true tail is at most bound · e^{−θ(s − seconds)}, and
+/// ∫ over s ≥ `seconds` of it at most bound/θ.
+fn keep_tail(steps: &[StepPiece], side: i8, seconds: f64) -> (f64, f64) {
     if !(seconds > 0.0) {
-        return 1.0;
+        return (1.0, 0.0);
     }
     let index = usize::from(side > 0);
     if !steps.iter().any(|step| step.ends[index] && step.mass > 0.0) {
-        return 1.0;
+        return (1.0, 0.0);
     }
     let moment = |theta: f64, ends: bool| -> f64 {
         steps.iter().filter(|step| step.ends[index] == ends).map(|step| step.mass * (theta * step.upper).exp()).sum()
@@ -1730,7 +1773,9 @@ fn keep_tail_bound(steps: &[StepPiece], side: i8, seconds: f64) -> f64 {
         }
         if exponent(left) <= exponent(right) { high = right } else { low = left }
     }
-    exponent(low).min(exponent(high)).min(0.0).exp()
+    let (at_low, at_high) = (exponent(low), exponent(high));
+    let (least, theta) = if at_low <= at_high { (at_low, low) } else { (at_high, high) };
+    if least < 0.0 { (least.exp(), theta) } else { (1.0, 0.0) }
 }
 
 /// The flights' settling time (every Cancel answer step and in-flight
@@ -5734,9 +5779,14 @@ pub(crate) struct ReferenceCycle {
     /// `rows` take such a Cancel as answered at the flight's settled time
     /// (`CycleRow`); its order has no end read.
     pub unanswered: f64,
-    /// The Cancel answer law's published discretization: what each row's
-    /// `FlightSlack` is per unit of.
-    pub cancel_discretization: f64,
+    /// The two parts of the Cancel answer law's distance from the full
+    /// samples' law (`ConfirmationLatencyLaw::thinning`, `resolution`): the
+    /// thinning of the published table, a numerical error, and the
+    /// resolution of the evidence behind it, a statistical prediction error
+    /// of the identified command law (final design §4, §11). Each row's
+    /// `FlightSlack` and `flight_fills` are per unit of either.
+    pub cancel_thinning: f64,
+    pub cancel_resolution: f64,
     /// The cycle truncated at each calendar node of its queue service law
     /// (`QueueServiceLaw::calendar_seconds`), in node order. Solved only
     /// for a point rejection share, with acceptance and service multiplied
@@ -5753,14 +5803,19 @@ pub(crate) struct ReferenceCycle {
 /// the order's inventory and margin are held s_P longer). `seconds` bounds
 /// E[s_P; accepted] from below and above: the accepted answer law's steps
 /// taken at the start and at the end of their buckets (the mass between
-/// two retained points lies between their times), each end widened by the
-/// law's published discretization times the last step's time (a retained
-/// point is the thinned law's own value, but that law lies within the
-/// sketches' gaps and the unrolled remainder of the full one,
-/// `ConfirmationLatencyLaw::discretization`), `last` its last step; `never` is the accepted share with no answer in the law.
+/// two retained points lies between their times: that bracket holds what
+/// the law's thinning leaves open). `widened` is what the resolution of
+/// the evidence behind the law adds to either end, the law's `resolution`
+/// times the last step's time (a retained point is the thinned law's own
+/// value, but that law lies within the sketches' gaps and the unrolled
+/// remainder of the full one, `ConfirmationLatencyLaw::resolution`): a
+/// statistical prediction error of the identified command law, published
+/// apart from the numerical bracket (final design §4, §11). `last` is the
+/// law's last step; `never` the accepted share with no answer in the law.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PostDelay {
     pub seconds: (f64, f64),
+    pub widened: f64,
     pub last: f64,
     pub never: f64,
 }
@@ -5794,12 +5849,9 @@ pub(crate) struct PostDelay {
 /// Cancel that finds the order unfilled; `capital_seconds` each unfilled
 /// lot's margin over its time unfilled.
 ///
-/// The two kinds of own-side change share their time moment (the tables
-/// hold their sum): it is split in proportion to their masses, and
-/// `seconds_slack` is zero: the ends' time moments are read by kind of end
-/// (`ContinuationLot::recede_seconds`), nothing is shared out between the
-/// improving and the receding changes any more. The field goes with its
-/// readers (`calendar`, `inventory`, `smdp`).
+/// Each kind of own-side change has its own time moment
+/// (`ContinuationLot::recede_seconds`, and the rest of D − F for the
+/// improving ones): nothing is shared out between them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CycleRow {
     pub probability: f64,
@@ -5809,7 +5861,6 @@ pub(crate) struct CycleRow {
     pub profit: f64,
     pub requests: f64,
     pub capital_seconds: f64,
-    pub seconds_slack: f64,
     /// What the Cancel answer law's published steps leave open
     /// (`ConfirmationLatencyLaw::discretization`: the published law within
     /// d of the full one at every time), per unit of d: an expectation of a
@@ -5863,7 +5914,7 @@ fn cycle_branch(
     let ended_seconds: Vec<f64> = flight.answered_seconds.iter().zip(&flight.open).map(|(seconds, open)| seconds + settled * open).collect();
     let mut row = CycleRow {
         probability, ended: vec![0.0; count + 1], ended_seconds: vec![0.0; count + 1], holding: vec![0.0; count + 1],
-        profit: 0.0, requests: 1.0, capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(),
+        profit: 0.0, requests: 1.0, capital_seconds: 0.0, flight: FlightSlack::default(),
         flight_fills: vec![0.0; count + 1], unanswered: 0.0,
     };
     // Lot j's tables, lot 0 filled at the Post.
@@ -5982,7 +6033,6 @@ pub(crate) struct CycleLaw {
     pub requests: f64,
     pub capital_seconds: f64,
     pub seconds: f64,
-    pub seconds_slack: f64,
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
     /// Σ over the accepted rows of `CycleRow::unanswered`.
@@ -6006,7 +6056,7 @@ impl ReferenceCycle {
             ended: vec![0.0; width], ended_seconds: vec![0.0; width], holding: vec![0.0; width],
             rejected: allocation.rejected, rejected_seconds: allocation.rejected_seconds,
             profit: 0.0, requests: allocation.rejected,
-            capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0, seconds_slack: 0.0,
+            capital_seconds: self.rejection.margin * allocation.rejected_seconds, seconds: 0.0,
             flight: FlightSlack::default(), flight_fills: vec![0.0; width], unanswered: 0.0,
         };
         for (row, &mass) in self.rows.iter().zip(&allocation.accepted) {
@@ -6022,7 +6072,6 @@ impl ReferenceCycle {
             law.profit += mass * row.profit;
             law.requests += mass * row.requests;
             law.capital_seconds += mass * row.capital_seconds;
-            law.seconds_slack += mass * row.seconds_slack;
             law.unanswered += mass * row.unanswered;
             law.flight.seconds += mass * row.flight.seconds;
             law.flight.money += mass * row.flight.money;
@@ -6463,7 +6512,7 @@ impl InventoryReview {
             }
             let row = cycle_branch(row.probability, &steps, &flight, settled, edge, s * u, &margins);
             if row.ended.iter().chain(&row.ended_seconds).chain(&row.holding).chain(&row.flight_fills).any(|value| !value.is_finite())
-                || !(row.profit.is_finite() && row.capital_seconds.is_finite() && row.seconds_slack.is_finite())
+                || !(row.profit.is_finite() && row.capital_seconds.is_finite())
             {
                 return Err("Unknown: reference cycle row is not finite".into());
             }
@@ -6525,14 +6574,15 @@ impl InventoryReview {
         // the step before, or at the step). What stays at a retained point
         // is the resolution of the evidence r (`ConfirmationLatencyLaw`):
         // E[s_P; accepted] = ∫ (accepted − F(t)) dt up to the last step
-        // moves by at most r times that step's time, and both ends are
-        // widened by it.
+        // moves by at most r times that step's time, published beside the
+        // two ends (`PostDelay::widened`).
         let widened = clock.resolution()?[0] * post_last;
         let post = PostDelay {
-            seconds: (if fixed { (early - widened).max(0.0) } else { 0.0 }, late + widened), last: post_last, never,
+            seconds: (if fixed { early } else { 0.0 }, late), widened, last: post_last, never,
         };
         let mut cycle = ReferenceCycle {
-            side, rows, post, unanswered: flight.alive, cancel_discretization: clock.discretization()?[1],
+            side, rows, post, unanswered: flight.alive, cancel_thinning: clock.thinning()?[1],
+            cancel_resolution: clock.resolution()?[1],
             rejection: RejectionLaw {
                 share: support.share, clock: rejection_clock,
                 tail: ((total - below_receipts).max(0.0), last_receipt, tail_mean), fixed, margin: margins.iter().sum(),
@@ -8362,7 +8412,6 @@ mod cycle_row_tests {
             for k in 0..=lots {
                 assert!(close(mix(&|row| row.ended_seconds[k]), whole.ended_seconds[k]), "side {side} ended seconds {k}");
             }
-            assert_eq!(whole.seconds_slack, 0.0);
             // The cycle's ends are one law (#407 P0 A: the joint law of its
             // end and its fills), every branch's too.
             for row in branches.iter().chain([&whole]) {
@@ -8386,7 +8435,7 @@ mod cycle_row_tests {
         use super::{CycleRow, FlightSlack, PostDelay, ReferenceCycle, RejectionLaw};
         let branch = |probability: f64| CycleRow {
             probability, ended: vec![0.5, 0.5], ended_seconds: vec![0.5, 0.5], holding: vec![1.0, 0.0], profit: 0.0, requests: 1.0,
-            capital_seconds: 0.0, seconds_slack: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2], unanswered: 0.0,
+            capital_seconds: 0.0, flight: FlightSlack::default(), flight_fills: vec![0.0; 2], unanswered: 0.0,
         };
         let cycle = ReferenceCycle {
             side: 1, rows: vec![branch(0.2), branch(0.3), branch(0.5)],
@@ -8394,8 +8443,8 @@ mod cycle_row_tests {
                 share: super::Interval::new(0.1, 0.45).unwrap(),
                 clock: vec![(0.0, 0.1, 0.3), (0.1, 0.4, 0.3), (0.4, 1.5, 0.4)], tail: (0.0, 1.5, None), fixed: false, margin: 1.0,
             },
-            window_seconds: 1.0, post: PostDelay { seconds: (0.0, 0.0), last: 0.0, never: 0.0 }, unanswered: 0.0,
-            cancel_discretization: 0.0, truncated: Vec::new(),
+            window_seconds: 1.0, post: PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 }, unanswered: 0.0,
+            cancel_thinning: 0.0, cancel_resolution: 0.0, truncated: Vec::new(),
         };
         let accepted = [(0.0, 2.0), (0.0, -1.0), (0.0, 0.5)];
         let rejected = (0.0, 0.25);
