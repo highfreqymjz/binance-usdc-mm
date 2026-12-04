@@ -1237,23 +1237,46 @@ enum LabelAction {
     Amend,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StepEnd {
-    /// A public aggregate trade: the native trade ids its frame covers.
-    Print { first: u64, last: u64 },
+    Print(Vec<PrintRange>),
     TouchShift,
     Horizon,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrintRange {
+    first: u64,
+    last: u64,
+    price: i64,
+    aggressor: i8,
+}
+
+impl StepEnd {
+    fn contains_trade(&self, fill: UnplacedFill) -> bool {
+        match self {
+            Self::Print(ranges) => ranges.iter().any(|range| {
+                (range.first..=range.last).contains(&fill.native_trade_id)
+                    && range.price == fill.price
+                    && -i64::from(range.aggressor) == fill.side
+            }),
+            Self::TouchShift | Self::Horizon => false,
+        }
+    }
+}
+
 /// How the step of a label ended and what is still to come.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Closed {
     end: StepEnd,
-    /// No own fill of the step can still arrive: it ended without a print,
-    /// or the private stream is past the print (a later own fill, or the
-    /// order's end).
+    /// The latest local instant included in the frozen step.
+    observed_ns: u64,
+    effect_pending: bool,
+    /// The step needs no print reconciliation, or Core has settled all
+    /// orders that contributed to its fill forecast.
     fills_final: bool,
     /// Ordinary lots printed at the order's price against it in the ending
     /// frame; None when a print there carried no ordinary quantity.
@@ -1267,10 +1290,8 @@ struct Closed {
 /// The forecast is of the decision's live step: from the cut to the first
 /// public event (an aggregate trade or a change of the touch) or the
 /// decision horizon. The label is the fill of the forecast's order in that
-/// step, by identity: a fill received before the step ended, or one whose
-/// native trade id the ending frame's prints cover. Receive order across
-/// streams is not used to deny a fill: after a print the label waits until
-/// the private stream is past it.
+/// step, by identity. The closing print determines which executions belong
+/// to the step regardless of private receive order after the decision.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionLabel {
@@ -1343,17 +1364,127 @@ struct LabelVersion {
     execution_through: u64,
 }
 
-/// An own fill received while no label of its order could take it: the
-/// print that carries it may still end a later step.
+/// An own fill whose public print has not been matched to a step.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
+    sequence: u64,
     order_id: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
     native_trade_id: u64,
     trade_id: u64,
+    price: i64,
+    side: i64,
     lots: i64,
+}
+
+impl DecisionLabel {
+    fn covers_order(&self, order_id: u64) -> bool {
+        self.order_id == order_id || self.other.is_some_and(|other| other.order_id == order_id)
+    }
+
+    fn covers_generation(&self, key: &mm_core::joint::control::OrderKey) -> bool {
+        (self.order_id == key.id
+            && (self.generation == Some(key.generation) || self.amend_generation == Some(key.generation)))
+            || self.other.is_some_and(|other| other.order_id == key.id && other.generation == Some(key.generation))
+    }
+
+    fn command_sent_by(&self, state: &State, through_ns: u64) -> bool {
+        self.command_id.is_none_or(|id| {
+            state.commands.get(&id).and_then(|intent| intent.sent_ns).is_some_and(|sent| sent <= through_ns)
+        })
+    }
+
+    fn attribute_fill(&mut self, fill: UnplacedFill) -> bool {
+        let Some(generation) = fill.generation else { return false };
+        if fill.order_id == self.order_id
+            && (self.generation == Some(generation) || self.amend_generation == Some(generation))
+        {
+            self.filled_lots = self.filled_lots.saturating_add(fill.lots);
+            self.fills.push(fill.trade_id);
+            return true;
+        }
+        if let Some(other) = self.other.as_mut().filter(|other| {
+            other.order_id == fill.order_id && other.generation == Some(generation)
+        }) {
+            other.filled_lots = other.filled_lots.saturating_add(fill.lots);
+            return true;
+        }
+        false
+    }
+}
+
+enum CompetingWrite {
+    Clear,
+    Pending,
+    Effective,
+    Unordered,
+}
+
+/// Other writes on either covered generation can end the frozen exposure.
+/// Only unresolved attempts at the two adjacent cuts need to be inspected.
+fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: &Event, through_ns: u64) -> CompetingWrite {
+    use mm_core::{engine::CommandStatus, learning::{command_effect_delay_ns, command_result_receive_ns}};
+
+    let order_ids = [Some(label.order_id), label.other.map(|other| other.order_id)];
+    let mut pending = false;
+    let mut unordered = false;
+    for order_id in order_ids.into_iter().flatten() {
+        for id in before.attempted_commands_for_order(order_id).chain(after.attempted_commands_for_order(order_id)) {
+            if label.command_id == Some(id) {
+                continue;
+            }
+            let Some(intent) = after.commands.get(&id).or_else(|| before.commands.get(&id)) else { continue };
+            let (Action::Cancel { key } | Action::Amend { key, .. }) = &intent.command.action else { continue };
+            let Some(attempt_ns) = intent.attempted_ns.filter(|attempt| *attempt <= through_ns) else { continue };
+            if !label.covers_generation(key) || intent.sent_ns.is_some_and(|sent| sent > through_ns) {
+                continue;
+            }
+            match intent.status {
+                CommandStatus::Attempted | CommandStatus::Unknown => pending = true,
+                CommandStatus::Abandoned => unordered = true,
+                CommandStatus::Confirmed => {
+                    let receive_ns = command_result_receive_ns(event, id).unwrap_or(after.clock_ns);
+                    if receive_ns <= through_ns {
+                        return CompetingWrite::Effective;
+                    }
+                    let bounds = intent.receipt.as_ref().and_then(|receipt| {
+                        command_effect_delay_ns(after, receipt, attempt_ns, receive_ns)
+                    });
+                    if let Some([lower, upper]) = bounds {
+                        if attempt_ns.saturating_add(upper) <= through_ns {
+                            return CompetingWrite::Effective;
+                        }
+                        if attempt_ns.saturating_add(lower) > through_ns {
+                            continue;
+                        }
+                    }
+                    unordered = true;
+                }
+                CommandStatus::Rejected => {
+                    // A rejected amendment can still carry authoritative
+                    // terminal evidence about the old exposure.
+                    if intent.receipt.as_ref().is_some_and(|receipt| receipt.terminal)
+                        && before.orders.get(&key.id).is_some_and(|order| !order.order.terminal)
+                        && after.orders.get(&key.id).is_some_and(|order| {
+                            order.order.terminal && order.order.filled < order.order.total
+                        })
+                    {
+                        unordered = true;
+                    }
+                }
+                CommandStatus::Waiting | CommandStatus::Prepared => {}
+            }
+        }
+    }
+    if unordered {
+        CompetingWrite::Unordered
+    } else if pending {
+        CompetingWrite::Pending
+    } else {
+        CompetingWrite::Clear
+    }
 }
 
 /// Forward errors of one forecast over matured labels (sums).
@@ -1430,7 +1561,8 @@ pub(super) struct LabelCounts {
     /// The policy itself changed the order before its step ended: the
     /// executed outcome is real, the forecast's exposure was cut short.
     truncated_by_own_action: u64,
-    truncated_filled_lots: i64,
+    unordered_command_effect: u64,
+    unexecuted_labels: u64,
     /// The Post was rejected; its venue answer is unknown (abandoned).
     rejected: u64,
     unanswered: u64,
@@ -1438,6 +1570,11 @@ pub(super) struct LabelCounts {
     interrupted: u64,
     /// The ending print carried no trade ids: its fills are not identifiable.
     unidentified_print: u64,
+    /// Own executions were received, but no closing print identified
+    /// whether they belonged to the exposure.
+    unmatched_at_non_print_end: u64,
+    /// A buffered public event arrived before the cut and was applied after it.
+    unordered_public_end: u64,
     /// Scored Post labels whose step ended before the order was confirmed resting.
     ended_before_resting: u64,
     /// Scored labels with a fill whose endpoint reference was not observed.
@@ -1574,7 +1711,9 @@ impl DecisionLabels {
     fn interrupt(&mut self, state: &State) {
         for label in std::mem::take(&mut self.labels) {
             if label.generation.is_some() && label.other.is_none_or(|other| other.generation.is_some())
-                && label.closed.is_some_and(|closed| closed.fills_final)
+                && label.closed.as_ref().is_some_and(|closed| {
+                    closed.fills_final && !closed.effect_pending && label.command_sent_by(state, closed.observed_ns)
+                })
             {
                 self.mature(label, None, state);
             } else {
@@ -1591,100 +1730,42 @@ impl DecisionLabels {
     }
 
     /// An own fill, attributed by identity to the label of its step.
-    fn fill(&mut self, order_id: u64, generation: Option<u64>, trade: &mm_core::ledger::Trade, lot: i64) {
-        let native = trade.native_trade_id;
-        let Some(generation) = generation else {
-            self.counts.fills_without_generation = self.counts.fills_without_generation.saturating_add(1);
+    fn fill(&mut self, sequence: u64, order_id: u64, generation: Option<u64>, trade: &mm_core::ledger::Trade, lot: i64) {
+        self.counts.fills_without_generation = self.counts.fills_without_generation
+            .saturating_add(u64::from(generation.is_none()));
+        let Some(native_trade_id) = trade.native_trade_id else {
+            self.counts.fills_without_identity = self.counts.fills_without_identity.saturating_add(1);
             let before = self.labels.len();
-            self.labels.retain(|label| {
-                label.order_id != order_id && label.other.is_none_or(|other| other.order_id != order_id)
-            });
-            self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels
+            self.labels.retain(|label| !label.covers_order(order_id)
+                || label.closed.as_ref().is_some_and(|closed| closed.fills_final));
+            self.counts.unidentified_print = self.counts.unidentified_print
                 .saturating_add((before - self.labels.len()) as u64);
-            if let Some(native_trade_id) = native.filter(|id| self.last_print_id.is_none_or(|printed| *id > printed)) {
-                self.unplaced_fills.push(UnplacedFill {
-                    order_id, generation: None, native_trade_id, trade_id: trade.id, lots: trade.quantity / lot,
-                });
-            }
             return;
         };
-        // The private stream is in order: past this fill, no earlier one of
-        // any order is still to come.
-        if let Some(id) = native {
-            for label in &mut self.labels {
-                if let Some(closed) = label.closed.as_mut()
-                    && let StepEnd::Print { last, .. } = closed.end
-                    && id > last
-                {
-                    closed.fills_final = true;
-                }
+        let fill = UnplacedFill {
+            sequence, order_id, generation, native_trade_id, trade_id: trade.id,
+            price: trade.price, side: trade.side, lots: trade.quantity / lot,
+        };
+        if let Some(index) = self.labels.iter().position(|label| label.covers_order(order_id)
+            && label.closed.as_ref().is_some_and(|closed| !closed.fills_final && closed.end.contains_trade(fill))
+            && label.prints_through.is_none_or(|through| native_trade_id > through))
+        {
+            if generation.is_none() {
+                self.drop_label(index);
+                self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
+            } else if !self.labels[index].attribute_fill(fill) {
+                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
             }
-        }
-        let lots = trade.quantity / lot;
-        // The opposite order of a two-sided step: the same step's identity
-        // rules, counted on that label's other side.
-        for label in self.labels.iter_mut().filter(|label| {
-            label.other.is_some_and(|other| other.order_id == order_id && other.generation == Some(generation))
-        }) {
-            let in_step = match (&label.closed, native) {
-                (Some(Closed { end: StepEnd::Print { first, last }, .. }), Some(id)) => (*first..=*last).contains(&id),
-                (Some(_), _) => false,
-                (None, Some(id)) => label.prints_through.is_none_or(|through| id > through),
-                (None, None) => false,
-            };
-            if in_step && let Some(other) = label.other.as_mut() {
-                other.filled_lots = other.filled_lots.saturating_add(lots);
-            }
-        }
-        for label in self.labels.iter_mut().filter(|label| {
-            label.order_id == order_id
-                && (label.generation == Some(generation) || label.amend_generation == Some(generation))
-        }) {
-            match (&label.closed, native) {
-                (Some(Closed { end: StepEnd::Print { first, last }, .. }), Some(id)) if (*first..=*last).contains(&id) => {}
-                (Some(_), _) => continue,
-                (None, Some(id)) if label.prints_through.is_some_and(|through| id <= through) => {
-                    self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
-                    return;
-                }
-                (None, Some(_)) => {}
-                (None, None) => self.counts.fills_without_identity = self.counts.fills_without_identity.saturating_add(1),
-            }
-            label.filled_lots = label.filled_lots.saturating_add(lots);
-            label.fills.push(trade.id);
-            return;
-        }
-        // No label of the order is open: the step that the fill's print
-        // ends may open before that print arrives.
-        match native {
-            Some(native_trade_id) if self.last_print_id.is_none_or(|printed| native_trade_id > printed) => {
-                self.unplaced_fills.push(UnplacedFill { order_id, generation: Some(generation), native_trade_id, trade_id: trade.id, lots });
-            }
-            _ => self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1),
+        } else if self.last_print_id.is_none_or(|printed| native_trade_id > printed) {
+            self.unplaced_fills.push(fill);
+        } else {
+            self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
         }
     }
 
-    /// A decision record: the policy's own change of an order cuts that
-    /// order's open step short; the chosen action opens its label.
+    /// Open the chosen action's label. An open exposure survives a proposal.
     fn decision(&mut self, sequence: u64, record: &mm_core::engine::DecisionRecord, decided_ns: u64, before: &State) {
         let decision = &record.decision;
-        let commanded = |order_id: u64| record.plan.commands.iter().any(|command| match &command.action {
-            Action::Cancel { key } | Action::Amend { key, .. } | Action::Post { key, .. } => key.id == order_id,
-            Action::Reduce { .. } => false,
-        });
-        let mut index = 0;
-        while index < self.labels.len() {
-            let label = &self.labels[index];
-            if label.closed.is_none() && (commanded(label.order_id)
-                || label.other.is_some_and(|other| commanded(other.order_id)))
-            {
-                let label = self.drop_label(index);
-                self.counts.truncated_by_own_action = self.counts.truncated_by_own_action.saturating_add(1);
-                self.counts.truncated_filled_lots = self.counts.truncated_filled_lots.saturating_add(label.filled_lots);
-            } else {
-                index += 1;
-            }
-        }
         let (evaluated, action, command) = match &decision.choice {
             Choice::Unknown(_) => {
                 self.counts.unknown_decisions = self.counts.unknown_decisions.saturating_add(1);
@@ -1735,7 +1816,14 @@ impl DecisionLabels {
                 (order_id, order.generation, None)
             }
         };
-        if self.labels.iter().any(|label| label.order_id == order_id && label.closed.is_none()) {
+        let other_id = frozen.other_side.as_ref().map(|other| other.order_id);
+        let repeats_order = |id| id == order_id || other_id == Some(id);
+        if self.labels.iter().any(|label| {
+            label.closed.as_ref().is_none_or(|closed| {
+                !closed.fills_final || closed.effect_pending || !label.command_sent_by(before, closed.observed_ns)
+            })
+                && (repeats_order(label.order_id) || label.other.is_some_and(|other| repeats_order(other.order_id)))
+        }) {
             self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
             return;
         }
@@ -1817,6 +1905,7 @@ impl DecisionLabels {
 
     /// One committed record and the states around it, in WAL order.
     pub(super) fn observe(&mut self, sequence: u64, before: &State, event: &Event, after: &State) {
+        self.settle_fees(before, after);
         let units = *after.config.contract.units();
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
@@ -1825,7 +1914,6 @@ impl DecisionLabels {
             self.interrupt(after);
             return;
         }
-        self.settle_fees(before, after);
         let frame = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
             _ => None,
@@ -1834,27 +1922,28 @@ impl DecisionLabels {
             && after.ledger.recorded_trade(trade.id).is_some();
         // The prints of this frame: the ids they cover, whether every one
         // is identified, and the ordinary lots by price and aggressor.
-        let mut prints: Option<(u64, u64)> = None;
+        let mut print_ranges = Vec::new();
         let (mut printed, mut identified) = (false, true);
         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
         match event {
-            Event::Fill { order_id, generation, trade } if new_fill(trade) => self.fill(*order_id, *generation, trade, units.lot),
+            Event::Fill { order_id, generation, trade } if new_fill(trade) => {
+                self.fill(sequence, *order_id, *generation, trade, units.lot);
+            }
             _ => {}
         }
         let mut seen = BTreeSet::new();
         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
             match fact {
                 Fact::Fill { order_id, generation, trade } if seen.insert(trade.id) && new_fill(trade) => {
-                    self.fill(*order_id, *generation, trade, units.lot);
+                    self.fill(sequence, *order_id, *generation, trade, units.lot);
                 }
                 Fact::PublicTrade(trade) => {
                     printed = true;
                     match trade.trade_ids {
-                        Some((first, last)) => {
-                            prints = Some(prints.map_or((first, last), |(low, high)| (low.min(first), high.max(last))));
-                            self.last_print_id = Some(self.last_print_id.map_or(last, |id| id.max(last)));
+                        Some((first, last)) if first <= last => {
+                            print_ranges.push(PrintRange { first, last, price: trade.price, aggressor: trade.side });
                         }
-                        None => identified = false,
+                        _ => identified = false,
                     }
                     let lots = trade.normal_quantity.map(|quantity| quantity / units.lot);
                     match served.iter_mut().find(|entry| entry.0 == trade.price && entry.1 == trade.side) {
@@ -1865,6 +1954,11 @@ impl DecisionLabels {
                 _ => {}
             }
         }
+        // A frame applies atomically. Its private fills must use the prior
+        // public watermark regardless of the ordering of facts in the frame.
+        if let Some(last) = print_ranges.iter().map(|range| range.last).max() {
+            self.last_print_id = Some(self.last_print_id.map_or(last, |id| id.max(last)));
+        }
         if let Event::Decision { record, now_ns } = event {
             self.decision(sequence, record, *now_ns, before);
         }
@@ -1874,15 +1968,13 @@ impl DecisionLabels {
         let resting = |label: &DecisionLabel| after.execution.orders.values()
             .any(|order| order.order_id == label.order_id && order.resting && order.remaining_lots > 0
                 && (label.generation == Some(order.generation) || label.amend_generation == Some(order.generation)));
-        // The order is over: terminal, or not held and no command of the
-        // label can still create it.
-        let ended = |order_id: u64, command_id: Option<u64>| match after.orders.get(&order_id) {
-            Some(order) => order.order.terminal,
-            None => command_id.and_then(|id| after.commands.get(&id)).is_none_or(|intent| {
-                use mm_core::engine::CommandStatus;
-                matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned)
-            }),
-        };
+        // Core reconciles the cumulative terminal quantity against its
+        // booked trades. An absent order or abandoned command cannot prove
+        // the fill history complete.
+        let settled = |order_id: u64| after.orders.get(&order_id).is_some_and(|managed| {
+            managed.order.terminal && managed.order.pending == mm_core::orders::Pending::None
+        });
+        let print_end = (printed && identified).then_some(StepEnd::Print(print_ranges));
         let mut index = 0;
         while index < self.labels.len() {
             let label = &mut self.labels[index];
@@ -1895,9 +1987,7 @@ impl DecisionLabels {
                 continue;
             }
             // The command's own answer.
-            if label.closed.is_none()
-                && let Some(intent) = label.command_id.and_then(|id| after.commands.get(&id))
-            {
+            if let Some(intent) = label.command_id.and_then(|id| after.commands.get(&id)) {
                 use mm_core::engine::CommandStatus;
                 let unscored = match (intent.status, label.action) {
                     (CommandStatus::Rejected, LabelAction::Post) => Some(&mut self.counts.rejected),
@@ -1910,10 +2000,34 @@ impl DecisionLabels {
                     continue;
                 }
             }
+            let public_event_ns = frame.filter(|_| printed || touch_shift).map(|frame| frame.receive_ns);
+            let observed_ns = label.closed.as_ref().map_or_else(
+                || public_event_ns.unwrap_or(after.clock_ns).min(label.endpoint_ns),
+                |closed| closed.observed_ns,
+            );
+            let effect_pending = match competing_write(label, before, after, event, observed_ns) {
+                CompetingWrite::Clear => false,
+                CompetingWrite::Pending => true,
+                result => {
+                    let count = match result {
+                        CompetingWrite::Effective => &mut self.counts.truncated_by_own_action,
+                        _ => &mut self.counts.unordered_command_effect,
+                    };
+                    *count = count.saturating_add(1);
+                    self.drop_label(index);
+                    continue;
+                }
+            };
             if label.closed.is_none() && label.decision_sequence < sequence {
-                let end = if printed {
-                    match prints.filter(|_| identified) {
-                        Some((first, last)) => Some(StepEnd::Print { first, last }),
+                let end = if public_event_ns.is_some_and(|ns| ns < label.decided_ns) {
+                    self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
+                    self.drop_label(index);
+                    continue;
+                } else if public_event_ns.is_some_and(|ns| ns > label.endpoint_ns) {
+                    Some(StepEnd::Horizon)
+                } else if printed {
+                    match &print_end {
+                        Some(end) => Some(end.clone()),
                         None => {
                             self.counts.unidentified_print = self.counts.unidentified_print.saturating_add(1);
                             self.drop_label(index);
@@ -1936,51 +2050,76 @@ impl DecisionLabels {
                     let other_reachable = label.other.is_some_and(|other| {
                         other.price_ticks.is_none_or(|price| reachable(-label.side, price.saturating_mul(units.tick)))
                     });
-                    if let StepEnd::Print { first, last } = end {
-                        let uncertain = self.unplaced_fills.iter().any(|fill| {
-                            fill.generation.is_none() && (first..=last).contains(&fill.native_trade_id)
-                                && (fill.order_id == label.order_id || label.other.is_some_and(|other| other.order_id == fill.order_id))
+                    let print = matches!(&end, StepEnd::Print(_));
+                    if print {
+                        let mut unknown_generation = false;
+                        self.unplaced_fills.retain(|fill| {
+                            if !label.covers_order(fill.order_id) || !end.contains_trade(*fill) {
+                                return true;
+                            }
+                            if fill.sequence <= label.decision_sequence
+                                || label.prints_through.is_some_and(|through| fill.native_trade_id <= through)
+                            {
+                                self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
+                            } else if fill.generation.is_none() {
+                                unknown_generation = true;
+                            } else if !label.attribute_fill(*fill) {
+                                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+                            }
+                            false
                         });
-                        if uncertain {
+                        if unknown_generation {
                             self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
                             self.drop_label(index);
                             continue;
                         }
-                        let mut taken = Vec::new();
-                        self.unplaced_fills.retain(|fill| {
-                            let carried = fill.order_id == label.order_id && (first..=last).contains(&fill.native_trade_id)
-                                && (fill.generation == label.generation || fill.generation == label.amend_generation);
-                            if carried {
-                                taken.push(*fill);
-                            }
-                            !carried
-                        });
-                        for fill in taken {
-                            label.filled_lots = label.filled_lots.saturating_add(fill.lots);
-                            label.fills.push(fill.trade_id);
-                        }
+                    } else if self.unplaced_fills.iter().any(|fill| {
+                        fill.sequence > label.decision_sequence && label.covers_order(fill.order_id)
+                    }) {
+                        self.counts.unmatched_at_non_print_end = self.counts.unmatched_at_non_print_end.saturating_add(1);
+                        self.drop_label(index);
+                        continue;
                     }
                     label.closed = Some(Closed {
                         end,
-                        fills_final: !(matches!(end, StepEnd::Print { .. }) && (own_reachable || other_reachable)),
-                        served_lots: served.iter().find(|entry| entry.0 == price_atoms && entry.1 == -label.side)
+                        observed_ns,
+                        effect_pending,
+                        fills_final: !(print && (own_reachable || other_reachable)),
+                        served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -label.side)
                             .map_or(Some(0), |entry| entry.2),
                         resting: resting(label),
                     });
                 }
             }
+            let sent_by_end = label.command_sent_by(after, observed_ns);
             let Some(closed) = label.closed.as_mut() else {
                 index += 1;
                 continue;
             };
-            // Without a private print watermark, all covered orders must
-            // settle before the joint label can be scored.
-            if !closed.fills_final && ended(label.order_id, label.command_id)
-                && label.other.is_none_or(|other| ended(other.order_id, None))
+            // TRADE_LITE, ORDER_TRADE_UPDATE and recovery can book fills
+            // in different orders. A higher trade id proves no watermark.
+            if !closed.fills_final && settled(label.order_id)
+                && label.other.is_none_or(|other| settled(other.order_id))
             {
                 closed.fills_final = true;
             }
-            if !closed.fills_final {
+            closed.effect_pending = effect_pending;
+            if !sent_by_end {
+                use mm_core::engine::CommandStatus;
+                let awaiting_send_evidence = label.command_id.and_then(|id| after.commands.get(&id)).is_some_and(|intent| {
+                    intent.sent_ns.is_none()
+                        && intent.attempted_ns.is_some_and(|attempt| attempt <= observed_ns)
+                        && matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                });
+                if awaiting_send_evidence {
+                    index += 1;
+                    continue;
+                }
+                self.counts.unexecuted_labels = self.counts.unexecuted_labels.saturating_add(1);
+                self.drop_label(index);
+                continue;
+            }
+            if !closed.fills_final || effect_pending {
                 index += 1;
                 continue;
             }
@@ -1992,7 +2131,8 @@ impl DecisionLabels {
             let endpoint_reference_ticks = label.endpoint_reference_ticks;
             self.mature(label, endpoint_reference_ticks, after);
         }
-        // The trade stream is past these fills: no later print carries them.
+        // Retire unmatched fills at the public trade watermark without
+        // treating ids between the frame's ranges as observed executions.
         if let Some(printed) = self.last_print_id.filter(|_| printed) {
             let held = self.unplaced_fills.len();
             self.unplaced_fills.retain(|fill| fill.native_trade_id > printed);
@@ -2044,9 +2184,11 @@ impl DecisionLabels {
             immature: self.labels.len(),
             awaiting_step_end: self.labels.iter().filter(|label| label.closed.is_none()).count(),
             awaiting_fill_identity: self.labels.iter()
-                .filter(|label| label.closed.is_some_and(|closed| !closed.fills_final)).count(),
+                .filter(|label| label.closed.as_ref().is_some_and(|closed| !closed.fills_final)).count(),
+            awaiting_command_effect: self.labels.iter()
+                .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.effect_pending)).count(),
             awaiting_endpoint: self.labels.iter()
-                .filter(|label| label.closed.is_some_and(|closed| closed.fills_final)).count(),
+                .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.fills_final && !closed.effect_pending)).count(),
             oldest_immature: self.labels.first().map(|label| DecisionLabelVersion {
                 decision_sequence: label.decision_sequence,
                 decided_ns: label.decided_ns,
@@ -2109,6 +2251,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     immature: usize,
     awaiting_step_end: usize,
     awaiting_fill_identity: usize,
+    awaiting_command_effect: usize,
     awaiting_endpoint: usize,
     oldest_immature: Option<DecisionLabelVersion<'a>>,
     counts: &'a LabelCounts,
@@ -2147,8 +2290,9 @@ struct Revaluation {
     /// advantage under the new law: Q(action) − Q(baseline), money.
     advantage: f64,
     revalued_advantage: f64,
-    /// Q(baseline) and Q(action) under the new law, money.
-    revalued: [f64; 2],
+    /// Absolute values retained when reading an older persisted observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revalued: Option<[f64; 2]>,
     compute_ms: f64,
 }
 
@@ -2240,8 +2384,7 @@ impl Revaluations {
             &frozen.record, model, control, crate::model_lifecycle::resource_pressure::check_solver_memory,
         ));
         match (revalued, advantage, control.sha256()) {
-            (Ok(revalued), Some(advantage), Ok(basis)) => {
-                let revalued_advantage = revalued[1] - revalued[0];
+            (Ok(revalued_advantage), Some(advantage), Ok(basis)) => {
                 let change = revalued_advantage - advantage;
                 self.revalued = self.revalued.saturating_add(1);
                 self.change += change;
@@ -2253,7 +2396,7 @@ impl Revaluations {
                     versions: [(frozen.model_sha256, frozen.basis_sha256), (sha, basis)],
                     advantage,
                     revalued_advantage,
-                    revalued,
+                    revalued: None,
                     compute_ms: started.elapsed().as_secs_f64() * 1e3,
                 });
             }

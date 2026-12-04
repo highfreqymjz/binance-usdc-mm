@@ -386,7 +386,7 @@ pub struct InventoryValues {
     /// Per node, the Funding cash per long lot settled exactly there (zero
     /// elsewhere): the node's scores include it, so V just below the node
     /// (less time left: the settlement has passed) is its score less this
-    /// cash on the state's lots (`PointValueStrip::value`).
+    /// cash on the state's lots.
     settlements: Vec<f64>,
     /// The least remaining time, seconds, of a clock these values serve:
     /// the nodes cover the live decision's reads below every clock down to
@@ -413,6 +413,215 @@ pub struct InventoryValues {
     /// nothing, or two that lack one class's constant (it cancels).
     #[serde(deserialize_with = "Option::deserialize")]
     unknown_constants: Option<Vec<Option<usize>>>,
+    #[serde(skip)]
+    reads: InventoryReadCache,
+}
+
+/// Derived from the serialized calendar. Its presence is not part of the
+/// publication identity. A recovered snapshot prepares it at validation.
+#[derive(Debug, Clone, Default)]
+struct InventoryReadCache(std::sync::OnceLock<Arc<InventoryReads>>);
+
+impl PartialEq for InventoryReadCache {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+#[derive(Debug)]
+struct InventoryReads {
+    /// Node-major adjacent differences, including each node's left limit.
+    differences: Vec<[f64; 2]>,
+    /// Node-major inventory curvatures. Funding cash is affine in inventory.
+    curvatures: Vec<f64>,
+    cross: Vec<bool>,
+    /// A compact segment tree over time, with one entry per adjacent pair
+    /// in each tree node. Children of [lo, hi) start at index + 1 and
+    /// index + 2 * (mid - lo) in the tree's preorder layout.
+    time_errors: Vec<TimeError>,
+    hull_nodes: Vec<usize>,
+    leaves: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TimeError {
+    band: f64,
+    own: f64,
+    largest: f64,
+    /// Upper and lower hulls of the node differences in (lo, hi], with
+    /// Funding left limits. A query's chord can have any slope.
+    hull: [usize; 3],
+}
+
+impl InventoryReads {
+    fn new(values: &InventoryValues, work: &mut dyn SolverWork) -> Result<Self> {
+        let pairs = values.lots.len().saturating_sub(1);
+        let nodes = values.nodes.len();
+        let segments = nodes.saturating_sub(1);
+        let cells = nodes.saturating_mul(pairs);
+        let tree = segments.saturating_mul(2).saturating_sub(1).saturating_mul(pairs);
+        let depth = usize::BITS - segments.saturating_sub(1).leading_zeros() + 1;
+        let hull = segments.saturating_mul(pairs).saturating_mul(2 * depth as usize);
+        reserve_solver_buffers(work, &[
+            (cells, std::mem::size_of::<[f64; 2]>()),
+            (nodes.saturating_mul(pairs.saturating_sub(1)), std::mem::size_of::<f64>()),
+            (tree, std::mem::size_of::<TimeError>()),
+            (hull, std::mem::size_of::<usize>()),
+            (segments, std::mem::size_of::<usize>()),
+            (pairs, 1),
+        ])?;
+        work.charge(cells)?;
+        let mut reads = Self {
+            differences: Self::buffer(cells)?,
+            curvatures: Self::buffer(nodes * pairs.saturating_sub(1))?,
+            cross: (0..pairs).map(|pair| !values.comparable(pair, pair + 1)).collect(),
+            time_errors: Self::buffer(tree)?,
+            hull_nodes: Self::buffer(hull)?,
+            leaves: Self::buffer(segments)?,
+        };
+        reads.time_errors.resize(tree, TimeError::default());
+        reads.leaves.resize(segments, 0);
+        for (scores, &cash) in values.scores.iter().zip(&values.settlements) {
+            let from = reads.differences.len();
+            for adjacent in scores.windows(2) {
+                let difference = adjacent[1] - adjacent[0];
+                reads.differences.push([difference, difference - cash]);
+            }
+            reads.curvatures.extend(reads.differences[from..].windows(2).map(|pair| pair[0][0] - pair[1][0]));
+        }
+        if reads.differences.iter().flatten().chain(&reads.curvatures).any(|score| !score.is_finite()) {
+            return Err("Unknown: inventory value differences are not finite".into());
+        }
+        if pairs > 0 && segments > 0 {
+            reads.build_errors(values, 0, 0..segments, work)?;
+        }
+        Ok(reads)
+    }
+
+    fn buffer<T>(count: usize) -> Result<Vec<T>> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(count).map_err(|err| format!("Unknown: inventory solver resource admission stopped: inventory read index: {err}"))?;
+        Ok(buffer)
+    }
+
+    fn build_errors(
+        &mut self, values: &InventoryValues, index: usize, range: std::ops::Range<usize>, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let pairs = self.cross.len();
+        let mid = range.start + range.len() / 2;
+        let right = index + 2 * (mid - range.start);
+        if range.len() > 1 {
+            self.build_errors(values, index + 1, range.start..mid, work)?;
+            self.build_errors(values, right, mid..range.end, work)?;
+        } else {
+            self.leaves[range.start] = index;
+        }
+        work.charge(pairs.saturating_mul(2 * range.len() + 1))?;
+        for pair in 0..pairs {
+            let (band, own, largest) = if range.len() == 1 {
+                let segment = range.start;
+                let own = &values.segment_errors[segment];
+                let scores = &values.scores[segment + 1];
+                (values.pair_bands[segment][pair], own[pair] + own[pair + 1], scores[pair].abs().max(scores[pair + 1].abs()))
+            } else {
+                let left = self.time_errors[(index + 1) * pairs + pair];
+                let right = self.time_errors[right * pairs + pair];
+                (left.band.max(right.band), left.own.max(right.own), left.largest.max(right.largest))
+            };
+            let start = self.hull_nodes.len();
+            self.build_hull(values, pair, range.clone(), true);
+            let middle = self.hull_nodes.len();
+            self.build_hull(values, pair, range.clone(), false);
+            self.time_errors[index * pairs + pair] = TimeError { band, own, largest, hull: [start, middle, self.hull_nodes.len()] };
+        }
+        Ok(())
+    }
+
+    fn extreme(&self, node: usize, pair: usize, upper: bool) -> f64 {
+        let [post, pre] = self.differences[node * self.cross.len() + pair];
+        if upper { post.max(pre) } else { post.min(pre) }
+    }
+
+    fn build_hull(&mut self, values: &InventoryValues, pair: usize, range: std::ops::Range<usize>, upper: bool) {
+        let start = self.hull_nodes.len();
+        for node in range.start + 1..=range.end {
+            while self.hull_nodes.len() >= start + 2 {
+                let [a, b] = self.hull_nodes[self.hull_nodes.len() - 2..] else { unreachable!() };
+                // Normalize time before comparing slopes to avoid overflowing
+                // at closely spaced nodes. Halving the scores keeps rises finite.
+                let [ta, tb, tc] = [a, b, node].map(|i| values.nodes[i]);
+                let [ya, yb, yc] = [a, b, node].map(|i| self.extreme(i, pair, upper) * 0.5);
+                let left = (yb - ya) * ((tc - tb) / (tc - ta));
+                let right = (yc - yb) * ((tb - ta) / (tc - ta));
+                if if upper { left > right } else { left < right } {
+                    break;
+                }
+                self.hull_nodes.pop();
+            }
+            self.hull_nodes.push(node);
+        }
+    }
+
+    fn range_errors(
+        &self, values: &InventoryValues, index: usize, range: std::ops::Range<usize>,
+        query: &std::ops::Range<usize>, pair: usize, chord: (f64, f64), result: &mut [f64; 4],
+    ) {
+        if query.start <= range.start && range.end <= query.end {
+            let TimeError { band, own, largest, hull: [start, middle, end] } = self.time_errors[index * self.cross.len() + pair];
+            result[0] = result[0].max(band);
+            result[1] = result[1].max(own);
+            result[2] = result[2].max(largest);
+            let span = values.nodes[query.end] - values.nodes[query.start];
+            for (hull, upper) in [(start..middle, true), (middle..end, false)] {
+                let nodes = &self.hull_nodes[hull];
+                let mut lo = 0;
+                let mut hi = nodes.len() - 1;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let (a, b) = (nodes[mid], nodes[mid + 1]);
+                    let rise = self.extreme(b, pair, upper) * 0.5 - self.extreme(a, pair, upper) * 0.5;
+                    let chord_rise = (values.nodes[b] - values.nodes[a]) / span * (0.5 * chord.1);
+                    if if upper { rise > chord_rise } else { rise < chord_rise } {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let node = nodes[lo];
+                let share = (values.nodes[node] - values.nodes[query.start]) / span;
+                let residual = self.extreme(node, pair, upper) - chord.0 - share * chord.1;
+                result[3] = result[3].max(residual.abs());
+            }
+            return;
+        }
+        let mid = range.start + range.len() / 2;
+        if query.start < mid {
+            self.range_errors(values, index + 1, range.start..mid, query, pair, chord, result);
+        }
+        if mid < query.end {
+            self.range_errors(values, index + 2 * (mid - range.start), mid..range.end, query, pair, chord, result);
+        }
+    }
+
+    fn step_error(&self, values: &InventoryValues, first: usize, last: usize, pair: usize) -> f64 {
+        let scores = &values.scores[first];
+        let mut errors = [0.0, 0.0, scores[pair].abs().max(scores[pair + 1].abs()), 0.0];
+        if first == last {
+            let own = &values.value_errors[first];
+            errors[1] = own[pair] + own[pair + 1];
+        } else if last == first + 1 {
+            let data = self.time_errors[self.leaves[first] * self.cross.len() + pair];
+            errors = [data.band, data.own, errors[2].max(data.largest), values.settlements[last].abs()];
+        } else {
+            let left = self.differences[first * self.cross.len() + pair][0];
+            let right = self.differences[last * self.cross.len() + pair][0];
+            if !(right - left).is_finite() {
+                return f64::INFINITY;
+            }
+            self.range_errors(values, 0, 0..values.nodes.len() - 1, &(first..last), pair, (left, right - left), &mut errors);
+        }
+        let [band, own, largest, chord] = errors;
+        let reference = values.reference_error[pair] + values.reference_error[pair + 1] + values.relative[pair];
+        2.0 * (band + chord) + own + reference + 4.0 * f64::EPSILON * largest
+    }
 }
 
 /// Values published far from every boundary (#660, R3 §10): the read
@@ -626,6 +835,9 @@ impl InventoryValues {
             || self.relative.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.lots.is_empty()
             || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.settlements.iter().any(|cash| !cash.is_finite())
+            || self.far.as_ref().is_some_and(|far| far.constants.len() != width || far.classes.len() != width)
+            || self.unknown_constants.as_ref().is_some_and(|classes| classes.len() != width)
         { return Err("invalid published inventory values".into()); }
         // Settlements inside the range are nodes carrying their cash.
         for cash in boundary.funding.iter().filter(|cash| first < cash.remaining_seconds && cash.remaining_seconds <= last) {
@@ -658,7 +870,8 @@ impl InventoryValues {
                 }
             }
         }
-        Ok(())
+        let mut work = usize::MAX;
+        self.prepare_reads(&mut work)
     }
 
     fn covered_indices(&self, inventory: (i64, i64)) -> Result<(usize, usize)> {
@@ -752,21 +965,15 @@ impl InventoryValues {
 }
 
 impl InventoryValues {
-    /// The point value scores of the inventories `lots` at the nodes that
-    /// cover remaining times in [earliest, latest], computed once per
-    /// decision (#407 K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. The
-    /// finite-horizon publication adds a Funding node's cash before
-    /// publishing that node, so the band above it already carries it.
-    ///
-    /// The strip also carries the error of reading a difference of adjacent
-    /// values in this window (#407 K6): the computed difference's distance
-    /// from the chord of each segment (`pair_bands`), plus the distance of
-    /// the window's node differences from the one chord across the window.
-    /// The computed difference is within that sum of an affine function of
-    /// time over the window, so reading it at the mean of a random time in
-    /// the window differs from its expectation over that time by at most
-    /// twice the sum; the true difference differs from the computed one by
-    /// the two values' own errors (`segment_errors`), once each.
+    fn prepare_reads(&self, work: &mut dyn SolverWork) -> Result<()> {
+        if self.reads.0.get().is_none() {
+            let reads = InventoryReads::new(self, work)?;
+            let _ = self.reads.0.set(Arc::new(reads));
+        }
+        Ok(())
+    }
+
+    /// Borrow the published node rows and prepare one local error per pair.
     pub(crate) fn point_strip(
         &self, lots: std::ops::RangeInclusive<i64>, earliest: f64, latest: f64, work: &mut dyn SolverWork,
     ) -> Result<PointValueStrip<'_>> {
@@ -774,95 +981,33 @@ impl InventoryValues {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
         let (start, end) = self.covered_indices((*lots.start(), *lots.end()))?;
+        let reads = self.reads.0.get().ok_or("published inventory reads were not prepared")?;
         let first = self.nodes.partition_point(|&time| time <= earliest).saturating_sub(1);
         let last = self.nodes.partition_point(|&time| time < latest).min(self.nodes.len() - 1);
-        let width = end - start + 1;
-        let count = (last - first + 1).saturating_mul(width);
-        work.charge(count.saturating_mul(2))?;
-        reserve_solver_items::<f64>(work, width.saturating_sub(1))?;
-        reserve_solver_items::<bool>(work, width.saturating_sub(1))?;
-        // Per adjacent pair (n, n + 1): the bound D_n on the error of the
-        // difference V(n + 1) − V(n) read at the mean of a random time in
-        // the window (`PointValueStrip::step_error`).
-        let mut steps = Vec::with_capacity(width.saturating_sub(1));
-        for pair in 0..width.saturating_sub(1) {
-            let state = start + pair;
-            let difference = |node: usize| self.scores[node][state + 1] - self.scores[node][state];
-            let chord_at = |node: usize, value: f64| {
-                let share = (self.nodes[node] - self.nodes[first]) / (self.nodes[last] - self.nodes[first]);
-                (value - difference(first) - share * (difference(last) - difference(first))).abs()
-            };
-            // At a settlement node inside the window the difference also
-            // takes its left limit (`PointValueStrip::value`): the node's
-            // value less one lot's settlement cash. Both are sampled.
-            let chord = (first + 1..=last).filter(|&node| node < last || self.settlements[node] != 0.0)
-                .map(|node| chord_at(node, difference(node)).max(chord_at(node, difference(node) - self.settlements[node])))
-                .fold(0.0, f64::max);
-            // The computed difference's own reach beyond each segment's chord
-            // (`pair_bands`): with the chord across the window, the computed
-            // difference is within their sum of one affine function of time.
-            let band = self.pair_bands[first..last].iter().map(|segment| segment[start + pair]).fold(0.0, f64::max);
-            // Each state's own value error at any time of the window (`segment_
-            // errors`, `value_errors` at the window's nodes: the calendar's
-            // cells and truncation, the transient bound after a boundary),
-            // once per state: the true difference is the computed one plus
-            // the two values' errors, which are not assumed to cancel.
-            let own = if first < last {
-                self.segment_errors[first..last].iter().map(|segment| segment[start + pair + 1] + segment[start + pair]).fold(0.0, f64::max)
-            } else {
-                self.value_errors[first][start + pair + 1] + self.value_errors[first][start + pair]
-            };
-            // Each state's reference error once (`InventoryValues::
-            // reference_error`: the forward error of the long-run solve, κ·u
-            // included), and the rounding of the scores read and of their
-            // difference (a few units in the last place of the largest score
-            // of the pair over the window).
-            let reference = self.reference_error[start + pair] + self.reference_error[start + pair + 1]
-                + self.relative.get(start + pair).copied().unwrap_or(0.0);
-            let largest = self.scores[first..=last].iter().map(|row| row[state].abs()
-                .max(row[state + 1].abs())).fold(0.0_f64, f64::max);
-            // Every bounded computation error enters the action difference's
-            // budget (R3 §7 four uncertainties, §11): the computed
-            // difference's distance from one affine function of time (twice:
-            // read at the mean time, against its expectation over the time),
-            // the values' own errors once, the reference error and the
-            // rounding.
-            steps.push(2.0 * (band + chord) + own + reference + 4.0 * f64::EPSILON * largest);
-        }
+        let pairs = end - start;
+        let depth = (usize::BITS - (last - first).leading_zeros()) as usize;
+        work.charge(pairs.saturating_mul((depth * depth).max(1)))?;
+        reserve_solver_items::<f64>(work, pairs)?;
+        let steps: Vec<_> = (start..end).map(|pair| reads.step_error(self, first, last, pair)).collect();
         if steps.iter().any(|step| !step.is_finite()) {
             return Err("Unknown: inventory value error is not finite".into());
         }
-        // Far from every boundary, a pair across closed classes carries the
-        // unknown difference of their constants (`FarValues`).
-        let cross = (0..width.saturating_sub(1))
-            .map(|pair| !self.comparable(start + pair, start + pair + 1)).collect();
         Ok(PointValueStrip {
-            first_lots: *lots.start(), width, start, nodes: &self.nodes[first..=last],
-            scores: &self.scores[first..=last], settlements: &self.settlements[first..=last],
-            proved: self.proved, steps, cross,
+            values: self, reads, first_lots: *lots.start(), start, first,
+            nodes: &self.nodes[first..=last], steps, cross: &reads.cross[start..end],
         })
     }
 }
 
-/// Point value scores of a window of inventories at the nodes that cover a
-/// window of remaining times (`InventoryValues::point_strip`), read
-/// linearly between adjacent nodes, with the error of such a read.
 pub(crate) struct PointValueStrip<'a> {
+    values: &'a InventoryValues,
+    reads: &'a InventoryReads,
     first_lots: i64,
-    width: usize,
     start: usize,
+    first: usize,
     nodes: &'a [f64],
-    scores: &'a [Vec<f64>],
-    /// Funding cash per long lot settled at each node (`InventoryValues::settlements`).
-    settlements: &'a [f64],
-    /// Per adjacent pair of states of the strip, the error of their value
-    /// difference (`step_error`): an empirical estimate unless the values
-    /// are certified (`InventoryValues::proved`).
     steps: Vec<f64>,
-    proved: bool,
-    /// Per adjacent pair, whether its difference crosses closed classes far
-    /// from every boundary (`FarValues`): not known.
-    cross: Vec<bool>,
+    cross: &'a [bool],
 }
 
 impl PointValueStrip<'_> {
@@ -889,16 +1034,41 @@ impl PointValueStrip<'_> {
     /// the values are certified: `proved_step_error` is the strict part.
     pub(crate) fn step_error(&self, lots: std::ops::RangeInclusive<i64>) -> f64 {
         let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
-        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
+        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.steps.len()));
         // Pairs (n, n + 1) with both inside [first, last].
         self.steps.get(first..last).unwrap_or(&[]).iter().copied().fold(0.0, f64::max)
     }
 
-    /// `step_error` where it is a certified bound (final design §10, §11:
-    /// strict certificates apart from empirical estimates); None while the
-    /// values carry no certificate (`InventoryValues::proved`).
-    pub(crate) fn proved_step_error(&self, lots: std::ops::RangeInclusive<i64>) -> Option<f64> {
-        self.proved.then(|| self.step_error(lots))
+    pub(crate) fn steps(&self) -> &[f64] {
+        &self.steps
+    }
+
+    pub(crate) fn certified(&self) -> bool {
+        self.values.proved
+    }
+
+    /// Over one affine calendar segment, enclose the oscillation of each
+    /// adjacent inventory difference, including both sides of a settlement
+    /// and the pair's certified read error at both times.
+    pub(crate) fn marginal_clock_bound(&self) -> Option<((u64, u64), f64)> {
+        if !self.certified() || self.nodes.len() > 2 { return None }
+        let epoch = (self.nodes.first()?.to_bits(), self.nodes.last()?.to_bits());
+        let mut bound = 0.0_f64;
+        for (i, &error) in self.steps.iter().enumerate() {
+            let low = self.first_lots.checked_add(i64::try_from(i).ok()?)?;
+            let mut ends = [f64::INFINITY, f64::NEG_INFINITY];
+            for node in 0..self.nodes.len() {
+                for left in [false, true] {
+                    let x = self.node_difference(node, low, left).ok()?;
+                    ends = [ends[0].min(x), ends[1].max(x)];
+                }
+            }
+            let round = 16.0 * f64::EPSILON * ends[0].abs().max(ends[1].abs());
+            let width = ((ends[1] - ends[0]).next_up() + (2.0 * error + round).next_up()).next_up();
+            if !width.is_finite() { return None }
+            bound = bound.max(width);
+        }
+        Some((epoch, bound))
     }
 
     /// The bound on the error of Σ_i Δp_i V(i) for a signed successor
@@ -912,26 +1082,27 @@ impl PointValueStrip<'_> {
     /// mass is not zero (beyond its rounding), leaves the strip, or crosses
     /// closed classes far from every boundary at a pair it moves mass over.
     pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<f64> {
-        let mut delta = vec![0.0; self.width];
+        let width = self.steps.len() + 1;
+        let mut delta = vec![0.0; width];
         let mut absolute = 0.0;
         for &(lots, mass) in masses {
             let at = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
-                .filter(|&at| at < self.width)
+                .filter(|&at| at < width)
                 .ok_or("Unknown: a successor outside the decision's value window")?;
             delta[at] += mass;
             absolute += mass.abs();
         }
         let total: f64 = delta.iter().sum();
-        if !(total.abs() <= 4.0 * (masses.len() + self.width) as f64 * f64::EPSILON * absolute) {
+        if !(total.abs() <= 4.0 * (masses.len() + width) as f64 * f64::EPSILON * absolute) {
             return Err(format!("Unknown: a signed successor measure of mass {total:e}, not zero").into());
         }
         // Only the pairs between the lowest and the highest inventory the
         // measure moves carry mass across them: below the lowest the sum
         // above is the whole measure, zero but for its rounding.
-        let lowest = delta.iter().position(|&mass| mass != 0.0).unwrap_or(self.width);
+        let lowest = delta.iter().position(|&mass| mass != 0.0).unwrap_or(width);
         let mut above = 0.0;
         let mut error = 0.0;
-        for pair in (0..self.width.saturating_sub(1)).rev() {
+        for pair in (0..self.steps.len()).rev() {
             above += delta[pair + 1];
             if above != 0.0 && pair >= lowest {
                 if self.cross[pair] {
@@ -948,17 +1119,37 @@ impl PointValueStrip<'_> {
     /// value is not known (`FarValues`).
     pub(crate) fn crosses_class(&self, lots: std::ops::RangeInclusive<i64>) -> bool {
         let first = usize::try_from(lots.start().saturating_sub(self.first_lots).max(0)).unwrap_or(usize::MAX);
-        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.width - 1));
+        let last = usize::try_from(lots.end().saturating_sub(self.first_lots)).map_or(0, |last| last.min(self.steps.len()));
         self.cross.get(first..last).unwrap_or(&[]).iter().any(|&cross| cross)
     }
 
-    pub(crate) fn value(&self, lots: i64, remaining: f64) -> Result<f64> {
-        let (node, share) = self.segment(remaining)?;
-        let left = self.node_value(node, lots, false)?;
+    #[cfg(test)]
+    fn value_on(&self, at: (usize, f64), lots: i64) -> Result<f64> {
+        Self::interpolate(at, |node, pre| self.node_value(node, lots, pre))
+    }
+
+    pub(crate) fn difference_on(&self, at: (usize, f64), low: i64) -> Result<f64> {
+        Self::interpolate(at, |node, pre| self.node_difference(node, low, pre))
+    }
+
+    pub(crate) fn curvature_on(&self, at: (usize, f64), lots: i64) -> Result<f64> {
+        let state = self.offset(lots)?;
+        if state == 0 || state >= self.steps.len() {
+            return Err("Unknown: inventory curvature outside the decision's value window".into());
+        }
+        let width = self.reads.cross.len() - 1;
+        Self::interpolate(at, |node, _| {
+            let node = self.global_node(node)?;
+            Ok(self.reads.curvatures[node * width + self.start + state - 1])
+        })
+    }
+
+    fn interpolate((node, share): (usize, f64), read: impl Fn(usize, bool) -> Result<f64>) -> Result<f64> {
+        let left = read(node, false)?;
         if share == 0.0 {
             return Ok(left);
         }
-        Ok(left + share * (self.node_value(node + 1, lots, true)? - left))
+        Ok((1.0 - share) * left + share * read(node + 1, true)?)
     }
 
     /// Where `value` reads the remaining time: the node at or below it and
@@ -984,13 +1175,31 @@ impl PointValueStrip<'_> {
     /// The value of `lots` at a node of the strip, or its left limit: below
     /// a settlement node the settlement has passed, so the limit is the
     /// node's score less the cash on this state's lots.
-    pub(crate) fn node_value(&self, node: usize, lots: i64, left_limit: bool) -> Result<f64> {
-        let state = usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
-            .filter(|&state| state < self.width)
-            .ok_or("Unknown: inventory outside the decision's value window")?;
-        let row = self.scores.get(node).ok_or("value strip node outside its window")?;
-        let score = row[self.start + state];
-        Ok(if left_limit { score - self.settlements[node] * lots as f64 } else { score })
+    #[cfg(test)]
+    fn node_value(&self, node: usize, lots: i64, left_limit: bool) -> Result<f64> {
+        let state = self.start + self.offset(lots)?;
+        let node = self.global_node(node)?;
+        let score = self.values.scores[node][state];
+        Ok(if left_limit { score - self.values.settlements[node] * lots as f64 } else { score })
+    }
+
+    pub(crate) fn node_difference(&self, node: usize, low: i64, left_limit: bool) -> Result<f64> {
+        let pair = self.offset(low)?;
+        if pair == self.steps.len() {
+            return Err("Unknown: inventory difference outside the decision's value window".into());
+        }
+        let index = self.global_node(node)? * self.reads.cross.len() + self.start + pair;
+        Ok(self.reads.differences[index][usize::from(left_limit)])
+    }
+
+    fn offset(&self, lots: i64) -> Result<usize> {
+        usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+            .filter(|&state| state <= self.steps.len())
+            .ok_or_else(|| "Unknown: inventory outside the decision's value window".into())
+    }
+
+    fn global_node(&self, node: usize) -> Result<usize> {
+        self.nodes.get(node).map(|_| self.first + node).ok_or_else(|| "value strip node outside its window".into())
     }
 }
 
@@ -1165,7 +1374,7 @@ pub struct OrderingCheck {
     /// there.
     pub unproven: Vec<i64>,
     /// Largest measured drift of a published action or runner-up (USDC total).
-    pub largest_projection_error: f64,
+    pub largest_reference_drift: f64,
 }
 
 /// How the reference solve ended (#407 K5/K6, final design §9 and §10):
@@ -1277,8 +1486,8 @@ impl ReferenceSolveReport {
         if self.budget_stops.iter().any(String::is_empty)
             || [self.residual, self.gain_residual, self.forward_error].iter().any(|value| !(value.is_finite() && *value >= 0.0))
             || !(self.condition.is_finite() && self.condition >= 1.0)
-            || self.ordering.as_ref().is_some_and(|ordering| !(ordering.largest_projection_error.is_finite()
-                && ordering.largest_projection_error >= 0.0))
+            || self.ordering.as_ref().is_some_and(|ordering| !(ordering.largest_reference_drift.is_finite()
+                && ordering.largest_reference_drift >= 0.0))
         {
             return Err("invalid reference solve report".into());
         }
@@ -1737,6 +1946,7 @@ impl InventoryPolicy {
                     transient: bound.clone(), bound: error,
                 }),
                 unknown_constants: None,
+                reads: Default::default(),
             };
             return Ok((values, at_now, solution.gain.clone(), vec![None; count], (None, 1.0, Some(bound))));
         }
@@ -1830,6 +2040,7 @@ impl InventoryPolicy {
             statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
+            reads: Default::default(),
         };
         Ok((values, output.at_now, output.slope, output.advantages, (None, 1.0, None)))
     }
@@ -3322,7 +3533,7 @@ impl InventoryPolicy {
                 None => None,
             });
         }
-        // The published choices, their projection errors and orderings, all
+        // The published choices, their reference drifts and orderings, all
         // under the published policy's own evaluation (totals in USDC).
         let published: Vec<&ReviewLaw> = (0..count)
             .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
@@ -3332,7 +3543,7 @@ impl InventoryPolicy {
         work.charge(count.saturating_mul(4))?;
         let mut choices = Vec::with_capacity(count);
         let reference_error = vec![reference.forward_error; count];
-        let (mut proven, mut unproven, mut largest_projection) = (0usize, Vec::new(), 0.0_f64);
+        let (mut proven, mut unproven, mut largest_reference_drift) = (0usize, Vec::new(), 0.0_f64);
         for at in 0..count {
             let law = published[at];
             let score = law.score(at, &reference);
@@ -3342,9 +3553,9 @@ impl InventoryPolicy {
             // total between the source's laws and this cut's, its measured
             // drift.
             let source = start.filter(|start| start.policy[at] == published_geometry).map(|start| &start.choices[at]);
-            let projection = source.map(|source| (score - source.law.score(at, &reference)).abs());
-            if let Some(projection) = projection {
-                largest_projection = largest_projection.max(projection);
+            let drift = source.map(|source| (score - source.law.score(at, &reference)).abs());
+            if let Some(drift) = drift {
+                largest_reference_drift = largest_reference_drift.max(drift);
             }
             let runner_up = runner_laws[at].take().map(|(geometry, runner_law, by_gain)| {
                 let runner_score = runner_law.score(at, &reference);
@@ -3363,15 +3574,15 @@ impl InventoryPolicy {
                 let holds = if start.policy[at].is_some() && published_geometry.is_none() {
                     false
                 } else {
-                    match (source_runner, &runner_up, projection) {
+                    match (source_runner, &runner_up, drift) {
                         (None, _, _) => true,
-                        (Some(then), Some(runner), Some(projection)) if then.geometry == runner.geometry => {
-                            let runner_projection = (score - runner.margin - then.law.score(at, &reference)).abs();
-                            largest_projection = largest_projection.max(runner_projection);
+                        (Some(then), Some(runner), Some(drift)) if then.geometry == runner.geometry => {
+                            let runner_drift = (score - runner.margin - then.law.score(at, &reference)).abs();
+                            largest_reference_drift = largest_reference_drift.max(runner_drift);
                             if runner.by_gain {
                                 law.expected_gain(&reference) - runner.law.expected_gain(&reference) > 2.0 * gain_tolerance
                             } else {
-                                runner.margin > (numerical + projection) + (numerical + runner_projection)
+                                runner.margin > (numerical + drift) + (numerical + runner_drift)
                             }
                         }
                         _ => false,
@@ -3386,7 +3597,7 @@ impl InventoryPolicy {
             choices.push(ReferenceChoice { law: law.clone(), runner_up });
         }
         values.reference_error = reference_error;
-        let ordering = (!improve).then(|| OrderingCheck { proven, unproven, largest_projection_error: largest_projection });
+        let ordering = (!improve).then(|| OrderingCheck { proven, unproven, largest_reference_drift });
         // The opportunity law of the published policy (`OpportunityLaw`).
         plan.begin(stages[3], work)?;
         let shares = super::smdp::stationary(&published, &reference, work)?;
@@ -3420,6 +3631,7 @@ impl InventoryPolicy {
             opportunities.classes.push(OpportunityClass { requests_per_second: requests / seconds, advantages: class_advantages });
         }
         opportunities.validate(count)?;
+        values.prepare_reads(work)?;
         eprintln!("inventory SMDP opportunity law: {} quoting classes, requests per second {:?}; ordering {ordering:?}",
             opportunities.classes.len(), opportunities.classes.iter().map(|class| class.requests_per_second).collect::<Vec<_>>());
         let report = ReferenceSolveReport {
@@ -3569,7 +3781,105 @@ mod adaptive_budget_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::InventoryValues;
+    use super::{InventoryBoundary, InventoryValues, OperatingConstraints, OrderingCheck};
+
+    #[test]
+    fn ordering_check_round_trips_reference_drift() {
+        let check = OrderingCheck {
+            proven: 2,
+            unproven: vec![-1],
+            largest_reference_drift: 0.125,
+        };
+        let payload = serde_json::to_value(&check).unwrap();
+        assert_eq!(payload["largest_reference_drift"], 0.125);
+        assert_eq!(serde_json::from_value::<OrderingCheck>(payload).unwrap(), check);
+    }
+
+    #[test]
+    fn published_reads_match_direct_time_window_scans() {
+        let mut work = usize::MAX;
+        let nodes: Vec<_> = (1..=17).map(|j| f64::from(j * j) / 8.0).collect();
+        let scores: Vec<_> = nodes.iter().enumerate().map(|(i, &t)| {
+            vec![t, t + (i * 17 % 13) as f64, 2.0 * t + (i * 7 % 11) as f64, -t]
+        }).collect();
+        let errors: Vec<_> = (0..16).map(|i| vec![0.01 * (i % 7) as f64, 0.0, 0.1, 0.2]).collect();
+        let mut settlements = vec![0.0; 17];
+        settlements[3] = 0.75;
+        settlements[8] = -8.0;
+        settlements[16] = 0.125;
+        let values = InventoryValues {
+            horizon: nodes[16], lots: vec![-2, -1, 0, 1], clock_floor: nodes[0],
+            nodes, scores, errors: errors.clone(), segment_errors: errors,
+            pair_bands: (0..16).map(|i| vec![0.02 * (i % 3) as f64, 0.1, 0.2]).collect(),
+            value_errors: vec![vec![0.3, 0.2, 0.1, 0.0]; 17], settlements,
+            reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3],
+            common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0),
+            far: None, unknown_constants: Some(vec![None, None, Some(0), Some(0)]), reads: Default::default(),
+        };
+        let payload = serde_json::to_string(&values).unwrap();
+        let mut exhausted = 0;
+        assert!(values.prepare_reads(&mut exhausted).is_err());
+        assert!(values.reads.0.get().is_none());
+        values.prepare_reads(&mut work).unwrap();
+        assert_eq!(serde_json::to_string(&values).unwrap(), payload);
+        let recovered: InventoryValues = serde_json::from_str(&payload).unwrap();
+        let boundary = InventoryBoundary {
+            terminal: Vec::new(), funding: Vec::new(), maximum_solver_work: 1, poisson_tail_tolerance: 0.1,
+            maximum_command_attempts: 0,
+        };
+        let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
+        recovered.validate(&boundary, values.horizon, &constraints).unwrap();
+        assert_eq!(recovered, values);
+        for first in 0..values.nodes.len() {
+            for last in first..values.nodes.len() {
+                let strip = recovered.point_strip(-1..=1, values.nodes[first], values.nodes[last], &mut work).unwrap();
+                assert!(!strip.certified());
+                assert!(strip.crosses_class(-1..=0));
+                assert!(!strip.crosses_class(0..=1));
+                for pair in 1..3 {
+                    let difference = |node: usize| values.scores[node][pair + 1] - values.scores[node][pair];
+                    let mut chord: f64 = 0.0;
+                    for node in first + 1..=last {
+                        let share = (values.nodes[node] - values.nodes[first]) / (values.nodes[last] - values.nodes[first]);
+                        for score in [difference(node), difference(node) - values.settlements[node]] {
+                            chord = chord.max((score - difference(first) - share * (difference(last) - difference(first))).abs());
+                        }
+                    }
+                    let band = values.pair_bands[first..last].iter().map(|row| row[pair]).fold(0.0, f64::max);
+                    let own = if first == last {
+                        values.value_errors[first][pair] + values.value_errors[first][pair + 1]
+                    } else {
+                        values.segment_errors[first..last].iter().map(|row| row[pair] + row[pair + 1]).fold(0.0, f64::max)
+                    };
+                    let largest = values.scores[first..=last].iter().map(|row| row[pair].abs().max(row[pair + 1].abs())).fold(0.0, f64::max);
+                    let expected = 2.0 * (band + chord) + own + 4.0 * f64::EPSILON * largest;
+                    let actual = strip.steps()[pair - 1];
+                    assert!((actual - expected).abs() < 1e-12, "{first}..{last}, pair {pair}: {actual} vs {expected}");
+                }
+            }
+        }
+        let strip = recovered.point_strip(-2..=1, values.nodes[7], values.nodes[8], &mut work).unwrap();
+        for time in [values.nodes[7], f64::midpoint(values.nodes[7], values.nodes[8]), values.nodes[8]] {
+            let at = strip.segment(time).unwrap();
+            let values = [-1, 0, 1].map(|lots| strip.value_on(at, lots).unwrap());
+            let down = strip.difference_on(at, -1).unwrap();
+            let up = strip.difference_on(at, 0).unwrap();
+            assert!((down - (values[1] - values[0])).abs() < 1e-12);
+            assert!((up - (values[2] - values[1])).abs() < 1e-12);
+            assert!((strip.curvature_on(at, 0).unwrap() - (down - up)).abs() < 1e-12);
+        }
+        let tiny = InventoryValues {
+            nodes: vec![0.0, 1e-309, 2e-309, 3e-309, 4e-309],
+            scores: [0.0, 1.5, 3.0, 3.5, 4.0].map(|step| vec![0.0, step]).to_vec(),
+            lots: vec![0, 1], errors: vec![vec![0.0; 2]; 4],
+            segment_errors: vec![vec![0.0; 2]; 4], value_errors: vec![vec![0.0; 2]; 5],
+            pair_bands: vec![vec![0.0]; 4], settlements: vec![0.0; 5], relative: vec![0.0],
+            reads: Default::default(), unknown_constants: None, ..values
+        };
+        tiny.prepare_reads(&mut work).unwrap();
+        let strip = tiny.point_strip(0..=1, 0.0, 4e-309, &mut work).unwrap();
+        assert!((strip.steps()[0] - 2.0).abs() < 1e-12);
+    }
 
     /// #683 review B1: the far part of the error (the line's own residual,
     /// a non-homogeneous term the extremal principle does not hold) grows
@@ -3587,12 +3897,14 @@ mod tests {
             value_errors: vec![errors.clone(), errors.clone()],
             settlements: vec![0.0; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
             relative: vec![1.0e-3; 3], common_rate: vec![1.0e-2; 4], common_spread: vec![5.0e-3; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            reads: Default::default(),
         };
         let (early, late) = (at(10.0, 10.0), at(20.0, 20.0));
         let (early_error, late_error) = (early.clock_error(0).unwrap(), late.clock_error(0).unwrap());
         assert!((early_error - (1.0e-2 * 10.0 + 5.0e-3)).abs() < 1e-15, "{early_error}");
         assert!((late_error - (1.0e-2 * 20.0 + 5.0e-3)).abs() < 1e-15, "{late_error}");
         // A difference at one time: the pair's relative part, no |γ| t.
+        late.prepare_reads(&mut usize::MAX).unwrap();
         let strip = late.point_strip(-1..=2, 15.0, 20.0, &mut usize::MAX).unwrap();
         let step = strip.step_error(0..=1);
         assert!(step >= 1.0e-3 && step < 1.0e-2, "{step}");
@@ -3613,7 +3925,9 @@ mod tests {
             errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
             pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
             settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            reads: Default::default(),
         };
+        values.prepare_reads(&mut usize::MAX).unwrap();
         let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
         // D = 2·(the difference's band + chord) + each state's own value
         // error once + reference + rounding (`point_strip`). The scores are
@@ -3646,7 +3960,9 @@ mod tests {
                 errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
                 pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
                 settlements: vec![0.0; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![0.0; 3], common_rate: vec![0.0; 4], common_spread: vec![0.0; 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+                reads: Default::default(),
             };
+            values.prepare_reads(&mut usize::MAX).unwrap();
             let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
             // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).
             let near = strip.signed_error(&[(-1, -0.5), (1, 0.5)]).unwrap();

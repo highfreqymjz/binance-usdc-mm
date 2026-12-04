@@ -112,7 +112,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v3.json.gz`，不随旧主 WAL 一起删除或移走。删除它即落入第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v5.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -241,7 +241,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   ```
 
   `CLOCK_BOUND_MS` 取步骤 3 chrony 实测偏差上界。生成器核对账户实际为单向、逐仓、5×、关闭自动追加保证金，与策略不符即拒绝；完成前已调用 `validate-execution`。通过：输出 `config.json` 路径。
-- [ ] 空 WAL：`/var/lib/mm/NEW` 下没有 `core.wal`、`core.wal.ckpt*`、`trader-learning-v3.json.gz`、`emergency/`。`mm-real-run` 在 `core.wal` 不存在时不带 `--resume` 启动，Core 从交易所账户事实（`execution.recovery.inception_ms` 起）建账；Trader 的学习状态按「学习统计的持久化」第 3 种结果从新 WAL 首条记录起完整记录，`history_lost` 应为空。
+- [ ] 空 WAL：`/var/lib/mm/NEW` 下没有 `core.wal`、`core.wal.ckpt*`、`trader-learning-v*.json.gz`、`emergency/`。`mm-real-run` 在 `core.wal` 不存在时不带 `--resume` 启动，Core 从交易所账户事实（`execution.recovery.inception_ms` 起）建账；Trader 的学习状态按「学习统计的持久化」第 3 种结果从新 WAL 首条记录起完整记录，`history_lost` 应为空。
 
 ### 5. 启动授权（deploy/README.md「Execution 启动授权文件」）
 

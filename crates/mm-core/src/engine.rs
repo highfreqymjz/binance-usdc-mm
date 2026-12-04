@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 179;
+pub const STATE_VERSION: u32 = 180;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1229,6 +1229,8 @@ pub struct State {
     economic_observation_cache: OnceLock<(usize, std::result::Result<String, String>)>,
     #[serde(skip)]
     working_transition_cut_cache: OnceLock<Result<String>>,
+    #[serde(skip)]
+    surface_history: Arc<std::sync::Mutex<crate::control::select::SurfaceHistory>>,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
@@ -1843,6 +1845,7 @@ impl State {
             market_inputs: None,
             control: None,
             model_cuts_verified: false,
+            surface_history: Default::default(),
             control_cuts_verified: false,
             market_cut_receipt: None,
             previous_market_cut_receipt: None,
@@ -4568,7 +4571,7 @@ impl State {
                     }
                     Ok(())
                 },
-                None,
+                None, Some(&self.surface_history),
             )?;
             (decision, working_cut)
         };
@@ -4628,12 +4631,12 @@ impl State {
     /// valuation the decision ran (`select::optimize_live_quotes`) with the
     /// model and publication replaced, at the decision's own clock and
     /// review deadline. This state must be the one the decision was made
-    /// on. Returns [Q(baseline), Q(chosen action)] in money. Nothing is
+    /// on. Returns the least net advantage in money. Nothing is
     /// sent and nothing is recorded.
     pub fn revalue_decision(
         &self, record: &DecisionRecord, model: &Model, control: &ControlSnapshot,
         check_solver_resources: fn(usize) -> Result<()>,
-    ) -> Result<[f64; 2]> {
+    ) -> Result<f64> {
         let crate::control::select::Choice::Candidate(index) = record.decision.choice else {
             return Err("only a decision that chose an action is revalued".into());
         };
@@ -4645,7 +4648,7 @@ impl State {
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let decision = crate::control::select::optimize_live_quotes(
             &inputs, model, control, record.decision.review_ns, std::time::Instant::now(), check_solver_resources,
-            |_, _| Err("a revaluation sends nothing".into()), Some(kind),
+            |_, _| Err("a revaluation sends nothing".into()), Some((kind, record.decision.live_surface.as_ref().and_then(|surface| surface.follower.as_ref()))), None,
         )?;
         if let crate::control::select::Choice::Unknown(reason) = &decision.choice {
             return Err(reason.clone());

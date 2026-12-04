@@ -642,7 +642,7 @@ impl InventoryReview {
         };
         let price = point.price
             .ok_or("Unknown: live review row lacks its conditional price response")?;
-        let variance = self.mark_variation.point_variance(point.elapsed_seconds)
+        self.mark_variation.point_variance(point.elapsed_seconds)
             .filter(|variance| variance.is_finite())
             .ok_or("Unknown: live review row lacks a point Official Mark variance")?;
         if aggressor.is_some() && row.measure.is_none() {
@@ -660,7 +660,6 @@ impl InventoryReview {
             touch_changed: row.touch_changed,
             price_change_ticks: price.change_ticks,
             carried_ticks: price.carried_ticks,
-            mark_variance_ticks: variance,
             bid_after_ticks: row.bid_after_ticks,
             ask_after_ticks: row.ask_after_ticks,
         })
@@ -1079,8 +1078,8 @@ impl InventoryReview {
         self.solve_queue_continuation(law, law.continuation.requested(), None, false, work)
     }
 
-    /// Queue continuation with the calendar tables of the law's
-    /// calendar (`QueueCalendar`), for the reference's cycles: held in the
+    /// Solve queue coverage with the law's calendar tables (`QueueCalendar`)
+    /// for the reference's cycles: held in the
     /// calendar's own slot, to the positions `need` only (a node at x reads
     /// the positions up to x, never deeper ones). Without a calendar it is
     /// the plain one.
@@ -4745,8 +4744,6 @@ pub(super) struct LivePointRow {
     /// `PointPrice::change_ticks` and `PointPrice::carried_ticks`.
     pub price_change_ticks: f64,
     pub carried_ticks: f64,
-    /// Point Official Mark variance over the row, ticks².
-    pub mark_variance_ticks: f64,
     pub bid_after_ticks: i64,
     pub ask_after_ticks: i64,
 }
@@ -5711,6 +5708,13 @@ impl QueueServiceLaw {
 pub(super) fn point_capital_money(
     contract: &crate::contracts::Contract, mark_atoms: i64, quoted_price: i64, gross_lots: u64,
 ) -> Result<f64> {
+    let margin = point_capital_atoms(contract, mark_atoms, quoted_price, gross_lots)?;
+    Ok(margin as f64 / 10_f64.powi(i32::from(contract.money_decimals)))
+}
+
+pub(super) fn point_capital_atoms(
+    contract: &crate::contracts::Contract, mark_atoms: i64, quoted_price: i64, gross_lots: u64,
+) -> Result<i128> {
     let units = contract.units();
     let quoted_atoms = i128::from(quoted_price).checked_mul(i128::from(units.tick))
         .ok_or("capital price overflow")?;
@@ -5718,9 +5722,7 @@ pub(super) fn point_capital_money(
         .map_err(|_| "capital price overflow")?;
     let quantity_atoms = i64::try_from(i128::from(gross_lots) * i128::from(units.lot))
         .map_err(|_| "capital quantity overflow")?;
-    let margin = contract.required_margin(contract.notional(price_atoms, quantity_atoms)?)?;
-    let scale = 10_f64.powi(i32::from(contract.money_decimals));
-    Ok(margin as f64 / scale)
+    contract.required_margin(contract.notional(price_atoms, quantity_atoms)?)
 }
 
 /// The regenerative cycle of one reference quote (#407 K5, final design
@@ -7979,12 +7981,6 @@ impl PointHazards {
 
     fn survival(&self, time: f64) -> f64 {
         (-self.compensator(time)).exp()
-    }
-
-    /// λ_i(u) of aggregate channel `channel` at `time` from the cut.
-    fn rate(&self, channel: usize, time: f64) -> f64 {
-        self.baseline[channel] + self.coefficients[channel].iter().zip(&self.beta)
-            .map(|(&coefficient, &beta)| coefficient * (-beta * time).exp()).sum::<f64>()
     }
 
     /// The basis integrals ∫ φ_m S and ∫ u φ_m S over [a, b] with φ_0 = 1,
