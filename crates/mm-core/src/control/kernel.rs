@@ -7345,14 +7345,15 @@ mod flight_deadline_tests {
         };
         let mut work = usize::MAX;
         for (a, b) in [(0.0_f64, 0.125_f64), (1.0, 1.5), (1.0, 1.0)] {
-            let bounds = hazards.arrival_panel_enclosures(a, b, &mut work).unwrap();
+            let bounds = hazards.arrival_panel_enclosures(a, b, None, &mut work).unwrap();
             let mass = 0.5 * ((-0.5 * a).exp() - (-0.5 * b).exp());
             let moment = 0.5 * ((a + 2.0) * (-0.5 * a).exp() - (b + 2.0) * (-0.5 * b).exp());
-            for &(probability, time) in &bounds[..2] {
+            for &(probability, time, _) in &bounds[..2] {
                 assert!(probability.contains(mass));
                 assert!(time.contains(moment));
             }
-            assert_eq!(bounds[2], (super::Interval::point(0.0), super::Interval::point(0.0)));
+            let zero = super::Interval::point(0.0);
+            assert_eq!(bounds[2], (zero, zero, zero));
         }
     }
 
@@ -11563,24 +11564,26 @@ impl PointHazards {
         (-self.compensator(time)).exp()
     }
 
-    /// Enclose each source's probability and raw first arrival-time
-    /// moment over a panel for the frozen point hazards. This uses monotone
-    /// integrand bounds and outward arithmetic, independently of the
-    /// embedded Gauss–Kronrod estimate.
+    /// Enclose each source's probability, raw first arrival-time moment,
+    /// and signed price-carry moment over a panel for the frozen point hazards.
+    /// This uses monotone integrand bounds and outward arithmetic,
+    /// independently of the embedded Gauss–Kronrod estimate.
     fn arrival_panel_enclosures(
         &self,
         a: f64,
         b: f64,
+        carry: Option<&[f64]>,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<(Interval, Interval)>> {
+    ) -> Result<Vec<(Interval, Interval, Interval)>> {
         if !(a.is_finite() && b.is_finite() && 0.0 <= a && a <= b) {
             return Err("invalid competing-hazard panel".into());
         }
         let sources = self.baseline.len().saturating_add(self.shift.len());
         work.charge(sources.saturating_mul(self.beta.len().saturating_add(1)))?;
-        reserve_solver_items::<(Interval, Interval)>(work, sources)?;
+        reserve_solver_items::<(Interval, Interval, Interval)>(work, sources)?;
+        let zero = Interval::point(0.0);
         if a == b {
-            return Ok(vec![(Interval::point(0.0), Interval::point(0.0)); sources]);
+            return Ok(vec![(zero, zero, zero); sources]);
         }
         reserve_solver_items::<(Interval, Interval)>(work, self.beta.len())?;
         let decays = self.beta.iter().map(|&beta| {
@@ -11597,10 +11600,21 @@ impl PointHazards {
                 cumulative = cumulative.add(clock.scale(rate)?)?;
             }
             for coefficients in &self.coefficients {
-                for (&coefficient, &(left, right)) in coefficients.iter().zip(&decays) {
+                for ((&coefficient, &beta), &(left, right)) in
+                    coefficients.iter().zip(&self.beta).zip(&decays)
+                {
                     let decay = if end == 0 { left } else { right };
-                    let support = Interval::new(decay.lower, 1.0)?;
-                    cumulative = cumulative.add(clock.scale(coefficient)?.mul(support)?)?;
+                    let monotone_exposure = clock.mul(Interval::new(decay.lower, 1.0)?)?;
+                    // Near zero the subtraction in (1 - decay) loses
+                    // precision, even with outward rounding.
+                    let exposure = if beta * time >= 0.125 {
+                        let closed_form = Interval::point(1.0).sub(decay)?
+                            .div_positive(Interval::point(beta))?;
+                        monotone_exposure.clamp(closed_form.lower, closed_form.upper)?
+                    } else {
+                        monotone_exposure
+                    };
+                    cumulative = cumulative.add(exposure.scale(coefficient)?)?;
                 }
             }
             Self::decay_enclosure(cumulative.max(Interval::point(0.0)))
@@ -11609,6 +11623,15 @@ impl PointHazards {
         let right_survival = bound(b, 1)?;
         let span = Interval::point(b).sub(Interval::point(a))?.max(Interval::point(0.0));
         let time_support = Interval::new(a, b)?;
+        let mut carry_support = zero;
+        if let Some(carry) = carry {
+            work.charge(self.beta.len())?;
+            for (&held, &(left, right)) in carry.iter().zip(&decays) {
+                let decay = Interval::new(right.lower, left.upper)?;
+                let moved = decay.sub(Interval::point(1.0))?.scale(held)?;
+                carry_support = carry_support.add(moved)?;
+            }
+        }
         let mut out = Vec::with_capacity(sources);
         let mut append = |baseline: f64, coefficients: &[f64]| -> Result<()> {
             let (mut left, mut right) = (Interval::point(baseline), Interval::point(baseline));
@@ -11619,7 +11642,7 @@ impl PointHazards {
             let minimum = right.mul(right_survival)?.lower.max(0.0);
             let maximum = left.mul(left_survival)?.upper;
             let mass = span.mul(Interval::new(minimum, maximum)?)?.clamp(0.0, 1.0)?;
-            out.push((mass, mass.mul(time_support)?.max(Interval::point(0.0))));
+            out.push((mass, mass.mul(time_support)?.max(zero), mass.mul(carry_support)?));
             Ok(())
         };
         for (&rate, coefficients) in self.baseline.iter().zip(&self.coefficients) {
@@ -11631,21 +11654,11 @@ impl PointHazards {
         Ok(out)
     }
 
-    /// For x ≥ 0, max(0, 1 − x) ≤ exp(−x) ≤ 1 / (1 + x).
-    /// Apply this at x/256, then square the enclosure eight times.
     fn decay_enclosure(x: Interval) -> Result<Interval> {
         if x.lower < 0.0 {
             return Err("negative decay argument".into());
         }
-        let one = Interval::point(1.0);
-        let reduced = x.scale(1.0 / 256.0)?.max(Interval::point(0.0));
-        let lower = one.sub(reduced)?.lower.max(0.0);
-        let upper = one.div_positive(one.add(reduced)?)?.upper.min(1.0);
-        let mut decay = Interval::new(lower, upper)?;
-        for _ in 0..8 {
-            decay = decay.square()?.clamp(0.0, 1.0)?;
-        }
-        Ok(decay)
+        Interval::new(-x.upper, -x.lower)?.exp()?.probability()
     }
 
     /// Integrate mass, time and price against the same competing-event
@@ -11745,11 +11758,14 @@ impl PointHazards {
             * (integrals.omitted + 4.0 * f64::EPSILON * raw_total.max(arrived));
         integrals.conserve_arrival_mass(arrived)?;
         // A larger discrepancy calls for an independent enclosure check.
-        // Passing does not certify the fitted law or the price-carry moment.
+        // Membership is a consistency check. Certification needs the
+        // distance to the enclosure endpoints and downstream propagation.
         if normalization_discrepancy > embedded_budget {
-            let bounds = self.arrival_panel_enclosures(a, b, work)?;
-            for (row, (mass, time)) in integrals.channels.iter().chain(&integrals.shifts).zip(bounds) {
-                if !mass.contains(row.0) || !time.contains(row.1) {
+            let bounds = self.arrival_panel_enclosures(a, b, carry, work)?;
+            for (row, (mass, time, price)) in
+                integrals.channels.iter().chain(&integrals.shifts).zip(bounds)
+            {
+                if !mass.contains(row.0) || !time.contains(row.1) || !price.contains(row.2) {
                     return Err("Unknown: competing arrival estimate leaves its panel enclosure".into());
                 }
             }
