@@ -113,12 +113,16 @@ pub(crate) enum Change {
     /// Signed cash per long lot conditional on this settlement's Mark and
     /// rate. Its position among changes determines the booked inventory.
     Funding { settlement_ns: u64, per_long_lot: f64 },
+    /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
+        price_ticks: i64,
         lots: u64,
     },
+    /// Identified ordinary service at this passive level.
     Serve {
         side: usize,
+        price_ticks: i64,
         lots: u64,
     },
     ServeGeneration {
@@ -170,6 +174,14 @@ impl State {
             .orders
             .get_mut(side)
             .ok_or("unknown side of joint event")?;
+        if let Change::RemoveAhead { price_ticks, .. } | Change::Serve { price_ticks, .. } = change {
+            if price_ticks <= 0 {
+                return Err("invalid price of public joint event".into());
+            }
+            if order.is_none_or(|working| working.price_ticks != price_ticks) {
+                return Ok(None);
+            }
+        }
         if let Change::ServeGeneration { generation, .. } = change
             && order.is_none_or(|working| working.generation != generation)
         {
@@ -763,8 +775,8 @@ mod tests {
                         mass: 0.5,
                         market: 0,
                         changes: vec![
-                            Change::Serve { side: 0, lots: 1 },
-                            Change::Serve { side: 1, lots: 1 },
+                            Change::Serve { side: 0, price_ticks: 100, lots: 1 },
+                            Change::Serve { side: 1, price_ticks: 100, lots: 1 },
                         ],
                     })
                     .collect())
@@ -793,7 +805,7 @@ mod tests {
                 mass: if time == 1 { 0.5 } else { 0.25 },
                 time,
                 market: 0,
-                changes: if fill { vec![Change::Serve { side: 0, lots: 1 }] } else { vec![] },
+                changes: if fill { vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }] } else { vec![] },
             }).collect()),
             |_, _, _| Ok(2.0),
             &mut budget,
@@ -875,7 +887,7 @@ mod tests {
                     time,
                     mass,
                     market: 0,
-                    changes: vec![Change::Serve { side, lots: 1 }],
+                    changes: vec![Change::Serve { side, price_ticks: 100, lots: 1 }],
                 };
                 if s.time == 0 {
                     Ok(vec![service(1, 0, 0.5), service(3, 0, 0.5)])
@@ -928,7 +940,7 @@ mod tests {
                 3,
                 |s| {
                     let changes = match s.time {
-                        0 => vec![Change::Serve { side: 0, lots: 2 }],
+                        0 => vec![Change::Serve { side: 0, price_ticks: 100, lots: 2 }],
                         1 => effect
                             .into_iter()
                             .map(|effect| Change::Resolve {
@@ -938,8 +950,12 @@ mod tests {
                             })
                             .collect(),
                         _ => vec![
-                            Change::RemoveAhead { side: 0, lots: 1 },
-                            Change::Serve { side: 0, lots: 2 },
+                            Change::RemoveAhead {
+                                side: 0, price_ticks: s.orders[0].map_or(100, |order| order.price_ticks), lots: 1,
+                            },
+                            Change::Serve {
+                                side: 0, price_ticks: s.orders[0].map_or(100, |order| order.price_ticks), lots: 2,
+                            },
                         ],
                     };
                     Ok(vec![Event {
@@ -975,13 +991,13 @@ mod tests {
         let law = stopped_work_from(
             [(bid, 0.5), (higher_bid, 0.5)],
             1,
-            |_, _| {
+            |state, _| {
                 expanded += 1;
                 Ok(vec![Event {
                     mass: 1.0,
                     time: 1,
                     market: 0,
-                    changes: vec![Change::Serve { side: 0, lots: 1 }],
+                    changes: vec![Change::Serve { side: 0, price_ticks: state.orders[0].unwrap().price_ticks, lots: 1 }],
                 }])
             },
             |_, _, _, fills| Ok(-(fills[0].price_ticks as f64) * fills[0].lots as f64),
@@ -991,6 +1007,28 @@ mod tests {
         assert_eq!(expanded, 2);
         assert_eq!(law.states.len(), 1);
         assert_eq!(law.period_reward, -101.0);
+    }
+
+    #[test]
+    fn public_events_at_the_old_price_do_not_serve_a_replacement() {
+        let mut state = start();
+        state.pending[0] = Some(PendingCommand {
+            id: 7,
+            kind: CommandKind::Amend { previous_generation: 1 },
+            generation: 2,
+        });
+        let replacement = Order { generation: 2, price_ticks: 101, ahead: 1, remaining: 1 };
+        state.apply(Change::Apply {
+            side: 0, command: 7, effect: Effect::Replace(replacement),
+        }).unwrap();
+        state.apply(Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 }).unwrap();
+        let fill = state.apply(Change::Serve { side: 0, price_ticks: 100, lots: 2 }).unwrap();
+        assert!(fill.is_none());
+        assert_eq!(state.orders[0], Some(replacement));
+        let fill = state.apply(Change::Serve { side: 0, price_ticks: 101, lots: 2 })
+            .unwrap().unwrap();
+        assert_eq!((fill.generation, fill.price_ticks, fill.lots), (2, 101, 1));
+        assert!(state.awaiting_receipt[0]);
     }
 
     #[test]
@@ -1061,7 +1099,7 @@ mod tests {
         let mut state = start();
         state.orders[1] = None;
         let funding = Change::Funding { settlement_ns: 1, per_long_lot: -2.0 };
-        let fill = Change::Serve { side: 0, lots: 1 };
+        let fill = Change::Serve { side: 0, price_ticks: 100, lots: 1 };
         let mut budget = usize::MAX;
         let value = |changes: Vec<Change>, budget: &mut usize| {
             stopped_work(state, 1, |_| Ok(vec![Event {
@@ -1079,7 +1117,7 @@ mod tests {
 
     #[test]
     fn mark_variation_uses_inventory_at_its_position_in_the_event() {
-        let serve = Change::Serve { side: 0, lots: 1 };
+        let serve = Change::Serve { side: 0, price_ticks: 100, lots: 1 };
         let mark = Change::MarkVariation { ticks_squared: 4.0 };
         for (changes, expected) in [(vec![mark, serve], 0.0), (vec![serve, mark], 4.0)] {
             let mut state = start();
@@ -1104,7 +1142,7 @@ mod tests {
                 start(),
                 2,
                 |state| {
-                    let hit = |side| vec![Change::Serve { side, lots: 1 }];
+                    let hit = |side| vec![Change::Serve { side, price_ticks: 100, lots: 1 }];
                     if state.time == 0 {
                         return Ok(vec![
                             Event {
