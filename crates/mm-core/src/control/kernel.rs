@@ -10191,7 +10191,8 @@ fn truncated_cycle(
         // Keep read past the last node holds that node's value (the whole
         // law bounds the missing fill mass), and a read between nodes
         // errs by at most the lots' fill bound over all times.
-        let (mut terminal_mass, mut terminal_seconds) = (0.0_f64, 0.0_f64);
+        let mut terminal_mass = 0.0_f64;
+        let mut terminal_seconds = Interval::point(0.0);
         let (answered_steps, past_steps);
         {
             let mut extra = vec![[0.0_f64; 4]; count + 1];
@@ -10234,9 +10235,8 @@ fn truncated_cycle(
                 // Compare the actual mixed read against the interval for
                 // the same discrete answer law's incremental holding.
                 let residual = answered_holding.sub(Interval::point(extra[j][2]))?;
-                terminal_seconds = Interval::point(terminal_seconds)
-                    .add(Interval::point(residual.lower.abs().max(residual.upper.abs())))?
-                    .upper;
+                terminal_seconds = terminal_seconds
+                    .add(Interval::point(residual.lower.abs().max(residual.upper.abs())))?;
                 // |C|⁺ and E^R do not decrease in time, so a step's
                 // difference of two reads is negative by at most their
                 // errors: the mixture's positive part and those errors
@@ -10267,10 +10267,13 @@ fn truncated_cycle(
                     + count as f64 * tails
                     + summed(g, |lot| lot.fill)
                     + whole_error(|lot| lot.fill));
-            terminal_seconds += never
-                * (count as f64 * tails * whole_rest
-                    + summed(g, |lot| lot.rest_seconds)
-                    + whole_error(|lot| lot.rest_seconds));
+            let mut unanswered_holding = Interval::from_integer(count as i128)
+                .mul(Interval::point(tails))?
+                .mul(Interval::point(whole_rest))?;
+            for lot in errors[g].iter().chain(&whole_errors) {
+                unanswered_holding = unanswered_holding.add(Interval::point(lot.rest_seconds))?;
+            }
+            terminal_seconds = terminal_seconds.add(unanswered_holding.scale(never)?)?;
             for j in 1..=count {
                 extra[j][0] += never * (whole[j].fill - at[j].fill).max(0.0);
                 extra[j][1] += never * (whole[j].mark - at[j].mark);
@@ -10281,7 +10284,10 @@ fn truncated_cycle(
             // the Cancel's answer, not at the fill: the Keep tables hold
             // no time for that state, at most the last answer step on the
             // mass whose last lot fills in the flight.
-            terminal_seconds += knots.last().copied().unwrap_or(0.0) * extra[count][0].max(0.0);
+            terminal_seconds = terminal_seconds.add(
+                Interval::point(extra[count][0].max(0.0))
+                    .scale(knots.last().copied().unwrap_or(0.0))?,
+            )?;
             let open = resting(&at[count], count);
             let filled_after = |j: usize| -> f64 {
                 if j == 0 {
@@ -10508,9 +10514,11 @@ fn truncated_cycle(
         // Each term: Σ |error| over the law's entries it moves (`moved`, twice
         // the probability it moves between states) and over the holdings.
         let mut moved = 0.0_f64;
-        let mut add = |mass: f64, seconds: f64| {
+        let mut seconds_sum = Interval::point(0.0);
+        let mut add = |mass: f64, seconds: f64| -> Result<()> {
             moved += mass;
-            error.seconds += seconds;
+            seconds_sum = seconds_sum.add(Interval::point(seconds))?;
+            Ok(())
         };
         // (1) The cell booking: the published law against the same law
         // booked at the cells' left ends; masses and seconds are monotone in
@@ -10521,7 +10529,7 @@ fn truncated_cycle(
                 + gap(&cut.ended, &early.ended)
                 + gap(&cut.terminal, &early.terminal),
             gap(&cut.holding, &early.holding) + gap(&cut.terminal_holding, &early.terminal_holding),
-        );
+        )?;
         // (2) The tables' reads (`errors`, per node and lot): an entry
         // B(x_{k+1}) − B(x_k) within the errors of its two reads, so the
         // resting law within 2 Σ_k of them (B = 1 − A − E^I − E^R) and the
@@ -10563,7 +10571,7 @@ fn truncated_cycle(
             reads_mass,
             2.0 * (live * 2.0 * summed(g, |lot| lot.rest_seconds)
                 + (every_cell(|lot| lot.improve) + every_cell(|lot| lot.recede)) * v),
-        );
+        )?;
         let mark_money = 2.0
             * money_per_tick.abs()
             * (live * summed(g, |lot| lot.mark) + cells(|lot| lot.recede_mark));
@@ -10618,9 +10626,9 @@ fn truncated_cycle(
             2.0 * discretization[1] * flying * flight_seconds
                 + 2.0 * never * flying * whole_rest
                 + 2.0 * receded_total * (moment_seconds + flight_seconds * moment_fills),
-        );
+        )?;
         // (4) The terminal flight of a Keep order (above).
-        add(2.0 * live * terminal_mass, 2.0 * live * terminal_seconds);
+        add(2.0 * live * terminal_mass, terminal_seconds.scale(live)?.scale(2.0)?.upper)?;
         // (5) A delayed entrant can differ even without an earlier fill:
         // pre-effect joins survive ahead on the shared marked stream.
         // The terminal cancel flight can
@@ -10632,12 +10640,12 @@ fn truncated_cycle(
             .add(Interval::point(discretization[0]))?
             .add(delayed)?
             .upper.min(live);
-        add(2.0 * touched, 2.0 * v * touched);
+        add(2.0 * touched, 2.0 * v * touched)?;
         // The published receipts are the rejection share times the clock R
         // (`ConfirmationLatencyLaw::rejected`), so they lie within that
         // share of R's discretization of the full samples' law.
         let receipts_gap = receipts_gap(rejected_discretization, receipts_share);
-        add(2.0 * receipts_gap, rejection_last * receipts_gap);
+        add(2.0 * receipts_gap, rejection_last * receipts_gap)?;
         // (8) Acceptance and service are not independent (final design §6):
         // the true law is Σ_r α_r P_r(v) + Rej(v), α_r ∈ [0, π_r] with
         // Σ_r π_r − α_r = ρ in the support, Rej the rejected branch of mass ρ
@@ -10653,7 +10661,8 @@ fn truncated_cycle(
             0.0
         };
         let joint = joint_moved(joint, started[g], received);
-        add(2.0 * joint, 2.0 * v * joint);
+        add(2.0 * joint, 2.0 * v * joint)?;
+        error.seconds = seconds_sum.upper;
         // (6) The law read at v (the ends by v, then the terminal flight's
         // ends) and the computed one both have mass one, so a value V read
         // over them errs by at most (max V − min V) times their total
