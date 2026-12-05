@@ -3242,6 +3242,19 @@ fn calendar_node_time_bounds(
     Ok(times)
 }
 
+/// Exact coarse Lobatto nodes in the unit log-time coordinate.
+fn calendar_unit_nodes(order: usize, transform: &[Interval]) -> Result<Vec<Interval>> {
+    let width = 2 * order + 1;
+    let mut nodes = Vec::with_capacity(order + 1);
+    nodes.push(Interval::point(0.0));
+    for j in 1..order {
+        let cosine = transform[width + 2 * j].mul(Interval::from_integer(order as i128))?;
+        nodes.push(Interval::point(1.0).sub(cosine)?.scale(0.5)?.probability()?);
+    }
+    nodes.push(Interval::point(1.0));
+    Ok(nodes)
+}
+
 /// Absolute coefficient sum for the removal-dependent reads at each stored
 /// Kronrod point. A split panel can read a point outside the target's time
 /// support using a signed coefficient, so its full-panel mass is insufficient.
@@ -4220,6 +4233,10 @@ fn calendar_collocation(
     let enclosed_node_times = enclosed_transform
         .as_deref()
         .and_then(|transform| calendar_node_time_bounds(grid, transform, work).ok());
+    let enclosed_unit_nodes = enclosed_transform.as_deref().and_then(|transform| {
+        reserve_solver_items::<Interval>(work, order + 1).ok()?;
+        calendar_unit_nodes(order, transform).ok()
+    });
     let finite_mixture_coefficients = if enclosed_transform.is_some()
         && positions > removal.own_lots
         && removal.per_lot_rates[usize::from(side > 0)] > 0.0
@@ -4905,6 +4922,17 @@ fn calendar_collocation(
                         .saturating_mul(finer + 1)
                         .saturating_add(nodes.saturating_mul(nodes).saturating_mul(24))
                         .saturating_add(nodes.saturating_mul(atoms.len()).saturating_mul(4))
+                        .saturating_add(
+                            if enclosed_node_times.is_some() && enclosed_unit_nodes.is_some() {
+                                nodes.saturating_mul(2)
+                                    .saturating_mul(atoms.len())
+                                    .saturating_mul(segments)
+                                    .saturating_mul(order + 1)
+                                    .saturating_mul(order + 1 + CAL_KINDS)
+                            } else {
+                                0
+                            },
+                        )
                         .saturating_add(nodes.saturating_mul(order + 1).saturating_mul(CAL_KINDS)),
                 ).is_ok()
         });
@@ -4938,6 +4966,82 @@ fn calendar_collocation(
                     if kind != CAL_REST {
                         residual[kind] = residual[kind].sub(shift.scale(payoff[kind])?)?;
                     }
+                }
+            }
+            Ok(())
+        };
+        let subtract_atom_continuation = |residual: &mut [Interval], target: &CalendarTarget,
+                                         ideal: Interval, unit_nodes: &[Interval]| -> Result<()> {
+            let zero = Interval::point(0.0);
+            let one = Interval::point(1.0);
+            let node_payoff = |point: usize, node: usize, kind: usize| -> Result<Interval> {
+                let held = &solved[node * CAL_KINDS..(node + 1) * CAL_KINDS];
+                let mut value = Interval::point(combined[(point * (nodes + 2) + node) * CAL_KINDS + kind])
+                    .add(Interval::point(own[point][0]).scale(held[kind])?)?;
+                if let Some(&(_, read, mark)) = through.iter().find(|entry| entry.0 == kind) {
+                    value = value.add(Interval::point(own[point][mark]).scale(held[read])?)?;
+                }
+                Ok(value)
+            };
+            for (index, atom) in atoms.iter().enumerate() {
+                if ideal.upper < atom.seconds && target.seconds < atom.seconds {
+                    continue;
+                }
+                let point = 15 * panels + index;
+                let mut stored = [zero; CAL_KINDS];
+                // Full-panel points are appended in order, then atoms.
+                if let Ok(at) = target.products.binary_search_by_key(&point, |entry| entry.0) {
+                    let (_, segment, basis) = &target.products[at];
+                    for (j, &weight) in basis.iter().enumerate() {
+                        let node = segment * order + j;
+                        for (kind, value) in stored.iter_mut().enumerate() {
+                            *value = value.add(node_payoff(point, node, kind)?.scale(weight)?)?;
+                        }
+                    }
+                }
+                let remaining = ideal.sub(Interval::point(atom.seconds))?;
+                let mut mapped = (ideal.lower < atom.seconds).then_some([zero; CAL_KINDS]);
+                if ideal.upper >= atom.seconds {
+                    for (segment, ends) in grid.breaks.windows(2).enumerate() {
+                        let lo = remaining.lower.max(ends[0]);
+                        let hi = remaining.upper.min(ends[1]);
+                        if lo > hi {
+                            continue;
+                        }
+                        let origin = Interval::point(ends[0]);
+                        let scale = Interval::point(grid.scale);
+                        let log_time = |time: Interval| {
+                            time.sub(origin)?.max(zero).div_positive(scale)?.add(one)?.ln()
+                        };
+                        let z = log_time(Interval::new(lo, hi)?)?
+                            .div_positive(log_time(Interval::point(ends[1]))?)?.probability()?;
+                        let mut read = [zero; CAL_KINDS];
+                        for (j, &at) in unit_nodes.iter().enumerate() {
+                            let mut basis = one;
+                            for (k, &other) in unit_nodes.iter().enumerate() {
+                                if j == k {
+                                    continue;
+                                }
+                                let factor = if j > k {
+                                    z.sub(other)?.div_positive(at.sub(other)?)?
+                                } else {
+                                    other.sub(z)?.div_positive(other.sub(at)?)?
+                                };
+                                basis = basis.mul(factor)?;
+                            }
+                            let node = segment * order + j;
+                            for (kind, value) in read.iter_mut().enumerate() {
+                                *value = value.add(basis.mul(node_payoff(point, node, kind)?)?)?;
+                            }
+                        }
+                        mapped = Some(mapped.map_or(read, |prior| {
+                            std::array::from_fn(|kind| prior[kind].hull(read[kind]))
+                        }));
+                    }
+                }
+                let mapped = mapped.ok_or("Unknown: mapped atom continuation outside calendar grid")?;
+                for kind in 0..CAL_KINDS {
+                    residual[kind] = residual[kind].sub(mapped[kind].sub(stored[kind])?)?;
                 }
             }
             Ok(())
@@ -4981,6 +5085,9 @@ fn calendar_collocation(
                     subtract_affine_reads(residual, &node_rows[0], [&node_rows[1], &node_rows[2]])?;
                     if let Some(times) = &enclosed_node_times {
                         subtract_atom_jumps(residual, target.seconds, times[2 * c])?;
+                        if let Some(unit_nodes) = &enclosed_unit_nodes {
+                            subtract_atom_continuation(residual, target, times[2 * c], unit_nodes)?;
+                        }
                     }
                 }
                 out.copy_from_slice(&known[..CAL_KINDS]);
@@ -5056,6 +5163,9 @@ fn calendar_collocation(
                 ])?;
                 if let Some(times) = &enclosed_node_times {
                     subtract_atom_jumps(&mut residual, targets[g].seconds, times[2 * g + 1])?;
+                    if let Some(unit_nodes) = &enclosed_unit_nodes {
+                        subtract_atom_continuation(&mut residual, &targets[g], times[2 * g + 1], unit_nodes)?;
+                    }
                 }
                 solve_defects[(g + 1) * CAL_KINDS..(g + 2) * CAL_KINDS]
                     .copy_from_slice(&residual);
