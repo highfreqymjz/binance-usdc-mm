@@ -17,7 +17,7 @@
 - 生产输入核对发现 `CycleRow` 只有整周期每个成交手数的总质量与一阶矩；`CycleTimeLaw` 来自名义截断周期，且不随任意 `CycleAllocation` 混合。`ReferenceCycle::truncated` 也不是按接受行条件化的时间分布，其 `TruncationError` 含经验配点余项。实现不得把这些数据重解释为精确条件律。
 - 计划读写范围为 `crates/mm-core/src/control/kernel.rs`、`crates/mm-core/src/control/calendar.rs`、`crates/mm-core/src/control/inventory.rs` 与本状态页。验收需确认 1 小时和 7 天真实声明模型参考值均可发布、12 秒附近不再无限细化，且误差覆盖实际使用的时间和库存区域。按用户要求不运行测试或编译，只做静态 diff 与独立源码/数学审查。
 - 静态检查确认 `CycleRow` 仍只有按后继库存汇总的全周期质量和一阶矩，`CycleTimeLaw` 仍来自名义接受比例，缺少实际 `CycleAllocation` 下“后继库存 × 时间格”的联合质量。当前不能据此组装真实的跨库存 (B_h)。
-- `ReferenceCycle::current_step_weights` 已改为把首达连续密度和审查端点原子分开界定接受分支的当前步坡道权重；端点原子在恰落右边界时不计作当前格内未知端点。这消除了原有在跨过 `review_seconds` 时上界跳到全部接受质量的结构性不连续，但接受分支仍只在残差中定价，尚未进入隐式块。
+- `ReferenceCycle::current_step_weights` 现保留逐接受行的首队列事件时间律，并以区间积分计算当前格连续质量和端点原子。该事件先于周期完成，因此仅用于上界周期端点坡道质量，不能视作周期完成时间律。日历把全周期终止库存边际用于非负隐式预条件块，直接以实际候选值回代方程残差，并按接受坡道质量与最大后继改变量、拒单时间区间计价；逐行区间检查 (I-B_h) 的严格对角占优，否则局部减半或返回 Unknown。真实的 allocation 条件“周期完成时间 × 终止库存”联合质量仍未生成，故精确跨库存块尚未完成验收。
 - Funding 端点/到期责任、抽稀残差、首次穿越外推、完整停止 U/V 一致性及 1 小时/7 天发布均未完成验收。仅运行 `git diff --check`，未运行测试或编译。整体验收保持 NotVerified。
 
 ## 2026-12-05 #407/#696 K6 内核栈整合（基线 878c18b4）

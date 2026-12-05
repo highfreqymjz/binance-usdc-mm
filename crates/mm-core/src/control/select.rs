@@ -25,6 +25,8 @@ pub struct ControlInputs<'a> {
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
     /// The authorization boundary, distinct from the end of published coverage.
     pub(crate) operating_end_ns: u64,
+    pub(crate) official_mark_risk: Option<&'a super::mark_risk::OfficialMarkRiskEvidence>,
+    pub(crate) funding_horizon: Option<&'a super::snapshot::HorizonFundingEvidence>,
     /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
     pub mark_domain_ticks: Interval,
     pub inventory_lots: i64,
@@ -65,6 +67,7 @@ pub struct ControlInputs<'a> {
     pub(crate) request_windows: std::result::Result<Vec<RequestWindow>, String>,
     /// Next official Funding settlement on the decision clock.
     pub funding_review_limit_ns: u64,
+    pub funding_time_support_ns: [u64; 2],
     pub seconds_to_expiry: f64,
     pub next_order_id: u64,
     pub next_command_id: u64,

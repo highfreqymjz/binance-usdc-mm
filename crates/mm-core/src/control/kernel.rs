@@ -790,6 +790,118 @@ impl InventoryReview {
         Ok(cells)
     }
 
+    /// Open an economic review from the committed Core market cut using
+    /// the public first-arrival marginal. The tail reader must retain every
+    /// joint ordering compatible with each public cell, including reviews
+    /// before that cell. The caller supplies the opening private-state law
+    /// and the joint economic bounds for the action at this same cut.
+    pub(crate) fn economic_public_review_from(
+        &self,
+        cut: &super::select::ControlInputs<'_>,
+        input: &KernelInput<'_>,
+        initial: impl IntoIterator<Item = (joint_fill::State, joint_fill::ConditionalMass)>,
+        boundary: joint_fill::ReviewBoundary,
+        maker_fee: &super::reward::MakerFee,
+        requests_at_cut: u32,
+        unresolved_tail: &dyn Fn(&joint_fill::State, joint_fill::UnresolvedPath) -> Result<joint_fill::TailEconomics>,
+        work: &mut dyn SolverWork,
+    ) -> Result<joint_fill::TerminalLaw> {
+        if cut.now_ns != input.now_ns
+            || cut.memory_h.as_slice() != input.memory_h
+            || cut.features.as_slice() != input.features
+            || cut.touch != input.touch
+            || cut.touch != self.touch
+            || cut.book.invalid.is_some()
+            || cut.book.coverage.is_none()
+            || cut.book.receive_ns > cut.now_ns
+            || cut.official_mark.receive_ns > cut.now_ns
+            || cut.official_mark_risk.is_none()
+            || cut.funding_horizon.is_none()
+            || cut.funding_time_support_ns[0] > cut.funding_time_support_ns[1]
+        {
+            return Err("joint public review requires one evidenced Core economic cut".into());
+        }
+        let risk = cut.official_mark_risk.ok_or("joint public review lacks Mark path evidence")?;
+        risk.validate(&input.law.parameters_sha256, cut.now_ns, cut.operating_end_ns)?;
+        let funding = cut.funding_horizon.ok_or("joint public review lacks Funding horizon evidence")?;
+        if funding.operating_end_ns != cut.operating_end_ns
+            || funding.valid_until_ns <= cut.now_ns
+            || funding.settlements.iter().any(|settlement|
+                settlement.earliest_ns <= cut.now_ns || settlement.latest_ns < settlement.earliest_ns)
+        {
+            return Err("joint public review Funding evidence does not cover this cut".into());
+        }
+        let mark_at = |market| {
+            if market == 0 {
+                Ok(cut.official_mark.clone())
+            } else {
+                Err("joint public review market is outside its Core cut".into())
+            }
+        };
+        let economics = joint_fill::PathEconomics {
+            contract: cut.contract,
+            maker_fee,
+            requests_at_cut,
+            official_mark: &mark_at,
+            unresolved_tail,
+        };
+        // A borrowed, immutable Core book is the entire opening L2 state.
+        // BBO observations may refine a public cell's support only.
+        let bbo = [cut.touch.bid_ticks, cut.touch.ask_ticks];
+        joint_fill::economic_review_from(initial, cut.operating_end_ns, boundary, |state, incoming, end, work| {
+            if state.market != 0 || incoming != [cut.now_ns; 2] {
+                return Err("public marginal is valid only at the opening Core cut".into());
+            }
+            let hawkes = PublicHawkesState::at_cut(input, work)?;
+            reserve_solver_items::<Interval>(work, input.features.len())?;
+            let features = input.features.iter().copied().map(Interval::point).collect::<Vec<_>>();
+            let mut stops = [end; ARRIVAL_BOUNDARIES_NS.len() + 2];
+            stops[0] = cut.now_ns;
+            let mut last = 1;
+            for offset in ARRIVAL_BOUNDARIES_NS {
+                let Some(at) = cut.now_ns.checked_add(offset).filter(|&at| at < end) else {
+                    break;
+                };
+                stops[last] = at;
+                last += 1;
+            }
+            let mut events = Vec::new();
+            let mut emit = |cell: PublicArrivalCell, trade, work: &mut dyn SolverWork| {
+                if events.len() == events.capacity() {
+                    let additional = events.capacity().max(1);
+                    reserve_solver_items::<joint_fill::ConditionalEvent>(work, additional)?;
+                    events.try_reserve_exact(additional)
+                        .map_err(|_| "joint public cell allocation failed")?;
+                }
+                events.push(joint_fill::ConditionalEvent {
+                    event: joint_fill::Event {
+                        mass: 0.0,
+                        time: cell.time_support_ns[1],
+                        market: state.market,
+                        changes: Vec::new(),
+                    },
+                    probability: cell.mass,
+                    time_support_ns: cell.time_support_ns,
+                    holding_moment: None,
+                    triggers_review: false,
+                    successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(
+                        PublicSuccessorSupport { source: cell.source, trade },
+                    ),
+                });
+                Ok(())
+            };
+            for cell in self.conditional_public_panels(&hawkes, &features, incoming, &stops[..=last], work)? {
+                if matches!(cell.source, RowSource::Channel(_)) {
+                    cell.trade_successors(&hawkes, incoming, bbo, input.price_response, work,
+                        |_, piece, trade, work| emit(piece, Some(trade), work))?;
+                } else {
+                    emit(cell, None, work)?;
+                }
+            }
+            Ok(events)
+        }, &economics, work)
+    }
+
     /// Row `index` with its event in [a, b) ⊂ its bucket: the point
     /// first-arrival mass of its own hazard there (with the row's published
     /// touch-outcome share of a trade, or up share of a shift) and the
@@ -7536,8 +7648,8 @@ impl Series {
 
 /// The first-arrival source of a review row: its mass on any part of its
 /// time bucket is that source's point integral there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowSource {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RowSource {
     /// An aggregate-trade channel of the market law.
     Channel(usize),
     /// A touch shift of the bid (0) or the ask (1); its up and down rows
@@ -7950,76 +8062,16 @@ impl QueueTimeLaw {
         hi: f64,
         right: f64,
     ) -> Result<(Interval, Interval)> {
-        let zero = Interval::point(0.0);
-        let one = Interval::point(1.0);
-        let times = Interval::new(lo, hi)?;
-        let width = Interval::point(hi).sub(Interval::point(lo))?;
-        let evaluate = |times: Interval| -> Result<_> {
-            let mut hazard = Interval::point(row.baseline);
-            let mut first = zero;
-            let mut second = zero;
-            let mut cumulative = times.scale(self.rate)?;
-            let mut total = Interval::point(self.rate);
-            let mut total_first = zero;
-            for ((&decay, &excitation), &coefficient) in self
-                .decays
-                .iter()
-                .zip(&self.excitation)
-                .zip(&row.coefficients)
-            {
-                let memory = times.scale(-decay)?.exp()?;
-                let term = memory.scale(coefficient)?;
-                let derivative = term.scale(-decay)?;
-                hazard = hazard.add(term)?;
-                first = first.add(derivative)?;
-                second = second.add(derivative.scale(-decay)?)?;
-                cumulative = cumulative.add(
-                    one.sub(memory)?
-                        .div_positive(Interval::point(decay))?
-                        .scale(excitation)?,
-                )?;
-                let excited = memory.scale(excitation)?;
-                total = total.add(excited)?;
-                total_first = total_first.add(excited.scale(-decay)?)?;
-            }
-            let survival = cumulative
-                .scale(-1.0)?
-                .exp()?
-                .div_positive(Interval::point(self.normalization))?;
-            Ok((hazard, survival, first, second, total, total_first))
-        };
-        let (hazard, survival, first, second, total, total_first) = evaluate(times)?;
-        let duration = Interval::point(right).sub(times)?.max(zero);
-        let rectangle = hazard.max(zero).mul(survival)?.mul(width)?.max(zero);
-        let time_rectangle = rectangle.mul(duration)?.max(zero);
-        if hazard.lower < 0.0 {
-            return Ok((rectangle, time_rectangle));
-        }
-        let curvature = second
-            .sub(first.mul(total)?.scale(2.0)?)?
-            .add(hazard.mul(total.square()?.sub(total_first)?)?)?
-            .mul(survival)?;
-        let midpoint = Interval::point(lo).add(Interval::point(hi))?.scale(0.5)?;
-        let (middle_hazard, middle_survival, ..) = evaluate(midpoint)?;
-        let midpoint_mass = middle_hazard.mul(middle_survival)?.mul(width)?;
-        let midpoint_duration = Interval::point(right).sub(midpoint)?.max(zero);
-        let remainder_factor = width
-            .square()?
-            .mul(width)?
-            .div_positive(Interval::point(24.0))?;
-        let enclose = |rectangle: Interval, midpoint: Interval, curvature: Interval| {
-            let magnitude = curvature.lower.abs().max(curvature.upper.abs());
-            let remainder = remainder_factor.scale(magnitude)?.upper;
-            let integral = midpoint.add(Interval::new(-remainder, remainder)?)?;
-            Interval::new(rectangle.lower.max(integral.lower), rectangle.upper.min(integral.upper))
-        };
-        // ((right - t) f)'' = (right - t) f'' - 2 f'.
-        let density_first = first.sub(hazard.mul(total)?)?.mul(survival)?;
-        let time_curvature = duration.mul(curvature)?.sub(density_first.scale(2.0)?)?;
-        Ok((
-            enclose(rectangle, midpoint_mass, curvature)?,
-            enclose(time_rectangle, midpoint_mass.mul(midpoint_duration)?, time_curvature)?,
-        ))
+        density_panel_mass_and_time_saved(
+            self.rate,
+            &self.excitation,
+            &self.decays,
+            self.normalization,
+            row,
+            lo,
+            hi,
+            right,
+        )
     }
 
     fn validate(&self, events: &[QueueEventRow]) -> Result<()> {
@@ -8153,6 +8205,149 @@ impl QueueTimeLaw {
             density: &density,
             atoms,
         })
+    }
+}
+
+fn density_panel_mass_and_time_saved(
+    rate: f64,
+    excitation: &[f64],
+    decays: &[f64],
+    normalization: f64,
+    row: &QueueTimeRow,
+    lo: f64,
+    hi: f64,
+    right: f64,
+) -> Result<(Interval, Interval)> {
+    let zero = Interval::point(0.0);
+    let one = Interval::point(1.0);
+    let times = Interval::new(lo, hi)?;
+    let width = Interval::point(hi).sub(Interval::point(lo))?;
+    let evaluate = |times: Interval| -> Result<_> {
+        let mut hazard = Interval::point(row.baseline);
+        let mut first = zero;
+        let mut second = zero;
+        let mut cumulative = times.scale(rate)?;
+        let mut total = Interval::point(rate);
+        let mut total_first = zero;
+        for ((&decay, &total_excitation), &row_coefficient) in
+            decays.iter().zip(excitation).zip(&row.coefficients)
+        {
+            let memory = times.scale(-decay)?.exp()?;
+            let term = memory.scale(row_coefficient)?;
+            let derivative = term.scale(-decay)?;
+            hazard = hazard.add(term)?;
+            first = first.add(derivative)?;
+            second = second.add(derivative.scale(-decay)?)?;
+            cumulative = cumulative.add(
+                one.sub(memory)?
+                    .div_positive(Interval::point(decay))?
+                    .scale(total_excitation)?,
+            )?;
+            let excited = memory.scale(total_excitation)?;
+            total = total.add(excited)?;
+            total_first = total_first.add(excited.scale(-decay)?)?;
+        }
+        let survival = cumulative
+            .scale(-1.0)?
+            .exp()?
+            .div_positive(Interval::point(normalization))?;
+        Ok((hazard, survival, first, second, total, total_first))
+    };
+    let (hazard, survival, first, second, total, total_first) = evaluate(times)?;
+    let duration = Interval::point(right).sub(times)?.max(zero);
+    let rectangle = hazard.max(zero).mul(survival)?.mul(width)?.max(zero);
+    let time_rectangle = rectangle.mul(duration)?.max(zero);
+    if hazard.lower < 0.0 {
+        return Ok((rectangle, time_rectangle));
+    }
+    let curvature = second
+        .sub(first.mul(total)?.scale(2.0)?)?
+        .add(hazard.mul(total.square()?.sub(total_first)?)?)?
+        .mul(survival)?;
+    let midpoint = Interval::point(lo).add(Interval::point(hi))?.scale(0.5)?;
+    let (middle_hazard, middle_survival, ..) = evaluate(midpoint)?;
+    let midpoint_mass = middle_hazard.mul(middle_survival)?.mul(width)?;
+    let midpoint_duration = Interval::point(right).sub(midpoint)?.max(zero);
+    let remainder_factor = width
+        .square()?
+        .mul(width)?
+        .div_positive(Interval::point(24.0))?;
+    let enclose = |rectangle: Interval, midpoint: Interval, curvature: Interval| {
+        let magnitude = curvature.lower.abs().max(curvature.upper.abs());
+        let remainder = remainder_factor.scale(magnitude)?.upper;
+        let integral = midpoint.add(Interval::new(-remainder, remainder)?)?;
+        Interval::new(rectangle.lower.max(integral.lower), rectangle.upper.min(integral.upper))
+    };
+    // ((right - t) f)'' = (right - t) f'' - 2 f'.
+    let density_first = first.sub(hazard.mul(total)?)?.mul(survival)?;
+    let time_curvature = duration.mul(curvature)?.sub(density_first.scale(2.0)?)?;
+    Ok((
+        enclose(rectangle, midpoint_mass, curvature)?,
+        enclose(time_rectangle, midpoint_mass.mul(midpoint_duration)?, time_curvature)?,
+    ))
+}
+
+impl FirstReviewTimeLaw {
+    fn mass_and_time_saved(
+        &self,
+        row: &FirstReviewMeasure,
+        step: f64,
+        work: &mut dyn SolverWork,
+    ) -> Result<(Interval, Interval)> {
+        if !(self.rate.is_finite()
+            && self.rate >= 0.0
+            && self.normalization.is_finite()
+            && self.normalization > 0.0
+            && self.decays.len() == self.excitation.len()
+            && self.decays.iter().all(|decay| decay.is_finite() && *decay > 0.0)
+            && self.excitation.iter().all(|coefficient| coefficient.is_finite())
+            && row.time_row.coefficients.len() == self.decays.len()
+            && row.time_row.coefficients.iter().all(|coefficient| coefficient.is_finite())
+            && row.time_row.baseline.is_finite()
+            && row.time_row.baseline >= 0.0
+            && row.time_row.lower_seconds.is_finite()
+            && row.support_upper_seconds.is_finite()
+            && row.time_row.lower_seconds <= row.support_upper_seconds
+            && row.probability.is_finite()
+            && row.probability > 0.0
+            && row.probability <= 1.0
+            && row.time_row.atom.is_finite()
+            && row.time_row.atom >= 0.0
+            && row.time_row.atom <= row.probability
+            && (row.time_row.atom > 0.0
+                || row.support_upper_seconds > row.time_row.lower_seconds))
+        {
+            return Err("invalid allocation-conditioned first-review time law".into());
+        }
+        let zero = Interval::point(0.0);
+        let mut mass = zero;
+        let mut time_saved = zero;
+        let lo = row.time_row.lower_seconds.max(0.0);
+        let hi = row.support_upper_seconds.min(step);
+        if lo < hi {
+            work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
+            (mass, time_saved) = density_panel_mass_and_time_saved(
+                self.rate,
+                &self.excitation,
+                &self.decays,
+                self.normalization,
+                &row.time_row,
+                lo,
+                hi,
+                step,
+            )?;
+        }
+        let atom_time = row.support_upper_seconds;
+        if row.time_row.atom > 0.0 && atom_time < step {
+            let atom = Interval::point(row.time_row.atom.next_up());
+            mass = mass.add(atom)?;
+            time_saved = time_saved.add(
+                Interval::point(step)
+                    .sub(Interval::point(atom_time))?
+                    .mul(atom)?,
+            )?;
+        }
+        Ok((mass.max(zero), time_saved.max(zero)))
     }
 }
 
@@ -9158,12 +9353,8 @@ pub(crate) struct ReferenceCycle {
     /// accepted.
     pub rows: Vec<CycleRow>,
     pub rejection: RejectionLaw,
-    /// Continuous density envelope for the accepted branch's underlying
-    /// first review. Present when any atom is at `review_seconds`.
-    /// Completion of an accepted cycle requires a review event.
-    pub first_review_density: Option<f64>,
-    /// Total first-review atom at `review_seconds`.
-    pub first_review_atom: f64,
+    /// First-review time law by accepted allocation row.
+    pub first_review_time: FirstReviewTimeLaw,
     pub receipt_thinning: f64,
     pub receipt_resolution: f64,
     /// The longest supported event time of this quote's review, in seconds.
@@ -9183,6 +9374,26 @@ pub(crate) struct ReferenceCycle {
     /// for a point rejection share, with acceptance and service multiplied
     /// (`truncated_cycle`): not yet the joint law of `rows`.
     pub truncated: Vec<CycleTruncation>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+/// The allocation-row-conditioned time law of the first queue-review event.
+/// That event precedes every completion of the cycle, so its within-step
+/// ramp gives an upper bound on cycle-completion ramp mass. It does not
+/// identify the joint law of the eventual inventory and completion time.
+pub(crate) struct FirstReviewTimeLaw {
+    pub rate: f64,
+    pub excitation: Vec<f64>,
+    pub decays: Vec<f64>,
+    pub normalization: f64,
+    pub rows: Vec<FirstReviewMeasure>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FirstReviewMeasure {
+    pub probability: f64,
+    pub support_upper_seconds: f64,
+    pub time_row: QueueTimeRow,
 }
 
 /// The delay s_P from a Post to its answer, over which an accepted order
@@ -9514,9 +9725,10 @@ fn lexicographic_negative((gain, score): (f64, f64), tolerance: f64) -> bool {
 
 /// The ramp reads a linear endpoint. The inside mass reads an error
 /// bound over the entire step and can be larger than the ramp.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct CycleStepWeights {
     pub accepted_ramp: f64,
+    pub accepted_ramp_by_row: Vec<f64>,
     pub rejected_ramp: Interval,
     pub widened_rejected_ramp: Interval,
     pub accepted_inside: f64,
@@ -9526,53 +9738,71 @@ pub(crate) struct CycleStepWeights {
 impl ReferenceCycle {
     /// Weights on the new endpoint of a linear Volterra step. For an
     /// end at age s this weight is (1 - s / step)^+. The accepted branch
-    /// has only an upper bound. The rejection returns to the same state
-    /// and reads the receipt clock, which may select any submeasure of
-    /// the all-outcome clock with the allocation's rejected mass.
+    /// is conditioned on the allocation row and bounded by its first-review
+    /// time law. The rejection returns to the same state and reads the
+    /// receipt clock, which may select any submeasure of the all-outcome
+    /// clock with the allocation's rejected mass.
     pub(crate) fn current_step_weights(
-        &self, rejected: f64, step: f64, work: &mut dyn SolverWork,
-    ) -> Result<Option<CycleStepWeights>> {
-        let Some(density) = self.first_review_density else { return Ok(None) };
+        &self, allocation: &CycleAllocation, step: f64, work: &mut dyn SolverWork,
+    ) -> Result<CycleStepWeights> {
+        let rejected = allocation.rejected;
         if !(step.is_finite() && step > 0.0 && (0.0..=1.0).contains(&rejected)) {
             return Err("invalid cycle step or rejection allocation".into());
+        }
+        if allocation.accepted.len() != self.rows.len()
+            || self.first_review_time.rows.len() != self.rows.len()
+        {
+            return Err("cycle step law does not match its acceptance rows".into());
         }
         let zero = Interval::point(0.0);
         let duration = Interval::point(step);
         let rejected_mass = Interval::point(rejected);
-        let accepted_mass = Interval::point(1.0).sub(rejected_mass)?.max(zero);
-        let review = Interval::point(self.review_seconds);
-        let continuous_end = Interval::point(step.min(self.review_seconds));
-        let density = Interval::point(density.next_up());
-        let continuous_ramp = density.mul(
-            continuous_end.sub(
-                continuous_end.square()?.div_positive(duration)?.scale(0.5)?,
-            )?,
-        )?;
-        let atom_ramp = if step > self.review_seconds {
-            Interval::point(self.first_review_atom.next_up()).mul(
-                Interval::point(1.0).sub(review.div_positive(duration)?)?.max(zero),
-            )?
-        } else {
-            zero
-        };
-        let accepted_ramp = accepted_mass.min(continuous_ramp.add(atom_ramp)?.max(zero)).upper;
-        let accepted_cdf = density.mul(continuous_end)?.add(
-            if step > self.review_seconds {
-                Interval::point(self.first_review_atom.next_up())
-            } else {
-                zero
-            },
-        )?.max(zero);
-        let accepted_inside = accepted_mass.min(accepted_cdf).upper;
+        reserve_solver_items::<f64>(work, self.rows.len())?;
+        let mut accepted_ramp_by_row = Vec::with_capacity(self.rows.len());
+        let mut accepted_ramp = zero;
+        let mut accepted_inside = zero;
+        for ((row, measure), &accepted) in self.rows.iter().zip(&self.first_review_time.rows)
+            .zip(&allocation.accepted)
+        {
+            work.charge(1)?;
+            if !(accepted.is_finite() && accepted >= 0.0 && accepted <= row.probability)
+                || !(measure.probability.is_finite() && measure.probability > 0.0)
+                || (measure.probability - row.probability).abs() > 8.0 * f64::EPSILON
+                    * row.probability.max(1.0)
+            {
+                return Err("invalid allocation-conditioned first-review row".into());
+            }
+            if accepted == 0.0 {
+                accepted_ramp_by_row.push(0.0);
+                continue;
+            }
+            let end_mass = Interval::point(accepted)
+                .scale(row.ended.iter().sum::<f64>())?
+                .max(zero);
+            let factor = Interval::point(accepted)
+                .div_positive(Interval::point(measure.probability))?;
+            let (first_review_mass, first_review_time_saved) =
+                self.first_review_time.mass_and_time_saved(measure, step, work)?;
+            let first_review_mass = first_review_mass.mul(factor)?.max(zero);
+            let first_review_ramp = first_review_time_saved
+                .div_positive(duration)?
+                .mul(factor)?
+                .max(zero);
+            let ramp = end_mass.min(first_review_ramp);
+            accepted_ramp_by_row.push(ramp.upper);
+            accepted_ramp = accepted_ramp.add(ramp)?;
+            accepted_inside = accepted_inside.add(end_mass.min(first_review_mass))?;
+        }
         let mut weights = CycleStepWeights {
-            accepted_ramp,
+            accepted_ramp: accepted_ramp.upper,
+            accepted_ramp_by_row,
             rejected_ramp: zero,
             widened_rejected_ramp: zero,
-            accepted_inside,
+            accepted_inside: accepted_inside.upper,
             rejected_inside: 0.0,
         };
         if rejected == 0.0 {
-            return Ok(Some(weights));
+            return Ok(weights);
         }
         let widening = |gap: Interval| -> Result<Interval> {
             if self.rejection.fixed { gap.mul(rejected_mass) } else { Ok(gap) }
@@ -9633,7 +9863,7 @@ impl ReferenceCycle {
             cdf_upper = clock_mass;
         }
         weights.rejected_inside = cdf_upper.add(gaps[0])?.upper.clamp(0.0, rejected);
-        Ok(Some(weights))
+        Ok(weights)
     }
 
     /// The cycle under `allocation`.
@@ -10251,6 +10481,14 @@ impl ReferenceCycle {
         let mut bytes = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
         bytes = bytes.saturating_add(storage(&self.rejection.clock));
         bytes = bytes.saturating_add(storage(&self.rows));
+        bytes = bytes.saturating_add(storage(&self.first_review_time.excitation));
+        bytes = bytes.saturating_add(storage(&self.first_review_time.decays));
+        bytes = bytes.saturating_add(storage(&self.first_review_time.rows));
+        bytes = bytes.saturating_add(
+            self.first_review_time.rows.iter()
+                .map(|row| storage(&row.time_row.coefficients))
+                .sum::<usize>(),
+        );
         bytes = bytes.saturating_add(storage(&self.truncated));
         let row_arrays = self.rows.iter().flat_map(|row| {
             [&row.ended, &row.ended_seconds, &row.holding, &row.flight_fills]
@@ -10648,25 +10886,34 @@ impl InventoryReview {
         let time_law = &law.time;
         work.charge(time_law.rows.len().saturating_add(1)
             .saturating_mul(time_law.decays.len().saturating_add(1)))?;
-        let least_hazard = Interval::sum(std::iter::once(Interval::point(time_law.rate))
-            .chain(time_law.excitation.iter().map(|coefficient| Interval::point(coefficient.min(0.0)))))?;
-        let first_review_density = if least_hazard.lower >= 0.0
-            && time_law.rows.iter().zip(&law.events).all(|(row, event)| {
-                row.atom == 0.0 || event.support_upper_seconds == time_law.horizon
-            })
-        {
-            let density = Interval::sum(time_law.rows.iter().filter(|row| row.atom == 0.0)
-                .flat_map(|row| std::iter::once(Interval::point(row.baseline))
-                    .chain(row.coefficients.iter().map(|coefficient| Interval::point(coefficient.max(0.0))))))?;
-            Some(density.div_positive(Interval::point(time_law.normalization))?.upper)
-        } else {
-            None
+        reserve_solver_items::<FirstReviewMeasure>(work, law.events.len())?;
+        let row_coefficients = law.events.iter().zip(&time_law.rows)
+            .filter(|(event, _)| event.probability > 0.0)
+            .map(|(_, row)| row.coefficients.len())
+            .sum::<usize>();
+        reserve_solver_items::<f64>(
+            work,
+            time_law.decays.len().saturating_add(time_law.excitation.len())
+                .saturating_add(row_coefficients),
+        )?;
+        let review_rows = law.events.iter().zip(&time_law.rows)
+            .filter(|(event, _)| event.probability > 0.0)
+            .map(|(event, row)| FirstReviewMeasure {
+                    probability: event.probability,
+                    support_upper_seconds: event.support_upper_seconds,
+                    time_row: row.clone(),
+                })
+            .collect::<Vec<_>>();
+        let first_review_time = FirstReviewTimeLaw {
+            rate: time_law.rate,
+            excitation: time_law.excitation.clone(),
+            decays: time_law.decays.clone(),
+            normalization: time_law.normalization,
+            rows: review_rows,
         };
-        let first_review_atom = time_law.rows.iter().map(|row| row.atom).sum::<f64>();
         let mut cycle = ReferenceCycle {
             side,
-            first_review_density,
-            first_review_atom,
+            first_review_time,
             receipt_thinning: clock.thinning()?[0],
             receipt_resolution: clock.resolution()?[0],
             rows,
@@ -13093,6 +13340,14 @@ pub(super) struct PublicArrivalCell {
     pub first_moment: Interval,
 }
 
+/// A cell of the public marginal. Its time and mark may remain latent at
+/// the actual review if a private event or Funding stops the action first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PublicSuccessorSupport {
+    pub source: RowSource,
+    pub trade: Option<PublicTradeSupport>,
+}
+
 /// Safe duration support by subtraction of two absolute time cells.
 fn public_elapsed_ns([before_first, before_last]: [u64; 2], [after_first, after_last]: [u64; 2]) -> Result<Interval> {
     let least = Interval::from_integer(i128::from(after_first.saturating_sub(before_last)));
@@ -13113,7 +13368,7 @@ impl PublicArrivalCell {
         bbo_ticks: [i64; 2],
         response: Option<&crate::joint::response::PriceResponse>,
         work: &mut dyn SolverWork,
-        mut visit: impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport) -> Result<()>,
+        mut visit: impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport, &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
         let RowSource::Channel(channel) = self.source else {
             return Err("total-quantity cell requires an aggregate trade channel".into());
@@ -13214,7 +13469,7 @@ impl PublicArrivalCell {
         bbo_ticks: [i64; 2],
         response: Option<&crate::joint::response::PriceResponse>,
         work: &mut dyn SolverWork,
-        visit: &mut impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport) -> Result<()>,
+        visit: &mut impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport, &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
         let (lower, upper) = quantity;
         let mass = self.mass.mul(share)?.probability()?;
@@ -13224,7 +13479,7 @@ impl PublicArrivalCell {
         let next = hawkes.after_event(elapsed, Some((channel, lower, upper)), work)?;
         let moment = self.first_moment.mul(share)?.max(Interval::point(0.0));
         let mut partition = Interval::point(0.0);
-        let mut emit = |fraction: Interval, evidence| -> Result<()> {
+        let mut emit = |fraction: Interval, evidence, work: &mut dyn SolverWork| -> Result<()> {
             partition = partition.add(fraction)?;
             let part = mass.mul(fraction)?.probability()?;
             if part.upper == 0.0 {
@@ -13242,11 +13497,11 @@ impl PublicArrivalCell {
                 time_support_ns: self.time_support_ns,
                 mass: part,
                 first_moment,
-            }, PublicTradeSupport { resting_side, quantity, aligned: evidence })
+            }, PublicTradeSupport { resting_side, quantity, aligned: evidence }, work)
         };
         let one = Interval::point(1.0);
         let Some(response) = response.filter(|_| upper == Some(lower)) else {
-            return emit(one, None);
+            return emit(one, None, work);
         };
 
         let project = |mark| PublicTradeEvidence::project(mark, bbo_ticks, resting_side);
@@ -13255,9 +13510,9 @@ impl PublicArrivalCell {
         )?;
         for (mark, fraction) in aligned.marks {
             let evidence = project(mark).ok_or("invalid projected public mark")?;
-            emit(fraction, Some(evidence))?;
+            emit(fraction, Some(evidence), work)?;
         }
-        emit(aligned.unresolved, None)?;
+        emit(aligned.unresolved, None, work)?;
         if !partition.contains(1.0) {
             return Err("aligned trade marks do not enclose unit conditional mass".into());
         }
@@ -13269,7 +13524,8 @@ impl PublicArrivalCell {
 /// endpoint keeps the Hawkes tail even when a working order's service
 /// has already saturated. The rest of the placement law must condition
 /// on this same cell, including when there is no aligned quote.
-pub(super) struct PublicTradeSupport {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PublicTradeSupport {
     pub resting_side: usize,
     pub quantity: (i64, Option<i64>),
     pub aligned: Option<PublicTradeEvidence>,
@@ -13293,7 +13549,8 @@ impl PublicTradeSupport {
 }
 
 /// Retained public trade/BBO observation at this cut, in venue units.
-pub(super) struct PublicTradeEvidence {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PublicTradeEvidence {
     pub print_ticks: i64,
     pub bbo_ticks: [i64; 2],
     pub touch_quantities: Option<crate::joint::response::TouchQuantities>,
@@ -15284,7 +15541,10 @@ mod cycle_row_tests {
     /// receipts any part of the settlement clock of that mass.
     #[test]
     fn the_greedy_allocation_is_the_least() {
-        use super::{CycleRow, FlightSlack, PostDelay, ReferenceCycle, RejectionLaw};
+        use super::{
+            CycleRow, FirstReviewMeasure, FirstReviewTimeLaw, FlightSlack, PostDelay,
+            QueueTimeRow, ReferenceCycle, RejectionLaw,
+        };
         let branch = |probability: f64| CycleRow {
             probability,
             ended: vec![0.5, 0.5],
@@ -15301,8 +15561,27 @@ mod cycle_row_tests {
         };
         let cycle = ReferenceCycle {
             side: 1,
-            first_review_density: None,
-            first_review_atom: 0.0,
+            first_review_time: FirstReviewTimeLaw {
+                rate: 0.0,
+                excitation: Vec::new(),
+                decays: Vec::new(),
+                normalization: 1.0,
+                rows: [0.2, 0.3, 0.5]
+                    .into_iter()
+                    .map(|probability| FirstReviewMeasure {
+                        probability,
+                        support_upper_seconds: 0.0,
+                        time_row: QueueTimeRow {
+                            lower_seconds: 0.0,
+                            baseline: 0.0,
+                            coefficients: Vec::new(),
+                            change_ticks: 0.0,
+                            carried_ticks: 0.0,
+                            atom: probability,
+                        },
+                    })
+                    .collect(),
+            },
             receipt_thinning: 0.0,
             receipt_resolution: 0.0,
             split_fee_width: 0.0,

@@ -35,6 +35,48 @@ pub struct MarkVariation {
     pub uncovered_review_ticks_squared: Option<Interval>,
 }
 
+/// A consecutive, source-qualified Official Mark receipt pair. Retained
+/// pairs are empirical evidence for the joint increment and interarrival
+/// law. Their extent does not certify future coverage or omitted tails.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkReceiptPair {
+    pub sequences: [u64; 2],
+    pub receive_ns: [u64; 2],
+    /// Native Mark prices in units of 10^-MARK_EXACT_SCALE price atoms.
+    pub exact_atoms: [i128; 2],
+    /// Intercept, primary and reference features, log(1 + bid/ask trade rates).
+    pub opening_coordinates: [f64; 5],
+}
+
+impl MarkReceiptPair {
+    pub const CAPACITY: usize = 256;
+
+    pub fn validate_history(pairs: &[Self], through: u64, latest_ns: u64) -> Result<()> {
+        if pairs.len() > Self::CAPACITY
+            || pairs.iter().any(|pair| {
+                let [before, after] = pair.sequences;
+                before == 0 || before >= after || after > through
+                    || pair.receive_ns[0] > pair.receive_ns[1]
+                    || pair.receive_ns[1] > latest_ns
+                    || pair.exact_atoms.iter().any(|&price| price <= 0)
+                    || pair.opening_coordinates.iter().any(|coordinate| !coordinate.is_finite())
+            })
+            || pairs.windows(2).any(|window| {
+                let (before, after) = (&window[0], &window[1]);
+                before.sequences[1] > after.sequences[0]
+                    || before.receive_ns[1] > after.receive_ns[0]
+                    || (before.sequences[1] == after.sequences[0]
+                        && (before.receive_ns[1] != after.receive_ns[0]
+                            || before.exact_atoms[1] != after.exact_atoms[0]))
+            })
+        {
+            return Err("invalid Official Mark receipt pair history".into());
+        }
+        Ok(())
+    }
+}
+
 /// Qualification of the Mark variation law over all relevant review
 /// branches through the operating end, from a committed observation cut.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +90,14 @@ pub struct OfficialMarkRiskEvidence {
     pub valid_from_ns: u64,
     pub operating_end_ns: u64,
     pub variation: MarkVariation,
+    /// Bounded observed sample at this exact publication cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_pairs: Vec<MarkReceiptPair>,
+    /// Exact canonical depth changes observed on the public stream. These
+    /// constrain support and event ordering; they do not identify a future
+    /// transition probability or allocate a depth decrease to FIFO service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depth_transitions: Vec<crate::joint::response::DepthTransition>,
     /// Conditional price response of the market law at this cut's learned
     /// event marks (#407 K1). It applies to valuation only when
     /// `price_response_unavailable` is None; a response its prospective
@@ -83,6 +133,10 @@ impl OfficialMarkRiskEvidence {
                 return Err("Unknown: conditional price response does not cover this market or operating horizon".into());
             }
         }
+        MarkReceiptPair::validate_history(&self.receipt_pairs, self.through.sequence, self.valid_from_ns)?;
+        crate::joint::response::DepthTransition::validate_history(
+            &self.depth_transitions, self.through.sequence, self.valid_from_ns, self.tick_atoms,
+        )?;
         self.variation.validate()
     }
 }

@@ -330,6 +330,8 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
             uncovered_mass: Interval { lower: 0.0, upper: 1.0 },
             uncovered_review_ticks_squared: None,
         },
+        receipt_pairs: Vec::new(),
+        depth_transitions: Vec::new(),
         price_response: Some(response.clone()),
         price_response_unavailable: None,
     };

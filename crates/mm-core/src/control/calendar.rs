@@ -946,7 +946,6 @@ struct WindowRead {
     /// step); those stretches overlap at most that many times, so the
     /// masses sum to at most it.
     kink: f64,
-    crowd: f64,
     /// The range of d̃ over the window.
     spread: f64,
     /// The bound on the published value's error over the window below the
@@ -1022,7 +1021,7 @@ impl WindowRead {
         }
         Self {
             points: points.to_vec(), lower: hull_of(points, 1.0), upper: hull_of(points, -1.0), span, front: first.1, chord, envelope,
-            slopes: (least, largest), kink: kink * crowd as f64, crowd: crowd as f64, spread: highest - lowest, error,
+            slopes: (least, largest), kink: kink * crowd as f64, spread: highest - lowest, error,
         }
     }
 
@@ -1450,24 +1449,6 @@ pub(crate) fn line_residuals(inputs: &CalendarInputs<'_>, time: f64, work: &mut 
         residuals[2][at] = line.statistical;
     }
     Ok(residuals)
-}
-
-/// The predictor's residual of one whole-cycle step (`calendar_values`):
-/// the values were read on the step predicted along each state's gain line
-/// (its front at the step's start plus g times the step),
-/// and the step ends at the values computed. A read inside the step moves
-/// by at most its successor's distance between the two, `off`, times the
-/// chord's weight on the step's end (at most one), times its crowd
-/// (`moved`, summed over the successors by mass); the Post's delay shifts
-/// every read by s_P ≤ `post` seconds, and a shift inside the step changes
-/// the read by at most the chord's slope change, `largest` / `taken`, times
-/// the shift, while a shift past the step reads values already computed:
-/// within twice the largest distance whatever the step. So the bound is
-/// `moved` + min(post / taken, 2) × `largest`, which does not grow as the
-/// step shrinks (a halved step never raises it).
-fn predictor_residual(moved: f64, largest: f64, post: f64, taken: f64) -> f64 {
-    let shift = if taken > 0.0 { (post / taken).min(2.0) } else { 2.0 };
-    moved + shift * largest
 }
 
 /// One state's error bound below a time t by the age a = t − τ: x over the
@@ -2463,85 +2444,141 @@ pub(crate) fn calendar_values(
                 transient.sources[CANCEL_MONEY] = 0.0;
                 transients[at] = Interval::sum(transient.sources.into_iter().map(Interval::point))?.upper;
             }
-            // The rejected Post reads its own state. Take the middle of
-            // its enclosed ramp integral as the diagonal of this step's
-            // implicit block. The accepted successors still use the
-            // existing history evaluation. Their unknown within-step
-            // reads and the remainder of the diagonal enter the residual.
-            reserve_solver_items::<Option<(CycleStepWeights, Interval)>>(work, count)?;
-            reserve_solver_items::<Interval>(work, count)?;
-            reserve_solver_items::<f64>(work, count.saturating_mul(2))?;
+            // Build a nonnegative reference block over the quote states.
+            // Each accepted row contributes its first-review ramp bound,
+            // distributed by its whole-cycle ending-inventory marginal.
+            // The residual below encloses the time/inventory coupling
+            // directly against the computed values.
+            reserve_solver_items::<Option<CycleStepWeights>>(work, count)?;
+            reserve_solver_items::<f64>(work, count.saturating_mul(count).saturating_add(count.saturating_mul(4)))?;
+            work.charge(count.saturating_mul(count).saturating_mul(64).max(1))?;
+            let mut block = vec![0.0_f64; count.saturating_mul(count)];
+            let mut right = vec![0.0_f64; count];
+            let mut solution = vec![0.0; count];
             let mut local_weights = vec![None; count];
             let mut changes = vec![Interval::point(0.0); count];
+            let mut contractive = true;
             for &at in &quoting {
-                let (Some(cycle), Some(result)) = (held[at].as_ref(), evaluated[at].as_mut()) else { continue };
+                let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
+                let result = evaluated[at].as_mut().ok_or("calendar lost a quote evaluation")?;
                 work.charge(cycle.targets.len().saturating_mul(2))?;
-                let weights = cycle.cycle.current_step_weights(cycle.law.rejected, taken, work)?;
-                let base = Interval::point(result.value);
-                let front = Interval::point(fronts[at]);
-                if let Some(weights) = weights {
-                    let diagonal = weights.rejected_ramp.midpoint();
-                    if diagonal < 1.0 {
-                        result.value = fronts[at] + (result.value - fronts[at]) / (1.0 - diagonal);
+                let CalendarAction::Quote(_, allocation) = &inputs.actions[at] else {
+                    return Err("calendar lost a quote allocation".into());
+                };
+                let weights = cycle.cycle.current_step_weights(allocation, taken, work)?;
+                let row_upper = Interval::point(weights.accepted_ramp)
+                    .add(weights.rejected_ramp)?.upper;
+                if !(row_upper < 1.0 && row_upper.is_finite()) {
+                    contractive = false;
+                }
+                let row = &mut block[at * count..(at + 1) * count];
+                let rejection = weights.rejected_ramp.midpoint();
+                row[at] += rejection;
+                let base_change = result.value - fronts[at];
+                for (row_index, cycle_row) in cycle.cycle.rows.iter().enumerate() {
+                    let row_ramp = weights.accepted_ramp_by_row[row_index];
+                    let row_end_mass = cycle_row.ended.iter().sum::<f64>();
+                    if row_ramp == 0.0 || row_end_mass == 0.0 {
+                        continue;
+                    }
+                    for (k, &mass) in cycle_row.ended.iter().enumerate() {
+                        if mass == 0.0 {
+                            continue;
+                        }
+                        let to = cycle.targets[k].ok_or("Unknown: a cycle's accepted fills leave the calendar lattice")?;
+                        if held[to].is_none() {
+                            continue;
+                        }
+                        let coefficient = row_ramp * mass / row_end_mass;
+                        row[to] += coefficient;
                     }
                 }
-                changes[at] = Interval::point(result.value).sub(front)?;
-                if let Some(weights) = weights {
-                    local_weights[at] = Some((weights, base.sub(front)?));
+                right[at] = base_change;
+                local_weights[at] = Some(weights);
+            }
+            for &at in &quoting {
+                let row = &block[at * count..(at + 1) * count];
+                if row.iter().any(|coefficient| !coefficient.is_finite() || *coefficient < 0.0) {
+                    contractive = false;
+                    continue;
                 }
+                let row_sum = Interval::sum(row.iter().copied().map(Interval::point))?;
+                contractive &= row_sum.upper < 1.0;
+            }
+            if !contractive {
+                let time_resolution = 4.0 * f64::EPSILON * time;
+                if taken <= time_resolution || taken <= 2.0 * afforded.max(f64::MIN_POSITIVE) {
+                    return Err(format!("Unknown: current-step Volterra block has no strict M-matrix certificate at {time:.6} s left, step {taken:.3e} s").into());
+                }
+                step = 0.5 * taken;
+                ceiling = ceiling.min(step);
+                ceiling_until = time + band_window;
+                retry = true;
+                continue;
+            }
+            for _ in 0..64 {
+                for &at in &quoting {
+                    let row = &block[at * count..(at + 1) * count];
+                    let mut updated = right[at];
+                    for to in 0..count {
+                        if to != at {
+                            updated += row[to] * solution[to];
+                        }
+                    }
+                    solution[at] = updated / (1.0 - row[at]);
+                }
+            }
+            let mut base_values = vec![0.0; count];
+            for &at in &quoting {
+                let result = evaluated[at].as_mut().ok_or("calendar lost a quote evaluation")?;
+                base_values[at] = result.value;
+                result.value = fronts[at] + solution[at];
+                changes[at] = Interval::point(result.value).sub(Interval::point(fronts[at]))?;
             }
             let magnitude = |value: Interval| value.lower.abs().max(value.upper.abs());
             let mut defect = vec![0.0_f64; count];
             let mut chord_defect = vec![0.0_f64; count];
             for &at in &quoting {
                 let (Some(cycle), Some(result)) = (held[at].as_ref(), evaluated[at].as_mut()) else { continue };
-                if let Some((weights, base_change)) = local_weights[at] {
-                    let rejection = weights.rejected_ramp;
-                    let widened = weights.widened_rejected_ramp;
-                    // Apply the residual to the rounded published point.
-                    // The accepted branch may place its entire ramp
-                    // weight at the reachable inventory with largest
-                    // displacement.
-                    let displacement = cycle.targets.iter().flatten()
-                        .map(|&to| magnitude(changes[to])).fold(0.0_f64, f64::max);
-                    let accepted_read = Interval::point(weights.accepted_ramp).scale(displacement)?;
-                    let residual = |weight: Interval| {
-                        base_change.add(weight.mul(changes[at])?)?.sub(changes[at])
-                    };
-                    let numerical = Interval::point(magnitude(residual(rejection)?));
-                    defect[at] = numerical.add(accepted_read)?.upper;
-                    let extra = Interval::point(magnitude(residual(widened)?)).sub(numerical)?;
+                let weights = local_weights[at].as_ref().ok_or("calendar lost a quote's implicit weights")?;
+                let rejection = weights.rejected_ramp;
+                let widened = weights.widened_rejected_ramp;
+                let displacement = cycle.targets.iter().flatten()
+                    .map(|&to| magnitude(changes[to])).fold(0.0_f64, f64::max);
+                // Reprice the actual equation at the rounded endpoint.
+                // The first-review ramp bounds the correction on accepted
+                // paths. No coefficient from the reference block enters
+                // this enclosure.
+                let accepted_read = Interval::point(weights.accepted_ramp)
+                    .scale(displacement)?;
+                let base_residual = Interval::point(base_values[at])
+                    .sub(Interval::point(result.value))?;
+                let rejected_residual = |weight: Interval| -> Result<f64> {
+                    Ok(magnitude(base_residual.add(weight.mul(changes[at])?)?))
+                };
+                let numerical = rejected_residual(rejection)?;
+                defect[at] = Interval::point(numerical).add(accepted_read)?.upper;
+                let extra = Interval::point(rejected_residual(widened)?)
+                    .sub(Interval::point(numerical))?.max(Interval::point(0.0));
 
-                    // On the step, the gap between a shifted ramp and
-                    // its endpoint chord is at most both its endpoint
-                    // exposure and its complement. Apply this directly
-                    // to the correction without dividing by the step a
-                    // second time to price a slope change.
-                    let complement = Interval::point(cycle.law.rejected)
-                        .sub(Interval::point(rejection.lower))?.upper;
-                    let gap = rejection.upper.min(complement);
-                    chord_defect[at] = accepted_read.add(
-                        Interval::point(gap).scale(magnitude(changes[at]))?
-                    )?.upper;
-                    let wide_complement = Interval::point(cycle.law.rejected)
-                        .sub(Interval::point(widened.lower))?.upper;
-                    let gap_extra = Interval::point(widened.upper.min(wide_complement))
-                        .sub(Interval::point(gap))?.max(Interval::point(0.0));
-                    result.statistical = Interval::point(result.statistical)
-                        .add(extra.max(Interval::point(0.0)))?
-                        .add(gap_extra.scale(magnitude(changes[at]))?)?.upper;
-                } else {
-                    let mut largest = 0.0_f64;
-                    let mut moved = 0.0;
-                    for (to, &mass) in cycle.targets.iter().zip(&result.masses) {
-                        let Some(to) = to.filter(|&to| held[to].is_some() && mass > 0.0) else { continue };
-                        let off = magnitude(changes[to]);
-                        let crowd = reads[to].as_ref().map_or(1.0, |read| read.crowd);
-                        moved += mass * off * (1.0 + 0.25 * crowd);
-                        largest = largest.max(off);
-                    }
-                    defect[at] = predictor_residual(moved, largest, cycle.cycle.post.seconds.1, taken);
-                }
+                // On the step, the gap between a shifted ramp and
+                // its endpoint chord is at most both its endpoint
+                // exposure and its complement. Apply this directly
+                // to the correction without dividing by the step a
+                // second time to price a slope change.
+                let complement = Interval::point(cycle.law.rejected)
+                    .sub(Interval::point(rejection.lower))?.upper;
+                let gap = rejection.upper.min(complement);
+                chord_defect[at] = accepted_read.add(
+                    Interval::point(gap).scale(magnitude(changes[at]))?
+                )?.upper;
+                let wide_complement = Interval::point(cycle.law.rejected)
+                    .sub(Interval::point(widened.lower))?.upper;
+                let gap_extra = Interval::point(widened.upper.min(wide_complement))
+                    .sub(Interval::point(gap))?.max(Interval::point(0.0));
+                result.statistical = Interval::point(result.statistical)
+                    .add(extra.max(Interval::point(0.0)))?
+                    .add(gap_extra.scale(magnitude(changes[at]))?)?.upper;
             }
             // The error system of the step (`error_bounds`).
             let lost_seconds = window.seconds * window.mass + window.beyond_seconds;
@@ -2614,7 +2651,7 @@ pub(crate) fn calendar_values(
             reserve_solver_items::<Option<StepErrorRead<'_>>>(work, count)?;
             let mut step_reads = vec![None; count];
             for &at in &quoting {
-                let Some((weights, _)) = local_weights[at] else { continue };
+                let Some(weights) = local_weights[at].as_ref() else { continue };
                 let Some(cycle) = held[at].as_ref() else { continue };
                 let mut sensitivity = Interval::point(rest[at]);
                 work.charge(rows[at].len().saturating_add(cycle.targets.len()))?;
@@ -3195,7 +3232,10 @@ fn quote_value(
 mod tests {
     use super::*;
     use super::super::inventory::solver_resource_exhausted;
-    use super::super::kernel::{CycleRow, FlightSlack, PostDelay, RejectionLaw};
+    use super::super::kernel::{
+        CycleRow, FirstReviewMeasure, FirstReviewTimeLaw, FlightSlack, PostDelay,
+        QueueTimeRow, RejectionLaw,
+    };
 
     /// No whole cycle is read in a test near the operating end.
     const NO_WINDOW: CycleWindow = CycleWindow { seconds: 1.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() };
@@ -3209,10 +3249,31 @@ mod tests {
     /// lots filled and seconds at each inventory, no reward, no rejection
     /// and no command delay; `truncated` its nodes.
     fn cycle_of(ended: &[(f64, f64)], holding: &[f64], truncated: Vec<CycleTruncation>) -> ReferenceCycle {
+        let first_end = ended.iter()
+            .filter(|(mass, _)| *mass > 0.0)
+            .map(|(mass, seconds)| seconds / mass)
+            .fold(f64::INFINITY, f64::min)
+            .min(1.0);
         ReferenceCycle {
             side: 1,
-            first_review_density: None,
-            first_review_atom: 0.0,
+            first_review_time: FirstReviewTimeLaw {
+                rate: 0.0,
+                excitation: Vec::new(),
+                decays: Vec::new(),
+                normalization: 1.0,
+                rows: vec![FirstReviewMeasure {
+                    probability: 1.0,
+                    support_upper_seconds: first_end,
+                    time_row: QueueTimeRow {
+                        lower_seconds: 0.0,
+                        baseline: 1.0 / first_end,
+                        coefficients: Vec::new(),
+                        change_ticks: 0.0,
+                        carried_ticks: 0.0,
+                        atom: 0.0,
+                    },
+                }],
+            },
             receipt_thinning: 0.0,
             receipt_resolution: 0.0,
             split_fee_width: 0.0,
@@ -3321,20 +3382,6 @@ mod tests {
         let last = |output: &CalendarOutput| output.value_errors.last().unwrap()[0];
         assert!((last(&windowed) - last(&exact) - (0.5 + 2.0)).abs() < 1e-12, "{} {}", last(&windowed), last(&exact));
         assert_eq!(windowed.at_now, exact.at_now);
-    }
-
-    /// #683 follow-up: the predictor's residual does not grow as the step
-    /// shrinks (it was `post × largest / taken`, which a halved step only
-    /// raised, until the error system lost its certificate).
-    #[test]
-    fn the_predictors_residual_is_bounded_as_the_step_shrinks() {
-        let (moved, largest, post) = (1.0e-6, 2.0e-6, 0.05);
-        let long = super::predictor_residual(moved, largest, post, 1.0);
-        assert!((long - (moved + 0.05 * largest)).abs() < 1e-18);
-        for taken in [1.0e-2, 1.0e-4, 1.0e-8, 0.0] {
-            let short = super::predictor_residual(moved, largest, post, taken);
-            assert!(short <= moved + 2.0 * largest + 1e-18, "{taken}: {short}");
-        }
     }
 
     /// With no local residual the error system has a certificate and the

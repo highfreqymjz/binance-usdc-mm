@@ -2984,7 +2984,14 @@ fn local_mark_risk(
         Ok((response, _, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
-    let law = fingerprint(&("local-conditional-price-response-v4", &law, &price_response, &price_response_unavailable))?;
+    let receipt_pairs = official_mark.receipt_pairs_at(through.sequence, state.clock_ns)?;
+    let depth_transitions = official_mark.depth_transitions_at(
+        through.sequence, state.clock_ns, state.config.contract.units().tick,
+    )?;
+    let law = fingerprint(&(
+        "local-conditional-price-response-v6", &law, &price_response,
+        &price_response_unavailable, &receipt_pairs, &depth_transitions,
+    ))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -3000,6 +3007,8 @@ fn local_mark_risk(
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
         },
+        receipt_pairs,
+        depth_transitions,
         price_response,
         price_response_unavailable,
     })

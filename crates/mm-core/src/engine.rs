@@ -4521,15 +4521,19 @@ impl State {
         };
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
-        let (_, funding_clock, (earliest_funding_ns, _)) = self.current_inventory_funding(model, now_ns)?;
+        let (_, funding_clock, (earliest_funding_ns, latest_funding_ns)) = self.current_inventory_funding(model, now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
         let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
+        let operating_end_ns = self.risk_send_deadline_ns()?;
+        let continuation = self.control.as_deref().map(ControlSnapshot::active_continuation);
         Ok(ControlInputs {
             now_ns,
             official_mark: mark,
-            operating_end_ns: self.risk_send_deadline_ns()?,
+            operating_end_ns,
+            official_mark_risk: continuation.and_then(|value| value.official_mark_risk.as_ref()),
+            funding_horizon: continuation.and_then(|value| value.funding_evidence.as_ref()),
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
@@ -4591,6 +4595,7 @@ impl State {
                     }).collect()).map_err(|reason| reason.to_string())
             },
             funding_review_limit_ns,
+            funding_time_support_ns: [earliest_funding_ns, latest_funding_ns],
             seconds_to_expiry,
             next_order_id,
             next_command_id,

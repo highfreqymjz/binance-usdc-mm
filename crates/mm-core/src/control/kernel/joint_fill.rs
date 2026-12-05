@@ -1,6 +1,6 @@
 //! Common-time fill law on a sparse frontier. The market node names the
 //! conditional law of the next marked event, including its holding time.
-use super::{Result, SolverWork, reserve_solver_buffers, reserve_solver_items};
+use super::{PublicSuccessorSupport, Result, SolverWork, reserve_solver_buffers, reserve_solver_items};
 use crate::contracts::Contract;
 use crate::control::{
     interval::Interval,
@@ -505,7 +505,7 @@ pub(crate) struct ConditionalEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SuccessorKnowledge {
     Identified,
-    Unidentified,
+    Unidentified(PublicSuccessorSupport),
 }
 
 impl From<Event> for ConditionalEvent {
@@ -538,7 +538,10 @@ pub(crate) enum StopReason {
     BudgetTail,
     /// The event probability is known or bounded, while its joint successor
     /// is not identified by the Core cut.
-    UnidentifiedSupport,
+    UnidentifiedSupport {
+        incoming_ns: [u64; 2],
+        public: PublicSuccessorSupport,
+    },
     OperatingEnd,
 }
 
@@ -553,6 +556,23 @@ impl Stopping {
         self.operating_end_ns.min(match self.boundary {
             ReviewBoundary::Review { scheduled_ns } => scheduled_ns,
             ReviewBoundary::WorkSettlement { cutoff_ns } => cutoff_ns,
+        })
+    }
+
+    fn unresolved(self, reason: StopReason, support_ns: [u64; 2]) -> Option<UnresolvedPath> {
+        let (incoming_ns, public_time_ns) = match reason {
+            StopReason::BudgetTail => (support_ns, None),
+            StopReason::UnidentifiedSupport { incoming_ns, .. } => {
+                (incoming_ns, Some(support_ns))
+            }
+            _ => return None,
+        };
+        Some(UnresolvedPath {
+            reason,
+            incoming_ns,
+            public_time_ns,
+            boundary: self.boundary,
+            operating_end_ns: self.operating_end_ns,
         })
     }
 
@@ -617,7 +637,24 @@ pub(crate) struct PathEconomics<'a> {
     /// supports. It excludes continuation after that boundary, which the
     /// `TerminalLaw` evaluator reads separately. Returning a point value is
     /// valid only when those supports identify it.
-    pub unresolved_tail: &'a dyn Fn(&State, [u64; 2]) -> Result<ValueVector>,
+    pub unresolved_tail: &'a dyn Fn(&State, UnresolvedPath) -> Result<TailEconomics>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UnresolvedPath {
+    pub reason: StopReason,
+    /// Time support of the last read state.
+    pub incoming_ns: [u64; 2],
+    /// Time of the public partition cell, when one was read.
+    pub public_time_ns: Option<[u64; 2]>,
+    pub boundary: ReviewBoundary,
+    pub operating_end_ns: u64,
+}
+
+pub(crate) struct TailEconomics {
+    pub value: ValueVector,
+    /// Upper bound through the stopping boundary on the same support.
+    pub max_legal_capital_atoms: i128,
 }
 
 impl PathEconomics<'_> {
@@ -695,6 +732,26 @@ impl PathEconomics<'_> {
         Ok(())
     }
 
+    fn price_tail(
+        &self,
+        total: &mut ValueVector,
+        maximum: &mut Option<i128>,
+        state: &State,
+        path: UnresolvedPath,
+        mass: Interval,
+    ) -> Result<()> {
+        let tail = (self.unresolved_tail)(state, path)?;
+        tail.value.validate()?;
+        if tail.max_legal_capital_atoms < 0 {
+            return Err("negative joint tail capital bound".into());
+        }
+        *maximum = Some(maximum.map_or(tail.max_legal_capital_atoms, |before| {
+            before.max(tail.max_legal_capital_atoms)
+        }));
+        *total = total.add(&tail.value.scale(mass)?)?;
+        Ok(())
+    }
+
     fn mark_value(&self, change_atoms: i128, lots: u64) -> Result<Interval> {
         Interval::from_integer(change_atoms)
             .div_positive(Interval::from_integer(Self::MARK_SCALE))?
@@ -766,7 +823,7 @@ impl TerminalLaw {
         &self,
         constraints: &OperatingConstraints,
         mut continuation: impl FnMut(&State, StopReason, [u64; 2]) -> Result<Interval>,
-        mut unresolved_continuation: impl FnMut(&State, ReviewBoundary, [u64; 2]) -> Result<Interval>,
+        mut unresolved_continuation: impl FnMut(&State, UnresolvedPath) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         let mut value = constraints.score(self.economics.as_ref()
@@ -775,8 +832,8 @@ impl TerminalLaw {
         for ((state, reason, [first, last]), mass) in &self.economic_masses {
             let end = self.stopping.operating_end_ns;
             let remaining = [end - last, end - first];
-            let next = if matches!(*reason, StopReason::BudgetTail | StopReason::UnidentifiedSupport) {
-                unresolved_continuation(state, self.stopping.boundary, [*first, *last])?
+            let next = if let Some(path) = self.stopping.unresolved(*reason, [*first, *last]) {
+                unresolved_continuation(state, path)?
             } else {
                 continuation(state, *reason, remaining)?
             };
@@ -799,7 +856,7 @@ impl TerminalLaw {
         reference: &Self,
         constraints: &OperatingConstraints,
         mut continuation: impl FnMut(&State, StopReason, [u64; 2]) -> Result<Interval>,
-        mut unresolved_continuation: impl FnMut(&State, ReviewBoundary, [u64; 2]) -> Result<Interval>,
+        mut unresolved_continuation: impl FnMut(&State, UnresolvedPath) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         if self.stopping != reference.stopping
@@ -850,8 +907,8 @@ impl TerminalLaw {
             }
             let end = self.stopping.operating_end_ns;
             let remaining = [end - last, end - first];
-            let next = if matches!(reason, StopReason::BudgetTail | StopReason::UnidentifiedSupport) {
-                unresolved_continuation(&state, self.stopping.boundary, [first, last])?
+            let next = if let Some(path) = self.stopping.unresolved(reason, [first, last]) {
+                unresolved_continuation(&state, path)?
             } else {
                 continuation(&state, reason, remaining)?
             };
@@ -1219,10 +1276,17 @@ pub(crate) fn economic_review_from(
             let zero = Interval::point(0.0);
             let mut remaining = zero;
             for row in rows.iter().rev() {
-                ConditionalMass {
-                    estimate: row.event.mass,
-                    enclosure: row.probability,
-                }.validate()?;
+                match row.successor_knowledge {
+                    SuccessorKnowledge::Identified => ConditionalMass {
+                        estimate: row.event.mass,
+                        enclosure: row.probability,
+                    }.validate()?,
+                    SuccessorKnowledge::Unidentified(_) => {
+                        if row.probability.probability()? != row.probability {
+                            return Err("invalid unidentified event probability enclosure".into());
+                        }
+                    }
+                }
                 suffix.push(remaining);
                 remaining = remaining.add(row.probability)?;
             }
@@ -1234,10 +1298,9 @@ pub(crate) fn economic_review_from(
                 let complement = one.sub(prefix.add(*after)?)?;
                 prefix = prefix.add(row.probability)?;
                 row.probability = row.probability.clamp(complement.lower, complement.upper)?;
-                // Keep a feasible point for the legacy diagnostic fields.
-                // Economic rewards and continuation use the interval bound
-                // propagated below. TerminalLaw risk remains estimate-only.
-                row.event.mass = row.event.mass.clamp(row.probability.lower, row.probability.upper);
+                if row.successor_knowledge == SuccessorKnowledge::Identified {
+                    row.event.mass = row.event.mass.clamp(row.probability.lower, row.probability.upper);
+                }
             }
             Ok(rows)
         },
@@ -1261,6 +1324,8 @@ fn retain_unread_tail(
     economic_masses: &mut BTreeMap<(State, StopReason, [u64; 2]), Interval>,
     economic_value: &mut Option<ValueVector>,
     unresolved_probability: &mut Interval,
+    max_legal_capital_atoms: &mut Option<i128>,
+    stopping: Stopping,
     work: &mut dyn SolverWork,
 ) -> Result<()> {
     if let Some((key, mass)) = current {
@@ -1284,11 +1349,11 @@ fn retain_unread_tail(
         let needs_unresolved_path = reason.is_none() || reason == Some(StopReason::BudgetTail);
         let reason = reason.unwrap_or(StopReason::BudgetTail);
         if needs_unresolved_path {
-            let tail = (economics.unresolved_tail)(&state, [first, last])?;
-            tail.validate()?;
+            let path = stopping.unresolved(reason, [first, last])
+                .ok_or("unread joint path has no budget stop")?;
             let total = economic_value.as_mut()
                 .ok_or("economic work tail has no value accumulator")?;
-            *total = total.add(&tail.scale(bound)?)?;
+            economics.price_tail(total, max_legal_capital_atoms, &state, path, bound)?;
             *unresolved_probability = unresolved_probability.add(bound)?.probability()?;
         }
         let terminal_mass = terminal.entry(state).or_default();
@@ -1417,16 +1482,11 @@ fn propagate_until(
                 &state,
                 mark.exact_atoms()?,
             )?;
-            let reason = stopping.at(&state, true, false, false);
-            let (reason, tail) = match reason {
-                Some(reason) => (reason, None),
-                None => (StopReason::BudgetTail, Some((model.unresolved_tail)(&state, [state.time; 2])?)),
-            };
-            if let Some(tail) = tail {
-                tail.validate()?;
+            let reason = stopping.at(&state, true, false, false).unwrap_or(StopReason::BudgetTail);
+            if let Some(path) = stopping.unresolved(reason, [state.time; 2]) {
                 let value = economic_value.as_mut()
                     .ok_or("economic initial tail has no value accumulator")?;
-                *value = value.add(&tail.scale(bound)?)?;
+                model.price_tail(value, &mut max_legal_capital_atoms, &state, path, bound)?;
                 unresolved_probability = unresolved_probability.add(bound)?.probability()?;
             }
             let terminal_mass = terminal.entry(state).or_default();
@@ -1490,6 +1550,8 @@ fn propagate_until(
                             &mut economic_masses,
                             &mut economic_value,
                             &mut unresolved_probability,
+                            &mut max_legal_capital_atoms,
+                            stopping,
                             work,
                         )?;
                         break;
@@ -1509,6 +1571,8 @@ fn propagate_until(
                             &mut economic_masses,
                             &mut economic_value,
                             &mut unresolved_probability,
+                            &mut max_legal_capital_atoms,
+                            stopping,
                             work,
                         )?;
                         break;
@@ -1533,6 +1597,8 @@ fn propagate_until(
                     &mut economic_masses,
                     &mut economic_value,
                     &mut unresolved_probability,
+                    &mut max_legal_capital_atoms,
+                    stopping,
                     work,
                 )?;
                 break;
@@ -1550,6 +1616,8 @@ fn propagate_until(
                     &mut economic_masses,
                     &mut economic_value,
                     &mut unresolved_probability,
+                    &mut max_legal_capital_atoms,
+                    stopping,
                     work,
                 )?;
                 break;
@@ -1575,6 +1643,8 @@ fn propagate_until(
                     &mut economic_masses,
                     &mut economic_value,
                     &mut unresolved_probability,
+                    &mut max_legal_capital_atoms,
+                    stopping,
                     work,
                 )?;
                 break;
@@ -1623,32 +1693,23 @@ fn propagate_until(
                     weight.max(Interval::point(0.0)).min(Interval::point(1.0))
                 }))
                 .transpose()?;
-            if successor_knowledge == SuccessorKnowledge::Unidentified {
+            if let SuccessorKnowledge::Unidentified(public) = successor_knowledge {
                 if economics.is_none() || !row.changes.is_empty() || row.market != state.market {
                     return Err("unidentified joint event must retain its source market and omit point changes".into());
                 }
                 let model = economics.ok_or("unidentified joint event requires economic accounting")?;
                 let bound = weight_bound.ok_or("unidentified joint event has no probability enclosure")?;
-                let path = (model.unresolved_tail)(&state, [first, last])?;
-                path.validate()?;
+                let reason = StopReason::UnidentifiedSupport { incoming_ns: time_support, public };
+                let path = stopping.unresolved(reason, [first, last])
+                    .ok_or("unidentified joint path has no support")?;
                 let value = economic_value.as_mut()
                     .ok_or("unidentified joint event has no value accumulator")?;
-                *value = value.add(&path.scale(bound)?)?;
+                model.price_tail(value, &mut max_legal_capital_atoms, &state, path, bound)?;
                 unresolved_probability = unresolved_probability.add(bound)?.probability()?;
-                let next = State { time: last, ..state };
-                let next_layer = if time_support == [first, last] {
-                    layer.checked_add(1).ok_or("joint time-cell layer overflow")?
-                } else {
-                    0
-                };
-                let entry = frontier.entry((
-                    last,
-                    first,
-                    next_layer,
-                    next,
-                    Some(StopReason::UnidentifiedSupport),
-                ));
-                add_mass(entry.or_default(), weight, Some(bound))?;
+                // The public cell is a marginal observation. A private
+                // review may precede it, so retain the last read state.
+                let entry = frontier.entry((last, first, 0, state, Some(reason)));
+                add_mass(entry.or_default(), 0.0, Some(bound))?;
                 continue;
             }
             let mut funding = 0.0;

@@ -128,6 +128,7 @@ impl DecisionClock {
 }
 
 pub(crate) struct LearningReceipt<'a> {
+    pub before_state: &'a mm_core::engine::State,
     pub applied_state: &'a mm_core::engine::State,
     pub frame: &'a Frame,
     pub training_exclusion: Option<String>,
@@ -191,6 +192,7 @@ impl<'a> LearningReceipt<'a> {
             return Ok(None);
         }
         Ok(Some(Self {
+            before_state: before,
             applied_state: after,
             frame,
             training_exclusion: training_exclusion(
