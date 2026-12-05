@@ -3677,9 +3677,12 @@ fn calendar_collocation(
     }
     let end = *edges.last().ok_or("calendar collocation lost its panels")?;
     let whole = end >= time.horizon;
-    // Past the panels' end nothing is read: that mass, atoms included.
-    let beyond = if whole || in_flight {
+    // Past the panels' end no continuous rows or time atoms are read.
+    // In-flight tables have no uncut limit and need only reach the grid.
+    let beyond = if whole || (in_flight && end >= last) {
         0.0
+    } else if let Some(law) = time.source {
+        law.omitted_calendar_mass(rows, end, work)?
     } else {
         (time.survival)(end).max(0.0)
     };
@@ -3707,14 +3710,14 @@ fn calendar_collocation(
         lagrange_weights(&kronrod_points),
         lagrange_weights(&gauss_points),
     );
-    // The quadrature points: each panel's 15, then the atoms (kept only
-    // when the panels reach the horizon). Per point its time, its classes
+    // The quadrature points: each panel's 15, then the atoms through end.
+    // Per point its time, its classes
     // times the Kronrod weight, and the Gauss weight over the Kronrod one.
-    let atoms: Vec<&CalendarPiece> = if whole {
-        time.atoms.iter().filter(|atom| atom.mass > 0.0).collect()
-    } else {
-        Vec::new()
-    };
+    let atoms: Vec<&CalendarPiece> = time
+        .atoms
+        .iter()
+        .filter(|atom| atom.mass > 0.0 && atom.seconds <= end)
+        .collect();
     let points = 15 * panels + atoms.len();
     work.charge(points.saturating_mul(width + rows.len()))?;
     reserve_solver_items::<f64>(work, points.saturating_mul(width + 2))?;
@@ -3957,7 +3960,11 @@ fn calendar_collocation(
                 }
                 work.charge(evaluations.saturating_mul(dimension) / 8)?;
                 reserve_solver_items::<f64>(work, dimension)?;
-                left_out += omitted.iter().sum::<f64>();
+                left_out = Interval::sum(
+                    std::iter::once(Interval::point(left_out))
+                        .chain(omitted.into_iter().map(Interval::point)),
+                )?
+                .upper;
                 for slot in 0..22 {
                     let (rule_index, point) = if slot < 15 {
                         (0, 15 * panel + slot)
@@ -4774,7 +4781,10 @@ fn calendar_collocation(
         // mass past the panels, the integrals' own bounds, the mixtures'
         // tails. A probability is at most 1, D at most the time, a price
         // change at most the whole law's |C|⁺ + |C^R|⁺.
-        let share = beyond + integrals_left_out + mixture_tail;
+        let share = Interval::sum(
+            [beyond, integrals_left_out, mixture_tail].map(Interval::point),
+        )?
+        .upper;
         // In flight |C|⁺ does not fall in the time: its value at the last
         // node is the table's size.
         mark_scale = mark_scale.max(if in_flight {
@@ -4831,7 +4841,7 @@ fn calendar_collocation(
         // way: what the estimate would be were the interpolation's
         // remainder, the quadrature rules' difference and the integrals'
         // own left-out bounds all zero. Not a bound of the error.
-        let proved_share = beyond + mixture_tail;
+        let proved_share = Interval::point(beyond).add(Interval::point(mixture_tail))?.upper;
         let mut proved = [[0.0_f64; CAL_KINDS]; 2];
         for (which, (parts, time)) in [
             (&proved_defect, last),
@@ -6639,6 +6649,34 @@ impl QueueTimeLaw {
         -self.carried_base
     }
 
+    /// Mass of the rows omitted when calendar quadrature ends early.
+    /// Intersect each continuous row with its own active support.
+    fn omitted_calendar_mass(
+        &self,
+        events: &[QueueEventRow],
+        end: f64,
+        work: &mut dyn SolverWork,
+    ) -> Result<f64> {
+        let mut upper = Interval::point(0.0);
+        for (row, event) in self.rows.iter().zip(events) {
+            work.charge(1)?;
+            if row.atom > 0.0 {
+                if event.support_upper_seconds > end {
+                    upper = upper.add(Interval::point(row.atom))?;
+                }
+                continue;
+            }
+            let lo = end.max(row.lower_seconds);
+            let hi = event.support_upper_seconds.min(self.horizon);
+            if lo < hi {
+                work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
+                let (mass, _) = self.density_panel_mass_and_time_saved(row, lo, hi, hi)?;
+                upper = upper.add(Interval::point(mass.upper))?;
+            }
+        }
+        Ok(upper.upper)
+    }
+
     /// Interval quadrature over the actual density support. Endpoints of
     /// each row bucket clip the integration panels. The mass of an atom
     /// is booked once on (left,right], including zero on the first panel.
@@ -6830,7 +6868,7 @@ impl QueueTimeLaw {
                 .any(|decay| !(*decay > 0.0))
             || !(self.rate.is_finite() && self.rate >= 0.0)
             || !(self.normalization.is_finite() && self.normalization > 0.0)
-            || !(self.horizon > 0.0)
+            || !(self.horizon.is_finite() && self.horizon > 0.0)
             || !self.carried_base.is_finite()
             || !super::model::is_sha256(&self.price_response_version_sha256)
             || self.rows.iter().zip(events).any(|(row, event)| {
@@ -6838,7 +6876,8 @@ impl QueueTimeLaw {
                     || !finite(&row.coefficients)
                     || !(row.baseline.is_finite() && row.baseline >= 0.0)
                     || !(row.lower_seconds >= 0.0
-                        && row.lower_seconds <= event.support_upper_seconds)
+                        && row.lower_seconds <= event.support_upper_seconds
+                        && event.support_upper_seconds <= self.horizon)
                     || !row.change_ticks.is_finite()
                     || !row.carried_ticks.is_finite()
                     || !(row.atom.is_finite() && row.atom >= 0.0)
