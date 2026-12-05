@@ -4870,6 +4870,7 @@ fn calendar_collocation(
                     segments.saturating_mul(CAL_KINDS).saturating_mul(finer + 1)
                         .saturating_mul(finer + 1)
                         .saturating_add(nodes.saturating_mul(nodes).saturating_mul(24))
+                        .saturating_add(nodes.saturating_mul(atoms.len()).saturating_mul(2))
                         .saturating_add(nodes.saturating_mul(order + 1).saturating_mul(CAL_KINDS)),
                 ).is_ok()
         });
@@ -4884,6 +4885,29 @@ fn calendar_collocation(
                 for (kind, read, absolute) in through {
                     residual[kind] = residual[kind]
                         .sub(Interval::point(changes[absolute - 1][h]).scale(held[read])?)?;
+                }
+            }
+            Ok(())
+        };
+        // At a crossing the direct atom payoff changes discontinuously.
+        // The holding contribution joins the survival tail at the atom
+        // time; the continuation starts at zero. Their variation with the
+        // remaining time is a separate part of the mapped-node error.
+        let subtract_atom_jumps = |residual: &mut [Interval], computed: f64,
+                                   ideal: Interval| -> Result<()> {
+            for (index, atom) in atoms.iter().enumerate() {
+                let stored = f64::from(u8::from(atom.seconds <= computed));
+                let lower = f64::from(u8::from(atom.seconds <= ideal.lower));
+                let upper = f64::from(u8::from(atom.seconds <= ideal.upper));
+                if lower == stored && upper == stored {
+                    continue;
+                }
+                let shift = Interval::new(lower - stored, upper - stored)?;
+                let payoff = &direct[15 * panels + index];
+                for kind in 0..CAL_KINDS {
+                    if kind != CAL_REST {
+                        residual[kind] = residual[kind].sub(shift.scale(payoff[kind])?)?;
+                    }
                 }
             }
             Ok(())
@@ -4925,6 +4949,9 @@ fn calendar_collocation(
                         residual[kind] = value.sub(rhs)?;
                     }
                     subtract_affine_reads(residual, &node_rows[0], [&node_rows[1], &node_rows[2]])?;
+                    if let Some(times) = &enclosed_node_times {
+                        subtract_atom_jumps(residual, target.seconds, times[2 * c])?;
+                    }
                 }
                 out.copy_from_slice(&known[..CAL_KINDS]);
                 for h in 0..nodes {
@@ -4997,6 +5024,9 @@ fn calendar_collocation(
                     &change_matrix[g * nodes..(g + 1) * nodes],
                     &change_matrix[(nodes + g) * nodes..(nodes + g + 1) * nodes],
                 ])?;
+                if let Some(times) = &enclosed_node_times {
+                    subtract_atom_jumps(&mut residual, targets[g].seconds, times[2 * g + 1])?;
+                }
                 solve_defects[(g + 1) * CAL_KINDS..(g + 2) * CAL_KINDS]
                     .copy_from_slice(&residual);
             }
