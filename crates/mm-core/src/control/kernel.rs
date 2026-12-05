@@ -3160,8 +3160,8 @@ pub(super) struct CalendarTables {
     /// Per node, `keep_tail_bound` of the side at it (`enclosed`); empty
     /// until the law's calendar sets it.
     keep_tails: Vec<f64>,
-    /// Upper CDF of the first event on each node, including its atoms.
-    first_event: Vec<f64>,
+    /// First-event bounds at the calendar nodes, including time atoms.
+    first_event: Vec<FirstEventBound>,
     /// Per position, F of the whole law, E[time of the fill; filled], and
     /// the most it errs by.
     fill_seconds: Vec<[f64; 2]>,
@@ -3175,6 +3175,12 @@ pub(super) struct CalendarTables {
     rows: usize,
 }
 
+#[derive(Debug)]
+struct FirstEventBound {
+    cdf_upper: f64,
+    truncated_seconds_lower: f64,
+}
+
 impl CalendarTables {
     /// The bytes the tables hold for their readers.
     pub(super) fn bytes(&self) -> usize {
@@ -3185,9 +3191,9 @@ impl CalendarTables {
             + self.mean_time.len()
             + 2 * (self.fill_seconds.len() + self.recede_seconds.len())
             + self.keep_tails.len()
-            + self.first_event.len()
             + self.seconds.len())
             * std::mem::size_of::<f64>()
+            + self.first_event.len() * std::mem::size_of::<FirstEventBound>()
     }
 
     fn require(&self, x: i64) -> Result<usize> {
@@ -3381,12 +3387,19 @@ impl CalendarTables {
         } else {
             self.error(x)?
         };
-        if let Some(&cdf) = self.first_event.get(node - 1) {
+        if let Some(first) = self.first_event.get(node - 1) {
             // Each stopping event requires at least one physical event.
             // This enclosure also applies throughout the preceding cell.
             for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
-                let residual = Interval::new(0.0, cdf)?.sub(Interval::point(value[kind]))?;
+                let residual = Interval::new(0.0, first.cdf_upper)?
+                    .sub(Interval::point(value[kind]))?;
                 error[kind] = error[kind].min(residual.lower.abs().max(residual.upper.abs()));
+            }
+            if !proved {
+                // A working lot cannot terminate before the first event.
+                let rest = Interval::new(first.truncated_seconds_lower, self.seconds[node - 1])?;
+                let residual = rest.sub(Interval::point(value[CAL_REST]))?;
+                error[CAL_REST] = error[CAL_REST].min(residual.lower.abs().max(residual.upper.abs()));
             }
         }
         let Some(&tail) = self.keep_tails.get(node - 1) else {
@@ -6582,25 +6595,27 @@ impl QueueTimeLaw {
         events: &[QueueEventRow],
         nodes: &[f64],
         work: &mut dyn SolverWork,
-    ) -> Vec<f64> {
-        if reserve_solver_items::<f64>(work, nodes.len()).is_err() {
+    ) -> Vec<FirstEventBound> {
+        if reserve_solver_items::<FirstEventBound>(work, nodes.len()).is_err() {
             return Vec::new();
         }
         let zero = Interval::point(0.0);
+        let one = Interval::point(1.0);
         let mut cdf = zero;
+        let mut holding = zero;
         let mut bounds = Vec::with_capacity(nodes.len());
         let mut left = 0.0;
         for &right in nodes {
             if !(left <= right && right.is_finite()) {
                 break;
             }
-            let mut integrate = || -> Result<Interval> {
+            let mut integrate = || -> Result<(Interval, Interval)> {
                 let mut mass = zero;
                 for (row, event) in self.rows.iter().zip(events) {
                     work.charge(1)?;
                     let end = event.support_upper_seconds;
                     if row.atom > 0.0 {
-                        if (left < end || (left == 0.0 && end == 0.0)) && end <= right {
+                        if (left < end || (bounds.is_empty() && end == 0.0)) && end <= right {
                             mass = mass.add(Interval::point(row.atom))?;
                         }
                         continue;
@@ -6613,11 +6628,20 @@ impl QueueTimeLaw {
                     work.charge(self.decays.len().saturating_add(1).saturating_mul(96))?;
                     mass = mass.add(self.density_panel_mass(row, lo, hi)?)?;
                 }
-                cdf.add(mass)
+                let cdf = cdf.add(mass)?;
+                let survival = one.sub(Interval::point(cdf.upper.min(1.0)))?.max(zero);
+                // The right-end survival lower bound applies throughout the
+                // panel, even when an atom lands on that right endpoint.
+                let width = Interval::point(right).sub(Interval::point(left))?.max(zero);
+                let holding = holding.add(width.mul(survival)?)?;
+                Ok((cdf, holding))
             };
             let Ok(next) = integrate() else { break };
-            cdf = next;
-            bounds.push(cdf.upper.min(1.0));
+            (cdf, holding) = next;
+            bounds.push(FirstEventBound {
+                cdf_upper: cdf.upper.min(1.0),
+                truncated_seconds_lower: holding.lower.max(0.0),
+            });
             left = right;
         }
         bounds
