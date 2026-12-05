@@ -155,7 +155,7 @@ pub(crate) struct InventoryReview {
     queue_law: Option<std::sync::Arc<QueueServiceLaw>>,
     /// Rejection support of a new Post at the frozen execution and market cut.
     post_rejection: Option<super::fill::PostRejectionSupport>,
-    entry_cohorts: Vec<super::model::EntryCohort>,
+    entry_cohorts: std::sync::Arc<[super::model::EntryCohort]>,
 }
 
 /// Conditional on acceptance. The remaining probability can be assigned to
@@ -268,8 +268,7 @@ impl InventoryReview {
             return Err("inventory review deadline differs from its kernel horizon".into());
         }
         work.reserve(0)?;
-        let mut kernel = InventoryReviewKernel::new(input, work)?;
-        let rows = kernel.review_rows(input, work)?;
+        let (kernel, rows) = InventoryReviewKernel::new(input, work)?;
         Ok(Self {
             rows,
             kernel,
@@ -10625,13 +10624,7 @@ impl PointRowReward {
 /// The hazards of one market state, with the first-arrival integrals of
 /// each time segment memoized across the live order configurations at a cut.
 pub(super) struct InventoryReviewKernel {
-    beta: Vec<f64>,
-    features: Vec<f64>,
-    baseline_parameters: Vec<(f64, Vec<f64>)>,
-    memory_h: Vec<Vec<f64>>,
-    excitation: Vec<Vec<Vec<f64>>>,
     channels: usize,
-    quantity_laws: Vec<AggregateQuantityLaw>,
     /// The hazards of the step; None where the evidence leaves a rate
     /// Unknown, and then the review has no rows.
     point: Option<PointHazards>,
@@ -10640,11 +10633,9 @@ pub(super) struct InventoryReviewKernel {
     /// (`PointIntegrals::omitted`): a bound on the error of a row's mass.
     omitted: f64,
     /// Conditional price response at this cut's memory (K1), and the
-    /// published response it was read from (None: none was supplied).
+    /// identity of the published response it was read from.
     point_prices: Option<PointPrices>,
-    price_response: Option<crate::joint::response::PriceResponse>,
     price_response_version_sha256: Option<String>,
-    representative_potential_ticks: Option<f64>,
 }
 
 /// The published response read at one cut: cᵀΦ(L) once, Ψ(L; h_t), and
@@ -10859,28 +10850,17 @@ impl PointPrices {
 }
 
 impl InventoryReviewKernel {
-    pub(super) fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<Self> {
+    fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<(Self, Vec<StepRow>)> {
         input.validate()?;
         let p = &input.law.parameters;
         let n = p.channels.len();
         let beta_count = p.beta.len();
         let coefficient_count = n.saturating_mul(beta_count);
-        let memory_values = input.memory_h.iter().map(|row| row.len()).sum::<usize>();
-        let excitation_rows = p
-            .excitation
-            .iter()
-            .map(|channel| channel.len())
-            .sum::<usize>();
         let excitation_values = p
             .excitation
             .iter()
             .flat_map(|channel| channel.iter())
             .map(|row| row.len())
-            .sum::<usize>();
-        let weight_values = p
-            .channels
-            .iter()
-            .map(|channel| channel.weights.len())
             .sum::<usize>();
         let mark_bins = p
             .channels
@@ -10897,15 +10877,6 @@ impl InventoryReviewKernel {
             &[
                 (coefficient_count, std::mem::size_of::<f64>()),
                 (beta_count, std::mem::size_of::<f64>()),
-                (input.features.len(), std::mem::size_of::<f64>()),
-                (input.memory_h.len(), std::mem::size_of::<Vec<f64>>()),
-                (memory_values, std::mem::size_of::<f64>()),
-                (n, std::mem::size_of::<(f64, Vec<f64>)>()),
-                (weight_values, std::mem::size_of::<f64>()),
-                (p.excitation.len(), std::mem::size_of::<Vec<Vec<f64>>>()),
-                (excitation_rows, std::mem::size_of::<Vec<f64>>()),
-                (excitation_values, std::mem::size_of::<f64>()),
-                (n, std::mem::size_of::<AggregateQuantityLaw>()),
                 (
                     mark_bins,
                     std::mem::size_of::<crate::joint::hawkes::MarkBin>(),
@@ -10941,59 +10912,21 @@ impl InventoryReviewKernel {
                 }
             }
         }
-        let quantity_laws = p
-            .channels
-            .iter()
-            .map(|channel| AggregateQuantityLaw::new(&channel.marks))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            beta: p.beta.clone(),
-            features: input.features.to_vec(),
-            baseline_parameters: p
-                .channels
-                .iter()
-                .map(|channel| (channel.cap, channel.weights.clone()))
-                .collect(),
+        for channel in &p.channels {
+            validate_aggregate_quantity(&channel.marks)?;
+        }
+        let mut kernel = Self {
             channels: n,
-            memory_h: input.memory_h.to_vec(),
-            excitation: p.excitation.clone(),
             point_prices: PointPrices::new(input),
-            price_response: input.price_response.cloned(),
             price_response_version_sha256: input.price_response_version_sha256.map(str::to_owned),
-            representative_potential_ticks: input.representative_potential_ticks,
-            quantity_laws,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
             omitted: 0.0,
-        })
+        };
+        let rows = kernel.review_rows(input, work)?;
+        Ok((kernel, rows))
     }
-    /// Whether `input` shares this kernel's market state and laws.
-    fn matches(&self, input: &KernelInput<'_>) -> bool {
-        let p = &input.law.parameters;
-        p.channels.len() == self.channels
-            && p.beta == self.beta
-            && self
-                .point
-                .as_ref()
-                .map(|point| (point.shift, point.up_fraction))
-                == PointHazards::shift_law(input.execution)
-            && input.features == self.features.as_slice()
-            && p.channels
-                .iter()
-                .zip(&self.baseline_parameters)
-                .all(|(channel, (cap, weights))| {
-                    channel.cap == *cap && channel.weights.as_slice() == weights.as_slice()
-                })
-            && input.memory_h == self.memory_h
-            && p.excitation == self.excitation
-            && p.channels
-                .iter()
-                .map(|channel| &channel.marks)
-                .eq(self.quantity_laws.iter().map(|law| &law.marks))
-            && input.representative_potential_ticks == self.representative_potential_ticks
-            && input.price_response_version_sha256 == self.price_response_version_sha256.as_deref()
-            && input.price_response == self.price_response.as_ref()
-    }
+
     /// First-arrival integrals of one segment, memoized across the rows and
     /// command nodes of the cut; None when the evidence leaves the hazards
     /// Unknown.
@@ -11028,10 +10961,7 @@ impl InventoryReviewKernel {
         input: &KernelInput<'_>,
         work: &mut dyn SolverWork,
     ) -> Result<Vec<StepRow>> {
-        input.validate()?;
-        if !self.matches(input) {
-            return Err("kernel input does not share the review's market state".into());
-        }
+        // Called only during construction, with its validated input.
         let horizon = input.horizon_seconds;
         work.charge(ARRIVAL_BOUNDARIES_NS.len().saturating_add(2))?;
         reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().saturating_add(2))?;
@@ -11571,36 +11501,27 @@ fn gauss_kronrod(
     Ok((total, omitted))
 }
 
-/// A public aggregate channel describes one notification with a positive
-/// quantity. Normalize the fitted bin weights inside the quantity law.
-struct AggregateQuantityLaw {
-    marks: crate::joint::hawkes::MarkLaw,
-}
-
-impl AggregateQuantityLaw {
-    fn new(marks: &crate::joint::hawkes::MarkLaw) -> Result<Self> {
-        if marks
+/// A public aggregate channel describes one notification at one price.
+fn validate_aggregate_quantity(marks: &crate::joint::hawkes::MarkLaw) -> Result<()> {
+    if marks
+        .bins
+        .iter()
+        .any(|bin| bin.offset != 0 && bin.probability > 0.0)
+        || (marks.tail_offset != 0 && marks.tail_probability > 0.0)
+    {
+        return Err("Unknown: aggregate quantity law has unsupported price offsets".into());
+    }
+    let total_weight = Interval::sum(
+        marks
             .bins
             .iter()
-            .any(|bin| bin.offset != 0 && bin.probability > 0.0)
-            || (marks.tail_offset != 0 && marks.tail_probability > 0.0)
-        {
-            return Err("Unknown: aggregate quantity law has unsupported price offsets".into());
-        }
-        let total_weight = Interval::sum(
-            marks
-                .bins
-                .iter()
-                .map(|bin| Interval::point(bin.probability))
-                .chain(std::iter::once(Interval::point(marks.tail_probability))),
-        )?;
-        if total_weight.lower <= 0.0 {
-            return Err("Unknown: aggregate quantity law lacks positive total weight".into());
-        }
-        Ok(Self {
-            marks: marks.clone(),
-        })
+            .map(|bin| Interval::point(bin.probability))
+            .chain(std::iter::once(Interval::point(marks.tail_probability))),
+    )?;
+    if total_weight.lower <= 0.0 {
+        return Err("Unknown: aggregate quantity law lacks positive total weight".into());
     }
+    Ok(())
 }
 
 #[cfg(test)]

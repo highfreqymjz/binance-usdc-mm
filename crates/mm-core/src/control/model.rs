@@ -581,14 +581,18 @@ pub struct QueueRemovalLaw {
     pub evidence: QueueRemovalEvidence,
 }
 
+fn entry_cohorts_empty(cohorts: &[EntryCohort]) -> bool {
+    cohorts.is_empty()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueRemovalEvidence {
     /// Exact-context prospective cohort, accumulated on actual accepted
     /// generations. Its mixture is the L2 structural prediction; censored
     /// generations and hidden intra-frame turnover keep separate support.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub entry_cohorts: Vec<EntryCohort>,
+    #[serde(default, skip_serializing_if = "entry_cohorts_empty")]
+    pub entry_cohorts: std::sync::Arc<[EntryCohort]>,
     /// Identifiable removed lots at the best bid and ask, and the displayed
     /// lot-seconds they were counted on.
     pub removed_lots: [f64; 2],
@@ -707,7 +711,7 @@ impl QueueRemovalLaw {
     pub fn validate(&self) -> Result<()> {
         let evidence = &self.evidence;
         let mut previous = None;
-        for cohort in &evidence.entry_cohorts {
+        for cohort in evidence.entry_cohorts.iter() {
             let key = (cohort.side, cohort.depth, cohort.offset_from_touch, cohort.amend);
             if previous.is_some_and(|last| last >= key) || !matches!(cohort.side, -1 | 1)
                 || cohort.depth < 0 || cohort.accepted == 0 || cohort.observed > cohort.accepted

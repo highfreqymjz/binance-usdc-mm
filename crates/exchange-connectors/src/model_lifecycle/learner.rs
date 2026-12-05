@@ -1238,7 +1238,7 @@ impl ExecutionStatistics {
                 per_lot_second: [0, 1].map(|side| (removal.removed_lots[side] / removal.lot_seconds[side]).max(0.0)),
                 ahead_odds: self.queue_removal.odds(),
                 evidence: mm_core::control::model::QueueRemovalEvidence {
-                    entry_cohorts: self.entry.cohorts.clone(),
+                    entry_cohorts: self.entry.cohorts.clone().into(),
                     removed_lots: removal.removed_lots,
                     lot_seconds: removal.lot_seconds,
                     reached_generations: self.queue_removal.reached_generations,
