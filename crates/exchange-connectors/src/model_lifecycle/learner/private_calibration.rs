@@ -1306,6 +1306,85 @@ enum StepEnd {
     Horizon,
 }
 
+/// A cut-local clock proof used to order delayed private executions against
+/// the frozen decision and step boundary. Its uncertainty is deliberately
+/// retained instead of converting exchange milliseconds to a point time.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutionClock {
+    anchor_ns: i128,
+    uncertainty_ms: u64,
+    valid_until_ns: u64,
+}
+
+impl ExecutionClock {
+    fn at_cut(state: &State, through_ns: u64) -> Option<Self> {
+        let endpoint = "/fapi/v1/time";
+        let proof = state.authority_sources.get(endpoint)?;
+        if state.authority_faults.contains_key(endpoint)
+            || proof.endpoint != endpoint
+            || proof.receive_ns > state.clock_ns
+            || proof.valid_until_ns.is_none_or(|until| through_ns >= until)
+        {
+            return None;
+        }
+        let uncertainty_ms = proof.accounting_time_policy?.uncertainty_ms;
+        let (lower, upper) = proof.clock_offset_ms?;
+        if uncertainty_ms == 0
+            || i128::from(lower) < -i128::from(uncertainty_ms)
+            || i128::from(upper) > i128::from(uncertainty_ms)
+            || lower > upper
+        {
+            return None;
+        }
+        Some(Self {
+            anchor_ns: i128::from(proof.receive_ns) - i128::from(proof.wall_time_ns?),
+            uncertainty_ms,
+            valid_until_ns: proof.valid_until_ns?,
+        })
+    }
+
+    fn transaction_range_ns(self, transaction_ms: u64) -> Option<[u64; 2]> {
+        const NS_PER_MS: i128 = 1_000_000;
+        let stamp = i128::from(transaction_ms).checked_mul(NS_PER_MS)?;
+        let lower = self.anchor_ns.checked_add(stamp)?
+            .checked_sub((i128::from(self.uncertainty_ms) + 2).checked_mul(NS_PER_MS)?)?;
+        let upper = self.anchor_ns.checked_add(stamp)?
+            .checked_add((i128::from(self.uncertainty_ms) + 3).checked_mul(NS_PER_MS)?)?;
+        Some([u64::try_from(lower).ok()?, u64::try_from(upper).ok()?])
+    }
+
+    /// Exchange history interval [first_ms, end_ms) whose clock support can
+    /// intersect the local exposure. Reconciliation must cover this entire
+    /// conservative interval before a non-print label can mature.
+    fn history_window_ms(self, start_ns: u64, end_ns: u64) -> Option<[u64; 2]> {
+        const NS_PER_MS: i128 = 1_000_000;
+        if start_ns > end_ns || end_ns >= self.valid_until_ns {
+            return None;
+        }
+        let lower = i128::from(start_ns).checked_sub(self.anchor_ns)?
+            .checked_sub((i128::from(self.uncertainty_ms) + 3).checked_mul(NS_PER_MS)?)?;
+        let upper = i128::from(end_ns).checked_sub(self.anchor_ns)?
+            .checked_add((i128::from(self.uncertainty_ms) + 2).checked_mul(NS_PER_MS)?)?;
+        let first = lower.div_euclid(NS_PER_MS)
+            .checked_add(i128::from(lower.rem_euclid(NS_PER_MS) != 0))?;
+        let last = upper.div_euclid(NS_PER_MS);
+        if last < first {
+            return None;
+        }
+        let first = u64::try_from(first.max(0)).ok()?;
+        let end = u64::try_from(last.checked_add(1)?).ok()?;
+        Some([first, end])
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillTimeMatch {
+    Outside,
+    Inside,
+    Uncertain,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrintRange {
@@ -1317,9 +1396,10 @@ struct PrintRange {
 
 impl StepEnd {
     fn contains_trade(&self, fill: UnplacedFill) -> bool {
+        let Some(native_trade_id) = fill.native_trade_id else { return false };
         match self {
             Self::Print(ranges) => ranges.iter().any(|range| {
-                (range.first..=range.last).contains(&fill.native_trade_id)
+                (range.first..=range.last).contains(&native_trade_id)
                     && range.price == fill.price
                     && -i64::from(range.aggressor) == fill.side
             }),
@@ -1378,6 +1458,11 @@ struct DecisionLabel {
     /// endpoint, while private fills can still be awaiting attribution.
     #[serde(deserialize_with = "Option::deserialize")]
     endpoint_reference_ticks: Option<f64>,
+    /// Clock proof captured with the decision. Missing proof means a late
+    /// non-print fill cannot be assigned by timestamp and the label is
+    /// censored once complete history proves the gap.
+    #[serde(default)]
+    execution_clock: Option<ExecutionClock>,
     corrected: Forecast,
     base: Forecast,
     reference_ticks: f64,
@@ -1398,7 +1483,7 @@ struct DecisionLabel {
 
 /// The opposite side of a two-sided step (final design §12: the two sides'
 /// fills share one probability mass).
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OtherSide {
     order_id: u64,
@@ -1410,6 +1495,8 @@ struct OtherSide {
     joint_probability: f64,
     joint_lots: f64,
     filled_lots: i64,
+    #[serde(default)]
+    fills: Vec<u64>,
 }
 
 /// The versions a decision was made under, kept once for the immature
@@ -1431,10 +1518,13 @@ struct LabelVersion {
 struct UnplacedFill {
     sequence: u64,
     order_id: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
+    #[serde(default, deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
-    native_trade_id: u64,
+    #[serde(default, deserialize_with = "Option::deserialize")]
+    native_trade_id: Option<u64>,
     trade_id: u64,
+    #[serde(default)]
+    execution_ms: Option<u64>,
     price: i64,
     side: i64,
     lots: i64,
@@ -1442,13 +1532,13 @@ struct UnplacedFill {
 
 impl DecisionLabel {
     fn covers_order(&self, order_id: u64) -> bool {
-        self.order_id == order_id || self.other.is_some_and(|other| other.order_id == order_id)
+        self.order_id == order_id || self.other.as_ref().is_some_and(|other| other.order_id == order_id)
     }
 
     fn covers_generation(&self, key: &mm_core::joint::control::OrderKey) -> bool {
         (self.order_id == key.id
             && (self.generation == Some(key.generation) || self.amend_generation == Some(key.generation)))
-            || self.other.is_some_and(|other| other.order_id == key.id && other.generation == Some(key.generation))
+            || self.other.as_ref().is_some_and(|other| other.order_id == key.id && other.generation == Some(key.generation))
     }
 
     fn command_sent_by(&self, state: &State, through_ns: u64) -> bool {
@@ -1462,17 +1552,51 @@ impl DecisionLabel {
         if fill.order_id == self.order_id
             && (self.generation == Some(generation) || self.amend_generation == Some(generation))
         {
-            self.filled_lots = self.filled_lots.saturating_add(fill.lots);
-            self.fills.push(fill.trade_id);
+            if !self.fills.contains(&fill.trade_id) {
+                self.filled_lots = self.filled_lots.saturating_add(fill.lots);
+                self.fills.push(fill.trade_id);
+            }
             return true;
         }
         if let Some(other) = self.other.as_mut().filter(|other| {
             other.order_id == fill.order_id && other.generation == Some(generation)
         }) {
-            other.filled_lots = other.filled_lots.saturating_add(fill.lots);
+            if !other.fills.contains(&fill.trade_id) {
+                other.filled_lots = other.filled_lots.saturating_add(fill.lots);
+                other.fills.push(fill.trade_id);
+            }
             return true;
         }
         false
+    }
+
+    fn fill_time_match(&self, fill: UnplacedFill) -> FillTimeMatch {
+        if let Some(closed) = self.closed.as_ref()
+            && matches!(closed.end, StepEnd::Print(_))
+        {
+            return if closed.end.contains_trade(fill) {
+                FillTimeMatch::Inside
+            } else if fill.native_trade_id.is_none() {
+                FillTimeMatch::Uncertain
+            } else {
+                FillTimeMatch::Outside
+            };
+        }
+        let (Some(closed), Some(clock), Some(execution_ms)) =
+            (self.closed.as_ref(), self.execution_clock, fill.execution_ms)
+        else {
+            return FillTimeMatch::Uncertain;
+        };
+        let Some([first_ns, last_ns]) = clock.transaction_range_ns(execution_ms) else {
+            return FillTimeMatch::Uncertain;
+        };
+        if last_ns < self.decided_ns || first_ns > closed.observed_ns {
+            FillTimeMatch::Outside
+        } else if first_ns >= self.decided_ns && last_ns <= closed.observed_ns {
+            FillTimeMatch::Inside
+        } else {
+            FillTimeMatch::Uncertain
+        }
     }
 }
 
@@ -1488,7 +1612,7 @@ enum CompetingWrite {
 fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: &Event, through_ns: u64) -> CompetingWrite {
     use mm_core::{engine::CommandStatus, learning::{command_effect_delay_ns, command_result_receive_ns}};
 
-    let order_ids = [Some(label.order_id), label.other.map(|other| other.order_id)];
+    let order_ids = [Some(label.order_id), label.other.as_ref().map(|other| other.order_id)];
     let mut pending = false;
     let mut unordered = false;
     for order_id in order_ids.into_iter().flatten() {
@@ -1675,8 +1799,22 @@ struct FeeScores {
     residual_notional_money: Option<mm_core::control::interval::Interval>,
     #[serde(default)]
     residual_observations: u64,
+    /// Schedule-specific sufficient statistics. The legacy aggregate above
+    /// is retained for checkpoint compatibility and diagnostics, but is not
+    /// released as a correction because its history may span schedules.
+    #[serde(default)]
+    schedule_scores: Vec<FeeScheduleScore>,
     /// Ledger trade id and original schedule while the commission is pending.
     awaiting: BTreeMap<u64, mm_core::control::reward::MakerFee>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeeScheduleScore {
+    schedule: mm_core::control::reward::MakerFeeScheduleIdentity,
+    fee_money: Option<mm_core::control::interval::Interval>,
+    notional_money: Option<mm_core::control::interval::Interval>,
+    observations: u64,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -1722,9 +1860,42 @@ impl DecisionLabels {
         self.labels.remove(index)
     }
 
+    fn fill_history_covers(
+        label: &DecisionLabel,
+        entry: &super::queue_entry::EntryFeedback,
+        state: &State,
+    ) -> bool {
+        let (Some(closed), Some(clock)) = (label.closed.as_ref(), label.execution_clock) else {
+            return false;
+        };
+        let Some([first_ms, end_ms]) = clock.history_window_ms(label.decided_ns, closed.observed_ns) else {
+            return false;
+        };
+        end_ms > first_ms && entry.fills_cover(state, first_ms, end_ms - 1)
+    }
+
+    fn generation_settled(state: &State, order_id: u64, generation: Option<u64>) -> mm_core::Result<bool> {
+        let Some(generation) = generation else { return Ok(false) };
+        let key = mm_core::joint::control::OrderKey { id: order_id, generation };
+        Ok(state.settled_native_terminal(&key)?.is_some())
+    }
+
+    fn label_generations_settled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
+        if !Self::generation_settled(state, label.order_id, label.generation)?
+            || (label.amend_generation.is_some()
+                && !Self::generation_settled(state, label.order_id, label.amend_generation)?)
+        {
+            return Ok(false);
+        }
+        if let Some(other) = &label.other {
+            return Self::generation_settled(state, other.order_id, other.generation);
+        }
+        Ok(true)
+    }
+
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
-    fn mature(&mut self, label: DecisionLabel, endpoint_reference_ticks: Option<f64>, state: &State) {
+    fn mature(&mut self, label: DecisionLabel, endpoint_reference_ticks: Option<f64>, state: &State) -> mm_core::Result<()> {
         let filled = label.filled_lots.min(label.lots).max(0);
         let class = if filled == 0 { 0 } else if filled < label.lots { 1 } else { 2 };
         let change = endpoint_reference_ticks.map(|reference| reference - label.reference_ticks);
@@ -1746,7 +1917,7 @@ impl DecisionLabels {
                 self.counts.front_service_excess_lots += (filled - expected).max(0);
             }
         }
-        if let Some(other) = label.other {
+        if let Some(other) = &label.other {
             let joint = (filled as f64) * other.filled_lots.max(0) as f64;
             self.counts.two_sided_labels = self.counts.two_sided_labels.saturating_add(1);
             self.counts.two_sided_both_filled = self.counts.two_sided_both_filled
@@ -1763,15 +1934,18 @@ impl DecisionLabels {
                 None => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
             }
         }
-        for trade_id in &label.fills {
-            match state.ledger.recorded_trade(*trade_id).as_deref() {
-                Some(trade) if trade.fee.is_some() => self.fees.book(&state.config.contract, trade, label.maker_fee),
-                // Until the venue books it; a trade's fee is booked once.
+        for trade_id in label.fills.iter().chain(label.other.iter().flat_map(|other| &other.fills)) {
+            match state.ledger.lookup_trade(*trade_id)? {
+                Some(trade) if trade.fee.is_some() && trade.maker.is_some() => {
+                    self.fees.book(&state.config.contract, &trade, label.maker_fee);
+                }
+                Some(trade) if trade.maker == Some(false) => {}
                 _ => {
                     self.fees.awaiting.insert(*trade_id, label.maker_fee);
                 }
             }
         }
+        Ok(())
     }
 
     /// The realized prediction price at the common endpoint `at_ns`, ticks:
@@ -1787,56 +1961,93 @@ impl DecisionLabels {
     /// An interruption: a label whose fills are final is scored without its
     /// endpoint reference; every other immature label is interrupted. The
     /// open residual blocks close: the path past the gap is not theirs.
-    fn interrupt(&mut self, state: &State) {
+    fn interrupt(&mut self, state: &State) -> mm_core::Result<()> {
+        let mut retained = Vec::new();
         for label in std::mem::take(&mut self.labels) {
-            if label.generation.is_some() && label.other.is_none_or(|other| other.generation.is_some())
+            if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some())
                 && label.closed.as_ref().is_some_and(|closed| {
-                    closed.fills_final && !closed.effect_pending && label.command_sent_by(state, closed.observed_ns)
+                    !closed.effect_pending && label.command_sent_by(state, closed.observed_ns)
                 })
             {
-                self.mature(label, None, state);
+                retained.push(label);
             } else {
                 self.counts.interrupted = self.counts.interrupted.saturating_add(1);
             }
         }
+        self.labels = retained;
         self.last_print_id = None;
-        self.versions.clear();
-        self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(self.unplaced_fills.len() as u64);
-        self.unplaced_fills.clear();
-        for residual in &mut self.price {
-            residual.close();
-        }
+        let before = self.unplaced_fills.len();
+        self.unplaced_fills.retain(|fill| self.labels.iter().any(|label| label.covers_order(fill.order_id)));
+        self.counts.fills_outside_labels = self.counts.fills_outside_labels
+            .saturating_add((before - self.unplaced_fills.len()) as u64);
+        self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
+        Ok(())
     }
 
-    /// An own fill, attributed by identity to the label of its step.
-    fn fill(&mut self, sequence: u64, order_id: u64, generation: Option<u64>, trade: &mm_core::ledger::Trade, lot: i64) {
+    /// Consume placed identities once. Keep incomplete evidence until the
+    /// ledger can revise it or a complete history requires censoring.
+    fn place_pending_fills(&mut self, index: usize) -> bool {
+        let label = &mut self.labels[index];
+        if label.closed.is_none() {
+            return false;
+        }
+        let mut uncertain = false;
+        self.unplaced_fills.retain(|fill| {
+            if !label.covers_order(fill.order_id) {
+                return true;
+            }
+            if fill.sequence <= label.decision_sequence || label.prints_through.zip(fill.native_trade_id)
+                .is_some_and(|(through, native)| native <= through)
+            {
+                self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
+                return false;
+            }
+            if fill.generation.is_some_and(|generation| !label.covers_generation(
+                &mm_core::joint::control::OrderKey { id: fill.order_id, generation },
+            )) {
+                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+                return false;
+            }
+            match label.fill_time_match(*fill) {
+                FillTimeMatch::Outside => {
+                    self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+                    false
+                }
+                FillTimeMatch::Inside if label.attribute_fill(*fill) => false,
+                _ => {
+                    uncertain = true;
+                    true
+                }
+            }
+        });
+        uncertain
+    }
+
+    fn fill(&mut self, sequence: u64, previous: Option<&mm_core::ledger::Trade>,
+        trade: &mm_core::ledger::Trade, lot: i64,
+    ) {
+        let Some(order_id) = trade.managed_order_id else { return };
+        let generation = trade.managed_order_generation;
+        let pending = self.unplaced_fills.iter_mut().find(|held| held.trade_id == trade.id);
+        if let Some(held) = pending {
+            held.generation = generation;
+            held.native_trade_id = trade.native_trade_id;
+            held.execution_ms = trade.execution_ms;
+            return;
+        }
+        if previous.is_some() {
+            return;
+        }
         self.counts.fills_without_generation = self.counts.fills_without_generation
             .saturating_add(u64::from(generation.is_none()));
-        let Some(native_trade_id) = trade.native_trade_id else {
-            self.counts.fills_without_identity = self.counts.fills_without_identity.saturating_add(1);
-            let before = self.labels.len();
-            self.labels.retain(|label| !label.covers_order(order_id)
-                || label.closed.as_ref().is_some_and(|closed| closed.fills_final));
-            self.counts.unidentified_print = self.counts.unidentified_print
-                .saturating_add((before - self.labels.len()) as u64);
-            return;
-        };
-        let fill = UnplacedFill {
-            sequence, order_id, generation, native_trade_id, trade_id: trade.id,
-            price: trade.price, side: trade.side, lots: trade.quantity / lot,
-        };
-        if let Some(index) = self.labels.iter().position(|label| label.covers_order(order_id)
-            && label.closed.as_ref().is_some_and(|closed| !closed.fills_final && closed.end.contains_trade(fill))
-            && label.prints_through.is_none_or(|through| native_trade_id > through))
-        {
-            if generation.is_none() {
-                self.drop_label(index);
-                self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
-            } else if !self.labels[index].attribute_fill(fill) {
-                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
-            }
-        } else if self.last_print_id.is_none_or(|printed| native_trade_id > printed) {
-            self.unplaced_fills.push(fill);
+        self.counts.fills_without_identity = self.counts.fills_without_identity
+            .saturating_add(u64::from(trade.native_trade_id.is_none()));
+        if self.labels.iter().any(|label| label.covers_order(order_id)) {
+            self.unplaced_fills.push(UnplacedFill {
+                sequence, order_id, generation, native_trade_id: trade.native_trade_id,
+                trade_id: trade.id, execution_ms: trade.execution_ms, price: trade.price,
+                side: trade.side, lots: trade.quantity / lot,
+            });
         } else {
             self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
         }
@@ -1898,10 +2109,7 @@ impl DecisionLabels {
         let other_id = frozen.other_side.as_ref().map(|other| other.order_id);
         let repeats_order = |id| id == order_id || other_id == Some(id);
         if self.labels.iter().any(|label| {
-            label.closed.as_ref().is_none_or(|closed| {
-                !closed.fills_final || closed.effect_pending || !label.command_sent_by(before, closed.observed_ns)
-            })
-                && (repeats_order(label.order_id) || label.other.is_some_and(|other| repeats_order(other.order_id)))
+            repeats_order(label.order_id) || label.other.as_ref().is_some_and(|other| repeats_order(other.order_id))
         }) {
             self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
             return;
@@ -1931,7 +2139,7 @@ impl DecisionLabels {
                     .find(|order| order.order_id == other.order_id && order.resting)
                     .map(|order| order.price_ticks),
                 probability: theirs, joint_probability: joint, joint_lots: other.joint_lots,
-                filled_lots: 0,
+                filled_lots: 0, fills: Vec::new(),
             }
         });
         self.counts.opened = self.counts.opened.saturating_add(1);
@@ -1953,6 +2161,7 @@ impl DecisionLabels {
                 sequence
             }
         };
+        let endpoint_ns = decided_ns.saturating_add(horizon_ns as u64);
         self.labels.push(DecisionLabel {
             decision_sequence: sequence,
             decided_ns,
@@ -1965,8 +2174,9 @@ impl DecisionLabels {
             side: frozen.side,
             price_ticks: frozen.price_ticks,
             lots: frozen.lots,
-            endpoint_ns: decided_ns.saturating_add(horizon_ns as u64),
+            endpoint_ns,
             endpoint_reference_ticks: None,
+            execution_clock: ExecutionClock::at_cut(before, endpoint_ns),
             corrected,
             base,
             reference_ticks: frozen.reference_ticks,
@@ -1983,14 +2193,21 @@ impl DecisionLabels {
     }
 
     /// One committed record and the states around it, in WAL order.
-    pub(super) fn observe(&mut self, sequence: u64, before: &State, event: &Event, after: &State) -> mm_core::Result<()> {
+    pub(super) fn observe(
+        &mut self,
+        sequence: u64,
+        before: &State,
+        event: &Event,
+        after: &State,
+        entry: &super::queue_entry::EntryFeedback,
+    ) -> mm_core::Result<()> {
         self.settle_fees(before, event, after)?;
         let units = *after.config.contract.units();
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
             || units.lot <= 0 || units.tick <= 0
         {
-            self.interrupt(after);
+            self.interrupt(after)?;
             return Ok(());
         }
         let frame = match event {
@@ -2003,8 +2220,8 @@ impl DecisionLabels {
         let (mut printed, mut identified) = (false, true);
         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
         mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, _| {
-            if previous.is_none() && let Some(order_id) = booked.managed_order_id {
-                self.fill(sequence, order_id, booked.managed_order_generation, booked, units.lot);
+            if previous != Some(booked) {
+                self.fill(sequence, previous, booked, units.lot);
             }
         })?;
         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
@@ -2043,9 +2260,6 @@ impl DecisionLabels {
         // Core reconciles the cumulative terminal quantity against its
         // booked trades. An absent order or abandoned command cannot prove
         // the fill history complete.
-        let settled = |order_id: u64| after.orders.get(&order_id).is_some_and(|managed| {
-            managed.order.terminal && managed.order.pending == mm_core::orders::Pending::None
-        });
         let print_end = (printed && identified).then_some(StepEnd::Print(print_ranges));
         let mut index = 0;
         while index < self.labels.len() {
@@ -2053,7 +2267,7 @@ impl DecisionLabels {
             if before.clock_ns < label.endpoint_ns && label.endpoint_ns <= after.clock_ns {
                 label.endpoint_reference_ticks = Self::reference_at(before, after, label.endpoint_ns, units.tick);
             }
-            if label.generation.is_none() || label.other.is_some_and(|other| other.generation.is_none()) {
+            if label.generation.is_none() || label.other.as_ref().is_some_and(|other| other.generation.is_none()) {
                 self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
                 self.drop_label(index);
                 continue;
@@ -2115,67 +2329,28 @@ impl DecisionLabels {
                 };
                 if let Some(end) = end {
                     let price_atoms = label.price_ticks.saturating_mul(units.tick);
-                    let reachable = |side: i8, limit: i64| served.iter().any(|&(price, aggressor, _)| {
-                        aggressor == -side && if side > 0 { price <= limit } else { price >= limit }
-                    });
-                    let own_reachable = reachable(label.side, price_atoms);
-                    let other_reachable = label.other.is_some_and(|other| {
-                        other.price_ticks.is_none_or(|price| reachable(-label.side, price.saturating_mul(units.tick)))
-                    });
                     let print = matches!(&end, StepEnd::Print(_));
-                    if print {
-                        let mut unknown_generation = false;
-                        self.unplaced_fills.retain(|fill| {
-                            if !label.covers_order(fill.order_id) || !end.contains_trade(*fill) {
-                                return true;
-                            }
-                            if fill.sequence <= label.decision_sequence
-                                || label.prints_through.is_some_and(|through| fill.native_trade_id <= through)
-                            {
-                                self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
-                            } else if fill.generation.is_none() {
-                                unknown_generation = true;
-                            } else if !label.attribute_fill(*fill) {
-                                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
-                            }
-                            false
-                        });
-                        if unknown_generation {
-                            self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
-                            self.drop_label(index);
-                            continue;
-                        }
-                    } else if self.unplaced_fills.iter().any(|fill| {
-                        fill.sequence > label.decision_sequence && label.covers_order(fill.order_id)
-                    }) {
-                        self.counts.unmatched_at_non_print_end = self.counts.unmatched_at_non_print_end.saturating_add(1);
-                        self.drop_label(index);
-                        continue;
-                    }
                     label.closed = Some(Closed {
                         end,
                         observed_ns,
                         effect_pending,
-                        fills_final: !(print && (own_reachable || other_reachable)),
+                        fills_final: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -label.side)
                             .map_or(Some(0), |entry| entry.2),
                         resting: resting(label),
                     });
                 }
             }
+            if let Some(closed) = self.labels[index].closed.as_mut() {
+                closed.effect_pending = effect_pending;
+            }
+            let uncertain_fill = self.place_pending_fills(index);
+            let label = &self.labels[index];
             let sent_by_end = label.command_sent_by(after, observed_ns);
-            let Some(closed) = label.closed.as_mut() else {
+            let Some(closed) = label.closed.as_ref() else {
                 index += 1;
                 continue;
             };
-            // TRADE_LITE, ORDER_TRADE_UPDATE and recovery can book fills
-            // in different orders. A higher trade id proves no watermark.
-            if !closed.fills_final && settled(label.order_id)
-                && label.other.is_none_or(|other| settled(other.order_id))
-            {
-                closed.fills_final = true;
-            }
-            closed.effect_pending = effect_pending;
             if !sent_by_end {
                 use mm_core::engine::CommandStatus;
                 let awaiting_send_evidence = label.command_id.and_then(|id| after.commands.get(&id)).is_some_and(|intent| {
@@ -2191,26 +2366,42 @@ impl DecisionLabels {
                 self.drop_label(index);
                 continue;
             }
-            if !closed.fills_final || effect_pending {
+            let print_settled = matches!(&closed.end, StepEnd::Print(_))
+                && Self::label_generations_settled(label, after)?;
+            let history_covered = Self::fill_history_covers(label, entry, after);
+            if !closed.fills_final && (print_settled || history_covered) {
+                if let Some(closed) = self.labels[index].closed.as_mut() {
+                    closed.fills_final = true;
+                }
+            }
+            let fills_final = self.labels[index].closed.as_ref().is_some_and(|closed| closed.fills_final);
+            if fills_final && uncertain_fill {
+                if matches!(self.labels[index].closed.as_ref().map(|closed| &closed.end), Some(StepEnd::Print(_))) {
+                    self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
+                } else {
+                    self.counts.unmatched_at_non_print_end = self.counts.unmatched_at_non_print_end.saturating_add(1);
+                }
+                self.drop_label(index);
+                continue;
+            }
+            if !fills_final || effect_pending {
                 index += 1;
                 continue;
             }
-            if label.filled_lots > 0 && after.clock_ns < label.endpoint_ns {
+            if self.labels[index].filled_lots > 0 && after.clock_ns < self.labels[index].endpoint_ns {
                 index += 1;
                 continue;
             }
             let label = self.drop_label(index);
             let endpoint_reference_ticks = label.endpoint_reference_ticks;
-            self.mature(label, endpoint_reference_ticks, after);
+            self.mature(label, endpoint_reference_ticks, after)?;
         }
-        // Retire unmatched fills at the public trade watermark without
-        // treating ids between the frame's ranges as observed executions.
-        if let Some(printed) = self.last_print_id.filter(|_| printed) {
-            let held = self.unplaced_fills.len();
-            self.unplaced_fills.retain(|fill| fill.native_trade_id > printed);
-            self.counts.fills_outside_labels = self.counts.fills_outside_labels
-                .saturating_add((held - self.unplaced_fills.len()) as u64);
-        }
+        let held = self.unplaced_fills.len();
+        let labels = &self.labels;
+        self.unplaced_fills.retain(|fill| labels.iter().any(|label| label.covers_order(fill.order_id)));
+        self.counts.fills_outside_labels = self.counts.fills_outside_labels
+            .saturating_add((held - self.unplaced_fills.len()) as u64);
+        self.versions.retain(|version, _| labels.iter().any(|label| label.version == *version));
         // A residual block is complete once no immature label can still
         // overlap it.
         for (side, residual) in self.price.iter_mut().enumerate() {
@@ -2231,10 +2422,12 @@ impl DecisionLabels {
         // The retained label is the admission criterion. The ledger is
         // authoritative even if the booking was in an unobserved span.
         let observed = |fees: &mut FeeScores, trade: &mm_core::ledger::Trade| {
-            if trade.fee.is_some()
+            if trade.fee.is_some() && trade.maker.is_some()
                 && let Some(forecast) = fees.awaiting.remove(&trade.id)
             {
-                fees.book(&after.config.contract, trade, forecast);
+                if trade.maker == Some(true) {
+                    fees.book(&after.config.contract, trade, forecast);
+                }
                 fees.late = fees.late.saturating_add(1);
             }
         };
@@ -2268,8 +2461,11 @@ impl DecisionLabels {
         self.fees.residual_observations
     }
 
-    pub(super) fn fee_residual_law(&self) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
-        self.fees.residual_law()
+    pub(super) fn fee_residual_law(
+        &self,
+        schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+    ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
+        self.fees.residual_law(schedule)
     }
 
     pub(super) fn status(&self) -> DecisionLabelStatus<'_> {
@@ -2316,40 +2512,59 @@ impl FeeScores {
         if trade.maker != Some(true) {
             return;
         }
-        let Some((lots, booked)) = booked_fee(contract, trade) else { return };
+        let Some((_lots, booked)) = booked_fee(contract, trade) else { return };
         let Some(fees) = schedule.execution(trade.price, trade.quantity) else { return };
         self.trades = self.trades.saturating_add(1);
         self.lots += lots;
-        let money = booked.midpoint();
-        self.fee_error_money += money - money.clamp(fees.lower, fees.upper);
         let Some(official) = schedule.official_execution(trade.price, trade.quantity) else { return };
         let Ok(deviation) = booked.sub(official) else { return };
         let Some(notional_atoms) = contract.notional(trade.price, trade.quantity).ok() else { return };
         let Some(money_units) = 10_i128.checked_pow(u32::from(contract.money_decimals)) else { return };
         let Ok(notional) = mm_core::control::interval::Interval::from_integer(notional_atoms)
             .div_positive(mm_core::control::interval::Interval::from_integer(money_units)) else { return };
+        let _ = fees;
         let zero = mm_core::control::interval::Interval::point(0.0);
-        let Ok(residual_total) = self.residual_fee_money.unwrap_or(zero).add(deviation) else { return };
-        let Ok(notional_total) = self.residual_notional_money.unwrap_or(zero).add(notional) else { return };
-        if notional_total.lower <= 0.0 {
+        let identity = schedule.schedule_identity();
+        let score = self.schedule_scores.iter_mut().find(|score| score.schedule == identity);
+        let score = if let Some(score) = score {
+            score
+        } else {
+            self.schedule_scores.push(FeeScheduleScore {
+                schedule: identity,
+                fee_money: None,
+                notional_money: None,
+                observations: 0,
+            });
+            self.schedule_scores.last_mut().expect("schedule score was just inserted")
+        };
+        let Ok(fee_money) = score.fee_money.unwrap_or(zero).add(deviation) else { return };
+        let Ok(notional_money) = score.notional_money.unwrap_or(zero).add(notional) else { return };
+        if notional_money.lower <= 0.0 {
             return;
         }
-        self.residual_fee_money = Some(residual_total);
-        self.residual_notional_money = Some(notional_total);
-        self.residual_observations = self.residual_observations.saturating_add(1);
+        score.fee_money = Some(fee_money);
+        score.notional_money = Some(notional_money);
+        score.observations = score.observations.saturating_add(1);
+        self.residual_fee_money = Some(fee_money);
+        self.residual_notional_money = Some(notional_money);
+        self.residual_observations = score.observations;
     }
 
-    fn residual_law(&self) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
-        if self.residual_observations == 0 {
+    fn residual_law(
+        &self,
+        identity: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+    ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
+        let Some(score) = identity.and_then(|identity| self.schedule_scores.iter().find(|score| score.schedule == identity)) else {
             return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
-        }
-        let observed_mean_rate = self.residual_fee_money
+        };
+        let observed_mean_rate = score.fee_money
             .ok_or("fee residual observations lack booked-fee totals")?
-            .div_positive(self.residual_notional_money
+            .div_positive(score.notional_money
                 .ok_or("fee residual observations lack notional totals")?)?;
         Ok(mm_core::control::model::FeeResidualLaw {
             observed_mean_rate,
-            observations: self.residual_observations,
+            observations: score.observations,
+            schedule: Some(score.schedule),
         })
     }
 }

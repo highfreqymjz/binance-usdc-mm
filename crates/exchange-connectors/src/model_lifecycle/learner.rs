@@ -3557,7 +3557,7 @@ impl LearnerState {
         // sufficient statistics stay and nothing is consumed twice. A fee
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
-        self.execution.labels.observe(cut.0, state, &interruption, state)?;
+        self.execution.labels.observe(cut.0, state, &interruption, state, &self.execution.entry)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -3702,7 +3702,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after)?;
+        execution.labels.observe(sequence, before, event, after, &execution.entry)?;
         execution.commands.observe_channel(event);
         execution.revaluations.observe(before, event, after);
         if matches!(event, Event::Restart) {

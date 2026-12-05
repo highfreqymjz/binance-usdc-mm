@@ -234,6 +234,21 @@ fn is_zero_fee_residual(rate: &Interval) -> bool {
     *rate == Interval::point(0.0)
 }
 
+/// Identity of the official fee arithmetic frozen by a forecast. Empirical
+/// fee residuals are applicable only to this exact schedule and contract
+/// unit mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerFeeScheduleIdentity {
+    pub rate_millibp: i64,
+    pub notional_multiplier: i128,
+    pub tick_atoms: i64,
+    pub lot_atoms: i64,
+    pub finer: i128,
+    pub coarser: i128,
+    pub units_per_money: i128,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MakerFee {
     rate_millibp: i64,
@@ -283,6 +298,30 @@ impl MakerFee {
         rate.validate()?;
         self.fee_residual_rate = rate;
         Ok(self)
+    }
+
+    pub fn schedule_identity(self) -> MakerFeeScheduleIdentity {
+        MakerFeeScheduleIdentity {
+            rate_millibp: self.rate_millibp,
+            notional_multiplier: self.notional_multiplier,
+            tick_atoms: self.tick_atoms,
+            lot_atoms: self.lot_atoms,
+            finer: self.finer,
+            coarser: self.coarser,
+            units_per_money: self.units_per_money,
+        }
+    }
+
+    /// Apply history only when it was measured against the official
+    /// schedule frozen here. Unkeyed legacy averages remain reportable but
+    /// are not transferred across fee schedules.
+    pub fn with_fee_residual_law(self, law: &super::model::FeeResidualLaw) -> Result<Self> {
+        law.validate()?;
+        if law.observations == 0 || law.schedule == Some(self.schedule_identity()) {
+            self.with_fee_residual_rate(law.observed_mean_rate)
+        } else {
+            Ok(self)
+        }
     }
 
     /// The current official schedule's fee for an identified trade in

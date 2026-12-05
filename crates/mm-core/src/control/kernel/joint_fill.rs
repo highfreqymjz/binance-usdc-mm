@@ -628,6 +628,10 @@ pub(crate) struct TerminalLaw {
 pub(crate) struct PathEconomics<'a> {
     pub contract: &'a Contract,
     pub maker_fee: &'a MakerFee,
+    /// Matured fill-conditional mean markout beyond the public conditional
+    /// response. It changes expected profit on the same realized fill path,
+    /// while the evidenced Official Mark path continues to determine risk.
+    pub fill_price_residual: &'a super::model::FillPriceResidualLaw,
     pub requests_at_cut: u32,
     pub official_mark: &'a dyn Fn(usize) -> Result<OfficialMark>,
     /// Conditional interval per unit unresolved probability for path
@@ -802,7 +806,12 @@ impl PathEconomics<'_> {
         let side = if fill.side == 0 { 1 } else { -1 };
         let edge = mark - i128::from(price) * Self::MARK_SCALE;
         let cash = execution_cash(self.mark_value(edge, fill.lots)?, side, fee)?;
-        value.profit = value.profit.add(cash)?;
+        let residual_ticks = self.fill_price_residual.of_side(side);
+        let residual_money = Interval::point(residual_ticks)
+            .mul(Interval::from_integer(i128::from(self.contract.units().tick)))?
+            .mul(self.notional(1, fill.lots)?)?
+            .scale(f64::from(side as i8))?;
+        value.profit = value.profit.add(cash)?.add(residual_money)?;
         value.maker_notional = value.maker_notional.add(notional)?;
         Ok(())
     }

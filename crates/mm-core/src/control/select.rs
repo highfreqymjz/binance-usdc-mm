@@ -1491,7 +1491,7 @@ pub(crate) fn reference_quotes(
     reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
     let mut quotes = Vec::with_capacity(candidates.len());
     let fee = super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
-        .and_then(|fee| fee.with_fee_residual_rate(model.execution.fee_residual.observed_mean_rate))
+        .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual))
         .map_err(|reason| format!("Unknown: reference quotes lack a maker fee law: {reason}"))?;
     let mut first_refusal: Option<String> = None;
     for &candidate in candidates {
@@ -5961,7 +5961,7 @@ fn score_live_candidates(
         inventory: std::cell::Cell::new(lots),
         money_per_lot_tick: inputs.money_per_lot_tick,
         fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)?
-            .with_fee_residual_rate(model.execution.fee_residual.observed_mean_rate)?,
+            .with_fee_residual_law(&model.execution.fee_residual)?,
         constraints,
         capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
         remaining,

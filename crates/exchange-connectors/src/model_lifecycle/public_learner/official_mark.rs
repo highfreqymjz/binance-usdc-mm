@@ -1507,13 +1507,11 @@ impl Learning {
         if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
             return;
         }
+        // A break on the Official Mark clock does not break independent
+        // depth or aggregate-trade receipt history.
         self.response_open.clear();
         self.response_last_ns = None;
         self.receipt_pairs.clear();
-        self.depth_transitions.clear();
-        self.trade_marks.clear();
-        self.trade_coverage_from_ms = None;
-        self.trade_clock = None;
         if let Some(previous) = self.previous.take() {
             self.coverage_breaks = self.coverage_breaks.saturating_add(1);
             if let Some(frozen) = &mut self.frozen
@@ -1557,6 +1555,13 @@ impl Learning {
     /// The public trade run ended: the open trade's successor is unobserved.
     pub(super) fn interrupt_trades(&mut self) {
         self.trade_impacts.interrupt(None);
+        for transition in &mut self.depth_transitions {
+            transition.trade_coverage_from_ms = None;
+            transition.trade_clock_through_ms = None;
+            transition.trade_clock_through_sequence = None;
+            transition.trade_clock_through_receive_ns = None;
+            transition.trades_complete = false;
+        }
         self.trade_marks.clear();
         self.trade_coverage_from_ms = None;
         self.trade_clock = None;
@@ -1697,46 +1702,47 @@ impl Learning {
             self.depth_transitions.clear();
             return;
         }
-        let mut bid_prices = std::collections::BTreeSet::new();
-        let mut ask_prices = std::collections::BTreeSet::new();
-        for delta in &deltas {
-            bid_prices.extend(delta.bids.iter().map(|level| level.price));
-            ask_prices.extend(delta.asks.iter().map(|level| level.price));
-        }
-        if bid_prices.len().saturating_add(ask_prices.len()) > DepthTransition::MAX_LEVEL_CHANGES {
-            self.depth_transitions.clear();
-            return;
-        }
-        let aggregate = mm_core::facts::Delta {
-            epoch: before.epoch,
-            parent_sequence: before.sequence,
-            sequence: after.sequence,
-            receive_ns: after.receive_ns,
-            bids: bid_prices.into_iter().map(|price| mm_core::facts::Level {
-                price,
-                quantity: after.bids.get(price).copied().unwrap_or(0),
-            }).collect(),
-            asks: ask_prices.into_iter().map(|price| mm_core::facts::Level {
-                price,
-                quantity: after.asks.get(price).copied().unwrap_or(0),
-            }).collect(),
-        };
+        let mut observed_book = before.clone();
         let mut prints = self.trade_marks.iter()
             .filter(|trade| trade.transaction_ms == ms)
             .cloned().collect::<Vec<_>>();
         prints.sort_unstable_by_key(|trade| (trade.record_sequence, trade.trade_id));
         let trade_coverage_from_ms = self.trade_coverage_from_ms;
-        let Some(transition) = DepthTransition::observe(
-            before, after, &aggregate, batch.record_sequence, ms, prints,
-            trade_coverage_from_ms, self.trade_clock,
-        ) else {
+        let mut transitions = Vec::with_capacity(deltas.len().min(DepthTransition::CAPACITY));
+        for delta in deltas {
+            let prior = observed_book.clone();
+            if observed_book.delta(delta).is_err() {
+                self.depth_transitions.clear();
+                return;
+            }
+            let Some(transition) = DepthTransition::observe(
+                &prior, &observed_book, delta, batch.record_sequence, ms, prints.clone(),
+                trade_coverage_from_ms, self.trade_clock,
+            ) else {
+                self.depth_transitions.clear();
+                return;
+            };
+            if transitions.len() == DepthTransition::CAPACITY {
+                transitions.remove(0);
+            }
+            transitions.push(transition);
+        }
+        let coverage = |book: &mm_core::facts::Book| book.coverage.as_ref()
+            .map(|coverage| (coverage.bid_floor, coverage.ask_ceiling));
+        if observed_book.sequence != after.sequence || observed_book.epoch != after.epoch
+            || observed_book.receive_ns != after.receive_ns
+            || observed_book.bids != after.bids || observed_book.asks != after.asks
+            || observed_book.invalid != after.invalid || coverage(&observed_book) != coverage(after)
+        {
             self.depth_transitions.clear();
             return;
-        };
-        if self.depth_transitions.len() == DepthTransition::CAPACITY {
-            self.depth_transitions.pop_front();
         }
-        self.depth_transitions.push_back(transition);
+        for transition in transitions {
+            if self.depth_transitions.len() == DepthTransition::CAPACITY {
+                self.depth_transitions.pop_front();
+            }
+            self.depth_transitions.push_back(transition);
+        }
     }
 
     fn transaction_ms(batch: &LearningReceipt<'_>) -> Option<u64> {
@@ -1978,7 +1984,6 @@ impl Learning {
             self.complete_score()?;
             self.moments = ConditionalMoments::default();
             self.receipt_pairs.clear();
-            self.depth_transitions.clear();
             self.coordinate_support = None;
             self.conditioning_history_sha256 = Some(fingerprint(&(
                 "official-mark-conditioning-history-v3", &self.conditioning_history_sha256,
@@ -2100,6 +2105,12 @@ impl Learning {
             || self.depth_transitions.len() > mm_core::joint::response::DepthTransition::CAPACITY
             || self.trade_marks.len() > mm_core::joint::response::DepthTransition::MAX_LEVEL_CHANGES
             || self.trade_marks.iter().any(|trade| !trade.valid())
+            || self.trade_marks.windows(2).any(|pair|
+                (pair[0].record_sequence, pair[0].trade_id)
+                    >= (pair[1].record_sequence, pair[1].trade_id))
+            || self.trade_clock.is_some_and(|(ms, sequence, _)| sequence == 0
+                || self.trade_marks.iter().any(|trade|
+                    trade.transaction_ms > ms || trade.record_sequence > sequence))
             || self.response_levels.iter().any(|level| !level.finite())
             || self.moments.triangular.iter().flatten()
                 .chain(self.moments.transformed.iter().flatten())

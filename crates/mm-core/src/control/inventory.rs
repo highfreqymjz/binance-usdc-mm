@@ -1401,16 +1401,24 @@ impl PointValueStrip<'_> {
     }
 
     fn certified_step_error_at(&self, at: (usize, f64), pair: usize) -> Option<f64> {
-        if self.values.strict_step_errors.is_empty() || pair + 1 >= self.values.lots.len() {
+        let segment_count = self.values.strict_step_errors.len();
+        if segment_count == 0
+            || self.values.nodes.len().checked_sub(1)? != segment_count
+            || pair + 1 >= self.values.lots.len()
+        {
             return None;
         }
         if !(at.1.is_finite() && (0.0..=1.0).contains(&at.1)) {
             return None;
         }
         let node = self.global_node(at.0).ok()?;
-        // Node values use their right-hand segment. A read at the final
-        // node has no such certificate and falls back to its node error.
-        let segment = node;
+        // Exact node values use the segment to their right, except at the
+        // final node where the last segment supplies the same endpoint.
+        let segment = if at.1 == 0.0 && node + 1 == self.values.nodes.len() {
+            segment_count.checked_sub(1)?
+        } else {
+            node
+        };
         let bound = *self.values.strict_step_errors.get(segment)?.get(pair)?.as_ref()?;
         bound.is_finite().then_some(bound)
     }
@@ -2412,8 +2420,8 @@ impl InventoryPolicy {
         reserve_solver_items::<Vec<Option<f64>>>(work, segments)?;
         reserve_solver_items::<Option<f64>>(work, cells)?;
 
-        let terminal: Vec<Option<Interval>> = self.terminal_points.iter()
-            .map(|value| value.as_ref().and_then(|value| constraints.score(value).ok()))
+        let terminal: Vec<Option<Interval>> = self.states.iter().zip(&self.terminal_points)
+            .map(|(state, point)| point.as_ref().and_then(|_| constraints.score(&state.disposal).ok()))
             .collect();
         let holding: Vec<Option<Interval>> = self.states.iter().map(|state| {
             Interval::point(state.wait.0).div_positive(Interval::point(state.wait.1)).ok()

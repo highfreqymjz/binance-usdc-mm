@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 41;
+pub const MODEL_SCHEMA_VERSION: u32 = 42;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -700,12 +700,17 @@ pub struct FeeResidualLaw {
     /// Mean booked-fee deviation per unit of notional money.
     pub observed_mean_rate: Interval,
     pub observations: u64,
+    /// Official schedule and contract unit mapping under which the mean was
+    /// observed. None on older checkpoints whose aggregate crossed schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<super::reward::MakerFeeScheduleIdentity>,
 }
 
 impl FeeResidualLaw {
     pub const ZERO: Self = Self {
         observed_mean_rate: Interval { lower: 0.0, upper: 0.0 },
         observations: 0,
+        schedule: None,
     };
 
     fn no_observations() -> Self {
@@ -1335,6 +1340,7 @@ impl ExecutionLaw {
             == other.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             && self.fill_price_residual.ticks == other.fill_price_residual.ticks
             && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
+            && self.fee_residual.schedule == other.fee_residual.schedule
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -1489,9 +1495,10 @@ impl Model {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        // Journal and checkpoint models from v40 retain their original
-        // serialized identity when the absent calibration reads as zero.
+        // Older checkpoints retain their original serialized identity. v41
+        // fee means have no schedule identity and are ignored by consumers.
         let schema_supported = self.schema_version == MODEL_SCHEMA_VERSION
+            || (self.schema_version == 41 && self.execution.fee_residual.schedule.is_none())
             || (self.schema_version == 40 && self.execution.fee_residual.is_zero());
         if !schema_supported || !is_sha256(&self.contract_sha256) {
             return Err("unsupported model schema or contract identity".into());

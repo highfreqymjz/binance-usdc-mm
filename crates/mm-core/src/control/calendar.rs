@@ -2402,7 +2402,8 @@ pub(crate) fn calendar_values(
             // The predicted step: each quote on its line's slope g from its
             // last value (the deviation d held). Not on its last divided
             // difference: with δ the values' error and W the weight of a
-            // step's value on the fronts it reads (row sums below one), the
+            // step's value on the fronts it reads (the reference-block
+            // witness supplies a positive norm for its own correction), the
             // difference predictor gives δ_{n+1} = W (2 δ_n − δ_{n−1}), whose
             // factor r solves r² − 2λr + λ = 0 for each eigenvalue λ of W:
             // |r| > 1 for λ < 0 (λ = −½: r = −1.37), and the inventory
@@ -2450,14 +2451,18 @@ pub(crate) fn calendar_values(
             // The residual below encloses the time/inventory coupling
             // directly against the computed values.
             reserve_solver_items::<Option<CycleStepWeights>>(work, count)?;
-            reserve_solver_items::<f64>(work, count.saturating_mul(count).saturating_add(count.saturating_mul(4)))?;
-            work.charge(count.saturating_mul(count).saturating_mul(64).max(1))?;
+            reserve_solver_items::<f64>(work, count.saturating_mul(count).saturating_mul(2)
+                .saturating_add(count.saturating_mul(8)))?;
+            let block_square = count.saturating_mul(count);
+            let block_cube = block_square.saturating_mul(count);
+            work.charge(block_cube.saturating_div(3)
+                .saturating_add(block_square.saturating_mul(8)).max(1))?;
             let mut block = vec![0.0_f64; count.saturating_mul(count)];
             let mut right = vec![0.0_f64; count];
             let mut solution = vec![0.0; count];
             let mut local_weights = vec![None; count];
             let mut changes = vec![Interval::point(0.0); count];
-            let mut contractive = true;
+            let mut block_valid = true;
             for &at in &quoting {
                 let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
                 let result = evaluated[at].as_mut().ok_or("calendar lost a quote evaluation")?;
@@ -2466,11 +2471,6 @@ pub(crate) fn calendar_values(
                     return Err("calendar lost a quote allocation".into());
                 };
                 let weights = cycle.cycle.current_step_weights(allocation, taken, work)?;
-                let row_upper = Interval::point(weights.accepted_ramp)
-                    .add(weights.rejected_ramp)?.upper;
-                if !(row_upper < 1.0 && row_upper.is_finite()) {
-                    contractive = false;
-                }
                 let row = &mut block[at * count..(at + 1) * count];
                 let rejection = weights.rejected_ramp.midpoint();
                 row[at] += rejection;
@@ -2496,16 +2496,102 @@ pub(crate) fn calendar_values(
                 right[at] = base_change;
                 local_weights[at] = Some(weights);
             }
-            for &at in &quoting {
+            for at in 0..count {
                 let row = &block[at * count..(at + 1) * count];
                 if row.iter().any(|coefficient| !coefficient.is_finite() || *coefficient < 0.0) {
-                    contractive = false;
-                    continue;
+                    block_valid = false;
                 }
-                let row_sum = Interval::sum(row.iter().copied().map(Interval::point))?;
-                contractive &= row_sum.upper < 1.0;
             }
-            if !contractive {
+            // For a nonnegative B, I − B is a nonsingular M-matrix when a
+            // positive witness w satisfies (I − B)w > 0. Solve the
+            // represented system (I − B)w = 1, then verify that inequality
+            // with outward intervals. This also covers coupled blocks whose
+            // individual row sums reach or exceed one.
+            let mut m_matrix = false;
+            let mut system = Vec::new();
+            let mut pivots = Vec::new();
+            if block_valid {
+                reserve_solver_items::<f64>(work, count)?;
+                reserve_solver_items::<usize>(work, count)?;
+                system.resize(count.saturating_mul(count), 0.0);
+                pivots.reserve(count);
+                for row in 0..count {
+                    for column in 0..count {
+                        system[row * count + column] =
+                            f64::from(u8::from(row == column)) - block[row * count + column];
+                    }
+                }
+                for column in 0..count {
+                    let pivot = (column..count)
+                        .max_by(|&left, &right| {
+                            system[left * count + column]
+                                .abs()
+                                .total_cmp(&system[right * count + column].abs())
+                        })
+                        .ok_or("empty current-step Volterra block")?;
+                    let diagonal = system[pivot * count + column];
+                    if !diagonal.is_finite() || diagonal == 0.0 {
+                        block_valid = false;
+                        break;
+                    }
+                    pivots.push(pivot);
+                    if pivot != column {
+                        for entry in 0..count {
+                            system.swap(column * count + entry, pivot * count + entry);
+                        }
+                    }
+                    let diagonal = system[column * count + column];
+                    for row in column + 1..count {
+                        let multiplier = system[row * count + column] / diagonal;
+                        system[row * count + column] = multiplier;
+                        for entry in column + 1..count {
+                            system[row * count + entry] -= multiplier
+                                * system[column * count + entry];
+                        }
+                    }
+                }
+                block_valid &= system.iter().all(|value| value.is_finite());
+            }
+            if block_valid {
+                let triangular_solve = |values: &mut [f64]| -> bool {
+                    for (column, &pivot) in pivots.iter().enumerate() {
+                        if pivot != column {
+                            values.swap(column, pivot);
+                        }
+                    }
+                    for row in 0..count {
+                        for column in 0..row {
+                            values[row] -= system[row * count + column] * values[column];
+                        }
+                    }
+                    for row in (0..count).rev() {
+                        for column in row + 1..count {
+                            values[row] -= system[row * count + column] * values[column];
+                        }
+                        values[row] /= system[row * count + row];
+                    }
+                    values.iter().all(|value| value.is_finite())
+                };
+                let mut witness = vec![1.0_f64; count];
+                m_matrix = triangular_solve(&mut witness)
+                    && witness.iter().all(|weight| *weight > 0.0);
+                if m_matrix {
+                    for at in 0..count {
+                        let row = &block[at * count..(at + 1) * count];
+                        let mut product = Interval::point(0.0);
+                        for (&coefficient, &weight) in row.iter().zip(&witness) {
+                            product = product.add(
+                                Interval::point(coefficient).mul(Interval::point(weight))?,
+                            )?;
+                        }
+                        let slack = Interval::point(witness[at]).sub(product)?;
+                        m_matrix &= slack.lower > 0.0;
+                    }
+                    solution.copy_from_slice(&right);
+                    m_matrix &= triangular_solve(&mut solution);
+                }
+            }
+            if !m_matrix {
                 let time_resolution = 4.0 * f64::EPSILON * time;
                 if taken <= time_resolution || taken <= 2.0 * afforded.max(f64::MIN_POSITIVE) {
                     return Err(format!("Unknown: current-step Volterra block has no strict M-matrix certificate at {time:.6} s left, step {taken:.3e} s").into());
@@ -2515,18 +2601,6 @@ pub(crate) fn calendar_values(
                 ceiling_until = time + band_window;
                 retry = true;
                 continue;
-            }
-            for _ in 0..64 {
-                for &at in &quoting {
-                    let row = &block[at * count..(at + 1) * count];
-                    let mut updated = right[at];
-                    for to in 0..count {
-                        if to != at {
-                            updated += row[to] * solution[to];
-                        }
-                    }
-                    solution[at] = updated / (1.0 - row[at]);
-                }
             }
             let mut base_values = vec![0.0; count];
             for &at in &quoting {

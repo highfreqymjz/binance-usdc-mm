@@ -802,6 +802,7 @@ impl InventoryReview {
         initial: impl IntoIterator<Item = (joint_fill::State, joint_fill::ConditionalMass)>,
         boundary: joint_fill::ReviewBoundary,
         maker_fee: &super::reward::MakerFee,
+        fill_price_residual: &super::model::FillPriceResidualLaw,
         requests_at_cut: u32,
         unresolved_tail: &dyn Fn(&joint_fill::State, joint_fill::UnresolvedPath) -> Result<joint_fill::TailEconomics>,
         work: &mut dyn SolverWork,
@@ -841,6 +842,7 @@ impl InventoryReview {
         let economics = joint_fill::PathEconomics {
             contract: cut.contract,
             maker_fee,
+            fill_price_residual,
             requests_at_cut,
             official_mark: &mark_at,
             unresolved_tail,
@@ -882,7 +884,7 @@ impl InventoryReview {
                     },
                     probability: cell.mass,
                     time_support_ns: cell.time_support_ns,
-                    holding_moment: None,
+                    holding_moment: Some(cell.first_moment),
                     triggers_review: false,
                     successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(
                         PublicSuccessorSupport { source: cell.source, trade },

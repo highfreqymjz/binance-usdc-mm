@@ -265,6 +265,19 @@ impl PublicTradeMark {
             && self.normal_quantity_atoms.is_none_or(|quantity|
                 quantity >= 0 && quantity <= self.quantity_atoms)
     }
+
+    /// Feasible ordinary FIFO service in lots. A public aggregate quantity
+    /// bounds service from above, but does not identify which displayed
+    /// orders received it or how much was outside the ordinary book.
+    pub fn ordinary_service_lots_support(&self, lot_atoms: i64) -> Result<[u64; 2]> {
+        if !self.valid() || lot_atoms <= 0 {
+            return Err("invalid public trade FIFO support".into());
+        }
+        let ordinary_upper = self.normal_quantity_atoms.unwrap_or(self.quantity_atoms);
+        let upper = u64::try_from(ordinary_upper / lot_atoms)
+            .map_err(|_| "public trade FIFO support overflow")?;
+        Ok([0, upper])
+    }
 }
 
 /// One canonical L2 delta with its covered before and after quantities.
@@ -309,10 +322,33 @@ impl DepthTransition {
     pub const CAPACITY: usize = 256;
     pub const MAX_LEVEL_CHANGES: usize = 256;
 
+    /// Feasible cancellation service ahead of one order at a changed
+    /// level. Additions within the event window can offset cancellations in
+    /// the net book delta, so every amount from zero through the pre-event
+    /// displayed quantity remains possible. The result is support only.
+    pub fn queue_removal_ahead_lots_support(
+        &self, side: usize, price_atoms: i64, queue_ahead_lots: u64, lot_atoms: i64,
+    ) -> Result<Option<[u64; 2]>> {
+        if side >= self.levels.len() || price_atoms <= 0 || lot_atoms <= 0 {
+            return Err("invalid public depth FIFO support query".into());
+        }
+        let Some(level) = self.levels[side].iter()
+            .find(|level| level.price_atoms == price_atoms)
+        else {
+            return Ok(None);
+        };
+        let Some(before_atoms) = level.quantity_atoms[0] else {
+            return Ok(None);
+        };
+        let displayed_lots = u64::try_from(before_atoms / lot_atoms)
+            .map_err(|_| "public depth FIFO support overflow")?;
+        Ok(Some([0, queue_ahead_lots.min(displayed_lots)]))
+    }
+
     pub fn observe(
         before: &crate::facts::Book, after: &crate::facts::Book, delta: &crate::facts::Delta,
         record_sequence: u64, exchange_transaction_ms: u64,
-        same_millisecond_trades: Vec<PublicTradeMark>,
+        mut same_millisecond_trades: Vec<PublicTradeMark>,
         trade_coverage_from_ms: Option<u64>, trade_clock: Option<(u64, u64, u64)>,
     ) -> Option<Self> {
         let coverage = |book: &crate::facts::Book| {
@@ -322,7 +358,8 @@ impl DepthTransition {
         let bbo = |book: &crate::facts::Book| {
             Some([*book.bids.last_key_value()?.0, *book.asks.first_key_value()?.0])
         };
-        if before.invalid.is_some() || after.invalid.is_some()
+        if record_sequence == 0 || exchange_transaction_ms == 0
+            || before.invalid.is_some() || after.invalid.is_some()
             || before.epoch != delta.epoch || after.epoch != delta.epoch
             || before.sequence != delta.parent_sequence || after.sequence != delta.sequence
             || before.receive_ns > delta.receive_ns || after.receive_ns != delta.receive_ns
@@ -331,6 +368,19 @@ impl DepthTransition {
             || same_millisecond_trades.iter().any(|trade|
                 !trade.valid() || trade.transaction_ms != exchange_transaction_ms)
         {
+            return None;
+        }
+        same_millisecond_trades.sort_unstable_by_key(|trade|
+            (trade.record_sequence, trade.trade_id));
+        let mut trade_ids = std::collections::BTreeSet::new();
+        if same_millisecond_trades.iter().any(|trade| !trade_ids.insert(trade.trade_id)) {
+            return None;
+        }
+        let unique_prices = |levels: &[crate::facts::Level]| {
+            let mut prices = std::collections::BTreeSet::new();
+            levels.iter().all(|level| prices.insert(level.price))
+        };
+        if !unique_prices(&delta.bids) || !unique_prices(&delta.asks) {
             return None;
         }
         let coverage_atoms = [coverage(before)?, coverage(after)?];
@@ -375,7 +425,10 @@ impl DepthTransition {
     pub fn validate_history(rows: &[Self], through: u64, latest_ns: u64, tick: i64) -> Result<()> {
         if tick <= 0 || rows.len() > Self::CAPACITY
             || rows.windows(2).any(|pair| {
-                pair[0].record_sequence >= pair[1].record_sequence
+                pair[0].record_sequence > pair[1].record_sequence
+                    || pair[0].record_sequence == pair[1].record_sequence
+                        && (pair[0].exchange_transaction_ms != pair[1].exchange_transaction_ms
+                            || pair[0].receive_ns[1] != pair[1].receive_ns[0])
                     || pair[0].receive_ns[1] > pair[1].receive_ns[1]
                     || pair[0].epoch != pair[1].epoch
                     || pair[0].depth_sequences[1] != pair[1].depth_sequences[0]
@@ -383,6 +436,7 @@ impl DepthTransition {
                     || pair[0].coverage_atoms[1] != pair[1].coverage_atoms[0]
             })
             || rows.iter().any(|row| {
+                let mut seen_trade_ids = std::collections::BTreeSet::new();
                 row.record_sequence == 0 || row.record_sequence > through
                     || row.exchange_transaction_ms == 0 || row.epoch == 0
                     || row.depth_sequences[0] >= row.depth_sequences[1]
@@ -391,7 +445,8 @@ impl DepthTransition {
                     || row.same_millisecond_trades.len() > Self::MAX_LEVEL_CHANGES
                     || row.same_millisecond_trades.iter().any(|trade|
                         !trade.valid() || trade.transaction_ms != row.exchange_transaction_ms
-                            || trade.record_sequence > through || trade.receive_ns > latest_ns)
+                            || trade.record_sequence > through || trade.receive_ns > latest_ns
+                            || !seen_trade_ids.insert(trade.trade_id))
                     || row.same_millisecond_trades.windows(2).any(|pair|
                         (pair[0].record_sequence, pair[0].trade_id)
                             >= (pair[1].record_sequence, pair[1].trade_id))
@@ -401,6 +456,9 @@ impl DepthTransition {
                             .is_some_and(|through| through > row.exchange_transaction_ms))
                     || row.trade_clock_through_ms.is_some() != row.trade_clock_through_sequence.is_some()
                     || row.trade_clock_through_ms.is_some() != row.trade_clock_through_receive_ns.is_some()
+                    || row.trades_complete && (row.trade_clock_through_ms.is_none()
+                        || row.trade_clock_through_sequence.is_none()
+                        || row.trade_clock_through_receive_ns.is_none())
                     || row.trade_clock_through_sequence.is_some_and(|sequence| sequence == 0 || sequence > through)
                     || row.trade_clock_through_receive_ns.is_some_and(|receive_ns| receive_ns > latest_ns)
                     || row.bbo_atoms.into_iter().zip(row.coverage_atoms).any(|([bid, ask], [floor, ceiling])| {

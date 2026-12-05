@@ -1,5 +1,13 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-05 局部严格证书生产覆盖复核（基线 32edf334，NotVerified）
+
+- 目标是沿用 `InventoryValues::strict_step_errors`、`PointValueStrip::certified_pair_at` 和 Live 的动作误差接口，把实际条件核、库存价值差、工作单续值及共同基准下的动作优势连成生产证书；认证条件仍为 `Â(a) - ε_a > 0`。
+- 当前严格库存差生产者 `strict_wait_step_errors` 只覆盖相邻 Wait 参考状态。普通报价周期继续从 `CycleTruncation::error` 读取周期误差，其中 `empirical_mass` 明确包含未认证的插值尾项与 Kronrod–Gauss 嵌入差。`CalendarTables::proved` 只保留其余分量，源码明确说明该部分单独并不界定真实误差。因此不能将周期估值直接写入 `strict_step_errors`，也不能用绝对库存值容差替代局部动作差证书。
+- `economic_public_review_from` 尚无生产调用点，现有公开事件后继被保留为 `Unidentified`，完整路径交由未决尾部回调计价。`TerminalLaw::economic_value` 和 `economic_difference` 也无生产调用点。当前切面的 Official Mark 风险证据不是原生 Mark 条件转移律，公开 BBO/成交标记也未给出与双侧 FIFO、订单命令、Funding 和截止责任相联合的完整后继支持，无法据此闭合条件核误差至终端续值的严格传播。
+- Live 的 `inventory_reads_certified` 目前只接受空状态或单个静止工作单，联合、部分成交及命令分支仍未进入同一严格比较。现有证书检查只能核对已经发布的库存相邻差，不能补足缺失的周期余项、条件后继或终端责任界。
+- 本覆盖复核项未改动生产源码，也没有把经验误差升级为严格界。整体验收保持 NotVerified。完成生产覆盖仍需先为周期插值和积分余项提供全段严格界，为真实 Mark/双侧队列/命令/Funding 联合后继提供有证条件支持，并为预算截止及经营终点提供覆盖全部未决义务的严格续值区间；随后把这些误差按实际带符号后继差传播到现有 Live 动作优势接口。
+
 ## 2026-12-05 #407 K3 Core 联合后继首阶段（基线 main da67bc11，NotVerified）
 
 - 本轮只在 `/Users/jackyzhang/Desktop/high freq/binance-usdc-mm` 的 `main` checkout 工作，基线为 `da67bc119b4bef099aec5b844ab8f2bb7cdfef2c`。保留了进入本轮前的 `joint_fill.rs` 尾部处理和本页 K6 状态改动；没有新建分支/worktree，也没有切换到或修改其他 checkout。`git worktree list` 显示仓库中原有其他 worktree/分支，均未触碰。`economic_review_from`、`economic_value`、`economic_difference` 在 `mm-core` 内没有生产调用点。
@@ -18,7 +26,9 @@
 - 计划读写范围为 `crates/mm-core/src/control/kernel.rs`、`crates/mm-core/src/control/calendar.rs`、`crates/mm-core/src/control/inventory.rs` 与本状态页。验收需确认 1 小时和 7 天真实声明模型参考值均可发布、12 秒附近不再无限细化，且误差覆盖实际使用的时间和库存区域。按用户要求不运行测试或编译，只做静态 diff 与独立源码/数学审查。
 - 静态检查确认 `CycleRow` 仍只有按后继库存汇总的全周期质量和一阶矩，`CycleTimeLaw` 仍来自名义接受比例，缺少实际 `CycleAllocation` 下“后继库存 × 时间格”的联合质量。当前不能据此组装真实的跨库存 (B_h)。
 - `ReferenceCycle::current_step_weights` 现保留逐接受行的首队列事件时间律，并以区间积分计算当前格连续质量和端点原子。该事件先于周期完成，因此仅用于上界周期端点坡道质量，不能视作周期完成时间律。日历把全周期终止库存边际用于非负隐式预条件块，直接以实际候选值回代方程残差，并按接受坡道质量与最大后继改变量、拒单时间区间计价；逐行区间检查 (I-B_h) 的严格对角占优，否则局部减半或返回 Unknown。真实的 allocation 条件“周期完成时间 × 终止库存”联合质量仍未生成，故精确跨库存块尚未完成验收。
+- 当前步参考预条件块的 M-矩阵判据已从逐行和小于 1 改为部分主元消元求解 ((I-B_h)w=1)，再以向外区间核验 ((I-B_h)w>0)。同一分解直接求当前参考块修正，替代固定次数迭代；最终候选仍回代实际日历方程计价残差。该判据可认证某些行和不小于 1 的非负耦合预条件块，失败仍局部减半或返回 `Unknown`。系数仍由首审查上界与全周期库存边际构成，故这只改进参考块求解与认证，不代表真实 allocation 联合块已经接通。
 - Funding 端点/到期责任、抽稀残差、首次穿越外推、完整停止 U/V 一致性及 1 小时/7 天发布均未完成验收。仅运行 `git diff --check`，未运行测试或编译。整体验收保持 NotVerified。
+- 进一步追踪 `calendar_collocation` 后确认，`CalendarTables::values` 只有库存位置 × 时间节点 × 事件种类；`by_row` 仅有库存位置 × 首事件行 × 事件种类，并且 `whole_by_row` 只读取无限期限表。有限时间节点没有首事件行分解。`CycleRow::ended` 与 `ended_seconds` 又只有终止库存边际和一阶时间矩。因此现有数据不能恢复 allocation 条件的结束时间 × 终止库存质量。生产修复必须把首事件行分解传过有限期限续值求解，并在周期组装时保留每个时间格的终止库存质量；不能通过重新分配全周期边际来替代。
 
 ## 2026-12-05 #407/#696 K6 内核栈整合（基线 878c18b4）
 
