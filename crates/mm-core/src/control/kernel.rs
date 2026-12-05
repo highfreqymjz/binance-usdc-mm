@@ -11812,6 +11812,9 @@ fn gauss_kronrod(
     if !(a.is_finite() && b.is_finite() && a <= b) {
         return Err("invalid point quadrature segment".into());
     }
+    if scales.iter().any(|&scale| !scale.is_finite() || scale < 0.0) {
+        return Err("invalid point quadrature integrand scale".into());
+    }
     let mut total = vec![0.0; dimension];
     let mut omitted = vec![0.0; dimension];
     if a == b {
@@ -11825,13 +11828,19 @@ fn gauss_kronrod(
     let mut kronrod = vec![0.0; dimension];
     let mut gauss = vec![0.0; dimension];
     let mut magnitude = vec![0.0; dimension];
+    let mut kronrod_bounds = vec![Interval::point(0.0); dimension];
+    let abs_upper = |bound: Interval| bound.lower.abs().max(bound.upper.abs());
     while let Some((left, right)) = panels.pop() {
         // The whole panel below the result's resolution: nothing to split.
         if (0..dimension)
             .all(|component| (right - left) * scales[component] <= resolution(total[component]))
         {
             for component in 0..dimension {
-                omitted[component] += (right - left) * scales[component];
+                let width = Interval::point(right).sub(Interval::point(left))?;
+                let bound = width.scale(scales[component])?.upper;
+                omitted[component] = Interval::point(omitted[component])
+                    .add(Interval::point(bound))?
+                    .upper;
             }
             continue;
         }
@@ -11839,6 +11848,7 @@ fn gauss_kronrod(
         let center = left.midpoint(right);
         let half = (right - left) / 2.0;
         kronrod.fill(0.0);
+        kronrod_bounds.fill(Interval::point(0.0));
         gauss.fill(0.0);
         magnitude.fill(0.0);
         for (index, (&node, &weight)) in KRONROD_NODES.iter().zip(&KRONROD_WEIGHTS).enumerate() {
@@ -11852,6 +11862,8 @@ fn gauss_kronrod(
                         return Err("Unknown: point first-arrival integrand is not finite".into());
                     }
                     kronrod[component] += weight * value;
+                    kronrod_bounds[component] =
+                        kronrod_bounds[component].add(Interval::point(weight).scale(value)?)?;
                     magnitude[component] += weight * value.abs();
                     if let Some(gauss_weight) = gauss_weight {
                         gauss[component] += gauss_weight * value;
@@ -11868,10 +11880,20 @@ fn gauss_kronrod(
         });
         if relative || resolved || center <= left || center >= right {
             for component in 0..dimension {
-                total[component] += half * kronrod[component];
+                let rounded_total = total[component] + half * kronrod[component];
+                // Enclose the weighted samples at the stored nodes and weights.
+                // The embedded difference below is a heuristic remainder indicator.
+                let panel = kronrod_bounds[component].scale(half)?;
+                let exact_total = Interval::point(total[component]).add(panel)?;
+                let rounding_error = abs_upper(exact_total.sub(Interval::point(rounded_total))?);
+                let mut error = Interval::point(omitted[component])
+                    .add(Interval::point(rounding_error))?;
                 if !relative {
-                    omitted[component] += half * (kronrod[component] - gauss[component]).abs();
+                    let embedded = half * (kronrod[component] - gauss[component]).abs();
+                    error = error.add(Interval::point(embedded))?;
                 }
+                omitted[component] = error.upper;
+                total[component] = rounded_total;
             }
         } else {
             panels.push((center, right));
