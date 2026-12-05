@@ -2446,10 +2446,10 @@ pub(crate) fn calendar_values(
                 transients[at] = Interval::sum(transient.sources.into_iter().map(Interval::point))?.upper;
             }
             // Build a nonnegative reference block over the quote states.
-            // Each accepted row contributes its first-review ramp bound,
-            // distributed by its whole-cycle ending-inventory marginal.
-            // The residual below encloses the time/inventory coupling
-            // directly against the computed values.
+            // Its accepted-entry proportions choose a correction, while the
+            // M-matrix check below certifies the full row-ramp envelope over
+            // every reachable quote successor, without assuming that the
+            // first-review time and ending inventory are independent.
             reserve_solver_items::<Option<CycleStepWeights>>(work, count)?;
             reserve_solver_items::<f64>(work, count.saturating_mul(count).saturating_mul(2)
                 .saturating_add(count.saturating_mul(8)))?;
@@ -2466,7 +2466,15 @@ pub(crate) fn calendar_values(
             for &at in &quoting {
                 let cycle = held[at].as_ref().ok_or("calendar lost a quote's cycle")?;
                 let result = evaluated[at].as_mut().ok_or("calendar lost a quote evaluation")?;
-                work.charge(cycle.targets.len().saturating_mul(2))?;
+                let outcome_entries = cycle.cycle.rows.len().saturating_mul(cycle.targets.len());
+                work.charge(
+                    cycle
+                        .targets
+                        .len()
+                        .saturating_mul(3)
+                        .saturating_add(outcome_entries)
+                        .saturating_add(cycle.cycle.rows.len()),
+                )?;
                 let CalendarAction::Quote(_, allocation) = &inputs.actions[at] else {
                     return Err("calendar lost a quote allocation".into());
                 };
@@ -2572,23 +2580,86 @@ pub(crate) fn calendar_values(
                     }
                     values.iter().all(|value| value.is_finite())
                 };
-                let mut witness = vec![1.0_f64; count];
-                m_matrix = triangular_solve(&mut witness)
-                    && witness.iter().all(|weight| *weight > 0.0);
-                if m_matrix {
-                    for at in 0..count {
-                        let row = &block[at * count..(at + 1) * count];
-                        let mut product = Interval::point(0.0);
-                        for (&coefficient, &weight) in row.iter().zip(&witness) {
-                            product = product.add(
-                                Interval::point(coefficient).mul(Interval::point(weight))?,
-                            )?;
-                        }
-                        let slack = Interval::point(witness[at]).sub(product)?;
-                        m_matrix &= slack.lower > 0.0;
+                let largest_successor_count = quoting.iter().filter_map(|&at| held[at].as_ref())
+                    .map(|cycle| cycle.targets.len()).max().unwrap_or(0);
+                reserve_solver_items::<(f64, f64)>(work, largest_successor_count)?;
+                let mut successors = Vec::with_capacity(largest_successor_count);
+                let mut certify_witness = |witness: &[f64]| -> Result<bool> {
+                    if witness.len() != count
+                        || witness.iter().any(|weight| !weight.is_finite() || *weight <= 0.0)
+                    {
+                        return Ok(false);
                     }
+                    for at in 0..count {
+                        let Some(cycle) = held[at].as_ref() else {
+                            continue;
+                        };
+                        let weights = local_weights[at]
+                            .as_ref()
+                            .ok_or("calendar lost a quote's implicit weights")?;
+                        let mut product = weights.rejected_ramp
+                            .mul(Interval::point(witness[at]))?;
+                        if weights.accepted_ramp_by_successor_by_row.len() != cycle.cycle.rows.len()
+                            || weights.accepted_ramp_by_row.len() != cycle.cycle.rows.len()
+                            || weights.accepted_ramp_by_successor_by_row.iter()
+                                .any(|caps| caps.len() != cycle.targets.len())
+                        {
+                            return Err("calendar allocation-conditioned ramp bounds differ from cycle successors".into());
+                        }
+                        for (row_index, &row_ramp) in weights.accepted_ramp_by_row.iter().enumerate() {
+                            let caps = weights.accepted_ramp_by_successor_by_row.get(row_index)
+                                .ok_or("calendar lost allocation-conditioned successor ramp bounds")?;
+                            successors.clear();
+                            for (successor, target) in cycle.targets.iter().enumerate() {
+                                let Some(to) = *target else { continue };
+                                let cap = caps[successor];
+                                if held[to].is_some() && cap > 0.0 {
+                                    successors.push((witness[to], cap));
+                                }
+                            }
+                            successors.sort_by(|left, right| right.0.total_cmp(&left.0));
+                            let mut remaining = row_ramp;
+                            let mut row_product = Interval::point(0.0);
+                            for &(successor_weight, cap) in successors.iter() {
+                                let allocated = remaining.min(cap);
+                                if allocated == 0.0 {
+                                    continue;
+                                }
+                                row_product = row_product.add(
+                                    Interval::point(allocated)
+                                        .mul(Interval::point(successor_weight))?,
+                                )?;
+                                remaining = (remaining - allocated).max(0.0);
+                            }
+                            product = product.add(row_product)?;
+                        }
+                        if Interval::point(witness[at]).sub(product)?.lower <= 0.0 {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                };
+                let witness_work = quoting.iter().filter_map(|&at| held[at].as_ref())
+                    .fold(count.max(1), |total, cycle| {
+                        let successors = cycle.targets.len();
+                        let levels = usize::BITS as usize
+                            - successors.max(1).saturating_sub(1).leading_zeros() as usize;
+                        total
+                            .saturating_add(successors.saturating_mul(cycle.cycle.rows.len())
+                                .saturating_mul(levels.saturating_add(3)))
+                            .saturating_add(cycle.cycle.rows.len())
+                    });
+                work.charge(witness_work)?;
+                let mut witness = vec![1.0_f64; count];
+                m_matrix = certify_witness(&witness)?;
+                if !m_matrix {
+                    work.charge(witness_work)?;
+                    m_matrix = triangular_solve(&mut witness)
+                        && certify_witness(&witness)?;
+                }
+                if m_matrix {
                     solution.copy_from_slice(&right);
-                    m_matrix &= triangular_solve(&mut solution);
+                    m_matrix = triangular_solve(&mut solution);
                 }
             }
             if !m_matrix {
@@ -2617,22 +2688,25 @@ pub(crate) fn calendar_values(
                 let weights = local_weights[at].as_ref().ok_or("calendar lost a quote's implicit weights")?;
                 let rejection = weights.rejected_ramp;
                 let widened = weights.widened_rejected_ramp;
-                let displacement = cycle.targets.iter().flatten()
-                    .map(|&to| magnitude(changes[to])).fold(0.0_f64, f64::max);
+                let (lowest, highest) = cycle.targets.iter().flatten()
+                    .fold((0.0_f64, 0.0_f64), |(lowest, highest), &to| {
+                        (lowest.min(changes[to].lower), highest.max(changes[to].upper))
+                    });
                 // Reprice the actual equation at the rounded endpoint.
                 // The first-review ramp bounds the correction on accepted
                 // paths. No coefficient from the reference block enters
                 // this enclosure.
-                let accepted_read = Interval::point(weights.accepted_ramp)
-                    .scale(displacement)?;
+                let accepted_read = Interval::new(0.0, weights.accepted_ramp)?
+                    .mul(Interval::new(lowest, highest)?)?;
                 let base_residual = Interval::point(base_values[at])
-                    .sub(Interval::point(result.value))?;
-                let rejected_residual = |weight: Interval| -> Result<f64> {
+                    .sub(Interval::point(result.value))?
+                    .add(accepted_read)?;
+                let endpoint_residual = |weight: Interval| -> Result<f64> {
                     Ok(magnitude(base_residual.add(weight.mul(changes[at])?)?))
                 };
-                let numerical = rejected_residual(rejection)?;
-                defect[at] = Interval::point(numerical).add(accepted_read)?.upper;
-                let extra = Interval::point(rejected_residual(widened)?)
+                let numerical = endpoint_residual(rejection)?;
+                defect[at] = numerical;
+                let extra = Interval::point(endpoint_residual(widened)?)
                     .sub(Interval::point(numerical))?.max(Interval::point(0.0));
 
                 // On the step, the gap between a shifted ramp and
@@ -2643,7 +2717,7 @@ pub(crate) fn calendar_values(
                 let complement = Interval::point(cycle.law.rejected)
                     .sub(Interval::point(rejection.lower))?.upper;
                 let gap = rejection.upper.min(complement);
-                chord_defect[at] = accepted_read.add(
+                chord_defect[at] = Interval::point(magnitude(accepted_read)).add(
                     Interval::point(gap).scale(magnitude(changes[at]))?
                 )?.upper;
                 let wide_complement = Interval::point(cycle.law.rejected)

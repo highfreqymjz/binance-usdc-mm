@@ -622,16 +622,13 @@ pub(crate) struct TerminalLaw {
     pub unresolved_probability: Interval,
     economics: Option<ValueVector>,
     economic_masses: BTreeMap<(State, StopReason, [u64; 2]), Interval>,
+    fill_price_residual: [f64; 2],
 }
 
 /// Conditional facts needed to price the same paths as the stopping law.
 pub(crate) struct PathEconomics<'a> {
     pub contract: &'a Contract,
     pub maker_fee: &'a MakerFee,
-    /// Matured fill-conditional mean markout beyond the public conditional
-    /// response. It changes expected profit on the same realized fill path,
-    /// while the evidenced Official Mark path continues to determine risk.
-    pub fill_price_residual: &'a super::model::FillPriceResidualLaw,
     pub requests_at_cut: u32,
     pub official_mark: &'a dyn Fn(usize) -> Result<OfficialMark>,
     /// Conditional interval per unit unresolved probability for path
@@ -806,18 +803,52 @@ impl PathEconomics<'_> {
         let side = if fill.side == 0 { 1 } else { -1 };
         let edge = mark - i128::from(price) * Self::MARK_SCALE;
         let cash = execution_cash(self.mark_value(edge, fill.lots)?, side, fee)?;
-        let residual_ticks = self.fill_price_residual.of_side(side);
-        let residual_money = Interval::point(residual_ticks)
-            .mul(Interval::from_integer(i128::from(self.contract.units().tick)))?
-            .mul(self.notional(1, fill.lots)?)?
-            .scale(f64::from(side as i8))?;
-        value.profit = value.profit.add(cash)?.add(residual_money)?;
+        value.profit = value.profit.add(cash)?;
         value.maker_notional = value.maker_notional.add(notional)?;
         Ok(())
     }
 }
 
 impl TerminalLaw {
+    pub(super) fn with_fill_price_residual(
+        mut self, law: &crate::control::model::FillPriceResidualLaw,
+    ) -> Result<Self> {
+        law.validate()?;
+        self.fill_price_residual = law.ticks;
+        Ok(self)
+    }
+
+    /// E[F_s ΔM̃] on the same terminal masses as the fill outcomes. The
+    /// callback supplies the base response through the decision's common
+    /// endpoint, including any public continuation after a step stops.
+    pub(crate) fn fill_price_moments(
+        &self,
+        mut base_change: impl FnMut(&State, StopReason, [u64; 2]) -> Result<Interval>,
+        work: &mut dyn SolverWork,
+    ) -> Result<[Interval; 2]> {
+        let zero = Interval::point(0.0);
+        if self.economics.is_none() || self.unresolved_probability.upper > 0.0 {
+            return Err("Unknown: fill-price moments require identified joint stopping mass".into());
+        }
+        let mut moments = [zero; 2];
+        work.charge(self.economic_masses.len())?;
+        for ((state, reason, support), mass) in &self.economic_masses {
+            if state.fills == [0, 0] || mass.upper == 0.0 {
+                continue;
+            }
+            let base = base_change(state, *reason, *support)?;
+            base.validate()?;
+            for (side, moment) in moments.iter_mut().enumerate() {
+                if state.fills[side] > 0 {
+                    let change = base.add(Interval::point(self.fill_price_residual[side]))?;
+                    let fill_mass = mass.mul(Interval::from_integer(i128::from(state.fills[side])))?;
+                    *moment = moment.add(change.mul(fill_mass)?)?;
+                }
+            }
+        }
+        Ok(moments)
+    }
+
     /// Score the economic step once and read continuation on the entire
     /// remaining-time support of each stop, in nanoseconds. For `BudgetTail`
     /// and `UnidentifiedSupport`, `PathEconomics::unresolved_tail` already
@@ -1525,6 +1556,7 @@ fn propagate_until(
             unresolved_probability,
             economics: economic_value,
             economic_masses,
+            fill_price_residual: [0.0; 2],
         });
     }
     for (state, mass, bound) in initial {
@@ -1865,6 +1897,7 @@ fn propagate_until(
         unresolved_probability,
         economics: economic_value,
         economic_masses,
+        fill_price_residual: [0.0; 2],
     })
 }
 

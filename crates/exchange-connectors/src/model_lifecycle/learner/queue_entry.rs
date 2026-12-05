@@ -65,6 +65,11 @@ pub(super) struct EntryFeedback {
     /// Last clean account reconciliation with an explicit venue history window.
     #[serde(default)]
     fill_integrity: Option<FillIntegrityWatermark>,
+    /// The unmerged batch actually observed by the decision-label learner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_fill_history_ms: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_batch_receive_ns: Option<u64>,
 }
 
 type CohortKey = (i8, i64, i64, bool);
@@ -262,9 +267,9 @@ impl EntryFeedback {
                 state.source_sequences.get(source).is_none_or(|(seen, _)| seen < watermark)
             })
             || self.fill_integrity.as_ref().is_some_and(|previous| {
-                previous.private_watermarks.iter().any(|(source, watermark)| {
-                        snapshot.private_watermarks.get(source)
-                            .is_none_or(|current| current < watermark)
+                snapshot.completed_ns < previous.completed_ns
+                    || previous.private_watermarks.iter().any(|(source, watermark)| {
+                        snapshot.private_watermarks.get(source).is_none_or(|current| current < watermark)
                     })
             })
         {
@@ -275,6 +280,8 @@ impl EntryFeedback {
         let history = self.fill_integrity.as_ref().and_then(|previous| previous.history_ms)
             .filter(|&[lo, hi]| start <= hi && end >= lo)
             .map_or([start, end], |[lo, hi]| [lo.min(start), hi.max(end)]);
+        self.decision_fill_history_ms =
+            (self.history_batch_receive_ns == Some(snapshot.completed_ns)).then_some([start, end]);
         self.fill_integrity = Some(FillIntegrityWatermark {
             completed_ns: snapshot.completed_ns,
             snapshot_sha256: report.snapshot_hash.clone(),
@@ -318,6 +325,18 @@ impl EntryFeedback {
         Self::fill_window_covered(self.fill_integrity.as_ref(), state, first_ms, terminal_ms)
     }
 
+    pub(super) fn invalidate_decision_fill_history(&mut self) {
+        self.decision_fill_history_ms = None;
+        self.history_batch_receive_ns = None;
+    }
+
+    pub(super) fn decision_fills_cover(&self, state: &State, first_ms: u64, terminal_ms: u64) -> bool {
+        self.decision_fill_history_ms.is_some_and(|[start, end]| {
+            start <= first_ms && terminal_ms < end
+                && Self::fill_window_covered(self.fill_integrity.as_ref(), state, first_ms, terminal_ms)
+        })
+    }
+
     fn fill_window_covered(
         watermark: Option<&FillIntegrityWatermark>,
         state: &State,
@@ -326,6 +345,11 @@ impl EntryFeedback {
     ) -> bool {
         watermark.is_some_and(|watermark| {
             first_ms <= terminal_ms
+                && state.recovery.as_ref().is_some_and(|report| {
+                    report.issues.is_empty()
+                        && report.completed_ns == watermark.completed_ns
+                        && report.snapshot_hash == watermark.snapshot_sha256
+                })
                 && watermark.history_ms.is_some_and(|[start, end]| {
                     start <= first_ms && terminal_ms < end
                 })
@@ -417,6 +441,12 @@ impl EntryFeedback {
             self.close_censored_window(&terminal.order, terminal.transaction_ms, terminal.fully_filled);
         }
         self.observe_censored_fills(after, fills);
+        if let Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) = event
+            && frame.source == "private/history"
+            && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
+        {
+            self.history_batch_receive_ns = Some(frame.receive_ns);
+        }
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) || after.clock_ns < before.clock_ns {
             // Reconciliation can extend a previously certified exchange-time
             // interval only after validating the new private cursors.

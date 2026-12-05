@@ -924,12 +924,12 @@ pub struct CommandLawBasis {
     pub channel_samples: u64,
     /// Matured decision commands of the operation behind the law.
     pub own_samples: u64,
-    /// The hazard ratio of the operation's answer clock, from its durable
-    /// send attempt, against the base law; 1 without own commands.
+    /// The hazard ratio of the operation's answer clock, from durable
+    /// socket Send, against the base law; 1 without own commands.
     pub hazard_ratio: f64,
     /// Sent decision commands whose local delay from the cut to the durable
-    /// attempt was measured and shifts the law. Zero: none has been sent,
-    /// and the law is measured from the attempt, not from the cut.
+    /// Send was measured and shifts the law from the decision cut. Zero:
+    /// no send delay has been measured, and the law starts at Send.
     pub local_samples: u64,
     /// Whether the outcome shares are known (the operation has an answer
     /// of its own). False: only the answer clock (`answered`) is published
@@ -977,12 +977,12 @@ pub enum ShareSource {
 /// or, past it, by a query of the order by its identity (§11, §16.3), so R
 /// tends to one. Its base law is the observed response clock of real
 /// requests on the same order-entry channel on [0, timeout], calibrated by
-/// proportional hazards on the operation's own matured commands (`basis`),
-/// with the query rounds after it; the operation's own settled commands
-/// replace it step by step; it is shifted by the measured local delays
-/// from the cut to the durable send attempt. A venue applies a command
-/// before its answer is received and the one-way effect time is not
-/// observed, so the law is the law of "proven effective by that time".
+/// proportional hazards on the operation's own matured commands, with the
+/// query rounds after it. The operation's own settled commands replace it
+/// step by step. The answer clock is anchored at the decision cut by the
+/// measured delay to durable socket Send. Exchange-clock evidence can
+/// separately bound a venue effect interval for exposure competition.
+/// The answer clock measures when that effect has been proven.
 ///
 /// The Learner publishes each law thinned to the resolution of its m + n
 /// samples (about √(m + n) points), and with each retained point the mean
@@ -1338,9 +1338,8 @@ impl ExecutionLaw {
     pub fn same_command_parameters(&self, other: &Self) -> bool {
         self.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             == other.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
-            && self.fill_price_residual.ticks == other.fill_price_residual.ticks
-            && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
-            && self.fee_residual.schedule == other.fee_residual.schedule
+            && self.fill_price_residual == other.fill_price_residual
+            && self.fee_residual == other.fee_residual
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -1495,13 +1494,17 @@ impl Model {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        // Older checkpoints retain their original serialized identity. v41
-        // fee means have no schedule identity and are ignored by consumers.
         let schema_supported = self.schema_version == MODEL_SCHEMA_VERSION
             || (self.schema_version == 41 && self.execution.fee_residual.schedule.is_none())
             || (self.schema_version == 40 && self.execution.fee_residual.is_zero());
         if !schema_supported || !is_sha256(&self.contract_sha256) {
             return Err("unsupported model schema or contract identity".into());
+        }
+        if self.schema_version == MODEL_SCHEMA_VERSION
+            && self.execution.fee_residual.observations > 0
+            && self.execution.fee_residual.schedule.is_none()
+        {
+            return Err("booked-fee observations lack their official schedule identity".into());
         }
         self.market.validate()?;
         self.execution.validate()?;

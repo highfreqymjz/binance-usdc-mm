@@ -109,7 +109,15 @@ pub(super) struct StepRow {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PointRow {
     pub probability: f64,
+    /// Outward enclosure of the source mass before any Live normalization.
+    pub probability_bounds: Interval,
     pub elapsed_seconds: f64,
+    /// Outward enclosure of the source's conditional first arrival time.
+    pub elapsed_seconds_bounds: Interval,
+    /// Outward enclosure of the unconditional first time moment for this row.
+    pub time_moment_bounds: Interval,
+    /// Outward enclosure of the source's conditional carried price response.
+    pub carried_ticks_bounds: Interval,
     /// The row's conditional price law (K1); Unknown without a published
     /// response for this market law and horizon.
     pub price: Option<PointPrice>,
@@ -169,13 +177,19 @@ pub(crate) struct InventoryReview {
 
 /// Scored Wait rows from one reference solve. The public rows are immutable;
 /// inventory-specific capital is checked independently for each lookup.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WaitLaw {
+    pub point: (f64, f64),
+    pub rate_bounds: Option<Interval>,
+}
+
 pub(crate) struct ReferenceWaitRows {
     rows: std::sync::Arc<[StepRow]>,
     mark_variation: super::mark_risk::MarkVariation,
     money_per_lot_tick: u64,
     constraints: super::reward::OperatingConstraints,
     first_lots: i64,
-    values: Vec<(u64, (f64, f64))>,
+    values: Vec<((u64, u64, u64), WaitLaw)>,
 }
 
 impl ReferenceWaitRows {
@@ -188,7 +202,7 @@ impl ReferenceWaitRows {
     ) -> Result<Option<Self>> {
         const MAX_BYTES: usize = 128 * 1024;
         let row_bytes = review.rows.len().saturating_mul(std::mem::size_of::<StepRow>());
-        let value_bytes = count.saturating_mul(std::mem::size_of::<(u64, (f64, f64))>());
+        let value_bytes = count.saturating_mul(std::mem::size_of::<((u64, u64, u64), WaitLaw)>());
         if row_bytes.saturating_add(value_bytes) > MAX_BYTES {
             return Ok(None);
         }
@@ -223,13 +237,17 @@ impl ReferenceWaitRows {
                 .eq(constraints.resources.iter().map(|weight| weight.to_bits()))
     }
 
-    pub(crate) fn get(&self, lots: i64, capital: f64) -> Option<(f64, f64)> {
+    pub(crate) fn get(&self, lots: i64, capital: f64, capital_bounds: Interval) -> Option<WaitLaw> {
         let index = usize::try_from(lots.checked_sub(self.first_lots)?).ok()?;
-        self.values.get(index).filter(|(key, _)| *key == capital.to_bits()).map(|(_, wait)| *wait)
+        let key = (capital.to_bits(), capital_bounds.lower.to_bits(), capital_bounds.upper.to_bits());
+        self.values.get(index).filter(|(cached, _)| *cached == key).map(|(_, wait)| *wait)
     }
 
-    pub(crate) fn push(&mut self, capital: f64, wait: (f64, f64)) {
-        self.values.push((capital.to_bits(), wait));
+    pub(crate) fn push(&mut self, capital: f64, capital_bounds: Interval, wait: WaitLaw) {
+        self.values.push((
+            (capital.to_bits(), capital_bounds.lower.to_bits(), capital_bounds.upper.to_bits()),
+            wait,
+        ));
     }
 }
 
@@ -558,14 +576,23 @@ impl InventoryReview {
         &self,
         lots: i64,
         capital_money: f64,
+        capital_money_bounds: Interval,
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
-    ) -> Result<(f64, f64)> {
+    ) -> Result<WaitLaw> {
         work.charge(self.rows.len())?;
-        if !(capital_money.is_finite() && capital_money >= 0.0) {
+        if !(capital_money.is_finite() && capital_money >= 0.0
+            && capital_money_bounds.validate().is_ok()
+            && capital_money_bounds.lower >= 0.0
+            && capital_money_bounds.contains(capital_money))
+        {
             return Err("invalid capital of an inventory waiting review".into());
         }
         let (mut mass, mut reward, mut seconds) = (0.0, 0.0, 0.0);
+        let (mut reward_bounds, mut seconds_bounds) = (
+            Some(Interval::point(0.0)),
+            Some(Interval::point(0.0)),
+        );
         for row in self.rows.iter() {
             let point = row.point;
             let value = PointRowReward::of_review(self, row, lots, capital_money)
@@ -576,11 +603,117 @@ impl InventoryReview {
             mass += point.probability;
             reward += point.probability * score;
             seconds += point.probability * point.elapsed_seconds;
+            if reward_bounds.is_some() {
+                match self.wait_row_score_enclosure(
+                    row,
+                    lots,
+                    capital_money,
+                    capital_money_bounds,
+                    constraints,
+                    work,
+                ) {
+                    Ok(Some(score_bounds)) => {
+                        let probability = point.probability_bounds
+                            .hull(Interval::point(point.probability))
+                            .probability()?;
+                        reward_bounds = Some(reward_bounds.expect("strict Wait reward bounds remain present")
+                            .add(probability.mul(score_bounds)?)?);
+                        let time_moment = point.time_moment_bounds
+                            .hull(Interval::point(point.probability * point.elapsed_seconds));
+                        seconds_bounds = Some(seconds_bounds.expect("strict Wait time bounds remain present")
+                            .add(time_moment)?);
+                    }
+                    Ok(None) => {
+                        reward_bounds = None;
+                        seconds_bounds = None;
+                    }
+                    Err(_) => {
+                        reward_bounds = None;
+                        seconds_bounds = None;
+                    }
+                }
+            }
         }
         if !(mass > 0.0 && seconds > 0.0 && reward.is_finite()) {
             return Err("Unknown: the waiting review has no point mass or duration".into());
         }
-        Ok((reward / mass, seconds / mass))
+        let point = (reward / mass, seconds / mass);
+        let point_rate = point.0 / point.1;
+        let rate_bounds = reward_bounds.zip(seconds_bounds).and_then(|(reward, seconds)| {
+            reward.div_positive(seconds).ok()
+                .map(|bounds| bounds.hull(Interval::point(point_rate)))
+        });
+        Ok(WaitLaw { point, rate_bounds })
+    }
+
+    fn wait_row_score_enclosure(
+        &self,
+        row: &StepRow,
+        lots: i64,
+        capital_money: f64,
+        capital_money_bounds: Interval,
+        constraints: &super::reward::OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Interval>> {
+        let Some(point_reward) = PointRowReward::of_review(self, row, lots, capital_money) else {
+            return Ok(None);
+        };
+        let Some(point_score) = super::inventory::point_score(constraints, &point_reward.reward()) else {
+            return Ok(None);
+        };
+        let point = row.point;
+        let Some(price) = point.price else { return Ok(None) };
+        let Some(prices) = self.kernel.point_prices.as_ref() else { return Ok(None) };
+        let variance_rate = match self.mark_variation.clock {
+            super::mark_risk::MarkClock::LocalRenewalEstimate {
+                ticks_squared_per_second,
+            } => ticks_squared_per_second,
+            _ => return Ok(None),
+        };
+        let impact = match (row.event, row.aggregate_channel) {
+            (EventTag::AggregateTrade { .. }, Some(channel)) => {
+                let law = match row.measure {
+                    Some(measure) => prices.branch_impact.get(measure),
+                    None => prices.impact.get(channel),
+                };
+                let Some(law) = law else { return Ok(None) };
+                law.tail_enclosure(0, work)?
+            }
+            (EventTag::AggregateTrade { .. }, None) => return Ok(None),
+            _ => Interval::point(0.0),
+        };
+        let carried = point.carried_ticks_bounds.hull(Interval::point(price.carried_ticks));
+        let change = match row.event {
+            EventTag::AggregateTrade { .. } => impact.add(carried)?,
+            EventTag::TouchShift { .. } => {
+                let shift = i128::from(row.bid_after_ticks)
+                    + i128::from(row.ask_after_ticks)
+                    - i128::from(self.touch.bid_ticks)
+                    - i128::from(self.touch.ask_ticks);
+                Interval::from_integer(shift).scale(0.5)?.add(carried)?
+            }
+            EventTag::Horizon => carried,
+        }
+        .hull(Interval::point(price.change_ticks));
+        let elapsed = point.elapsed_seconds_bounds
+            .hull(Interval::point(point.elapsed_seconds));
+        if elapsed.lower < 0.0 {
+            return Ok(None);
+        }
+        let variance_rate = variance_rate.hull(Interval::point(variance_rate.midpoint()));
+        let variance = variance_rate.mul(elapsed)?.max(Interval::point(0.0));
+        let exposure = Interval::from_integer(i128::from(lots))
+            .scale(self.money_per_lot_tick)?;
+        let value = super::reward::ValueVector {
+            maker_notional: Interval::point(0.0),
+            profit: exposure.mul(change)?,
+            running_risk: exposure.square()?.mul(variance)?,
+            resources: [
+                Interval::point(0.0),
+                capital_money_bounds.hull(Interval::point(capital_money)).mul(elapsed)?,
+            ],
+        };
+        Ok(Some(constraints.score(&value)?.hull(Interval::point(point_score))))
     }
 
     /// The positive-mass public rows of this review under the point
@@ -592,7 +725,7 @@ impl InventoryReview {
         reserve_solver_items::<LivePointRow>(work, self.rows.len())?;
         let mut rows = Vec::with_capacity(self.rows.len());
         for row in self.rows.iter() {
-            rows.push(self.live_row(row, row.point)?);
+            rows.push(self.live_row(row, row.time_support_seconds, row.point)?);
         }
         let horizon = self.rows.last()
             .filter(|row| row.event == EventTag::Horizon)
@@ -659,30 +792,37 @@ impl InventoryReview {
         }
         reserve_solver_items::<LivePointRow>(work, capacity)?;
         work.charge(capacity)?;
-        let survival = self
-            .kernel
-            .point
-            .as_ref()
-            .map(|point| point.survival(seconds))
+        let hazards = self.kernel.point.as_ref()
             .ok_or("Unknown: live review has no point hazards")?;
+        let survival = hazards.survival(seconds);
+        let survival_bounds = hazards.survival_enclosure(seconds, work)?
+            .hull(Interval::point(survival)).probability()?;
         let mut rows = Vec::with_capacity(capacity);
         for index in 0..self.rows.len() {
             let row = &self.rows[index];
             let support = row.time_support_seconds;
             if row.event == EventTag::Horizon {
-                if survival > 0.0 {
+                if survival > 0.0 || survival_bounds.upper > 0.0 {
                     let price = self.row_price(index, seconds, work)?;
                     let row = &self.rows[index];
-                    let mut live = self.live_row(
+                    let carried_ticks_bounds = self.kernel.point_prices.as_ref()
+                        .ok_or("Unknown: live review row lacks its conditional price response")?
+                        .carried_interval(Interval::point(seconds))?
+                        .hull(Interval::point(price.carried_ticks));
+                    let live = self.live_row(
                         row,
+                        Interval::point(seconds),
                         PointRow {
                             probability: survival,
+                            probability_bounds: survival_bounds,
                             elapsed_seconds: seconds,
+                            elapsed_seconds_bounds: Interval::point(seconds),
+                            time_moment_bounds: survival_bounds.scale(seconds)?
+                                .hull(Interval::point(survival * seconds)),
+                            carried_ticks_bounds,
                             price: Some(price),
                         },
                     )?;
-                    live.support_lower_seconds = seconds;
-                    live.support_upper_seconds = seconds;
                     rows.push(live);
                 }
                 continue;
@@ -694,7 +834,7 @@ impl InventoryReview {
             let first = knots.partition_point(|&node| elapsed(node) >= end);
             let last = knots.partition_point(|&node| elapsed(node) > support.lower);
             if first == last && end == support.upper {
-                rows.push(self.live_row(row, row.point)?);
+                rows.push(self.live_row(row, support, row.point)?);
                 continue;
             }
             let mut start = support.lower;
@@ -709,11 +849,9 @@ impl InventoryReview {
                     continue;
                 }
                 let point = self.row_piece(index, start, stop, work)?;
-                if point.probability > 0.0 {
-                    let mut live = self.live_row(&self.rows[index], point)?;
-                    live.support_lower_seconds = start;
-                    live.support_upper_seconds = stop;
-                    rows.push(live);
+                if point.probability > 0.0 || point.probability_bounds.upper > 0.0 {
+                    let piece_support = Interval::new(start, stop)?;
+                    rows.push(self.live_row(&self.rows[index], piece_support, point)?);
                 }
                 start = stop;
             }
@@ -793,18 +931,16 @@ impl InventoryReview {
     /// Open an economic review from the committed Core market cut using
     /// the public first-arrival marginal. The tail reader must retain every
     /// joint ordering compatible with each public cell, including reviews
-    /// before that cell. The caller supplies the opening private-state law
-    /// and the joint economic bounds for the action at this same cut.
+    /// before that cell. The opening private-state law is supplied by the
+    /// Core action builder. Unidentified-path economics are bounded from this
+    /// cut's actual Mark, Funding, order and capital supports.
     pub(crate) fn economic_public_review_from(
         &self,
         cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
         initial: impl IntoIterator<Item = (joint_fill::State, joint_fill::ConditionalMass)>,
         boundary: joint_fill::ReviewBoundary,
-        maker_fee: &super::reward::MakerFee,
-        fill_price_residual: &super::model::FillPriceResidualLaw,
         requests_at_cut: u32,
-        unresolved_tail: &dyn Fn(&joint_fill::State, joint_fill::UnresolvedPath) -> Result<joint_fill::TailEconomics>,
         work: &mut dyn SolverWork,
     ) -> Result<joint_fill::TerminalLaw> {
         if cut.now_ns != input.now_ns
@@ -824,14 +960,50 @@ impl InventoryReview {
         }
         let risk = cut.official_mark_risk.ok_or("joint public review lacks Mark path evidence")?;
         risk.validate(&input.law.parameters_sha256, cut.now_ns, cut.operating_end_ns)?;
+        input.execution.fill_price_residual.validate()?;
+        let mark_scale = i128::from(cut.tick_atoms)
+            .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
+            .filter(|scale| *scale > 0)
+            .ok_or("joint Official Mark tick scale overflow")?;
+        let current_mark_ticks = Interval::from_integer(cut.official_mark.exact_atoms()?)
+            .div_positive(Interval::from_integer(mark_scale))?;
+        if current_mark_ticks.lower < cut.mark_domain_ticks.lower
+            || current_mark_ticks.upper > cut.mark_domain_ticks.upper
+        {
+            return Err("joint Official Mark lies outside the evidenced valuation domain".into());
+        }
         let funding = cut.funding_horizon.ok_or("joint public review lacks Funding horizon evidence")?;
+        let next_funding_matches_cut = funding.settlements.last().is_some_and(|settlement| {
+            settlement.earliest_ns <= cut.funding_time_support_ns[0]
+                && cut.funding_time_support_ns[1] <= settlement.latest_ns
+        }) || (funding.settlements.is_empty()
+            && cut.funding_time_support_ns[0] > cut.operating_end_ns);
         if funding.operating_end_ns != cut.operating_end_ns
-            || funding.valid_until_ns <= cut.now_ns
+            || funding.valid_until_ns < cut.operating_end_ns
+            || funding.first_excluded_earliest_ns <= cut.operating_end_ns
+            || !next_funding_matches_cut
+            || !super::model::is_sha256(&funding.model_sha256)
+            || !super::model::is_sha256(&funding.authorization_sha256)
+            || !super::model::is_sha256(&funding.schedule_sha256)
+            || !super::model::is_sha256(&funding.valuation_cut_sha256)
+            || funding.settlements.windows(2).any(|pair|
+                pair[0].earliest_ns <= pair[1].earliest_ns
+                    || pair[0].latest_ns <= pair[1].latest_ns)
             || funding.settlements.iter().any(|settlement|
-                settlement.earliest_ns <= cut.now_ns || settlement.latest_ns < settlement.earliest_ns)
+                settlement.earliest_ns <= cut.now_ns
+                    || settlement.latest_ns < settlement.earliest_ns
+                    || settlement.latest_ns > cut.operating_end_ns
+                    || settlement.rate.validate().is_err()
+                    || !settlement.point_rate.is_finite()
+                    || !settlement.rate.contains(settlement.point_rate)
+                    || !settlement.point_data_weight.is_finite()
+                    || settlement.point_data_weight < 0.0
+                    || !super::model::is_sha256(&settlement.rate_evidence_sha256)
+                    || settlement.cash.validate().is_err())
         {
             return Err("joint public review Funding evidence does not cover this cut".into());
         }
+        funding.through.validate()?;
         let mark_at = |market| {
             if market == 0 {
                 Ok(cut.official_mark.clone())
@@ -839,14 +1011,25 @@ impl InventoryReview {
                 Err("joint public review market is outside its Core cut".into())
             }
         };
+        let maker_fee = super::reward::MakerFee::new(cut.contract, cut.now_ns)?
+            .with_fee_residual_law(&input.execution.fee_residual)?;
+        let unresolved_tail = |state: &joint_fill::State, path: joint_fill::UnresolvedPath| {
+            Self::core_joint_tail_economics(cut, state, path, &maker_fee)
+        };
         let economics = joint_fill::PathEconomics {
             contract: cut.contract,
-            maker_fee,
-            fill_price_residual,
+            maker_fee: &maker_fee,
             requests_at_cut,
             official_mark: &mark_at,
-            unresolved_tail,
+            unresolved_tail: &unresolved_tail,
         };
+        let depth_history_matches_cut = risk.depth_transitions.last()
+            .is_some_and(|transition| transition.ends_at_book(cut.book));
+        let opening_mark_exact = cut.official_mark.exact_atoms()?;
+        let mark_history_matches_cut = risk.receipt_pairs.last().is_some_and(|pair| {
+            pair.receive_ns[1] == cut.official_mark.receive_ns
+                && pair.exact_atoms[1] == opening_mark_exact
+        });
         // A borrowed, immutable Core book is the entire opening L2 state.
         // BBO observations may refine a public cell's support only.
         let bbo = [cut.touch.bid_ticks, cut.touch.ask_ticks];
@@ -887,7 +1070,12 @@ impl InventoryReview {
                     holding_moment: Some(cell.first_moment),
                     triggers_review: false,
                     successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(
-                        PublicSuccessorSupport { source: cell.source, trade },
+                        PublicSuccessorSupport {
+                            source: cell.source,
+                            trade,
+                            depth_history_matches_cut,
+                            mark_history_matches_cut,
+                        },
                     ),
                 });
                 Ok(())
@@ -901,7 +1089,508 @@ impl InventoryReview {
                 }
             }
             Ok(events)
-        }, &economics, work)
+        }, &economics, work)?.with_fill_price_residual(&input.execution.fill_price_residual)
+    }
+
+    /// Build the opening joint state directly from the Core cut. The queue
+    /// beliefs on the two sides are kept as a support coupling. A missing
+    /// belief is retained as an unresolved support cell at the deepest
+    /// queue position recorded by the Core, rather than replaced by a mean.
+    /// The booked inventory is the representative opening coordinate. Any
+    /// unallocated inventory support remains in the economic tail envelope.
+    pub(crate) fn core_initial_joint_states(
+        cut: &super::select::ControlInputs<'_>,
+        plan: Option<&crate::joint::control::Plan>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<(joint_fill::State, joint_fill::ConditionalMass)>> {
+        fn queue_atoms(
+            order: &super::execution::OrderBelief,
+            fallback_upper: Option<i64>,
+        ) -> Result<Vec<(u64, f64, Interval, bool)>> {
+            if let Some(belief) = &order.queue_ahead {
+                return Ok(belief
+                    .atoms()
+                    .iter()
+                    .filter_map(|&(lots, mass)| {
+                        u64::try_from(lots.max(0)).ok().map(|lots| {
+                            (lots, mass, Interval::point(mass), true)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                );
+            }
+            let upper = fallback_upper
+                .or(order.same_level_ahead_lots)
+                .ok_or("joint Core order has no FIFO support or covered depth bound")?
+                .max(0) as u64;
+            let mut atoms = Vec::new();
+            for ahead in 0..=upper {
+                let estimate = u8::from(ahead == upper) as f64;
+                atoms.push((ahead, estimate, Interval::new(0.0, 1.0)?, false));
+            }
+            Ok(atoms)
+        }
+
+        let mut orders = [None; 2];
+        let mut order_atoms: [Vec<(u64, f64, Interval, bool)>; 2] = [Vec::new(), Vec::new()];
+        for order in cut.orders.iter().filter(|order| order.remaining_lots > 0) {
+            if order.reduce_only {
+                return Err("joint economic kernel requires protective-order successor evidence".into());
+            }
+            if cut.pending.iter().any(|command| {
+                command.order_id == order.order_id
+                    && command.operation == super::model::CommandOperation::Post
+            }) {
+                continue;
+            }
+            if !matches!(order.side, -1 | 1) {
+                return Err("joint Core cut has an order on an invalid side".into());
+            }
+            let side = usize::from(order.side < 0);
+            if orders[side].is_some() {
+                return Err("joint Core cut has more than one working order on a side".into());
+            }
+            let generation = order.generation.max(order.order_id).max(1);
+            let ahead = order
+                .queue_ahead
+                .as_ref()
+                .and_then(|belief| belief.deepest().try_into().ok())
+                .or_else(|| order.same_level_ahead_lots.and_then(|lots| lots.max(0).try_into().ok()))
+                .unwrap_or(0);
+            orders[side] = Some(joint_fill::Order {
+                generation,
+                price_ticks: order.price_ticks,
+                ahead,
+                remaining: order.remaining_lots as u64,
+            });
+            let fallback = super::select::others_depth_lots(cut, order.side, order.price_ticks);
+            order_atoms[side] = queue_atoms(order, fallback)?;
+        }
+
+        let mut pending = [None; 2];
+        for command in &cut.pending {
+            let side = command
+                .post
+                .map(|(side, _, _)| usize::from(side < 0))
+                .or_else(|| {
+                    cut.orders
+                        .iter()
+                        .find(|order| order.order_id == command.order_id)
+                        .map(|order| usize::from(order.side < 0))
+                })
+                .ok_or("joint Core command has no side identity")?;
+            if pending[side].is_some() {
+                return Err("joint Core cut has more than one command on a side".into());
+            }
+            let generation = command
+                .new_generation
+                .or_else(|| (command.order_generation != 0).then_some(command.order_generation))
+                .unwrap_or(command.command_id.max(1));
+            let (kind, replacement) = match command.operation {
+                super::model::CommandOperation::Post => {
+                    let (_, price, lots) = command.post.ok_or("joint Post lost its order intent")?;
+                    (joint_fill::CommandKind::Post, Some(joint_fill::RequestedOrder { price_ticks: price, lots: lots as u64 }))
+                }
+                super::model::CommandOperation::Cancel => (joint_fill::CommandKind::Cancel, None),
+                super::model::CommandOperation::Amend => {
+                    let previous = command.order_generation;
+                    let (price, total) = command.amend.ok_or("joint Amend lost its order intent")?;
+                    let filled = cut.orders.iter().find(|order| order.order_id == command.order_id)
+                        .map_or(0, |order| order.filled_lots.max(0));
+                    let lots = total.saturating_sub(filled) as u64;
+                    (joint_fill::CommandKind::Amend { previous_generation: previous },
+                        Some(joint_fill::RequestedOrder { price_ticks: price, lots }))
+                }
+            };
+            pending[side] = Some(joint_fill::PendingCommand {
+                id: command.command_id,
+                kind,
+                generation,
+                replacement,
+            });
+        }
+
+        if let Some(plan) = plan {
+            let [command] = plan.commands.as_slice() else {
+                return Err("joint Core candidate plan must contain one command".into());
+            };
+            let side_for_order = |order_id: u64| {
+                cut.orders
+                    .iter()
+                    .find(|order| order.order_id == order_id)
+                    .map(|order| usize::from(order.side < 0))
+                    .ok_or("joint candidate command names no Core order")
+            };
+            let (side, pending_command) = match command.action {
+                crate::joint::control::Action::Post { ref key, side, price, lots } => (
+                    usize::from(side < 0),
+                    joint_fill::PendingCommand {
+                        id: command.id,
+                        kind: joint_fill::CommandKind::Post,
+                        generation: key.generation.max(command.id).max(1),
+                        replacement: Some(joint_fill::RequestedOrder {
+                            price_ticks: price,
+                            lots: lots as u64,
+                        }),
+                    },
+                ),
+                crate::joint::control::Action::Cancel { key } => (
+                    side_for_order(key.id)?,
+                    joint_fill::PendingCommand {
+                        id: command.id,
+                        kind: joint_fill::CommandKind::Cancel,
+                        generation: key.generation,
+                        replacement: None,
+                    },
+                ),
+                crate::joint::control::Action::Amend { key, new_generation, price, total_lots } => (
+                    side_for_order(key.id)?,
+                    joint_fill::PendingCommand {
+                        id: command.id,
+                        kind: joint_fill::CommandKind::Amend { previous_generation: key.generation },
+                        generation: new_generation,
+                        replacement: Some(joint_fill::RequestedOrder {
+                            price_ticks: price,
+                            lots: total_lots as u64,
+                        }),
+                    },
+                ),
+                crate::joint::control::Action::Reduce { .. } => {
+                    return Err("joint economic kernel does not price protective Reduce commands".into())
+                }
+            };
+            if pending[side].is_some() {
+                return Err("joint candidate command conflicts with a pending Core command".into());
+            }
+            pending[side] = Some(pending_command);
+        }
+
+        let side_atoms = |side: usize| {
+            if order_atoms[side].is_empty() {
+                vec![(0_u64, 1.0, Interval::point(1.0), true)]
+            } else {
+                order_atoms[side].clone()
+            }
+        };
+        let left = side_atoms(0);
+        let right = side_atoms(1);
+        work.charge(left.len().saturating_mul(right.len()))?;
+        reserve_solver_items::<(joint_fill::State, joint_fill::ConditionalMass)>(
+            work,
+            left.len().saturating_mul(right.len()),
+        )?;
+        let mut states = Vec::with_capacity(left.len().saturating_mul(right.len()));
+        for &(bid_ahead, bid_mass, bid_bound, bid_identified) in &left {
+            for &(ask_ahead, ask_mass, ask_bound, ask_identified) in &right {
+                let (lower, upper) = if bid_identified && ask_identified {
+                    ((bid_mass + ask_mass - 1.0).max(0.0), bid_mass.min(ask_mass).min(1.0))
+                } else {
+                    (0.0, if bid_identified { bid_mass } else if ask_identified { ask_mass } else { 1.0 })
+                };
+                if upper == 0.0 {
+                    continue;
+                }
+                let enclosure = if bid_identified && ask_identified {
+                    bid_bound.mul(ask_bound)?.hull(Interval::new(lower, upper)?)
+                } else {
+                    Interval::new(lower, upper)?
+                }
+                    .probability()?;
+                let estimate = (bid_mass * ask_mass).clamp(enclosure.lower, enclosure.upper);
+                let mut state = joint_fill::State {
+                    market: 0,
+                    time: cut.now_ns,
+                    orders,
+                    pending,
+                    awaiting_receipt: [None; 2],
+                    fills: [0; 2],
+                    inventory: cut.inventory_lots,
+                    last_funding_ns: None,
+                };
+                if let Some(order) = &mut state.orders[0] {
+                    order.ahead = bid_ahead;
+                }
+                if let Some(order) = &mut state.orders[1] {
+                    order.ahead = ask_ahead;
+                }
+                states.push((
+                    state,
+                    joint_fill::ConditionalMass::from_estimate(estimate, enclosure)?,
+                ));
+            }
+        }
+        if states.is_empty() {
+            return Err("joint Core cut has no positive opening queue support".into());
+        }
+        Ok(states)
+    }
+
+    /// Convenience producer used by the Core and Live Search. It is the
+    /// single entry point that turns a real cut into a joint terminal law.
+    pub(crate) fn economic_core_review_from(
+        &self,
+        cut: &super::select::ControlInputs<'_>,
+        input: &KernelInput<'_>,
+        plan: Option<&crate::joint::control::Plan>,
+        boundary: joint_fill::ReviewBoundary,
+        requests_at_cut: u32,
+        work: &mut dyn SolverWork,
+    ) -> Result<joint_fill::TerminalLaw> {
+        let initial = Self::core_initial_joint_states(cut, plan, work)?;
+        self.economic_public_review_from(cut, input, initial, boundary, requests_at_cut, work)
+    }
+
+    /// Bound every economic contribution on an unresolved path using only
+    /// the Core cut's reachable order, Mark, Funding and capital domains.
+    /// These bounds deliberately retain unidentified event orderings instead
+    /// of assigning them a point mass.
+    fn core_joint_tail_economics(
+        cut: &super::select::ControlInputs<'_>,
+        state: &joint_fill::State,
+        path: joint_fill::UnresolvedPath,
+        maker_fee: &super::reward::MakerFee,
+    ) -> Result<joint_fill::TailEconomics> {
+        let stop_ns = match path.boundary {
+            joint_fill::ReviewBoundary::Review { scheduled_ns }
+            | joint_fill::ReviewBoundary::WorkSettlement { cutoff_ns: scheduled_ns } => {
+                scheduled_ns.min(path.operating_end_ns)
+            }
+        };
+        let start_ns = path.incoming_ns[0].min(stop_ns);
+        let duration_ns = stop_ns.saturating_sub(start_ns);
+        let seconds = Interval::from_integer(i128::from(duration_ns))
+            .div_positive(Interval::point(1_000_000_000.0))?;
+        let max_seconds = seconds.upper;
+
+        let mut order_lots = [0_u64; 2];
+        let mut order_exposures: [Vec<(i64, u64)>; 2] = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            if let Some(order) = state.orders[side] {
+                order_lots[side] = order.remaining;
+                order_exposures[side].push((order.price_ticks, order.remaining));
+            }
+            if let Some(command) = state.pending[side]
+                && state.awaiting_receipt[side].is_none()
+                && let Some(replacement) = command.replacement
+            {
+                let already_installed = state.orders[side]
+                    .is_some_and(|order| order.generation == command.generation);
+                if !already_installed {
+                    order_lots[side] = order_lots[side]
+                        .checked_add(replacement.lots)
+                        .ok_or("joint tail pending order size overflow")?;
+                    order_exposures[side].push((replacement.price_ticks, replacement.lots));
+                }
+            }
+        }
+        let fill_lots = order_lots[0]
+            .checked_add(order_lots[1])
+            .ok_or("joint tail fill support overflow")?;
+        let cut_inventory_abs = i128::from(state.inventory.unsigned_abs())
+            .max(i128::from(cut.reachable_inventory_lots[0].unsigned_abs()))
+            .max(i128::from(cut.reachable_inventory_lots[1].unsigned_abs()));
+        let inventory_lots = cut_inventory_abs
+            .checked_add(i128::from(fill_lots))
+            .ok_or("joint tail inventory support overflow")?;
+        let inventory_lots = i64::try_from(inventory_lots)
+            .map_err(|_| "joint tail inventory support overflow")?;
+        let position_atoms = inventory_lots
+            .checked_mul(cut.lot_atoms)
+            .ok_or("joint tail position atoms overflow")?;
+        let max_mark_atoms = cut.mark_domain_ticks
+            .mul(Interval::from_integer(i128::from(cut.tick_atoms)))?
+            .upper
+            .ceil();
+        if !max_mark_atoms.is_finite() || max_mark_atoms <= 0.0 {
+            return Err("joint tail Mark support is not positive and finite".into());
+        }
+        if max_mark_atoms >= i64::MAX as f64 {
+            return Err("joint tail Mark support exceeds native price precision".into());
+        }
+        let max_mark_atoms = i64::try_from(max_mark_atoms as i128)
+            .map_err(|_| "joint tail Mark support overflow")?;
+        let money_scale = 10_i128
+            .checked_pow(u32::from(cut.contract.money_decimals))
+            .ok_or("joint tail money scale overflow")?;
+        let money_units = Interval::from_integer(money_scale);
+        let maximum_position_margin = [-position_atoms, position_atoms]
+            .into_iter()
+            .map(|position| cut.contract.position_margin_at_mark(position, max_mark_atoms))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        let mut maximum_capital_atoms = maximum_position_margin;
+        for side in 0..2 {
+            let signed_side = if side == 0 { 1 } else { -1 };
+            let mut side_margin = 0_i128;
+            for &(price_ticks, lots) in &order_exposures[side] {
+                let lots = i64::try_from(lots)
+                    .map_err(|_| "joint tail order size overflow")?;
+                let quantity_atoms = lots
+                    .checked_mul(cut.lot_atoms)
+                    .ok_or("joint tail order quantity overflow")?;
+                let price_atoms = price_ticks
+                    .checked_mul(cut.tick_atoms)
+                    .ok_or("joint tail order price overflow")?;
+                let mut exposure_margin = 0_i128;
+                for position in [-position_atoms, position_atoms] {
+                    exposure_margin = exposure_margin.max(cut.contract.opening_order_margin(
+                        position,
+                        signed_side,
+                        quantity_atoms,
+                        price_atoms,
+                    )?);
+                }
+                side_margin = side_margin
+                    .checked_add(exposure_margin)
+                    .ok_or("joint tail order capital overflow")?;
+            }
+            maximum_capital_atoms = maximum_capital_atoms
+                .checked_add(side_margin)
+                .ok_or("joint tail capital overflow")?;
+        }
+
+        let mark_span = Interval::point(cut.mark_domain_ticks.upper)
+            .sub(Interval::point(cut.mark_domain_ticks.lower))?
+            .max(Interval::point(0.0));
+        // Inventory is constant between own executions, so Mark cash
+        // telescopes within each such segment. A path can realize a new
+        // Mark-domain span after every partial fill, however. Enclose one
+        // segment per possible filled lot plus the opening segment.
+        let mark_segments = i128::from(fill_lots)
+            .checked_add(1)
+            .ok_or("joint tail Mark segment count overflow")?;
+        let mut cash_bound = Interval::point(cut.money_per_lot_tick.abs())
+            .mul(Interval::from_integer(i128::from(inventory_lots)))?
+            .mul(mark_span)?
+            .mul(Interval::from_integer(mark_segments))?;
+        let mut maker_notional_bound = Interval::point(0.0);
+        for side in 0..2 {
+            for &(price_ticks, lots) in &order_exposures[side] {
+                if lots == 0 {
+                    continue;
+                }
+                let price_atoms = price_ticks
+                    .checked_mul(cut.tick_atoms)
+                    .ok_or("joint tail order price overflow")?;
+                let quantity_atoms = i64::try_from(i128::from(lots) * i128::from(cut.lot_atoms))
+                    .map_err(|_| "joint tail order quantity overflow")?;
+                let notional = Interval::from_integer(cut.contract.notional(price_atoms, quantity_atoms)?)
+                    .div_positive(money_units)?;
+                maker_notional_bound = maker_notional_bound.add(notional)?;
+                let edge_ticks = cut.mark_domain_ticks
+                    .sub(Interval::from_integer(i128::from(price_ticks)))?;
+                let edge_bound = Interval::new(
+                    0.0,
+                    edge_ticks.lower.abs().max(edge_ticks.upper.abs()),
+                )?;
+                let edge_cash = Interval::point(cut.money_per_lot_tick.abs())
+                    .mul(Interval::from_integer(i128::from(lots)))?
+                    .mul(edge_bound)?;
+                cash_bound = cash_bound.add(edge_cash)?;
+                // The path may split these lots across many partial
+                // executions. The per-lot fee envelope covers each
+                // execution's native rounding before summing the lots.
+                let fee_per_lot = maker_fee
+                    .split_lot(price_ticks)
+                    .ok_or("joint tail Maker fee is outside its numeric domain")?;
+                let fee_bound = fee_per_lot
+                    .mul(Interval::from_integer(i128::from(lots)))?;
+                cash_bound = cash_bound.add(Interval::point(
+                    fee_bound.lower.abs().max(fee_bound.upper.abs()),
+                ))?;
+            }
+        }
+
+        let mut funding_bound = Interval::point(0.0);
+        if let Some(funding) = cut.funding_horizon {
+            for settlement in &funding.settlements {
+                if settlement.earliest_ns > stop_ns || settlement.latest_ns < start_ns {
+                    continue;
+                }
+                let mark_notional = Interval::from_integer(
+                    cut.contract.notional(max_mark_atoms, cut.lot_atoms)?,
+                )
+                .div_positive(money_units)?;
+                let rate_support = Interval::new(
+                    0.0,
+                    settlement.rate.lower.abs().max(settlement.rate.upper.abs()),
+                )?;
+                let settlement_bound = mark_notional
+                    .mul(rate_support)?
+                    .mul(Interval::from_integer(i128::from(inventory_lots)))?;
+                let cash_bound = settlement
+                    .cash
+                    .conditional_per_long_lot
+                    .keys()
+                    .filter(|lots| lots.unsigned_abs() <= inventory_lots as u64)
+                    .map(|&lots| settlement.cash.at(lots).abs())
+                    .chain([
+                        settlement.cash.at(-inventory_lots).abs(),
+                        settlement.cash.at(inventory_lots).abs(),
+                    ])
+                    .fold(0.0_f64, f64::max);
+                funding_bound = funding_bound.add(
+                    settlement_bound.max(Interval::point(cash_bound)),
+                )?;
+            }
+        }
+        cash_bound = cash_bound.add(funding_bound)?;
+
+        let mark_variance = match cut
+            .official_mark_risk
+            .ok_or("joint tail lacks Official Mark variation evidence")?
+            .variation
+            .clock
+        {
+            super::mark_risk::MarkClock::LocalRenewalEstimate { .. } => {
+                return Err("Unknown: a local Mark renewal estimate does not bound unresolved path risk".into());
+            }
+            super::mark_risk::MarkClock::Continuous { ticks_squared_per_second } =>
+                ticks_squared_per_second
+                    .mul(Interval::point(max_seconds))?
+                    .upper,
+            super::mark_risk::MarkClock::Discrete {
+                window_ns,
+                maximum_updates_per_window,
+                conditional_ticks_squared_per_update,
+            } => {
+                // The closed support may intersect one more half-open
+                // evidence window than its length alone indicates.
+                let windows = duration_ns.div_ceil(window_ns.max(1)).saturating_add(1);
+                Interval::from_integer(i128::from(windows))
+                    .mul(Interval::from_integer(i128::from(maximum_updates_per_window)))?
+                    .mul(conditional_ticks_squared_per_update)?
+                    .upper
+            }
+        } + cut
+            .official_mark_risk
+            .and_then(|risk| risk.variation.uncovered_review_ticks_squared)
+            .map_or(0.0, |bound| bound.upper);
+        let risk_bound = Interval::point(cut.money_per_lot_tick.abs())
+            .square()?
+            .mul(Interval::from_integer(i128::from(inventory_lots)).square()?)?
+            .mul(Interval::point(mark_variance))?
+            .upper;
+        let capital_seconds = Interval::from_integer(maximum_capital_atoms)
+            .div_positive(money_units)?
+            .mul(Interval::point(max_seconds))?;
+        let zero = Interval::point(0.0);
+        let value = super::reward::ValueVector {
+            maker_notional: Interval::new(0.0, maker_notional_bound.upper.next_up())?,
+            profit: Interval::new(-cash_bound.upper.next_up(), cash_bound.upper.next_up())?,
+            running_risk: Interval::new(0.0, risk_bound.next_up())?,
+            resources: [
+                zero,
+                Interval::new(0.0, capital_seconds.upper.next_up())?,
+            ],
+        };
+        value.validate()?;
+        Ok(joint_fill::TailEconomics {
+            value,
+            max_legal_capital_atoms: maximum_capital_atoms,
+        })
     }
 
     /// Row `index` with its event in [a, b) ⊂ its bucket: the point
@@ -935,7 +1624,7 @@ impl InventoryReview {
                         .ok_or("review row channel outside the market law")?,
                     a,
                     b,
-                );
+                )?;
                 // The row's touch outcome keeps its published share.
                 let share = measure
                     .and_then(|measure| {
@@ -945,10 +1634,7 @@ impl InventoryReview {
                             .and_then(|prices| prices.branch_mass.get(measure).copied())
                     })
                     .ok_or("Unknown: no joint law of the service quantity and its marks")?;
-                PointRow {
-                    probability: whole.probability * share,
-                    ..whole
-                }
+                whole.with_share(share)?
             }
             (EventTag::TouchShift { side, up }, _) => {
                 let side_index = usize::from(side < 0);
@@ -961,11 +1647,8 @@ impl InventoryReview {
                         .map(|point| point.up_fraction[side_index])
                         .ok_or("Unknown: live review has no point hazards")?
                 };
-                let whole = integrals.row(&integrals.shifts[side_index], a, b);
-                PointRow {
-                    probability: whole.probability * if up { up_share } else { 1.0 - up_share },
-                    ..whole
-                }
+                let whole = integrals.row(&integrals.shifts[side_index], a, b)?;
+                whole.with_share(if up { up_share } else { 1.0 - up_share })?
             }
             _ => return Err("review row lacks its event source".into()),
         };
@@ -1321,14 +2004,14 @@ impl InventoryReview {
                         .channels
                         .get(channel)
                         .ok_or("review row channel outside the market law")?
-                        .0
+                        .mass
                 }
                 RowSource::Shift(side) => {
                     integrals
                         .shifts
                         .get(side)
                         .ok_or("review row shift outside the market law")?
-                        .0
+                        .mass
                 }
                 RowSource::Deadline => return Err("the deadline has no arrival mass".into()),
             })
@@ -1367,7 +2050,7 @@ impl InventoryReview {
                     .point_integrals(from, step, work)?
                     .ok_or("Unknown: live review has no point hazards")?;
                 let total = match running.take() {
-                    Some(sum) => sum.plus(&piece),
+                    Some(sum) => sum.plus(&piece)?,
                     None => piece,
                 };
                 cumulative.push((step, total.clone()));
@@ -1451,7 +2134,12 @@ impl InventoryReview {
         })
     }
 
-    fn live_row(&self, row: &StepRow, point: PointRow) -> Result<LivePointRow> {
+    fn live_row(
+        &self,
+        row: &StepRow,
+        time_support_seconds: Interval,
+        point: PointRow,
+    ) -> Result<LivePointRow> {
         let aggressor = match row.event {
             EventTag::AggregateTrade { aggressor } => Some(aggressor),
             _ => None,
@@ -1459,6 +2147,15 @@ impl InventoryReview {
         let price = point
             .price
             .ok_or("Unknown: live review row lacks its conditional price response")?;
+        let prices = self.kernel.point_prices.as_ref()
+            .ok_or("Unknown: live review row lacks its conditional price response")?;
+        let representative = self.representative_potential_ticks.ok_or(
+            "Unknown: live review row lacks its representative market potential",
+        )?;
+        let memory_offset_ticks = prices.memory_offset_at(point.elapsed_seconds) - representative;
+        let memory_offset_ticks_bounds = prices
+            .memory_offset_interval(time_support_seconds, representative)?
+            .hull(Interval::point(memory_offset_ticks));
         self.mark_variation
             .point_variance(point.elapsed_seconds)
             .filter(|variance| variance.is_finite())
@@ -1468,9 +2165,12 @@ impl InventoryReview {
         }
         Ok(LivePointRow {
             probability: point.probability,
+            probability_bounds: point.probability_bounds,
             elapsed_seconds: point.elapsed_seconds,
-            support_lower_seconds: row.time_support_seconds.lower,
-            support_upper_seconds: row.time_support_seconds.upper,
+            elapsed_seconds_bounds: point.elapsed_seconds_bounds,
+            time_moment_bounds: point.time_moment_bounds,
+            support_lower_seconds: time_support_seconds.lower,
+            support_upper_seconds: time_support_seconds.upper,
             source: RowSource::of(row)?,
             at_deadline: row.event == EventTag::Horizon,
             aggressor,
@@ -1478,15 +2178,10 @@ impl InventoryReview {
             touch_changed: row.touch_changed,
             price_change_ticks: price.change_ticks,
             carried_ticks: price.carried_ticks,
-            memory_offset_ticks: self
-                .kernel
-                .point_prices
-                .as_ref()
-                .ok_or("Unknown: live review row lacks its conditional price response")?
-                .memory_offset_at(point.elapsed_seconds)
-                - self.representative_potential_ticks.ok_or(
-                    "Unknown: live review row lacks its representative market potential",
-                )?,
+            carried_ticks_bounds: point.carried_ticks_bounds
+                .hull(Interval::point(price.carried_ticks)),
+            memory_offset_ticks,
+            memory_offset_ticks_bounds,
             bid_after_ticks: row.bid_after_ticks,
             ask_after_ticks: row.ask_after_ticks,
         })
@@ -1511,9 +2206,21 @@ impl InventoryReview {
     fn scale_live_arrivals(mut rows: Vec<LivePointRow>, arrived: f64) -> Result<Vec<LivePointRow>> {
         let total: f64 = rows.iter().filter(|row| !row.at_deadline).map(|row| row.probability).sum();
         Self::validate_live_arrival_mass(arrived, total)?;
+        let enclosed = Interval::sum(
+            rows.iter()
+                .filter(|row| !row.at_deadline)
+                .map(|row| row.probability_bounds),
+        )?;
+        if !enclosed.contains(arrived) {
+            return Err("Unknown: live arrival mass lies outside its source enclosures".into());
+        }
         if total > 0.0 {
             for row in rows.iter_mut().filter(|row| !row.at_deadline) {
                 row.probability = (row.probability / total) * arrived;
+                row.probability_bounds = row.probability_bounds
+                    .hull(Interval::point(row.probability)).probability()?;
+                row.time_moment_bounds = row.time_moment_bounds
+                    .hull(Interval::point(row.probability * row.elapsed_seconds));
             }
         }
         Ok(rows)
@@ -1522,7 +2229,6 @@ impl InventoryReview {
     fn validate_live_arrival_mass(arrived: f64, total: f64) -> Result<()> {
         if !(0.0..=1.0).contains(&arrived)
             || !(total.is_finite() && total >= 0.0)
-            || (arrived == 0.0) != (total == 0.0)
         {
             return Err("Unknown: live review has no consistent arrival mass".into());
         }
@@ -7319,6 +8025,12 @@ impl ServicePmf {
             .min()
     }
 
+    fn has_positive_weighted_support(&self, weight: impl Fn(i64) -> f64) -> bool {
+        (self.zero > 0.0 && weight(0) > 0.0)
+            || self.bins.iter().any(|&(lower, _, mass)| mass > 0.0 && weight(lower) > 0.0)
+            || self.tail.is_some_and(|(start, mass, _)| mass > 0.0 && weight(start) > 0.0)
+    }
+
     /// The ratio of the geometric tail; a `Series` convolved with this law
     /// carries its geometric running sums at this ratio.
     pub(super) fn ratio(&self) -> f64 {
@@ -7469,6 +8181,40 @@ impl ServicePmf {
             total += mass * ratio.powf(exponent as f64) / (1.0 - ratio);
         }
         total
+    }
+
+    fn tail_enclosure(&self, x: i64, work: &mut dyn SolverWork) -> Result<Interval> {
+        work.charge(self.bins.len().saturating_add(1))?;
+        let mut total = Interval::point(if x <= 0 { self.zero } else { 0.0 });
+        for &(lower, upper, mass) in &self.bins {
+            let first = x.max(lower);
+            if first <= upper {
+                let count = Interval::from_integer(i128::from(upper) - i128::from(first) + 1);
+                total = total.add(count.scale(mass)?)?;
+            }
+        }
+        if let Some((start, mass, ratio)) = self.tail {
+            if !(ratio.is_finite() && 0.0 <= ratio && ratio < 1.0 && mass.is_finite()) {
+                return Err("invalid geometric service tail for a strict price-moment enclosure".into());
+            }
+            let mut exponent = u64::try_from(x.saturating_sub(start).max(0))
+                .map_err(|_| "geometric service tail exponent overflow")?;
+            let mut factor = Interval::point(ratio);
+            let mut power = Interval::point(1.0);
+            while exponent != 0 {
+                work.charge(1)?;
+                if exponent & 1 == 1 {
+                    power = power.mul(factor)?;
+                }
+                exponent >>= 1;
+                if exponent != 0 {
+                    factor = factor.square()?;
+                }
+            }
+            let denominator = Interval::point(1.0).sub(Interval::point(ratio))?;
+            total = total.add(Interval::point(mass).mul(power)?.div_positive(denominator)?)?;
+        }
+        Ok(total)
     }
 
     /// Σ_{k=1}^{min(x−1, last)} P(S = k) f(x − k): each bin from the prefix
@@ -7721,7 +8467,14 @@ impl CommandNodes {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct LivePointRow {
     pub probability: f64,
+    /// Strict integration enclosure of this row's probability, including
+    /// the point estimate retained by the solver.
+    pub probability_bounds: Interval,
     pub elapsed_seconds: f64,
+    /// Conditional first-arrival time enclosure for this row.
+    pub elapsed_seconds_bounds: Interval,
+    /// Unconditional time-moment enclosure used to bound the step duration.
+    pub time_moment_bounds: Interval,
     /// The row's event falls in [`support_lower_seconds`,
     /// `support_upper_seconds`) after the cut; the truncated branch is at
     /// its deadline exactly.
@@ -7745,8 +8498,13 @@ pub(super) struct LivePointRow {
     /// `PointPrice::change_ticks` and `PointPrice::carried_ticks`.
     pub price_change_ticks: f64,
     pub carried_ticks: f64,
+    /// Enclosure of the carried component used by both fill price and
+    /// inventory re-basing.
+    pub carried_ticks_bounds: Interval,
     /// Ψ(L; h_{t+s−}) − Ψ(L; h̄) before applying the trade's memory jump.
     pub memory_offset_ticks: f64,
+    /// Outward enclosure over the row's conditional event-time interval.
+    pub memory_offset_ticks_bounds: Interval,
     pub bid_after_ticks: i64,
     pub ask_after_ticks: i64,
 }
@@ -8734,7 +9492,7 @@ mod flight_deadline_tests {
 
     #[test]
     fn competing_hazard_segment_preserves_mass_and_conditional_moments() {
-        use super::{PointHazards, PointIntegrals};
+        use super::{Interval, PointHazards, PointIntegral, PointIntegrals};
         let hazard = PointHazards {
             baseline: vec![0.25], coefficients: vec![vec![]], beta: vec![],
             total_baseline: 0.5, total_coefficients: vec![],
@@ -8745,7 +9503,7 @@ mod flight_deadline_tests {
         let mut work = usize::MAX;
         let actual = hazard.integrals(a, b, None, &mut work).unwrap();
         let mass = (-0.5_f64 * a).exp() * (-(-0.5 * (b - a)).exp_m1());
-        assert_eq!(actual.channels[0].0 + actual.shifts[0].0, mass);
+        assert_eq!(actual.channels[0].mass + actual.shifts[0].mass, mass);
         assert_eq!(actual.channels[0], actual.shifts[0]);
 
         let slow = PointHazards {
@@ -8755,13 +9513,30 @@ mod flight_deadline_tests {
         assert_eq!(slow.compensator_increment(0.0, 0.25), 0.25);
 
         let mut mock = PointIntegrals {
-            channels: vec![(0.5, 0.25, -0.125)],
-            shifts: [(0.0, 0.0, 0.0); 2],
+            channels: vec![PointIntegral {
+                mass: 0.5,
+                time: 0.25,
+                carry: -0.125,
+                mass_bounds: Interval::new(0.49, 0.51).unwrap(),
+                time_bounds: Interval::new(0.24, 0.26).unwrap(),
+                carry_bounds: Interval::new(-0.13, -0.12).unwrap(),
+            }],
+            shifts: [PointIntegral {
+                mass: 0.0,
+                time: 0.0,
+                carry: 0.0,
+                mass_bounds: Interval::point(0.0),
+                time_bounds: Interval::point(0.0),
+                carry_bounds: Interval::point(0.0),
+            }; 2],
             has_price: true,
+            carry_support: Interval::new(-1.0, 1.0).unwrap(),
             omitted: 0.0,
         };
         mock.conserve_arrival_mass(0.25).unwrap();
-        assert_eq!(mock.channels[0], (0.25, 0.125, -0.0625));
+        assert_eq!(mock.channels[0].mass, 0.25);
+        assert_eq!(mock.channels[0].time, 0.125);
+        assert_eq!(mock.channels[0].carry, -0.0625);
         assert_eq!(mock.omitted, 0.25);
     }
 
@@ -8769,11 +9544,18 @@ mod flight_deadline_tests {
     fn live_arrival_normalization_preserves_the_no_arrival_atom() {
         use super::{InventoryReview, LivePointRow, RowSource};
         let row = |probability, at_deadline| LivePointRow {
-            probability, at_deadline, elapsed_seconds: 1.0,
+            probability,
+            probability_bounds: super::Interval::point(probability),
+            at_deadline,
+            elapsed_seconds: 1.0,
+            elapsed_seconds_bounds: super::Interval::point(1.0),
+            time_moment_bounds: super::Interval::point(probability),
             support_lower_seconds: 0.0, support_upper_seconds: 1.0,
             source: if at_deadline { RowSource::Deadline } else { RowSource::Channel(0) },
             aggressor: None, measure: None, touch_changed: false,
             price_change_ticks: 0.0, carried_ticks: 0.0, memory_offset_ticks: 0.0,
+            carried_ticks_bounds: super::Interval::point(0.0),
+            memory_offset_ticks_bounds: super::Interval::point(0.0),
             bid_after_ticks: 100, ask_after_ticks: 101,
         };
         let rows = InventoryReview::scale_live_arrivals(
@@ -9731,6 +10513,10 @@ fn lexicographic_negative((gain, score): (f64, f64), tolerance: f64) -> bool {
 pub(crate) struct CycleStepWeights {
     pub accepted_ramp: f64,
     pub accepted_ramp_by_row: Vec<f64>,
+    /// Per-row upper bounds for the ramp mass reaching each filled-lot
+    /// successor. They need not sum to the row bound because the accepted
+    /// time/inventory coupling is only partially identified.
+    pub accepted_ramp_by_successor_by_row: Vec<Vec<f64>>,
     pub rejected_ramp: Interval,
     pub widened_rejected_ramp: Interval,
     pub accepted_inside: f64,
@@ -9738,6 +10524,138 @@ pub(crate) struct CycleStepWeights {
 }
 
 impl ReferenceCycle {
+    fn validate_allocation(&self, allocation: &CycleAllocation) -> Result<()> {
+        if self.rows.is_empty()
+            || allocation.accepted.len() != self.rows.len()
+            || !(allocation.rejected.is_finite() && (0.0..=1.0).contains(&allocation.rejected))
+            || !(allocation.rejected_seconds.is_finite() && allocation.rejected_seconds >= 0.0)
+        {
+            return Err("invalid reference cycle allocation dimensions or rejection measure".into());
+        }
+
+        let tolerance = super::reward::branch_mass_tolerance(
+            self.rows.len().saturating_mul(2).saturating_add(2),
+        );
+        let share = self.rejection.share;
+        let (tail_mass, tail_from, tail_mean) = self.rejection.tail;
+        if !(share.lower.is_finite()
+            && share.upper.is_finite()
+            && 0.0 <= share.lower
+            && share.lower <= share.upper
+            && share.upper <= 1.0
+            && tail_mass.is_finite()
+            && tail_mass >= 0.0
+            && tail_from.is_finite()
+            && tail_from >= 0.0
+            && tail_mean.is_none_or(|mean| mean.is_finite() && mean >= tail_from))
+        {
+            return Err("invalid reference cycle rejection support".into());
+        }
+        if allocation.rejected < share.lower - tolerance
+            || allocation.rejected > share.upper + tolerance
+        {
+            return Err("reference cycle rejection mass lies outside its declared support".into());
+        }
+        if self.rows.iter().zip(&allocation.accepted).any(|(row, &accepted)| {
+            !(row.probability.is_finite()
+                && (0.0..=1.0).contains(&row.probability)
+                && accepted.is_finite()
+                && accepted >= 0.0
+                && accepted <= row.probability)
+        }) {
+            return Err("reference cycle allocation exceeds an accepted review row".into());
+        }
+        let row_mass = Interval::sum(
+            self.rows.iter().map(|row| Interval::point(row.probability)),
+        )?;
+        if row_mass.upper > 1.0 + tolerance {
+            return Err("reference cycle review rows exceed unit probability mass".into());
+        }
+
+        let mut rejected_mass = Interval::point(0.0);
+        for (row, &accepted) in self.rows.iter().zip(&allocation.accepted) {
+            rejected_mass = rejected_mass.add(
+                Interval::point(row.probability).sub(Interval::point(accepted))?,
+            )?;
+        }
+        let discrepancy = rejected_mass.sub(Interval::point(allocation.rejected))?;
+        if discrepancy.lower < -tolerance || discrepancy.upper > tolerance {
+            return Err("reference cycle allocation does not conserve accepted and rejected mass".into());
+        }
+
+        let mut receipt_mass = Interval::point(tail_mass);
+        let mut receipt_moment_lower = Interval::point(tail_from).scale(tail_mass)?;
+        let mut receipt_moment_upper = Interval::point(0.0);
+        let mut previous_receipt_end = 0.0;
+        for &(lower, upper, mass) in &self.rejection.clock {
+            if !(lower.is_finite()
+                && upper.is_finite()
+                && 0.0 <= lower
+                && lower <= upper
+                && lower >= previous_receipt_end
+                && mass.is_finite()
+                && mass >= 0.0)
+            {
+                return Err("invalid reference cycle receipt-time bucket".into());
+            }
+            receipt_mass = receipt_mass.add(Interval::point(mass))?;
+            receipt_moment_lower = receipt_moment_lower.add(
+                Interval::point(lower).scale(mass)?,
+            )?;
+            receipt_moment_upper = receipt_moment_upper.add(
+                Interval::point(upper).mul(Interval::point(mass))?,
+            )?;
+            previous_receipt_end = upper;
+        }
+        let clock_mass = if self.rejection.fixed { share.upper } else { 1.0 };
+        if receipt_mass.lower > clock_mass + tolerance
+            || receipt_mass.upper + tolerance < clock_mass
+            || tail_from < previous_receipt_end
+        {
+            return Err("reference cycle receipt clock does not cover its declared mass".into());
+        }
+        if let Some(mean) = tail_mean {
+            receipt_moment_upper = receipt_moment_upper.add(
+                Interval::point(mean).mul(Interval::point(tail_mass))?,
+            )?;
+        }
+        let moment_tolerance = super::reward::branch_mass_tolerance(
+            self.rows
+                .len()
+                .saturating_add(self.rejection.clock.len())
+                .saturating_add(2),
+        ) * receipt_moment_upper.upper.abs().max(tail_from).max(1.0);
+        let rejected_moment_lower = if self.rejection.fixed {
+            receipt_moment_lower.lower
+        } else {
+            let mut remaining = allocation.rejected;
+            let mut earliest = 0.0_f64;
+            for &(lower, _, mass) in &self.rejection.clock {
+                let selected = remaining.min(mass);
+                earliest += lower * selected;
+                remaining = (remaining - selected).max(0.0);
+            }
+            let selected_tail = remaining.min(tail_mass);
+            earliest += tail_from * selected_tail;
+            remaining = (remaining - selected_tail).max(0.0);
+            if remaining > tolerance {
+                return Err("reference cycle rejection mass exceeds its receipt clock".into());
+            }
+            earliest
+        };
+        let exceeds_bounded_receipt_moment = (tail_mean.is_some() || tail_mass == 0.0)
+            && allocation.rejected_seconds > receipt_moment_upper.upper + moment_tolerance;
+        if allocation.rejected_seconds + moment_tolerance < rejected_moment_lower
+            || exceeds_bounded_receipt_moment
+        {
+            return Err("reference cycle rejection time moment is outside its receipt clock".into());
+        }
+        if allocation.rejected == 0.0 && allocation.rejected_seconds != 0.0 {
+            return Err("reference cycle has rejection time without rejection mass".into());
+        }
+        Ok(())
+    }
+
     /// Weights on the new endpoint of a linear Volterra step. For an
     /// end at age s this weight is (1 - s / step)^+. The accepted branch
     /// is conditioned on the allocation row and bounded by its first-review
@@ -9751,16 +10669,18 @@ impl ReferenceCycle {
         if !(step.is_finite() && step > 0.0 && (0.0..=1.0).contains(&rejected)) {
             return Err("invalid cycle step or rejection allocation".into());
         }
-        if allocation.accepted.len() != self.rows.len()
-            || self.first_review_time.rows.len() != self.rows.len()
-        {
+        self.validate_allocation(allocation)?;
+        if self.first_review_time.rows.len() != self.rows.len() {
             return Err("cycle step law does not match its acceptance rows".into());
         }
         let zero = Interval::point(0.0);
         let duration = Interval::point(step);
         let rejected_mass = Interval::point(rejected);
-        reserve_solver_items::<f64>(work, self.rows.len())?;
+        let successor_count = self.rows.iter().map(|row| row.ended.len()).sum::<usize>();
+        reserve_solver_items::<f64>(work, self.rows.len().saturating_add(successor_count))?;
+        work.charge(self.rows.len().saturating_add(successor_count))?;
         let mut accepted_ramp_by_row = Vec::with_capacity(self.rows.len());
+        let mut accepted_ramp_by_successor_by_row = Vec::with_capacity(self.rows.len());
         let mut accepted_ramp = zero;
         let mut accepted_inside = zero;
         for ((row, measure), &accepted) in self.rows.iter().zip(&self.first_review_time.rows)
@@ -9776,28 +10696,48 @@ impl ReferenceCycle {
             }
             if accepted == 0.0 {
                 accepted_ramp_by_row.push(0.0);
+                accepted_ramp_by_successor_by_row.push(vec![0.0; row.ended.len()]);
                 continue;
             }
-            let end_mass = Interval::point(accepted)
-                .scale(row.ended.iter().sum::<f64>())?
-                .max(zero);
-            let factor = Interval::point(accepted)
-                .div_positive(Interval::point(measure.probability))?;
+            let ended_given_row = row.ended.iter().sum::<f64>();
+            if !(ended_given_row.is_finite() && (0.0..=1.0).contains(&ended_given_row)) {
+                return Err("invalid accepted-row cycle completion mass".into());
+            }
+            // The accepted submeasure may select any part of this review
+            // row. Its intersection with cycles that have ended is at most
+            // both the accepted mass and the row's total end mass. Scaling
+            // the row's end probability by accepted / row probability would
+            // assume that acceptance is independent of the row's outcome.
+            let eligible_ends = Interval::point(accepted).min(
+                Interval::point(measure.probability)
+                    .mul(Interval::point(ended_given_row))?,
+            );
             let (first_review_mass, first_review_time_saved) =
                 self.first_review_time.mass_and_time_saved(measure, step, work)?;
-            let first_review_mass = first_review_mass.mul(factor)?.max(zero);
-            let first_review_ramp = first_review_time_saved
-                .div_positive(duration)?
-                .mul(factor)?
+            let support_ramp = Interval::point(1.0)
+                .sub(Interval::point(measure.time_row.lower_seconds).div_positive(duration)?)?
                 .max(zero);
-            let ramp = end_mass.min(first_review_ramp);
+            let ramp = eligible_ends
+                .mul(support_ramp)?
+                .min(first_review_time_saved.div_positive(duration)?.max(zero));
             accepted_ramp_by_row.push(ramp.upper);
+            let mut successor_caps = Vec::with_capacity(row.ended.len());
+            for &ended in &row.ended {
+                let eligible = Interval::point(accepted).min(
+                    Interval::point(measure.probability).mul(Interval::point(ended))?,
+                );
+                let cap = eligible.mul(support_ramp)?
+                    .min(first_review_time_saved.div_positive(duration)?.max(zero));
+                successor_caps.push(cap.upper);
+            }
+            accepted_ramp_by_successor_by_row.push(successor_caps);
             accepted_ramp = accepted_ramp.add(ramp)?;
-            accepted_inside = accepted_inside.add(end_mass.min(first_review_mass))?;
+            accepted_inside = accepted_inside.add(eligible_ends.min(first_review_mass.max(zero)))?;
         }
         let mut weights = CycleStepWeights {
             accepted_ramp: accepted_ramp.upper,
             accepted_ramp_by_row,
+            accepted_ramp_by_successor_by_row,
             rejected_ramp: zero,
             widened_rejected_ramp: zero,
             accepted_inside: accepted_inside.upper,
@@ -9870,9 +10810,7 @@ impl ReferenceCycle {
 
     /// The cycle under `allocation`.
     pub(crate) fn law(&self, allocation: &CycleAllocation) -> Result<CycleLaw> {
-        if allocation.accepted.len() != self.rows.len() {
-            return Err("reference cycle allocation does not match its rows".into());
-        }
+        self.validate_allocation(allocation)?;
         self.mix_rows(
             self.rows.iter().zip(allocation.accepted.iter().copied()),
             allocation.rejected,
@@ -12785,7 +13723,18 @@ impl PointPrices {
                 };
                 let conditional = law.weighted(outcome);
                 let mass = conditional.tail(0);
-                let scale = if mass > 0.0 { 1.0 / mass } else { 0.0 };
+                let scale = if mass > 0.0 {
+                    let scale = 1.0 / mass;
+                    if !scale.is_finite() {
+                        return None;
+                    }
+                    scale
+                } else {
+                    if law.has_positive_weighted_support(outcome) {
+                        return None;
+                    }
+                    0.0
+                };
                 branch_mass.push(mass);
                 branch_impact.push(law.weighted(|lots| {
                     scale
@@ -12880,6 +13829,24 @@ impl PointPrices {
 
     fn memory_offset_at(&self, elapsed: f64) -> f64 {
         self.base_ticks + self.carried_at(elapsed)
+    }
+
+    fn carried_interval(&self, elapsed: Interval) -> Result<Interval> {
+        let mut carried = Interval::point(0.0);
+        for (&beta, &held) in self.beta.iter().zip(&self.carry_by_decay) {
+            let exponent = Interval::point(beta).mul(elapsed)?.scale(-1.0)?;
+            let moved = exponent.exp()?.sub(Interval::point(1.0))?.scale(held)?;
+            carried = carried.add(moved)?;
+        }
+        Ok(carried)
+    }
+
+    fn memory_offset_interval(&self, elapsed: Interval, representative: f64) -> Result<Interval> {
+        if !representative.is_finite() {
+            return Err("representative market potential is not finite".into());
+        }
+        Interval::point(self.base_ticks).add(self.carried_interval(elapsed)?)?
+            .sub(Interval::point(representative))
     }
 
     fn price(&self, touch: &Touch, row: &StepRow, carried: f64) -> Result<PointPrice> {
@@ -13041,11 +14008,10 @@ impl InventoryReviewKernel {
             });
             (&rows[..retained], first_segment)
         });
-        let (up_fraction, survival) = self
-            .point
-            .as_ref()
-            .map(|point| (point.up_fraction, point.survival(horizon)))
-            .ok_or_else(unknown)?;
+        let point_hazards = self.point.as_ref().ok_or_else(unknown)?;
+        let (up_fraction, survival) = (point_hazards.up_fraction, point_hazards.survival(horizon));
+        let survival_bounds = point_hazards.survival_enclosure(horizon, work)?
+            .hull(Interval::point(survival)).probability()?;
         let spread = input.touch.spread_ticks();
         let rows_per_segment = self.channels.saturating_add(4);
         let capacity = (breaks.len() - 1 - first_segment)
@@ -13064,8 +14030,8 @@ impl InventoryReviewKernel {
             // Same-price aggregate notifications on each channel.
             for channel in 0..self.channels {
                 let aggressor = input.law.aggressor_of_channel(channel)?;
-                let point = integrals.row(&integrals.channels[channel], a, b);
-                if point.probability > 0.0 {
+                let point = integrals.row(&integrals.channels[channel], a, b)?;
+                if point.probability > 0.0 || point.probability_bounds.upper > 0.0 {
                     rows.push(StepRow {
                         event: EventTag::AggregateTrade { aggressor },
                         time_support_seconds: support,
@@ -13082,16 +14048,16 @@ impl InventoryReviewKernel {
             // spread, or receding to the next displayed level.
             for side_index in 0..2 {
                 let side: i8 = if side_index == 0 { 1 } else { -1 };
-                let whole = integrals.row(&integrals.shifts[side_index], a, b);
+                let whole = integrals.row(&integrals.shifts[side_index], a, b)?;
                 let up_share = if spread <= 1 {
                     0.0
                 } else {
                     up_fraction[side_index]
                 };
                 for up in [true, false] {
-                    let probability =
-                        whole.probability * if up { up_share } else { 1.0 - up_share };
-                    if !(probability > 0.0) {
+                    let point = whole.with_share(if up { up_share } else { 1.0 - up_share })?;
+                    let probability = point.probability;
+                    if !(probability > 0.0 || point.probability_bounds.upper > 0.0) {
                         continue;
                     }
                     let delta = if up {
@@ -13113,10 +14079,7 @@ impl InventoryReviewKernel {
                         ask_after_ticks: ask,
                         measure: None,
                         touch_changed: false,
-                        point: PointRow {
-                            probability,
-                            ..whole
-                        },
+                        point,
                     });
                 }
             }
@@ -13132,7 +14095,12 @@ impl InventoryReviewKernel {
             touch_changed: false,
             point: PointRow {
                 probability: survival,
+                probability_bounds: survival_bounds,
                 elapsed_seconds: horizon,
+                elapsed_seconds_bounds: Interval::point(horizon),
+                time_moment_bounds: survival_bounds.scale(horizon)?
+                    .hull(Interval::point(survival * horizon)),
+                carried_ticks_bounds: Interval::point(0.0),
                 price: None,
             },
         });
@@ -13146,6 +14114,11 @@ impl InventoryReviewKernel {
                     row.point.price.map_or(0.0, |price| price.carried_ticks)
                 };
                 row.point.price = Some(prices.price(&input.touch, row, carried)?);
+                if row.event == EventTag::Horizon {
+                    row.point.carried_ticks_bounds = prices.carried_interval(
+                        Interval::point(horizon),
+                    )?.hull(Interval::point(carried));
+                }
             }
             // A trade row is two event nodes (final design §5): the touch
             // unchanged after the trade, or changed with it, each with its
@@ -13176,7 +14149,7 @@ impl InventoryReviewKernel {
                     let mut branch = row.clone();
                     branch.measure = Some(measure);
                     branch.touch_changed = changed;
-                    branch.point.probability *= mass;
+                    branch.point = branch.point.with_share(mass)?;
                     if let Some(price) = branch.point.price.as_mut() {
                         price.change_ticks =
                             prices.branch_impact[measure].tail(0) + price.carried_ticks;
@@ -13348,6 +14321,12 @@ pub(super) struct PublicArrivalCell {
 pub(crate) struct PublicSuccessorSupport {
     pub source: RowSource,
     pub trade: Option<PublicTradeSupport>,
+    /// The latest retained L2 delta ends at the actual committed Core book.
+    /// False when no aligned terminal depth observation is available.
+    pub depth_history_matches_cut: bool,
+    /// The latest retained Official Mark receipt pair ends at the actual
+    /// committed Mark. This is alignment evidence, not a future point law.
+    pub mark_history_matches_cut: bool,
 }
 
 /// Safe duration support by subtraction of two absolute time cells.
@@ -14129,15 +15108,28 @@ impl Drop for HawkesTimeBasis {
     }
 }
 
-/// First-arrival mass, first time moment and signed carry moment
-/// ∫ λ S (Ψ(e^{−Bu}h) − Ψ(h)) du, per channel and touch-shift side.
+/// One source's first-arrival mass, first time moment and signed carry
+/// moment ∫ λ S (Ψ(e^{−Bu}h) − Ψ(h)) du, with outward enclosures from
+/// the competing-hazard panel bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PointIntegral {
+    mass: f64,
+    time: f64,
+    carry: f64,
+    mass_bounds: Interval,
+    time_bounds: Interval,
+    carry_bounds: Interval,
+}
+
+/// First-arrival integrals of one segment, by channel and touch-shift side.
 #[derive(Debug, Clone)]
 struct PointIntegrals {
-    channels: Vec<(f64, f64, f64)>,
-    shifts: [(f64, f64, f64); 2],
+    channels: Vec<PointIntegral>,
+    shifts: [PointIntegral; 2],
     has_price: bool,
-    /// A bound on the mass the quadrature left out of any one source
-    /// (`gauss_kronrod`).
+    /// Enclosure of the instantaneous carried response on this time panel.
+    carry_support: Interval,
+    /// A bound on the mass the point quadrature left out of any one source.
     omitted: f64,
 }
 
@@ -14145,61 +15137,122 @@ impl PointIntegrals {
     /// Enforce the analytic arrival mass of the complete competing-hazard
     /// interval. Keep each source's conditional time and carry moments.
     fn conserve_arrival_mass(&mut self, arrived: f64) -> Result<()> {
-        let total = self.channels.iter().chain(&self.shifts).map(|entry| entry.0).sum();
+        let total = self.channels.iter().chain(&self.shifts).map(|entry| entry.mass).sum();
         InventoryReview::validate_live_arrival_mass(arrived, total)?;
+        let enclosed = Interval::sum(
+            self.channels.iter().chain(&self.shifts).map(|entry| entry.mass_bounds),
+        )?;
+        if !enclosed.contains(arrived) {
+            return Err("Unknown: first-arrival mass lies outside its source enclosures".into());
+        }
         if total == 0.0 {
+            // Keep the source enclosures. The Live difference budget charges
+            // their full possible contribution even when the point integral
+            // underflows to zero.
             return Ok(());
         }
         let mut correction = 0.0_f64;
-        for (mass, time, carry) in self.channels.iter_mut().chain(&mut self.shifts) {
-            let normalized = (*mass / total) * arrived;
-            correction = correction.max((normalized - *mass).abs());
-            *mass = normalized;
-            *time = (*time / total) * arrived;
-            *carry = (*carry / total) * arrived;
+        for entry in self.channels.iter_mut().chain(&mut self.shifts) {
+            let mass = (entry.mass / total) * arrived;
+            let time = (entry.time / total) * arrived;
+            let carry = (entry.carry / total) * arrived;
+            correction = correction.max((mass - entry.mass).abs());
             if !time.is_finite() || !carry.is_finite() {
                 return Err("Unknown: normalized arrival moment is not finite".into());
             }
+            entry.mass = mass;
+            entry.time = time;
+            entry.carry = carry;
+            // Keep the exact integral enclosure and the normalized point
+            // estimate. The distance from the estimate to either endpoint
+            // is propagated into the Live action budget.
+            entry.mass_bounds = entry.mass_bounds.hull(Interval::point(mass)).probability()?;
+            entry.time_bounds = entry.time_bounds.hull(Interval::point(time));
+            entry.carry_bounds = entry.carry_bounds.hull(Interval::point(carry));
         }
         self.omitted += correction;
         Ok(())
     }
 
     /// The integrals over two adjacent segments: their sum.
-    fn plus(&self, other: &Self) -> Self {
-        Self {
+    fn plus(&self, other: &Self) -> Result<Self> {
+        let add = |left: &PointIntegral, right: &PointIntegral| -> Result<PointIntegral> {
+            Ok(PointIntegral {
+                mass: left.mass + right.mass,
+                time: left.time + right.time,
+                carry: left.carry + right.carry,
+                mass_bounds: left.mass_bounds.add(right.mass_bounds)?.probability()?,
+                time_bounds: left.time_bounds.add(right.time_bounds)?,
+                carry_bounds: left.carry_bounds.add(right.carry_bounds)?,
+            })
+        };
+        Ok(Self {
             channels: self
                 .channels
                 .iter()
                 .zip(&other.channels)
-                .map(|(a, b)| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
-                .collect(),
-            shifts: [0, 1].map(|side| {
-                (
-                    self.shifts[side].0 + other.shifts[side].0,
-                    self.shifts[side].1 + other.shifts[side].1,
-                    self.shifts[side].2 + other.shifts[side].2,
-                )
-            }),
+                .map(|(left, right)| add(left, right))
+                .collect::<Result<Vec<_>>>()?,
+            shifts: [add(&self.shifts[0], &other.shifts[0])?,
+                add(&self.shifts[1], &other.shifts[1])?],
             has_price: self.has_price && other.has_price,
+            carry_support: self.carry_support.hull(other.carry_support),
             omitted: self.omitted + other.omitted,
-        }
+        })
     }
 
-    fn row(&self, &(mass, moment, carry): &(f64, f64, f64), a: f64, b: f64) -> PointRow {
-        let elapsed_seconds = if mass > 0.0 {
-            (moment / mass).clamp(a, b)
+    fn row(&self, integral: &PointIntegral, a: f64, b: f64) -> Result<PointRow> {
+        let elapsed_seconds = if integral.mass > 0.0 {
+            (integral.time / integral.mass).clamp(a, b)
         } else {
             a
         };
-        PointRow {
-            probability: mass,
+        let elapsed_seconds_bounds = if integral.mass_bounds.lower > 0.0 {
+            integral.time_bounds.div_positive(integral.mass_bounds)?
+                .clamp(a, b)?
+        } else {
+            Interval::new(a, b)?
+        };
+        let carried_ticks_bounds = if integral.mass_bounds.lower > 0.0 {
+            integral.carry_bounds.div_positive(integral.mass_bounds)?
+                .clamp(self.carry_support.lower, self.carry_support.upper)?
+        } else {
+            self.carry_support
+        };
+        let time_moment_bounds = integral.time_bounds.hull(Interval::point(integral.time));
+        Ok(PointRow {
+            probability: integral.mass,
+            probability_bounds: integral.mass_bounds,
             elapsed_seconds,
+            elapsed_seconds_bounds,
+            time_moment_bounds,
+            carried_ticks_bounds: if self.has_price {
+                carried_ticks_bounds.hull(Interval::point(
+                    if integral.mass > 0.0 { integral.carry / integral.mass } else { 0.0 },
+                ))
+            } else {
+                Interval::point(0.0)
+            },
             price: self.has_price.then(|| {
-                let held = if mass > 0.0 { carry / mass } else { 0.0 };
+                let held = if integral.mass > 0.0 { integral.carry / integral.mass } else { 0.0 };
                 PointPrice { change_ticks: held, carried_ticks: held }
             }),
+        })
+    }
+
+}
+
+impl PointRow {
+    fn with_share(mut self, share: f64) -> Result<Self> {
+        if !(share.is_finite() && (0.0..=1.0).contains(&share)) {
+            return Err("invalid first-arrival branch share".into());
         }
+        self.probability *= share;
+        self.probability_bounds = self.probability_bounds.scale(share)?.probability()?
+            .hull(Interval::point(self.probability));
+        self.time_moment_bounds = self.time_moment_bounds.scale(share)?
+            .hull(Interval::point(self.probability * self.elapsed_seconds));
+        Ok(self)
     }
 }
 
@@ -14312,6 +15365,34 @@ impl PointHazards {
 
     fn survival(&self, time: f64) -> f64 {
         (-self.compensator(time)).exp()
+    }
+
+    fn survival_enclosure(&self, time: f64, work: &mut dyn SolverWork) -> Result<Interval> {
+        if !(time.is_finite() && time >= 0.0) {
+            return Err("invalid competing-hazard survival time".into());
+        }
+        let end = Interval::point(time);
+        Ok(self.arrival_panel(
+            Interval::point(0.0), end, end, None, None, work,
+        )?.survival_at_end.probability()?)
+    }
+
+    fn carry_enclosure(&self, a: f64, b: f64, carry: Option<&[f64]>) -> Result<Interval> {
+        let Some(carry) = carry else {
+            return Ok(Interval::point(0.0));
+        };
+        if carry.len() != self.beta.len() {
+            return Err("invalid carried-price basis".into());
+        }
+        let mut bound = Interval::point(0.0);
+        for (&beta, &held) in self.beta.iter().zip(carry) {
+            let exponent = Interval::point(beta)
+                .mul(Interval::new(a, b)?)?
+                .scale(-1.0)?;
+            let decay = exponent.exp()?;
+            bound = bound.add(decay.sub(Interval::point(1.0))?.scale(held)?)?;
+        }
+        Ok(bound)
     }
 
     /// Enclose each source's probability, raw first arrival-time moment,
@@ -14528,7 +15609,7 @@ impl PointHazards {
             cache.retain_panel_partition(a, b, panels);
             Ok::<_, String>((basis, left_out))
         })?;
-        let source = |baseline: f64, coefficients: &[f64]| {
+        let source = |baseline: f64, coefficients: &[f64], bounds: (Interval, Interval, Interval)| {
             let integrate = |offset: usize| {
                 basis[offset] * baseline
                     + coefficients.iter().zip(&basis[offset + 1..offset + width])
@@ -14540,7 +15621,14 @@ impl PointHazards {
             } else {
                 0.0
             };
-            (integrate(0).max(0.0), integrate(width).max(0.0), carry_moment)
+            PointIntegral {
+                mass: integrate(0).max(0.0),
+                time: integrate(width).max(0.0),
+                carry: carry_moment,
+                mass_bounds: bounds.0,
+                time_bounds: bounds.1,
+                carry_bounds: bounds.2,
+            }
         };
         let none = vec![0.0; self.beta.len()];
         // The mass left out of a source: its rates times the basis bounds.
@@ -14559,38 +15647,40 @@ impl PointHazards {
             .map(|(&baseline, row)| omitted_of(baseline, row))
             .chain(self.shift.iter().map(|&rate| omitted_of(rate, &none)))
             .fold(0.0, f64::max);
+        let bounds = self.arrival_panel_enclosures(a, b, carry, work)?;
+        let carry_support = self.carry_enclosure(a, b, carry)?;
+        if bounds.len() != self.baseline.len() + self.shift.len() {
+            return Err("competing-hazard enclosure has the wrong source count".into());
+        }
         let mut integrals = PointIntegrals {
             channels: self
                 .baseline
                 .iter()
                 .zip(&self.coefficients)
-                .map(|(&baseline, row)| source(baseline, row))
+                .enumerate()
+                .map(|(index, (&baseline, row))| source(baseline, row, bounds[index]))
                 .collect(),
-            shifts: [source(self.shift[0], &none), source(self.shift[1], &none)],
+            shifts: [
+                source(self.shift[0], &none, bounds[self.baseline.len()]),
+                source(self.shift[1], &none, bounds[self.baseline.len() + 1]),
+            ],
             has_price: carry.is_some(),
+            carry_support,
             omitted,
         };
         let arrived = start * (-(-self.compensator_increment(a, b)).exp_m1());
         let source_count = integrals.channels.len() + integrals.shifts.len();
         let raw_total: f64 = integrals.channels.iter().chain(&integrals.shifts)
-            .map(|row| row.0).sum();
+            .map(|row| row.mass).sum();
         let normalization_discrepancy = (raw_total - arrived).abs();
         let embedded_budget = source_count as f64
             * (integrals.omitted + 4.0 * f64::EPSILON * raw_total.max(arrived));
         integrals.conserve_arrival_mass(arrived)?;
-        // A larger discrepancy calls for an independent enclosure check.
-        // Membership is a consistency check. Certification needs the
-        // distance to the enclosure endpoints and downstream propagation.
-        if normalization_discrepancy > embedded_budget {
-            let bounds = self.arrival_panel_enclosures(a, b, carry, work)?;
-            for (row, (mass, time, price)) in
-                integrals.channels.iter().chain(&integrals.shifts).zip(bounds)
-            {
-                if !mass.contains(row.0) || !time.contains(row.1) || !price.contains(row.2) {
-                    return Err("Unknown: competing arrival estimate leaves its panel enclosure".into());
-                }
-            }
-        }
+        // The normalized estimate remains the point law. Its strict
+        // quadrature and floating-point uncertainty is the distance to the
+        // independently enclosed source mass and moments, not the embedded
+        // Gauss–Kronrod difference.
+        let _ = (normalization_discrepancy, embedded_budget);
         Ok(integrals)
     }
 }

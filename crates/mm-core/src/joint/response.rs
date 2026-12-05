@@ -289,6 +289,22 @@ pub struct DepthLevelTransition {
     pub quantity_atoms: [Option<i64>; 2],
 }
 
+/// Feasible queue effects retained from one real aggregate trade aligned
+/// with a real same-millisecond L2 transition. These bounds do not assign
+/// probability to a FIFO split or order the trade against other events in
+/// the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FifoEventSupport {
+    pub record_sequence: u64,
+    pub trade_id: u64,
+    pub resting_side: usize,
+    pub price_atoms: i64,
+    pub level_quantity_atoms: [Option<i64>; 2],
+    pub ordinary_service_lots: [u64; 2],
+    pub queue_removal_ahead_lots: [u64; 2],
+    pub trades_complete: bool,
+}
+
 /// Observed changes in a depth batch. Exchange transaction time can associate
 /// this batch with aggregate prints. It cannot order them within the batch
 /// or distinguish cancellations from additions and executions at a level.
@@ -343,6 +359,85 @@ impl DepthTransition {
         let displayed_lots = u64::try_from(before_atoms / lot_atoms)
             .map_err(|_| "public depth FIFO support overflow")?;
         Ok(Some([0, queue_ahead_lots.min(displayed_lots)]))
+    }
+
+    /// Pair a retained trade receipt with this real L2 transition and
+    /// return only the queue-effect support justified by both observations.
+    pub fn fifo_event_support(
+        &self,
+        trade_id: u64,
+        price_atoms: i64,
+        queue_ahead_lots: u64,
+        lot_atoms: i64,
+    ) -> Result<Option<FifoEventSupport>> {
+        let Some(trade) = self.same_millisecond_trades.iter()
+            .find(|trade| trade.trade_id == trade_id)
+        else {
+            return Ok(None);
+        };
+        if !trade.valid()
+            || trade.transaction_ms != self.exchange_transaction_ms
+        {
+            return Err("misaligned public trade and depth FIFO evidence".into());
+        }
+        if trade.price_atoms != price_atoms {
+            return Ok(None);
+        }
+        let resting_side = usize::from(trade.side > 0);
+        let Some(level) = self.levels[resting_side].iter()
+            .find(|level| level.price_atoms == price_atoms)
+        else {
+            return Ok(None);
+        };
+        let ordinary_service_lots = trade.ordinary_service_lots_support(lot_atoms)?;
+        let queue_removal_ahead_lots = self.queue_removal_ahead_lots_support(
+            resting_side, price_atoms, queue_ahead_lots, lot_atoms,
+        )?.ok_or("aligned depth level lost its queue support")?;
+        Ok(Some(FifoEventSupport {
+            record_sequence: self.record_sequence,
+            trade_id,
+            resting_side,
+            price_atoms,
+            level_quantity_atoms: level.quantity_atoms,
+            ordinary_service_lots,
+            queue_removal_ahead_lots,
+            trades_complete: self.trades_complete,
+        }))
+    }
+
+    /// Whether this observed transition ends at the committed Core book.
+    /// This checks only the retained L2 coordinates. It does not identify a
+    /// future transition law or turn the net delta into a cancellation mark.
+    pub fn ends_at_book(&self, book: &crate::facts::Book) -> bool {
+        let Some(coverage) = book.coverage.as_ref() else {
+            return false;
+        };
+        let Some(bid) = book.bids.last_key_value().map(|(price, _)| *price) else {
+            return false;
+        };
+        let Some(ask) = book.asks.first_key_value().map(|(price, _)| *price) else {
+            return false;
+        };
+        if book.invalid.is_some()
+            || self.epoch != book.epoch
+            || self.depth_sequences[1] != book.sequence
+            || self.receive_ns[1] != book.receive_ns
+            || self.bbo_atoms[1] != [bid, ask]
+            || self.coverage_atoms[1] != [coverage.bid_floor, coverage.ask_ceiling]
+        {
+            return false;
+        }
+        self.levels.iter().enumerate().all(|(side, levels)| {
+            levels.iter().all(|level| {
+                let Some(expected) = level.quantity_atoms[1] else {
+                    return true;
+                };
+                let observed = if side == 0 { &book.bids } else { &book.asks };
+                observed.iter()
+                    .find_map(|(price, quantity)| (*price == level.price_atoms).then_some(*quantity))
+                    .unwrap_or(0) == expected
+            })
+        })
     }
 
     pub fn observe(

@@ -6,6 +6,7 @@ use crate::{
     contracts::Contract,
     control::{
         execution::{ExecutionBelief, OrderFact},
+        interval::Interval,
         market::{MarketState, Touch},
         model::{Model, ReplacementMarket},
         select::{Choice, ControlInputs, Decision},
@@ -3282,18 +3283,32 @@ impl State {
                 .map_err(|_| "Unknown: terminal disposal does not cover the reference lattice")?;
             let waiting_position = lots.checked_mul(inputs.lot_atoms)
                 .ok_or("reference waiting exposure overflow")?;
-            let waiting_capital = contract.position_margin_at_mark(waiting_position, mark)?
-                as f64 / money_scale;
-            let wait = match previous_wait.and_then(|rows| rows.get(lots, waiting_capital)) {
+            let waiting_capital_atoms = contract.position_margin_at_mark(waiting_position, mark)?;
+            let waiting_money_units = 10_i128
+                .checked_pow(u32::from(contract.money_decimals))
+                .ok_or("reference waiting money scale overflow")?;
+            let waiting_capital_bounds = Interval::from_integer(waiting_capital_atoms)
+                .div_positive(Interval::from_integer(waiting_money_units))?;
+            let waiting_capital = waiting_capital_atoms as f64 / money_scale;
+            let wait_law = match previous_wait.and_then(|rows| {
+                rows.get(lots, waiting_capital, waiting_capital_bounds)
+            }) {
                 Some(wait) => wait,
-                None => review.wait_law(lots, waiting_capital, constraints, &mut work)?,
+                None => review.wait_law(
+                    lots,
+                    waiting_capital,
+                    waiting_capital_bounds,
+                    constraints,
+                    &mut work,
+                )?,
             };
             if let Some(rows) = &mut next_wait {
-                rows.push(waiting_capital, wait);
+                rows.push(waiting_capital, waiting_capital_bounds, wait_law);
             }
             states.push(InventoryState {
                 lots,
-                wait,
+                wait: wait_law.point,
+                wait_rate_bounds: wait_law.rate_bounds,
                 disposal: settlement.terminal[index].disposal.clone(),
                 reference_action: None,
             });

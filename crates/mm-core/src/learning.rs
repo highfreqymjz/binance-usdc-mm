@@ -75,6 +75,7 @@ pub fn execution_increments(before: &State, event: &Event, after: &State) -> Res
             "receipt": intent.receipt,
             "certificate": intent.decision_certificate,
             "attempted_ns": intent.attempted_ns,
+            "sent_ns": intent.sent_ns,
             "confirmation_receive_ns": confirmation_receive_ns,
             "direct_response_receive_ns": direct_response_receive_ns,
             "effect_delay_ns": effect_delay_ns,

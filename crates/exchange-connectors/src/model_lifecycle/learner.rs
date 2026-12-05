@@ -1098,6 +1098,8 @@ pub(super) struct ExecutionInputs {
     residual: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
+    /// The official schedule currently active for a new frozen fee law.
+    fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -1410,7 +1412,7 @@ impl ExecutionStatistics {
     /// re-estimated at the public cadence. Counts `law` only reports as
     /// evidence (fills, cancels, exposure, tracked orders) are not part of
     /// it. A statistic added to `law` belongs here too.
-    fn law_inputs(&self) -> ExecutionInputs {
+    fn law_inputs(&self, fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>) -> ExecutionInputs {
         ExecutionInputs {
             entry_revision: self.entry.revision,
             outcomes: self.outcomes,
@@ -1421,7 +1423,8 @@ impl ExecutionStatistics {
             ),
             commands: self.commands.inputs(),
             residual: self.labels.residual_inputs(),
-            fee_residual_observations: self.labels.fee_residual_observations(),
+            fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
+            fee_schedule,
         }
     }
 
@@ -1441,11 +1444,20 @@ impl ExecutionStatistics {
             ("queue generations", labels(self.queue_removal.reached_generations, self.queue_removal.unreached_generations), installed),
             (
                 "booked-fee observations",
-                self.labels.fee_residual_observations(),
+                law.fee_residual.schedule.map_or(law.fee_residual.observations, |schedule| {
+                    self.labels.fee_residual_observations_for(Some(schedule))
+                }),
                 law.fee_residual.observations,
             ),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
+            .or_else(|| {
+                let held = self.labels.fill_residual_information_labels();
+                let installed = law.fill_price_residual.information.map(|information| information.labels);
+                (0..2).find(|&side| held[side] < installed[side]).map(|side| {
+                    format!("fewer matured fill-price residual blocks on side {side} than the law in force")
+                })
+            })
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
                 law.confirmation_latency.as_ref().is_some_and(|latency| {
                     self.commands.own_samples(*operation) < latency.basis[*operation].own_samples
@@ -1453,7 +1465,12 @@ impl ExecutionStatistics {
             }).map(|(_, name)| format!("fewer matured {name} commands than the law in force")))
     }
 
-    fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
+    fn law(
+        &self,
+        market: &MarketStatistics,
+        through: Watermark,
+        fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+    ) -> Result<ExecutionLaw> {
         // The public base law needs displayed exposure on both sides; until
         // then the queue ahead has no removal law (Unknown, never a default).
         let removal = &market.level_removal;
@@ -1481,7 +1498,7 @@ impl ExecutionStatistics {
         Ok(ExecutionLaw {
             queue_removal,
             fill_price_residual: self.labels.fill_price_residual(),
-            fee_residual: self.labels.fee_residual_law()?,
+            fee_residual: self.labels.fee_residual_law(fee_schedule)?,
             confirmation_latency: Some(self.commands.law()?),
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
@@ -3557,7 +3574,8 @@ impl LearnerState {
         // sufficient statistics stay and nothing is consumed twice. A fee
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
-        self.execution.labels.observe(cut.0, state, &interruption, state, &self.execution.entry)?;
+        self.execution.entry.invalidate_decision_fill_history();
+        self.execution.labels.resume_after_gap(state, &self.execution.entry)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -3623,8 +3641,11 @@ impl LearnerState {
     }
 
     /// Inputs for the next model’s private execution laws (`ExecutionStatistics::law_inputs`).
-    pub(super) fn execution_inputs(&self) -> ExecutionInputs {
-        self.execution.law_inputs()
+    pub(super) fn execution_inputs(&self, state: &State) -> ExecutionInputs {
+        let fee_schedule = mm_core::control::reward::MakerFee::new(
+            &state.config.contract, state.clock_ns,
+        ).ok().map(|fee| fee.schedule_identity());
+        self.execution.law_inputs(fee_schedule)
     }
 
     /// The touch counts so far: what the touch laws in force are tested on.
@@ -3702,7 +3723,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after, &execution.entry)?;
+        execution.labels.observe(sequence, before, event, after, cut, &execution.entry)?;
         execution.commands.observe_channel(event);
         execution.revaluations.observe(before, event, after);
         if matches!(event, Event::Restart) {
@@ -4310,7 +4331,13 @@ impl ControlSolver {
             // give back: answer times, exposure and queue generations.)
             let execution = match &withheld {
                 Some((installed, _)) => Ok(installed.clone()),
-                None => current.execution.law(&current.statistics, through.clone()),
+                None => {
+                    let fee_schedule = mm_core::control::reward::MakerFee::new(
+                        &state.config.contract,
+                        state.clock_ns,
+                    ).ok().map(|fee| fee.schedule_identity());
+                    current.execution.law(&current.statistics, through.clone(), fee_schedule)
+                }
             };
             match execution {
                 Ok(execution) => {

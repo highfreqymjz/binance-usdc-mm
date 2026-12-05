@@ -215,6 +215,10 @@ pub struct InventoryState {
     /// Expected scored reward and expected seconds of waiting one review
     /// here (`kernel::InventoryReview::wait_law`).
     pub(crate) wait: (f64, f64),
+    /// Numerical enclosure of the no-order score rate used as continuous
+    /// holding flow by the finite-horizon calendar. Missing when the
+    /// review's conditional row moments cannot be enclosed strictly.
+    pub(crate) wait_rate_bounds: Option<Interval>,
     pub(crate) disposal: ValueVector,
     /// The quote the published reference policy posts from here; None: Wait.
     pub(crate) reference_action: Option<ReferenceQuote>,
@@ -762,7 +766,13 @@ impl InventoryBoundary {
 impl InventoryPolicy {
     fn validate(&self) -> Result<()> {
         if self.states.is_empty() || self.states.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
-            || self.states.iter().any(|state| !(state.wait.0.is_finite() && state.wait.1.is_finite() && state.wait.1 > 0.0))
+            || self.states.iter().any(|state| {
+                !(state.wait.0.is_finite() && state.wait.1.is_finite() && state.wait.1 > 0.0)
+                    || state.wait_rate_bounds.is_some_and(|bounds| {
+                        bounds.validate().is_err()
+                            || !bounds.contains(state.wait.0 / state.wait.1)
+                    })
+            })
         {
             return Err("invalid reference inventory states".into());
         }
@@ -1488,6 +1498,34 @@ impl PointValueStrip<'_> {
             .add(share.mul(difference(node + 1, true)?)?)
     }
 
+    /// Bound how much one published adjacent-inventory difference can move
+    /// between the point mean read and any admissible mean in a time window
+    /// contained by one affine calendar segment.
+    pub(crate) fn difference_variation_on(
+        &self,
+        at: (usize, f64),
+        lower: f64,
+        upper: f64,
+        low: i64,
+    ) -> Result<f64> {
+        if !(lower.is_finite() && upper.is_finite() && lower <= upper) {
+            return Err("invalid time window for an inventory-difference read".into());
+        }
+        let first = self.segment(lower)?;
+        let mut last = self.segment(upper)?;
+        if upper > lower && last.1 == 0.0 && last.0 > 0 {
+            last = (last.0 - 1, 1.0);
+        }
+        if first.0 != last.0 {
+            return Err("Unknown: conditional time window crosses inventory-value knots".into());
+        }
+        let center = self.difference_enclosure_on(at, low)?;
+        let range = self.difference_enclosure_on(first, low)?
+            .hull(self.difference_enclosure_on(last, low)?);
+        let variation = range.sub(center)?;
+        Ok(variation.lower.abs().max(variation.upper.abs()).next_up())
+    }
+
     /// A continuous time cell can collapse to its conditional first moment
     /// only inside a single affine segment. Its upper endpoint has no mass.
     pub(crate) fn affine_average(&self, lower: f64, upper: f64, mean: f64) -> Option<(usize, f64)> {
@@ -1510,6 +1548,11 @@ impl PointValueStrip<'_> {
         let state = self.offset(lots)?;
         if state == 0 || state >= self.steps.len() {
             return Err("Unknown: inventory curvature outside the decision's value window".into());
+        }
+        if self.cross.get(state - 1..state + 1)
+            .is_none_or(|pairs| pairs.iter().any(|&crosses_class| crosses_class))
+        {
+            return Err("Unknown: inventory curvature crosses closed inventory classes".into());
         }
         let width = self.reads.cross.len() - 1;
         Self::interpolate(at, |node, left_limit| {
@@ -2424,7 +2467,9 @@ impl InventoryPolicy {
             .map(|(state, point)| point.as_ref().and_then(|_| constraints.score(&state.disposal).ok()))
             .collect();
         let holding: Vec<Option<Interval>> = self.states.iter().map(|state| {
-            Interval::point(state.wait.0).div_positive(Interval::point(state.wait.1)).ok()
+            state.wait_rate_bounds.map(|bounds| {
+                bounds.hull(Interval::point(state.wait.0 / state.wait.1))
+            })
         }).collect();
         let mut certificates = Vec::new();
         certificates.try_reserve_exact(segments)
@@ -4464,6 +4509,7 @@ mod tests {
             .map(|(index, lots)| super::InventoryState {
                 lots,
                 wait: (0.5 + index as f64 * 0.5, 1.0),
+                wait_rate_bounds: Some(super::Interval::point(0.5 + index as f64 * 0.5)),
                 disposal: super::ValueVector::zero(),
                 reference_action: (quoted_state == Some(index)).then_some(super::ReferenceQuote {
                     inventory_lots: lots,
@@ -4738,6 +4784,7 @@ mod tests {
         let states = [-1, 0, 1].into_iter().map(|lots| InventoryState {
             lots,
             wait: (0.0, 1.0),
+            wait_rate_bounds: Some(Interval::point(0.0)),
             disposal: ValueVector::zero(),
             reference_action: None,
         }).collect();

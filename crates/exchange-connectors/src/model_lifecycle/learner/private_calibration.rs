@@ -37,6 +37,12 @@ fn covered(state: &State) -> bool {
     state.book.invalid.is_none() && !state.public_sources.values().any(|source| source.identified_gap())
 }
 
+fn decision_floor_ns(state: &State) -> u64 {
+    state.model.as_ref().map_or(state.clock_ns, |model| {
+        state.clock_ns.saturating_sub(model.support.maximum_market_age_ns)
+    })
+}
+
 // ---------------------------------------------------------------- information
 
 /// The information state of one calibrated scalar θ (final design §12).
@@ -268,7 +274,7 @@ impl OutcomeShares {
 // ---------------------------------------------------------------- clocks
 
 /// A delay law kept at the resolution its own sample can resolve, not as a
-/// list: the local delays from a decision cut to its durable send attempt,
+/// list: the local delays from a decision cut to durable socket Send,
 /// the order-entry channel's round trips, and each operation's own settled
 /// commands (#409 M4: sufficient statistics, no unbounded sample store).
 ///
@@ -421,7 +427,7 @@ impl OwnClock {
 /// S₀ (`ChannelClock::survival`) on [0, T]: a round trip longer than T
 /// would have timed out, and the predictive mass beyond the last sample is
 /// the mass not answered by T. It is a labelled structural hypothesis: "a
-/// command's answer clock, from its durable send attempt, is distributed as
+/// command's answer clock, from durable socket Send, is distributed as
 /// those round trips". The requests share the order requests' host name
 /// and HTTP connection pool (`rest::Client::request` on the write driver's
 /// client); they are public reads that count against the IP request weight
@@ -434,16 +440,15 @@ impl OwnClock {
 /// weight, exceeds one grid step; the rest is in the discretization.
 ///
 /// Calibration of the base law: proportional hazards on the operation's
-/// own matured commands, intensity R·λ₀(t) with t from the attempt, a
-/// command not answered directly being censored at T (or where it was
-/// given up). With Λ₀ = −ln S₀ an answer at t contributes ln R − RΛ₀(t) and
-/// a censored one −RΛ₀(t); a Gamma prior on R is conjugate,
+/// own matured commands, intensity R·λ₀(t) with t from Send. A command not
+/// answered directly is censored at T (or where it was given up). With
+/// Λ₀ = −ln S₀, an answer at t contributes ln R − RΛ₀(t) and a censored
+/// one −RΛ₀(t); a Gamma prior on R is conjugate,
 /// R̂ = (h₀ + answers)/(I₀ + ΣΛ₀), and under the base law Λ₀(T) has mean 1
 /// whatever S₀ is, so the prior (I₀, h₀) = (1, 1) is one answer at the
-/// base law. The base law is shifted by L, the measured local delay from
-/// the cut to the durable attempt (`ClockSketch`); before the first sent
-/// command no local delay is measured and it is from the attempt
-/// (`CommandLawBasis::local_samples` = 0).
+/// base law. The decision-to-Send delay is measured as L and shifts the
+/// resulting answer clock from the cut. Before the first measured send, the
+/// base law remains at Send (CommandLawBasis.local_samples = 0).
 ///
 /// Replacement by own commands (final design §6: calibrated and step by
 /// step replaced): the operation's own matured commands give the empirical
@@ -518,7 +523,7 @@ pub(super) struct CommandCalibration {
 const HAZARD_PRIOR: (f64, f64) = (1.0, 1.0);
 
 const CHANNEL_HYPOTHESIS: &str = concat!(
-    "a command's answer clock, from its durable send attempt, is distributed as the observed round trips of the ",
+    "a command's answer clock, from durable socket Send, is distributed as the observed round trips of the ",
     "periodic GET /fapi/v1/time on the same REST client; the outcome mass is not given by it and keeps the support ",
     "of the venue's rules",
 );
@@ -540,7 +545,7 @@ const CHANNEL_NOT_SHARED: &str = concat!(
 );
 const CHANNEL_CLOCK: &str = concat!(
     "a round trip bounds the effect from above only: the law is the law of 'proven effective by t'; the one-way ",
-    "effect time is not observed",
+    "effect time is represented separately by the venue's effective-time interval when available",
 );
 
 /// The base law against each operation's own matured commands, on the same
@@ -827,7 +832,6 @@ impl CommandCalibration {
         }
         let (Some(decided), Some(attempted)) =
             (record["certificate"]["checked_ns"].as_u64(), record["attempted_ns"].as_u64()) else { return };
-        let Some(local_ns) = attempted.checked_sub(decided) else { return };
         let seconds = |ns: u64| ns as f64 / 1e9;
         let at_ns = record["clock_ns"].as_u64().unwrap_or(0);
         let answer = match record["status"].as_str() {
@@ -835,10 +839,6 @@ impl CommandCalibration {
             Some("Abandoned") => false,
             _ => return,
         };
-        let follow_up_ns = record["confirmation_receive_ns"].as_u64()
-            .filter(|_| answer)
-            .unwrap_or(at_ns);
-        let Some(follow_up) = follow_up_ns.checked_sub(attempted).map(seconds) else { return };
         if operation == 0 && !answer {
             self.posts_unanswered_after_attempt = self.posts_unanswered_after_attempt.saturating_add(1);
         }
@@ -852,13 +852,21 @@ impl CommandCalibration {
                 _ => {}
             }
         }
+        let Some(sent) = record["sent_ns"].as_u64().filter(|&sent| decided <= attempted && attempted <= sent) else {
+            return;
+        };
+        let follow_up_ns = record["confirmation_receive_ns"].as_u64()
+            .filter(|_| answer)
+            .unwrap_or(at_ns);
+        let Some(follow_up) = follow_up_ns.checked_sub(sent).map(seconds) else { return };
+        let local_ns = sent - decided;
         self.local.insert(seconds(local_ns));
         // A terminal private observation can stop tracking the write before
         // the HTTP result is observed. Its elapsed time censors that clock.
         let timeout = self.request_timeout_ns.map(seconds);
         let direct = record["direct_response_receive_ns"].as_u64()
             .filter(|_| answer)
-            .and_then(|received| received.checked_sub(attempted))
+            .and_then(|received| received.checked_sub(sent))
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
         let local_seconds = seconds(local_ns);
@@ -1115,9 +1123,9 @@ impl CommandCalibration {
                 channel_not_shared: CHANNEL_NOT_SHARED,
                 effect_time: CHANNEL_CLOCK,
                 clock_origin: if self.local.is_empty() {
-                    "durable attempt: no local delay from the cut has been measured yet"
+                    "durable Send: no local delay from the cut has been measured yet"
                 } else {
-                    "decision cut: the base law after the measured local delays to the durable attempt"
+                    "decision cut: the base law after the measured local delays to durable Send"
                 },
                 local_samples: self.local.total,
                 local_atoms: self.local.atoms.len(),
@@ -1179,18 +1187,25 @@ struct CommandDelayLawStatus {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResidualBlock {
-    /// The latest endpoint of the block's labels.
+    /// Bounds on the shared public path.
+    #[serde(default)]
+    from_ns: u64,
     through_ns: u64,
     lots: f64,
     residual_lots: f64,
+    #[serde(default)]
+    forward_lots: f64,
+    #[serde(default)]
+    forward_base: f64,
+    #[serde(default)]
+    forward_corrected: f64,
 }
 
 /// The fill-conditional price residual of own fills on one side (final
 /// design §6, §12), in price ticks per filled lot.
 ///
 /// Label of one decision whose order was filled F lots in its step: the
-/// reference price (the coordinate of the frozen forecast: the Official
-/// Mark) at the decision's common endpoint minus the reference at the cut,
+/// reference price (in the frozen public response coordinate) at the decision's common endpoint minus the reference at the cut,
 /// minus the base forecast of that change given a filled lot
 /// (the frozen E[F·ΔM]/E[F] under the public conditional response).
 /// Base law: residual zero. Gaussian quasi-likelihood for its mean δ.
@@ -1201,15 +1216,17 @@ struct ResidualBlock {
 /// observation. With a common dispersion the estimate does not depend on
 /// it; the prior is one block at δ = 0 (I₀ = 1, h₀ = 0, in block units),
 /// so I′ = 1 + ρ(I − 1) + 1 per block.
-#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PriceResidual {
     information: Information,
+    // The old checkpoint stored only one open block.
     open: Option<ResidualBlock>,
+    #[serde(default)]
+    pending: VecDeque<ResidualBlock>,
     labels: u64,
     blocks: u64,
-    /// Forward squared error of the block means under the base law (zero)
-    /// and under the residual held before each block.
+    /// Forward squared errors on paired, decision-frozen forecasts.
     squared_error_base: f64,
     squared_error_corrected: f64,
 }
@@ -1221,30 +1238,57 @@ impl PriceResidual {
         self.information.estimate(RESIDUAL_PRIOR).unwrap_or(0.0)
     }
 
-    fn close(&mut self) {
-        let Some(block) = self.open.take() else { return };
-        if !(block.lots > 0.0) {
-            return;
-        }
+    fn close(&mut self, block: ResidualBlock) {
         let residual = block.residual_lots / block.lots;
         let held = self.ticks();
-        self.squared_error_base += residual * residual;
-        self.squared_error_corrected += (residual - held) * (residual - held);
+        if block.forward_lots > 0.0 {
+            self.squared_error_base += (block.forward_base / block.forward_lots).powi(2);
+            self.squared_error_corrected += (block.forward_corrected / block.forward_lots).powi(2);
+        }
         self.blocks = self.blocks.saturating_add(1);
         self.information.consume(block.through_ns, RESIDUAL_PRIOR, residual - held, 1.0, 1.0, residual);
     }
 
-    fn label(&mut self, decided_ns: u64, endpoint_ns: u64, lots: f64, residual_ticks: f64) {
+    fn rebind_open(&mut self) {
+        if let Some(block) = self.open.take() {
+            self.insert_block(block);
+        }
+    }
+
+    fn insert_block(&mut self, mut block: ResidualBlock) {
+        let first = self.pending.partition_point(|held| held.through_ns < block.from_ns);
+        let mut end = first;
+        while let Some(held) = self.pending.get(end).filter(|held| held.from_ns <= block.through_ns) {
+            block.from_ns = block.from_ns.min(held.from_ns);
+            block.through_ns = block.through_ns.max(held.through_ns);
+            block.lots += held.lots;
+            block.residual_lots += held.residual_lots;
+            block.forward_lots += held.forward_lots;
+            block.forward_base += held.forward_base;
+            block.forward_corrected += held.forward_corrected;
+            end += 1;
+        }
+        self.pending.drain(first..end);
+        self.pending.insert(first, block);
+    }
+
+    fn label(&mut self, decided_ns: u64, endpoint_ns: u64, lots: f64,
+        residual_ticks: f64, corrected_error: Option<f64>,
+    ) {
         if !(lots > 0.0 && residual_ticks.is_finite()) {
             return;
         }
-        if self.open.is_some_and(|block| decided_ns > block.through_ns) {
-            self.close();
-        }
-        let block = self.open.get_or_insert(ResidualBlock { through_ns: endpoint_ns, lots: 0.0, residual_lots: 0.0 });
-        block.through_ns = block.through_ns.max(endpoint_ns);
-        block.lots += lots;
-        block.residual_lots += lots * residual_ticks;
+        let paired = corrected_error.filter(|error| error.is_finite());
+        self.rebind_open();
+        self.insert_block(ResidualBlock {
+            from_ns: decided_ns,
+            through_ns: endpoint_ns,
+            lots,
+            residual_lots: lots * residual_ticks,
+            forward_lots: paired.map_or(0.0, |_| lots),
+            forward_base: paired.map_or(0.0, |_| lots * residual_ticks),
+            forward_corrected: paired.map_or(0.0, |error| lots * error),
+        });
         self.labels = self.labels.saturating_add(1);
     }
 }
@@ -1313,18 +1357,20 @@ enum StepEnd {
 #[serde(deny_unknown_fields)]
 struct ExecutionClock {
     anchor_ns: i128,
+    #[serde(default)]
+    receive_ns: Option<u64>,
     uncertainty_ms: u64,
     valid_until_ns: u64,
 }
 
 impl ExecutionClock {
-    fn at_cut(state: &State, through_ns: u64) -> Option<Self> {
+    fn at_cut(state: &State, decided_ns: u64) -> Option<Self> {
         let endpoint = "/fapi/v1/time";
         let proof = state.authority_sources.get(endpoint)?;
         if state.authority_faults.contains_key(endpoint)
             || proof.endpoint != endpoint
-            || proof.receive_ns > state.clock_ns
-            || proof.valid_until_ns.is_none_or(|until| through_ns >= until)
+            || proof.receive_ns > decided_ns
+            || proof.valid_until_ns.is_none_or(|until| decided_ns >= until)
         {
             return None;
         }
@@ -1339,6 +1385,7 @@ impl ExecutionClock {
         }
         Some(Self {
             anchor_ns: i128::from(proof.receive_ns) - i128::from(proof.wall_time_ns?),
+            receive_ns: Some(proof.receive_ns),
             uncertainty_ms,
             valid_until_ns: proof.valid_until_ns?,
         })
@@ -1351,7 +1398,9 @@ impl ExecutionClock {
             .checked_sub((i128::from(self.uncertainty_ms) + 2).checked_mul(NS_PER_MS)?)?;
         let upper = self.anchor_ns.checked_add(stamp)?
             .checked_add((i128::from(self.uncertainty_ms) + 3).checked_mul(NS_PER_MS)?)?;
-        Some([u64::try_from(lower).ok()?, u64::try_from(upper).ok()?])
+        // Compare the entire exchange timestamp envelope with the frozen
+        // boundaries. Clipping it would turn a straddling fill into a match.
+        Some([u64::try_from(lower.max(0)).ok()?, u64::try_from(upper).ok()?])
     }
 
     /// Exchange history interval [first_ms, end_ms) whose clock support can
@@ -1359,7 +1408,9 @@ impl ExecutionClock {
     /// conservative interval before a non-print label can mature.
     fn history_window_ms(self, start_ns: u64, end_ns: u64) -> Option<[u64; 2]> {
         const NS_PER_MS: i128 = 1_000_000;
-        if start_ns > end_ns || end_ns >= self.valid_until_ns {
+        if start_ns > end_ns || self.receive_ns.is_none_or(|receive| receive > start_ns)
+            || end_ns >= self.valid_until_ns
+        {
             return None;
         }
         let lower = i128::from(start_ns).checked_sub(self.anchor_ns)?
@@ -1416,9 +1467,19 @@ struct Closed {
     /// The latest local instant included in the frozen step.
     observed_ns: u64,
     effect_pending: bool,
+    /// The local receive clock can no longer order a late command receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clock_interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    competing_commands: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chosen_sent_before_end: Option<bool>,
     /// The step needs no print reconciliation, or Core has settled all
     /// orders that contributed to its fill forecast.
     fills_final: bool,
+    /// A WAL gap may have hidden executions or competing command effects.
+    #[serde(default)]
+    needs_history: bool,
     /// Ordinary lots printed at the order's price against it in the ending
     /// frame; None when a print there carried no ordinary quantity.
     served_lots: Option<i64>,
@@ -1439,6 +1500,10 @@ struct DecisionLabel {
     /// The frozen cut and the versions in force at it (`LabelVersion`, by
     /// the decision sequence that first froze them).
     decision_sequence: u64,
+    #[serde(default)]
+    core_cut_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_cut_clock_ns: Option<u64>,
     decided_ns: u64,
     version: u64,
     /// The chosen action and its order.
@@ -1458,6 +1523,9 @@ struct DecisionLabel {
     /// endpoint, while private fills can still be awaiting attribution.
     #[serde(deserialize_with = "Option::deserialize")]
     endpoint_reference_ticks: Option<f64>,
+    /// An interruption before the endpoint prevents a new price observation.
+    #[serde(default)]
+    endpoint_interrupted: bool,
     /// Clock proof captured with the decision. Missing proof means a late
     /// non-print fill cannot be assigned by timestamp and the label is
     /// censored once complete history proves the gap.
@@ -1487,6 +1555,8 @@ struct DecisionLabel {
 #[serde(deny_unknown_fields)]
 struct OtherSide {
     order_id: u64,
+    #[serde(default = "other_side_max_lots_default")]
+    max_lots: i64,
     #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1494,9 +1564,21 @@ struct OtherSide {
     probability: f64,
     joint_probability: f64,
     joint_lots: f64,
+    #[serde(default)]
+    base_lots: Option<f64>,
+    #[serde(default)]
+    corrected_lots: Option<f64>,
+    #[serde(default)]
+    lot_mark_ticks: Option<f64>,
+    #[serde(default)]
+    base_lot_mark_ticks: Option<f64>,
     filled_lots: i64,
     #[serde(default)]
     fills: Vec<u64>,
+}
+
+fn other_side_max_lots_default() -> i64 {
+    i64::MAX
 }
 
 /// The versions a decision was made under, kept once for the immature
@@ -1517,6 +1599,11 @@ struct LabelVersion {
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
     sequence: u64,
+    #[serde(default)]
+    state_sequence: u64,
+    /// History returned an existing booking whose first WAL record was lost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recovered_booking: bool,
     order_id: u64,
     #[serde(default, deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
@@ -1525,6 +1612,8 @@ struct UnplacedFill {
     trade_id: u64,
     #[serde(default)]
     execution_ms: Option<u64>,
+    #[serde(default)]
+    received_ns: Option<u64>,
     price: i64,
     side: i64,
     lots: i64,
@@ -1545,6 +1634,24 @@ impl DecisionLabel {
         self.command_id.is_none_or(|id| {
             state.commands.get(&id).and_then(|intent| intent.sent_ns).is_some_and(|sent| sent <= through_ns)
         })
+    }
+
+    fn command_sent_by_end(&self, state: &State, through_ns: u64) -> bool {
+        self.closed.as_ref().is_some_and(|closed| {
+            if closed.clock_interrupted {
+                closed.chosen_sent_before_end == Some(true)
+            } else {
+                self.command_sent_by(state, through_ns)
+            }
+        })
+    }
+
+    fn command_resolved(&self, state: &State) -> bool {
+        use mm_core::engine::CommandStatus;
+        self.command_id.is_none_or(|id| state.commands.get(&id).is_some_and(|intent| {
+            intent.status == CommandStatus::Confirmed
+                || (intent.status == CommandStatus::Rejected && self.action != LabelAction::Post)
+        }))
     }
 
     fn attribute_fill(&mut self, fill: UnplacedFill) -> bool {
@@ -1571,6 +1678,23 @@ impl DecisionLabel {
     }
 
     fn fill_time_match(&self, fill: UnplacedFill) -> FillTimeMatch {
+        if fill.recovered_booking {
+            let Some((clock, cut_ns, execution_ms)) = self.execution_clock
+                .zip(self.core_cut_clock_ns).zip(fill.execution_ms)
+                .map(|((clock, cut_ns), execution_ms)| (clock, cut_ns.max(self.decided_ns), execution_ms))
+            else {
+                return FillTimeMatch::Uncertain;
+            };
+            let Some([first_ns, last_ns]) = clock.transaction_range_ns(execution_ms) else {
+                return FillTimeMatch::Uncertain;
+            };
+            if last_ns <= cut_ns {
+                return FillTimeMatch::Outside;
+            }
+            if first_ns <= cut_ns || cut_ns >= clock.valid_until_ns {
+                return FillTimeMatch::Uncertain;
+            }
+        }
         if let Some(closed) = self.closed.as_ref()
             && matches!(closed.end, StepEnd::Print(_))
         {
@@ -1587,12 +1711,15 @@ impl DecisionLabel {
         else {
             return FillTimeMatch::Uncertain;
         };
+        if clock.history_window_ms(self.decided_ns, closed.observed_ns).is_none() {
+            return FillTimeMatch::Uncertain;
+        }
         let Some([first_ns, last_ns]) = clock.transaction_range_ns(execution_ms) else {
             return FillTimeMatch::Uncertain;
         };
-        if last_ns < self.decided_ns || first_ns > closed.observed_ns {
+        if last_ns <= self.decided_ns || first_ns > closed.observed_ns {
             FillTimeMatch::Outside
-        } else if first_ns >= self.decided_ns && last_ns <= closed.observed_ns {
+        } else if first_ns > self.decided_ns && last_ns <= closed.observed_ns {
             FillTimeMatch::Inside
         } else {
             FillTimeMatch::Uncertain
@@ -1602,7 +1729,7 @@ impl DecisionLabel {
 
 enum CompetingWrite {
     Clear,
-    Pending,
+    Pending(Vec<u64>),
     Effective,
     Unordered,
 }
@@ -1610,63 +1737,81 @@ enum CompetingWrite {
 /// Other writes on either covered generation can end the frozen exposure.
 /// Only unresolved attempts at the two adjacent cuts need to be inspected.
 fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: &Event, through_ns: u64) -> CompetingWrite {
-    use mm_core::{engine::CommandStatus, learning::{command_effect_delay_ns, command_result_receive_ns}};
+    use mm_core::{engine::CommandStatus, learning::command_result_receive_ns};
 
-    let order_ids = [Some(label.order_id), label.other.as_ref().map(|other| other.order_id)];
-    let mut pending = false;
+    let frozen = label.closed.as_ref().and_then(|closed| closed.competing_commands.as_deref());
+    if frozen.is_none() && label.closed.as_ref().is_some_and(|closed| closed.clock_interrupted) {
+        return if label.closed.as_ref().is_some_and(|closed| closed.effect_pending) {
+            CompetingWrite::Unordered
+        } else {
+            CompetingWrite::Clear
+        };
+    }
+    let live = [Some(label.order_id), label.other.as_ref().map(|other| other.order_id)]
+        .into_iter().flatten().flat_map(|id| {
+            before.attempted_commands_for_order(id).chain(after.attempted_commands_for_order(id))
+        });
+    let mut pending = Vec::new();
     let mut unordered = false;
-    for order_id in order_ids.into_iter().flatten() {
-        for id in before.attempted_commands_for_order(order_id).chain(after.attempted_commands_for_order(order_id)) {
-            if label.command_id == Some(id) {
-                continue;
-            }
-            let Some(intent) = after.commands.get(&id).or_else(|| before.commands.get(&id)) else { continue };
-            let (Action::Cancel { key } | Action::Amend { key, .. }) = &intent.command.action else { continue };
-            let Some(attempt_ns) = intent.attempted_ns.filter(|attempt| *attempt <= through_ns) else { continue };
-            if !label.covers_generation(key) || intent.sent_ns.is_some_and(|sent| sent > through_ns) {
-                continue;
-            }
-            match intent.status {
-                CommandStatus::Attempted | CommandStatus::Unknown => pending = true,
-                CommandStatus::Abandoned => unordered = true,
-                CommandStatus::Confirmed => {
-                    let receive_ns = command_result_receive_ns(event, id).unwrap_or(after.clock_ns);
-                    if receive_ns <= through_ns {
+    for id in frozen.into_iter().flatten().copied().chain(live.filter(|_| frozen.is_none())) {
+        if label.command_id == Some(id) || pending.contains(&id) {
+            continue;
+        }
+        let Some(intent) = after.commands.get(&id).or_else(|| before.commands.get(&id)) else {
+            unordered |= frozen.is_some();
+            continue;
+        };
+        let (Action::Cancel { key } | Action::Amend { key, .. }) = &intent.command.action else { continue };
+        let Some(attempt_ns) = intent.attempted_ns.filter(|attempt| *attempt <= through_ns) else { continue };
+        if !label.covers_generation(key) || intent.sent_ns.is_some_and(|sent| sent > through_ns) {
+            continue;
+        }
+        match intent.status {
+            CommandStatus::Attempted | CommandStatus::Unknown => pending.push(id),
+            CommandStatus::Abandoned => unordered = true,
+            CommandStatus::Confirmed => {
+                let bounds = label.execution_clock.and_then(|clock| {
+                    clock.history_window_ms(label.decided_ns, through_ns)?;
+                    clock.transaction_range_ns(intent.receipt.as_ref()?.effective_ms?)
+                });
+                if let Some([lower, upper]) = bounds {
+                    if upper <= through_ns {
                         return CompetingWrite::Effective;
                     }
-                    let bounds = intent.receipt.as_ref().and_then(|receipt| {
-                        command_effect_delay_ns(after, receipt, attempt_ns, receive_ns)
-                    });
-                    if let Some([lower, upper]) = bounds {
-                        if attempt_ns.saturating_add(upper) <= through_ns {
-                            return CompetingWrite::Effective;
-                        }
-                        if attempt_ns.saturating_add(lower) > through_ns {
-                            continue;
-                        }
+                    if lower > through_ns {
+                        continue;
                     }
+                }
+                // The ACK's receive ordering is usable only in the
+                // original clock domain. A restart can reset that clock.
+                if !label.closed.as_ref().is_some_and(|closed| closed.clock_interrupted)
+                    && command_result_receive_ns(event, id).is_some_and(|received| {
+                        attempt_ns <= received && received <= through_ns
+                    })
+                {
+                    return CompetingWrite::Effective;
+                }
+                unordered = true;
+            }
+            CommandStatus::Rejected => {
+                // A rejected amendment can still carry authoritative
+                // terminal evidence about the old exposure.
+                if intent.receipt.as_ref().is_some_and(|receipt| receipt.terminal)
+                    && before.orders.get(&key.id).is_some_and(|order| !order.order.terminal)
+                    && after.orders.get(&key.id).is_some_and(|order| {
+                        order.order.terminal && order.order.filled < order.order.total
+                    })
+                {
                     unordered = true;
                 }
-                CommandStatus::Rejected => {
-                    // A rejected amendment can still carry authoritative
-                    // terminal evidence about the old exposure.
-                    if intent.receipt.as_ref().is_some_and(|receipt| receipt.terminal)
-                        && before.orders.get(&key.id).is_some_and(|order| !order.order.terminal)
-                        && after.orders.get(&key.id).is_some_and(|order| {
-                            order.order.terminal && order.order.filled < order.order.total
-                        })
-                    {
-                        unordered = true;
-                    }
-                }
-                CommandStatus::Waiting | CommandStatus::Prepared => {}
             }
+            CommandStatus::Waiting | CommandStatus::Prepared => {}
         }
     }
     if unordered {
         CompetingWrite::Unordered
-    } else if pending {
-        CompetingWrite::Pending
+    } else if !pending.is_empty() {
+        CompetingWrite::Pending(pending)
     } else {
         CompetingWrite::Clear
     }
@@ -1815,7 +1960,19 @@ struct FeeScheduleScore {
     fee_money: Option<mm_core::control::interval::Interval>,
     notional_money: Option<mm_core::control::interval::Interval>,
     observations: u64,
+    /// Notional-weighted fee residual rate with forgetting estimated from
+    /// its own one-step-ahead errors.
+    #[serde(default)]
+    rate_information: Information,
+    #[serde(default)]
+    squared_error_base_money: f64,
+    #[serde(default)]
+    squared_error_corrected_money: f64,
+    #[serde(default)]
+    forward_observations: u64,
 }
+
+const FEE_RESIDUAL_PRIOR: (f64, f64) = (0.0, 0.0);
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1825,8 +1982,8 @@ pub(super) struct DecisionLabels {
     /// The versions those labels were frozen under.
     versions: BTreeMap<u64, LabelVersion>,
     unplaced_fills: Vec<UnplacedFill>,
-    /// The latest native trade id on the public trade stream.
-    last_print_id: Option<u64>,
+    #[serde(default, rename = "last_print_id")]
+    _legacy_last_print_id: Option<u64>,
     counts: LabelCounts,
     /// Zero fill, partial fill and full fill (right-censored for service)
     /// under complete exposure to the step's end.
@@ -1860,6 +2017,10 @@ impl DecisionLabels {
         self.labels.remove(index)
     }
 
+    fn label_has_residual_side(label: &DecisionLabel, side: usize) -> bool {
+        usize::from(label.side < 0) == side || label.other.is_some() && usize::from(label.side >= 0) == side
+    }
+
     fn fill_history_covers(
         label: &DecisionLabel,
         entry: &super::queue_entry::EntryFeedback,
@@ -1871,34 +2032,75 @@ impl DecisionLabels {
         let Some([first_ms, end_ms]) = clock.history_window_ms(label.decided_ns, closed.observed_ns) else {
             return false;
         };
-        end_ms > first_ms && entry.fills_cover(state, first_ms, end_ms - 1)
+        end_ms > first_ms && entry.decision_fills_cover(state, first_ms, end_ms - 1)
     }
 
-    fn generation_settled(state: &State, order_id: u64, generation: Option<u64>) -> mm_core::Result<bool> {
-        let Some(generation) = generation else { return Ok(false) };
+    fn settled_generation(state: &State, order_id: u64, generation: Option<u64>) -> mm_core::Result<Option<mm_core::engine::SettledNativeTerminal>> {
+        let Some(generation) = generation else { return Ok(None) };
         let key = mm_core::joint::control::OrderKey { id: order_id, generation };
-        Ok(state.settled_native_terminal(&key)?.is_some())
+        state.settled_native_terminal(&key)
+    }
+
+    /// Identify the generation exposed at the label's end after the chosen
+    /// amendment. Its effective time must be ordered in the frozen cut clock.
+    fn label_execution_generation(label: &DecisionLabel, state: &State) -> Option<u64> {
+        let Some(replacement) = label.amend_generation else {
+            return label.generation;
+        };
+        let original = label.generation?;
+        let receipt = label.command_id.and_then(|id| state.commands.get(&id))
+            .and_then(|intent| intent.receipt.as_ref());
+        if !receipt.is_some_and(|receipt| receipt.outcome == mm_core::engine::ReceiptOutcome::Accepted) {
+            return Some(original);
+        }
+        let effective_ms = receipt?.effective_ms?;
+        let closed = label.closed.as_ref()?;
+        let clock = label.execution_clock?;
+        clock.history_window_ms(label.decided_ns, closed.observed_ns)?;
+        let [first_ns, last_ns] = clock.transaction_range_ns(effective_ms)?;
+        if last_ns <= closed.observed_ns {
+            Some(replacement)
+        } else if first_ns > closed.observed_ns {
+            Some(original)
+        } else {
+            None
+        }
     }
 
     fn label_generations_settled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
-        if !Self::generation_settled(state, label.order_id, label.generation)?
-            || (label.amend_generation.is_some()
-                && !Self::generation_settled(state, label.order_id, label.amend_generation)?)
-        {
+        if Self::settled_generation(
+            state, label.order_id, Self::label_execution_generation(label, state),
+        )?.is_none() {
             return Ok(false);
         }
         if let Some(other) = &label.other {
-            return Self::generation_settled(state, other.order_id, other.generation);
+            return Ok(Self::settled_generation(state, other.order_id, other.generation)?.is_some());
+        }
+        Ok(true)
+    }
+
+    fn generation_unfilled(state: &State, order_id: u64, generation: Option<u64>) -> mm_core::Result<bool> {
+        Ok(Self::settled_generation(state, order_id, generation)?.is_some_and(|terminal| terminal.filled == 0))
+    }
+
+    fn label_generations_unfilled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
+        if !Self::generation_unfilled(
+            state, label.order_id, Self::label_execution_generation(label, state),
+        )? {
+            return Ok(false);
+        }
+        if let Some(other) = &label.other {
+            return Self::generation_unfilled(state, other.order_id, other.generation);
         }
         Ok(true)
     }
 
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
-    fn mature(&mut self, label: DecisionLabel, endpoint_reference_ticks: Option<f64>, state: &State) -> mm_core::Result<()> {
+    fn mature(&mut self, label: DecisionLabel) {
         let filled = label.filled_lots.min(label.lots).max(0);
         let class = if filled == 0 { 0 } else if filled < label.lots { 1 } else { 2 };
-        let change = endpoint_reference_ticks.map(|reference| reference - label.reference_ticks);
+        let change = label.endpoint_reference_ticks.map(|reference| reference - label.reference_ticks);
         let lot_mark = if filled == 0 { Some(0.0) } else { change.map(|change| filled as f64 * change) };
         let scores = &mut self.classes[class];
         scores.labels = scores.labels.saturating_add(1);
@@ -1918,10 +2120,22 @@ impl DecisionLabels {
             }
         }
         if let Some(other) = &label.other {
-            let joint = (filled as f64) * other.filled_lots.max(0) as f64;
+            let other_filled = other.filled_lots.min(other.max_lots).max(0);
+            if other_filled > 0 {
+                match (change, other.base_lots.filter(|lots| *lots > 0.0), other.base_lot_mark_ticks) {
+                    (Some(change), Some(base_lots), Some(base_lot_mark_ticks)) => self.price[usize::from(label.side >= 0)].label(
+                        label.decided_ns, label.endpoint_ns, other_filled as f64,
+                        change - base_lot_mark_ticks / base_lots,
+                        other.corrected_lots.filter(|lots| *lots > 0.0)
+                            .zip(other.lot_mark_ticks).map(|(lots, moment)| change - moment / lots),
+                    ),
+                    _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
+                }
+            }
+            let joint = (filled as f64) * other_filled as f64;
             self.counts.two_sided_labels = self.counts.two_sided_labels.saturating_add(1);
             self.counts.two_sided_both_filled = self.counts.two_sided_both_filled
-                .saturating_add(u64::from(filled > 0 && other.filled_lots > 0));
+                .saturating_add(u64::from(filled > 0 && other_filled > 0));
             self.counts.two_sided_joint_probability += other.joint_probability;
             self.counts.two_sided_joint_lots += other.joint_lots;
             self.counts.two_sided_realized_joint_lots += joint;
@@ -1929,22 +2143,43 @@ impl DecisionLabels {
         if filled > 0 {
             match change.filter(|_| label.base.lots > 0.0) {
                 Some(change) => self.price[usize::from(label.side < 0)].label(
-                    label.decided_ns, label.endpoint_ns, filled as f64, change - label.base.lot_mark_ticks / label.base.lots,
+                    label.decided_ns, label.endpoint_ns, filled as f64,
+                    change - label.base.lot_mark_ticks / label.base.lots,
+                    (label.corrected.lots > 0.0).then(|| change - label.corrected.lot_mark_ticks / label.corrected.lots),
                 ),
                 None => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
             }
         }
-        for trade_id in label.fills.iter().chain(label.other.iter().flat_map(|other| &other.fills)) {
-            match state.ledger.lookup_trade(*trade_id)? {
-                Some(trade) if trade.fee.is_some() && trade.maker.is_some() => {
-                    self.fees.book(&state.config.contract, &trade, label.maker_fee);
+    }
+
+    fn settle_label_fees(&mut self, index: usize, state: &State) -> mm_core::Result<()> {
+        let label = &self.labels[index];
+        let trades = label.fills.iter().chain(label.other.iter().flat_map(|other| &other.fills))
+            .map(|&id| {
+                let trade = state.ledger.lookup_trade(id)?.ok_or("placed fill is missing from the ledger")?;
+                Ok((id, trade))
+            })
+            .collect::<mm_core::Result<Vec<_>>>()?;
+        for (id, trade) in trades {
+            if self.fees.awaiting.contains_key(&id) {
+                continue;
+            }
+            match trade.maker {
+                Some(false) => {}
+                Some(true) if trade.fee.is_some() => {
+                    self.fees.book(&state.config.contract, &trade, label.maker_fee, state.clock_ns)?;
                 }
-                Some(trade) if trade.maker == Some(false) => {}
                 _ => {
-                    self.fees.awaiting.insert(*trade_id, label.maker_fee);
+                    self.fees.awaiting.entry(id).or_insert(label.maker_fee);
                 }
             }
         }
+        Ok(())
+    }
+
+    fn censor(&mut self, index: usize, state: &State) -> mm_core::Result<()> {
+        self.settle_label_fees(index, state)?;
+        self.drop_label(index);
         Ok(())
     }
 
@@ -1954,41 +2189,197 @@ impl DecisionLabels {
     /// the frozen `reference_ticks` (`InventoryReview::point_reference_ticks`).
     fn reference_at(before: &State, after: &State, at_ns: u64, tick: i64) -> Option<f64> {
         [after.last_ticker.as_ref(), before.last_ticker.as_ref()].into_iter().flatten()
-            .find(|ticker| ticker.receive_ns <= at_ns && ticker.bid > 0 && ticker.ask >= ticker.bid)
+            .filter(|ticker| ticker.receive_ns <= at_ns && ticker.bid > 0 && ticker.ask >= ticker.bid)
+            .max_by_key(|ticker| ticker.receive_ns)
             .map(|ticker| 0.5 * (ticker.bid as f64 + ticker.ask as f64) / tick as f64)
     }
 
-    /// An interruption: a label whose fills are final is scored without its
-    /// endpoint reference; every other immature label is interrupted. The
-    /// open residual blocks close: the path past the gap is not theirs.
-    fn interrupt(&mut self, state: &State) -> mm_core::Result<()> {
-        let mut retained = Vec::new();
-        for label in std::mem::take(&mut self.labels) {
-            if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some())
-                && label.closed.as_ref().is_some_and(|closed| {
-                    !closed.effect_pending && label.command_sent_by(state, closed.observed_ns)
-                })
-            {
-                retained.push(label);
-            } else {
+    pub(super) fn resume_after_gap(
+        &mut self, state: &State, entry: &super::queue_entry::EntryFeedback,
+    ) -> mm_core::Result<()> {
+        self.settle_fees(state, &Event::Restart, state)?;
+        self.interrupt(state, true)?;
+        let mut index = 0;
+        while index < self.labels.len() {
+            let label = &self.labels[index];
+            let closed = label.closed.as_ref().expect("interruption retains closed labels");
+            let gap_can_change_label = closed.competing_commands.is_none();
+            if closed.effect_pending || gap_can_change_label {
                 self.counts.interrupted = self.counts.interrupted.saturating_add(1);
+                self.censor(index, state)?;
+                continue;
+            }
+            let closed = self.labels[index].closed.as_mut().expect("closed label");
+            closed.needs_history |= !closed.fills_final;
+            index += 1;
+        }
+        let mut index = 0;
+        while index < self.labels.len() {
+            let closed = self.labels[index].closed.as_ref().expect("closed label");
+            if self.refresh_closed_commands(index, state, &Event::Restart, state, closed.observed_ns)? {
+                index += 1;
             }
         }
-        self.labels = retained;
-        self.last_print_id = None;
+        self.finish_closed(state, entry)?;
+        self.finish_blocks(decision_floor_ns(state));
+        Ok(())
+    }
+
+    /// Retain closed exposures with a known command ordering. The missing
+    /// public suffix cannot supply an endpoint price or close an open step.
+    fn interrupt(&mut self, state: &State, clock_interrupted: bool) -> mm_core::Result<()> {
+        let mut index = 0;
+        while index < self.labels.len() {
+            let label = &mut self.labels[index];
+            if let Some(closed) = label.closed.as_mut() {
+                closed.clock_interrupted |= clock_interrupted;
+                label.endpoint_interrupted |= label.endpoint_reference_ticks.is_none();
+                index += 1;
+            } else {
+                self.counts.interrupted = self.counts.interrupted.saturating_add(1);
+                self.censor(index, state)?;
+            }
+        }
+        self.prune_pending();
+        Ok(())
+    }
+
+    fn refresh_closed_commands(
+        &mut self, index: usize, before: &State, event: &Event, after: &State, through_ns: u64,
+    ) -> mm_core::Result<bool> {
+        use mm_core::engine::CommandStatus;
+
+        let label = &self.labels[index];
+        if label.closed.as_ref().is_some_and(|closed| closed.fills_final) {
+            return Ok(true);
+        }
+        let own = label.command_id.and_then(|id| after.commands.get(&id));
+        if label.closed.as_ref().is_some_and(|closed| {
+            closed.clock_interrupted && closed.chosen_sent_before_end != Some(true)
+        }) {
+            self.counts.unexecuted_labels = self.counts.unexecuted_labels.saturating_add(1);
+            self.censor(index, after)?;
+            return Ok(false);
+        }
+        let competing = competing_write(label, before, after, event, through_ns);
+        let unscored = match (own.map(|intent| intent.status), label.action) {
+            (Some(CommandStatus::Rejected), LabelAction::Post) => Some(&mut self.counts.rejected),
+            (Some(CommandStatus::Abandoned), _) => Some(&mut self.counts.unanswered),
+            _ if !label.command_sent_by(after, through_ns) && !own.is_some_and(|intent| {
+                intent.sent_ns.is_none()
+                    && intent.attempted_ns.is_some_and(|at| at <= through_ns)
+                    && matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+            }) => Some(&mut self.counts.unexecuted_labels),
+            _ => match &competing {
+                CompetingWrite::Clear | CompetingWrite::Pending(_) => None,
+                CompetingWrite::Effective => Some(&mut self.counts.truncated_by_own_action),
+                CompetingWrite::Unordered => Some(&mut self.counts.unordered_command_effect),
+            },
+        };
+        if let Some(count) = unscored {
+            *count = count.saturating_add(1);
+            self.censor(index, after)?;
+            return Ok(false);
+        }
+        let closed = self.labels[index].closed.as_mut().expect("closed label");
+        closed.effect_pending = matches!(&competing, CompetingWrite::Pending(_));
+        closed.competing_commands = Some(match competing {
+            CompetingWrite::Pending(ids) => ids,
+            _ => Vec::new(),
+        });
+        Ok(true)
+    }
+
+    fn finish_closed(
+        &mut self,
+        state: &State,
+        entry: &super::queue_entry::EntryFeedback,
+    ) -> mm_core::Result<()> {
+        let mut index = 0;
+        while index < self.labels.len() {
+            let uncertain_fill = self.place_pending_fills(index);
+            let label = &self.labels[index];
+            let Some(closed) = label.closed.as_ref().filter(|closed| {
+                !closed.effect_pending && label.command_sent_by_end(state, closed.observed_ns)
+                    && label.command_resolved(state)
+            }) else {
+                index += 1;
+                continue;
+            };
+            let is_print = matches!(closed.end, StepEnd::Print(_));
+            let history = Self::fill_history_covers(label, entry, state);
+            let no_fills = label.filled_lots == 0
+                && label.other.as_ref().is_none_or(|other| other.filled_lots == 0)
+                && Self::label_generations_unfilled(label, state)?;
+            let terminal_settled = Self::label_generations_settled(label, state)?;
+            let clock_covers_step = label.execution_clock.is_some_and(|clock| {
+                clock.history_window_ms(label.decided_ns, closed.observed_ns).is_some()
+            });
+            // On a continuous WAL, Core terminal settlement guarantees the
+            // executions were booked and seen by this learner. After a gap,
+            // only a newly observed complete history or cumulative zero can
+            // certify quantity. An identified print still needs that coverage.
+            let terminal_complete = !closed.needs_history
+                && terminal_settled && (is_print || clock_covers_step);
+            let fills_final = closed.fills_final || no_fills || history || terminal_complete;
+            let cannot_order = !closed.needs_history && terminal_settled && !fills_final;
+            if cannot_order || (fills_final && uncertain_fill) {
+                let count = if is_print {
+                    &mut self.counts.unidentified_generation_labels
+                } else {
+                    &mut self.counts.unmatched_at_non_print_end
+                };
+                *count = count.saturating_add(1);
+                self.censor(index, state)?;
+                continue;
+            }
+            let awaiting_endpoint = (label.filled_lots > 0
+                || label.other.as_ref().is_some_and(|other| other.filled_lots > 0))
+                && !label.endpoint_interrupted && state.clock_ns < label.endpoint_ns;
+            self.labels[index].closed.as_mut().expect("closed label").fills_final = fills_final;
+            if !fills_final || awaiting_endpoint {
+                index += 1;
+                continue;
+            }
+            self.settle_label_fees(index, state)?;
+            let label = self.drop_label(index);
+            self.mature(label);
+        }
+        self.prune_pending();
+        Ok(())
+    }
+
+    fn finish_blocks(&mut self, decision_floor_ns: u64) {
+        for (side, residual) in self.price.iter_mut().enumerate() {
+            residual.rebind_open();
+            let earliest = self.labels.iter()
+                .filter(|label| !label.endpoint_interrupted && Self::label_has_residual_side(label, side))
+                .map(|label| label.decided_ns)
+                .chain(Some(decision_floor_ns))
+                .min();
+            let ready = residual.pending.partition_point(|block| {
+                earliest.is_none_or(|earliest| block.through_ns < earliest)
+            });
+            for _ in 0..ready {
+                let block = residual.pending.pop_front().expect("ready residual block");
+                residual.close(block);
+            }
+        }
+    }
+
+    fn prune_pending(&mut self) {
         let before = self.unplaced_fills.len();
         self.unplaced_fills.retain(|fill| self.labels.iter().any(|label| label.covers_order(fill.order_id)));
         self.counts.fills_outside_labels = self.counts.fills_outside_labels
             .saturating_add((before - self.unplaced_fills.len()) as u64);
         self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
-        Ok(())
     }
 
     /// Consume placed identities once. Keep incomplete evidence until the
     /// ledger can revise it or a complete history requires censoring.
     fn place_pending_fills(&mut self, index: usize) -> bool {
         let label = &mut self.labels[index];
-        if label.closed.is_none() {
+        if label.closed.as_ref().is_none_or(|closed| closed.fills_final) {
             return false;
         }
         let mut uncertain = false;
@@ -1996,7 +2387,9 @@ impl DecisionLabels {
             if !label.covers_order(fill.order_id) {
                 return true;
             }
-            if fill.sequence <= label.decision_sequence || label.prints_through.zip(fill.native_trade_id)
+            let before_cut = label.core_cut_sequence.filter(|_| fill.state_sequence != 0)
+                .map_or(fill.sequence <= label.decision_sequence, |cut| fill.state_sequence <= cut);
+            if (before_cut && !fill.recovered_booking) || label.prints_through.zip(fill.native_trade_id)
                 .is_some_and(|(through, native)| native <= through)
             {
                 self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
@@ -2023,8 +2416,8 @@ impl DecisionLabels {
         uncertain
     }
 
-    fn fill(&mut self, sequence: u64, previous: Option<&mm_core::ledger::Trade>,
-        trade: &mm_core::ledger::Trade, lot: i64,
+    fn fill(&mut self, sequence: u64, state_sequence: u64, previous: Option<&mm_core::ledger::Trade>,
+        trade: &mm_core::ledger::Trade, lot: i64, historical: bool, received_ns: u64,
     ) {
         let Some(order_id) = trade.managed_order_id else { return };
         let generation = trade.managed_order_generation;
@@ -2033,23 +2426,44 @@ impl DecisionLabels {
             held.generation = generation;
             held.native_trade_id = trade.native_trade_id;
             held.execution_ms = trade.execution_ms;
+            held.received_ns.get_or_insert(received_ns);
             return;
         }
-        if previous.is_some() {
+        if previous.is_some() && !historical {
             return;
         }
-        self.counts.fills_without_generation = self.counts.fills_without_generation
-            .saturating_add(u64::from(generation.is_none()));
-        self.counts.fills_without_identity = self.counts.fills_without_identity
-            .saturating_add(u64::from(trade.native_trade_id.is_none()));
-        if self.labels.iter().any(|label| label.covers_order(order_id)) {
-            self.unplaced_fills.push(UnplacedFill {
-                sequence, order_id, generation, native_trade_id: trade.native_trade_id,
-                trade_id: trade.id, execution_ms: trade.execution_ms, price: trade.price,
-                side: trade.side, lots: trade.quantity / lot,
-            });
-        } else {
-            self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+        if self.labels.iter().any(|label| label.fills.contains(&trade.id)
+            || label.other.as_ref().is_some_and(|other| other.fills.contains(&trade.id)))
+        {
+            return;
+        }
+        if !self.labels.iter().any(|label| label.covers_order(order_id)
+            && !label.closed.as_ref().is_some_and(|closed| closed.fills_final))
+        {
+            if previous.is_none() {
+                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+            }
+            return;
+        }
+        if previous.is_none() {
+            self.counts.fills_without_generation = self.counts.fills_without_generation
+                .saturating_add(u64::from(generation.is_none()));
+            self.counts.fills_without_identity = self.counts.fills_without_identity
+                .saturating_add(u64::from(trade.native_trade_id.is_none()));
+        }
+        let fill = UnplacedFill {
+            sequence, state_sequence, recovered_booking: previous.is_some(),
+            order_id, generation, native_trade_id: trade.native_trade_id,
+            trade_id: trade.id, execution_ms: trade.execution_ms, received_ns: Some(received_ns), price: trade.price,
+            side: trade.side, lots: trade.quantity / lot,
+        };
+        if previous.is_none() || self.labels.iter().any(|label| {
+            label.covers_order(order_id)
+                && label.closed.as_ref().is_some_and(|closed| closed.needs_history)
+                && label.fill_time_match(fill) != FillTimeMatch::Outside
+                && !label.prints_through.zip(fill.native_trade_id).is_some_and(|(through, native)| native <= through)
+        }) {
+            self.unplaced_fills.push(fill);
         }
     }
 
@@ -2134,11 +2548,16 @@ impl DecisionLabels {
                 self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
             }
             OtherSide {
-                order_id: other.order_id, generation: before.orders.get(&other.order_id).map(|order| order.generation),
+                order_id: other.order_id, max_lots: other.max_lots.unwrap_or_else(other_side_max_lots_default),
+                generation: before.orders.get(&other.order_id).map(|order| order.generation),
                 price_ticks: before.execution.orders.values()
                     .find(|order| order.order_id == other.order_id && order.resting)
                     .map(|order| order.price_ticks),
                 probability: theirs, joint_probability: joint, joint_lots: other.joint_lots,
+                base_lots: other.base_lots,
+                corrected_lots: Some(other.lots),
+                lot_mark_ticks: other.lot_change_ticks,
+                base_lot_mark_ticks: other.base_lot_change_ticks,
                 filled_lots: 0, fills: Vec::new(),
             }
         });
@@ -2161,9 +2580,13 @@ impl DecisionLabels {
                 sequence
             }
         };
-        let endpoint_ns = decided_ns.saturating_add(horizon_ns as u64);
+        let forecast_endpoint_ns = decision.review_ns;
+        let endpoint_ns = before.config.mandate.expires_ns
+            .map_or(forecast_endpoint_ns, |operating_end| forecast_endpoint_ns.min(operating_end));
         self.labels.push(DecisionLabel {
             decision_sequence: sequence,
+            core_cut_sequence: Some(before.sequence),
+            core_cut_clock_ns: Some(before.clock_ns),
             decided_ns,
             version,
             action,
@@ -2176,7 +2599,8 @@ impl DecisionLabels {
             lots: frozen.lots,
             endpoint_ns,
             endpoint_reference_ticks: None,
-            execution_clock: ExecutionClock::at_cut(before, endpoint_ns),
+            endpoint_interrupted: false,
+            execution_clock: ExecutionClock::at_cut(before, decided_ns),
             corrected,
             base,
             reference_ticks: frozen.reference_ticks,
@@ -2185,7 +2609,8 @@ impl DecisionLabels {
             front: before.execution.orders.values().any(|order| order.order_id == order_id
                 && order.generation == generation && order.resting
                 && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
-            prints_through: self.last_print_id,
+            prints_through: before.last_public_trade.as_ref()
+                .and_then(|trade| trade.trade_ids.map(|(_, last)| last)),
             filled_lots: 0,
             fills: Vec::new(),
             closed: None,
@@ -2199,31 +2624,49 @@ impl DecisionLabels {
         before: &State,
         event: &Event,
         after: &State,
+        decision_cut: Option<&State>,
         entry: &super::queue_entry::EntryFeedback,
     ) -> mm_core::Result<()> {
         self.settle_fees(before, event, after)?;
         let units = *after.config.contract.units();
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
-            || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
+        let fill_received_ns = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.receive_ns,
+            _ => after.clock_ns,
+        };
+        if units.lot > 0 {
+            mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, historical| {
+                if historical || previous != Some(booked) {
+                    self.fill(sequence, after.sequence, previous, booked, units.lot, historical, fill_received_ns);
+                }
+            })?;
+        }
+        let clock_interrupted = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns < before.clock_ns;
+        if clock_interrupted || !covered(before) || !covered(after)
             || units.lot <= 0 || units.tick <= 0
         {
-            self.interrupt(after)?;
+            self.interrupt(after, clock_interrupted)?;
+            let mut index = 0;
+            while index < self.labels.len() {
+                let label = &self.labels[index];
+                let closed = label.closed.as_ref().expect("closed label");
+                if self.refresh_closed_commands(index, before, event, after, closed.observed_ns)? {
+                    index += 1;
+                }
+            }
+            self.finish_closed(after, entry)?;
+            self.finish_blocks(decision_floor_ns(after));
             return Ok(());
         }
         let frame = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
             _ => None,
         };
-        // The prints of this frame: the ids they cover, whether every one
-        // is identified, and the ordinary lots by price and aggressor.
+        // The prints of this frame: the ids they cover and ordinary lots
+        // by price and aggressor.
         let mut print_ranges = Vec::new();
         let (mut printed, mut identified) = (false, true);
         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
-        mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, _| {
-            if previous != Some(booked) {
-                self.fill(sequence, previous, booked, units.lot);
-            }
-        })?;
         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
             match fact {
                 Fact::PublicTrade(trade) => {
@@ -2243,13 +2686,18 @@ impl DecisionLabels {
                 _ => {}
             }
         }
-        // A frame applies atomically. Its private fills must use the prior
-        // public watermark regardless of the ordering of facts in the frame.
-        if let Some(last) = print_ranges.iter().map(|range| range.last).max() {
-            self.last_print_id = Some(self.last_print_id.map_or(last, |id| id.max(last)));
-        }
-        if let Event::Decision { record, now_ns } = event {
-            self.decision(sequence, record, *now_ns, before);
+        if let Event::Decision { record, .. } = event {
+            let cut = decision_cut.filter(|cut| {
+                covered(cut)
+                    && cut.last_public_trade == before.last_public_trade
+                    && cut.last_ticker.as_ref().zip(before.last_ticker.as_ref())
+                        .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
+            });
+            if let Some(cut) = cut {
+                self.decision(sequence, record, record.decision.now_ns, cut);
+            } else {
+                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            }
         }
         let public = frame.is_some_and(|frame| !frame.source.starts_with("private/") && !frame.source.ends_with("/transport"));
         let touch_shift = public && before.last_ticker.as_ref().zip(after.last_ticker.as_ref())
@@ -2264,12 +2712,18 @@ impl DecisionLabels {
         let mut index = 0;
         while index < self.labels.len() {
             let label = &mut self.labels[index];
-            if before.clock_ns < label.endpoint_ns && label.endpoint_ns <= after.clock_ns {
+            if !label.endpoint_interrupted && before.clock_ns < label.endpoint_ns && label.endpoint_ns <= after.clock_ns {
                 label.endpoint_reference_ticks = Self::reference_at(before, after, label.endpoint_ns, units.tick);
+            }
+            if let Some(closed) = label.closed.as_ref() {
+                if self.refresh_closed_commands(index, before, event, after, closed.observed_ns)? {
+                    index += 1;
+                }
+                continue;
             }
             if label.generation.is_none() || label.other.as_ref().is_some_and(|other| other.generation.is_none()) {
                 self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
-                self.drop_label(index);
+                self.censor(index, after)?;
                 continue;
             }
             // The command's own answer.
@@ -2282,7 +2736,7 @@ impl DecisionLabels {
                 };
                 if let Some(count) = unscored {
                     *count = count.saturating_add(1);
-                    self.drop_label(index);
+                    self.censor(index, after)?;
                     continue;
                 }
             }
@@ -2291,23 +2745,24 @@ impl DecisionLabels {
                 || public_event_ns.unwrap_or(after.clock_ns).min(label.endpoint_ns),
                 |closed| closed.observed_ns,
             );
-            let effect_pending = match competing_write(label, before, after, event, observed_ns) {
-                CompetingWrite::Clear => false,
-                CompetingWrite::Pending => true,
+            let competing_commands = match competing_write(label, before, after, event, observed_ns) {
+                CompetingWrite::Clear => Vec::new(),
+                CompetingWrite::Pending(ids) => ids,
                 result => {
                     let count = match result {
                         CompetingWrite::Effective => &mut self.counts.truncated_by_own_action,
                         _ => &mut self.counts.unordered_command_effect,
                     };
                     *count = count.saturating_add(1);
-                    self.drop_label(index);
+                    self.censor(index, after)?;
                     continue;
                 }
             };
+            let sent_by_end = label.command_sent_by(after, observed_ns);
             if label.closed.is_none() && label.decision_sequence < sequence {
                 let end = if public_event_ns.is_some_and(|ns| ns < label.decided_ns) {
                     self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
-                    self.drop_label(index);
+                    self.censor(index, after)?;
                     continue;
                 } else if public_event_ns.is_some_and(|ns| ns > label.endpoint_ns) {
                     Some(StepEnd::Horizon)
@@ -2316,7 +2771,7 @@ impl DecisionLabels {
                         Some(end) => Some(end.clone()),
                         None => {
                             self.counts.unidentified_print = self.counts.unidentified_print.saturating_add(1);
-                            self.drop_label(index);
+                            self.censor(index, after)?;
                             continue;
                         }
                     }
@@ -2333,21 +2788,20 @@ impl DecisionLabels {
                     label.closed = Some(Closed {
                         end,
                         observed_ns,
-                        effect_pending,
+                        effect_pending: !competing_commands.is_empty(),
+                        clock_interrupted: false,
+                        competing_commands: Some(competing_commands),
+                        chosen_sent_before_end: Some(sent_by_end),
                         fills_final: false,
+                        needs_history: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -label.side)
                             .map_or(Some(0), |entry| entry.2),
                         resting: resting(label),
                     });
                 }
             }
-            if let Some(closed) = self.labels[index].closed.as_mut() {
-                closed.effect_pending = effect_pending;
-            }
-            let uncertain_fill = self.place_pending_fills(index);
             let label = &self.labels[index];
-            let sent_by_end = label.command_sent_by(after, observed_ns);
-            let Some(closed) = label.closed.as_ref() else {
+            let Some(_) = label.closed.as_ref() else {
                 index += 1;
                 continue;
             };
@@ -2363,54 +2817,13 @@ impl DecisionLabels {
                     continue;
                 }
                 self.counts.unexecuted_labels = self.counts.unexecuted_labels.saturating_add(1);
-                self.drop_label(index);
+                self.censor(index, after)?;
                 continue;
             }
-            let print_settled = matches!(&closed.end, StepEnd::Print(_))
-                && Self::label_generations_settled(label, after)?;
-            let history_covered = Self::fill_history_covers(label, entry, after);
-            if !closed.fills_final && (print_settled || history_covered) {
-                if let Some(closed) = self.labels[index].closed.as_mut() {
-                    closed.fills_final = true;
-                }
-            }
-            let fills_final = self.labels[index].closed.as_ref().is_some_and(|closed| closed.fills_final);
-            if fills_final && uncertain_fill {
-                if matches!(self.labels[index].closed.as_ref().map(|closed| &closed.end), Some(StepEnd::Print(_))) {
-                    self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
-                } else {
-                    self.counts.unmatched_at_non_print_end = self.counts.unmatched_at_non_print_end.saturating_add(1);
-                }
-                self.drop_label(index);
-                continue;
-            }
-            if !fills_final || effect_pending {
-                index += 1;
-                continue;
-            }
-            if self.labels[index].filled_lots > 0 && after.clock_ns < self.labels[index].endpoint_ns {
-                index += 1;
-                continue;
-            }
-            let label = self.drop_label(index);
-            let endpoint_reference_ticks = label.endpoint_reference_ticks;
-            self.mature(label, endpoint_reference_ticks, after)?;
+            index += 1;
         }
-        let held = self.unplaced_fills.len();
-        let labels = &self.labels;
-        self.unplaced_fills.retain(|fill| labels.iter().any(|label| label.covers_order(fill.order_id)));
-        self.counts.fills_outside_labels = self.counts.fills_outside_labels
-            .saturating_add((held - self.unplaced_fills.len()) as u64);
-        self.versions.retain(|version, _| labels.iter().any(|label| label.version == *version));
-        // A residual block is complete once no immature label can still
-        // overlap it.
-        for (side, residual) in self.price.iter_mut().enumerate() {
-            if residual.open.is_some_and(|block| after.clock_ns > block.through_ns
-                && !self.labels.iter().any(|label| usize::from(label.side < 0) == side && label.decided_ns <= block.through_ns))
-            {
-                residual.close();
-            }
-        }
+        self.finish_closed(after, entry)?;
+        self.finish_blocks(decision_floor_ns(after));
         Ok(())
     }
 
@@ -2419,30 +2832,34 @@ impl DecisionLabels {
         if self.fees.awaiting.is_empty() {
             return Ok(());
         }
-        // The retained label is the admission criterion. The ledger is
-        // authoritative even if the booking was in an unobserved span.
-        let observed = |fees: &mut FeeScores, trade: &mm_core::ledger::Trade| {
-            if trade.fee.is_some() && trade.maker.is_some()
-                && let Some(forecast) = fees.awaiting.remove(&trade.id)
-            {
-                if trade.maker == Some(true) {
-                    fees.book(&after.config.contract, trade, forecast);
-                }
-                fees.late = fees.late.saturating_add(1);
-            }
-        };
+        let mut matched = Vec::new();
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
-            let pending: Vec<_> = self.fees.awaiting.keys().copied().collect();
-            for id in pending {
+            for &id in self.fees.awaiting.keys() {
                 if let Some(trade) = after.ledger.lookup_trade(id)? {
-                    observed(&mut self.fees, &trade);
+                    matched.push((id, trade.into_owned()));
                 }
             }
-            return Ok(());
+        } else {
+            mm_core::learning::for_each_committed_fill(before, event, after, |_, _, booked, _| {
+                if self.fees.awaiting.contains_key(&booked.id)
+                    && booked.fee.is_some() && booked.maker.is_some()
+                {
+                    matched.push((booked.id, booked.clone()));
+                }
+            })?;
         }
-        mm_core::learning::for_each_committed_fill(before, event, after, |_, _, booked, _| {
-            observed(&mut self.fees, booked);
-        })
+        for (id, trade) in matched {
+            if trade.fee.is_none() || trade.maker.is_none() {
+                continue;
+            }
+            let Some(forecast) = self.fees.awaiting.get(&id).copied() else { continue };
+            if trade.maker == Some(true) {
+                self.fees.book(&after.config.contract, &trade, forecast, after.clock_ns)?;
+            }
+            self.fees.awaiting.remove(&id);
+            self.fees.late = self.fees.late.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Identity of the residual law's inputs: the matured blocks per side.
@@ -2457,8 +2874,17 @@ impl DecisionLabels {
         }
     }
 
-    pub(super) fn fee_residual_observations(&self) -> u64 {
-        self.fees.residual_observations
+    pub(super) fn fee_residual_observations_for(
+        &self,
+        schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+    ) -> u64 {
+        schedule.and_then(|schedule| self.fees.schedule_scores.iter()
+            .find(|score| score.schedule == schedule))
+            .map_or(0, |score| score.observations)
+    }
+
+    pub(super) fn fill_residual_information_labels(&self) -> [u64; 2] {
+        [self.price[0].information.labels, self.price[1].information.labels]
     }
 
     pub(super) fn fee_residual_law(
@@ -2495,7 +2921,7 @@ impl DecisionLabels {
                 ticks: self.price[side].ticks(),
                 labels: self.price[side].labels,
                 blocks: self.price[side].blocks,
-                open_block: self.price[side].open.is_some(),
+                open_block: self.price[side].open.is_some() || !self.price[side].pending.is_empty(),
                 squared_error_base: self.price[side].squared_error_base,
                 squared_error_corrected: self.price[side].squared_error_corrected,
                 information: self.price[side].information.published(RESIDUAL_PRIOR),
@@ -2505,49 +2931,129 @@ impl DecisionLabels {
 }
 
 impl FeeScores {
-    fn book(&mut self, contract: &mm_core::contracts::Contract, trade: &mm_core::ledger::Trade,
-        schedule: mm_core::control::reward::MakerFee) {
-        // A frozen MakerFee label cannot calibrate a taker charge or a trade
-        // whose liquidity side is not identified by the authoritative ledger.
+    fn book(
+        &mut self,
+        contract: &mm_core::contracts::Contract,
+        trade: &mm_core::ledger::Trade,
+        schedule: mm_core::control::reward::MakerFee,
+        observed_ns: u64,
+    ) -> mm_core::Result<()> {
         if trade.maker != Some(true) {
-            return;
+            return Ok(());
         }
-        let Some((_lots, booked)) = booked_fee(contract, trade) else { return };
-        let Some(fees) = schedule.execution(trade.price, trade.quantity) else { return };
-        self.trades = self.trades.saturating_add(1);
-        self.lots += lots;
-        let Some(official) = schedule.official_execution(trade.price, trade.quantity) else { return };
-        let Ok(deviation) = booked.sub(official) else { return };
-        let Some(notional_atoms) = contract.notional(trade.price, trade.quantity).ok() else { return };
-        let Some(money_units) = 10_i128.checked_pow(u32::from(contract.money_decimals)) else { return };
-        let Ok(notional) = mm_core::control::interval::Interval::from_integer(notional_atoms)
-            .div_positive(mm_core::control::interval::Interval::from_integer(money_units)) else { return };
-        let _ = fees;
-        let zero = mm_core::control::interval::Interval::point(0.0);
+        let (lots, booked) = booked_fee(contract, trade)
+            .ok_or("booked Maker fee cannot be represented in the contract units")?;
+        let forecast = schedule.execution(trade.price, trade.quantity)
+            .ok_or("frozen Maker fee is outside its numeric domain")?;
+        let official = schedule.official_execution(trade.price, trade.quantity)
+            .ok_or("official Maker fee is outside its numeric domain")?;
+        let deviation = booked.sub(official)?;
+        let distance = |forecast: Interval| {
+            if booked.lower > forecast.upper {
+                booked.lower - forecast.upper
+            } else if booked.upper < forecast.lower {
+                booked.upper - forecast.lower
+            } else {
+                0.0
+            }
+        };
+        let forecast_error = distance(forecast);
+        let base_error = distance(official);
+        let notional_atoms = contract.notional(trade.price, trade.quantity)?;
+        let money_units = 10_i128.checked_pow(u32::from(contract.money_decimals))
+            .ok_or("fee money scale overflow")?;
+        let notional = Interval::from_integer(notional_atoms)
+            .div_positive(Interval::from_integer(money_units))?;
+        let midpoint = |value: Interval| value.lower * 0.5 + value.upper * 0.5;
+        let notional_weight = midpoint(notional);
+        let observed_rate = midpoint(deviation.div_positive(notional)?);
+        if !(notional_weight.is_finite() && notional_weight > 0.0 && observed_rate.is_finite()) {
+            return Err("booked Maker fee residual is outside its numeric domain".into());
+        }
+        let zero = Interval::point(0.0);
         let identity = schedule.schedule_identity();
-        let score = self.schedule_scores.iter_mut().find(|score| score.schedule == identity);
-        let score = if let Some(score) = score {
-            score
+        let existing = self.schedule_scores.iter().position(|score| score.schedule == identity);
+        let legacy_totals = existing.and_then(|index| {
+            self.schedule_scores[index].fee_money.zip(self.schedule_scores[index].notional_money)
+        });
+        let old_fee = existing.and_then(|index| self.schedule_scores[index].fee_money).unwrap_or(zero);
+        let old_notional = existing.and_then(|index| self.schedule_scores[index].notional_money).unwrap_or(zero);
+        let fee_money = old_fee.add(deviation)?;
+        let notional_money = old_notional.add(notional)?;
+        if notional_money.lower <= 0.0 {
+            return Err("booked Maker fee has no positive notional".into());
+        }
+        let squared_error_base_money = existing
+            .map_or(0.0, |index| self.schedule_scores[index].squared_error_base_money) + base_error.powi(2);
+        let squared_error_corrected_money = existing
+            .map_or(0.0, |index| self.schedule_scores[index].squared_error_corrected_money)
+            + forecast_error.powi(2);
+        let fee_error_money = self.fee_error_money + forecast_error;
+        let total_lots = self.lots + lots;
+        if !(squared_error_base_money.is_finite() && squared_error_corrected_money.is_finite()
+            && fee_error_money.is_finite() && total_lots.is_finite())
+        {
+            return Err("Maker fee forward statistics overflow".into());
+        }
+        let mut rate_information = existing
+            .map_or_else(Information::default, |index| self.schedule_scores[index].rate_information);
+        if rate_information.labels == 0
+            && let Some((legacy_fee, legacy_notional)) = legacy_totals
+        {
+            let legacy_weight = midpoint(legacy_notional);
+            let legacy_vector = midpoint(legacy_fee);
+            if !(legacy_weight.is_finite() && legacy_weight > 0.0 && legacy_vector.is_finite()) {
+                return Err("legacy Maker fee residual is outside its numeric domain".into());
+            }
+            rate_information.consume(
+                observed_ns, FEE_RESIDUAL_PRIOR, 0.0, 1.0, legacy_weight, legacy_vector,
+            );
+        }
+        rate_information.discount(observed_ns);
+        let previous_rate = rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0);
+        let prediction_score = notional_weight * (observed_rate - previous_rate);
+        let vector = notional_weight * observed_rate;
+        if !(prediction_score.is_finite() && vector.is_finite()
+            && (rate_information.information + notional_weight).is_finite()
+            && (rate_information.vector + vector).is_finite())
+        {
+            return Err("Maker fee forward information overflow".into());
+        }
+        rate_information.consume(
+            observed_ns, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
+            notional_weight, vector,
+        );
+        let aggregate_fee = self.residual_fee_money.unwrap_or(zero).add(deviation)?;
+        let aggregate_notional = self.residual_notional_money.unwrap_or(zero).add(notional)?;
+        let schedule_score = if let Some(index) = existing {
+            &mut self.schedule_scores[index]
         } else {
             self.schedule_scores.push(FeeScheduleScore {
                 schedule: identity,
                 fee_money: None,
                 notional_money: None,
                 observations: 0,
+                rate_information: Information::default(),
+                squared_error_base_money: 0.0,
+                squared_error_corrected_money: 0.0,
+                forward_observations: 0,
             });
-            self.schedule_scores.last_mut().expect("schedule score was just inserted")
+            self.schedule_scores.last_mut().ok_or("fee schedule score was not inserted")?
         };
-        let Ok(fee_money) = score.fee_money.unwrap_or(zero).add(deviation) else { return };
-        let Ok(notional_money) = score.notional_money.unwrap_or(zero).add(notional) else { return };
-        if notional_money.lower <= 0.0 {
-            return;
-        }
-        score.fee_money = Some(fee_money);
-        score.notional_money = Some(notional_money);
-        score.observations = score.observations.saturating_add(1);
-        self.residual_fee_money = Some(fee_money);
-        self.residual_notional_money = Some(notional_money);
-        self.residual_observations = score.observations;
+        schedule_score.fee_money = Some(fee_money);
+        schedule_score.notional_money = Some(notional_money);
+        schedule_score.observations = schedule_score.observations.saturating_add(1);
+        schedule_score.rate_information = rate_information;
+        schedule_score.squared_error_base_money = squared_error_base_money;
+        schedule_score.squared_error_corrected_money = squared_error_corrected_money;
+        schedule_score.forward_observations = schedule_score.forward_observations.saturating_add(1);
+        self.trades = self.trades.saturating_add(1);
+        self.lots = total_lots;
+        self.fee_error_money = fee_error_money;
+        self.residual_fee_money = Some(aggregate_fee);
+        self.residual_notional_money = Some(aggregate_notional);
+        self.residual_observations = self.residual_observations.saturating_add(1);
+        Ok(())
     }
 
     fn residual_law(
@@ -2557,10 +3063,14 @@ impl FeeScores {
         let Some(score) = identity.and_then(|identity| self.schedule_scores.iter().find(|score| score.schedule == identity)) else {
             return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
         };
-        let observed_mean_rate = score.fee_money
-            .ok_or("fee residual observations lack booked-fee totals")?
-            .div_positive(score.notional_money
-                .ok_or("fee residual observations lack notional totals")?)?;
+        let observed_mean_rate = if score.rate_information.labels > 0 {
+            Interval::point(score.rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0))
+        } else {
+            score.fee_money
+                .ok_or("fee residual observations lack booked-fee totals")?
+                .div_positive(score.notional_money
+                    .ok_or("fee residual observations lack notional totals")?)?
+        };
         Ok(mm_core::control::model::FeeResidualLaw {
             observed_mean_rate,
             observations: score.observations,

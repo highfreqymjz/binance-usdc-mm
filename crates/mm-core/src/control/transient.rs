@@ -113,7 +113,7 @@ impl Contraction {
                 members[class].push(state);
             }
         }
-        if members.iter().any(|list| list.len() > 1 && list.iter().any(|&state| quoting[state])) {
+        if members.iter().any(|list| list.iter().any(|&state| quoting[state])) {
             return Ok(Self { powers: vec![(1, 1.0)], read: Default::default() });
         }
         let mut powers = Vec::new();

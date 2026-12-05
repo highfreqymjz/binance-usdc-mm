@@ -234,12 +234,14 @@ fn is_zero_fee_residual(rate: &Interval) -> bool {
     *rate == Interval::point(0.0)
 }
 
-/// Identity of the official fee arithmetic frozen by a forecast. Empirical
-/// fee residuals are applicable only to this exact schedule and contract
-/// unit mapping.
+/// Version and arithmetic identity of the official fee schedule frozen by a
+/// forecast. Empirical fee residuals are applicable only to this schedule
+/// version and contract unit mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakerFeeScheduleIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     pub rate_millibp: i64,
     pub notional_multiplier: i128,
     pub tick_atoms: i64,
@@ -251,6 +253,8 @@ pub struct MakerFeeScheduleIdentity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MakerFee {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schedule_version: Option<u64>,
     rate_millibp: i64,
     notional_multiplier: i128,
     tick_atoms: i64,
@@ -281,6 +285,7 @@ impl MakerFee {
         let coarser = 10_i128.checked_pow(u32::from(contract.money_decimals.saturating_sub(scale)))
             .ok_or("fee scale overflow")?;
         Ok(Self {
+            schedule_version: Some(fees.version),
             rate_millibp: fees.maker_fee_millibp,
             notional_multiplier: contract.notional(1, 1)?,
             tick_atoms: units.tick,
@@ -302,6 +307,7 @@ impl MakerFee {
 
     pub fn schedule_identity(self) -> MakerFeeScheduleIdentity {
         MakerFeeScheduleIdentity {
+            version: self.schedule_version,
             rate_millibp: self.rate_millibp,
             notional_multiplier: self.notional_multiplier,
             tick_atoms: self.tick_atoms,
@@ -317,7 +323,8 @@ impl MakerFee {
     /// are not transferred across fee schedules.
     pub fn with_fee_residual_law(self, law: &super::model::FeeResidualLaw) -> Result<Self> {
         law.validate()?;
-        if law.observations == 0 || law.schedule == Some(self.schedule_identity()) {
+        if law.observations == 0
+            || (self.schedule_version.is_some() && law.schedule == Some(self.schedule_identity())) {
             self.with_fee_residual_rate(law.observed_mean_rate)
         } else {
             Ok(self)
@@ -341,10 +348,9 @@ impl MakerFee {
             .div_positive(Interval::from_integer(self.units_per_money)).ok()
     }
 
-    /// Fee for one identified trade in settlement money. The official
-    /// schedule gives a precision but no rounding direction. Both adjacent
-    /// fee units cover truncation, nearest, or directed rounding, including
-    /// signed rebates. The empirical correction is measured on notional.
+    /// Valuation of one identified execution in settlement money. The
+    /// official interval encloses schedule rounding. The added historical
+    /// mean is a conditional expectation input per unit of notional.
     pub fn execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
         let official = self.official_execution(price_atoms, quantity_atoms)?;
         let notional_atoms = i128::from(price_atoms)
@@ -363,7 +369,8 @@ impl MakerFee {
         official.add(notional.mul(self.fee_residual_rate).ok()?).ok()
     }
 
-    /// Per-lot envelope under every partition into private executions.
+    /// Per-lot valuation with an envelope for official fee rounding under
+    /// every execution partition, plus the same historical mean correction.
     /// floor(mx) >= m floor(x) and ceil(mx) <= m ceil(x) for integer m.
     pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
         self.execution(price_ticks.checked_mul(self.tick_atoms)?, 1)?

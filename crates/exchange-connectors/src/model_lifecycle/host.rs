@@ -196,6 +196,17 @@ impl Learning {
     fn observe_record(
         &mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>,
     ) -> Result<()> {
+        if self.control.observed().as_ref() != self.public.position() {
+            return Err("private and public learning WAL cuts differ".into());
+        }
+        if let Some((observed, observed_hash)) = self.control.observed() {
+            if sequence == observed && hash == observed_hash {
+                return Ok(());
+            }
+            if observed.checked_add(1) != Some(sequence) {
+                return Err("learning record does not follow its observed WAL cut".into());
+            }
+        }
         let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
         self.public.observe(policy, &self.spec, sequence, hash, before, event, after)
@@ -758,7 +769,7 @@ impl Dependencies {
             refresh: learning.control.continuation_refresh_through().cloned(),
             official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
-            execution: learning.control.execution_inputs(),
+            execution: learning.control.execution_inputs(state),
             touch_due,
             constraints: learning.control.constraints().cloned(),
         })

@@ -470,8 +470,17 @@ pub struct ForecastLabel {
 #[serde(deny_unknown_fields)]
 pub struct OtherSideForecast {
     pub order_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lots: Option<i64>,
     pub probability: f64,
     pub lots: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_lots: Option<f64>,
+    /// E[Σ ΔM̃ 1{lot fills}] under the other side's current and base laws.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lot_change_ticks: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_lot_change_ticks: Option<f64>,
     pub joint_probability: f64,
     pub joint_lots: f64,
 }
@@ -2427,6 +2436,8 @@ struct LiveScan<'a> {
     remaining: f64,
     /// Σ_r π_r τ_r: the step's expected duration, the same for every action.
     expected_seconds: f64,
+    /// Strict enclosure radius of that duration from the conditional kernel.
+    expected_seconds_error: f64,
     /// The released law of the queue ahead leaving without a trade.
     removal: Option<&'a super::model::QueueRemovalLaw>,
     /// The Core's queue beliefs of the resting orders (`QueueRef::Held`),
@@ -2447,7 +2458,7 @@ struct LiveScan<'a> {
     /// Prefixes of signed inventory steps and their errors, keyed by review
     /// row, starting inventory and direction. A price is irrelevant after
     /// the only working order has fully settled.
-    stopped_prefixes: std::cell::RefCell<MixMap<(usize, i64, i8), Vec<[f64; 2]>>>,
+    stopped_prefixes: std::cell::RefCell<MixMap<(usize, i64, i8), Vec<[f64; 3]>>>,
     /// The released private residual of the fill-conditional price change.
     fill_residual: &'a super::model::FillPriceResidualLaw,
     /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
@@ -2844,14 +2855,20 @@ impl LiveScan<'_> {
         let other_side = match other.filter(|(_, other)| other.order.side == -generation.order.side)
         {
             Some((other_id, other)) => {
-                let (moments, _) =
+                let (moments, lot_change_ticks) =
                     self.forecast_under(&SideLaw::One(other), other.lots, false, work)?;
+                let (base_moments, base_lot_change_ticks) =
+                    self.forecast_under(&SideLaw::One(other), other.lots, true, work)?;
                 // One aggressor per row reaches one side only: the step's
                 // joint is zero.
                 Some(OtherSideForecast {
                     order_id: other_id,
+                    max_lots: Some(other.lots),
                     probability: moments.probability.lower,
                     lots: moments.lots.lower,
+                    base_lots: Some(base_moments.lots.lower),
+                    lot_change_ticks: Some(lot_change_ticks),
+                    base_lot_change_ticks: Some(base_lot_change_ticks),
                     joint_probability: 0.0,
                     joint_lots: 0.0,
                 })
@@ -2888,13 +2905,42 @@ impl LiveScan<'_> {
     }
 
     fn new_post_acceptance(&self, index: usize) -> Outcome<Interval> {
-        let probability = self.rows[index].probability;
+        let point = self.rows[index].probability;
+        let probability = self.rows[index]
+            .probability_bounds
+            .hull(Interval::point(point))
+            .probability()
+            .numerical()?;
+        if probability.upper == 0.0 {
+            return Err(Unvalued::model(
+                "Unknown: a zero-mass row cannot condition a Post acceptance",
+            ));
+        }
+        if probability.lower == 0.0 {
+            return Ok(Interval::new(0.0, 1.0).numerical()?);
+        }
         // Fréchet bounds on acceptance intersected with this row.
-        Interval::new(
-            ((probability - self.rejection_ends[1]) / probability).max(0.0),
-            ((1.0 - self.rejection_ends[0]) / probability).min(1.0),
-        )
-        .numerical()
+        let rejection = Interval::new(self.rejection_ends[0], self.rejection_ends[1])
+            .numerical()?
+            .probability()
+            .numerical()?;
+        let accepted = Interval::point(1.0)
+            .sub(rejection)
+            .numerical()?
+            .probability()
+            .numerical()?;
+        let lower = Interval::point(1.0)
+            .sub(Interval::point(rejection.upper).div_positive(Interval::point(probability.lower)).numerical()?)
+            .numerical()?
+            .max(Interval::point(0.0));
+        let upper = accepted
+            .div_positive(Interval::point(probability.lower))
+            .numerical()?
+            .min(Interval::point(1.0));
+        Interval::new(lower.lower, upper.upper)
+            .numerical()?
+            .probability()
+            .numerical()
     }
 
     /// The states of one side at live row `index`, as one marginal, or as
@@ -3079,6 +3125,10 @@ impl LiveScan<'_> {
         let marked_change = marked.tail(0);
         let impact = marked_change + row.carried_ticks;
         let impact_error = sum_roundoff(marked_change, row.carried_ticks);
+        let carried_error = row.carried_ticks_bounds
+            .sub(Interval::point(row.carried_ticks))
+            .map_err(Unvalued::numerical)?;
+        let carried_error = carried_error.lower.abs().max(carried_error.upper.abs());
         let scale = f64::from(side) * self.money_per_lot_tick;
         let lot_edge = scale * impact;
         // V0 is in the representative-memory wealth coordinate. Move the
@@ -3086,13 +3136,17 @@ impl LiveScan<'_> {
         // event's conditional memory mark, on this one stopped row.
         let memory_offset = row.memory_offset_ticks + memory_kick.tail(0);
         let memory_offset_error = sum_roundoff(row.memory_offset_ticks, memory_kick.tail(0));
+        let memory_kernel_error = row.memory_offset_ticks_bounds
+            .sub(Interval::point(row.memory_offset_ticks))
+            .map_err(Unvalued::numerical)?;
+        let memory_kernel_error = memory_kernel_error.lower.abs().max(memory_kernel_error.upper.abs());
         let memory_rebase = -scale * memory_offset;
         let memory_rebase_error = multiplication_roundoff(memory_rebase)
-            + scale.abs() * memory_offset_error;
+            + scale.abs() * (memory_offset_error + memory_kernel_error);
         let cash = edge + lot_edge + memory_rebase;
         let cash_error = (edge_error
             + multiplication_roundoff(lot_edge)
-            + (scale.abs() * impact_error).next_up()
+            + (scale.abs() * (impact_error + carried_error)).next_up()
             + memory_rebase_error
             + sum_roundoff(edge, lot_edge)
             + sum_roundoff(edge + lot_edge, memory_rebase))
@@ -3100,16 +3154,17 @@ impl LiveScan<'_> {
         let mut prefixes = self.stopped_prefixes.borrow_mut();
         let key = (index, q, side);
         if !prefixes.contains_key(&key) {
-            reserve_solver_items::<((usize, i64, i8), Vec<[f64; 2]>)>(work, 1).spent()?;
+            reserve_solver_items::<((usize, i64, i8), Vec<[f64; 3]>)>(work, 1).spent()?;
         }
         let prefix = prefixes.entry(key).or_default();
         let missing = end.saturating_sub(prefix.len());
         work.charge(missing).spent()?;
         if missing > 0 {
-            reserve_solver_items::<[f64; 2]>(work, missing).spent()?;
+            reserve_solver_items::<[f64; 3]>(work, missing).spent()?;
             prefix.reserve_exact(missing);
         }
-        let [mut value, mut roundoff] = prefix.last().copied().unwrap_or([0.0; 2]);
+        let [mut value, mut roundoff, mut kernel_time_error] =
+            prefix.last().copied().unwrap_or([0.0; 3]);
         for lot in prefix.len() + 1..=end {
             let low = i64::try_from(
                 i128::from(q) + i128::from(side) * lot as i128 - i128::from(side > 0),
@@ -3131,10 +3186,25 @@ impl LiveScan<'_> {
             let step_roundoff = step_error.lower.abs().max(step_error.upper.abs());
             roundoff = Interval::point(roundoff)
                 .add(Interval::point(step_roundoff)).numerical()?.upper;
+            let continuation_time = Interval::point(self.remaining)
+                .sub(row.elapsed_seconds_bounds)
+                .map_err(Unvalued::numerical)?
+                .clamp(0.0, self.remaining)
+                .map_err(Unvalued::numerical)?;
+            let time_variation = self.values.difference_variation_on(
+                at,
+                continuation_time.lower,
+                continuation_time.upper,
+                low,
+            ).map_err(Unvalued::numerical)?;
+            kernel_time_error = Interval::point(kernel_time_error)
+                .add(Interval::point(time_variation)).numerical()?.upper;
             value = next;
-            prefix.push([value, roundoff]);
+            prefix.push([value, roundoff, kernel_time_error]);
         }
-        for (offset, &[inventory_value, inventory_roundoff]) in prefix[first - 1..end].iter().enumerate() {
+        for (offset, &[inventory_value, inventory_roundoff, inventory_time_error]) in
+            prefix[first - 1..end].iter().enumerate()
+        {
             let lots_integer = first + offset;
             let lots_exact = i128::try_from(lots_integer)
                 .map_err(|_| "stopped quantity outside numeric range")
@@ -3161,6 +3231,7 @@ impl LiveScan<'_> {
                 .signed_pair_error_at(at, q, successor)
                 .map_err(Unvalued::numerical)?;
             let error = (inventory_roundoff
+                + inventory_time_error
                 + signed_inventory_error
                 + (lots_interval.upper * fee_width).next_up()
                 + cash_roundoff
@@ -3325,16 +3396,52 @@ impl LiveScan<'_> {
                 let capital_seconds = self.margin_money(margin - reference) * self.expected_seconds;
                 self.constraints.score_point(0.0, 0.0, [requests, capital_seconds]).numerical()
             };
+            let resource_score_error = |requests, reference, point| -> Outcome<f64> {
+                let delta = margin.checked_sub(reference)
+                    .ok_or("working order margin difference overflow")
+                    .numerical()?;
+                let money_scale = 10_i128
+                    .checked_pow(u32::from(self.contract.money_decimals))
+                    .ok_or("economic money scale overflow")
+                    .numerical()?;
+                let margin_money = Interval::from_integer(delta)
+                    .div_positive(Interval::from_integer(money_scale))
+                    .numerical()?;
+                let seconds = Interval::new(
+                    (self.expected_seconds - self.expected_seconds_error)
+                        .next_down()
+                        .max(0.0),
+                    (self.expected_seconds + self.expected_seconds_error).next_up(),
+                )
+                .numerical()?;
+                let capital_seconds = margin_money.mul(seconds).numerical()?;
+                let score = Interval::point(0.0)
+                    .sub(Interval::point(requests)
+                        .scale(self.constraints.resources[super::reward::REQUESTS])
+                        .numerical()?)
+                    .numerical()?
+                    .sub(capital_seconds.scale(self.capital_weight).numerical()?)
+                    .numerical()?;
+                let error = score.sub(Interval::point(point)).numerical()?;
+                let error = error.lower.abs().max(error.upper.abs()).next_up();
+                if error.is_finite() {
+                    Ok(error)
+                } else {
+                    Err(Unvalued::numerical("Unknown: resource score enclosure is not finite"))
+                }
+            };
             if needs_keep_cells {
                 let base = score_resources(action.requests, origin.margin)?;
                 valued.values.push(base);
                 valued.upper.push(base);
+                valued.reads[offset] += resource_score_error(action.requests, origin.margin, base)?;
             }
             if action.embedded {
                 let added = score_resources(1.0, without)?;
                 let gain = valued.gain.as_mut().expect("embedded action has a gain buffer");
                 gain.low.push(added);
                 gain.high.push(added);
+                gain.error[offset] += resource_score_error(1.0, without, added)?;
             }
         }
         // The branch value (least and greatest over the joint laws of the
@@ -3540,7 +3647,7 @@ impl LiveScan<'_> {
                     post_increments[offset * self.rows.len() + index] = (
                         accepted_low - rejected,
                         accepted_high - rejected,
-                        row.probability,
+                        row.probability_bounds.upper,
                     );
                     let spread = if self.rejection_ends[0] == 1.0 {
                         0.0
@@ -3557,12 +3664,12 @@ impl LiveScan<'_> {
                         .map(|state| branch_delta.row(3 * state + other)[offset])
                         .fold(0.0_f64, f64::max);
                     post_errors[offset * self.rows.len() + index] =
-                        (change, change, row.probability);
+                        (change, change, row.probability_bounds.upper);
                     valued.accepted_radius = valued
                         .accepted_radius
                         .max((accepted_low.abs().max(accepted_high.abs()) + change).next_up());
                     if let Some(gain) = &mut valued.gain {
-                        gain.spread[offset] += row.probability * spread;
+                        gain.spread[offset] += row.probability_bounds.upper * spread;
                     }
                 }
                 continue;
@@ -3661,34 +3768,61 @@ impl LiveScan<'_> {
                     } else {
                         rows[index]
                     };
-                    valued.keep_width += row.probability * (reference.range[1] - reference.range[0]);
+                    let reference_width = Interval::point(reference.range[1])
+                        .sub(Interval::point(reference.range[0])).numerical()?
+                        .max(Interval::point(0.0));
+                    valued.keep_width = Interval::point(valued.keep_width)
+                        .add(Interval::new(0.0, row.probability_bounds.upper).numerical()?
+                            .mul(reference_width).numerical()?)
+                        .numerical()?.upper;
                     for offset in 0..count {
                         let range = [row_extremes.row(0)[offset], row_extremes.row(1)[offset]];
                         if recording_keep {
                             rows[index].range = range;
                             rows[index].error = row_extremes.row(2)[offset];
                         } else {
-                            let mass = Interval::point(row.probability);
-                            let accumulate = |previous: f64, candidate: f64, baseline: f64| {
-                                Interval::point(candidate)
-                                    .sub(Interval::point(baseline))?
-                                    .mul(mass)?
-                                    .add(Interval::point(previous))
-                            };
-                            let next_low = low[offset] + row.probability * (range[0] - reference.range[1]);
-                            let next_high = high[offset] + row.probability * (range[1] - reference.range[0]);
-                            let low_error = accumulate(low[offset], range[0], reference.range[1])
-                                .and_then(|bound| bound.sub(Interval::point(next_low))).numerical()?;
-                            let high_error = accumulate(high[offset], range[1], reference.range[0])
-                                .and_then(|bound| bound.sub(Interval::point(next_high))).numerical()?;
-                            let roundoff = (-low_error.lower).max(high_error.upper).max(0.0);
+                            let difference_low = Interval::point(range[0])
+                                .sub(Interval::point(reference.range[1])).numerical()?;
+                            let difference_high = Interval::point(range[1])
+                                .sub(Interval::point(reference.range[0])).numerical()?;
+                            let difference = Interval::new(
+                                difference_low.lower,
+                                difference_high.upper,
+                            ).numerical()?;
+                            let probability = Interval::point(row.probability);
+                            let probability_error = row.probability_bounds
+                                .sub(probability).numerical()?;
+                            let mass_effect = probability_error
+                                .mul(difference).numerical()?;
+                            let mass_error = mass_effect.lower.abs()
+                                .max(mass_effect.upper.abs()).next_up();
+                            let point_low = probability.mul(difference_low).numerical()?;
+                            let point_high = probability.mul(difference_high).numerical()?;
+                            let next_low = low[offset] + row.probability
+                                * (range[0] - reference.range[1]);
+                            let next_high = high[offset] + row.probability
+                                * (range[1] - reference.range[0]);
+                            let low_roundoff = Interval::point(low[offset])
+                                .add(point_low).numerical()?
+                                .sub(Interval::point(next_low)).numerical()?;
+                            let high_roundoff = Interval::point(high[offset])
+                                .add(point_high).numerical()?
+                                .sub(Interval::point(next_high)).numerical()?;
+                            let roundoff = low_roundoff.lower.abs()
+                                .max(low_roundoff.upper.abs())
+                                .max(high_roundoff.lower.abs())
+                                .max(high_roundoff.upper.abs()).next_up();
+                            let branch_error = Interval::point(row_extremes.row(2)[offset])
+                                .add(Interval::point(reference.error)).numerical()?
+                                .mul(Interval::new(0.0, row.probability_bounds.upper).numerical()?)
+                                .numerical()?.upper;
                             low[offset] = next_low;
                             high[offset] = next_high;
-                            error[offset] = Interval::point(row_extremes.row(2)[offset])
-                                .add(Interval::point(reference.error)).numerical()?
-                                .mul(mass).numerical()?
+                            error[offset] = Interval::point(branch_error)
+                                .add(Interval::point(mass_error)).numerical()?
                                 .add(Interval::point(error[offset])).numerical()?
-                                .add(Interval::point(roundoff)).numerical()?.upper;
+                                .add(Interval::point(roundoff)).numerical()?
+                                .upper;
                         }
                         if commanded {
                             let (mut least, mut greatest) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -3700,7 +3834,13 @@ impl LiveScan<'_> {
                                 }
                             }
                             if greatest > least {
-                                spread[offset] += row.probability * (greatest - least);
+                                let row_spread = Interval::point(greatest)
+                                    .sub(Interval::point(least)).numerical()?
+                                    .max(Interval::point(0.0));
+                                spread[offset] = Interval::point(spread[offset])
+                                    .add(Interval::new(0.0, row.probability_bounds.upper)
+                                        .numerical()?.mul(row_spread).numerical()?)
+                                    .numerical()?.upper;
                             }
                         }
                     }
@@ -3712,15 +3852,24 @@ impl LiveScan<'_> {
             gain.certified = gain_certified;
         }
         if single_post {
-            let acceptance = [1.0 - self.rejection_ends[1], 1.0 - self.rejection_ends[0]];
+            let rejected = Interval::new(self.rejection_ends[0], self.rejection_ends[1])
+                .numerical()?
+                .probability()
+                .numerical()?;
+            let acceptance = Interval::point(1.0)
+                .sub(rejected)
+                .numerical()?
+                .probability()
+                .numerical()?;
             let rows = self.rows.len();
             for offset in 0..count {
                 let start = offset * rows;
                 let increments = &mut post_increments[start..start + rows];
-                let low = allocate_acceptance(increments, acceptance, false, work).spent()?;
-                let high = allocate_acceptance(increments, acceptance, true, work).spent()?;
+                let accepted_mass = [acceptance.lower, acceptance.upper];
+                let low = allocate_acceptance(increments, accepted_mass, false, work).spent()?;
+                let high = allocate_acceptance(increments, accepted_mass, true, work).spent()?;
                 let errors = &mut post_errors[start..start + rows];
-                let error = allocate_acceptance(errors, acceptance, true, work).spent()?;
+                let error = allocate_acceptance(errors, accepted_mass, true, work).spent()?;
                 let gain = valued
                     .gain
                     .as_mut()
@@ -4230,25 +4379,57 @@ fn allocate_acceptance(
 ) -> Result<f64> {
     let cost = |row: &(f64, f64, f64)| if maximize { -row.1 } else { row.0 };
     let direction = if maximize { -1.0 } else { 1.0 };
-    if acceptance == [0.0, 0.0] {
+    if !(acceptance[0].is_finite()
+        && acceptance[1].is_finite()
+        && 0.0 <= acceptance[0]
+        && acceptance[0] <= acceptance[1]
+        && acceptance[1] <= 1.0
+        && rows.iter().all(|row| {
+            row.0.is_finite() && row.1.is_finite() && row.0 <= row.1
+                && row.2.is_finite() && row.2 >= 0.0
+        }))
+    {
+        return Err("invalid accepted-mass objective".into());
+    }
+    if acceptance[1] == 0.0 {
         return Ok(0.0);
     }
-    work.charge(rows.len())?;
-    match acceptance {
-        [1.0, 1.0] => {
-            return Ok(direction * rows.iter().map(|row| row.2 * cost(row)).sum::<f64>());
-        }
-        [0.0, 1.0] => {
-            return Ok(direction
-                * rows.iter().map(|row| row.2 * cost(row).min(0.0)).sum::<f64>());
-        }
-        _ => {}
+    fn add_roundoff(bound: &mut f64, amount: f64) -> Result<()> {
+        *bound = Interval::point(*bound).add(Interval::point(amount))?.upper;
+        Ok(())
     }
-    let negative_mass: f64 = rows
+    fn tracked_add(left: f64, right: f64, bound: &mut f64) -> Result<f64> {
+        let rounded = left + right;
+        let exact = Interval::point(left).add(Interval::point(right))?;
+        let error = exact.sub(Interval::point(rounded))?;
+        add_roundoff(bound, error.lower.abs().max(error.upper.abs()))?;
+        Ok(rounded)
+    }
+    fn tracked_subtract(left: f64, right: f64, bound: &mut f64) -> Result<f64> {
+        let rounded = left - right;
+        let exact = Interval::point(left).sub(Interval::point(right))?;
+        let error = exact.sub(Interval::point(rounded))?;
+        add_roundoff(bound, error.lower.abs().max(error.upper.abs()))?;
+        Ok(rounded)
+    }
+    fn tracked_product(left: f64, right: f64, bound: &mut f64) -> Result<f64> {
+        let rounded = left * right;
+        let exact = Interval::point(left).mul(Interval::point(right))?;
+        let error = exact.sub(Interval::point(rounded))?;
+        add_roundoff(bound, error.lower.abs().max(error.upper.abs()))?;
+        Ok(rounded)
+    }
+    work.charge(rows.len())?;
+    let largest_cost = rows
         .iter()
-        .filter(|row| cost(row) < 0.0)
-        .map(|row| row.2)
-        .sum();
+        .map(|row| cost(row).abs())
+        .fold(0.0_f64, f64::max);
+    let mut mass_roundoff = 0.0;
+    let mut value_roundoff = 0.0;
+    let mut negative_mass = 0.0;
+    for row in rows.iter().filter(|row| cost(row) < 0.0) {
+        negative_mass = tracked_add(negative_mass, row.2, &mut mass_roundoff)?;
+    }
     let mut remaining = negative_mass.clamp(acceptance[0], acceptance[1]);
     let mut total = 0.0;
     let mut active = rows;
@@ -4265,8 +4446,9 @@ fn allocate_acceptance(
         while index < upper {
             let (value, mass) = (cost(&active[index]), active[index].2);
             if value < pivot {
-                lower_mass += mass;
-                lower_cost += value * mass;
+                lower_mass = tracked_add(lower_mass, mass, &mut mass_roundoff)?;
+                let contribution = tracked_product(value, mass, &mut value_roundoff)?;
+                lower_cost = tracked_add(lower_cost, contribution, &mut value_roundoff)?;
                 active.swap(lower, index);
                 lower += 1;
             } else if value > pivot {
@@ -4274,21 +4456,33 @@ fn allocate_acceptance(
                 active.swap(index, upper);
                 continue;
             } else {
-                equal_mass += mass;
+                equal_mass = tracked_add(equal_mass, mass, &mut mass_roundoff)?;
             }
             index += 1;
         }
         if remaining < lower_mass {
             active = &mut active[..lower];
         } else {
-            remaining -= lower_mass;
+            remaining = tracked_subtract(remaining, lower_mass, &mut mass_roundoff)?;
             let taken = remaining.min(equal_mass);
-            total += lower_cost + taken * pivot;
-            remaining -= taken;
+            let equal_cost = tracked_product(taken, pivot, &mut value_roundoff)?;
+            let selected_cost = tracked_add(lower_cost, equal_cost, &mut value_roundoff)?;
+            total = tracked_add(total, selected_cost, &mut value_roundoff)?;
+            remaining = tracked_subtract(remaining, taken, &mut mass_roundoff)?;
             active = &mut active[upper..];
         }
     }
-    Ok(direction * total)
+    if remaining > 0.0 {
+        return Err("accepted-mass lower bound exceeds enclosed row capacities".into());
+    }
+    let mass_effect = Interval::point(largest_cost)
+        .mul(Interval::point(mass_roundoff))?;
+    let error = Interval::point(value_roundoff)
+        .add(Interval::point(mass_effect.upper))?
+        .upper;
+    let center = direction * total;
+    let enclosure = Interval::point(center).add(Interval::new(-error, error)?)?;
+    Ok(if maximize { enclosure.upper } else { enclosure.lower })
 }
 
 /// The values of one action over its quantity range, with the fill
@@ -4896,8 +5090,9 @@ impl SurfaceReview {
             {
                 return None;
             }
+            let mass_difference = old.probability_bounds.sub(new.probability_bounds).ok()?;
             mass_change = mass_change
-                .add(Interval::point(magnitude(difference(old.probability, new.probability)?)))
+                .add(Interval::new(0.0, magnitude(mass_difference).next_up()).ok()?)
                 .ok()?;
             if let Some(measure) = old.measure {
                 let (old_service, old_marks, old_kick) = self.measures.get(measure)?;
@@ -4907,7 +5102,7 @@ impl SurfaceReview {
                 if new_service.minimum_service()? < old_service.minimum_service()? {
                     return None;
                 }
-                let carried = difference(new.carried_ticks, old.carried_ticks)?;
+                let carried = new.carried_ticks_bounds.sub(old.carried_ticks_bounds).ok()?;
                 let mark = difference(new_marks.tail(0), old_marks.tail(0))?;
                 let kick = difference(new_kick.tail(0), old_kick.tail(0))?;
                 let ticks = magnitude(reference.add(carried).ok()?.add(mark).ok()?.sub(kick).ok()?);
@@ -5928,6 +6123,10 @@ fn score_live_candidates(
         .iter()
         .map(|row| row.probability * row.elapsed_seconds)
         .sum();
+    let expected_seconds_bounds = Interval::sum(rows.iter().map(|row| row.time_moment_bounds))?
+        .hull(Interval::point(expected_seconds));
+    let expected_seconds_error = (expected_seconds - expected_seconds_bounds.lower)
+        .abs().max((expected_seconds_bounds.upper - expected_seconds).abs()).next_up();
     // The Core's queue beliefs of the orders, each with the others'
     // displayed lots of its level at the cut.
     let mut beliefs = Vec::with_capacity(resting.len());
@@ -5966,6 +6165,7 @@ fn score_live_candidates(
         capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
         remaining,
         expected_seconds,
+        expected_seconds_error,
         removal: model.execution.queue_removal.as_ref(),
         beliefs,
         entry_beliefs: Default::default(),
@@ -6121,7 +6321,11 @@ fn score_live_candidates(
     } else {
         CandidateLabelStyle::Keep
     };
-    decision.evaluated[0].elapsed_seconds = Interval::point(expected_seconds);
+    let expected_seconds_interval = Interval::new(
+        (expected_seconds - expected_seconds_error).max(0.0),
+        (expected_seconds + expected_seconds_error).next_up(),
+    )?;
+    decision.evaluated[0].elapsed_seconds = expected_seconds_interval;
     decision.evaluated[0].command_fill_forecast = if resting.is_empty() {
         None
     } else {
@@ -7547,7 +7751,7 @@ fn score_live_candidates(
             winner.least.min(winner.advantage),
             winner.high.max(winner.advantage),
         )?,
-        elapsed_seconds: Interval::point(expected_seconds),
+        elapsed_seconds: expected_seconds_interval,
         rows: scan.rows.len(),
         command_fill_forecast: Some(fill_forecast),
         forecast_label,
@@ -7595,11 +7799,17 @@ mod tests {
             clock_bound: None,
             reference_ticks: 101.0,
             rows: vec![kernel::LivePointRow {
-                probability: 1.0, elapsed_seconds: 0.25,
+                probability: 1.0,
+                probability_bounds: Interval::point(1.0),
+                elapsed_seconds: 0.25,
+                elapsed_seconds_bounds: Interval::point(0.25),
+                time_moment_bounds: Interval::point(0.25),
                 support_lower_seconds: 0.0, support_upper_seconds: 0.5,
                 source: kernel::RowSource::Channel(0), at_deadline: false, aggressor: Some(-1),
                 measure: Some(0), touch_changed: false, price_change_ticks: 0.0,
                 carried_ticks: 0.0, memory_offset_ticks: 0.0,
+                carried_ticks_bounds: Interval::point(0.0),
+                memory_offset_ticks_bounds: Interval::point(0.0),
                 bid_after_ticks: 100, ask_after_ticks: 102,
             }],
             measures: vec![(pmf(1.0), pmf(0.0), pmf(kick))],
