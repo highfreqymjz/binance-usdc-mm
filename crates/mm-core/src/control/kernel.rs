@@ -2764,6 +2764,13 @@ impl<'a> SideClasses<'a> {
         3 + 3 * self.serving.len()
     }
 
+    fn own_shift(&self, row: &QueueEventRow) -> Option<bool> {
+        match row.shift {
+            Some((side, improved)) if side == self.side && row.trade.is_none() => Some(improved),
+            _ => None,
+        }
+    }
+
     /// `weight` times the mass of `piece` at its time, into its row's class.
     fn add(&self, out: &mut [f64], piece: &CalendarPiece, weight: f64) -> Result<()> {
         let row = self
@@ -2779,10 +2786,7 @@ impl<'a> SideClasses<'a> {
             out[at + 1] += weight * mark;
             out[at + 2] += weight * abs;
         };
-        let shifted = match row.shift {
-            Some((shifted, up)) if shifted == self.side && row.trade.is_none() => Some(!up),
-            _ => None,
-        };
+        let shifted = self.own_shift(row);
         let serves = match row.trade {
             Some((aggressor, measure)) if aggressor == -self.side => {
                 Some((measure, row.touch_changed && !self.in_flight))
@@ -2790,8 +2794,8 @@ impl<'a> SideClasses<'a> {
             _ => None,
         };
         match (shifted, serves) {
-            (Some(true), _) if !self.in_flight => triple(out, self.recede(), change, change.abs()),
-            (Some(false), _) => out[self.improve()] += weight,
+            (Some(false), _) if !self.in_flight => triple(out, self.recede(), change, change.abs()),
+            (Some(true), _) => out[self.improve()] += weight,
             (_, Some((measure, ends))) => {
                 let at = self
                     .serving
@@ -3178,7 +3182,10 @@ pub(super) struct CalendarTables {
 #[derive(Debug)]
 struct FirstEventBound {
     cdf_upper: f64,
+    improve_lower: f64,
+    recede_lower: f64,
     truncated_seconds_lower: f64,
+    truncated_seconds_upper: f64,
 }
 
 impl CalendarTables {
@@ -3389,15 +3396,18 @@ impl CalendarTables {
         };
         if let Some(first) = self.first_event.get(node - 1) {
             // Each stopping event requires at least one physical event.
-            // This enclosure also applies throughout the preceding cell.
-            for kind in [CAL_FILL, CAL_IMPROVE, CAL_RECEDE] {
-                let residual = Interval::new(0.0, first.cdf_upper)?
+            for (kind, lower) in [
+                (CAL_FILL, 0.0),
+                (CAL_IMPROVE, first.improve_lower),
+                (CAL_RECEDE, first.recede_lower),
+            ] {
+                let residual = Interval::new(lower, first.cdf_upper)?
                     .sub(Interval::point(value[kind]))?;
                 error[kind] = error[kind].min(residual.lower.abs().max(residual.upper.abs()));
             }
             if !proved {
                 // A working lot cannot terminate before the first event.
-                let rest = Interval::new(first.truncated_seconds_lower, self.seconds[node - 1])?;
+                let rest = Interval::new(first.truncated_seconds_lower, first.truncated_seconds_upper)?;
                 let residual = rest.sub(Interval::point(value[CAL_REST]))?;
                 error[CAL_REST] = error[CAL_REST].min(residual.lower.abs().max(residual.upper.abs()));
             }
@@ -5011,7 +5021,7 @@ fn calendar_collocation(
     errors.truncate(reached * 2 * CAL_KINDS);
     proved_errors.truncate(reached * 2 * CAL_KINDS);
     let first_event = match time.source {
-        Some(law) => law.first_event_bounds(rows, &seconds, work),
+        Some(law) => law.first_event_bounds(&classes, &seconds, work),
         None => Vec::new(),
     };
     Ok(CalendarTables {
@@ -6592,7 +6602,7 @@ impl QueueTimeLaw {
     /// is booked once on (left,right], including zero on the first panel.
     fn first_event_bounds(
         &self,
-        events: &[QueueEventRow],
+        classes: &SideClasses<'_>,
         nodes: &[f64],
         work: &mut dyn SolverWork,
     ) -> Vec<FirstEventBound> {
@@ -6603,30 +6613,43 @@ impl QueueTimeLaw {
         let one = Interval::point(1.0);
         let mut cdf = zero;
         let mut holding = zero;
+        let mut improve = zero;
+        let mut recede = zero;
+        let mut holding_upper = zero;
         let mut bounds = Vec::with_capacity(nodes.len());
         let mut left = 0.0;
         for &right in nodes {
             if !(left <= right && right.is_finite()) {
                 break;
             }
-            let mut integrate = || -> Result<(Interval, Interval)> {
+            let mut integrate = || -> Result<_> {
                 let mut mass = zero;
-                for (row, event) in self.rows.iter().zip(events) {
+                let mut next_improve = improve;
+                let mut next_recede = recede;
+                for (row, event) in self.rows.iter().zip(classes.rows) {
                     work.charge(1)?;
                     let end = event.support_upper_seconds;
-                    if row.atom > 0.0 {
+                    let piece = if row.atom > 0.0 {
                         if (left < end || (bounds.is_empty() && end == 0.0)) && end <= right {
-                            mass = mass.add(Interval::point(row.atom))?;
+                            Interval::point(row.atom)
+                        } else {
+                            continue;
                         }
-                        continue;
+                    } else {
+                        let lo = left.max(row.lower_seconds);
+                        let hi = right.min(end).min(self.horizon);
+                        if lo >= hi {
+                            continue;
+                        }
+                        work.charge(self.decays.len().saturating_add(1).saturating_mul(96))?;
+                        self.density_panel_mass(row, lo, hi)?.max(zero)
+                    };
+                    mass = mass.add(piece)?;
+                    match classes.own_shift(event) {
+                        Some(true) => next_improve = next_improve.add(piece)?,
+                        Some(false) if !classes.in_flight => next_recede = next_recede.add(piece)?,
+                        _ => {}
                     }
-                    let lo = left.max(row.lower_seconds);
-                    let hi = right.min(end).min(self.horizon);
-                    if lo >= hi {
-                        continue;
-                    }
-                    work.charge(self.decays.len().saturating_add(1).saturating_mul(96))?;
-                    mass = mass.add(self.density_panel_mass(row, lo, hi)?)?;
                 }
                 let cdf = cdf.add(mass)?;
                 let survival = one.sub(Interval::point(cdf.upper.min(1.0)))?.max(zero);
@@ -6634,13 +6657,21 @@ impl QueueTimeLaw {
                 // panel, even when an atom lands on that right endpoint.
                 let width = Interval::point(right).sub(Interval::point(left))?.max(zero);
                 let holding = holding.add(width.mul(survival)?)?;
-                Ok((cdf, holding))
+                // A shift that ended the lot by the left endpoint cannot
+                // contribute any holding over this panel.
+                let ended = improve.add(recede)?.lower.clamp(0.0, 1.0);
+                let still_working = one.sub(Interval::point(ended))?;
+                let holding_upper = holding_upper.add(width.mul(still_working)?)?;
+                Ok((cdf, holding, next_improve, next_recede, holding_upper))
             };
             let Ok(next) = integrate() else { break };
-            (cdf, holding) = next;
+            (cdf, holding, improve, recede, holding_upper) = next;
             bounds.push(FirstEventBound {
                 cdf_upper: cdf.upper.min(1.0),
+                improve_lower: improve.lower.max(0.0),
+                recede_lower: recede.lower.max(0.0),
                 truncated_seconds_lower: holding.lower.max(0.0),
+                truncated_seconds_upper: holding_upper.upper.min(right),
             });
             left = right;
         }
