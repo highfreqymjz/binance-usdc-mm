@@ -960,22 +960,47 @@ impl InventoryValues {
     pub fn same_time_difference(&self, origin: i64, target: i64, remaining_seconds: f64) -> Result<Interval> {
         let (origin, _) = self.covered_indices((origin, origin))?;
         let (target, _) = self.covered_indices((target, target))?;
-        if !(0.0 <= remaining_seconds && remaining_seconds <= self.horizon) {
+        let (Some(&first), Some(&last)) = (self.nodes.first(), self.nodes.last()) else {
+            return Err("Unknown: inventory values lack time nodes".into());
+        };
+        if !(first <= remaining_seconds && remaining_seconds <= last) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
         if origin == target {
             return Ok(Interval::point(0.0));
         }
-        let difference = |node: usize| self.scores[node][target] - self.scores[node][origin];
-        let at = self.nodes.partition_point(|&time| time < remaining_seconds);
-        if self.nodes.get(at) == Some(&remaining_seconds) {
-            return Ok(Interval::point(difference(at)));
+        if !self.comparable(origin, target) {
+            return Err("Unknown: same-time inventory jump crosses closed classes".into());
         }
-        let segment = at.checked_sub(1).filter(|&segment| segment < self.errors.len())
-            .ok_or("Unknown: same-time inventory jump lacks value coverage")?;
-        let (left, right) = (difference(segment), difference(segment + 1));
-        let error = self.errors[segment][origin] + self.errors[segment][target];
-        Interval::new(left.min(right) - error, left.max(right) + error)
+        let difference = |node: usize| {
+            Interval::point(self.scores[node][target]).sub(Interval::point(self.scores[node][origin]))
+        };
+        let at = self.nodes.partition_point(|&time| time < remaining_seconds);
+        let (span, left) = if self.nodes[at] == remaining_seconds {
+            (difference(at)?, at)
+        } else {
+            let left = at - 1;
+            let cash = Interval::point(self.settlements[at][target])
+                .sub(Interval::point(self.settlements[at][origin]))?;
+            (difference(left)?.hull(difference(at)?.sub(cash)?), left)
+        };
+        let state_error = |state: usize| -> Result<Interval> {
+            let mut local = self.value_errors[at][state];
+            let mut band = 0.0;
+            if left != at {
+                local = local.max(self.value_errors[left][state]);
+                band = self.errors[left][state].max(self.segment_errors[left][state]);
+            }
+            let rate = self.common_rate[state].ok_or("Unknown: inventory value-rate error is missing")?;
+            let spread = self.common_spread[state].ok_or("Unknown: inventory value-spread error is missing")?;
+            Interval::point(self.reference_error[state])
+                .add(Interval::point(local))?
+                .add(Interval::point(band))?
+                .add(Interval::point(rate).mul(Interval::point(remaining_seconds))?)?
+                .add(Interval::point(spread))
+        };
+        let radius = state_error(origin)?.add(state_error(target)?)?.upper;
+        span.add(Interval::new(-radius, radius)?)
     }
 
 }
@@ -996,6 +1021,11 @@ impl InventoryValues {
         if !(earliest.is_finite() && latest.is_finite() && 0.0 <= earliest && earliest <= latest && latest <= self.horizon) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
+        if self.nodes.first().is_none_or(|&first| earliest < first)
+            || self.nodes.last().is_none_or(|&last| latest > last)
+        {
+            return Err("Unknown: inventory value window exceeds published time nodes".into());
+        }
         let (start, end) = self.covered_indices((*lots.start(), *lots.end()))?;
         let reads = self.reads.0.get().ok_or("published inventory reads were not prepared")?;
         let first = self.nodes.partition_point(|&time| time <= earliest).saturating_sub(1);
@@ -1004,8 +1034,11 @@ impl InventoryValues {
         let depth = (usize::BITS - (last - first).leading_zeros()) as usize;
         work.charge(pairs.saturating_mul((depth * depth).max(1)))?;
         reserve_solver_items::<f64>(work, pairs)?;
+        reserve_solver_items::<Option<f64>>(work, pairs)?;
         let certified_steps: Vec<_> = (start..end)
-            .map(|pair| self.certified_step_error(first, last, pair))
+            .map(|pair| {
+                if reads.cross[pair] { None } else { self.certified_step_error(first, last, pair) }
+            })
             .collect();
         let steps: Vec<_> = (start..end)
             .map(|pair| {
@@ -4081,6 +4114,15 @@ mod tests {
         let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
         recovered.validate(&boundary, values.horizon, &constraints).unwrap();
         assert_eq!(recovered, values);
+        assert!(recovered.point_strip(-2..=-1, 0.0, recovered.nodes[0], &mut work).is_err());
+        assert!(recovered.same_time_difference(-1, 0, recovered.nodes[0]).is_err());
+        let jump = recovered.same_time_difference(-2, -1, recovered.nodes[0]).unwrap();
+        assert!(jump.contains(-0.5) && jump.contains(0.5));
+        let across_funding = recovered.same_time_difference(
+            -2, -1, (recovered.nodes[2] + recovered.nodes[3]) / 2.0,
+        ).unwrap();
+        let before_funding = (recovered.scores[3][1] - recovered.scores[3][0]) - 0.75;
+        assert!(across_funding.contains(before_funding));
         for first in 0..values.nodes.len() {
             for last in first..values.nodes.len() {
                 let strip = recovered.point_strip(-1..=1, values.nodes[first], values.nodes[last], &mut work).unwrap();
