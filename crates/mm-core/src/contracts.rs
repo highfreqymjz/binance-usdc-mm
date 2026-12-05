@@ -280,6 +280,11 @@ impl Contract {
             .ok_or_else(|| "margin reserve overflow".into())
     }
 
+    pub(crate) fn position_margin_at_mark(&self, position: i64, mark: i64) -> Result<i128> {
+        let held = position.checked_abs().ok_or("economic position overflow")?;
+        self.margin_requirement(self.notional(mark, held)?)
+    }
+
     /// Economic margin for a known one-way position and a live order. The
     /// inventory margin is priced separately at the Mark. Only lots that
     /// open exposure on this order's side require additional order capital.

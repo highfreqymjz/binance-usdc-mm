@@ -190,12 +190,13 @@ pub fn rounding_point(value: Interval) -> Option<f64> {
 /// The score of a value vector whose every component is a point
 /// (`rounding_point`): profit less the priced path risk and resources.
 pub(crate) fn point_score(constraints: &OperatingConstraints, value: &ValueVector) -> Option<f64> {
-    let mut score = rounding_point(value.profit)? - constraints.running_risk * rounding_point(value.running_risk)?;
-    for (&resource, &price) in value.resources.iter().zip(&constraints.resources) {
-        score -= price * rounding_point(resource)?;
-    }
     rounding_point(value.maker_notional)?;
-    score.is_finite().then_some(score)
+    let [requests, capital] = value.resources.map(rounding_point);
+    constraints.score_point(
+        rounding_point(value.profit)?,
+        rounding_point(value.running_risk)?,
+        [requests?, capital?],
+    ).ok()
 }
 
 pub(super) fn validate_solver_settings(maximum_work: usize, poisson_tail: f64) -> Result<()> {
@@ -1046,9 +1047,32 @@ impl InventoryValues {
                     .unwrap_or_else(|| reads.step_error(self, first, last, pair))
             })
             .collect();
+        let step_sum_prefix = if steps.iter().all(|step| step.is_finite() && *step >= 0.0) {
+            work.charge(pairs)?;
+            reserve_solver_items::<Interval>(work, pairs.saturating_add(1))?;
+            let mut prefix = Vec::new();
+            prefix.try_reserve_exact(pairs.saturating_add(1))
+                .map_err(|_| "Unknown: inventory solver resource admission stopped: signed-error prefix allocation failed")?;
+            prefix.push(Interval::point(0.0));
+            let mut valid = true;
+            for &step in &steps {
+                match prefix.last().copied().expect("the signed-error prefix has an origin")
+                    .add(Interval::point(step))
+                {
+                    Ok(sum) => prefix.push(sum),
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            valid.then_some(prefix)
+        } else {
+            None
+        };
         Ok(PointValueStrip {
             values: self, reads, first_lots: *lots.start(), start, first,
-            nodes: &self.nodes[first..=last], steps, certified_steps,
+            nodes: &self.nodes[first..=last], steps, step_sum_prefix, certified_steps,
             cross: &reads.cross[start..end],
         })
     }
@@ -1079,6 +1103,10 @@ pub(crate) struct PointValueStrip<'a> {
     first: usize,
     nodes: &'a [f64],
     steps: Vec<f64>,
+    /// Outward sums of the adjacent-pair bounds. This lets Live read the
+    /// signed difference between an action's origin and successor without
+    /// rescanning every crossed pair for every quantity.
+    step_sum_prefix: Option<Vec<Interval>>,
     certified_steps: Vec<Option<f64>>,
     cross: &'a [bool],
 }
@@ -1178,6 +1206,39 @@ impl PointValueStrip<'_> {
     /// every boundary. The result inherits the published status of its
     /// adjacent-pair errors and does not certify those inputs by itself.
     pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<f64> {
+        if masses.len() == 2
+            && masses[0].1.is_finite()
+            && masses[1].1.is_finite()
+            && masses[0].1 == -masses[1].1
+        {
+            let index = |lots: i64| {
+                usize::try_from(i128::from(lots) - i128::from(self.first_lots))
+                    .ok()
+                    .filter(|&at| at <= self.steps.len())
+                    .ok_or("Unknown: a successor outside the decision's value window")
+            };
+            let first = index(masses[0].0)?;
+            let second = index(masses[1].0)?;
+            if masses[0].1 == 0.0 || first == second {
+                return Ok(0.0);
+            }
+            let (low, high) = (first.min(second), first.max(second));
+            if self.cross.get(low..high).is_none_or(|pairs| pairs.iter().any(|&cross| cross)) {
+                return Err("Unknown: a signed successor measure crosses closed inventory classes far from every boundary".into());
+            }
+            let bound = if let Some(prefix) = &self.step_sum_prefix {
+                prefix[high].sub(prefix[low])?.upper
+            } else {
+                let steps = self.steps.get(low..high).ok_or("Unknown: signed successor leaves its value window")?;
+                if steps.iter().any(|step| !step.is_finite() || *step < 0.0) {
+                    return Err("Unknown: a signed successor measure crosses an unbounded inventory error".into());
+                }
+                Interval::sum(steps.iter().copied().map(Interval::point))?.upper
+            };
+            return Interval::point(masses[0].1.abs())
+                .mul(Interval::point(bound))
+                .map(|error| error.upper);
+        }
         let width = self.steps.len() + 1;
         let mut delta = vec![Interval::point(0.0); width];
         let mut absolute = Interval::point(0.0);
@@ -2942,7 +3003,9 @@ impl InventoryPolicy {
         let inconsistent = std::cell::RefCell::new(std::collections::HashSet::<(usize, usize, Vec<u64>)>::new());
         let cycle_law = |cycle: &ReferenceCycle, allocation: &CycleAllocation, at: usize| -> Option<(ReviewLaw, f64)> {
             let law = cycle.law(allocation).ok()?;
-            let mut reward = law.profit - request_weight * law.requests - capital_weight * law.capital_seconds;
+            let mut reward = constraints.score_point(
+                law.profit, 0.0, [law.requests, law.capital_seconds],
+            ).ok()?;
             reward += holding[at] * law.rejected_seconds;
             let mut successors = Vec::with_capacity(law.ended.len());
             let mut successor_seconds = Vec::with_capacity(law.ended.len());
@@ -3638,7 +3701,9 @@ impl InventoryPolicy {
                 }
                 let mut accepted = Vec::with_capacity(rows);
                 for row in &cycle.rows {
-                    let mut total = row.profit - request_weight * row.requests - capital_weight * row.capital_seconds;
+                    let mut total = constraints.score_point(
+                        row.profit, 0.0, [row.requests, row.capital_seconds],
+                    )?;
                     for k in 0..width {
                         let Some(target) = targets[k] else { continue };
                         total += holding[target] * row.holding[k] + row.ended[k] * (at_now[target] - at_now[at])

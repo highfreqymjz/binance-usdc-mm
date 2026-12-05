@@ -3216,9 +3216,9 @@ impl State {
         for lots in lattice.clone() {
             let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
                 .map_err(|_| "Unknown: terminal disposal does not cover the reference lattice")?;
-            let waiting_quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
-                .map_err(|_| "reference waiting exposure overflow")?;
-            let waiting_capital = contract.margin_requirement(contract.notional(mark, waiting_quantity)?)?
+            let waiting_position = lots.checked_mul(inputs.lot_atoms)
+                .ok_or("reference waiting exposure overflow")?;
+            let waiting_capital = contract.position_margin_at_mark(waiting_position, mark)?
                 as f64 / money_scale;
             let wait = review.wait_law(lots, waiting_capital, constraints, &mut work)?;
             states.push(InventoryState {
@@ -4402,8 +4402,6 @@ impl State {
             .ok_or("no eligible official fee schedule")?;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
-        let mark_price = touch.margin_mark_atoms;
-        let margin_lots = self.margin_headroom_lots(account.margin(), mark_price)?;
         let legal = |side: i8| -> Result<Option<i64>> {
             if !self.config.mandate.allows_side(i64::from(side)) {
                 return Ok(None);
@@ -4428,10 +4426,7 @@ impl State {
                 let room = (i128::from(limit) - gross).max(0) / i128::from(units.lot);
                 max_lots = max_lots.min(room as i64);
             }
-            if let Some(margin) = margin_lots {
-                max_lots = max_lots.min(margin);
-            }
-            Ok(Some(max_lots.max(0)))
+            self.margin_headroom_lots(account, max_lots.max(0))
         };
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
@@ -4492,20 +4487,28 @@ impl State {
             next_command_id,
         })
     }
-    /// Lots one more order may add before the reconciled free margin is
-    /// used up at `price`. Missing account evidence yields None and cannot
-    /// qualify a funded economic action.
-    fn margin_headroom_lots(&self, account_margin: Option<(AccountMargin, i64)>, price: i64) -> Result<Option<i64>> {
-        let Some((margin, _)) = account_margin else {
+    /// Necessary free-margin bound for a new order before its price is known.
+    /// The candidate gate checks the actual limit, fees and full obligations.
+    fn margin_headroom_lots(&self, account: &ControlAccountCut, maximum_lots: i64) -> Result<Option<i64>> {
+        let Some((margin, price)) = account.margin() else {
             return Ok(None);
         };
         let contract = &self.config.contract;
-        let units = contract.units();
-        let per_lot = contract.required_margin(contract.notional(price, units.lot)?)?;
-        if per_lot <= 0 {
-            return Ok(Some(0));
+        let lot = contract.units().lot;
+        let outstanding = account.reachable.1.checked_sub(account.reachable.0)
+            .ok_or("margin headroom obligation overflow")?;
+        let (mut lower, mut upper) = (0, maximum_lots.min((i64::MAX - outstanding) / lot));
+        while lower < upper {
+            let middle = upper - (upper - lower) / 2;
+            let quantity = outstanding + middle * lot;
+            let need = contract.margin_requirement(contract.notional(price, quantity)?)?;
+            if need <= margin.free() {
+                lower = middle;
+            } else {
+                upper = middle - 1;
+            }
         }
-        Ok(Some((margin.free().max(0) / per_lot).min(i64::MAX as i128) as i64))
+        Ok(Some(lower))
     }
     /// Modeled economic margin of the booked position and known working
     /// orders, in money atoms. A pending change leaves the venue state
@@ -4518,8 +4521,7 @@ impl State {
         }
         let contract = &self.config.contract;
         let position = self.ledger.position;
-        let held = position.checked_abs().ok_or("economic position overflow")?;
-        let mut margin = contract.margin_requirement(contract.notional(price, held)?)?;
+        let mut margin = contract.position_margin_at_mark(position, price)?;
         let mut seen = [false; 2];
         for (_, managed) in self.active_orders() {
             let order = &managed.order;

@@ -627,13 +627,36 @@ impl OperatingConstraints {
     /// components. A resource a continuation value already charged is not
     /// charged again by the caller.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
-        self.validate()?;
         value.validate()?;
-        let mut score = value
-            .profit
-            .sub(value.running_risk.scale(self.running_risk)?)?;
-        score = score.sub(value.resources[REQUESTS].scale(self.resources[REQUESTS])?)?;
-        score = score.sub(value.resources[CAPITAL_SECONDS].scale(self.resources[CAPITAL_SECONDS])?)?;
+        self.score_components(value.profit, value.running_risk, value.resources, |total, part, weight| {
+            total.sub(part.scale(weight)?)
+        })
+    }
+
+    pub(super) fn score_components<T>(
+        &self,
+        profit: T,
+        risk: T,
+        resources: [T; RESOURCE_COUNT],
+        subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
+    ) -> Result<T> {
+        self.validate()?;
+        let mut score = subtract_weighted(profit, risk, self.running_risk)?;
+        for (component, &weight) in resources.into_iter().zip(&self.resources) {
+            score = subtract_weighted(score, component, weight)?;
+        }
         Ok(score)
+    }
+
+    pub(super) fn score_point(
+        &self,
+        profit: f64,
+        risk: f64,
+        resources: [f64; RESOURCE_COUNT],
+    ) -> Result<f64> {
+        let score = self.score_components(profit, risk, resources, |total, part, weight| {
+            Ok(total - part * weight)
+        })?;
+        score.is_finite().then_some(score).ok_or("non-finite economic score".into())
     }
 }

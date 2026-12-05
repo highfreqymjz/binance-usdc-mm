@@ -2410,7 +2410,7 @@ struct LiveScan<'a> {
     inventory: std::cell::Cell<i64>,
     money_per_lot_tick: f64,
     fee: super::reward::MakerFee,
-    request_weight: f64,
+    constraints: &'a super::reward::OperatingConstraints,
     capital_weight: f64,
     remaining: f64,
     /// Σ_r π_r τ_r: the step's expected duration, the same for every action.
@@ -2950,16 +2950,6 @@ impl LiveScan<'_> {
         Ok(parts)
     }
 
-    /// D of the adjacent pair (`low`, `low` + 1) in the decision's time window.
-    fn pair_error(&self, low: i64) -> Outcome<f64> {
-        usize::try_from(i128::from(low) - i128::from(self.value_base))
-            .ok()
-            .and_then(|pair| self.values.steps().get(pair))
-            .copied()
-            .ok_or("Unknown: inventory outside the decision's value window")
-            .coverage()
-    }
-
     fn at_or_inside(side: i8, price: i64, bid: i64, ask: i64) -> bool {
         if side > 0 { price >= bid } else { price <= ask }
     }
@@ -3091,7 +3081,7 @@ impl LiveScan<'_> {
             reserve_solver_items::<[f64; 2]>(work, missing).spent()?;
             prefix.reserve_exact(missing);
         }
-        let [mut value, mut error] = prefix.last().copied().unwrap_or([0.0; 2]);
+        let [mut value, mut roundoff] = prefix.last().copied().unwrap_or([0.0; 2]);
         for lot in prefix.len() + 1..=end {
             let low = i64::try_from(
                 i128::from(q) + i128::from(side) * lot as i128 - i128::from(side > 0),
@@ -3106,11 +3096,11 @@ impl LiveScan<'_> {
             }
             let step = self.values.difference_on(at, low).coverage()? * f64::from(side);
             let next = value + step;
-            error = (error + self.pair_error(low)? + sum_roundoff(value, step)).next_up();
+            roundoff = (roundoff + sum_roundoff(value, step)).next_up();
             value = next;
-            prefix.push([value, error]);
+            prefix.push([value, roundoff]);
         }
-        for (offset, &[inventory_value, inventory_error]) in prefix[first - 1..end].iter().enumerate() {
+        for (offset, &[inventory_value, inventory_roundoff]) in prefix[first - 1..end].iter().enumerate() {
             let lots_integer = first + offset;
             let lots_exact = i128::try_from(lots_integer)
                 .map_err(|_| "stopped quantity outside numeric range")
@@ -3126,7 +3116,17 @@ impl LiveScan<'_> {
                 + lots_interval.upper.abs() * cash_error)
                 .next_up();
             let value = cash_value + inventory_value;
-            let error = (inventory_error
+            let successor = i64::try_from(i128::from(q) + i128::from(side) * lots_exact)
+                .map_err(|_| "stopped successor inventory overflow")
+                .coverage()?;
+            // This row certainly fills the whole order. Its K6 read is the
+            // single signed successor measure δ_successor − δ_origin. Keep
+            // the telescoping score's arithmetic rounding separate so the
+            // value error is charged once across the full action difference.
+            let signed_inventory_error = self.values.signed_error(&[(q, -1.0), (successor, 1.0)])
+                .map_err(Unvalued::numerical)?;
+            let error = (inventory_roundoff
+                + signed_inventory_error
                 + (lots_interval.upper * fee_width).next_up()
                 + cash_roundoff
                 + sum_roundoff(cash_value, inventory_value)).next_up();
@@ -3284,16 +3284,17 @@ impl LiveScan<'_> {
             if recording_keep {
                 origin.margin = margin;
             }
-            let capital_cost = |reference| {
-                self.capital_weight * self.margin_money(margin - reference) * self.expected_seconds
+            let score_resources = |requests, reference| {
+                let capital_seconds = self.margin_money(margin - reference) * self.expected_seconds;
+                self.constraints.score_point(0.0, 0.0, [requests, capital_seconds]).numerical()
             };
             if needs_keep_cells {
-                let base = -self.request_weight * action.requests - capital_cost(origin.margin);
+                let base = score_resources(action.requests, origin.margin)?;
                 valued.values.push(base);
                 valued.upper.push(base);
             }
             if action.embedded {
-                let added = -self.request_weight - capital_cost(without);
+                let added = score_resources(1.0, without)?;
                 let gain = valued.gain.as_mut().expect("embedded action has a gain buffer");
                 gain.low.push(added);
                 gain.high.push(added);
@@ -3314,6 +3315,7 @@ impl LiveScan<'_> {
             side_bounds,
             vertices,
             post_increments,
+            post_errors,
         } = &mut *scratch;
         let (mut alone, mut alone_reads) = ([0.0_f64; 3], [0.0_f64; 3]);
         for (index, row) in self.rows.iter().enumerate() {
@@ -3501,11 +3503,12 @@ impl LiveScan<'_> {
                         .filter(|&state| target_present[state])
                         .map(|state| branch_delta.row(3 * state + other)[offset])
                         .fold(0.0_f64, f64::max);
+                    post_errors[offset * self.rows.len() + index] =
+                        (change, change, row.probability);
                     valued.accepted_radius = valued
                         .accepted_radius
                         .max((accepted_low.abs().max(accepted_high.abs()) + change).next_up());
                     if let Some(gain) = &mut valued.gain {
-                        gain.error[offset] += row.probability * change;
                         gain.spread[offset] += row.probability * spread;
                     }
                 }
@@ -3642,6 +3645,8 @@ impl LiveScan<'_> {
                 let increments = &mut post_increments[start..start + rows];
                 let low = allocate_acceptance(increments, acceptance, false, work).spent()?;
                 let high = allocate_acceptance(increments, acceptance, true, work).spent()?;
+                let errors = &mut post_errors[start..start + rows];
+                let error = allocate_acceptance(errors, acceptance, true, work).spent()?;
                 let gain = valued
                     .gain
                     .as_mut()
@@ -3650,6 +3655,7 @@ impl LiveScan<'_> {
                 let added = gain.low[offset];
                 gain.low[offset] = added + low;
                 gain.high[offset] += high;
+                gain.error[offset] += error;
             }
         }
         if valued
@@ -3903,6 +3909,7 @@ struct ValueScratch {
     side_bounds: QuantityRows,
     vertices: Vec<[f64; 9]>,
     post_increments: Vec<(f64, f64, f64)>,
+    post_errors: Vec<(f64, f64, f64)>,
 }
 
 impl ValueScratch {
@@ -3928,10 +3935,14 @@ impl ValueScratch {
                 .ok_or("single Post allocation size overflow")
                 .numerical()?;
             ensure_value_capacity(&mut self.post_increments, items, work)?;
+            ensure_value_capacity(&mut self.post_errors, items, work)?;
             self.post_increments.resize(items, (0.0, 0.0, 0.0));
             self.post_increments.fill((0.0, 0.0, 0.0));
+            self.post_errors.resize(items, (0.0, 0.0, 0.0));
+            self.post_errors.fill((0.0, 0.0, 0.0));
         } else {
             self.post_increments.clear();
+            self.post_errors.clear();
         }
         Ok(())
     }
@@ -5816,7 +5827,7 @@ fn score_live_candidates(
         inventory: std::cell::Cell::new(lots),
         money_per_lot_tick: inputs.money_per_lot_tick,
         fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)?,
-        request_weight: constraints.resources[super::reward::REQUESTS],
+        constraints,
         capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
         remaining,
         expected_seconds,
@@ -6413,7 +6424,10 @@ fn score_live_candidates(
                 lot_atoms: inputs.lot_atoms,
                 contract: inputs.contract.clone(),
                 fee: scan.fee,
-                resource_weights: [scan.request_weight, scan.capital_weight],
+                resource_weights: [
+                    constraints.resources[super::reward::REQUESTS],
+                    scan.capital_weight,
+                ],
                 fill_residuals: [
                     scan.fill_residual.of_side(1),
                     scan.fill_residual.of_side(-1),
@@ -7398,9 +7412,21 @@ mod tests {
     use super::super::quota::QuotaTable;
     use super::{
         Baseline, Cause, Caused, Fold, JointTable, Marginals, QuantityRows, RemainderLot, Shifted, StatusFacts,
-        action_error, centered_branch, couplings, exceeds_error, live_status, reach_ends,
+        action_error, allocate_acceptance, centered_branch, couplings, exceeds_error, live_status, reach_ends,
         relaxed_row_bounds, row_ranges, solver_resource_exhausted,
     };
+
+    #[test]
+    fn a_post_action_error_uses_the_same_feasible_acceptance_mass() {
+        let mut errors = [(0.1, 0.1, 0.5), (0.8, 0.8, 0.5)];
+        let mut work = usize::MAX;
+        let error = allocate_acceptance(&mut errors, [0.25, 0.75], true, &mut work).unwrap();
+        assert!((error - 0.425).abs() <= 1e-15, "{error}");
+
+        let mut point_errors = [(0.1, 0.1, 0.5), (0.8, 0.8, 0.5)];
+        let point = allocate_acceptance(&mut point_errors, [0.5, 0.5], true, &mut work).unwrap();
+        assert!((point - 0.4).abs() <= 1e-15, "{point}");
+    }
 
     #[test]
     fn surface_reuse_accounts_for_changed_memory_kick() {

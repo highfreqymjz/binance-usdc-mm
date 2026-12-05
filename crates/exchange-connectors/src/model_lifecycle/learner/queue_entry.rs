@@ -46,13 +46,33 @@ pub(super) struct EntryFeedback {
     interrupted: u64,
     #[serde(default)]
     fill_outcome_unidentified: u64,
+    /// Queue-entry calibration admissions skipped because the adaptive
+    /// correction-index budget could not reserve a durable generation slot.
+    #[serde(default)]
+    memory_paused_samples: u64,
 }
 
 type CohortKey = (i8, i64, i64, bool);
 
-// Keep the checkpoint index bounded even when repeated Amend operations
-// produce no fills and the private stream provides no final coverage floor.
-const MAX_PENDING_CENSOR_CORRECTIONS: usize = 4096;
+// A retained generation occupies a tree node in memory and is also copied
+// into the durable learner checkpoint and bounded status publication. Reserve
+// for all three representations when admitting a calibration sample.
+const CORRECTION_SLOT_BYTES: usize = 256;
+const CORRECTION_INDEX_MAX_BYTES: usize = 8 * 1024 * 1024;
+const CORRECTION_INDEX_HEADROOM_DIVISOR: u64 = 64;
+
+fn correction_index_budget_bytes() -> usize {
+    let host = crate::model_lifecycle::resource_pressure::host();
+    if host.stale || host.memory_pressured {
+        return 0;
+    }
+    let Some(headroom) = host.memory_headroom_bytes else {
+        return 0;
+    };
+    usize::try_from((headroom / CORRECTION_INDEX_HEADROOM_DIVISOR)
+        .min(CORRECTION_INDEX_MAX_BYTES as u64))
+        .unwrap_or(CORRECTION_INDEX_MAX_BYTES)
+}
 
 impl Entry {
     fn cohort_key(&self) -> Option<CohortKey> {
@@ -69,31 +89,19 @@ impl EntryFeedback {
         self.open.clear();
     }
 
-    fn trim_recovered_censor_corrections(&mut self) {
-        // Checkpoints written before the budget may contain more entries.
-        // Preserve their accepted samples and remove only the uncertain labels.
-        while self.censored_keys.len() > MAX_PENDING_CENSOR_CORRECTIONS {
-            let Some((key, cohort)) = self.censored_keys.pop_last() else { break };
-            if let Some(index) = cohort.and_then(|key| self.cohorts.binary_search_by_key(&key,
-                |c| (c.side, c.depth, c.offset_from_touch, c.amend)).ok()) {
-                self.cohorts[index].censored = self.cohorts[index].censored.saturating_sub(1);
-                self.revision = self.revision.saturating_add(1);
-            }
-            if let Some((_, outcome)) = self.last.as_mut().filter(|(entry, _)| entry.key == key) {
-                *outcome = "unidentified_fill_outcome".into();
-            }
-            self.censored = self.censored.saturating_sub(1);
-            self.fill_outcome_unidentified = self.fill_outcome_unidentified.saturating_add(1);
-        }
+    fn can_admit_sample(&self) -> bool {
+        let reserved = self.censored_keys.len().saturating_add(self.open.len());
+        let Some(projected_bytes) = reserved
+            .checked_add(1)
+            .and_then(|slots| slots.checked_mul(CORRECTION_SLOT_BYTES))
+        else {
+            return false;
+        };
+        projected_bytes <= correction_index_budget_bytes()
     }
 
-    fn retain_censor_correction(&mut self, key: OrderKey, cohort: Option<CohortKey>) -> bool {
-        if self.censored_keys.len() >= MAX_PENDING_CENSOR_CORRECTIONS {
-            self.fill_outcome_unidentified = self.fill_outcome_unidentified.saturating_add(1);
-            return false;
-        }
-        self.censored_keys.insert(key, cohort);
-        true
+    fn retain_censor_correction(&mut self, key: OrderKey, cohort: Option<CohortKey>) {
+        self.censored_keys.entry(key).or_insert(cohort);
     }
 
     fn reclassify_censored_fills(&mut self, fills: &std::collections::BTreeMap<OrderKey, i64>) {
@@ -131,6 +139,15 @@ impl EntryFeedback {
                     }
                     _ => continue,
                 };
+                if self.open.iter().any(|entry| entry.key == key)
+                    || self.censored_keys.contains_key(&key)
+                {
+                    continue;
+                }
+                if !self.can_admit_sample() {
+                    self.memory_paused_samples = self.memory_paused_samples.saturating_add(1);
+                    continue;
+                }
                 let raw_depth = decision_cut.and_then(|cut| price.checked_mul(units.tick)
                     .and_then(|p| covered_depth_lots(&cut.book, side, p, units.lot)));
                 let own_lots: i64 = decision_cut.into_iter().flat_map(|cut| cut.execution.orders.values())
@@ -150,7 +167,6 @@ impl EntryFeedback {
         }
         let fills = booked_fills(before, event, after);
         self.reclassify_censored_fills(&fills);
-        self.trim_recovered_censor_corrections();
         let mut index = 0;
         while index < self.open.len() {
             let entry = &mut self.open[index];
@@ -247,7 +263,7 @@ impl EntryFeedback {
             entry.booked_fill_lots += fills.get(&entry.key).copied().unwrap_or(0);
             let accepted = intent.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::Accepted);
             let mut censor_correction = None;
-            let mut outcome = if !accepted && intent.status == CommandStatus::Abandoned {
+            let outcome = if !accepted && intent.status == CommandStatus::Abandoned {
                 self.interrupted += 1;
                 "interrupted"
             } else if !accepted && (intent.status == CommandStatus::Rejected || intent.receipt.as_ref()
@@ -274,10 +290,8 @@ impl EntryFeedback {
                 continue;
             };
             let entry = self.open.swap_remove(index);
-            if let Some((key, cohort)) = censor_correction
-                && !self.retain_censor_correction(key, cohort)
-            {
-                outcome = "unidentified_fill_outcome";
+            if let Some((key, cohort)) = censor_correction {
+                self.retain_censor_correction(key, cohort);
             }
             if outcome == "censored" {
                 self.censored += 1;
@@ -293,6 +307,43 @@ impl EntryFeedback {
                 self.revision += 1;
             }
             self.last = Some((entry, outcome.into()));
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct EntryFeedbackStatus<'a> {
+    revision: u64,
+    cohorts: &'a [mm_core::control::model::EntryCohort],
+    open: usize,
+    pending_censor_corrections: usize,
+    correction_slots_reserved: usize,
+    correction_budget_bytes: usize,
+    memory_paused_samples: u64,
+    last_outcome: Option<&'a str>,
+    reached: u64,
+    censored: u64,
+    refused: u64,
+    interrupted: u64,
+    fill_outcome_unidentified: u64,
+}
+
+impl EntryFeedback {
+    pub(super) fn status(&self) -> EntryFeedbackStatus<'_> {
+        EntryFeedbackStatus {
+            revision: self.revision,
+            cohorts: &self.cohorts,
+            open: self.open.len(),
+            pending_censor_corrections: self.censored_keys.len(),
+            correction_slots_reserved: self.open.len().saturating_add(self.censored_keys.len()),
+            correction_budget_bytes: correction_index_budget_bytes(),
+            memory_paused_samples: self.memory_paused_samples,
+            last_outcome: self.last.as_ref().map(|(_, outcome)| outcome.as_str()),
+            reached: self.reached,
+            censored: self.censored,
+            refused: self.refused,
+            interrupted: self.interrupted,
+            fill_outcome_unidentified: self.fill_outcome_unidentified,
         }
     }
 }
@@ -325,46 +376,20 @@ pub(super) fn booked_fills(before: &State, event: &Event, after: &State) -> std:
     fills
 }
 
-mod censored_generations {
-    use super::{CohortKey, OrderKey};
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::collections::BTreeMap;
-
-    pub(super) fn serialize<S: Serializer>(map: &BTreeMap<OrderKey, Option<CohortKey>>, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(map.iter())
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<OrderKey, Option<CohortKey>>, D::Error> {
-        Ok(Vec::<(OrderKey, Option<CohortKey>)>::deserialize(d)?.into_iter().collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use mm_core::control::model::EntryCohort;
 
     #[test]
-    fn correction_budget_leaves_overflow_labels_unidentified() {
+    fn retained_corrections_are_not_evicted_at_the_legacy_limit() {
         let mut feedback = EntryFeedback::default();
-        for id in 0..MAX_PENDING_CENSOR_CORRECTIONS as u64 {
-            assert!(feedback.retain_censor_correction(OrderKey { id, generation: 1 }, None));
+        for id in 0..4_097 {
+            feedback.retain_censor_correction(OrderKey { id, generation: 1 }, None);
         }
-        let overflow = OrderKey { id: MAX_PENDING_CENSOR_CORRECTIONS as u64, generation: 1 };
-        assert!(!feedback.retain_censor_correction(overflow, None));
-        assert_eq!(feedback.fill_outcome_unidentified, 1);
-        assert_eq!(feedback.censored_keys.len(), MAX_PENDING_CENSOR_CORRECTIONS);
+        assert_eq!(feedback.censored_keys.len(), 4_097);
         assert!(feedback.censored_keys.contains_key(&OrderKey { id: 0, generation: 1 }));
-
-        // A legacy checkpoint can already hold more than the new budget.
-        feedback.censored_keys.insert(
-            OrderKey { id: MAX_PENDING_CENSOR_CORRECTIONS as u64, generation: 1 }, None,
-        );
-        feedback.censored = (MAX_PENDING_CENSOR_CORRECTIONS + 1) as u64;
-        feedback.trim_recovered_censor_corrections();
-        assert_eq!(feedback.censored_keys.len(), MAX_PENDING_CENSOR_CORRECTIONS);
-        assert_eq!(feedback.censored, MAX_PENDING_CENSOR_CORRECTIONS as u64);
-        assert_eq!(feedback.fill_outcome_unidentified, 2);
+        assert!(feedback.censored_keys.contains_key(&OrderKey { id: 4_096, generation: 1 }));
     }
 
     #[test]
@@ -400,5 +425,19 @@ mod tests {
         assert_eq!((cohort.accepted, cohort.censored, cohort.reached), (1, 0, 1));
         assert_eq!((restored.censored, restored.reached, restored.revision), (0, 1, 1));
         assert!(restored.censored_keys.is_empty());
+    }
+}
+
+mod censored_generations {
+    use super::{CohortKey, OrderKey};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    pub(super) fn serialize<S: Serializer>(map: &BTreeMap<OrderKey, Option<CohortKey>>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map.iter())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<OrderKey, Option<CohortKey>>, D::Error> {
+        Ok(Vec::<(OrderKey, Option<CohortKey>)>::deserialize(d)?.into_iter().collect())
     }
 }
