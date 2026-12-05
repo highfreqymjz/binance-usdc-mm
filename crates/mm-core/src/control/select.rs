@@ -3621,10 +3621,27 @@ impl LiveScan<'_> {
                             rows[index].range = range;
                             rows[index].error = row_extremes.row(2)[offset];
                         } else {
-                            low[offset] += row.probability * (range[0] - reference.range[1]);
-                            high[offset] += row.probability * (range[1] - reference.range[0]);
-                            error[offset] +=
-                                row.probability * (row_extremes.row(2)[offset] + reference.error);
+                            let mass = Interval::point(row.probability);
+                            let accumulate = |previous: f64, candidate: f64, baseline: f64| {
+                                Interval::point(candidate)
+                                    .sub(Interval::point(baseline))?
+                                    .mul(mass)?
+                                    .add(Interval::point(previous))
+                            };
+                            let next_low = low[offset] + row.probability * (range[0] - reference.range[1]);
+                            let next_high = high[offset] + row.probability * (range[1] - reference.range[0]);
+                            let low_error = accumulate(low[offset], range[0], reference.range[1])
+                                .and_then(|bound| bound.sub(Interval::point(next_low))).numerical()?;
+                            let high_error = accumulate(high[offset], range[1], reference.range[0])
+                                .and_then(|bound| bound.sub(Interval::point(next_high))).numerical()?;
+                            let roundoff = (-low_error.lower).max(high_error.upper).max(0.0);
+                            low[offset] = next_low;
+                            high[offset] = next_high;
+                            error[offset] = Interval::point(row_extremes.row(2)[offset])
+                                .add(Interval::point(reference.error)).numerical()?
+                                .mul(mass).numerical()?
+                                .add(Interval::point(error[offset])).numerical()?
+                                .add(Interval::point(roundoff)).numerical()?.upper;
                         }
                         if commanded {
                             let (mut least, mut greatest) = (f64::INFINITY, f64::NEG_INFINITY);
