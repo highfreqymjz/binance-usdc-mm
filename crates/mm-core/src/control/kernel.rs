@@ -4240,8 +4240,10 @@ fn calendar_collocation(
         } else {
             0.0
         };
-        let uniform = !(ahead > 0 && per_lot > 0.0);
+        let uniform = ahead == 0 || removal.per_lot_rates[side_index] == 0.0;
+        let rate_bound = removal.per_lot_rate_enclosure(side_index, ahead).ok();
         let mut mixture_tail = Interval::point(0.0);
+        let mut enclosed_mixture_error = Interval::point(0.0);
         let mut mixture_tail_seconds = Interval::point(0.0);
         let mut terms = 0_usize;
         let mut admitted = Ok(());
@@ -4271,8 +4273,19 @@ fn calendar_collocation(
                     }
                 }
             };
-            let omitted = Interval::point(point_classes[point * width + classes.mass()])
-                .scale(tail)?;
+            let sampled_mass = Interval::point(point_classes[point * width + classes.mass()]);
+            let checked = if uniform {
+                Some(0.0)
+            } else {
+                rate_bound.and_then(|rate| {
+                    let exposure = rate.scale(point_seconds[point]).ok()?;
+                    binomial_window_error(ahead.unsigned_abs(), exposure, &weights, work).ok()
+                })
+            };
+            if let Some(bound) = checked {
+                enclosed_mixture_error = enclosed_mixture_error.add(sampled_mass.scale(bound)?)?;
+            }
+            let omitted = sampled_mass.scale(checked.map_or(tail, |bound| bound.max(tail)))?;
             mixture_tail = mixture_tail.add(omitted)?;
             mixture_tail_seconds = mixture_tail_seconds.add(omitted.scale(point_seconds[point])?)?;
             terms += weights.len();
@@ -4805,14 +4818,12 @@ fn calendar_collocation(
         // For the uncut holding equation the omitted integrand is event
         // time plus the approximate continuation at a nonincreasing
         // queue position. Bound these contributions separately.
-        let limit_rest_omission = beyond_seconds
-            .map(|seconds| {
-                omitted_mass
-                    .scale(limit_rest_span)?
-                    .add(Interval::point(seconds))
-            })
-            .transpose()?
-            .map(|bound| bound.upper);
+        let partial_limit_mass = enclosed_mixture_error.add(Interval::point(beyond))?;
+        let limit_rest_omission = |mass: Interval| -> Result<Option<Interval>> {
+            beyond_seconds
+                .map(|seconds| mass.scale(limit_rest_span)?.add(Interval::point(seconds)))
+                .transpose()
+        };
         // In flight |C|⁺ does not fall in the time: its value at the last
         // node is the table's size.
         mark_scale = mark_scale.max(if in_flight {
@@ -4870,32 +4881,36 @@ fn calendar_collocation(
         // The partial diagnostic excludes the embedded residual terms.
         // Neither diagnostic encloses the full residual.
         let zero_residual = [0.0; CAL_KINDS];
-        for (estimates, prior, defects, rules, mass) in [
+        for (estimates, prior, defects, rules, mass, rest_omission) in [
             (
                 &mut error,
                 &running,
                 [&defect, &zero_residual],
                 [&quadrature, &limit_quadrature],
-                share,
+                [share; 2],
+                limit_rest_omission(omitted_mass)?,
             ),
             (
                 &mut proved,
                 &proved_running,
                 [&proved_defect, &zero_residual],
                 [&zero_residual; 2],
-                omitted_mass.upper,
+                // Split panels use signed integration weights. The
+                // full-panel sample masses do not bound those reads.
+                [beyond, partial_limit_mass.upper],
+                limit_rest_omission(partial_limit_mass)?,
             ),
         ] {
             for (which, time) in [last, whole_law[CAL_REST].abs()].into_iter().enumerate() {
                 let residual = |kind: usize| -> Result<Interval> {
                     let omitted = if which == 1 && kind == CAL_REST {
-                        limit_rest_omission.map(Interval::point)
+                        rest_omission
                     } else {
                         None
                     };
                     let omitted = match omitted {
                         Some(bound) => bound,
-                        None => Interval::point(mass).scale(size(kind, time))?,
+                        None => Interval::point(mass[which]).scale(size(kind, time))?,
                     };
                     Interval::point(defects[which][kind])
                         .add(Interval::point(rules[which][kind]))?
@@ -6081,9 +6096,9 @@ fn queue_continuation(
 /// took. From the mode outward by the pmf's ratios; on each side the ratio
 /// falls monotonically, so once P(k)·r/(1 − r) is below the tolerance, with
 /// r the next ratio, it bounds all the mass left beyond k. The tail also holds
-/// the pmf's own rounding: ln C(n, m) summed over `short` logarithms and
-/// each step's ratio, at most (short + width) ulps of the peak, and the
-/// kept mass's distance from one.
+/// an empirical allowance for the point arithmetic and the kept mass's
+/// distance from one. The window selection uses this estimate, while
+/// `binomial_window_error` can enclose the discrepancy independently.
 fn binomial_window(n: u64, p: f64, tolerance: f64) -> (Vec<(u64, f64)>, f64, usize) {
     if n == 0 || !(p > 0.0) {
         return (vec![(0, 1.0)], 0.0, 1);
@@ -6132,6 +6147,65 @@ fn binomial_window(n: u64, p: f64, tolerance: f64) -> (Vec<(u64, f64)>, f64, usi
         .saturating_add(weights.len());
     let rounding = steps as f64 * f64::EPSILON * peak;
     (weights, tail + rounding + (1.0 - held).abs(), steps)
+}
+
+/// L1 discrepancy of the retained point window from the frozen removal
+/// law at a single time, including omitted mass. Relative binomial weights
+/// start at one at the center, so neither a log factorial nor a rounded
+/// absolute seed is needed. The two tails have decreasing successive ratios.
+fn binomial_window_error(
+    n: u64,
+    exposure: Interval,
+    window: &[(u64, f64)],
+    work: &mut dyn SolverWork,
+) -> Result<f64> {
+    let zero = Interval::point(0.0);
+    let one = Interval::point(1.0);
+    let keep = zero.sub(exposure.max(zero))?.exp()?.probability()?;
+    let remove = one.sub(keep)?.probability()?;
+    work.charge(window.len().saturating_mul(8).saturating_add(256))?;
+    reserve_solver_items::<(Interval, f64)>(work, window.len())?;
+    let Some((&(center, center_weight), rest)) = window.split_first() else {
+        return Err("empty binomial window".into());
+    };
+    let mut terms = Vec::with_capacity(window.len());
+    terms.push((one, center_weight));
+    let mut tail = zero;
+    for increasing in [true, false] {
+        let ratio = |k: u64| -> Result<Interval> {
+            let (numerator, denominator, gain, loss) = if increasing {
+                (n - k, k + 1, remove, keep)
+            } else {
+                (k, n - k + 1, keep, remove)
+            };
+            Interval::from_integer(i128::from(numerator))
+                .mul(gain)?
+                .div_positive(Interval::from_integer(i128::from(denominator)).mul(loss)?)
+                .map(|ratio| ratio.max(zero))
+        };
+        let mut k = center;
+        let mut relative = one;
+        for &(position, weight) in rest.iter().filter(|&&(position, _)| {
+            if increasing { position > center } else { position < center }
+        }) {
+            relative = relative.mul(ratio(k)?)?.max(zero);
+            k = position;
+            terms.push((relative, weight));
+        }
+        if (increasing && k < n) || (!increasing && k > 0) {
+            let next_ratio = Interval::point(ratio(k)?.upper);
+            let bound = relative.mul(next_ratio)?.div_positive(one.sub(next_ratio)?)?;
+            tail = tail.add(Interval::new(0.0, bound.upper)?)?;
+        }
+    }
+    let held = Interval::sum(terms.iter().map(|&(relative, _)| relative))?;
+    let total = held.add(tail)?;
+    let mut error = tail.div_positive(total)?;
+    for (relative, point) in terms {
+        let difference = relative.div_positive(total)?.sub(Interval::point(point))?;
+        error = error.add(Interval::point(difference.lower.abs().max(difference.upper.abs())))?;
+    }
+    Ok(error.upper)
 }
 
 /// `binomial_window`, charged to `work`.
