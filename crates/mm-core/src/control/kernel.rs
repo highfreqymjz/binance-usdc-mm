@@ -941,16 +941,23 @@ impl InventoryReview {
         reserve_solver_items::<f64>(work, frames.len().saturating_mul(steps.len()))?;
         let mut reached: Vec<Vec<f64>> = Vec::with_capacity(frames.len());
         for &(source, start, end) in frames {
+            if source == RowSource::Deadline {
+                if start != end {
+                    return Err("the review deadline does not have a point time".into());
+                }
+                reached.push(Vec::new());
+                continue;
+            }
             let bucket = buckets.get(&bucket_key(start, end));
             let whole = match bucket {
-                Some((_, whole)) if source != RowSource::Deadline => mass(whole, source)?,
+                Some((_, whole)) => mass(whole, source)?,
                 _ => 0.0,
             };
             let mut row = Vec::with_capacity(steps.len());
             for &step in &points {
                 row.push(if step <= start {
                     1.0
-                } else if step >= end || source == RowSource::Deadline || !(whole > 0.0) {
+                } else if step >= end || !(whole > 0.0) {
                     0.0
                 } else {
                     let (cumulative, _) = bucket.ok_or("command node lost its bucket")?;
@@ -967,7 +974,11 @@ impl InventoryReview {
         let nodes = |life: Life| -> Result<Vec<super::fill::Standing>> {
             reached
                 .iter()
-                .map(|row| {
+                .zip(frames)
+                .map(|(row, &(source, _, end))| {
+                    if source == RowSource::Deadline {
+                        return clock.standing(life, age, end);
+                    }
                     let cursor = std::cell::Cell::new(0usize);
                     clock.standing_over(life, age, &|step| {
                         let mut at = cursor.get();
