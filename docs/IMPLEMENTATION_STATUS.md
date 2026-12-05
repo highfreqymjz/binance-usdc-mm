@@ -552,6 +552,19 @@ Live Hawkes 求积新增线程局部、有界时间节点与面板分区缓存�
 
 时钟/进程中断会把已有 cohort 的活动曝光作为删失，并保留其代际以供后续精确成交修订。无 cohort 身份的活动记录会记为中断，但没有另设无界历史索引。成交首次以 generation=None 入账后，后来的代际证据不能沿当前 booked_fills 路径修订；私有流也没有可证明跨所有成交源完整的水位，因此不能安全回收长期未修订身份。成熟的 reached/censored 计数尚未进入实际条件执行律或 K7 报价评分；目前 entry_cohorts 的生产消费者只用于诊断。K8 学习闭环未完成。cargo check --workspace --all-features --locked --offline --message-format short 通过，未运行测试。2 vCPU/约 1.9 GiB 同版资源证据及 #409 的完整性能合同仍为 NotVerified。
 
+## 2026-12-04 本轮 #407/K3 → K6/K7 执行计划（基线 4c4627eb）
+
+用户指定先接管本地 #407/K3，再处理依赖它的 K6/K7。实现工作区为独立 worktree，基线 `4c4627ebe5804a00cab0edddb9be797ca355107f`，本轮目标不是更改 §0 的经济目标或系统拓扑。
+
+- K3 计划读写 `crates/mm-core/src/control/kernel/joint_fill.rs`、`kernel.rs`、`select.rs`、`execution.rs`、`market.rs`、`model.rs`、`joint/hawkes.rs`、`joint/response.rs`、`crates/exchange-connectors/src/model_lifecycle/public_learner/official_mark.rs` 与本状态页。输入必须是同一 cut 下的市场标记、两侧 FIFO、命令效果/回执及实际时间证据；输出是保质量的联合事件后继、期间奖励和停止原子，实际消费者是 Live 动作比较。验收按最终设计 §7、§11、§17 核对三种双侧相关性、部分成交/代际/命令竞态、真实截断和截止余责。不得把已发布边际相乘或把边际均值冒充联合点律。
+- K6/K7 只有在该联合规律进入 Live 且相同停止测度能够比较基准和动作后接续。届时检查截止 `G`、Funding 与资源责任、动作差局部严格证书，以及跨切面增量剪枝。终值缺口或未认证误差继续使相应候选未定；不保留平均成交时间代理作接管路径。
+- 本地 `git fetch --dry-run origin main` 因 `github.com` DNS 解析失败，GitHub MCP 对 #407/#485 返回 404。当前不能确认远端 base、Issue 正文或向协调记录写回；本轮采用已存在的本地合同、状态页和基线继续，远端状态记 NotVerified。
+- 公共学习器在现有 `PriceResponse` 中发布同一成交的总量和非 RPI 数量交叉频数，并保留普通量未分类、数量截断和盘口未归因质量。对齐样本现要求无同毫秒 BBO 更新，观测为严格晚于成交、早于下一笔成交的第一条 BBO，并记录响应延迟。通过两流时间戳仍不能归属期间的深度事件或 FIFO 服务，因此只把 BBO 端点作为约束，不称为队列成交。
+- 独立审查判定 K3 Live 接管为 FAIL。精确总量质量方法 `PriceResponse::aligned_trade_mass` 仍无控制层调用者；`joint_fill::stopped_work_from` 仍无生产调用者。当前没有条件 Hawkes 记忆跳变、可归属同价 FIFO 服务、完整盘口／Official Mark 后继、双侧初始队列信念或命令效果／回执竞争时钟的完整核。Live 对命令、双侧与部分成交余单仍会返回 Unknown，依赖 K3 的 K6/K7 未验收。
+- 本地离线全功能 workspace 编译和差异检查通过。按用户要求未运行测试。真实运行覆盖、性能与经营验收为 NotVerified。
+- 精确总量频数按联合类别维护并同步遗忘，超出 32 个数量支持时将溢出质量明确列为未解析。保留的对齐子测度由精确总量经验分母缩放后乘已安装 Hawkes MarkLaw 的精确数量质量；未覆盖和未归因部分保持残余质量。对旧快照缺少精确数量权重时按保守上界处理。独立审查确认该局部质量分配保守，但仍无 Live 消费者。
+- 关闭公共覆盖的批次现在将其交易毫秒交给归因中断逻辑，避免恢复后将同毫秒后续成交误作孤立样本。BBO 样本只在存在严格后继且早于下一笔成交时入统计，并记录时间延迟；期间仍可能有深度变化，且 BBO 深度本身不能识别 FIFO。完整同价服务、官方 Mark 后继、双侧联合停止核和 Live 调用链仍未完成。
+
 ## 2026-12-04 K6 竞争首事件分段数值界（PR #702，#407）
 
 为冻结的非负竞争强度提供逐来源、逐时间段的到达质量和持时一阶矩区间。利用强度与生存函数的单调性，以向外区间算术界定端点；指数上下界由低阶有理不等式和重复平方给出。该覆盖独立于 Gauss–Kronrod 嵌入差。回归以两个常强度来源的解析解核对完整时段、晚段与零宽段。

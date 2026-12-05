@@ -786,7 +786,7 @@ impl PublicState {
         if !coverage_open {
             self.interrupt_scores()?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
-            self.official_mark.interrupt_trades();
+            self.official_mark.interrupt_trades_for_receipt(batch);
         }
         // The trade stream's own learned forgetting rate (1/s), when an
         // online estimator of it is running.
