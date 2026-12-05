@@ -9166,13 +9166,8 @@ pub(crate) struct ReferenceCycle {
     /// `rows` take such a Cancel as answered at the flight's settled time
     /// (`CycleRow`); its order has no end read.
     pub unanswered: f64,
-    /// The two parts of the Cancel answer law's distance from the full
-    /// samples' law (`ConfirmationLatencyLaw::thinning`, `resolution`): the
-    /// thinning of the published table, a numerical error, and the
-    /// resolution of the evidence behind it, a statistical prediction error
-    /// of the identified command law (final design §4, §11). Each row's
-    /// `FlightSlack` and `flight_fills` are per unit of either.
-    pub cancel_thinning: f64,
+    /// Statistical resolution of the Cancel answer law, per unit of the
+    /// first-order variations in each row’s flight bounds.
     pub cancel_resolution: f64,
     /// The cycle truncated at each calendar node of its queue service law
     /// (`QueueServiceLaw::calendar_seconds`), in node order. Solved only
@@ -9263,6 +9258,20 @@ pub(crate) struct CycleRow {
     /// with calendar nodes).
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
+    /// What the thinning of the Cancel answer law leaves open of this
+    /// row's cycle, absolute (not per unit of anything): the flight is
+    /// read as an expectation over the answer time at the published masses'
+    /// means (`cancel_flight`, `FlightMoment`), so these are second-order
+    /// in the masses' spread and zero where the flight's functions are
+    /// linear over each mass. `thinned_fills[k]` bounds the error of
+    /// P(F ≥ k) as `flight_fills[k]` bounds its variation; `thinned.money`
+    /// the error of the flight's money (edge and price change) as
+    /// `flight.money` its size; `thinned.seconds` the error of the ends'
+    /// time moments and of the seconds held and margined in the flight,
+    /// each of them within it. The law's `resolution` (statistical) still
+    /// reads the variations above.
+    pub thinned: FlightSlack,
+    pub thinned_fills: Vec<f64>,
     /// The mass of the row on which the policy's Cancel is never answered
     /// (the own-side changes times the answer law's share with no answer
     /// by its last step). The law above takes such an order as ended at
@@ -9294,6 +9303,7 @@ fn cycle_branch(
     probability: f64,
     steps: &[ContinuationLot],
     flight: &Flight,
+    moment: &FlightMoment,
     settled: f64,
     edge: f64,
     money_per_tick: f64,
@@ -9330,6 +9340,8 @@ fn cycle_branch(
         capital_seconds: 0.0,
         flight: FlightSlack::default(),
         flight_fills: vec![0.0; count + 1],
+        thinned: FlightSlack::default(),
+        thinned_fills: vec![0.0; count + 1],
         unanswered: 0.0,
     };
     // Lot j's tables, lot 0 filled at the Post.
@@ -9414,7 +9426,21 @@ fn cycle_branch(
             row.flight_fills[j + i] += receded * filled;
             row.flight.money += receded * filled * edge.abs()
                 + money_per_tick.abs() * (receded_mark.abs() * filled + receded * marked);
+            // The same reads' errors under the moment read: P(F ≥ j + i)
+            // reads the flight's fills of front position i, the money
+            // their edge and price change.
+            row.thinned_fills[j + i] += receded * moment.fills[i];
+            row.thinned.money += receded * moment.fills[i] * edge.abs()
+                + money_per_tick.abs() * (receded_mark.abs() * moment.fills[i] + receded * moment.mark[i]);
         }
+        // The ends' time moments read, per front position, the answer time
+        // times the fills and (the changes' own time) the fills alone, each
+        // position in two adjacent ends; the seconds held and margined read
+        // the front's time ∫K, again in two ends. Position 0 (the improving
+        // changes' whole read) is exact.
+        row.thinned.seconds += (0..=remaining).map(|i| {
+            2.0 * (receded * (moment.seconds[i] + moment.occupied[i]) + receded_seconds * moment.fills[i])
+        }).sum::<f64>();
     }
     row
 }
@@ -9464,6 +9490,9 @@ pub(crate) struct CycleLaw {
     pub seconds: f64,
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
+    /// Absolute Cancel moment bounds over the accepted rows.
+    pub thinned: FlightSlack,
+    pub thinned_fills: Vec<f64>,
     /// Σ over the accepted rows of `CycleRow::unanswered`.
     pub unanswered: f64,
 }
@@ -9625,6 +9654,8 @@ impl ReferenceCycle {
             seconds: 0.0,
             flight: FlightSlack::default(),
             flight_fills: vec![0.0; width],
+            thinned: FlightSlack::default(),
+            thinned_fills: vec![0.0; width],
             unanswered: 0.0,
         };
         for (row, mass) in rows {
@@ -9636,6 +9667,7 @@ impl ReferenceCycle {
                 law.ended_seconds[k] += mass * row.ended_seconds[k];
                 law.holding[k] += mass * row.holding[k];
                 law.flight_fills[k] += mass * row.flight_fills[k];
+                law.thinned_fills[k] += mass * row.thinned_fills[k];
             }
             law.profit += mass * row.profit;
             law.requests += mass * row.requests;
@@ -9643,6 +9675,8 @@ impl ReferenceCycle {
             law.unanswered += mass * row.unanswered;
             law.flight.seconds += mass * row.flight.seconds;
             law.flight.money += mass * row.flight.money;
+            law.thinned.seconds += mass * row.thinned.seconds;
+            law.thinned.money += mass * row.thinned.money;
         }
         law.seconds = law.ended_seconds.iter().sum::<f64>() + rejected_seconds;
         if !(law.seconds.is_finite()
@@ -10413,7 +10447,7 @@ impl InventoryReview {
             );
         }
         let settled = last_knot.max(windows[windows.len() - 1]);
-        let flight = ReferenceCancelFlights::read(
+        let cancel = ReferenceCancelFlights::read(
             &mut self.reference_cancel[side_index], &solved, side_index, answers,
             last_knot, settled, count, work,
         )?;
@@ -10446,13 +10480,13 @@ impl InventoryReview {
         // filled; the branch reads every lot against the flight's fills.
         reserve_solver_items::<f64>(
             work,
-            law.events.len().saturating_mul(count + 1).saturating_mul(4),
+            law.events.len().saturating_mul(count + 1).saturating_mul(5),
         )?;
         work.charge(
             law.events
                 .len()
                 .saturating_mul(count + 1)
-                .saturating_mul(count + 4),
+                .saturating_mul(count + 5),
         )?;
         let mut rows = Vec::with_capacity(law.events.len());
         let mut steps = Vec::with_capacity(count);
@@ -10482,7 +10516,8 @@ impl InventoryReview {
             let row = cycle_branch(
                 row.probability,
                 &steps,
-                &flight,
+                &cancel.flight,
+                &cancel.moment,
                 settled,
                 edge,
                 s * u,
@@ -10494,8 +10529,10 @@ impl InventoryReview {
                 .chain(&row.ended_seconds)
                 .chain(&row.holding)
                 .chain(&row.flight_fills)
+                .chain(&row.thinned_fills)
                 .any(|value| !value.is_finite())
-                || !(row.profit.is_finite() && row.capital_seconds.is_finite())
+                || !(row.profit.is_finite() && row.capital_seconds.is_finite()
+                    && row.thinned.seconds.is_finite() && row.thinned.money.is_finite())
             {
                 return Err("Unknown: reference cycle row is not finite".into());
             }
@@ -10527,7 +10564,8 @@ impl InventoryReview {
             let whole = cycle_branch(
                 1.0,
                 &steps,
-                &flight,
+                &cancel.flight,
+                &cancel.moment,
                 settled,
                 edge,
                 s * u,
@@ -10611,8 +10649,7 @@ impl InventoryReview {
             rows,
             post,
             split_fee_width: fees.width(),
-            unanswered: flight.alive,
-            cancel_thinning: clock.thinning()?[1],
+            unanswered: cancel.flight.alive,
             cancel_resolution: clock.resolution()?[1],
             rejection: RejectionLaw {
                 share: support.share,
@@ -10837,6 +10874,11 @@ struct Flight {
     window_mark: Vec<f64>,
 }
 
+struct SettledCancel {
+    flight: Flight,
+    moment: FlightMoment,
+}
+
 /// The settled reference Cancel law is independent of price and inventory.
 /// A change of continuation or of the response clock invalidates its reads.
 pub(crate) struct ReferenceCancelFlights {
@@ -10844,13 +10886,13 @@ pub(crate) struct ReferenceCancelFlights {
     answers: Vec<super::model::AnswerMass>,
     last_knot: u64,
     bytes: usize,
-    flights: Vec<(usize, std::sync::Arc<Flight>)>,
+    flights: Vec<(usize, std::sync::Arc<SettledCancel>)>,
 }
 
 impl ReferenceCancelFlights {
     pub(crate) fn retained_bytes(&self) -> usize {
         self.bytes.saturating_add(self.flights.capacity()
-            .saturating_mul(std::mem::size_of::<(usize, std::sync::Arc<Flight>)>()))
+            .saturating_mul(std::mem::size_of::<(usize, std::sync::Arc<SettledCancel>)>()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10863,7 +10905,7 @@ impl ReferenceCancelFlights {
         settled: f64,
         count: usize,
         work: &mut dyn SolverWork,
-    ) -> Result<std::sync::Arc<Flight>> {
+    ) -> Result<std::sync::Arc<SettledCancel>> {
         const MAX_BYTES: usize = 128 * 1024;
         work.charge(answers.len().max(1))?;
         let identity = std::sync::Arc::downgrade(continuation);
@@ -10880,15 +10922,18 @@ impl ReferenceCancelFlights {
             return Ok(flight.clone());
         }
         let windows = &continuation.windows;
-        work.charge(flight_work(answers.len(), windows.len(), count))?;
-        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(18 + 3 * windows.len()))?;
-        let flight = std::sync::Arc::new(cancel_flight(
-            &continuation.sides[side], windows, &answers, last_knot, count, settled, false,
-        )?);
+        work.charge(flight_work(answers.len(), windows.len(), count)
+            .saturating_add(moment_work(answers.len(), windows.len(), count)))?;
+        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(22 + 3 * windows.len()))?;
+        let table = &continuation.sides[side];
+        let flight = std::sync::Arc::new(SettledCancel {
+            flight: cancel_flight(table, windows, &answers, last_knot, count, settled, false)?,
+            moment: FlightMoment::of(table, windows, &answers, count)?,
+        });
         let answer_bytes = answers.capacity().saturating_mul(std::mem::size_of::<super::model::AnswerMass>());
-        // Flight owns fourteen vectors, each with count + 2 elements.
-        let flight_bytes = (count + 2).saturating_mul(14 * std::mem::size_of::<f64>())
-            .saturating_add(std::mem::size_of::<Flight>() + 4 * std::mem::size_of::<usize>());
+        // The flight and its moment bounds own eighteen vectors of count + 2 elements.
+        let flight_bytes = (count + 2).saturating_mul(18 * std::mem::size_of::<f64>())
+            .saturating_add(std::mem::size_of::<SettledCancel>() + 4 * std::mem::size_of::<usize>());
         let retained_bytes = slot.as_ref().map_or(answer_bytes, |held| held.bytes);
         if retained_bytes.saturating_add(flight_bytes) <= MAX_BYTES {
             let held = slot.get_or_insert_with(|| Self {
@@ -10898,7 +10943,7 @@ impl ReferenceCancelFlights {
                 bytes: answer_bytes,
                 flights: Vec::new(),
             });
-            if work.reserve_memory(std::mem::size_of::<(usize, std::sync::Arc<Flight>)>()).is_ok()
+            if work.reserve_memory(std::mem::size_of::<(usize, std::sync::Arc<SettledCancel>)>()).is_ok()
                 && held.flights.try_reserve_exact(1).is_ok()
             {
                 let index = held.flights.partition_point(|entry| entry.0 < count);
@@ -13085,7 +13130,7 @@ impl PublicArrivalCell {
             let weight = Interval::point(weight).div_positive(normalizer)?.probability()?;
             let start = exact.partition_point(|&size| size < initial);
             let mut lower = Some(initial);
-            let mut emit = |lower, upper, work: &mut dyn SolverWork| -> Result<()> {
+            let mut emit = |lower: i64, upper: Option<i64>, work: &mut dyn SolverWork| -> Result<()> {
                 work.charge(1)?;
                 let fraction = match ceiling {
                     Some(ceiling) => {
@@ -15125,13 +15170,15 @@ mod cycle_row_tests {
                     })
                     .collect()
             };
-            let whole = cycle_branch(1.0, &steps(None), &flight, 0.3, 0.7, 1.3, &margins);
+            let moment = super::FlightMoment::exact(lots as usize);
+            let whole = cycle_branch(1.0, &steps(None), &flight, &moment, 0.3, 0.7, 1.3, &margins);
             let branches: Vec<_> = (0..rows.len())
                 .map(|index| {
                     cycle_branch(
                         rows[index].probability,
                         &steps(Some(index)),
                         &flight,
+                        &moment,
                         0.3,
                         0.7,
                         1.3,
@@ -15225,6 +15272,8 @@ mod cycle_row_tests {
             capital_seconds: 0.0,
             flight: FlightSlack::default(),
             flight_fills: vec![0.0; 2],
+            thinned: FlightSlack::default(),
+            thinned_fills: vec![0.0; 2],
             unanswered: 0.0,
         };
         let cycle = ReferenceCycle {
@@ -15249,7 +15298,6 @@ mod cycle_row_tests {
                 never: 0.0,
             },
             unanswered: 0.0,
-            cancel_thinning: 0.0,
             cancel_resolution: 0.0,
             truncated: Vec::new(),
         };

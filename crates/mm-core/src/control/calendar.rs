@@ -837,6 +837,8 @@ struct Mixed {
     reward: f64,
     flight: super::kernel::FlightSlack,
     flight_fills: Vec<f64>,
+    thinned: super::kernel::FlightSlack,
+    thinned_fills: Vec<f64>,
 }
 
 impl CalendarInputs<'_> {
@@ -852,10 +854,14 @@ impl CalendarInputs<'_> {
     /// This is also the zero-time read when a cycle ends exactly at that
     /// endpoint, including when the calendar starts from an earlier segment.
     fn terminal_value_at_zero(&self, at: usize) -> f64 {
-        self.terminal[at] + self.funding.iter()
+        self.terminal[at] + self.terminal_funding(self.lots[at])
+    }
+
+    fn terminal_funding(&self, lots: i64) -> f64 {
+        self.funding.iter()
             .filter(|(time, _)| *time <= 0.0)
-            .map(|(_, cash)| cash.at(self.lots[at]))
-            .sum::<f64>()
+            .map(|(_, cash)| cash.at(lots))
+            .sum()
     }
 }
 
@@ -865,7 +871,10 @@ impl<'a> CycleAt<'a> {
         index_of: &dyn Fn(i64) -> Option<usize>,
     ) -> Result<Self> {
         let width = cycle.rows.first().map_or(0, |row| row.ended.len());
-        if width < 2 || cycle.rows.iter().any(|row| row.ended.len() != width || row.ended_seconds.len() != width || row.holding.len() != width) {
+        if width < 2 || cycle.rows.iter().any(|row| {
+            row.ended.len() != width || row.ended_seconds.len() != width || row.holding.len() != width
+                || row.flight_fills.len() != width || row.thinned_fills.len() != width
+        }) {
             return Err("Unknown: a published quote's cycle has no joint law of its end and its fills".into());
         }
         let side = i64::from(cycle.side);
@@ -897,7 +906,11 @@ impl<'a> CycleAt<'a> {
         seconds[0] += published.rejected_seconds;
         Ok(Self {
             cycle, targets, rewards,
-            law: Mixed { masses, rejected: published.rejected, seconds, reward, flight: published.flight, flight_fills: published.flight_fills },
+            law: Mixed {
+                masses, rejected: published.rejected, seconds, reward,
+                flight: published.flight, flight_fills: published.flight_fills,
+                thinned: published.thinned, thinned_fills: published.thinned_fills,
+            },
         })
     }
 }
@@ -1019,6 +1032,16 @@ impl WindowRead {
         let (low, high) = (hull_at(&self.lower, mean), hull_at(&self.upper, mean));
         (0.5 * (low + high), 0.5 * (high - low).max(0.0))
     }
+
+    /// inside it, both hulls being piecewise linear).
+    fn range_over(&self, from: f64, to: f64) -> (f64, f64) {
+        let (from, to) = (from.clamp(0.0, self.span), to.clamp(0.0, self.span));
+        let inside = |hull: &[(f64, f64)], start: f64, pick: fn(f64, f64) -> f64| hull.iter()
+            .filter(|&&(age, _)| from < age && age < to).fold(start, |best, &(_, value)| pick(best, value));
+        let low = inside(&self.lower, hull_at(&self.lower, from).min(hull_at(&self.lower, to)), f64::min);
+        let high = inside(&self.upper, hull_at(&self.upper, from).max(hull_at(&self.upper, to)), f64::max);
+        (low, high)
+    }
 }
 
 /// The sources of a whole-cycle value's local residual ρ (`Evaluated`),
@@ -1136,6 +1159,8 @@ fn evaluate_cycle(
             let mut reward = 0.0;
             let mut flight = super::kernel::FlightSlack::default();
             let mut flight_fills = vec![0.0; width];
+            let mut thinned = super::kernel::FlightSlack::default();
+            let mut thinned_fills = vec![0.0; width];
             for ((row, &mass), &row_reward) in cycle.rows.iter().zip(&allocation.accepted).zip(&held.rewards) {
                 if mass == 0.0 {
                     continue;
@@ -1143,10 +1168,11 @@ fn evaluate_cycle(
                 reward += mass * row_reward;
                 flight.seconds += mass * row.flight.seconds;
                 flight.money += mass * row.flight.money;
+                thinned.seconds += mass * row.thinned.seconds;
+                thinned.money += mass * row.thinned.money;
                 for k in 0..width {
                     flight_fills[k] += mass * row.flight_fills[k];
-                }
-                for k in 0..width {
+                    thinned_fills[k] += mass * row.thinned_fills[k];
                     masses[k] += mass * row.ended[k];
                     seconds[k] += mass * row.ended_seconds[k];
                 }
@@ -1154,7 +1180,7 @@ fn evaluate_cycle(
             masses[0] += allocation.rejected;
             seconds[0] += allocation.rejected_seconds;
             reward += request_cost * allocation.rejected + per_second_own * allocation.rejected_seconds;
-            ranked = Mixed { masses, rejected: allocation.rejected, seconds, reward, flight, flight_fills };
+            ranked = Mixed { masses, rejected: allocation.rejected, seconds, reward, flight, flight_fills, thinned, thinned_fills };
             &ranked
         }
     };
@@ -1164,18 +1190,22 @@ fn evaluate_cycle(
     // lots filled, whose values over the window differ by at most the
     // distance of their fronts, each one's range over the window and their
     // gains' difference over its span.
-    let mut moved_fills = 0.0_f64;
+    let mut moved_fills = 0.0;
+    let mut thinned_moved_fills = 0.0;
     let mut holding_bound = inputs.holding[at].abs();
     for k in 0..width {
         let Some(to) = held.targets[k] else { continue };
         holding_bound = holding_bound.max(inputs.holding[to].abs());
-        if k == 0 || law.flight_fills[k] == 0.0 {
+        if k == 0 || (law.flight_fills[k] == 0.0 && law.thinned_fills[k] == 0.0) {
             continue;
         }
         let (Some(before), Some(read)) = (held.targets[k - 1], reads[to].as_ref()) else { continue };
         let Some(before_read) = reads[before].as_ref() else { continue };
-        moved_fills += law.flight_fills[k] * ((fronts[k] - fronts[k - 1]).abs() + read.spread + before_read.spread
-            + (inputs.gain[to] - inputs.gain[before]).abs() * read.span + if waiting { 2.0 * own.spread } else { 0.0 });
+        let variation = (fronts[k] - fronts[k - 1]).abs() + read.spread + before_read.spread
+            + (inputs.gain[to] - inputs.gain[before]).abs() * read.span
+            + if waiting { 2.0 * own.spread } else { 0.0 };
+        moved_fills += law.flight_fills[k] * variation;
+        thinned_moved_fills += law.thinned_fills[k] * variation;
     }
     // The masses are one law: each a sum of rows × lots products of table
     // differences (`reward::branch_mass_tolerance` per term); what rounding
@@ -1366,19 +1396,15 @@ fn evaluate_cycle(
         value += paid * 0.5 * (low + high);
         sources[SETTLEMENT] += paid.abs() * 0.5 * (high - low);
     }
-    // The Cancel answer law's published steps (`kernel::FlightSlack`): the
-    // fills they may move, each by one lot between adjacent successors; the
-    // seconds they may move, at the steepest slope read and the holding and
-    // margin held meanwhile; and those fills' own money.
+    // The kernel publishes absolute moment bounds for numerical thinning.
+    // Statistical resolution still uses the first-order flight variations.
     let steepest = least_slope.abs().max(largest_slope.abs());
-    // Each by the law's thinning (the published table's numerical error);
-    // its resolution (the evidence's, statistical) times the same
-    // variations is published apart (`Evaluated::statistical`).
-    let seconds_variation = law.flight.seconds * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin);
-    sources[CANCEL_STEPS] = cycle.cancel_thinning * moved_fills;
-    sources[CANCEL_MONEY] = if unit_response(inputs) { 0.0 } else { cycle.cancel_thinning * law.flight.money };
+    let seconds_weight = steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin;
+    let seconds_variation = law.flight.seconds * seconds_weight;
+    sources[CANCEL_STEPS] = thinned_moved_fills;
+    sources[CANCEL_MONEY] = if unit_response(inputs) { 0.0 } else { law.thinned.money };
     sources[EXECUTION_FEES] = if unit_response(inputs) { 0.0 } else { fills * cycle.split_fee_width };
-    sources[CANCEL_SECONDS] = cycle.cancel_thinning * seconds_variation;
+    sources[CANCEL_SECONDS] = law.thinned.seconds * seconds_weight;
     statistical += cycle.cancel_resolution * (moved_fills + law.flight.money + seconds_variation);
     sources[ROUNDING] = 8.0 * f64::EPSILON * (value.abs() + fronts.iter().zip(&masses).map(|(front, mass)| (front * mass).abs()).sum::<f64>()
         + inputs.gain.iter().fold(0.0_f64, |largest, gain| largest.max(gain.abs())) * duration);
@@ -2162,7 +2188,7 @@ pub(crate) fn calendar_values(
         output.scores.push(values.to_vec());
         output.value_errors.push(errors.to_vec());
         output.settlements.push(inputs.lots.iter().map(|&lots| {
-            if time == 0.0 { end_cash(lots) } else { settled_at(time, lots) }
+            if time == 0.0 { inputs.terminal_funding(lots) } else { settled_at(time, lots) }
         }).collect());
         inside.clear();
         segment.iter_mut().for_each(|error| *error = 0.0);
@@ -3193,6 +3219,7 @@ mod tests {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
                 holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0,
                 flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()],
+                thinned: FlightSlack::default(), thinned_fills: vec![0.0; ended.len()],
                 unanswered: 0.0,
             }],
             rejection: RejectionLaw {
@@ -3201,7 +3228,7 @@ mod tests {
             },
             review_seconds: 1.0,
             post: PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 },
-            unanswered: 0.0, cancel_thinning: 0.0, cancel_resolution: 0.0,
+            unanswered: 0.0, cancel_resolution: 0.0,
             truncated,
         }
     }
