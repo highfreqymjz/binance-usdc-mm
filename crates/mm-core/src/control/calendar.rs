@@ -1942,17 +1942,18 @@ pub(crate) fn calendar_values(
                 .saturating_add(inputs.funding.len())))?;
             work.charge(reach_work)?;
             let deviation_ranges = history.reach_deviation_ranges(&reaches);
-            let ranges: Vec<f64> = reaches.iter().map(|reach| {
-                let (low, high) = reach.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &to| (low.min(lows[to]), high.max(highs[to])));
-                high - low
-            }).collect();
             let amplitudes: Vec<f64> = (0..count)
                 .map(|to| amplitude(inputs, &nodes, to, taken, holding_bound, gain_bound, deviation_ranges[to])).collect();
             for &at in &quoting {
                 let CalendarAction::Quote(cycle, _) = &inputs.actions[at] else { continue };
+                let (low, high) = reaches[at].iter().fold(
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                    |(low, high), &to| (low.min(lows[to]), high.max(highs[to])),
+                );
+                let range = Interval::point(high).sub(Interval::point(low))?.upper;
                 let (value, error) = quote_value(
                     inputs, cycle, at, time, previous_time, &values, &errors, &history, &nodes, node_below(time),
-                    last_read, left_over, holding_bound, ranges[at], &index_of,
+                    last_read, left_over, holding_bound, range, &index_of,
                     &|to, step| amplitude(inputs, &nodes, to, step, holding_bound, gain_bound, deviation_ranges[to]),
                     work,
                 )?;
@@ -1961,8 +1962,15 @@ pub(crate) fn calendar_values(
                 // Between this time and the last the value is read on its
                 // chord: within the two errors, the distance of the two
                 // deviations and the step's amplitude (`History::read`).
-                intervals[at] = error.max(errors[at])
-                    + (deviation(at, time, value) - deviation(at, previous_time, values[at])).abs() + amplitudes[at];
+                let elapsed = Interval::point(time).sub(Interval::point(previous_time))?;
+                let change = Interval::point(value)
+                    .sub(Interval::point(values[at]))?
+                    .sub(elapsed.scale(inputs.gain[at])?)?;
+                let swing = change.lower.abs().max(change.upper.abs());
+                intervals[at] = Interval::point(error.max(errors[at]))
+                    .add(Interval::point(swing))?
+                    .add(Interval::point(amplitudes[at]))?
+                    .upper;
             }
             last_whole = false;
         } else if quotes {
