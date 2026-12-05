@@ -49,6 +49,7 @@
 //! values are the long-run reference within the embedded chain's transient
 //! bound instead (`control::transient`).
 
+use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::{CycleAllocation, CycleTruncation, ReferenceCycle};
 use crate::Result;
@@ -2442,7 +2443,12 @@ fn quote_value(
             .or_else(|| inputs.start.as_ref().and_then(|start| start.read(inputs.gain, to, when)))
             .unwrap_or((values[to], errors[to] + value_range))
     };
-    let (mut value, mut error) = (0.0, 0.0);
+    let mut value = 0.0;
+    let mut error = Interval::point(0.0);
+    let mut add_error = |bound| -> Result<()> {
+        error = error.add(Interval::point(bound))?;
+        Ok(())
+    };
     // The node at or below the elapsed time `time` (the cycle started at
     // `time` left): its truncation, and the cell up to the next node.
     let below = node.checked_sub(1);
@@ -2456,9 +2462,15 @@ fn quote_value(
         for k in (0..width).filter(|&k| cut.holding[k] != 0.0) {
             value += inputs.holding[target(k)?] * cut.holding[k];
         }
-        error += cut.error.money + inputs.request_weight.abs() * cut.error.requests
-            + inputs.capital_weight.abs() * cut.error.capital_seconds
-            + holding_bound * cut.error.seconds + value_range * cut.error.mass_without_reads;
+        add_error(cut.error.money)?;
+        for (weight, bound) in [
+            (inputs.request_weight.abs(), cut.error.requests),
+            (inputs.capital_weight.abs(), cut.error.capital_seconds),
+            (holding_bound, cut.error.seconds),
+            (value_range, cut.error.mass_without_reads),
+        ] {
+            add_error(Interval::point(bound).scale(weight)?.upper)?;
+        }
     } else {
         // Before the first node only the Post has happened.
         value -= inputs.request_weight;
@@ -2522,7 +2534,7 @@ fn quote_value(
             let reads = cell_reads(history, inputs.gain[to], (time - cell_end).max(0.0), (time - cell_start).max(0.0), time, &|when| read(to, when));
             work.charge(reads.points)?;
             value += mass * (reads.intercept + 0.5 * (reads.residual.0 + reads.residual.1));
-            error += mass * (0.5 * (reads.residual.1 - reads.residual.0) + reads.error);
+            add_error(mass * (0.5 * (reads.residual.1 - reads.residual.0) + reads.error))?;
             slopes.push((reads.slope, mass));
             weighted_moment += reads.slope * (cut.ended_seconds[k] - lower.map_or(0.0, |cut| cut.ended_seconds[k]));
         }
@@ -2531,7 +2543,7 @@ fn quote_value(
         // every integration error has an enclosure, retain the feasible
         // range of all moment allocations for the error about that read.
         value -= weighted_moment;
-        error += (weighted_moment - least).abs().max((largest - weighted_moment).abs());
+        add_error((weighted_moment - least).abs().max((largest - weighted_moment).abs()))?;
     }
     // The published ends' errors, by summation by parts (#407 P0 A,
     // FINAL_ALGORITHM §3): P(σ ≤ c_h, F = k) is within `ended_error[k]` of
@@ -2552,11 +2564,11 @@ fn quote_value(
                 // At the last node the misplaced mass changes which orders
                 // are still running there, each with its terminal flight
                 // (`per_order`), as the ends past the last node read below.
-                error += half * if h == last {
+                add_error(half * if h == last {
                     value_range + per_order(cut, inputs.request_weight, inputs.capital_weight, holding_bound)
                 } else {
                     oscillations[h][k] + oscillations[h + 1][k]
-                };
+                })?;
             }
         }
     }
@@ -2564,7 +2576,7 @@ fn quote_value(
     // their mass at the largest value range, and the flights of the orders
     // still running there (#660 review N3).
     if nodes.get(last_read).is_some_and(|&last| time > last) {
-        error += left_over * (value_range + per_order(&cycle.truncated[last_read], inputs.request_weight, inputs.capital_weight, holding_bound));
+        add_error(left_over * (value_range + per_order(&cycle.truncated[last_read], inputs.request_weight, inputs.capital_weight, holding_bound)))?;
     }
     // Still running at `time` (the elapsed time since the Post): closed at
     // the authorization end through the terminal flight, then G.
@@ -2582,7 +2594,7 @@ fn quote_value(
             && nodes[h] < time
         {
             let bound = cell_bound(&cycle.truncated[h], next, inputs.request_weight, inputs.capital_weight, holding_bound);
-            error += bound.reward + bound.terminal + (bound.ended + bound.running) * value_range;
+            add_error(bound.reward + bound.terminal + (bound.ended + bound.running) * value_range)?;
         }
     } else if let Some(first) = cycle.truncated.first() {
         // Before the first node: the whole first cell is unresolved.
@@ -2600,7 +2612,7 @@ fn quote_value(
         };
         let bound = cell_bound(&start, first, inputs.request_weight, inputs.capital_weight, holding_bound);
         value += inputs.terminal[at];
-        error += bound.reward + bound.terminal + (bound.ended + bound.running + 1.0) * value_range;
+        add_error(bound.reward + bound.terminal + (bound.ended + bound.running + 1.0) * value_range)?;
     }
     // Funding settled while the cycle runs, whether or not `time` has
     // reached the first node (#663 012cc792: a settlement before the first
@@ -2631,18 +2643,18 @@ fn quote_value(
             // inventory may have moved by the lots filled by the first node,
             // or left the cycle with its ended mass and the law's own error.
             let ended = first.ended.iter().sum::<f64>();
-            error += step * first.filled_lots + largest * (ended + 2.0 * (first.error.mass_without_reads + first.running_error));
+            add_error(step * first.filled_lots + largest * (ended + 2.0 * (first.error.mass_without_reads + first.running_error)))?;
         }
         let mass_error = |cut: &CycleTruncation| cut.error.mass_without_reads + cut.running_error;
         if let Some(h) = held_at {
             let current = &cycle.truncated[h];
-            error += largest * mass_error(current);
+            add_error(largest * mass_error(current))?;
             if elapsed > nodes[h] {
                 if let Some(next) = cycle.truncated.get(h + 1) {
                     let bound = cell_bound(current, next, 0.0, 0.0, 0.0);
-                    error += largest * (2.0 * bound.running + mass_error(next));
+                    add_error(largest * (2.0 * bound.running + mass_error(next)))?;
                 } else {
-                    error += 2.0 * largest * running.iter().sum::<f64>();
+                    add_error(2.0 * largest * running.iter().sum::<f64>())?;
                 }
             }
         }
@@ -2655,7 +2667,7 @@ fn quote_value(
             let earliest = nodes.partition_point(|&node| node <= elapsed - inputs.funding_window).checked_sub(1);
             let latest = nodes.partition_point(|&node| node < elapsed);
             let moved = if latest < cycle.truncated.len() { filled(Some(latest)) - filled(earliest) } else { (width - 1) as f64 };
-            error += step * moved.max(0.0);
+            add_error(step * moved.max(0.0))?;
             // A cycle may also have ended between the two settlement
             // times, moving cash between this term and the successor read.
             let ended = |h: Option<usize>| h.map_or(0.0, |h| cycle.truncated[h].ended.iter().sum::<f64>());
@@ -2667,10 +2679,10 @@ fn quote_value(
                 (1.0 - ended(earliest)).max(0.0)
                     + earliest.map_or(0.0, |h| mass_error(&cycle.truncated[h]))
             };
-            error += largest * departed.min(1.0);
+            add_error(largest * departed.min(1.0))?;
         }
     }
-    Ok((value, error))
+    Ok((value, error.upper))
 }
 
 #[cfg(test)]
