@@ -4846,78 +4846,75 @@ fn calendar_collocation(
         };
         // Keep both diagnostics on the same coefficients. They still
         // include residual terms whose quadrature is only empirical.
-        let (propagation_denominator, propagation_lower, propagation_change) = weights
-            .filter(|&(gap, _, _)| gap > 0.0)
-            .map_or((denominator, lower_mass, change_mass), |(gap, lower, change)| {
-                (gap.min(denominator), lower.max(lower_mass), change.max(change_mass))
-            });
+        let (propagation_denominator, propagation_lower, propagation_change, propagation_time) =
+            weights.filter(|weights| weights.gap > 0.0).map_or(
+                (denominator, lower_mass, change_mass, timed_mass),
+                |weights| {
+                    (
+                        weights.gap.min(denominator),
+                        weights.lower.max(lower_mass),
+                        weights.change.max(change_mass),
+                        weights.seconds.max(timed_mass),
+                    )
+                },
+            );
+        let propagate = |residual: Interval, lower_error: f64, cross: Interval| -> Result<f64> {
+            Ok(residual
+                .add(Interval::point(propagation_lower).scale(lower_error)?)?
+                .add(cross)?
+                .div_positive(Interval::point(propagation_denominator))?
+                .upper)
+        };
         let mut error = [[0.0_f64; CAL_KINDS]; 2];
-        for (which, (parts, time)) in [
-            (&defect, last),
-            (&[0.0; CAL_KINDS], whole_law[CAL_REST].abs()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let rules = if which == 0 {
-                &quadrature
-            } else {
-                &limit_quadrature
-            };
-            for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
-                let omitted = if which == 1 && kind == CAL_REST {
-                    limit_rest_omission.unwrap_or(share * size(kind, time))
-                } else {
-                    share * size(kind, time)
+        let mut proved = [[0.0_f64; CAL_KINDS]; 2];
+        // The partial diagnostic excludes the embedded residual terms.
+        // Neither diagnostic encloses the full residual.
+        let zero_residual = [0.0; CAL_KINDS];
+        for (estimates, prior, defects, rules, mass) in [
+            (
+                &mut error,
+                &running,
+                [&defect, &zero_residual],
+                [&quadrature, &limit_quadrature],
+                share,
+            ),
+            (
+                &mut proved,
+                &proved_running,
+                [&proved_defect, &zero_residual],
+                [&zero_residual; 2],
+                omitted_mass.upper,
+            ),
+        ] {
+            for (which, time) in [last, whole_law[CAL_REST].abs()].into_iter().enumerate() {
+                let residual = |kind: usize| -> Result<Interval> {
+                    let omitted = if which == 1 && kind == CAL_REST {
+                        limit_rest_omission.map(Interval::point)
+                    } else {
+                        None
+                    };
+                    let omitted = match omitted {
+                        Some(bound) => bound,
+                        None => Interval::point(mass).scale(size(kind, time))?,
+                    };
+                    Interval::point(defects[which][kind])
+                        .add(Interval::point(rules[which][kind]))?
+                        .add(omitted)
                 };
-                error[which][kind] = (parts[kind]
-                    + rules[kind]
-                    + omitted
-                    + propagation_lower * running[which][kind])
-                    / propagation_denominator;
-            }
-            for (kind, read, _) in through {
-                error[which][kind] = (parts[kind]
-                    + rules[kind]
-                    + share * size(kind, time)
-                    + propagation_change * running[which][read].max(error[which][read])
-                    + propagation_lower * running[which][kind])
-                    / propagation_denominator;
+                for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                    estimates[which][kind] =
+                        propagate(residual(kind)?, prior[which][kind], Interval::point(0.0))?;
+                }
+                for (kind, read, _) in through {
+                    let cross = Interval::point(propagation_change)
+                        .scale(prior[which][read].max(estimates[which][read]))?;
+                    estimates[which][kind] = propagate(residual(kind)?, prior[which][kind], cross)?;
+                }
             }
         }
-        // The proved part alone, carried through the positions the same
-        // way: what the estimate would be were the interpolation's
-        // remainder, the quadrature rules' difference and the integrals'
-        // own left-out bounds all zero. Not a bound of the error.
-        let proved_share = omitted_mass.upper;
-        let mut proved = [[0.0_f64; CAL_KINDS]; 2];
-        for (which, (parts, time)) in [
-            (&proved_defect, last),
-            (&[0.0; CAL_KINDS], whole_law[CAL_REST].abs()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
-                let omitted = if which == 1 && kind == CAL_REST {
-                    limit_rest_omission.unwrap_or(proved_share * size(kind, time))
-                } else {
-                    proved_share * size(kind, time)
-                };
-                proved[which][kind] = (parts[kind]
-                    + omitted
-                    + propagation_lower * proved_running[which][kind])
-                    / propagation_denominator;
-            }
-            for (kind, read, _) in through {
-                proved[which][kind] = (parts[kind]
-                    + proved_share * size(kind, time)
-                    + propagation_change * proved_running[which][read].max(proved[which][read])
-                    + propagation_lower * proved_running[which][kind])
-                    / propagation_denominator;
-            }
-            for kind in 0..CAL_KINDS {
-                proved_running[which][kind] = proved_running[which][kind].max(proved[which][kind]);
+        for (prior, current) in proved_running.iter_mut().zip(proved) {
+            for (bound, error) in prior.iter_mut().zip(current) {
+                *bound = bound.max(error);
             }
         }
         proved_errors[(x - 1) * 2 * CAL_KINDS..(x - 1) * 2 * CAL_KINDS + CAL_KINDS]
@@ -4977,13 +4974,14 @@ fn calendar_collocation(
                     .add(Interval::point(seconds))?
                     .add(mixture_tail_seconds)?
                     .upper,
-                None => share * whole_law[CAL_REST].abs(),
+                None => Interval::point(share).scale(whole_law[CAL_REST].abs())?.upper,
             };
-            end_errors[moment] = ((end_times[moment] - end_times_by_gauss[moment]).abs()
-                + omitted
-                + timed_mass * running[1][TIMED[moment]]
-                + lower_mass * fill_running[moment])
-                / denominator;
+            let rule_difference = Interval::point(end_times[moment])
+                .sub(Interval::point(end_times_by_gauss[moment]))?;
+            let residual = Interval::point(rule_difference.lower.abs().max(rule_difference.upper.abs()))
+                .add(Interval::point(omitted))?;
+            let cross = Interval::point(propagation_time).scale(running[1][TIMED[moment]])?;
+            end_errors[moment] = propagate(residual, fill_running[moment], cross)?;
         }
         let fill_error = end_errors[0];
         for moment in 0..2 {
@@ -6728,6 +6726,15 @@ struct QueuePropagationSupport {
     rows: Vec<QueuePropagationRow>,
     service: Interval,
     change: Interval,
+    seconds: Interval,
+}
+
+#[derive(Clone, Copy)]
+struct QueuePropagationWeights {
+    gap: f64,
+    lower: f64,
+    change: f64,
+    seconds: f64,
 }
 
 fn calendar_propagation_weights(
@@ -6735,7 +6742,7 @@ fn calendar_propagation_weights(
     ahead: i64,
     per_lot: Interval,
     work: &mut dyn SolverWork,
-) -> Result<(f64, f64, f64)> {
+) -> Result<QueuePropagationWeights> {
     let one = Interval::point(1.0);
     let zero = Interval::point(0.0);
     let rate = Interval::from_integer(i128::from(ahead)).mul(per_lot)?.max(zero);
@@ -6748,7 +6755,12 @@ fn calendar_propagation_weights(
         same = same.add(row.leave.mul(stay)?)?;
         lower = lower.add(row.leave.mul(one.sub(stay)?.max(zero))?)?;
     }
-    Ok((one.sub(Interval::point(same.upper))?.lower, lower.upper, support.change.upper))
+    Ok(QueuePropagationWeights {
+        gap: one.sub(Interval::point(same.upper))?.lower,
+        lower: lower.upper,
+        change: support.change.upper,
+        seconds: support.seconds.upper,
+    })
 }
 
 impl QueueTimeLaw {
@@ -6772,6 +6784,7 @@ impl QueueTimeLaw {
             rows: Vec::with_capacity(self.rows.len()),
             service: zero,
             change: zero,
+            seconds: zero,
         };
         for (row, event) in self.rows.iter().zip(classes.rows) {
             work.charge(1)?;
@@ -6785,11 +6798,12 @@ impl QueueTimeLaw {
                 continue;
             }
             let upper = event.support_upper_seconds;
-            let (time, mass) = if row.atom > 0.0 {
+            let (time, mass, seconds) = if row.atom > 0.0 {
                 if upper > end {
                     continue;
                 }
-                (Interval::point(upper), Interval::point(row.atom))
+                let mass = Interval::point(row.atom);
+                (Interval::point(upper), mass, mass.scale(upper)?)
             } else {
                 let hi = upper.min(end);
                 let lo = row.lower_seconds;
@@ -6797,7 +6811,10 @@ impl QueueTimeLaw {
                     continue;
                 }
                 work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
-                (Interval::new(lo, hi)?, self.density_panel_mass_and_time_saved(row, lo, hi, hi)?.0)
+                let (mass, saved) = self.density_panel_mass_and_time_saved(row, lo, hi, hi)?;
+                let time = Interval::new(lo, hi)?;
+                let seconds = mass.scale(hi)?.sub(saved)?.min(mass.mul(time)?).max(zero);
+                (time, mass, seconds)
             };
             let mark = if serving.is_some() { row.carried_ticks } else { row.change_ticks };
             let mut carried = Interval::point(mark).add(Interval::point(self.carried_base))?;
@@ -6822,6 +6839,12 @@ impl QueueTimeLaw {
             support.rows.push(QueuePropagationRow { time, leave: mass.scale(stay)?.max(zero) });
             support.service = support.service.add(mass.mul(service)?)?;
             support.change = support.change.add(mass.mul(change)?)?;
+            // The time-weighted read combines zero service (LEAVE) and
+            // continuing positive service. Counting all positive service
+            // also covers the paths that fill instead of reading onward.
+            support.seconds = support.seconds.add(
+                seconds.mul(Interval::point(stay).add(service)?)?,
+            )?;
         }
         Ok(support)
     }
