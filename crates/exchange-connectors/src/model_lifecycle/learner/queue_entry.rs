@@ -34,8 +34,8 @@ pub(super) struct EntryFeedback {
     pub(super) cohorts: Vec<mm_core::control::model::EntryCohort>,
     pub(super) revision: u64,
     open: Vec<Entry>,
-    // Censored generations can acquire a ledger fill after their terminal
-    // report. Keep their identity until the first such correction.
+    // An unresolved terminal report or superseding amendment may precede
+    // a ledger fill. Keep the censored identity until its first correction.
     #[serde(with = "censored_generations")]
     censored_keys: std::collections::BTreeMap<OrderKey, Option<CohortKey>>,
     /// Last joined record for inspection, with cumulative cohort counts.
@@ -61,6 +61,25 @@ impl EntryFeedback {
             self.last = Some((entry, "interrupted".into()));
         }
         self.open.clear();
+    }
+
+    fn reclassify_censored_fills(&mut self, fills: &std::collections::BTreeMap<OrderKey, i64>) {
+        for (key, &lots) in fills {
+            if let Some(context) = self.censored_keys.remove(key) {
+                if let Some(i) = context.and_then(|key| self.cohorts.binary_search_by_key(&key,
+                    |c| (c.side, c.depth, c.offset_from_touch, c.amend)).ok()) {
+                    self.cohorts[i].censored = self.cohorts[i].censored.saturating_sub(1);
+                    self.cohorts[i].reached += 1;
+                    self.revision += 1;
+                }
+                self.censored -= 1;
+                self.reached += 1;
+                if let Some((entry, outcome)) = self.last.as_mut().filter(|(e, _)| &e.key == key) {
+                    entry.booked_fill_lots += lots;
+                    *outcome = "filled".into();
+                }
+            }
+        }
     }
 
     pub(super) fn observe(&mut self, before: &State, event: &Event, after: &State, decision_cut: Option<&State>) {
@@ -97,22 +116,7 @@ impl EntryFeedback {
             }
         }
         let fills = booked_fills(before, event, after);
-        for (key, &lots) in &fills {
-            if let Some(context) = self.censored_keys.remove(key) {
-                if let Some(i) = context.and_then(|key| self.cohorts.binary_search_by_key(&key,
-                    |c| (c.side, c.depth, c.offset_from_touch, c.amend)).ok()) {
-                    self.cohorts[i].censored = self.cohorts[i].censored.saturating_sub(1);
-                    self.cohorts[i].reached += 1;
-                    self.revision += 1;
-                }
-                self.censored -= 1;
-                self.reached += 1;
-                if let Some((entry, outcome)) = self.last.as_mut().filter(|(e, _)| &e.key == key) {
-                    entry.booked_fill_lots += lots;
-                    *outcome = "filled".into();
-                }
-            }
-        }
+        self.reclassify_censored_fills(&fills);
         let mut index = 0;
         while index < self.open.len() {
             let entry = &mut self.open[index];
@@ -159,6 +163,7 @@ impl EntryFeedback {
                 entry.first_depth = Some((ms, raw));
             }
             let order = after.orders.get(&entry.key.id);
+            let superseded = order.is_some_and(|o| o.generation > entry.key.generation);
             // Publish the structural L2 bridge after the private effect and
             // a later print have both been observed. Terminal generations
             // without both observations stay in the accepted denominator.
@@ -214,14 +219,16 @@ impl EntryFeedback {
                 .is_some_and(|r| r.outcome == ReceiptOutcome::AmendCancelled)) {
                 self.refused += 1;
                 "rejected"
-            } else if accepted && order.is_some_and(|o| o.generation > entry.key.generation
-                    || o.generation == entry.key.generation && o.order.terminal) {
+            } else if accepted && (superseded || order.is_some_and(|o|
+                o.generation == entry.key.generation && o.order.terminal)) {
                 if entry.booked_fill_lots > 0 { self.reached += 1; "filled" }
                 else {
                     // A terminal zero-cumulative report closes all fills of
                     // this generation. Only an unresolved total needs a
                     // tombstone for a later generation-tagged ledger trade.
-                    if after.unsettled_terminal_reports().any(|(_, report)|
+                    // An Amend is not a terminal report for the old generation.
+                    // Its generation-tagged executions can still arrive later.
+                    if superseded || after.unsettled_terminal_reports().any(|(_, report)|
                         report.order == entry.key && report.filled / units.lot > entry.booked_fill_lots) {
                         self.censored_keys.insert(entry.key.clone(), entry.cohort_key());
                     }
@@ -286,5 +293,46 @@ mod censored_generations {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<OrderKey, Option<CohortKey>>, D::Error> {
         Ok(Vec::<(OrderKey, Option<CohortKey>)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::control::model::EntryCohort;
+
+    #[test]
+    fn a_late_fill_reclassifies_only_its_censored_generation_after_recovery() {
+        let old = OrderKey { id: 7, generation: 1 };
+        let replacement = OrderKey { id: 7, generation: 2 };
+        let saved = EntryFeedback {
+            cohorts: vec![EntryCohort {
+                side: 1,
+                depth: 3,
+                offset_from_touch: 0,
+                amend: false,
+                accepted: 1,
+                observed: 0,
+                reached: 0,
+                censored: 1,
+                bridge_mass: Default::default(),
+            }],
+            censored_keys: [(old.clone(), Some((1, 3, 0, false)))].into(),
+            censored: 1,
+            ..EntryFeedback::default()
+        };
+        let checkpoint = serde_json::to_vec(&saved).unwrap();
+        let mut restored: EntryFeedback = serde_json::from_slice(&checkpoint).unwrap();
+
+        restored.reclassify_censored_fills(&[(replacement, 1)].into());
+        assert_eq!(restored.censored, 1);
+        assert_eq!(restored.revision, 0);
+        for _ in 0..2 {
+            restored.reclassify_censored_fills(&[(old.clone(), 1)].into());
+        }
+        let cohort = &restored.cohorts[0];
+        assert_eq!((cohort.accepted, cohort.censored, cohort.reached), (1, 0, 1));
+        assert_eq!((restored.censored, restored.reached, restored.revision), (0, 1, 1));
+        assert!(restored.censored_keys.is_empty());
     }
 }
