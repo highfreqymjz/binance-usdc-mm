@@ -3679,12 +3679,13 @@ fn calendar_collocation(
     let whole = end >= time.horizon;
     // Past the panels' end no continuous rows or time atoms are read.
     // In-flight tables have no uncut limit and need only reach the grid.
-    let beyond = if whole || (in_flight && end >= last) {
-        0.0
+    let (beyond, beyond_seconds) = if whole || (in_flight && end >= last) {
+        (0.0, Some(0.0))
     } else if let Some(law) = time.source {
-        law.omitted_calendar_mass(rows, end, work)?
+        let (mass, seconds) = law.omitted_calendar_mass_and_seconds(rows, end, work)?;
+        (mass, Some(seconds))
     } else {
-        (time.survival)(end).max(0.0)
+        ((time.survival)(end).max(0.0), None)
     };
     let panels = edges.len() - 1;
     // The 15 Kronrod points on [−1, 1], increasing; the odd ones are the
@@ -4169,6 +4170,8 @@ fn calendar_collocation(
     let mut by_row = vec![0.0_f64; count * rows.len() * BY_ROW];
     let mut running = [[0.0_f64; CAL_KINDS]; 2];
     let mut proved_running = [[0.0_f64; CAL_KINDS]; 2];
+    let mut limit_rest_span = 0.0_f64;
+    let mut limit_end_time_span = [0.0_f64; 2];
     let (mut worst_defect, mut worst_quadrature, mut worst_left_out) = (0.0_f64, 0.0_f64, 0.0_f64);
     // The kind a price-change kind reads through the change, and whether
     // through its absolute value.
@@ -4227,7 +4230,8 @@ fn calendar_collocation(
             0.0
         };
         let uniform = !(ahead > 0 && per_lot > 0.0);
-        let mut mixture_tail = 0.0_f64;
+        let mut mixture_tail = Interval::point(0.0);
+        let mut mixture_tail_seconds = Interval::point(0.0);
         let mut terms = 0_usize;
         let mut admitted = Ok(());
         for point in 0..if uniform { 1 } else { points } {
@@ -4256,7 +4260,10 @@ fn calendar_collocation(
                     }
                 }
             };
-            mixture_tail += point_classes[point * width + classes.mass()] * tail;
+            let omitted = Interval::point(point_classes[point * width + classes.mass()])
+                .scale(tail)?;
+            mixture_tail = mixture_tail.add(omitted)?;
+            mixture_tail_seconds = mixture_tail_seconds.add(omitted.scale(point_seconds[point])?)?;
             terms += weights.len();
             let into = &mut mixed[point * stride..(point + 1) * stride];
             into.fill(0.0);
@@ -4576,6 +4583,7 @@ fn calendar_collocation(
             out
         };
         let whole_law = limit_of(&limit_sums[0], None);
+        limit_rest_span = limit_rest_span.max(whole_law[CAL_REST].abs());
         solved[limit * CAL_KINDS..(limit + 1) * CAL_KINDS].copy_from_slice(&whole_law);
         let by_gauss = limit_of(&limit_sums[1], Some(&whole_law));
         let end_times: [f64; 2] = std::array::from_fn(|moment| {
@@ -4588,7 +4596,7 @@ fn calendar_collocation(
                 + limit_sums[1][CAL_KINDS] * end_times[moment]
         });
         let fill_time = end_times[0];
-        if solved.iter().any(|value| !value.is_finite()) {
+        if solved.iter().chain(&end_times).any(|value| !value.is_finite()) {
             return Err("Unknown: the calendar tables are not finite".into());
         }
         // The defect at the check points, and the rules' difference there.
@@ -4781,10 +4789,19 @@ fn calendar_collocation(
         // mass past the panels, the integrals' own bounds, the mixtures'
         // tails. A probability is at most 1, D at most the time, a price
         // change at most the whole law's |C|⁺ + |C^R|⁺.
-        let share = Interval::sum(
-            [beyond, integrals_left_out, mixture_tail].map(Interval::point),
-        )?
-        .upper;
+        let omitted_mass = mixture_tail.add(Interval::point(beyond))?;
+        let share = omitted_mass.add(Interval::point(integrals_left_out))?.upper;
+        // For the uncut holding equation the omitted integrand is event
+        // time plus the approximate continuation at a nonincreasing
+        // queue position. Bound these contributions separately.
+        let limit_rest_omission = beyond_seconds
+            .map(|seconds| {
+                omitted_mass
+                    .scale(limit_rest_span)?
+                    .add(Interval::point(seconds))
+            })
+            .transpose()?
+            .map(|bound| bound.upper);
         // In flight |C|⁺ does not fall in the time: its value at the last
         // node is the table's size.
         mark_scale = mark_scale.max(if in_flight {
@@ -4822,9 +4839,14 @@ fn calendar_collocation(
                 &limit_quadrature
             };
             for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                let omitted = if which == 1 && kind == CAL_REST {
+                    limit_rest_omission.unwrap_or(share * size(kind, time))
+                } else {
+                    share * size(kind, time)
+                };
                 error[which][kind] = (parts[kind]
                     + rules[kind]
-                    + share * size(kind, time)
+                    + omitted
                     + lower_mass * running[which][kind])
                     / denominator;
             }
@@ -4841,7 +4863,7 @@ fn calendar_collocation(
         // way: what the estimate would be were the interpolation's
         // remainder, the quadrature rules' difference and the integrals'
         // own left-out bounds all zero. Not a bound of the error.
-        let proved_share = Interval::point(beyond).add(Interval::point(mixture_tail))?.upper;
+        let proved_share = omitted_mass.upper;
         let mut proved = [[0.0_f64; CAL_KINDS]; 2];
         for (which, (parts, time)) in [
             (&proved_defect, last),
@@ -4851,8 +4873,13 @@ fn calendar_collocation(
         .enumerate()
         {
             for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
+                let omitted = if which == 1 && kind == CAL_REST {
+                    limit_rest_omission.unwrap_or(proved_share * size(kind, time))
+                } else {
+                    proved_share * size(kind, time)
+                };
                 proved[which][kind] = (parts[kind]
-                    + proved_share * size(kind, time)
+                    + omitted
                     + lower_mass * proved_running[which][kind])
                     / denominator;
             }
@@ -4914,13 +4941,24 @@ fn calendar_collocation(
         // price changes; the uncut law under the rows' mean times differs
         // from this one by at most the step's varied mass, carried through
         // the positions the same way (a probability is at most 1).
-        let end_errors: [f64; 2] = std::array::from_fn(|moment| {
-            ((end_times[moment] - end_times_by_gauss[moment]).abs()
-                + share * whole_law[CAL_REST].abs()
+        let mut end_errors = [0.0; 2];
+        for moment in 0..2 {
+            limit_end_time_span[moment] =
+                limit_end_time_span[moment].max(end_times[moment].abs());
+            let omitted = match beyond_seconds {
+                Some(seconds) => omitted_mass
+                    .scale(limit_end_time_span[moment])?
+                    .add(Interval::point(seconds))?
+                    .add(mixture_tail_seconds)?
+                    .upper,
+                None => share * whole_law[CAL_REST].abs(),
+            };
+            end_errors[moment] = ((end_times[moment] - end_times_by_gauss[moment]).abs()
+                + omitted
                 + timed_mass * running[1][TIMED[moment]]
                 + lower_mass * fill_running[moment])
-                / denominator
-        });
+                / denominator;
+        }
         let fill_error = end_errors[0];
         for moment in 0..2 {
             fill_running[moment] = fill_running[moment].max(end_errors[moment]);
@@ -6649,20 +6687,23 @@ impl QueueTimeLaw {
         -self.carried_base
     }
 
-    /// Mass of the rows omitted when calendar quadrature ends early.
+    /// Mass and raw time moment of rows omitted when calendar quadrature ends early.
     /// Intersect each continuous row with its own active support.
-    fn omitted_calendar_mass(
+    fn omitted_calendar_mass_and_seconds(
         &self,
         events: &[QueueEventRow],
         end: f64,
         work: &mut dyn SolverWork,
-    ) -> Result<f64> {
-        let mut upper = Interval::point(0.0);
+    ) -> Result<(f64, f64)> {
+        let mut mass_upper = Interval::point(0.0);
+        let mut seconds_upper = Interval::point(0.0);
         for (row, event) in self.rows.iter().zip(events) {
             work.charge(1)?;
             if row.atom > 0.0 {
                 if event.support_upper_seconds > end {
-                    upper = upper.add(Interval::point(row.atom))?;
+                    let mass = Interval::point(row.atom);
+                    mass_upper = mass_upper.add(mass)?;
+                    seconds_upper = seconds_upper.add(mass.scale(event.support_upper_seconds)?)?;
                 }
                 continue;
             }
@@ -6670,11 +6711,13 @@ impl QueueTimeLaw {
             let hi = event.support_upper_seconds.min(self.horizon);
             if lo < hi {
                 work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
-                let (mass, _) = self.density_panel_mass_and_time_saved(row, lo, hi, hi)?;
-                upper = upper.add(Interval::point(mass.upper))?;
+                let (mass, time_saved) = self.density_panel_mass_and_time_saved(row, lo, hi, hi)?;
+                let seconds = mass.scale(hi)?.sub(time_saved)?.max(Interval::point(0.0));
+                mass_upper = mass_upper.add(mass)?;
+                seconds_upper = seconds_upper.add(seconds)?;
             }
         }
-        Ok(upper.upper)
+        Ok((mass_upper.upper, seconds_upper.upper))
     }
 
     /// Interval quadrature over the actual density support. Endpoints of
