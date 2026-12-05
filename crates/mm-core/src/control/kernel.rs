@@ -5564,13 +5564,11 @@ pub(crate) struct ReferenceCycle {
     /// `rows` take such a Cancel as answered at the flight's settled time
     /// (`CycleRow`); its order has no end read.
     pub unanswered: f64,
-    /// The two parts of the Cancel answer law's distance from the full
-    /// samples' law (`ConfirmationLatencyLaw::thinning`, `resolution`): the
-    /// thinning of the published table, a numerical error, and the
-    /// resolution of the evidence behind it, a statistical prediction error
-    /// of the identified command law (final design §4, §11). Each row's
-    /// `FlightSlack` and `flight_fills` are per unit of either.
-    pub cancel_thinning: f64,
+    /// The resolution of the evidence behind the Cancel answer law, a
+    /// statistical prediction error of the identified command law (final
+    /// design §4, §11). Each row's `flight` and `flight_fills` are the
+    /// corresponding first-order variations; `thinned` and
+    /// `thinned_fills` are its absolute numerical moment bounds.
     pub cancel_resolution: f64,
     /// The cycle truncated at each calendar node of its queue service law
     /// (`QueueServiceLaw::calendar_seconds`), in node order. Solved only
@@ -6422,8 +6420,7 @@ impl InventoryReview {
             seconds: (if fixed { early } else { 0.0 }, late), widened, last: post_last, never,
         };
         let mut cycle = ReferenceCycle {
-            side, rows, post, unanswered: flight.alive, cancel_thinning: clock.thinning()?[1],
-            cancel_resolution: clock.resolution()?[1],
+            side, rows, post, unanswered: flight.alive, cancel_resolution: clock.resolution()?[1],
             rejection: RejectionLaw {
                 share: support.share, clock: rejection_clock,
                 tail: ((total - below_receipts).max(0.0), last_receipt, tail_mean), fixed, margin: margins.iter().sum(),
@@ -8656,7 +8653,7 @@ mod cycle_row_tests {
                 clock: vec![(0.0, 0.1, 0.3), (0.1, 0.4, 0.3), (0.4, 1.5, 0.4)], tail: (0.0, 1.5, None), fixed: false, margin: 1.0,
             },
             window_seconds: 1.0, post: PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 }, unanswered: 0.0,
-            cancel_thinning: 0.0, cancel_resolution: 0.0, truncated: Vec::new(),
+            cancel_resolution: 0.0, truncated: Vec::new(),
         };
         let accepted = [(0.0, 2.0), (0.0, -1.0), (0.0, 0.5)];
         let rejected = (0.0, 0.25);
