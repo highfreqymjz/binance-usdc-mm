@@ -9198,7 +9198,7 @@ impl InventoryReview {
                 let g = solved.calendar.partition_point(|&node| node < seconds);
                 nodes.get(g).copied().unwrap_or(1.0)
             };
-            let (answers, never) = clock.post_answers(live)?;
+            let (answers, never) = clock.post_answer_upper_masses(live)?;
             let steps: Vec<(f64, f64, f64)> = answers
                 .into_iter()
                 .map(|(seconds, mass)| (seconds, mass, touch(seconds)))
@@ -10554,9 +10554,13 @@ fn truncated_cycle(
         // pre-effect joins survive ahead on the shared marked stream.
         // The terminal cancel flight can
         // reveal displaced queue even when no trade occurred by v.
-        let delayed =
-            live * (1.0 - clock.immediate_entry_mass(super::model::CommandOperation::Post));
-        let touched = (post_touch.coupling(g)? + discretization[0] + delayed).min(live);
+        let delayed = Interval::point(1.0)
+            .sub(Interval::point(clock.immediate_entry_mass(super::model::CommandOperation::Post)))?
+            .mul(Interval::point(live))?;
+        let touched = Interval::point(post_touch.coupling(g)?)
+            .add(Interval::point(discretization[0]))?
+            .add(delayed)?
+            .upper.min(live);
         add(2.0 * touched, 2.0 * v * touched);
         // The published receipts are the rejection share times the clock R
         // (`ConfirmationLatencyLaw::rejected`), so they lie within that

@@ -602,15 +602,31 @@ impl<'a> CommandClock<'a> {
     /// share answered (over all attempts), and the accepted share never
     /// answered, with `accepted` as in `post_delay`.
     pub(super) fn post_answers(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
+        self.post_answers_with(accepted, |now, previous| Ok(now - previous))
+    }
+
+    /// Upper bounds on each bucket and the unresolved tail at the stored CDF
+    /// and acceptance cap. These masses are for upper bounds, not a point law.
+    pub(super) fn post_answer_upper_masses(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
+        self.post_answers_with(accepted, |now, previous| {
+            Ok(Interval::point(now).sub(Interval::point(previous))?.upper)
+        })
+    }
+
+    fn post_answers_with(
+        &self,
+        accepted: f64,
+        mass: impl Fn(f64, f64) -> Result<f64>,
+    ) -> Result<(Vec<(f64, f64)>, f64)> {
         let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
         for point in self.post_clock()? {
             let now = point.point.min(accepted);
             if now > answered {
-                steps.push((point.seconds, now - answered));
+                steps.push((point.seconds, mass(now, answered)?));
                 answered = now;
             }
         }
-        Ok((steps, (accepted - answered).max(0.0)))
+        Ok((steps, mass(accepted, answered)?.max(0.0)))
     }
 
     /// `post_answers` for an expectation over the answer time: per step
