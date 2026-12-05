@@ -144,9 +144,39 @@ pub(crate) struct CalendarInputs<'a> {
 /// transitions (a closed class and the states absorbed into it alone); None
 /// for a state that can reach several, whose band is over every state.
 /// `width`: the band's width at or below which the recursion stops.
+/// `kind`: what the recursion solves (`BandKind`).
 pub(crate) struct BandRequest<'a> {
     pub groups: &'a [Option<usize>],
     pub width: f64,
+    pub kind: BandKind,
+}
+
+/// What a band's recursion solves, and so what its band holds past its
+/// time (`Band::tail`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BandKind {
+    /// d = V − g t − b of a value with its line: the line's residual R[L]
+    /// is a source of d (its far part γ t + β is bounded apart, the rest
+    /// is not homogeneous near a boundary), so the band drifts past its
+    /// time by every cycle's residual (`Band::tail`, #683 review B1).
+    Transient,
+    /// A unit settlement's response Φ = V_with − V_without: the difference
+    /// of the two solutions of one equation under one kernel and policy
+    /// with and without that settlement's cash. Every reward, holding,
+    /// terminal value, weight and the line cancel in it, R[L] with them,
+    /// and Φ = K Φ exactly past the settlement; the recursion solves Φ
+    /// itself (`unit_response`: no reward, holding, terminal value, weight,
+    /// gain or bias, only the cash), so its computed values' errors are
+    /// bounds of the true Φ. Past the band's time Φ stays inside the band
+    /// but for the mass a cycle reads beyond its read window (`Band::tail`).
+    UnitResponse,
+}
+
+/// Whether `inputs` solve a unit settlement's response (`BandKind::
+/// UnitResponse`): then no reward, holding, terminal value, weight or line
+/// may enter (checked by `calendar_values`).
+fn unit_response(inputs: &CalendarInputs<'_>) -> bool {
+    inputs.band.as_ref().is_some_and(|band| band.kind == BandKind::UnitResponse)
 }
 
 /// The band of d = V − g t − b at the calendar time `time` (#407 P0 A).
@@ -173,6 +203,30 @@ pub(crate) struct BandRequest<'a> {
 ///
 /// Valid for the whole-cycle reads only: the computed errors e are those of
 /// the Jensen hull reads (`WindowRead`, `ErrorRead`), which read no node.
+///
+/// A unit settlement's response (`BandKind::UnitResponse`) is not d of a
+/// value with its line but Φ = V_with − V_without, and its band holds past
+/// its time without the cycles' residual R[d̂] (that residual is of the
+/// computed values; it is already in their error bounds e, which bound the
+/// true Φ). Three conditions, each checked:
+/// 1. One kernel and one policy past the band's time: Φ = K Φ exactly. The
+///    recursion runs one policy's cycles over the horizon (a settlement that
+///    changed the policy, its laws or the constraints would be another
+///    segment), and the cash is the settlement's point cash times each
+///    state's lots, which `InventoryPolicy::far_test` checks before it
+///    reuses the response for any other settlement.
+/// 2. What leaves the band is only the mass a cycle reads beyond its read
+///    window (and the part with no end read), which reads values outside
+///    the band, anywhere in the range Φ took since the settlement within
+///    its errors: per cycle (window.mass + window.unresolved) × that range,
+///    chained per second as the transient's residual is (`tail`).
+/// 3. e bounds the true Φ, not an intermediate quantity: the recursion
+///    solves Φ itself, with no reward, holding, terminal value, weight,
+///    gain or bias (`calendar_values` refuses a unit response with any of
+///    them), so its values' error system bounds the true Φ.
+/// The band of a value with its line (`BandKind::Transient`) keeps the
+/// cycles' residual per second: R[L] is a source of d, not homogeneous
+/// near a boundary (#683 review B1).
 pub(crate) struct Band {
     pub time: f64,
     pub middle: Vec<f64>,
@@ -741,6 +795,8 @@ impl<'a> CycleAt<'a> {
         let side = i64::from(cycle.side);
         let targets: Vec<Option<usize>> = (0..width).map(|k| index_of(inputs.lots[at] + side * k as i64)).collect();
         let mut rewards = Vec::with_capacity(cycle.rows.len());
+        // A unit response has no reward: the cycles' own money cancels in it.
+        let paid = if unit_response(inputs) { 0.0 } else { 1.0 };
         for row in &cycle.rows {
             let mut reward = inputs.cycle_reward(row.profit, row.requests, row.capital_seconds)?;
             for k in 0..width {
@@ -749,7 +805,7 @@ impl<'a> CycleAt<'a> {
                     reward += inputs.holding[to] * row.holding[k];
                 }
             }
-            rewards.push(reward);
+            rewards.push(paid * reward);
         }
         let published = cycle.law(allocation)?;
         let mut reward = inputs.cycle_reward(published.profit, published.requests, published.capital_seconds)?
@@ -759,6 +815,7 @@ impl<'a> CycleAt<'a> {
                 reward += inputs.holding[targets[k].ok_or("Unknown: a cycle's fills leave the calendar lattice")?] * published.holding[k];
             }
         }
+        let reward = paid * reward;
         let (mut masses, mut seconds) = (published.ended, published.ended_seconds);
         masses[0] += published.rejected;
         seconds[0] += published.rejected_seconds;
@@ -1405,8 +1462,8 @@ fn evaluate_cycle(
     // variations is published apart (`Evaluated::statistical`).
     let seconds_variation = law.flight.seconds * (steepest + holding_bound + inputs.capital_weight.abs() * cycle.rejection.margin);
     sources[CANCEL_STEPS] = cycle.cancel_thinning * moved_fills;
-    sources[CANCEL_MONEY] = cycle.cancel_thinning * law.flight.money;
-    sources[EXECUTION_FEES] = fills * cycle.split_fee_width;
+    sources[CANCEL_MONEY] = if unit_response(inputs) { 0.0 } else { cycle.cancel_thinning * law.flight.money };
+    sources[EXECUTION_FEES] = if unit_response(inputs) { 0.0 } else { fills * cycle.split_fee_width };
     sources[CANCEL_SECONDS] = cycle.cancel_thinning * seconds_variation;
     statistical += cycle.cancel_resolution * (moved_fills + law.flight.money + seconds_variation);
     sources[ROUNDING] = 8.0 * f64::EPSILON * (value.abs() + fronts.iter().zip(&masses).map(|(front, mass)| (front * mass).abs()).sum::<f64>()
@@ -1823,10 +1880,35 @@ fn error_bounds(
 /// The calendar values of the policy (`CalendarInputs`) over [0, horizon],
 /// published from the last calendar time at or below `low` to `now`.
 #[allow(clippy::too_many_arguments)]
+/// The solver's work with where the calendar recursion stands (the time
+/// computed, its step and the times computed so far): an exhausted budget
+/// says where it ran out.
+struct Progressed<'w> {
+    inner: &'w mut dyn SolverWork,
+    at: &'w std::cell::Cell<(f64, f64, usize)>,
+}
+
+impl SolverWork for Progressed<'_> {
+    fn remaining(&self) -> usize { self.inner.remaining() }
+    fn constrain(&mut self, maximum: usize) { self.inner.constrain(maximum) }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.inner.charge(amount).map_err(|reason| {
+            let (time, step, times) = self.at.get();
+            format!("{reason} (calendar at {time:.6} s left, step {step:.3e} s, {times} times computed)")
+        })
+    }
+    fn reserve(&mut self, additional_bytes: usize) -> Result<()> { self.inner.reserve(additional_bytes) }
+    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.inner.reserve_memory(additional_bytes) }
+    fn time_left(&self) -> Option<std::time::Duration> { self.inner.time_left() }
+}
+
 pub(crate) fn calendar_values(
     inputs: &CalendarInputs<'_>, horizon: f64, now: f64, low: f64,
     deadline: Option<std::time::Instant>, work: &mut dyn SolverWork,
 ) -> Result<CalendarOutput> {
+    let progress = std::cell::Cell::new((now, 0.0, 0usize));
+    let mut progressed = Progressed { inner: work, at: &progress };
+    let work: &mut dyn SolverWork = &mut progressed;
     let count = inputs.lots.len();
     if count == 0 || inputs.actions.len() != count || inputs.holding.len() != count || inputs.terminal.len() != count
         || inputs.gain.len() != count || inputs.bias.len() != count
@@ -1835,6 +1917,15 @@ pub(crate) fn calendar_values(
         || !(inputs.resolution.is_finite() && inputs.resolution > 0.0)
     {
         return Err("invalid calendar inputs".into());
+    }
+    // A unit settlement's response (`BandKind::UnitResponse`) is solved as
+    // Φ = K Φ itself: nothing but the cash may enter, or the band's
+    // extrapolation without the cycles' residual is not that of Φ.
+    if unit_response(inputs) && (inputs.holding.iter().chain(inputs.terminal).chain(inputs.gain).chain(inputs.bias).any(|value| *value != 0.0)
+        || inputs.request_weight != 0.0 || inputs.capital_weight != 0.0
+        || inputs.start.as_ref().is_some_and(|start| start.line.iter().any(|value| *value != 0.0)))
+    {
+        return Err("a unit settlement's response with a reward, holding, terminal value, weight or line in it".into());
     }
     let first = inputs.lots[0];
     let index_of = |lots: i64| usize::try_from(lots - first).ok().filter(|&at| at < count);
@@ -2107,11 +2198,21 @@ pub(crate) fn calendar_values(
     // the longest step that did not amplify the errors more per second.
     let mut grown: Option<(f64, f64)> = None;
     let mut ceiling = f64::INFINITY;
+    // A ceiling holds while what set it can be read: one read window (and
+    // the Post's last delay) past the time it was set. A step that did not
+    // certify, or amplified more per second, did so for what its reads held
+    // then (a jump the window keeps, such as a settlement's cash at the
+    // start); past the window no read holds it, and the step may grow again.
+    let mut ceiling_until = f64::INFINITY;
     // The band requested (`Band`): the narrowest so far; the last whole
     // step's chained cycles (`error_bounds`' z) and largest tail residual.
     let mut best: Option<Band> = None;
     let (mut chained, mut tail_residual) = (1.0_f64, 0.0_f64);
     while previous_time < now {
+        if previous_time >= ceiling_until {
+            ceiling = f64::INFINITY;
+            ceiling_until = f64::INFINITY;
+        }
         let stop = if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) { Some("time budget".to_owned()) } else { None };
         if let Some(reason) = stop {
             // The values past here are not computed: no bound on them
@@ -2138,6 +2239,7 @@ pub(crate) fn calendar_values(
         let wanted = if cut || !quotes { spacing } else { step };
         let time = if previous_time + wanted >= next_mandatory || next_mandatory - (previous_time + wanted) <= 1e-9 * wanted { next_mandatory } else { previous_time + wanted };
         let taken = time - previous_time;
+        progress.set((time, taken, output.times));
         let settled = |at: usize| settled_at(time, inputs.lots[at]);
         let mut next = vec![0.0; count];
         let mut next_errors = vec![0.0; count];
@@ -2414,6 +2516,7 @@ pub(crate) fn calendar_values(
                 && amplified.is_none_or(|now| now > 2.0 * amplification)
             {
                 ceiling = before;
+                ceiling_until = time + band_window;
                 step = before;
                 continue;
             }
@@ -2452,6 +2555,7 @@ pub(crate) fn calendar_values(
             if !certified && can_halve {
                 step = 0.5 * taken;
                 ceiling = ceiling.min(step);
+                ceiling_until = time + band_window;
                 retry = true;
             } else if certified && ratio > 1.0 && can_halve && pays && !crossing {
                 halved = Some(moving);
@@ -2552,7 +2656,18 @@ pub(crate) fn calendar_values(
                     best = Some(Band {
                         time, middle: (0..count).map(|at| 0.5 * (of(at)[0] + of(at)[1])).collect(),
                         half: (0..count).map(|at| 0.5 * (of(at)[1] - of(at)[0])).collect(),
-                        tail: tail_residual * chained / taken, resolved: width <= request.width, width, amplitude,
+                        tail: match request.kind {
+                            BandKind::Transient => tail_residual,
+                            // Φ = K Φ: only the mass a cycle reads beyond its
+                            // read window (and the part with no end read)
+                            // reads values outside the band, anywhere in
+                            // the range Φ took since the settlement, within
+                            // its errors.
+                            BandKind::UnitResponse => (window.mass + window.unresolved) * (
+                                deviation_highs.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                                    - deviation_lows.iter().copied().fold(f64::INFINITY, f64::min)
+                                    + 2.0 * ever.iter().copied().fold(0.0_f64, f64::max)),
+                        } * chained / taken, resolved: width <= request.width, width, amplitude,
                         steps: whole_steps,
                     });
                 }
@@ -3303,6 +3418,87 @@ mod tests {
     /// mean duration, 2 s, and V₀(t) = 2 h₀ + ½·10 (t − d₁) + ½·30 (t − d₂)
     /// differs by 20. Started at a settlement (no authorization end inside
     /// a cycle), each successor is read by its own first moment: exactly.
+
+    /// The extremal principle for a unit response only (`BandKind`): a
+    /// quote at one lot ends after 1 s, half unfilled back at itself, half
+    /// with its lot filled at two lots, where the state waits for ever.
+    /// The response to a cash c per lot at 10 s left is Φ = (c, 2c) there;
+    /// past its band's time the true Φ (the recursion without a band, on
+    /// the same inputs) stays inside the band, with no tail (no mass past
+    /// the read window). A value with its line whose cycle pays 1 a second
+    /// back at itself under a line of gain 0 (R[L] = 1 per cycle) leaves
+    /// its band by about that per second: what the band of a value with its
+    /// line keeps per second and a unit response does not.
+    #[test]
+    fn a_unit_response_stays_in_its_band_and_a_line_does_not() {
+        let c = 0.5;
+        let mut quiet = cycle();
+        quiet.rows[0].profit = 0.0;
+        let allocation = accepted();
+        let groups = [None, None];
+        let window = CycleWindow { seconds: 2.0, mass: 0.0, beyond_seconds: 0.0, unresolved: 0.0, beyond_last: Some(0.0), tails: Vec::new() };
+        let zeros = [0.0, 0.0];
+        let start = |values: Vec<f64>| Some(CalendarStart {
+            time: 10.0, values, errors: vec![0.0; 2], line: vec![0.0; 2], below: vec![(-30.0, 0.0)], exact: vec![true; 2],
+            lacking: vec![false; 2], hull: 0.0,
+        });
+        let unit = |band: Option<BandRequest<'_>>| -> CalendarOutput {
+            let inputs = CalendarInputs {
+                lots: vec![1, 2], actions: vec![CalendarAction::Quote(&quiet, &allocation), CalendarAction::Wait],
+                holding: &zeros, terminal: &zeros, funding: vec![(10.0, FundingCash::Linear(c))], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+                gain: &zeros, bias: &zeros, step_seconds: 1.0, window: window.clone(), resolution: 1e-4,
+                start: start(vec![c, 2.0 * c]), band,
+            };
+            // A count of work units, not a clock: the same on any machine.
+            let budget: usize = 1 << 30;
+            let mut work = budget;
+            let banded = inputs.band.is_some();
+            let output = calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work)
+                .unwrap_or_else(|reason| panic!("unit response (band {banded}): {reason} after {} work units", budget - work));
+            eprintln!("unit response (band {banded}): {} times, {} work units", output.times, budget - work);
+            output
+        };
+        let band = unit(Some(BandRequest { groups: &groups, width: 1e-12, kind: BandKind::UnitResponse })).band.unwrap();
+        assert_eq!(band.tail, 0.0);
+        let later = unit(None);
+        for at in 0..2 {
+            assert!((later.at_now[at] - band.middle[at]).abs() <= band.half[at] + 1e-12,
+                "Φ {} against {} ± {}", later.at_now[at], band.middle[at], band.half[at]);
+        }
+        // A unit response with anything but its cash in it is refused.
+        let inputs = CalendarInputs {
+            lots: vec![1, 2], actions: vec![CalendarAction::Quote(&quiet, &allocation), CalendarAction::Wait],
+            holding: &[1.0, 0.0], terminal: &zeros, funding: vec![(10.0, FundingCash::Linear(c))], funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+            gain: &zeros, bias: &zeros, step_seconds: 1.0, window: window.clone(), resolution: 1e-4,
+            start: start(vec![c, 2.0 * c]), band: Some(BandRequest { groups: &groups, width: 1e-12, kind: BandKind::UnitResponse }),
+        };
+        let mut work: usize = 1 << 26;
+        assert!(calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work).is_err());
+        // A value with its line: a cycle that pays 1 and ends back at
+        // itself after 1 s, under the line of gain 0.
+        let mut paying = cycle_of(&[(1.0, 1.0), (0.0, 0.0)], &[1.0, 0.0], Vec::new());
+        paying.rows[0].profit = 1.0;
+        let line = |band: Option<BandRequest<'_>>| -> CalendarOutput {
+            let inputs = CalendarInputs {
+                lots: vec![1, 2], actions: vec![CalendarAction::Quote(&paying, &allocation), CalendarAction::Wait],
+                holding: &zeros, terminal: &zeros, funding: Vec::new(), funding_window: 0.0, request_weight: 0.0, capital_weight: 0.0,
+                gain: &zeros, bias: &zeros, step_seconds: 1.0, window: window.clone(), resolution: 1e-4,
+                start: start(vec![0.0, 0.0]), band,
+            };
+            let budget: usize = 1 << 30;
+            let mut work = budget;
+            let banded = inputs.band.is_some();
+            let output = calendar_values(&inputs, 40.0, 40.0, 40.0, None, &mut work)
+                .unwrap_or_else(|reason| panic!("line (band {banded}): {reason} after {} work units", budget - work));
+            eprintln!("line (band {banded}): {} times, {} work units", output.times, budget - work);
+            output
+        };
+        let drifting = line(Some(BandRequest { groups: &groups, width: 1e-12, kind: BandKind::Transient })).band.unwrap();
+        let later = line(None);
+        let elapsed = 40.0 - drifting.time;
+        assert!(later.at_now[0] > drifting.middle[0] + drifting.half[0] + drifting.tail * elapsed + 0.5 * elapsed,
+            "d {} against {} ± {} + {} per second", later.at_now[0], drifting.middle[0], drifting.half[0], drifting.tail);
+    }
 
     /// #691 review B1: the kernel publishes E[s_P; accepted] only, whatever
     /// its dependence on the cycle's end and fills. Two successors, 0.9
