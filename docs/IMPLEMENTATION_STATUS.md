@@ -1,5 +1,15 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-04 #407 Live 联合动作与局部证书审计（基线 10c54d8a，NotVerified）
+
+本轮只做源码与调用链核验，没有移除任何 `Unknown`。`select.rs::LiveScan::value_action` 在遇到命令代际时退出；后续 `branch` 只覆盖静止订单、单侧且当前首达行能证明全成交的分支。`LivePointRow` 发布首事件点概率和边际命令节点，双侧 `couplings` 只界定同一行的未知状态耦合，不发布事件后的联合状态转移。部分成交、双侧订单、命令生效/回执后的后继，以及授权截止时含余责的终端规律没有 Live 生产发布者。
+
+`kernel/joint_fill.rs::economic_review_from` 与 `TerminalLaw::economic_value` 仍没有生产调用者。前者要求真实联合初始状态和每个状态的条件 `Event`，经济评分还要求 Official Mark、未生效命令的增量资本及终端处置回调；当前 Live 发布资料未提供这组输入。因此没有把首事件边际拼成递推，也没有把点值或独立侧律当作联合规律。
+
+局部库存差路径已按实际签名库存读取使用 `PointValueStrip::signed_error`，但生产 `InventoryValues::strict_step_errors` 仍为空，快照反序列化也会丢弃该表。`point_strip` 缺严格项时消费的是经验 `InventoryReads::step_error`。全时间段队列残差、严格求积/输入/舍入界、周期传播、有限期价值误差和动作差带符号界仍未闭合，所以本轮不能给生产动作签发正负严格证书。
+
+下一步需要 K2/K3 的真实生产者发布双侧/部分成交/命令效果与回执的条件后继、截止余责，以及严格数值路径向实际签名动作差的完整误差传播；取得这些输入后再接 Live 唯一选择器。依据 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md) §6–7、§10–11、§17，本状态保持 NotVerified。`cargo check --workspace --all-features --locked --offline --message-format short` 和 `git diff --check` 为本轮核验命令，未新增或运行测试。GitHub Issue #407 的 API 读取返回 404，`git ls-remote origin refs/heads/main` 因主机名解析失败，Issue 评论与远端当前头本轮无法核验。
+
 ## 2026-12-04 #407 数值路径质量舍入（基线 9dae7baa，局部改进）
 
 `joint_fill::economic_review_from` 路径现在对初始及每个后继事件的二进制浮点质量做精确 dyadic 求和检查；只有精确和为 1 才允许作为经济界限输入。路径质量在乘法和相同状态合并时以向外区间传播，期间 `ValueVector` 奖励和截止/无单续值均读取该区间质量。经济模式下拒绝使用仍以点质量计分的旧 `stopped_value`。非经济诊断路径保持既有输入兼容行为。
