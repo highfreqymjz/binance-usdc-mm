@@ -349,9 +349,25 @@ impl<'a> CommandClock<'a> {
         let i = match op { CommandOperation::Post => 0, CommandOperation::Amend => 2, _ => return 0.0 };
         if !law.basis[i].outcome_share_known { return 0.0; }
         let Some(atom) = law.operations[i].first().filter(|p| p.seconds == 0.0) else { return 0.0 };
-        let accepted = if i == 0 { 1.0 - self.rejection.share.lower } else { 1.0 };
-        if accepted <= 0.0 { return 0.0; }
-        ((atom.point - law.discretization()[i]).max(0.0) / accepted).min(1.0)
+        let bound = || -> Result<f64> {
+            let one = Interval::point(1.0);
+            let accepted = if i == 0 {
+                one.sub(Interval::point(self.rejection.share.lower))?.upper.min(1.0)
+            } else {
+                1.0
+            };
+            if accepted <= 0.0 {
+                return Ok(0.0);
+            }
+            let error = Interval::point(law.thinning[i])
+                .add(Interval::point(law.resolution[i]))?.upper.min(1.0);
+            let applied = Interval::point(atom.point)
+                .sub(Interval::point(error))?.lower.max(0.0);
+            let lower = Interval::point(applied)
+                .div_positive(Interval::point(accepted))?.lower;
+            Ok(lower.clamp(0.0, 1.0))
+        };
+        bound().unwrap_or(0.0)
     }
 
     /// The rejection receipts of a new Post, F_rej = ρ·R (#409 M4), with
