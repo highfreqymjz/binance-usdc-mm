@@ -5101,12 +5101,13 @@ impl Search<'_, '_> {
                     };
                     // Against the plan without the first command.
                     let (added, added_error) = embedded.unwrap_or((advantage, error));
-                    Ok((
-                        [advantage[0] - quota[1], advantage[1] - quota[0]],
-                        [added[0] - own_quota[1], added[1] - own_quota[0]],
-                        error,
-                        added_error,
-                    ))
+                    let subtract_quota = |value: [f64; 2], quota: [f64; 2]| -> Result<[f64; 2]> {
+                        let net = Interval::new(value[0], value[1])?
+                            .sub(Interval::new(quota[0], quota[1])?)?;
+                        Ok([net.lower, net.upper])
+                    };
+                    Ok((subtract_quota(advantage, quota)?, subtract_quota(added, own_quota)?,
+                        error, added_error))
                 };
                 let relaxed = valued.iter().map(|end| end.keep_width).fold(0.0, f64::max);
                 if relaxed > 0.0 {
@@ -5155,13 +5156,12 @@ impl Search<'_, '_> {
                         least = least.min(advantage[0]);
                         increment = increment.min(added[0]);
                         high = high.max(advantage[1]);
-                        let error_sum = error.iter().sum::<f64>();
+                        let error_sum = total_action_error(error);
                         if error_sum > budget || corner == 0 {
                             parts = error;
                         }
                         budget = budget.max(error_sum);
-                        increment_budget =
-                            increment_budget.max(added_error.iter().sum::<f64>());
+                        increment_budget = increment_budget.max(total_action_error(added_error));
                     }
                     peak = peak.max(least);
                     if certified && least.is_finite() && high.is_finite() && budget.is_finite() {
@@ -5175,7 +5175,7 @@ impl Search<'_, '_> {
                         .candidate_order
                         .checked_add(1)
                         .ok_or("live candidate ordinal overflow")?;
-                    Self::record_upper_bound(&mut self.upper_bounds, order, high + budget);
+                    Self::record_upper_bound(&mut self.upper_bounds, order, (high + budget).next_up());
                     if follower.is_none()
                         && matches!(command, RowCommand::Post { .. })
                         && single_post_legal.is_some_and(|legal| legal(quantity))
@@ -5260,7 +5260,7 @@ impl Search<'_, '_> {
                                 }
                             }
                         }
-                    } else if high + budget > 0.0 {
+                    } else if high > -budget {
                         // Within ε of a possible positive advantage, the
                         // greatest end included: its sign is not known.
                         self.unresolved += 1;
@@ -5359,7 +5359,23 @@ fn live_status(facts: &StatusFacts) -> LiveStatus {
 /// [value, command] of `Search::errors`: the reads of V the two plans do
 /// not share, and min(1, 2d) × the branch spread.
 fn action_error(value: f64, spread: f64, discretization: f64) -> [f64; 2] {
-    [value, (2.0 * discretization).min(1.0) * spread]
+    let mass = (2.0 * discretization).min(1.0);
+    let command = if mass == 0.0 || spread == 0.0 {
+        0.0
+    } else if mass == 1.0 {
+        spread
+    } else {
+        (mass * spread).next_up()
+    };
+    [value, command]
+}
+
+fn total_action_error([value, command]: [f64; 2]) -> f64 {
+    if value == 0.0 || command == 0.0 {
+        value + command
+    } else {
+        (value + command).next_up()
+    }
 }
 
 /// Â − ε_num > 0 (R3 §11): an advantage orders a command only beyond the
