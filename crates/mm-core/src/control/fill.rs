@@ -458,7 +458,17 @@ impl<'a> CommandClock<'a> {
         if !(age.is_finite() && age >= 0.0 && seconds.is_finite() && seconds >= 0.0) {
             return Err("command node time is not finite".into());
         }
-        let at = age + seconds;
+        let larger = age.max(seconds);
+        let smaller = age.min(seconds);
+        let mut at = larger + smaller;
+        if at.is_finite() {
+            // FastTwoSum gives the exact rounding residual. An upward
+            // round can cross a CDF knot; an exact tie includes the atom.
+            let residual = smaller - (at - larger);
+            if residual < 0.0 {
+                at = at.next_down();
+            }
+        }
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         self.node(
             life, age,
