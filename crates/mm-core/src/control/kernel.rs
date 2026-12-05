@@ -714,6 +714,75 @@ impl InventoryReview {
         self.normalize_live_arrivals(rows, seconds)
     }
 
+    /// Public first arrivals on a partition ending at the next actual
+    /// boundary, including its survival atom. The intensity coefficients
+    /// are shared across panels and depend only on the public input support.
+    /// Private clocks and public marks are outside this measure.
+    pub(super) fn conditional_public_panels(
+        &self,
+        hawkes: &PublicHawkesState<'_>,
+        features: &[Interval],
+        incoming_ns: [u64; 2],
+        boundaries_ns: &[u64],
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<PublicArrivalCell>> {
+        let [first, last] = incoming_ns;
+        if hawkes.law.parameters_sha256 != self.market_parameters_sha256
+            || first > last
+            || boundaries_ns.len() < 2
+            || boundaries_ns[0] != first
+            || boundaries_ns[1] < last
+            || boundaries_ns.windows(2).any(|ends| ends[0] >= ends[1])
+        {
+            return Err("invalid public successor partition".into());
+        }
+        let hazards = self.kernel.point.as_ref()
+            .ok_or("Unknown: public successor has no touch-shift law")?;
+        let (baseline, coefficients) = hawkes.rates(features, work)?;
+        let rates = (&baseline[..], &coefficients[..]);
+        let panels = boundaries_ns.len() - 1;
+        let sources = baseline.len().saturating_add(hazards.shift.len());
+        let capacity = panels.saturating_mul(sources).saturating_add(1);
+        reserve_solver_items::<PublicArrivalCell>(work, capacity)?;
+        work.charge(capacity)?;
+        let mut cells = Vec::with_capacity(capacity);
+        for (index, ends) in boundaries_ns.windows(2).enumerate() {
+            let [from_ns, to_ns] = [ends[0], ends[1]];
+            let from = public_elapsed_ns(incoming_ns, [from_ns; 2])?;
+            let to = public_elapsed_ns(incoming_ns, [to_ns; 2])?;
+            // Both endpoints depend on the same incoming time. Keep the
+            // exact width when the whole panel follows the incoming cell.
+            let span = public_elapsed_ns(
+                [from_ns, from_ns.max(last)],
+                [to_ns; 2],
+            )?;
+            let panel = hazards.arrival_panel(from, to, span, Some(rates), None, work)?;
+            for (source, (mass, first_moment, _)) in panel.sources.into_iter().enumerate() {
+                if mass.upper == 0.0 {
+                    continue;
+                }
+                let source = if source < baseline.len() {
+                    RowSource::Channel(source)
+                } else {
+                    RowSource::Shift(source - baseline.len())
+                };
+                cells.push(PublicArrivalCell { source, time_support_ns: [from_ns, to_ns], mass, first_moment });
+            }
+            if index + 1 == panels && panel.survival_at_end.upper > 0.0 {
+                cells.push(PublicArrivalCell {
+                    source: RowSource::Deadline,
+                    time_support_ns: [to_ns; 2],
+                    mass: panel.survival_at_end,
+                    first_moment: panel.survival_at_end.mul(to)?.max(Interval::point(0.0)),
+                });
+            }
+        }
+        if !Interval::sum(cells.iter().map(|cell| cell.mass))?.contains(1.0) {
+            return Err("public first-arrival cells do not enclose unit mass".into());
+        }
+        Ok(cells)
+    }
+
     /// Row `index` with its event in [a, b) ⊂ its bucket: the point
     /// first-arrival mass of its own hazard there (with the row's published
     /// touch-outcome share of a trade, or up share of a shift) and the
@@ -9082,6 +9151,12 @@ pub(crate) struct ReferenceCycle {
     /// accepted.
     pub rows: Vec<CycleRow>,
     pub rejection: RejectionLaw,
+    /// Continuous density envelope for the accepted branch's underlying
+    /// first review. Present when any atom is at `review_seconds`.
+    /// Completion of an accepted cycle requires a review event.
+    pub first_review_density: Option<f64>,
+    pub receipt_thinning: f64,
+    pub receipt_resolution: f64,
     /// The longest supported event time of this quote's review, in seconds.
     pub review_seconds: f64,
     /// The Post's own answer delay (`PostDelay`): the cycle of `rows`
@@ -9399,7 +9474,118 @@ fn lexicographic_negative((gain, score): (f64, f64), tolerance: f64) -> bool {
     gain < -tolerance || (gain.abs() <= tolerance && score < 0.0)
 }
 
+/// The ramp reads a linear endpoint. The inside mass reads an error
+/// bound over the entire step and can be larger than the ramp.
+#[derive(Clone, Copy)]
+pub(crate) struct CycleStepWeights {
+    pub accepted_ramp: f64,
+    pub rejected_ramp: Interval,
+    pub widened_rejected_ramp: Interval,
+    pub accepted_inside: f64,
+    pub rejected_inside: f64,
+}
+
 impl ReferenceCycle {
+    /// Weights on the new endpoint of a linear Volterra step. For an
+    /// end at age s this weight is (1 - s / step)^+. The accepted branch
+    /// has only an upper bound. The rejection returns to the same state
+    /// and reads the receipt clock, which may select any submeasure of
+    /// the all-outcome clock with the allocation's rejected mass.
+    pub(crate) fn current_step_weights(
+        &self, rejected: f64, step: f64, work: &mut dyn SolverWork,
+    ) -> Result<Option<CycleStepWeights>> {
+        let Some(density) = self.first_review_density else { return Ok(None) };
+        if !(step.is_finite() && step > 0.0 && (0.0..=1.0).contains(&rejected)) {
+            return Err("invalid cycle step or rejection allocation".into());
+        }
+        let zero = Interval::point(0.0);
+        let duration = Interval::point(step);
+        let rejected_mass = Interval::point(rejected);
+        let accepted_mass = Interval::point(1.0).sub(rejected_mass)?.upper;
+        let accepted_ramp = if step <= self.review_seconds {
+            // The review atom has zero ramp weight at the left endpoint.
+            duration.scale(0.5)?.scale(density)?.upper.min(accepted_mass)
+        } else {
+            accepted_mass
+        };
+        let accepted_inside = if step < self.review_seconds {
+            duration.scale(density)?.upper.min(accepted_mass)
+        } else {
+            // Include the atom when the step ends exactly on its age.
+            accepted_mass
+        };
+        let mut weights = CycleStepWeights {
+            accepted_ramp,
+            accepted_inside,
+            rejected_ramp: zero,
+            widened_rejected_ramp: zero,
+            rejected_inside: 0.0,
+        };
+        if rejected == 0.0 {
+            return Ok(Some(weights));
+        }
+        let widening = |gap: Interval| -> Result<Interval> {
+            if self.rejection.fixed { gap.mul(rejected_mass) } else { Ok(gap) }
+        };
+        let thinner = Interval::point(self.receipt_thinning);
+        let wider = thinner.add(Interval::point(self.receipt_resolution))?;
+        let gaps = [widening(thinner)?, widening(wider)?];
+        let mut integral = [zero; 2];
+        let mut previous = zero;
+        let mut cdf_upper = zero;
+        let mut from = 0.0;
+        let mut add = |left: f64, right: f64, lower: Interval, upper: Interval| -> Result<()> {
+            let right = right.min(step);
+            if left >= right {
+                return Ok(());
+            }
+            let fraction = Interval::point(right).sub(Interval::point(left))?
+                .div_positive(duration)?;
+            for (bound, gap) in integral.iter_mut().zip(gaps) {
+                let mut low = lower.sub(gap)?.lower;
+                if !self.rejection.fixed {
+                    low = Interval::point(low).add(rejected_mass)?
+                        .sub(Interval::point(1.0))?.lower;
+                }
+                let high = upper.add(gap)?.upper;
+                let incidence = Interval::new(low.clamp(0.0, rejected), high.clamp(0.0, rejected))?;
+                *bound = bound.add(fraction.mul(incidence)?)?;
+            }
+            Ok(())
+        };
+        for &(bottom, top, mass) in &self.rejection.clock {
+            work.charge(1)?;
+            // A zero-width bucket at zero enters every positive age.
+            // Each stored mass is the rounded difference of two CDF points.
+            let bucket = Interval::new(mass.next_down().max(0.0), mass.next_up())?;
+            let cumulative = previous.add(bucket)?;
+            if bottom < step || top == step {
+                cdf_upper = cumulative;
+            }
+            add(from, bottom, previous, previous)?;
+            add(bottom, top, previous, cumulative)?;
+            previous = cumulative;
+            from = top;
+            if from >= step {
+                break;
+            }
+        }
+        let tail_from = self.rejection.tail.1.max(from);
+        let clock_mass = if self.rejection.fixed { rejected_mass } else { Interval::point(1.0) };
+        add(from, tail_from, previous, previous)?;
+        add(tail_from, step, previous, clock_mass)?;
+        for bound in &mut integral {
+            *bound = Interval::new(bound.lower.clamp(0.0, rejected), bound.upper.clamp(0.0, rejected))?;
+        }
+        weights.rejected_ramp = integral[0];
+        weights.widened_rejected_ramp = integral[1];
+        if step > tail_from {
+            cdf_upper = clock_mass;
+        }
+        weights.rejected_inside = cdf_upper.add(gaps[0])?.upper.clamp(0.0, rejected);
+        Ok(Some(weights))
+    }
+
     /// The cycle under `allocation`.
     pub(crate) fn law(&self, allocation: &CycleAllocation) -> Result<CycleLaw> {
         if allocation.accepted.len() != self.rows.len() {
@@ -9618,6 +9804,113 @@ impl ReferenceCycle {
             *mass = mass.max(0.0);
         }
         Ok(allocation)
+    }
+}
+
+/// End-time distribution of the nominal truncated cycle produced below.
+/// The per-successor placement error is the table-read component; the
+/// remaining truncation, allocation and empirical errors travel with
+/// `CycleTruncation`. This is not the law of an arbitrary CycleAllocation.
+pub(crate) struct CycleTimeLaw {
+    pub width: usize,
+    // Cumulative mass, projected first moment, and table-read placement error.
+    cumulative: Vec<(f64, f64, f64)>,
+    running_upper: Vec<f64>,
+    // Sum over successors of the absolute first-moment projection at each
+    // node. A cell's projection can move by the sum of its endpoint shifts.
+    moment_placement: Vec<f64>,
+}
+
+impl CycleTimeLaw {
+    pub(crate) fn cell(&self, h: usize, k: usize) -> (f64, f64) {
+        let (mass, moment, _) = self.cumulative[h * self.width + k];
+        let (before, earlier, _) = h.checked_sub(1)
+            .map_or((0.0, 0.0, 0.0), |prior| self.cumulative[prior * self.width + k]);
+        (mass - before, moment - earlier)
+    }
+
+    pub(crate) fn running_upper(&self, h: usize) -> f64 {
+        self.running_upper[h]
+    }
+
+    pub(crate) fn mass_error(&self, h: usize, k: usize) -> f64 {
+        self.cumulative[h * self.width + k].2
+    }
+
+    pub(crate) fn moment_placement(&self, h: usize) -> f64 {
+        self.moment_placement[h]
+    }
+}
+
+impl ReferenceCycle {
+    /// Publish the time coordinates of the actual truncated cycle. Make
+    /// tiny reversals of cumulative reads explicit in the placement error
+    /// so subtraction produces a nonnegative measure in each cell.
+    pub(crate) fn truncated_time_law(
+        &self,
+        nodes: &[f64],
+        work: &mut dyn SolverWork,
+    ) -> Result<CycleTimeLaw> {
+        let width = self.truncated.first().map_or(0, |cut| cut.ended.len());
+        if width == 0 || nodes.len() != self.truncated.len() {
+            return Err("truncated cycle lacks successor time cells".into());
+        }
+        let count = nodes.len().saturating_mul(width);
+        reserve_solver_items::<(f64, f64, f64)>(work, count)?;
+        reserve_solver_items::<f64>(work, nodes.len().saturating_mul(2))?;
+        work.charge(count.saturating_add(nodes.len()))?;
+        let mut law = CycleTimeLaw {
+            width,
+            cumulative: Vec::with_capacity(count),
+            running_upper: Vec::with_capacity(nodes.len()),
+            moment_placement: Vec::with_capacity(nodes.len()),
+        };
+        let mut from = 0.0;
+        for (h, (&to, cut)) in nodes.iter().zip(&self.truncated).enumerate() {
+            if !to.is_finite() || to <= from || to != cut.seconds
+                || [cut.ended.len(), cut.ended_seconds.len(), cut.ended_error.len(), cut.running.len()]
+                    .into_iter().any(|size| size != width)
+            {
+                return Err("invalid truncated cycle time support".into());
+            }
+            let mut moment_placement = Interval::point(0.0);
+            for k in 0..width {
+                let (before, earlier, _) = h.checked_sub(1)
+                    .map_or((0.0, 0.0, 0.0), |prior| law.cumulative[prior * width + k]);
+                let mass = cut.ended[k];
+                let moment = cut.ended_seconds[k];
+                let error = cut.ended_error[k];
+                if !mass.is_finite() || !moment.is_finite() || !error.is_finite() || error < 0.0 {
+                    return Err("invalid truncated cycle time measure".into());
+                }
+                let monotone = mass.clamp(before, 1.0);
+                let delta = monotone - before;
+                let adjusted_moment = earlier + (moment - earlier).clamp(from * delta, to * delta);
+                let placement = Interval::point(monotone).sub(Interval::point(mass))?;
+                let displacement = placement.lower.abs().max(placement.upper.abs());
+                if !adjusted_moment.is_finite() {
+                    return Err("invalid truncated cycle first-moment projection".into());
+                }
+                let moment_displacement = Interval::point(adjusted_moment)
+                    .sub(Interval::point(moment))?;
+                moment_placement = moment_placement.add(Interval::new(
+                    0.0,
+                    moment_displacement.lower.abs().max(moment_displacement.upper.abs()),
+                )?)?;
+                let error = Interval::point(error).add(Interval::point(displacement))?.upper;
+                law.cumulative.push((monotone, adjusted_moment, error));
+            }
+            law.moment_placement.push(moment_placement.upper);
+            // Running is an independent read of the actual cycle tail.
+            // As with the table errors, its uncertainty can contain an
+            // empirical component and must not be promoted to a proof.
+            let tail = Interval::sum(cut.running.iter().copied().map(Interval::point))?;
+            let error = Interval::point(cut.running_error)
+                .add(Interval::point(cut.error.mass_without_reads))?;
+            law.running_upper.push(tail.add(error)?.upper.clamp(0.0, 1.0));
+            from = to;
+        }
+        Ok(law)
     }
 }
 
@@ -10293,8 +10586,28 @@ impl InventoryReview {
             last: post_last,
             never,
         };
+        let time_law = &law.time;
+        work.charge(time_law.rows.len().saturating_add(1)
+            .saturating_mul(time_law.decays.len().saturating_add(1)))?;
+        let least_hazard = Interval::sum(std::iter::once(Interval::point(time_law.rate))
+            .chain(time_law.excitation.iter().map(|coefficient| Interval::point(coefficient.min(0.0)))))?;
+        let first_review_density = if least_hazard.lower >= 0.0
+            && time_law.rows.iter().zip(&law.events).all(|(row, event)| {
+                row.atom == 0.0 || event.support_upper_seconds == time_law.horizon
+            })
+        {
+            let density = Interval::sum(time_law.rows.iter().filter(|row| row.atom == 0.0)
+                .flat_map(|row| std::iter::once(Interval::point(row.baseline))
+                    .chain(row.coefficients.iter().map(|coefficient| Interval::point(coefficient.max(0.0))))))?;
+            Some(density.div_positive(Interval::point(time_law.normalization))?.upper)
+        } else {
+            None
+        };
         let mut cycle = ReferenceCycle {
             side,
+            first_review_density,
+            receipt_thinning: clock.thinning()?[0],
+            receipt_resolution: clock.resolution()?[0],
             rows,
             post,
             split_fee_width: fees.width(),
@@ -12703,6 +13016,403 @@ struct PointHazards {
     up_fraction: [f64; 2],
 }
 
+/// An unmarked cell of a frozen public first-arrival measure. Its raw
+/// moment is in seconds from the conditioning state.
+pub(super) struct PublicArrivalCell {
+    pub source: RowSource,
+    pub time_support_ns: [u64; 2],
+    pub mass: Interval,
+    pub first_moment: Interval,
+}
+
+/// Safe duration support by subtraction of two absolute time cells.
+fn public_elapsed_ns([before_first, before_last]: [u64; 2], [after_first, after_last]: [u64; 2]) -> Result<Interval> {
+    let least = Interval::from_integer(i128::from(after_first.saturating_sub(before_last)));
+    let most = Interval::from_integer(i128::from(after_last.saturating_sub(before_first)));
+    least.hull(most).div_positive(Interval::point(1e9))
+        .map(|span| span.max(Interval::point(0.0)))
+}
+
+impl PublicArrivalCell {
+    /// Visit a complete partition of the public trade cell. The installed
+    /// quantity bins and geometric tail supply the mass. Split out exact
+    /// sizes with same-event BBO observations and keep every intervening
+    /// range and the open tail on the same Hawkes basis.
+    pub(super) fn trade_successors<'a>(
+        &self,
+        hawkes: &PublicHawkesState<'a>,
+        incoming_ns: [u64; 2],
+        bbo_ticks: [i64; 2],
+        response: Option<&crate::joint::response::PriceResponse>,
+        work: &mut dyn SolverWork,
+        mut visit: impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport) -> Result<()>,
+    ) -> Result<()> {
+        let RowSource::Channel(channel) = self.source else {
+            return Err("total-quantity cell requires an aggregate trade channel".into());
+        };
+        let channel_law = hawkes.law.parameters.channels.get(channel)
+            .ok_or("unknown public quantity channel")?;
+        let resting_side = match channel_law.kind {
+            crate::joint::hawkes::EventKind::ConsumeBid => 0,
+            crate::joint::hawkes::EventKind::ConsumeAsk => 1,
+            _ => return Err("aggregate trade source has no resting side".into()),
+        };
+        let response = response.filter(|response| {
+            response.market_parameters_sha256 == hawkes.law.parameters_sha256
+        });
+        let classes = response.and_then(|model| model.joint_classes.get(channel));
+        let mark_count = classes.into_iter().flatten()
+            .map(|class| class.aligned_marks.len()).fold(0usize, usize::saturating_add);
+        work.charge(mark_count.saturating_mul(mark_count.max(1).ilog2() as usize + 1))?;
+        reserve_solver_items::<i64>(work, mark_count)?;
+        let mut exact: Vec<i64> = classes.into_iter().flatten()
+            .flat_map(|class| &class.aligned_marks)
+            .filter(|(mark, _)| mark.event_offset_ms == Some(0))
+            .map(|(mark, _)| mark.total_lots)
+            .collect();
+        exact.sort_unstable();
+        exact.dedup();
+        let marks = &channel_law.marks;
+        work.charge(marks.bins.len().saturating_add(1))?;
+        let normalizer = Interval::sum(marks.bins.iter().map(|bin| Interval::point(bin.probability))
+            .chain(std::iter::once(Interval::point(marks.tail_probability))))?;
+        let elapsed = public_elapsed_ns(incoming_ns, self.time_support_ns)?;
+        let mut total = Interval::point(0.0);
+        let mut split = |initial: i64, ceiling: Option<i64>, weight: f64, work: &mut dyn SolverWork| -> Result<()> {
+            if weight == 0.0 {
+                return Ok(());
+            }
+            let weight = Interval::point(weight).div_positive(normalizer)?.probability()?;
+            let start = exact.partition_point(|&size| size < initial);
+            let mut lower = Some(initial);
+            let mut emit = |lower, upper, work: &mut dyn SolverWork| -> Result<()> {
+                work.charge(1)?;
+                let fraction = match ceiling {
+                    Some(ceiling) => {
+                        let upper = upper.ok_or("finite Hawkes quantity bin has an open split")?;
+                        let count = |lo, hi| Interval::from_integer(i128::from(hi) - i128::from(lo) + 1);
+                        count(lower, upper).div_positive(count(initial, ceiling))?.probability()?
+                    }
+                    None => PublicHawkesState::geometric_quantity_fraction(
+                        marks.tail_success, lower - initial, upper.map(|hi| hi - lower + 1), work,
+                    )?,
+                };
+                let share = weight.mul(fraction)?.probability()?;
+                total = total.add(share)?;
+                self.trade_quantity_successors(
+                    hawkes, elapsed, resting_side, (lower, upper), channel, share, bbo_ticks, response, work, &mut visit,
+                )
+            };
+            for &size in exact[start..].iter().take_while(|&&size| ceiling.is_none_or(|hi| size <= hi)) {
+                let from = lower.ok_or("Hawkes quantity split follows the integer limit")?;
+                if from < size {
+                    emit(from, Some(size - 1), work)?;
+                }
+                // The open geometric suffix must also cover values above
+                // the integer-representable retained marks.
+                if size == i64::MAX && ceiling.is_none() {
+                    lower = Some(size);
+                    break;
+                }
+                emit(size, Some(size), work)?;
+                lower = size.checked_add(1);
+            }
+            if let Some(lower) = lower.filter(|&lo| ceiling.is_none_or(|hi| lo <= hi)) {
+                emit(lower, ceiling, work)?;
+            }
+            Ok(())
+        };
+        for bin in &marks.bins {
+            split(bin.lower, Some(bin.upper), bin.probability, work)?;
+        }
+        split(marks.tail_start, None, marks.tail_probability, work)?;
+        if !total.contains(1.0) {
+            return Err("Hawkes quantity successors do not enclose unit conditional mass".into());
+        }
+        Ok(())
+    }
+
+    /// Interpret one part of the quantity partition. Aligned public
+    /// observations identify neither own fills nor Official Mark changes.
+    #[allow(clippy::too_many_arguments)]
+    fn trade_quantity_successors<'a>(
+        &self,
+        hawkes: &PublicHawkesState<'a>,
+        elapsed: Interval,
+        resting_side: usize,
+        quantity: (i64, Option<i64>),
+        channel: usize,
+        share: Interval,
+        bbo_ticks: [i64; 2],
+        response: Option<&crate::joint::response::PriceResponse>,
+        work: &mut dyn SolverWork,
+        visit: &mut impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport) -> Result<()>,
+    ) -> Result<()> {
+        let (lower, upper) = quantity;
+        let mass = self.mass.mul(share)?.probability()?;
+        if mass.upper == 0.0 {
+            return Ok(());
+        }
+        let next = hawkes.after_event(elapsed, Some((channel, lower, upper)), work)?;
+        let moment = self.first_moment.mul(share)?.max(Interval::point(0.0));
+        let mut partition = Interval::point(0.0);
+        let mut emit = |fraction: Interval, evidence| -> Result<()> {
+            partition = partition.add(fraction)?;
+            let part = mass.mul(fraction)?.probability()?;
+            if part.upper == 0.0 {
+                return Ok(());
+            }
+            // The aligned fraction does not identify which times within
+            // the cell carry the mark. Intersect its direct support with
+            // the parent's moment minus the complement's moment support.
+            let remaining = mass.sub(part)?.probability()?;
+            let by_support = part.mul(elapsed)?.max(Interval::point(0.0));
+            let from_parent = moment.sub(remaining.mul(elapsed)?)?;
+            let first_moment = by_support.clamp(from_parent.lower, from_parent.upper)?;
+            visit(&next, Self {
+                source: self.source,
+                time_support_ns: self.time_support_ns,
+                mass: part,
+                first_moment,
+            }, PublicTradeSupport { resting_side, quantity, aligned: evidence })
+        };
+        let one = Interval::point(1.0);
+        let Some(response) = response.filter(|_| upper == Some(lower)) else {
+            return emit(one, None);
+        };
+
+        let project = |mark| PublicTradeEvidence::project(mark, bbo_ticks, resting_side);
+        let aligned = response.aligned_trade_shares(
+            channel, lower, |mark| project(*mark).is_some(), work,
+        )?;
+        for (mark, fraction) in aligned.marks {
+            let evidence = project(mark).ok_or("invalid projected public mark")?;
+            emit(fraction, Some(evidence))?;
+        }
+        emit(aligned.unresolved, None)?;
+        if !partition.contains(1.0) {
+            return Err("aligned trade marks do not enclose unit conditional mass".into());
+        }
+        Ok(())
+    }
+}
+
+/// One public print cell shared by both FIFO states. An open upper
+/// endpoint keeps the Hawkes tail even when a working order's service
+/// has already saturated. The rest of the placement law must condition
+/// on this same cell, including when there is no aligned quote.
+pub(super) struct PublicTradeSupport {
+    pub resting_side: usize,
+    pub quantity: (i64, Option<i64>),
+    pub aligned: Option<PublicTradeEvidence>,
+}
+
+impl PublicTradeSupport {
+    /// Bound the lots the print can serve at one observed working order.
+    /// The print is at one price and consumes one passive side. It cannot
+    /// serve both FIFO states or identify removals from other causes.
+    pub(super) fn service_upper_lots(&self, side: usize, order: joint_fill::Order) -> u64 {
+        if side != self.resting_side
+            || self.aligned.as_ref().is_some_and(|mark| mark.print_ticks != order.price_ticks)
+        {
+            return 0;
+        }
+        let cap = order.ahead.saturating_add(order.remaining);
+        let total = self.quantity.1.map_or(cap, |lots| u64::try_from(lots).unwrap_or(cap));
+        self.aligned.as_ref().map_or(cap, |mark| mark.same_price_service_upper_lots)
+            .min(total).min(cap)
+    }
+}
+
+/// Retained public trade/BBO observation at this cut, in venue units.
+pub(super) struct PublicTradeEvidence {
+    pub print_ticks: i64,
+    pub bbo_ticks: [i64; 2],
+    pub touch_quantities: Option<crate::joint::response::TouchQuantities>,
+    /// Same-price ordinary service has this upper bound, including when
+    /// ordinary quantity is unclassified. It may be zero at any own order.
+    pub same_price_service_upper_lots: u64,
+}
+
+impl PublicTradeEvidence {
+    fn project(
+        mark: crate::joint::response::AlignedTradeMark,
+        [bid, ask]: [i64; 2],
+        resting_side: usize,
+    ) -> Option<Self> {
+        let bid_after = bid.checked_add(mark.bid_change_ticks)?;
+        let ask_after = ask.checked_add(mark.ask_change_ticks)?;
+        let print_ticks = [bid, ask][resting_side].checked_add(mark.price_offset_ticks)?;
+        if bid_after <= 0 || ask_after <= bid_after || print_ticks <= 0 {
+            return None;
+        }
+        let ordinary = u64::try_from(mark.ordinary_lots.unwrap_or(mark.total_lots)).ok()?;
+        Some(Self {
+            print_ticks,
+            bbo_ticks: [bid_after, ask_after],
+            touch_quantities: mark.touch_quantities,
+            same_price_service_upper_lots: ordinary,
+        })
+    }
+}
+
+/// Memory support on the installed market model's channel/decay basis.
+/// A successor can carry a total-quantity interval, including the open
+/// geometric tail, without using an average excitation or FIFO quantity.
+pub(super) struct PublicHawkesState<'a> {
+    law: &'a MarketLaw,
+    memory: Vec<Interval>,
+}
+
+impl<'a> PublicHawkesState<'a> {
+    pub(super) fn at_cut(input: &KernelInput<'a>, work: &mut dyn SolverWork) -> Result<Self> {
+        input.validate()?;
+        let p = &input.law.parameters;
+        for channel in &p.channels {
+            work.charge(channel.marks.bins.len().saturating_add(1))?;
+            validate_aggregate_quantity(&channel.marks)?;
+        }
+        let count = p.channels.len().saturating_mul(p.beta.len());
+        reserve_solver_items::<Interval>(work, count)?;
+        work.charge(count)?;
+        let memory = input.memory_h.iter().flatten().copied().map(Interval::point).collect();
+        Ok(Self { law: input.law, memory })
+    }
+
+    /// Apply h'_{jk}=h_{jk} exp(-β_k Δt) + 1{j=channel} β_k g(q).
+    /// An absent mark means no aggregate print at the successor time.
+    pub(super) fn after_event(
+        &self,
+        elapsed_seconds: Interval,
+        trade: Option<(usize, i64, Option<i64>)>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        elapsed_seconds.validate()?;
+        if elapsed_seconds.lower < 0.0 {
+            return Err("negative public successor duration".into());
+        }
+        let p = &self.law.parameters;
+        let kick = trade.map(|(channel, lower, upper)| -> Result<_> {
+            let scale = p.channels.get(channel).ok_or("unknown Hawkes mark channel")?.mark_scale;
+            if lower < 1 || upper.is_some_and(|upper| upper < lower) {
+                return Err("invalid Hawkes total-quantity support".into());
+            }
+            let gain = |lots: i64| -> Result<Interval> {
+                let quantity = Interval::from_integer(i128::from(lots));
+                let scale = Interval::point(scale);
+                let one = Interval::point(1.0);
+                // Divide by quantity before adding, so scale+quantity
+                // cannot overflow for a valid published mark scale.
+                one.div_positive(one.add(scale.div_positive(quantity)?)?)?.probability()
+            };
+            let least = gain(lower)?.lower;
+            let most = upper.map(gain).transpose()?.map_or(1.0, |bound| bound.upper);
+            Ok((channel, Interval::new(least, most)?))
+        }).transpose()?;
+
+        reserve_solver_items::<Interval>(work, self.memory.len().saturating_add(p.beta.len()))?;
+        work.charge(self.memory.len().saturating_add(p.beta.len()))?;
+        let decay = p.beta.iter().map(|&beta| {
+            PointHazards::decay_enclosure(elapsed_seconds.scale(beta)?.max(Interval::point(0.0)))
+        }).collect::<Result<Vec<_>>>()?;
+        let mut memory = Vec::with_capacity(self.memory.len());
+        for (channel, row) in self.memory.chunks_exact(p.beta.len()).enumerate() {
+            for (k, &stored) in row.iter().enumerate() {
+                let decayed = stored.mul(decay[k])?;
+                let next = match kick {
+                    Some((source, gain)) if source == channel => decayed.add(gain.scale(p.beta[k])?)?,
+                    _ => decayed,
+                };
+                memory.push(next.max(Interval::point(0.0)));
+            }
+        }
+        Ok(Self { law: self.law, memory })
+    }
+
+    /// Mass fraction of a finite run or the open suffix of geometric
+    /// quantities. Accumulate first successes directly so a rare finite
+    /// part survives even when the complementary survival rounds to one.
+    fn geometric_quantity_fraction(
+        success: f64, offset: i64, length: Option<i64>, work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        let zero = Interval::point(0.0);
+        let one = Interval::point(1.0);
+        let success = Interval::point(success);
+        let failure = one.sub(success)?.probability()?;
+        let outcomes = |mut steps: i64, work: &mut dyn SolverWork| -> Result<(Interval, Interval)> {
+            let (mut survives, mut ends) = (one, zero);
+            let (mut block_survives, mut block_ends) = (failure, success);
+            while steps != 0 {
+                work.charge(1)?;
+                if steps & 1 == 1 {
+                    ends = ends.add(survives.mul(block_ends)?)?.probability()?;
+                    survives = survives.mul(block_survives)?.probability()?;
+                }
+                steps >>= 1;
+                if steps != 0 {
+                    block_ends = block_ends.mul(one.add(block_survives)?)?.probability()?;
+                    block_survives = block_survives.square()?.probability()?;
+                }
+            }
+            let complement = one.sub(ends)?;
+            Ok((survives.clamp(complement.lower, complement.upper)?, ends))
+        };
+        let (reaching, _) = outcomes(offset, work)?;
+        let ending = match length {
+            Some(length) => outcomes(length, work)?.1,
+            None => one,
+        };
+        reaching.mul(ending)?.probability()
+    }
+
+    /// Enclose the same validated QR-Hawkes baseline and excitation tensor
+    /// used at the cut. Coefficients are stored by target and decay basis.
+    fn rates(&self, features: &[Interval], work: &mut dyn SolverWork) -> Result<(Vec<Interval>, Vec<Interval>)> {
+        let p = &self.law.parameters;
+        let basis = p.beta.len();
+        let channels = p.channels.len();
+        if features.len() != self.law.features.len()
+            || p.channels.iter().any(|channel| channel.weights.len() != features.len())
+        {
+            return Err("invalid public successor feature support".into());
+        }
+        let coefficients = channels.saturating_mul(basis);
+        reserve_solver_items::<Interval>(work, channels.saturating_add(coefficients))?;
+        work.charge(channels.saturating_mul(coefficients.saturating_add(features.len())))?;
+        let zero = Interval::point(0.0);
+        let one = Interval::point(1.0);
+        let sigmoid = |x: f64| -> Result<Interval> {
+            let e = Interval::point(-x.abs()).exp()?.probability()?;
+            let denominator = one.add(e)?;
+            let numerator = if x >= 0.0 { one } else { e };
+            numerator.div_positive(denominator)?.probability()
+        };
+        let mut baseline = Vec::with_capacity(channels);
+        for channel in &p.channels {
+            let predictor = features.iter().zip(&channel.weights)
+                .try_fold(zero, |sum, (&feature, &weight)| sum.add(feature.scale(weight)?))?;
+            let lo = sigmoid(predictor.lower)?;
+            let hi = sigmoid(predictor.upper)?;
+            baseline.push(Interval::new(lo.lower, hi.upper)?.scale(channel.cap)?.clamp(0.0, channel.cap)?);
+        }
+        let mut excitation = vec![zero; coefficients];
+        for (target, weights) in p.excitation.iter().enumerate() {
+            let row = &mut excitation[target * basis..][..basis];
+            for (source, weights) in weights.iter().enumerate() {
+                for (k, &weight) in weights.iter().enumerate() {
+                    row[k] = row[k].add(self.memory[source * basis + k].scale(weight)?)?.max(zero);
+                }
+            }
+        }
+        Ok((baseline, excitation))
+    }
+}
+
+struct ArrivalPanel {
+    sources: Vec<(Interval, Interval, Interval)>,
+    survival_at_end: Interval,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Compensated {
     high: f64,
@@ -13291,51 +14001,77 @@ impl PointHazards {
         if !(a.is_finite() && b.is_finite() && 0.0 <= a && a <= b) {
             return Err("invalid competing-hazard panel".into());
         }
-        let sources = self.baseline.len().saturating_add(self.shift.len());
-        work.charge(sources.saturating_mul(self.beta.len().saturating_add(1)))?;
-        reserve_solver_items::<(Interval, Interval, Interval)>(work, sources)?;
+        let a = Interval::point(a);
+        let b = Interval::point(b);
+        let span = b.sub(a)?.max(Interval::point(0.0));
+        Ok(self.arrival_panel(a, b, span, None, carry, work)?.sources)
+    }
+
+    fn arrival_panel(
+        &self,
+        a: Interval,
+        b: Interval,
+        span: Interval,
+        rates: Option<(&[Interval], &[Interval])>,
+        carry: Option<&[f64]>,
+        work: &mut dyn SolverWork,
+    ) -> Result<ArrivalPanel> {
         let zero = Interval::point(0.0);
-        if a == b {
-            return Ok(vec![(zero, zero, zero); sources]);
+        let channels = self.baseline.len();
+        let basis = self.beta.len();
+        if rates.is_some_and(|(baseline, coefficients)| {
+            baseline.len() != channels || coefficients.len() != channels.saturating_mul(basis)
+        }) {
+            return Err("invalid enclosure dimensions for competing hazards".into());
         }
+        let sources = channels.saturating_add(self.shift.len());
+        let baseline = |channel: usize| rates.map_or_else(
+            || Interval::point(self.baseline[channel]),
+            |(baseline, _)| baseline[channel],
+        );
+        let coefficient = |channel: usize, k: usize| rates.map_or_else(
+            || Interval::point(self.coefficients[channel][k]),
+            |(_, coefficients)| coefficients[channel * basis + k],
+        );
+        work.charge(sources.saturating_mul(basis.saturating_add(1)))?;
+        reserve_solver_items::<(Interval, Interval, Interval)>(work, sources)?;
+        let time_support = Interval::new(a.lower, b.upper)?;
         reserve_solver_items::<(Interval, Interval)>(work, self.beta.len())?;
         let decays = self.beta.iter().map(|&beta| {
             let rate = Interval::point(beta);
             Ok((
-                Self::decay_enclosure(rate.scale(a)?.max(Interval::point(0.0)))?,
-                Self::decay_enclosure(rate.scale(b)?.max(Interval::point(0.0)))?,
+                Self::decay_enclosure(rate.mul(a)?.max(Interval::point(0.0)))?,
+                Self::decay_enclosure(rate.mul(b)?.max(Interval::point(0.0)))?,
             ))
         }).collect::<Result<Vec<_>>>()?;
-        let bound = |time: f64, end: usize| -> Result<Interval> {
-            let clock = Interval::point(time);
+        let bound = |clock: Interval, end: usize| -> Result<Interval> {
             let mut cumulative = Interval::point(0.0);
-            for &rate in self.baseline.iter().chain(&self.shift) {
-                cumulative = cumulative.add(clock.scale(rate)?)?;
+            for channel in 0..channels {
+                cumulative = cumulative.add(clock.mul(baseline(channel))?)?;
             }
-            for coefficients in &self.coefficients {
-                for ((&coefficient, &beta), &(left, right)) in
-                    coefficients.iter().zip(&self.beta).zip(&decays)
-                {
-                    let decay = if end == 0 { left } else { right };
-                    let monotone_exposure = clock.mul(Interval::new(decay.lower, 1.0)?)?;
-                    // Near zero the subtraction in (1 - decay) loses
-                    // precision, even with outward rounding.
-                    let exposure = if beta * time >= 0.125 {
-                        let closed_form = Interval::point(1.0).sub(decay)?
-                            .div_positive(Interval::point(beta))?;
-                        monotone_exposure.clamp(closed_form.lower, closed_form.upper)?
-                    } else {
-                        monotone_exposure
-                    };
-                    cumulative = cumulative.add(exposure.scale(coefficient)?)?;
+            for &shift in &self.shift {
+                cumulative = cumulative.add(clock.scale(shift)?)?;
+            }
+            for (k, (&beta, &(left, right))) in self.beta.iter().zip(&decays).enumerate() {
+                let decay = if end == 0 { left } else { right };
+                let monotone_exposure = clock.mul(Interval::new(decay.lower, 1.0)?)?;
+                // Avoid subtracting nearly equal numbers near zero.
+                let exposure = if beta * clock.lower >= 0.125 {
+                    let closed_form = Interval::point(1.0).sub(decay)?
+                        .div_positive(Interval::point(beta))?;
+                    monotone_exposure.clamp(closed_form.lower, closed_form.upper)?
+                } else {
+                    monotone_exposure
+                };
+                for channel in 0..channels {
+                    cumulative = cumulative.add(exposure.mul(coefficient(channel, k))?)?;
                 }
             }
             Self::decay_enclosure(cumulative.max(Interval::point(0.0)))
         };
         let left_survival = bound(a, 0)?;
         let right_survival = bound(b, 1)?;
-        let span = Interval::point(b).sub(Interval::point(a))?.max(Interval::point(0.0));
-        let time_support = Interval::new(a, b)?;
+        let integrated_time = span.mul(a.add(b)?.scale(0.5)?)?.max(zero);
         let mut carry_support = zero;
         if let Some(carry) = carry {
             work.charge(self.beta.len())?;
@@ -13346,25 +14082,56 @@ impl PointHazards {
             }
         }
         let mut out = Vec::with_capacity(sources);
-        let mut append = |baseline: f64, coefficients: &[f64]| -> Result<()> {
-            let (mut left, mut right) = (Interval::point(baseline), Interval::point(baseline));
-            for (&coefficient, &(at_a, at_b)) in coefficients.iter().zip(&decays) {
-                left = left.add(at_a.scale(coefficient)?)?;
-                right = right.add(at_b.scale(coefficient)?)?;
+        let mut append = |mut left: Interval, channel: Option<usize>| -> Result<()> {
+            let mut right = left;
+            if let Some(channel) = channel {
+                for (k, &(at_a, at_b)) in decays.iter().enumerate() {
+                    let gain = coefficient(channel, k);
+                    left = left.add(at_a.mul(gain)?)?;
+                    right = right.add(at_b.mul(gain)?)?;
+                }
             }
             let minimum = right.mul(right_survival)?.lower.max(0.0);
             let maximum = left.mul(left_survival)?.upper;
-            let mass = span.mul(Interval::new(minimum, maximum)?)?.clamp(0.0, 1.0)?;
-            out.push((mass, mass.mul(time_support)?.max(zero), mass.mul(carry_support)?));
+            let density = Interval::new(minimum, maximum)?;
+            let mass = span.mul(density)?.probability()?;
+            let moment = integrated_time.mul(density)?.max(zero);
+            let moment_support = mass.mul(time_support)?.max(zero);
+            out.push((
+                mass,
+                moment.clamp(moment_support.lower, moment_support.upper)?,
+                mass.mul(carry_support)?,
+            ));
             Ok(())
         };
-        for (&rate, coefficients) in self.baseline.iter().zip(&self.coefficients) {
-            append(rate, coefficients)?;
+        for channel in 0..channels {
+            append(baseline(channel), Some(channel))?;
         }
         for &rate in &self.shift {
-            append(rate, &[])?;
+            append(Interval::point(rate), None)?;
         }
-        Ok(out)
+        // The disjoint sources exhaust the first-arrival measure on
+        // (a, b]. Its total is S(a) - S(b), independent of quadrature.
+        // Constrain each component by the other sources' endpoint sums.
+        let arrived = if span == zero {
+            zero
+        } else {
+            left_survival.sub(right_survival)?.probability()?
+        };
+        let lower_sum = Interval::sum(out.iter().map(|(mass, _, _)| Interval::point(mass.lower)))?;
+        let upper_sum = Interval::sum(out.iter().map(|(mass, _, _)| Interval::point(mass.upper)))?;
+        work.charge(sources)?;
+        for (mass, moment, price) in &mut out {
+            let other_lower = lower_sum.sub(Interval::point(mass.lower))?.lower.max(0.0);
+            let other_upper = upper_sum.sub(Interval::point(mass.upper))?.upper.max(0.0);
+            let remaining = arrived.sub(Interval::new(other_lower, other_upper)?)?;
+            *mass = mass.clamp(remaining.lower, remaining.upper)?;
+            let moment_bound = mass.mul(time_support)?;
+            *moment = moment.clamp(moment_bound.lower.max(0.0), moment_bound.upper)?;
+            let price_bound = mass.mul(carry_support)?;
+            *price = price.clamp(price_bound.lower, price_bound.upper)?;
+        }
+        Ok(ArrivalPanel { sources: out, survival_at_end: right_survival })
     }
 
     fn decay_enclosure(x: Interval) -> Result<Interval> {
@@ -14462,6 +15229,9 @@ mod cycle_row_tests {
         };
         let cycle = ReferenceCycle {
             side: 1,
+            first_review_density: None,
+            receipt_thinning: 0.0,
+            receipt_resolution: 0.0,
             split_fee_width: 0.0,
             rows: vec![branch(0.2), branch(0.3), branch(0.5)],
             rejection: RejectionLaw {

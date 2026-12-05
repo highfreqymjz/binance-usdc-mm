@@ -234,6 +234,7 @@ mod rejection_support_tests {
         ExecutionLaw {
             queue_removal: None,
             fill_price_residual: FillPriceResidualLaw { ticks: [0.0; 2], information: [information; 2] },
+            fee_residual: super::model::FeeResidualLaw::ZERO,
             confirmation_latency: Some(ConfirmationLatencyLaw {
                 answered: [
                     vec![

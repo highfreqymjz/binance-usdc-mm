@@ -38,6 +38,7 @@
 //! Official Mark clock.
 use super::hawkes::Parameters;
 use crate::Result;
+use crate::control::interval::Interval;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
@@ -281,9 +282,9 @@ pub struct JointQuantityImpact {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct AlignedTradeMass {
-    pub marks: Vec<(AlignedTradeMark, f64)>,
-    pub unresolved_mass: f64,
+pub(crate) struct AlignedTradeShares {
+    pub marks: Vec<(AlignedTradeMark, Interval)>,
+    pub unresolved: Interval,
 }
 
 impl JointQuantityImpact {
@@ -291,17 +292,20 @@ impl JointQuantityImpact {
         lots >= self.total_lower_lots && self.total_upper_lots.is_none_or(|hi| lots <= hi)
     }
 
-    fn total_weight_upper(&self, lots: i64) -> f64 {
+    fn total_weight_upper(&self, lots: i64) -> Result<Interval> {
         if self.total_upper_lots == Some(self.total_lower_lots) {
-            return self.weight;
+            return Ok(Interval::point(self.weight));
         }
         let Some(unresolved) = self.unresolved_quantity_weight else {
-            return self.weight;
+            return Ok(Interval::point(self.weight));
         };
         let exact = self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0)
             .ok().map_or(0.0, |index| self.quantity_weights[index].1);
-        let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + unresolved;
-        exact + unresolved + (self.weight - represented).max(0.0)
+        let unresolved = Interval::point(unresolved);
+        let represented = Interval::sum(self.quantity_weights.iter().map(|entry| Interval::point(entry.1)))?
+            .add(unresolved)?;
+        let other = Interval::point(self.weight).sub(represented)?.max(Interval::point(0.0));
+        Interval::point(exact).add(unresolved)?.add(other)
     }
 
     fn valid(&self) -> bool {
@@ -691,53 +695,64 @@ impl PriceResponse {
         Some(classes.into_iter().zip(probabilities).collect())
     }
 
-    /// Empirical aligned submeasure at one exact total quantity. The installed
-    /// aggregate trade mark law contributes the entire quantity marginal.
-    /// Unattributed observations and an upper denominator for untracked
-    /// quantities leave residual mass for the caller to handle.
-    pub fn aligned_trade_mass(
+    /// Aligned observation shares conditional on one exact total quantity.
+    /// The same denominator covers attributed, unattributed, and untracked
+    /// observations. The residual receives the unassigned share. These
+    /// intervals enclose rounding of the empirical submeasure, whose
+    /// out-of-sample use requires a separate prediction-error assessment.
+    pub(crate) fn aligned_trade_shares(
         &self,
-        parameters: &Parameters,
         channel: usize,
         total_lots: i64,
-    ) -> Result<AlignedTradeMass> {
-        let law = &parameters.channels.get(channel).ok_or("missing trade mark channel")?.marks;
-        let quantity_mass = law.quantity_interval_mass(0, total_lots, Some(total_lots))?;
-        let mut result = AlignedTradeMass { marks: Vec::new(), unresolved_mass: quantity_mass };
-        if quantity_mass == 0.0 {
-            return Ok(result);
-        }
+        keep: impl Fn(&AlignedTradeMark) -> bool,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<AlignedTradeShares> {
+        let one = Interval::point(1.0);
+        let zero = Interval::point(0.0);
+        let mut result = AlignedTradeShares { marks: Vec::new(), unresolved: one };
         let Some(classes) = self.joint_classes.get(channel) else {
             return Ok(result);
         };
-        let mut denominator = 0.0;
+        work.charge(classes.len())?;
+        let mut denominator = zero;
+        let mut attributed = zero;
+        let mut kept = zero;
         for class in classes.iter().filter(|class| class.contains_total(total_lots)) {
             if !class.tilt.is_empty() {
-                return Ok(AlignedTradeMass { marks: Vec::new(), unresolved_mass: quantity_mass });
+                return Ok(AlignedTradeShares { marks: Vec::new(), unresolved: one });
             }
-            denominator += class.total_weight_upper(total_lots);
-            let start = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
-            result.marks.extend(class.aligned_marks[start..].iter().copied()
-                .take_while(|(mark, _)| mark.total_lots == total_lots)
-                .filter(|(mark, _)| mark.event_offset_ms == Some(0)));
+            work.charge(class.quantity_weights.len().saturating_add(class.aligned_marks.len()))?;
+            denominator = denominator.add(class.total_weight_upper(total_lots)?)?;
+            let first = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
+            let end = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots <= total_lots);
+            for &(mark, weight) in &class.aligned_marks[first..end] {
+                if mark.event_offset_ms != Some(0) {
+                    continue;
+                }
+                let weight = Interval::point(weight);
+                attributed = attributed.add(weight)?;
+                if keep(&mark) {
+                    kept = kept.add(weight)?;
+                    if result.marks.len() == result.marks.capacity() {
+                        let additional = result.marks.capacity().max(1);
+                        crate::control::inventory::reserve_solver_items::<(AlignedTradeMark, Interval)>(work, additional)?;
+                        result.marks.reserve_exact(additional);
+                    }
+                    result.marks.push((mark, weight));
+                }
+            }
         }
         if result.marks.is_empty() {
             return Ok(result);
         }
-        let aligned_weight = result.marks.iter().map(|entry| entry.1).sum::<f64>();
-        let denominator = denominator.max(aligned_weight);
-        if !denominator.is_finite() {
-            return Err("nonfinite exact-quantity observation weight".into());
-        }
+        // Discounted summaries are accumulated separately. Attributed
+        // observations are part of the denominator even if their stored
+        // total slightly exceeds the reported observation weight.
+        let denominator = denominator.max(attributed);
         for (_, weight) in &mut result.marks {
-            *weight = quantity_mass * (*weight / denominator);
+            *weight = weight.div_positive(denominator)?.probability()?;
         }
-        let assigned = result.marks.iter().map(|entry| entry.1).sum::<f64>();
-        if assigned > quantity_mass {
-            return Err("exact-quantity aligned weights exceed aggregate mark mass".into());
-        }
-        result.marks.retain(|entry| entry.1 > 0.0);
-        result.unresolved_mass = quantity_mass - assigned;
+        result.unresolved = one.sub(kept.div_positive(denominator)?.probability()?)?.probability()?;
         Ok(result)
     }
 

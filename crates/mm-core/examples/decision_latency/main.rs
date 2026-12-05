@@ -731,6 +731,7 @@ fn run() -> Result<()> {
         }),
         confirmation_latency: Some(confirmation),
         fill_price_residual: mm_core::control::model::FillPriceResidualLaw { ticks: [0.0, 0.0], information: [information, information] },
+        fee_residual: mm_core::control::model::FeeResidualLaw::ZERO,
         evidence: mm_core::control::model::ExecutionEvidence {
             attempts: 2000, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
             exposure_seconds: 20_000.0, touch_shifts: [6000, 6000], touch_shift_up: [3000, 3000],

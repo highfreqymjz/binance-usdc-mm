@@ -765,26 +765,21 @@ pub(super) fn booked_fills(
     event: &Event,
     after: &State,
     needs_history: impl Fn(&OrderKey) -> bool,
-) -> (
+) -> mm_core::Result<(
     std::collections::BTreeMap<OrderKey, BookedFill>,
     std::collections::BTreeMap<OrderKey, BookedFill>,
-) {
-    use mm_core::input::Fact;
+)> {
     let mut fills = std::collections::BTreeMap::<OrderKey, BookedFill>::new();
     let mut history = std::collections::BTreeMap::<OrderKey, BookedFill>::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut add = |id: u64, trade: &mm_core::ledger::Trade, historical: bool| {
-        let previous = before.ledger.recorded_trade(trade.id);
-        let Some(booked) = after.ledger.recorded_trade(trade.id) else { return };
-        if booked.managed_order_id != Some(id) || !seen.insert(trade.id) {
+    mm_core::learning::for_each_committed_fill(before, event, after, |trade, previous, booked, historical| {
+        let (Some(id), Some(generation)) = (booked.managed_order_id, booked.managed_order_generation) else {
             return;
-        }
-        let Some(generation) = booked.managed_order_generation else { return };
+        };
         let key = OrderKey { id, generation };
-        let newly_attributed = previous.as_ref().is_none_or(|old| {
+        let newly_attributed = previous.is_none_or(|old| {
             old.managed_order_id.is_none() || old.managed_order_generation.is_none()
         });
-        let newly_timed = previous.as_ref().is_some_and(|old| {
+        let newly_timed = previous.is_some_and(|old| {
             old.execution_ms.is_none() && booked.execution_ms.is_some()
         });
         if newly_attributed || newly_timed {
@@ -803,20 +798,8 @@ pub(super) fn booked_fills(
         {
             history.entry(key).or_default().execution_ms.push(execution_ms);
         }
-    };
-    match event {
-        Event::Fill { order_id, trade, .. } => add(*order_id, trade, false),
-        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
-            let historical = frame.source == "private/history";
-            for fact in &frame.facts {
-                if let Fact::Fill { order_id, trade, .. } = fact {
-                    add(*order_id, trade, historical);
-                }
-            }
-        }
-        _ => {}
-    }
-    (fills, history)
+    })?;
+    Ok((fills, history))
 }
 
 impl EntryFeedback {

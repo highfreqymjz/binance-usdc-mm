@@ -4528,6 +4528,8 @@ impl State {
         let next_order_id = self.next_order_id()?;
         Ok(ControlInputs {
             now_ns,
+            official_mark: mark,
+            operating_end_ns: self.risk_send_deadline_ns()?,
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
@@ -4540,15 +4542,31 @@ impl State {
             memory_h: memory.h,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
-            pending: self.pending_commands().filter_map(|(_, intent)| {
+            pending: self.pending_commands().filter_map(|(command_id, intent)| {
                 use crate::control::model::CommandOperation;
-                let (order_id, operation, amend) = match &intent.command.action {
-                    Action::Post { key, .. } => (key.id, CommandOperation::Post, None),
-                    Action::Cancel { key } => (key.id, CommandOperation::Cancel, None),
-                    Action::Amend { key, price, total_lots, .. } => (key.id, CommandOperation::Amend, Some((*price, *total_lots))),
+                let (key, operation, new_generation, post, amend) = match &intent.command.action {
+                    Action::Post { key, side, price, lots } => {
+                        (key, CommandOperation::Post, None, Some((*side, *price, *lots)), None)
+                    }
+                    Action::Cancel { key } => (key, CommandOperation::Cancel, None, None, None),
+                    Action::Amend { key, new_generation, price, total_lots } => {
+                        (key, CommandOperation::Amend, Some(*new_generation), None, Some((*price, *total_lots)))
+                    }
                     Action::Reduce { .. } => return None,
                 };
-                Some(crate::control::select::PendingCommand { order_id, operation, since_ns: intent.created_ns, amend })
+                Some(crate::control::select::PendingCommand {
+                    command_id,
+                    order_id: key.id,
+                    operation,
+                    order_generation: key.generation,
+                    new_generation,
+                    decision_ns: intent.decision_certificate.as_ref()
+                        .map_or(intent.created_ns, |decision| decision.checked_ns),
+                    attempted_ns: intent.attempted_ns,
+                    sent_ns: intent.sent_ns,
+                    post,
+                    amend,
+                })
             }).collect(),
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             own_price_bounds: account.obligations.values().flat_map(|order| {

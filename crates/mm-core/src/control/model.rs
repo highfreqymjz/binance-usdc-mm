@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 40;
+pub const MODEL_SCHEMA_VERSION: u32 = 41;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -690,6 +690,41 @@ impl FillPriceResidualLaw {
     }
 }
 
+/// Historical execution-fee residual from the venue's booked commissions,
+/// relative to the official fee schedule frozen with each forecast. The
+/// observed mean is an empirical calibration interval, not a confidence
+/// bound for future fees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeResidualLaw {
+    /// Mean booked-fee deviation per unit of notional money.
+    pub observed_mean_rate: Interval,
+    pub observations: u64,
+}
+
+impl FeeResidualLaw {
+    pub const ZERO: Self = Self {
+        observed_mean_rate: Interval { lower: 0.0, upper: 0.0 },
+        observations: 0,
+    };
+
+    fn no_observations() -> Self {
+        Self::ZERO
+    }
+
+    fn is_zero(&self) -> bool {
+        *self == Self::ZERO
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.observed_mean_rate.validate()?;
+        if self.observations == 0 && self.observed_mean_rate != Interval::point(0.0) {
+            return Err("fee residual exists without booked-fee observations".into());
+        }
+        Ok(())
+    }
+}
+
 impl QueueRemovalLaw {
     /// The rate at which one lot ahead of an own order on `side` (+1 a
     /// bid, −1 an ask) leaves without a trade, 1/s, with `ahead` external
@@ -759,6 +794,10 @@ pub struct ExecutionLaw {
     /// Private residual of the fill-conditional price change; zero without
     /// matured labels: the public conditional response alone (the base law).
     pub fill_price_residual: FillPriceResidualLaw,
+    /// Matured private fee feedback, applied around the current official
+    /// schedule by quote valuation.
+    #[serde(default = "FeeResidualLaw::no_observations", skip_serializing_if = "FeeResidualLaw::is_zero")]
+    pub fee_residual: FeeResidualLaw,
     /// The command law (final design §6): for Post, Cancel and Amend, the
     /// time from a decision cut to the venue's answer that proves the
     /// effect, and the share of each answer. None only before the Learner
@@ -1289,12 +1328,13 @@ impl ExecutionLaw {
     }
 
     /// The laws that change only with own orders: the command laws (their
-    /// shares are in `ConfirmationLatencyLaw::basis`) and the
-    /// fill-conditional price residual.
+    /// shares are in `ConfirmationLatencyLaw::basis`), fill-price residual,
+    /// and booked-fee correction.
     pub fn same_command_parameters(&self, other: &Self) -> bool {
         self.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             == other.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             && self.fill_price_residual.ticks == other.fill_price_residual.ticks
+            && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -1306,6 +1346,7 @@ impl ExecutionLaw {
             latency.validate()?;
         }
         self.fill_price_residual.validate()?;
+        self.fee_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0
             || !self.evidence.touch_exposure_seconds.is_finite()
@@ -1448,7 +1489,11 @@ impl Model {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != MODEL_SCHEMA_VERSION || !is_sha256(&self.contract_sha256) {
+        // Journal and checkpoint models from v40 retain their original
+        // serialized identity when the absent calibration reads as zero.
+        let schema_supported = self.schema_version == MODEL_SCHEMA_VERSION
+            || (self.schema_version == 40 && self.execution.fee_residual.is_zero());
+        if !schema_supported || !is_sha256(&self.contract_sha256) {
             return Err("unsupported model schema or contract identity".into());
         }
         self.market.validate()?;

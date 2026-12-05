@@ -1096,6 +1096,8 @@ pub(super) struct ExecutionInputs {
     commands: [u64; 5],
     /// Matured blocks of the fill price residual, per side.
     residual: [u64; 2],
+    /// Booked fees consumed by the fee residual (including late commissions).
+    fee_residual_observations: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -1402,11 +1404,12 @@ impl ExecutionStatistics {
     }
     /// Identity of every own-order statistic `law` computes the command law
     /// (rejection, amend termination, answer times), the private odds of the
-    /// queue removal law and the fill price residual from. While it is unchanged those parts of the law are
-    /// unchanged. The touch laws read `MarketStatistics`, which moves with
-    /// every ticker and is re-estimated at the public cadence. Counts `law`
-    /// only reports as evidence (fills, cancels, exposure, tracked orders)
-    /// are not part of it. A statistic added to `law` belongs here too.
+    /// queue removal law, and the fill-price and booked-fee residuals from.
+    /// While it is unchanged those parts of the law are unchanged. The touch
+    /// laws read `MarketStatistics`, which moves with every ticker and is
+    /// re-estimated at the public cadence. Counts `law` only reports as
+    /// evidence (fills, cancels, exposure, tracked orders) are not part of
+    /// it. A statistic added to `law` belongs here too.
     fn law_inputs(&self) -> ExecutionInputs {
         ExecutionInputs {
             entry_revision: self.entry.revision,
@@ -1418,6 +1421,7 @@ impl ExecutionStatistics {
             ),
             commands: self.commands.inputs(),
             residual: self.labels.residual_inputs(),
+            fee_residual_observations: self.labels.fee_residual_observations(),
         }
     }
 
@@ -1426,7 +1430,8 @@ impl ExecutionStatistics {
     /// cannot give back: the queue generations behind the removal odds
     /// (cumulative over one ledger, so statistics that continue that law's
     /// history hold at least as many) and timed confirmations for each
-    /// operation the law has times for. The outcome counts are not compared:
+    /// operation the law has times for, plus booked-fee observations.
+    /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
     fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
         let labels = |reached: u64, unreached: u64| reached.saturating_add(unreached);
@@ -1434,6 +1439,11 @@ impl ExecutionStatistics {
             .map_or(0, |removal| labels(removal.evidence.reached_generations, removal.evidence.unreached_generations));
         [
             ("queue generations", labels(self.queue_removal.reached_generations, self.queue_removal.unreached_generations), installed),
+            (
+                "booked-fee observations",
+                self.labels.fee_residual_observations(),
+                law.fee_residual.observations,
+            ),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -1471,6 +1481,7 @@ impl ExecutionStatistics {
         Ok(ExecutionLaw {
             queue_removal,
             fill_price_residual: self.labels.fill_price_residual(),
+            fee_residual: self.labels.fee_residual_law()?,
             confirmation_latency: Some(self.commands.law()?),
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
@@ -1608,7 +1619,7 @@ impl TerminalCashFlows {
         mut self,
         before: &State,
         after: &State,
-        mut observe_trade: impl FnMut(&mm_core::ledger::Trade),
+        event: &Event,
     ) -> Option<Self> {
         let contract = &after.config.contract;
         if &before.config.contract != contract {
@@ -1616,21 +1627,31 @@ impl TerminalCashFlows {
         }
         let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)?;
         let factor = 10i128.pow(u32::from(scale));
-        let mut net_fill = 0i128;
-        for (prior, trade) in before.ledger.trade_changes(&after.ledger) {
-            observe_trade(trade);
+        let mut net_fill = Some(0i128);
+        let mut gross = Some(self.gross_trade_cash_18);
+        let mut fees = Some(self.booked_fees_18);
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, prior, trade, _| {
             if prior.is_none() {
-                let signed = i128::from(trade.quantity).checked_mul(i128::from(trade.side))?;
-                net_fill = net_fill.checked_add(signed)?;
-                let gross = contract.notional(trade.price, trade.quantity).ok()?
-                    .checked_mul(factor)?.checked_mul(i128::from(trade.side))?;
-                self.gross_trade_cash_18 = self.gross_trade_cash_18.checked_sub(gross)?;
+                let side = i128::from(trade.side);
+                net_fill = net_fill.and_then(|net| {
+                    net.checked_add(i128::from(trade.quantity).checked_mul(side)?)
+                });
+                gross = gross.and_then(|total| {
+                    let amount = contract.notional(trade.price, trade.quantity).ok()?
+                        .checked_mul(factor)?.checked_mul(side)?;
+                    total.checked_sub(amount)
+                });
             }
             if prior.is_none_or(|trade| trade.fee.is_none()) && let Some(fee) = trade.fee {
-                let fee = fee.checked_mul(factor)?.checked_add(trade.fee_residual)?;
-                self.booked_fees_18 = self.booked_fees_18.checked_add(fee)?;
+                fees = fees.and_then(|total| {
+                    let amount = fee.checked_mul(factor)?.checked_add(trade.fee_residual)?;
+                    total.checked_add(amount)
+                });
             }
-        }
+        }).ok()?;
+        let net_fill = net_fill?;
+        self.gross_trade_cash_18 = gross?;
+        self.booked_fees_18 = fees?;
         if net_fill != i128::from(after.ledger.position) - i128::from(before.ledger.position) {
             return None;
         }
@@ -2411,7 +2432,7 @@ impl TerminalDisposalObservation {
                 });
             } else {
                 record.cutoff_cash_flows = record.cutoff_cash_flows
-                    .and_then(|flows| flows.advance(before, after, |_| {}));
+                    .and_then(|flows| flows.advance(before, after, event));
                 if matches!(event, Event::Attempt { .. }) {
                     record.cutoff_request_attempts = record.cutoff_request_attempts
                         .and_then(|count| count.checked_add(1));
@@ -3518,7 +3539,7 @@ impl LearnerState {
         self.rebind_terminal_disposal(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
-        let records = mm_core::learning::execution_increments(state, &interruption, state);
+        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
         for record in &records {
             self.execution.consume(record);
         }
@@ -3527,7 +3548,7 @@ impl LearnerState {
         // sufficient statistics stay and nothing is consumed twice. A fee
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
-        self.execution.labels.observe(cut.0, state, &interruption, state);
+        self.execution.labels.observe(cut.0, state, &interruption, state)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -3592,8 +3613,7 @@ impl LearnerState {
         self.previous
     }
 
-    /// What the command and queue laws of the next model would be computed
-    /// from (`ExecutionStatistics::law_inputs`).
+    /// Inputs for the next model’s private execution laws (`ExecutionStatistics::law_inputs`).
     pub(super) fn execution_inputs(&self) -> ExecutionInputs {
         self.execution.law_inputs()
     }
@@ -3659,13 +3679,13 @@ impl LearnerState {
         let (fills, repeated_history_fills) = queue_entry::booked_fills(before, event, after, |key| {
             execution.entry.needs_fill_history(key)
                 || execution.queue_removal.pending_unreached.contains_key(key)
-        });
+        })?;
         let zero_fill_terminals = after.settled_native_terminals().iter()
             .filter(|terminal| terminal.filled == 0)
             .map(|terminal| (&terminal.order, terminal.transaction_ms)).collect();
         execution.entry.observe(before, event, after, cut, &fills, &zero_fill_terminals);
         execution.entry.observe_censored_fills(after, &repeated_history_fills);
-        let records = mm_core::learning::execution_increments(before, event, after);
+        let records = mm_core::learning::execution_increments(before, event, after)?;
         for record in &records {
             execution.consume(record);
         }
@@ -3673,7 +3693,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after);
+        execution.labels.observe(sequence, before, event, after)?;
         execution.commands.observe_channel(event);
         execution.revaluations.observe(before, event, after);
         if matches!(event, Event::Restart) {
@@ -4289,9 +4309,9 @@ impl ControlSolver {
                     // spends the coverage over all counts at once), so an
                     // earlier law stays a valid enclosure and a refreshed one
                     // only tightens it. The private calibration (the command
-                    // law, the odds of the queue removal law, the fill
-                    // price residual) changes only when an own label matures
-                    // and is taken at once (final design §12: the update
+                    // law, queue removal odds, and fill-price and fee
+                    // residuals) changes only when an own label matures and
+                    // is taken at once (final design §12: the update
                     // reaches the next valuation, not only a report);
                     // the touch laws, which move with every ticker, are
                     // re-estimated when the counts since refute the ones in
@@ -4299,15 +4319,19 @@ impl ControlSolver {
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
                             let prior = &previous.execution;
-                            execution.same_execution_parameters(prior)
-                                || (execution.same_command_parameters(prior)
+                            // Publish the observation watermark even when the
+                            // new observations leave the mean rate unchanged.
+                            previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
+                                && execution.fee_residual.observations == prior.fee_residual.observations
+                                && (execution.same_execution_parameters(prior)
+                                    || (execution.same_command_parameters(prior)
                                     && execution.queue_removal.is_some() == prior.queue_removal.is_some()
                                     && execution.queue_removal.as_ref().map(|law| law.ahead_odds)
                                         == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
                                     && !TouchEvidence::of(&prior.evidence).refuted_by(
                                         &TouchEvidence::of(&execution.evidence),
                                         public.statistical_confidence,
-                                    )?)
+                                    )?))
                         }
                         None => false,
                     };

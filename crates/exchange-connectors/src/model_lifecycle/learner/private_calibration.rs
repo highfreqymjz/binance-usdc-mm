@@ -1666,6 +1666,15 @@ struct FeeScores {
     fee_error_money: f64,
     /// Fees booked after their label had matured.
     late: u64,
+    /// Cumulative booked fee less the official schedule frozen at each
+    /// decision, and its cumulative notional. This releases the empirical
+    /// correction used by subsequent quote scores.
+    #[serde(default)]
+    residual_fee_money: Option<mm_core::control::interval::Interval>,
+    #[serde(default)]
+    residual_notional_money: Option<mm_core::control::interval::Interval>,
+    #[serde(default)]
+    residual_observations: u64,
     /// Ledger trade id and original schedule while the commission is pending.
     awaiting: BTreeMap<u64, mm_core::control::reward::MakerFee>,
 }
@@ -1689,14 +1698,23 @@ pub(super) struct DecisionLabels {
     price: [PriceResidual; 2],
 }
 
-/// The lots of a booked trade and the fee the venue booked for it, money
-/// (a rebate negative); None while the fee is not booked.
-fn booked_fee(contract: &mm_core::contracts::Contract, trade: &mm_core::ledger::Trade) -> Option<(f64, f64)> {
+/// The lots of a booked trade and its exact ledger fee in money, enclosed
+/// from the integer money atoms and the finer ledger residual. A rebate is
+/// negative. None while the fee is not booked or its scale cannot be read.
+fn booked_fee(
+    contract: &mm_core::contracts::Contract,
+    trade: &mm_core::ledger::Trade,
+) -> Option<(f64, mm_core::control::interval::Interval)> {
     let fee = trade.fee?;
     let lot = contract.units().lot;
-    let money = 10_f64.powi(-i32::from(contract.money_decimals));
-    let residual = 10_f64.powi(-i32::from(mm_core::RESIDUAL_DECIMALS));
-    (lot > 0).then(|| (trade.quantity as f64 / lot as f64, fee as f64 * money + trade.fee_residual as f64 * residual))
+    let money_units = 10_i128.checked_pow(u32::from(contract.money_decimals))?;
+    let residual_units = 10_i128.checked_pow(u32::from(mm_core::RESIDUAL_DECIMALS))?;
+    let amount = mm_core::control::interval::Interval::from_integer(fee)
+        .div_positive(mm_core::control::interval::Interval::from_integer(money_units)).ok()?
+        .add(mm_core::control::interval::Interval::from_integer(trade.fee_residual)
+            .div_positive(mm_core::control::interval::Interval::from_integer(residual_units)).ok()?)
+        .ok()?;
+    (lot > 0).then(|| (trade.quantity as f64 / lot as f64, amount))
 }
 
 impl DecisionLabels {
@@ -1965,39 +1983,32 @@ impl DecisionLabels {
     }
 
     /// One committed record and the states around it, in WAL order.
-    pub(super) fn observe(&mut self, sequence: u64, before: &State, event: &Event, after: &State) {
-        self.settle_fees(before, after);
+    pub(super) fn observe(&mut self, sequence: u64, before: &State, event: &Event, after: &State) -> mm_core::Result<()> {
+        self.settle_fees(before, event, after)?;
         let units = *after.config.contract.units();
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
             || units.lot <= 0 || units.tick <= 0
         {
             self.interrupt(after);
-            return;
+            return Ok(());
         }
         let frame = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
             _ => None,
         };
-        let new_fill = |trade: &mm_core::ledger::Trade| matches!(before.ledger.lookup_trade(trade.id), Ok(None))
-            && after.ledger.recorded_trade(trade.id).is_some();
         // The prints of this frame: the ids they cover, whether every one
         // is identified, and the ordinary lots by price and aggressor.
         let mut print_ranges = Vec::new();
         let (mut printed, mut identified) = (false, true);
         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
-        match event {
-            Event::Fill { order_id, generation, trade } if new_fill(trade) => {
-                self.fill(sequence, *order_id, *generation, trade, units.lot);
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, _| {
+            if previous.is_none() && let Some(order_id) = booked.managed_order_id {
+                self.fill(sequence, order_id, booked.managed_order_generation, booked, units.lot);
             }
-            _ => {}
-        }
-        let mut seen = BTreeSet::new();
+        })?;
         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
             match fact {
-                Fact::Fill { order_id, generation, trade } if seen.insert(trade.id) && new_fill(trade) => {
-                    self.fill(sequence, *order_id, *generation, trade, units.lot);
-                }
                 Fact::PublicTrade(trade) => {
                     printed = true;
                     match trade.trade_ids {
@@ -2209,21 +2220,36 @@ impl DecisionLabels {
                 residual.close();
             }
         }
+        Ok(())
     }
 
     /// A fee booked after its label matured goes to that label's trade.
-    fn settle_fees(&mut self, before: &State, after: &State) {
+    fn settle_fees(&mut self, before: &State, event: &Event, after: &State) -> mm_core::Result<()> {
         if self.fees.awaiting.is_empty() {
-            return;
+            return Ok(());
         }
-        for (previous, trade) in before.ledger.trade_changes(&after.ledger) {
-            if previous.is_none_or(|old| old.fee.is_some()) || trade.fee.is_none() {
-                continue;
+        // The retained label is the admission criterion. The ledger is
+        // authoritative even if the booking was in an unobserved span.
+        let observed = |fees: &mut FeeScores, trade: &mm_core::ledger::Trade| {
+            if trade.fee.is_some()
+                && let Some(forecast) = fees.awaiting.remove(&trade.id)
+            {
+                fees.book(&after.config.contract, trade, forecast);
+                fees.late = fees.late.saturating_add(1);
             }
-            let Some(forecast) = self.fees.awaiting.remove(&trade.id) else { continue };
-            self.fees.book(&after.config.contract, trade, forecast);
-            self.fees.late = self.fees.late.saturating_add(1);
+        };
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+            let pending: Vec<_> = self.fees.awaiting.keys().copied().collect();
+            for id in pending {
+                if let Some(trade) = after.ledger.lookup_trade(id)? {
+                    observed(&mut self.fees, &trade);
+                }
+            }
+            return Ok(());
         }
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, _, booked, _| {
+            observed(&mut self.fees, booked);
+        })
     }
 
     /// Identity of the residual law's inputs: the matured blocks per side.
@@ -2236,6 +2262,14 @@ impl DecisionLabels {
             ticks: [self.price[0].ticks(), self.price[1].ticks()],
             information: [self.price[0].information.published(RESIDUAL_PRIOR), self.price[1].information.published(RESIDUAL_PRIOR)],
         }
+    }
+
+    pub(super) fn fee_residual_observations(&self) -> u64 {
+        self.fees.residual_observations
+    }
+
+    pub(super) fn fee_residual_law(&self) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
+        self.fees.residual_law()
     }
 
     pub(super) fn status(&self) -> DecisionLabelStatus<'_> {
@@ -2277,11 +2311,46 @@ impl DecisionLabels {
 impl FeeScores {
     fn book(&mut self, contract: &mm_core::contracts::Contract, trade: &mm_core::ledger::Trade,
         schedule: mm_core::control::reward::MakerFee) {
-        let Some((lots, money)) = booked_fee(contract, trade) else { return };
+        // A frozen MakerFee label cannot calibrate a taker charge or a trade
+        // whose liquidity side is not identified by the authoritative ledger.
+        if trade.maker != Some(true) {
+            return;
+        }
+        let Some((lots, booked)) = booked_fee(contract, trade) else { return };
         let Some(fees) = schedule.execution(trade.price, trade.quantity) else { return };
         self.trades = self.trades.saturating_add(1);
         self.lots += lots;
+        let money = booked.midpoint();
         self.fee_error_money += money - money.clamp(fees.lower, fees.upper);
+        let Some(official) = schedule.official_execution(trade.price, trade.quantity) else { return };
+        let Ok(deviation) = booked.sub(official) else { return };
+        let Some(notional_atoms) = contract.notional(trade.price, trade.quantity).ok() else { return };
+        let Some(money_units) = 10_i128.checked_pow(u32::from(contract.money_decimals)) else { return };
+        let Ok(notional) = mm_core::control::interval::Interval::from_integer(notional_atoms)
+            .div_positive(mm_core::control::interval::Interval::from_integer(money_units)) else { return };
+        let zero = mm_core::control::interval::Interval::point(0.0);
+        let Ok(residual_total) = self.residual_fee_money.unwrap_or(zero).add(deviation) else { return };
+        let Ok(notional_total) = self.residual_notional_money.unwrap_or(zero).add(notional) else { return };
+        if notional_total.lower <= 0.0 {
+            return;
+        }
+        self.residual_fee_money = Some(residual_total);
+        self.residual_notional_money = Some(notional_total);
+        self.residual_observations = self.residual_observations.saturating_add(1);
+    }
+
+    fn residual_law(&self) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
+        if self.residual_observations == 0 {
+            return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
+        }
+        let observed_mean_rate = self.residual_fee_money
+            .ok_or("fee residual observations lack booked-fee totals")?
+            .div_positive(self.residual_notional_money
+                .ok_or("fee residual observations lack notional totals")?)?;
+        Ok(mm_core::control::model::FeeResidualLaw {
+            observed_mean_rate,
+            observations: self.residual_observations,
+        })
     }
 }
 

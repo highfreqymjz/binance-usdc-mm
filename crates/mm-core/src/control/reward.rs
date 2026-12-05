@@ -226,6 +226,14 @@ impl ValueVector {
 
 /// Frozen account fee schedule. An identified private execution has one
 /// rounding operation. Public service totals do not identify that partition.
+fn zero_fee_residual() -> Interval {
+    Interval::point(0.0)
+}
+
+fn is_zero_fee_residual(rate: &Interval) -> bool {
+    *rate == Interval::point(0.0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MakerFee {
     rate_millibp: i64,
@@ -237,6 +245,12 @@ pub struct MakerFee {
     coarser: i128,
     /// Number of fee units in one settlement currency unit.
     units_per_money: i128,
+    /// Empirical booked-fee correction relative to the frozen official fee
+    /// schedule, applied per unit of notional money.
+    /// Omit the zero default so legacy decision records reserialize byte for
+    /// byte while nonzero forecasts retain the calibration they froze.
+    #[serde(default = "zero_fee_residual", skip_serializing_if = "is_zero_fee_residual")]
+    fee_residual_rate: Interval,
 }
 
 impl MakerFee {
@@ -258,13 +272,22 @@ impl MakerFee {
             lot_atoms: units.lot,
             finer, coarser,
             units_per_money: 10_i128.checked_pow(u32::from(scale)).ok_or("fee scale overflow")?,
+            fee_residual_rate: zero_fee_residual(),
         })
     }
 
-    /// Fee for one identified trade in settlement money. The schedule gives
-    /// a precision but no rounding direction. Both adjacent fee units cover
-    /// truncation, nearest, or directed rounding, including signed rebates.
-    pub fn execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
+    /// Attach the released private calibration to the current official
+    /// schedule. The empirical interval is a valuation input, not a fee
+    /// authorization or an exchange-side fee change.
+    pub fn with_fee_residual_rate(mut self, rate: Interval) -> Result<Self> {
+        rate.validate()?;
+        self.fee_residual_rate = rate;
+        Ok(self)
+    }
+
+    /// The current official schedule's fee for an identified trade in
+    /// settlement money, without the private empirical correction.
+    pub fn official_execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
         if price_atoms <= 0 || quantity_atoms < 0 { return None; }
         let numerator = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
             .checked_mul(self.notional_multiplier)?.checked_mul(i128::from(self.rate_millibp))?
@@ -277,6 +300,28 @@ impl MakerFee {
         // binary64 before multiplying could shift both endpoints inward.
         Interval::from_integer(lower).hull(Interval::from_integer(upper))
             .div_positive(Interval::from_integer(self.units_per_money)).ok()
+    }
+
+    /// Fee for one identified trade in settlement money. The official
+    /// schedule gives a precision but no rounding direction. Both adjacent
+    /// fee units cover truncation, nearest, or directed rounding, including
+    /// signed rebates. The empirical correction is measured on notional.
+    pub fn execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
+        let official = self.official_execution(price_atoms, quantity_atoms)?;
+        let notional_atoms = i128::from(price_atoms)
+            .checked_mul(i128::from(quantity_atoms))?
+            .checked_mul(self.notional_multiplier)?;
+        let money_units = if self.finer > 1 {
+            self.units_per_money.checked_div(self.finer)?
+        } else {
+            self.units_per_money.checked_mul(self.coarser)?
+        };
+        if money_units <= 0 {
+            return None;
+        }
+        let notional = Interval::from_integer(notional_atoms)
+            .div_positive(Interval::from_integer(money_units)).ok()?;
+        official.add(notional.mul(self.fee_residual_rate).ok()?).ok()
     }
 
     /// Per-lot envelope under every partition into private executions.

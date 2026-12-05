@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
     pub now_ns: u64,
+    pub(crate) official_mark: &'a crate::facts::OfficialMark,
+    /// The authorization boundary, distinct from the end of published coverage.
+    pub(crate) operating_end_ns: u64,
     /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
     pub mark_domain_ticks: Interval,
     pub inventory_lots: i64,
@@ -92,12 +95,26 @@ impl RequestWindow {
 /// old order can still fill until the command takes effect).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct PendingCommand {
+    pub command_id: u64,
     pub order_id: u64,
     pub operation: CommandOperation,
-    /// The cut of the decision that prepared the command.
-    pub since_ns: u64,
+    /// Generation named by the request and, for Amend, its proposed successor.
+    pub order_generation: u64,
+    pub new_generation: Option<u64>,
+    /// The same decision cut used by the command calibration producer.
+    pub decision_ns: u64,
+    pub attempted_ns: Option<u64>,
+    pub sent_ns: Option<u64>,
+    pub post: Option<(i8, i64, i64)>,
     /// The requested price (ticks) and total lots of an Amend.
     pub amend: Option<(i64, i64)>,
+}
+
+impl PendingCommand {
+    fn age_ns(self, now_ns: u64) -> Result<u64> {
+        now_ns.checked_sub(self.decision_ns)
+            .ok_or_else(|| format!("command {} decision follows the cut", self.command_id))
+    }
 }
 
 impl ControlInputs<'_> {
@@ -1471,6 +1488,7 @@ pub(crate) fn reference_quotes(
     reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
     let mut quotes = Vec::with_capacity(candidates.len());
     let fee = super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
+        .and_then(|fee| fee.with_fee_residual_rate(model.execution.fee_residual.observed_mean_rate))
         .map_err(|reason| format!("Unknown: reference quotes lack a maker fee law: {reason}"))?;
     let mut first_refusal: Option<String> = None;
     for &candidate in candidates {
@@ -4800,6 +4818,8 @@ struct SurfaceCoordinates {
     pending: Vec<PendingCommand>,
     command_ages: Vec<u64>,
     order_depths: Vec<Option<i64>>,
+    exact_mark_atoms: i128,
+    operating_end_ns: u64,
     money_per_lot_tick: f64,
     tick_atoms: i64,
     lot_atoms: i64,
@@ -5633,7 +5653,7 @@ fn score_live_candidates(
     // The nodes of every command in flight at the cut, at its age.
     let mut aged: Vec<(u64, kernel::CommandNodes)> = Vec::new();
     for command in &inputs.pending {
-        let age = inputs.now_ns.saturating_sub(command.since_ns) as f64 / 1e9;
+        let age = command.age_ns(inputs.now_ns)? as f64 / 1e9;
         if age > 0.0 && !aged.iter().any(|(bits, _)| *bits == age.to_bits()) {
             reserve_solver_items::<(u64, kernel::CommandNodes)>(work, 1)?;
             aged.push((
@@ -5937,7 +5957,8 @@ fn score_live_candidates(
         touch: inputs.touch.clone(),
         inventory: std::cell::Cell::new(lots),
         money_per_lot_tick: inputs.money_per_lot_tick,
-        fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)?,
+        fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)?
+            .with_fee_residual_rate(model.execution.fee_residual.observed_mean_rate)?,
         constraints,
         capital_weight: constraints.resources[super::reward::CAPITAL_SECONDS],
         remaining,
@@ -6033,7 +6054,7 @@ fn score_live_candidates(
             }
             Some(command) => {
                 orders_in_flight += 1;
-                let age = inputs.now_ns.saturating_sub(command.since_ns) as f64 / 1e9;
+                let age = command.age_ns(inputs.now_ns)? as f64 / 1e9;
                 match command.operation {
                     // The venue order can trade, but filling its final lot
                     // is not evidence that the separate command has settled.
@@ -6525,9 +6546,11 @@ fn score_live_candidates(
                 command_ages: inputs
                     .pending
                     .iter()
-                    .map(|c| inputs.now_ns.saturating_sub(c.since_ns))
-                    .collect(),
+                    .map(|command| command.age_ns(inputs.now_ns))
+                    .collect::<Result<_>>()?,
                 order_depths,
+                exact_mark_atoms: inputs.official_mark.exact_atoms()?,
+                operating_end_ns: inputs.operating_end_ns,
                 money_per_lot_tick: inputs.money_per_lot_tick,
                 tick_atoms: inputs.tick_atoms,
                 lot_atoms: inputs.lot_atoms,

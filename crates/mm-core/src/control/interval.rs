@@ -47,31 +47,16 @@ fn add_exact_unit_atom(limbs: &mut [u64; EXACT_DYADIC_LIMBS], value: f64) -> boo
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ExactUnitMass([u64; EXACT_DYADIC_LIMBS]);
+struct ExactUnitMass([u64; EXACT_DYADIC_LIMBS]);
 
 impl ExactUnitMass {
-    pub(crate) fn zero() -> Self {
+    fn zero() -> Self {
         Self([0_u64; EXACT_DYADIC_LIMBS])
     }
 
-    pub(crate) fn add(&mut self, value: f64) -> bool {
+    fn add(&mut self, value: f64) -> bool {
         add_exact_unit_atom(&mut self.0, value)
     }
-
-    pub(crate) fn is_one(self) -> bool {
-        self.0[16] == 1_u64 << 50
-            && self
-                .0
-                .iter()
-                .enumerate()
-                .all(|(at, limb)| at == 16 || *limb == 0)
-    }
-}
-
-/// Whether finite binary64 atoms in [0, 1] sum exactly to one.
-pub(crate) fn exact_unit_atoms_sum_to_one(values: impl IntoIterator<Item = f64>) -> bool {
-    let mut sum = ExactUnitMass::zero();
-    values.into_iter().all(|value| sum.add(value)) && sum.is_one()
 }
 
 /// Whether signed finite binary64 atoms, each of magnitude at most one, sum
