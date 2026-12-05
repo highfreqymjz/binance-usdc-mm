@@ -3219,6 +3219,37 @@ impl CalendarTables {
             .ok_or_else(|| "Unknown: queue position past the solved calendar tables (their position limit or budget)".into())
     }
 
+    /// Bound E[min(v, stop)] at a calendar node for any working lot.
+    fn holding_at_node(&self, node: usize) -> Result<Interval> {
+        if node == 0 {
+            return Ok(Interval::point(0.0));
+        }
+        let v = self.seconds[node - 1];
+        match self.first_event.get(node - 1) {
+            Some(first) => Interval::new(first.truncated_seconds_lower, first.truncated_seconds_upper),
+            None => Interval::new(0.0, v),
+        }
+    }
+
+    /// The truncated holding moment is nondecreasing and 1-Lipschitz in
+    /// time. Extend the node bounds to both ends of the queried interval.
+    fn holding_at_time(&self, time: Interval) -> Result<Interval> {
+        let left = self.seconds.partition_point(|&node| node <= time.lower);
+        let left_time = left.checked_sub(1).map_or(0.0, |index| self.seconds[index]);
+        let anchor = self.holding_at_node(left)?;
+        let elapsed = Interval::point(time.upper).sub(Interval::point(left_time))?;
+        let mut lower = anchor.lower;
+        let mut upper = time.upper.min(anchor.add(elapsed)?.upper);
+        let right = self.seconds.partition_point(|&node| node < time.upper);
+        if let Some(&node) = self.seconds.get(right) {
+            let next = self.holding_at_node(right + 1)?;
+            upper = upper.min(next.upper);
+            let earlier = Interval::point(node).sub(Interval::point(time.lower))?;
+            lower = lower.max(next.sub(earlier)?.lower);
+        }
+        Interval::new(lower, upper)
+    }
+
     /// The kinds of the lot at position x ≥ 1 truncated at node g ≥ 1;
     /// node 0 (the start) and position 0 (a lot already filled) are zero.
     pub(super) fn node(&self, node: usize, x: i64) -> Result<[f64; CAL_KINDS]> {
@@ -3418,7 +3449,7 @@ impl CalendarTables {
             }
             if !proved {
                 // A working lot cannot terminate before the first event.
-                let rest = Interval::new(first.truncated_seconds_lower, first.truncated_seconds_upper)?;
+                let rest = self.holding_at_node(node)?;
                 let residual = rest.sub(Interval::point(value[CAL_REST]))?;
                 error[CAL_REST] = error[CAL_REST].min(residual.lower.abs().max(residual.upper.abs()));
             }
@@ -8767,9 +8798,9 @@ pub(crate) struct CycleTruncation {
 ///    add past the last in-flight window (its unanswered share there, all
 ///    remaining lots);
 /// 4. the terminal flight: a receding change inside it (its mass, all
-///    lots), a Keep read past the last node (the whole law less that node,
-///    both monotone, and both reading errors), a read between nodes (the
-///    interpolant's bound over all times);
+///    lots), the fill reads past and between nodes, and the residual of
+///    the mixed holding read against the first-event holding intervals
+///    for the stored answer steps;
 /// 5. the Post's own answer delay s_P, not in the cycle: on one stream of
 ///    events the cycle that starts at the Post and the order that enters
 ///    the book at s_P agree from s_P on unless an event touches the order
@@ -9923,13 +9954,14 @@ fn truncated_cycle(
         previous = now;
     }
     let never = previous;
+    let holding_search = 2 * (1 + months.ilog2() as usize);
     // The terminal flight of a Keep order reads the Keep tables once per
     // node and lot, mixed over the answer steps (each step's interpolation
     // weights gathered on the nodes first).
     work.charge(
         months.saturating_mul(
             (answers.len() + 1)
-                .saturating_mul(calendar.grid.order + 1)
+                .saturating_mul(calendar.grid.order + 1 + holding_search)
                 .saturating_add((count + 1).saturating_mul(months).saturating_mul(CAL_KINDS)),
         ),
     )?;
@@ -9976,11 +10008,8 @@ fn truncated_cycle(
         |node: usize, field: fn(&CalendarLot) -> f64| errors[node].iter().map(field).sum::<f64>();
     let whole_error = |field: fn(&CalendarLot) -> f64| whole_errors.iter().map(field).sum::<f64>();
     // A Keep read at a time between nodes (`keep_at`) errs by at most the
-    // lot's bound over all times: Σ over the lots, for A and for D.
-    let interpolation = [
-        read_errors.iter().map(|lot| lot.fill).sum::<f64>(),
-        read_errors.iter().map(|lot| lot.rest_seconds).sum::<f64>(),
-    ];
+    // lot's fill bound over all times.
+    let fill_interpolation = read_errors.iter().map(|lot| lot.fill).sum::<f64>();
     // The Cancel answer law's discretization (`ConfirmationLatencyLaw`): every
     // read of the flight's answered share errs by at most it.
     let discretization = clock.discretization()?;
@@ -10160,8 +10189,8 @@ fn truncated_cycle(
         // The terminal flight's own errors: a receding change inside it
         // stops the fills (the mass of such changes, its lots left out), a
         // Keep read past the last node holds that node's value (the whole
-        // law, the limit, bounds what is left out), and a read between
-        // nodes errs by at most the lots' bound over all times.
+        // law bounds the missing fill mass), and a read between nodes
+        // errs by at most the lots' fill bound over all times.
         let (mut terminal_mass, mut terminal_seconds) = (0.0_f64, 0.0_f64);
         let (answered_steps, past_steps);
         {
@@ -10172,8 +10201,16 @@ fn truncated_cycle(
             // past the last node reads that node).
             node_weights.fill(0.0);
             let (mut answered, mut past) = (0.0_f64, 0.0_f64);
+            let mut answered_holding = Interval::point(0.0);
+            let initial_holding = calendar.holding_at_time(Interval::point(v))?;
             for &(step, mass) in &answers {
                 answered += mass;
+                if step > 0.0 {
+                    let end = Interval::point(v).add(Interval::point(step))?;
+                    let change = calendar.holding_at_time(end)?.sub(initial_holding)?;
+                    let change = Interval::new(change.lower.max(0.0), change.upper.min(step))?;
+                    answered_holding = answered_holding.add(change.mul(Interval::point(mass))?)?;
+                }
                 match calendar.reader(v + step) {
                     Some((segment, basis)) => {
                         for (j, &weight) in basis.iter().enumerate() {
@@ -10194,6 +10231,12 @@ fn truncated_cycle(
                 extra[j][0] += later.fill - answered * at[j].fill;
                 extra[j][1] += later.mark - answered * at[j].mark;
                 extra[j][2] += later.rest_seconds - answered * at[j].rest_seconds;
+                // Compare the actual mixed read against the interval for
+                // the same discrete answer law's incremental holding.
+                let residual = answered_holding.sub(Interval::point(extra[j][2]))?;
+                terminal_seconds = Interval::point(terminal_seconds)
+                    .add(Interval::point(residual.lower.abs().max(residual.upper.abs())))?
+                    .upper;
                 // |C|⁺ and E^R do not decrease in time, so a step's
                 // difference of two reads is negative by at most their
                 // errors: the mixture's positive part and those errors
@@ -10209,19 +10252,14 @@ fn truncated_cycle(
                     );
                 }
                 terminal_mass += past * (whole[j].fill - keep[months][j].fill).max(0.0);
-                terminal_seconds +=
-                    past * (whole[j].rest_seconds - keep[months][j].rest_seconds).max(0.0);
             }
             terminal_mass += past * (summed(months, |lot| lot.fill) + whole_error(|lot| lot.fill))
-                + (answered - past) * interpolation[0];
+                + (answered - past) * fill_interpolation;
             // The flight's entries also read the node itself: the resting
             // order they start from, and the fills by v taken off the later
             // ones.
             terminal_mass += summed(g, |lot| lot.fill + lot.improve + lot.recede)
                 + answered * summed(g, |lot| lot.fill);
-            terminal_seconds += past
-                * (summed(months, |lot| lot.rest_seconds) + whole_error(|lot| lot.rest_seconds))
-                + (answered - past) * interpolation[1];
             (answered_steps, past_steps) = (answered, past);
             terminal_mass += never
                 * ((whole[count].recede - at[count].recede).max(0.0)
