@@ -155,7 +155,7 @@ pub(crate) struct InventoryReview {
     queue_law: Option<std::sync::Arc<QueueServiceLaw>>,
     /// Rejection support of a new Post at the frozen execution and market cut.
     post_rejection: Option<super::fill::PostRejectionSupport>,
-    entry_cohorts: Vec<super::model::EntryCohort>,
+    entry_cohorts: std::sync::Arc<[super::model::EntryCohort]>,
 }
 
 /// Conditional on acceptance. The remaining probability can be assigned to
@@ -268,8 +268,7 @@ impl InventoryReview {
             return Err("inventory review deadline differs from its kernel horizon".into());
         }
         work.reserve(0)?;
-        let mut kernel = InventoryReviewKernel::new(input, work)?;
-        let rows = kernel.review_rows(input, work)?;
+        let (kernel, rows) = InventoryReviewKernel::new(input, work)?;
         Ok(Self {
             rows,
             kernel,
@@ -335,7 +334,11 @@ impl InventoryReview {
         for row in &self.rows {
             rows.push(self.live_row(row, row.point)?);
         }
-        Self::normalized(rows)
+        let horizon = self.rows.last()
+            .filter(|row| row.event == EventTag::Horizon)
+            .ok_or("Unknown: live review has no horizon row")?
+            .point.elapsed_seconds;
+        self.normalize_live_arrivals(rows, horizon)
     }
 
     /// The same law cut at `seconds` after the cut, at most the review
@@ -455,7 +458,7 @@ impl InventoryReview {
                 start = stop;
             }
         }
-        Self::normalized(rows)
+        self.normalize_live_arrivals(rows, seconds)
     }
 
     /// Row `index` with its event in [a, b) ⊂ its bucket: the point
@@ -538,10 +541,6 @@ impl InventoryReview {
         calendar: &[f64],
         work: &mut dyn SolverWork,
     ) -> Result<Vec<StepPiece>> {
-        let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err("Unknown: live review has no point probability mass".into());
-        }
         let mut steps = Vec::new();
         for index in 0..self.rows.len() {
             let row = &self.rows[index];
@@ -564,7 +563,7 @@ impl InventoryReview {
                 .collect();
             if event == EventTag::Horizon || points.is_empty() {
                 steps.push(StepPiece {
-                    mass: whole.probability / total,
+                    mass: whole.probability,
                     upper: support.upper,
                     ends,
                 });
@@ -578,10 +577,20 @@ impl InventoryReview {
             for pair in points.windows(2) {
                 let piece = self.row_piece(index, pair[0], pair[1], work)?;
                 steps.push(StepPiece {
-                    mass: piece.probability / total,
+                    mass: piece.probability,
                     upper: pair[1],
                     ends,
                 });
+            }
+        }
+        let (at_deadline, arrivals) = steps.split_last_mut()
+            .ok_or("Unknown: review has no tail step at the deadline")?;
+        let arrived = self.arrival_mass(at_deadline.upper)?;
+        let total = arrivals.iter().map(|step| step.mass).sum();
+        Self::validate_live_arrival_mass(arrived, total)?;
+        if total > 0.0 {
+            for step in arrivals {
+                step.mass = (step.mass / total) * arrived;
             }
         }
         Ok(steps)
@@ -1026,18 +1035,41 @@ impl InventoryReview {
         })
     }
 
-    /// The rows' point masses are the first-arrival integrals of one
-    /// normalized law, so they sum to one up to quadrature rounding; the
-    /// division removes that rounding only.
-    fn normalized(mut rows: Vec<LivePointRow>) -> Result<Vec<LivePointRow>> {
-        let total: f64 = rows.iter().map(|row| row.probability).sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err("Unknown: live review has no point probability mass".into());
-        }
-        for row in &mut rows {
-            row.probability /= total;
+    fn normalize_live_arrivals(
+        &self,
+        rows: Vec<LivePointRow>,
+        seconds: f64,
+    ) -> Result<Vec<LivePointRow>> {
+        Self::scale_live_arrivals(rows, self.arrival_mass(seconds)?)
+    }
+
+    fn arrival_mass(&self, seconds: f64) -> Result<f64> {
+        let point = self.kernel.point.as_ref().ok_or("Unknown: live review has no point hazards")?;
+        Ok(-(-point.compensator(seconds)).exp_m1())
+    }
+
+    /// Keep the analytic no-arrival atom. The quadrature only allocates
+    /// arrival mass among its positive rows. It cannot change survival at
+    /// the cutoff, or stand in for a missing allocation of positive mass.
+    fn scale_live_arrivals(mut rows: Vec<LivePointRow>, arrived: f64) -> Result<Vec<LivePointRow>> {
+        let total: f64 = rows.iter().filter(|row| !row.at_deadline).map(|row| row.probability).sum();
+        Self::validate_live_arrival_mass(arrived, total)?;
+        if total > 0.0 {
+            for row in rows.iter_mut().filter(|row| !row.at_deadline) {
+                row.probability = (row.probability / total) * arrived;
+            }
         }
         Ok(rows)
+    }
+
+    fn validate_live_arrival_mass(arrived: f64, total: f64) -> Result<()> {
+        if !(0.0..=1.0).contains(&arrived)
+            || !(total.is_finite() && total >= 0.0)
+            || (arrived == 0.0) != (total == 0.0)
+        {
+            return Err("Unknown: live review has no consistent arrival mass".into());
+        }
+        Ok(())
     }
 
     /// The service quantity law of `measure`, given its touch outcome.
@@ -1152,11 +1184,7 @@ impl InventoryReview {
         }
         // The background caller creates this review at the representative
         // memory. Rows, continuous densities and running tails share it.
-        let rows = self.rows
-            .iter()
-            .map(|row| self.live_row(row, row.point))
-            .collect::<Result<Vec<_>>>()?;
-        let rows = Self::normalized(rows)?;
+        let rows = self.live_point_rows(work)?;
         let expected_seconds = rows
             .iter()
             .map(|row| row.probability * row.elapsed_seconds)
@@ -7189,6 +7217,79 @@ mod flight_deadline_tests {
     use super::InFlight;
 
     #[test]
+    fn arrival_panel_enclosures_cover_constant_competing_hazards() {
+        use super::PointHazards;
+        let hazards = PointHazards {
+            baseline: vec![0.25], coefficients: vec![vec![]], beta: vec![],
+            total_baseline: 0.5, total_coefficients: vec![],
+            shift: [0.25, 0.0], up_fraction: [0.0; 2],
+        };
+        let mut work = usize::MAX;
+        for (a, b) in [(0.0_f64, 0.125_f64), (1.0, 1.5), (1.0, 1.0)] {
+            let bounds = hazards.arrival_panel_enclosures(a, b, &mut work).unwrap();
+            let mass = 0.5 * ((-0.5 * a).exp() - (-0.5 * b).exp());
+            let moment = 0.5 * ((a + 2.0) * (-0.5 * a).exp() - (b + 2.0) * (-0.5 * b).exp());
+            for &(probability, time) in &bounds[..2] {
+                assert!(probability.contains(mass));
+                assert!(time.contains(moment));
+            }
+            assert_eq!(bounds[2], (super::Interval::point(0.0), super::Interval::point(0.0)));
+        }
+    }
+
+    #[test]
+    fn competing_hazard_segment_preserves_mass_and_conditional_moments() {
+        use super::{PointHazards, PointIntegrals};
+        let hazard = PointHazards {
+            baseline: vec![0.25], coefficients: vec![vec![]], beta: vec![],
+            total_baseline: 0.5, total_coefficients: vec![],
+            shift: [0.25, 0.0], up_fraction: [0.0; 2],
+        };
+        let a = 2.0;
+        let b = a + 1e-8;
+        let mut work = usize::MAX;
+        let actual = hazard.integrals(a, b, None, &mut work).unwrap();
+        let mass = (-0.5_f64 * a).exp() * (-(-0.5 * (b - a)).exp_m1());
+        assert_eq!(actual.channels[0].0 + actual.shifts[0].0, mass);
+        assert_eq!(actual.channels[0], actual.shifts[0]);
+
+        let slow = PointHazards {
+            beta: vec![f64::from_bits(1)], total_coefficients: vec![1.0],
+            total_baseline: 0.0, ..hazard
+        };
+        assert_eq!(slow.compensator_increment(0.0, 0.25), 0.25);
+
+        let mut mock = PointIntegrals {
+            channels: vec![(0.5, 0.25, -0.125)],
+            shifts: [(0.0, 0.0, 0.0); 2],
+            has_price: true,
+            omitted: 0.0,
+        };
+        mock.conserve_arrival_mass(0.25).unwrap();
+        assert_eq!(mock.channels[0], (0.25, 0.125, -0.0625));
+        assert_eq!(mock.omitted, 0.25);
+    }
+
+    #[test]
+    fn live_arrival_normalization_preserves_the_no_arrival_atom() {
+        use super::{InventoryReview, LivePointRow, RowSource};
+        let row = |probability, at_deadline| LivePointRow {
+            probability, at_deadline, elapsed_seconds: 1.0,
+            support_lower_seconds: 0.0, support_upper_seconds: 1.0,
+            source: if at_deadline { RowSource::Deadline } else { RowSource::Channel(0) },
+            aggressor: None, measure: None, touch_changed: false,
+            price_change_ticks: 0.0, carried_ticks: 0.0, memory_offset_ticks: 0.0,
+            bid_after_ticks: 100, ask_after_ticks: 101,
+        };
+        let rows = InventoryReview::scale_live_arrivals(
+            vec![row(0.125, false), row(0.375, false), row(0.75, true)],
+            0.25,
+        ).unwrap();
+        assert_eq!(rows.iter().map(|row| row.probability).collect::<Vec<_>>(), [0.0625, 0.1875, 0.75]);
+        assert!(InventoryReview::scale_live_arrivals(vec![row(0.75, true)], 0.25).is_err());
+    }
+
+    #[test]
     fn terminal_owns_equal_late_and_unanswered_mass() {
         let mut flight = InFlight {
             answers: vec![(0.25, 0.5), (1.0, 0.25), (1.25, 0.125)],
@@ -10625,13 +10726,7 @@ impl PointRowReward {
 /// The hazards of one market state, with the first-arrival integrals of
 /// each time segment memoized across the live order configurations at a cut.
 pub(super) struct InventoryReviewKernel {
-    beta: Vec<f64>,
-    features: Vec<f64>,
-    baseline_parameters: Vec<(f64, Vec<f64>)>,
-    memory_h: Vec<Vec<f64>>,
-    excitation: Vec<Vec<Vec<f64>>>,
     channels: usize,
-    quantity_laws: Vec<AggregateQuantityLaw>,
     /// The hazards of the step; None where the evidence leaves a rate
     /// Unknown, and then the review has no rows.
     point: Option<PointHazards>,
@@ -10640,11 +10735,9 @@ pub(super) struct InventoryReviewKernel {
     /// (`PointIntegrals::omitted`): a bound on the error of a row's mass.
     omitted: f64,
     /// Conditional price response at this cut's memory (K1), and the
-    /// published response it was read from (None: none was supplied).
+    /// identity of the published response it was read from.
     point_prices: Option<PointPrices>,
-    price_response: Option<crate::joint::response::PriceResponse>,
     price_response_version_sha256: Option<String>,
-    representative_potential_ticks: Option<f64>,
 }
 
 /// The published response read at one cut: cᵀΦ(L) once, Ψ(L; h_t), and
@@ -10859,28 +10952,17 @@ impl PointPrices {
 }
 
 impl InventoryReviewKernel {
-    pub(super) fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<Self> {
+    fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<(Self, Vec<StepRow>)> {
         input.validate()?;
         let p = &input.law.parameters;
         let n = p.channels.len();
         let beta_count = p.beta.len();
         let coefficient_count = n.saturating_mul(beta_count);
-        let memory_values = input.memory_h.iter().map(|row| row.len()).sum::<usize>();
-        let excitation_rows = p
-            .excitation
-            .iter()
-            .map(|channel| channel.len())
-            .sum::<usize>();
         let excitation_values = p
             .excitation
             .iter()
             .flat_map(|channel| channel.iter())
             .map(|row| row.len())
-            .sum::<usize>();
-        let weight_values = p
-            .channels
-            .iter()
-            .map(|channel| channel.weights.len())
             .sum::<usize>();
         let mark_bins = p
             .channels
@@ -10897,15 +10979,6 @@ impl InventoryReviewKernel {
             &[
                 (coefficient_count, std::mem::size_of::<f64>()),
                 (beta_count, std::mem::size_of::<f64>()),
-                (input.features.len(), std::mem::size_of::<f64>()),
-                (input.memory_h.len(), std::mem::size_of::<Vec<f64>>()),
-                (memory_values, std::mem::size_of::<f64>()),
-                (n, std::mem::size_of::<(f64, Vec<f64>)>()),
-                (weight_values, std::mem::size_of::<f64>()),
-                (p.excitation.len(), std::mem::size_of::<Vec<Vec<f64>>>()),
-                (excitation_rows, std::mem::size_of::<Vec<f64>>()),
-                (excitation_values, std::mem::size_of::<f64>()),
-                (n, std::mem::size_of::<AggregateQuantityLaw>()),
                 (
                     mark_bins,
                     std::mem::size_of::<crate::joint::hawkes::MarkBin>(),
@@ -10941,59 +11014,21 @@ impl InventoryReviewKernel {
                 }
             }
         }
-        let quantity_laws = p
-            .channels
-            .iter()
-            .map(|channel| AggregateQuantityLaw::new(&channel.marks))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            beta: p.beta.clone(),
-            features: input.features.to_vec(),
-            baseline_parameters: p
-                .channels
-                .iter()
-                .map(|channel| (channel.cap, channel.weights.clone()))
-                .collect(),
+        for channel in &p.channels {
+            validate_aggregate_quantity(&channel.marks)?;
+        }
+        let mut kernel = Self {
             channels: n,
-            memory_h: input.memory_h.to_vec(),
-            excitation: p.excitation.clone(),
             point_prices: PointPrices::new(input),
-            price_response: input.price_response.cloned(),
             price_response_version_sha256: input.price_response_version_sha256.map(str::to_owned),
-            representative_potential_ticks: input.representative_potential_ticks,
-            quantity_laws,
             point: PointHazards::new(input, &baseline_points, &coefficient_points),
             point_cache: std::collections::HashMap::new(),
             omitted: 0.0,
-        })
+        };
+        let rows = kernel.review_rows(input, work)?;
+        Ok((kernel, rows))
     }
-    /// Whether `input` shares this kernel's market state and laws.
-    fn matches(&self, input: &KernelInput<'_>) -> bool {
-        let p = &input.law.parameters;
-        p.channels.len() == self.channels
-            && p.beta == self.beta
-            && self
-                .point
-                .as_ref()
-                .map(|point| (point.shift, point.up_fraction))
-                == PointHazards::shift_law(input.execution)
-            && input.features == self.features.as_slice()
-            && p.channels
-                .iter()
-                .zip(&self.baseline_parameters)
-                .all(|(channel, (cap, weights))| {
-                    channel.cap == *cap && channel.weights.as_slice() == weights.as_slice()
-                })
-            && input.memory_h == self.memory_h
-            && p.excitation == self.excitation
-            && p.channels
-                .iter()
-                .map(|channel| &channel.marks)
-                .eq(self.quantity_laws.iter().map(|law| &law.marks))
-            && input.representative_potential_ticks == self.representative_potential_ticks
-            && input.price_response_version_sha256 == self.price_response_version_sha256.as_deref()
-            && input.price_response == self.price_response.as_ref()
-    }
+
     /// First-arrival integrals of one segment, memoized across the rows and
     /// command nodes of the cut; None when the evidence leaves the hazards
     /// Unknown.
@@ -11028,10 +11063,7 @@ impl InventoryReviewKernel {
         input: &KernelInput<'_>,
         work: &mut dyn SolverWork,
     ) -> Result<Vec<StepRow>> {
-        input.validate()?;
-        if !self.matches(input) {
-            return Err("kernel input does not share the review's market state".into());
-        }
+        // Called only during construction, with its validated input.
         let horizon = input.horizon_seconds;
         work.charge(ARRIVAL_BOUNDARIES_NS.len().saturating_add(2))?;
         reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().saturating_add(2))?;
@@ -11244,6 +11276,8 @@ struct PointHazards {
     baseline: Vec<f64>,
     coefficients: Vec<Vec<f64>>,
     beta: Vec<f64>,
+    total_baseline: f64,
+    total_coefficients: Vec<f64>,
     shift: [f64; 2],
     up_fraction: [f64; 2],
 }
@@ -11261,6 +11295,29 @@ struct PointIntegrals {
 }
 
 impl PointIntegrals {
+    /// Enforce the analytic arrival mass of the complete competing-hazard
+    /// interval. Keep each source's conditional time and carry moments.
+    fn conserve_arrival_mass(&mut self, arrived: f64) -> Result<()> {
+        let total = self.channels.iter().chain(&self.shifts).map(|entry| entry.0).sum();
+        InventoryReview::validate_live_arrival_mass(arrived, total)?;
+        if total == 0.0 {
+            return Ok(());
+        }
+        let mut correction = 0.0_f64;
+        for (mass, time, carry) in self.channels.iter_mut().chain(&mut self.shifts) {
+            let normalized = (*mass / total) * arrived;
+            correction = correction.max((normalized - *mass).abs());
+            *mass = normalized;
+            *time = (*time / total) * arrived;
+            *carry = (*carry / total) * arrived;
+            if !time.is_finite() || !carry.is_finite() {
+                return Err("Unknown: normalized arrival moment is not finite".into());
+            }
+        }
+        self.omitted += correction;
+        Ok(())
+    }
+
     /// The integrals over two adjacent segments: their sum.
     fn plus(&self, other: &Self) -> Self {
         Self {
@@ -11329,32 +11386,129 @@ impl PointHazards {
         {
             return None;
         }
+        let total_baseline = baseline.iter().chain(&shift).sum::<f64>();
+        let total_coefficients: Vec<f64> = (0..beta.len())
+            .map(|k| coefficients.iter().map(|row| row[k]).sum())
+            .collect();
+        if !total_baseline.is_finite() || total_coefficients.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
         Some(Self {
             baseline: baseline.to_vec(),
             coefficients: coefficients.to_vec(),
+            total_baseline,
+            total_coefficients,
             beta,
             shift,
             up_fraction,
         })
     }
 
-    /// Λ(u) = (Σμ + Σν) u + Σ_k C_k (1 − e^{−β_k u}) / β_k from the cut.
-    fn compensator(&self, time: f64) -> f64 {
-        let rate: f64 = self.baseline.iter().sum::<f64>() + self.shift[0] + self.shift[1];
-        let excitation: f64 = self
-            .beta
-            .iter()
-            .enumerate()
-            .map(|(k, &beta)| {
-                let total: f64 = self.coefficients.iter().map(|row| row[k]).sum();
-                total * (-(-beta * time).exp_m1()) / beta
+    /// Λ(b) − Λ(a), formed directly rather than subtracting two nearly
+    /// equal compensators for a short interval late in the review.
+    fn compensator_increment(&self, a: f64, b: f64) -> f64 {
+        let span = b - a;
+        let excitation: f64 = self.beta.iter().zip(&self.total_coefficients)
+            .map(|(&beta, &coefficient)| {
+                let decay = beta * span;
+                let exposure = if decay == 0.0 { span } else { -(-decay).exp_m1() / beta };
+                coefficient * (-beta * a).exp() * exposure
             })
             .sum();
-        rate * time + excitation
+        self.total_baseline * span + excitation
+    }
+
+    fn compensator(&self, time: f64) -> f64 {
+        self.compensator_increment(0.0, time)
     }
 
     fn survival(&self, time: f64) -> f64 {
         (-self.compensator(time)).exp()
+    }
+
+    /// Enclose each source's probability and raw first arrival-time
+    /// moment over a panel for the frozen point hazards. This uses monotone
+    /// integrand bounds and outward arithmetic, independently of the
+    /// embedded Gauss–Kronrod estimate.
+    fn arrival_panel_enclosures(
+        &self,
+        a: f64,
+        b: f64,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<(Interval, Interval)>> {
+        if !(a.is_finite() && b.is_finite() && 0.0 <= a && a <= b) {
+            return Err("invalid competing-hazard panel".into());
+        }
+        let sources = self.baseline.len().saturating_add(self.shift.len());
+        work.charge(sources.saturating_mul(self.beta.len().saturating_add(1)))?;
+        reserve_solver_items::<(Interval, Interval)>(work, sources)?;
+        if a == b {
+            return Ok(vec![(Interval::point(0.0), Interval::point(0.0)); sources]);
+        }
+        reserve_solver_items::<(Interval, Interval)>(work, self.beta.len())?;
+        let decays = self.beta.iter().map(|&beta| {
+            let rate = Interval::point(beta);
+            Ok((
+                Self::decay_enclosure(rate.scale(a)?.max(Interval::point(0.0)))?,
+                Self::decay_enclosure(rate.scale(b)?.max(Interval::point(0.0)))?,
+            ))
+        }).collect::<Result<Vec<_>>>()?;
+        let bound = |time: f64, end: usize| -> Result<Interval> {
+            let clock = Interval::point(time);
+            let mut cumulative = Interval::point(0.0);
+            for &rate in self.baseline.iter().chain(&self.shift) {
+                cumulative = cumulative.add(clock.scale(rate)?)?;
+            }
+            for coefficients in &self.coefficients {
+                for (&coefficient, &(left, right)) in coefficients.iter().zip(&decays) {
+                    let decay = if end == 0 { left } else { right };
+                    let support = Interval::new(decay.lower, 1.0)?;
+                    cumulative = cumulative.add(clock.scale(coefficient)?.mul(support)?)?;
+                }
+            }
+            Self::decay_enclosure(cumulative.max(Interval::point(0.0)))
+        };
+        let left_survival = bound(a, 0)?;
+        let right_survival = bound(b, 1)?;
+        let span = Interval::point(b).sub(Interval::point(a))?.max(Interval::point(0.0));
+        let time_support = Interval::new(a, b)?;
+        let mut out = Vec::with_capacity(sources);
+        let mut append = |baseline: f64, coefficients: &[f64]| -> Result<()> {
+            let (mut left, mut right) = (Interval::point(baseline), Interval::point(baseline));
+            for (&coefficient, &(at_a, at_b)) in coefficients.iter().zip(&decays) {
+                left = left.add(at_a.scale(coefficient)?)?;
+                right = right.add(at_b.scale(coefficient)?)?;
+            }
+            let minimum = right.mul(right_survival)?.lower.max(0.0);
+            let maximum = left.mul(left_survival)?.upper;
+            let mass = span.mul(Interval::new(minimum, maximum)?)?.clamp(0.0, 1.0)?;
+            out.push((mass, mass.mul(time_support)?.max(Interval::point(0.0))));
+            Ok(())
+        };
+        for (&rate, coefficients) in self.baseline.iter().zip(&self.coefficients) {
+            append(rate, coefficients)?;
+        }
+        for &rate in &self.shift {
+            append(rate, &[])?;
+        }
+        Ok(out)
+    }
+
+    /// For x ≥ 0, max(0, 1 − x) ≤ exp(−x) ≤ 1 / (1 + x).
+    /// Apply this at x/256, then square the enclosure eight times.
+    fn decay_enclosure(x: Interval) -> Result<Interval> {
+        if x.lower < 0.0 {
+            return Err("negative decay argument".into());
+        }
+        let one = Interval::point(1.0);
+        let reduced = x.scale(1.0 / 256.0)?.max(Interval::point(0.0));
+        let lower = one.sub(reduced)?.lower.max(0.0);
+        let upper = one.div_positive(one.add(reduced)?)?.upper.min(1.0);
+        let mut decay = Interval::new(lower, upper)?;
+        for _ in 0..8 {
+            decay = decay.square()?.clamp(0.0, 1.0)?;
+        }
+        Ok(decay)
     }
 
     /// Integrate mass, time and price against the same competing-event
@@ -11434,7 +11588,7 @@ impl PointHazards {
             .map(|(&baseline, row)| omitted_of(baseline, row))
             .chain(self.shift.iter().map(|&rate| omitted_of(rate, &none)))
             .fold(0.0, f64::max);
-        Ok(PointIntegrals {
+        let mut integrals = PointIntegrals {
             channels: self
                 .baseline
                 .iter()
@@ -11444,7 +11598,26 @@ impl PointHazards {
             shifts: [source(self.shift[0], &none), source(self.shift[1], &none)],
             has_price: carry.is_some(),
             omitted,
-        })
+        };
+        let arrived = start * (-(-self.compensator_increment(a, b)).exp_m1());
+        let source_count = integrals.channels.len() + integrals.shifts.len();
+        let raw_total: f64 = integrals.channels.iter().chain(&integrals.shifts)
+            .map(|row| row.0).sum();
+        let normalization_discrepancy = (raw_total - arrived).abs();
+        let embedded_budget = source_count as f64
+            * (integrals.omitted + 4.0 * f64::EPSILON * raw_total.max(arrived));
+        integrals.conserve_arrival_mass(arrived)?;
+        // A larger discrepancy calls for an independent enclosure check.
+        // Passing does not certify the fitted law or the price-carry moment.
+        if normalization_discrepancy > embedded_budget {
+            let bounds = self.arrival_panel_enclosures(a, b, work)?;
+            for (row, (mass, time)) in integrals.channels.iter().chain(&integrals.shifts).zip(bounds) {
+                if !mass.contains(row.0) || !time.contains(row.1) {
+                    return Err("Unknown: competing arrival estimate leaves its panel enclosure".into());
+                }
+            }
+        }
+        Ok(integrals)
     }
 }
 
@@ -11571,36 +11744,27 @@ fn gauss_kronrod(
     Ok((total, omitted))
 }
 
-/// A public aggregate channel describes one notification with a positive
-/// quantity. Normalize the fitted bin weights inside the quantity law.
-struct AggregateQuantityLaw {
-    marks: crate::joint::hawkes::MarkLaw,
-}
-
-impl AggregateQuantityLaw {
-    fn new(marks: &crate::joint::hawkes::MarkLaw) -> Result<Self> {
-        if marks
+/// A public aggregate channel describes one notification at one price.
+fn validate_aggregate_quantity(marks: &crate::joint::hawkes::MarkLaw) -> Result<()> {
+    if marks
+        .bins
+        .iter()
+        .any(|bin| bin.offset != 0 && bin.probability > 0.0)
+        || (marks.tail_offset != 0 && marks.tail_probability > 0.0)
+    {
+        return Err("Unknown: aggregate quantity law has unsupported price offsets".into());
+    }
+    let total_weight = Interval::sum(
+        marks
             .bins
             .iter()
-            .any(|bin| bin.offset != 0 && bin.probability > 0.0)
-            || (marks.tail_offset != 0 && marks.tail_probability > 0.0)
-        {
-            return Err("Unknown: aggregate quantity law has unsupported price offsets".into());
-        }
-        let total_weight = Interval::sum(
-            marks
-                .bins
-                .iter()
-                .map(|bin| Interval::point(bin.probability))
-                .chain(std::iter::once(Interval::point(marks.tail_probability))),
-        )?;
-        if total_weight.lower <= 0.0 {
-            return Err("Unknown: aggregate quantity law lacks positive total weight".into());
-        }
-        Ok(Self {
-            marks: marks.clone(),
-        })
+            .map(|bin| Interval::point(bin.probability))
+            .chain(std::iter::once(Interval::point(marks.tail_probability))),
+    )?;
+    if total_weight.lower <= 0.0 {
+        return Err("Unknown: aggregate quantity law lacks positive total weight".into());
     }
+    Ok(())
 }
 
 #[cfg(test)]

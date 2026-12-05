@@ -942,7 +942,10 @@ impl InventoryValues {
         let far = self.far.as_ref()?;
         Some(self.covered_indices((lots, lots)).and_then(|(state, _)| {
             let rate = self.common_rate[state].ok_or("Unknown: far gain error is missing for this state")?;
-            Ok((far.gain[state], far.bias[state], far.bound, (far.gain_error + rate).next_up(), far.constants[state]))
+            let value_error = Interval::point(far.bound)
+                .add(Interval::point(self.reference_error[state]))?
+                .upper;
+            Ok((far.gain[state], far.bias[state], value_error, (far.gain_error + rate).next_up(), far.constants[state]))
         }))
     }
 
@@ -957,22 +960,47 @@ impl InventoryValues {
     pub fn same_time_difference(&self, origin: i64, target: i64, remaining_seconds: f64) -> Result<Interval> {
         let (origin, _) = self.covered_indices((origin, origin))?;
         let (target, _) = self.covered_indices((target, target))?;
-        if !(0.0 <= remaining_seconds && remaining_seconds <= self.horizon) {
+        let (Some(&first), Some(&last)) = (self.nodes.first(), self.nodes.last()) else {
+            return Err("Unknown: inventory values lack time nodes".into());
+        };
+        if !(first <= remaining_seconds && remaining_seconds <= last) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
         if origin == target {
             return Ok(Interval::point(0.0));
         }
-        let difference = |node: usize| self.scores[node][target] - self.scores[node][origin];
-        let at = self.nodes.partition_point(|&time| time < remaining_seconds);
-        if self.nodes.get(at) == Some(&remaining_seconds) {
-            return Ok(Interval::point(difference(at)));
+        if !self.comparable(origin, target) {
+            return Err("Unknown: same-time inventory jump crosses closed classes".into());
         }
-        let segment = at.checked_sub(1).filter(|&segment| segment < self.errors.len())
-            .ok_or("Unknown: same-time inventory jump lacks value coverage")?;
-        let (left, right) = (difference(segment), difference(segment + 1));
-        let error = self.errors[segment][origin] + self.errors[segment][target];
-        Interval::new(left.min(right) - error, left.max(right) + error)
+        let difference = |node: usize| {
+            Interval::point(self.scores[node][target]).sub(Interval::point(self.scores[node][origin]))
+        };
+        let at = self.nodes.partition_point(|&time| time < remaining_seconds);
+        let (span, left) = if self.nodes[at] == remaining_seconds {
+            (difference(at)?, at)
+        } else {
+            let left = at - 1;
+            let cash = Interval::point(self.settlements[at][target])
+                .sub(Interval::point(self.settlements[at][origin]))?;
+            (difference(left)?.hull(difference(at)?.sub(cash)?), left)
+        };
+        let state_error = |state: usize| -> Result<Interval> {
+            let mut local = self.value_errors[at][state];
+            let mut band = 0.0;
+            if left != at {
+                local = local.max(self.value_errors[left][state]);
+                band = self.errors[left][state].max(self.segment_errors[left][state]);
+            }
+            let rate = self.common_rate[state].ok_or("Unknown: inventory value-rate error is missing")?;
+            let spread = self.common_spread[state].ok_or("Unknown: inventory value-spread error is missing")?;
+            Interval::point(self.reference_error[state])
+                .add(Interval::point(local))?
+                .add(Interval::point(band))?
+                .add(Interval::point(rate).mul(Interval::point(remaining_seconds))?)?
+                .add(Interval::point(spread))
+        };
+        let radius = state_error(origin)?.add(state_error(target)?)?.upper;
+        span.add(Interval::new(-radius, radius)?)
     }
 
 }
@@ -993,6 +1021,11 @@ impl InventoryValues {
         if !(earliest.is_finite() && latest.is_finite() && 0.0 <= earliest && earliest <= latest && latest <= self.horizon) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
+        if self.nodes.first().is_none_or(|&first| earliest < first)
+            || self.nodes.last().is_none_or(|&last| latest > last)
+        {
+            return Err("Unknown: inventory value window exceeds published time nodes".into());
+        }
         let (start, end) = self.covered_indices((*lots.start(), *lots.end()))?;
         let reads = self.reads.0.get().ok_or("published inventory reads were not prepared")?;
         let first = self.nodes.partition_point(|&time| time <= earliest).saturating_sub(1);
@@ -1001,8 +1034,11 @@ impl InventoryValues {
         let depth = (usize::BITS - (last - first).leading_zeros()) as usize;
         work.charge(pairs.saturating_mul((depth * depth).max(1)))?;
         reserve_solver_items::<f64>(work, pairs)?;
+        reserve_solver_items::<Option<f64>>(work, pairs)?;
         let certified_steps: Vec<_> = (start..end)
-            .map(|pair| self.certified_step_error(first, last, pair))
+            .map(|pair| {
+                if reads.cross[pair] { None } else { self.certified_step_error(first, last, pair) }
+            })
             .collect();
         let steps: Vec<_> = (start..end)
             .map(|pair| {
@@ -1205,7 +1241,7 @@ impl PointValueStrip<'_> {
                 .min(self.values.segment_errors.len());
             let mut absolute_value_error = 0.0_f64;
             for state in self.start..state_end {
-                let mut state_error = Interval::point(self.values.reference_error[state]);
+                let mut state_error = Interval::point(0.0);
                 for node in self.first..node_end {
                     state_error =
                         state_error.max(Interval::point(self.values.value_errors[node][state]));
@@ -1215,16 +1251,15 @@ impl PointValueStrip<'_> {
                         .add(Interval::point(self.values.errors[segment][state]))?;
                     state_error = state_error.max(segment_error);
                 }
-                if self.values.far.is_some() {
-                    let rate = self.values.common_rate[state]
-                        .ok_or("Unknown: signed-mass rounding lacks a far value-rate bound")?;
-                    let spread = self.values.common_spread[state]
-                        .ok_or("Unknown: signed-mass rounding lacks a far value-spread bound")?;
-                    let far_error = Interval::point(rate)
-                        .mul(Interval::point(self.values.horizon))?
-                        .add(Interval::point(spread))?;
-                    state_error = state_error.add(far_error)?;
-                }
+                state_error = state_error.add(Interval::point(self.values.reference_error[state]))?;
+                let rate = self.values.common_rate[state]
+                    .ok_or("Unknown: signed-mass rounding lacks a value-rate bound")?;
+                let spread = self.values.common_spread[state]
+                    .ok_or("Unknown: signed-mass rounding lacks a value-spread bound")?;
+                let common_error = Interval::point(rate)
+                    .mul(Interval::point(self.values.horizon))?
+                    .add(Interval::point(spread))?;
+                state_error = state_error.add(common_error)?;
                 if !state_error.upper.is_finite() || state_error.lower < 0.0 {
                     return Err(
                         "Unknown: signed-mass rounding lacks a finite absolute value bound".into(),
@@ -2051,6 +2086,24 @@ impl InventoryPolicy {
     /// before its latest (`calendar::CalendarInputs::funding_window`).
     fn funding_window(&self) -> f64 {
         self.funding.iter().map(|cash| (cash.earliest_remaining_seconds - cash.remaining_seconds).max(0.0)).fold(0.0_f64, f64::max)
+    }
+
+    /// Bound the change in a fixed reference policy's cash over its horizon.
+    /// Each settlement is paid at most once, at a reachable inventory on
+    /// the policy lattice. Averaging over paths cannot exceed the sum of
+    /// the worst per-settlement discrepancies.
+    fn funding_cash_error(&self, work: &mut dyn SolverWork) -> Result<Interval> {
+        let mut error = Interval::point(0.0);
+        for settlement in &self.funding {
+            work.charge(self.states.len())?;
+            let mut worst = 0.0_f64;
+            for (state, cash) in self.states.iter().zip(&settlement.cash_by_state) {
+                let discrepancy = cash.sub(Interval::point(settlement.cash.at(state.lots)))?;
+                worst = worst.max(discrepancy.lower.abs()).max(discrepancy.upper.abs());
+            }
+            error = error.add(Interval::point(worst))?;
+        }
+        Ok(error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3719,7 +3772,12 @@ impl InventoryPolicy {
         let gain_tolerance = reference.gain_residual + f64::EPSILON * gain_scale;
         work.charge(count.saturating_mul(4))?;
         let mut choices = Vec::with_capacity(count);
-        let reference_error = vec![reference.forward_error; count];
+        // The calendar uses point settlement cash. Add the signed cash
+        // support's width around that point independently of calendar and
+        // clock errors, including when publishing the far-horizon fallback.
+        let reference_error = Interval::point(reference.forward_error)
+            .add(self.funding_cash_error(work)?)?
+            .upper;
         let (mut proven, mut unproven, mut largest_reference_drift) = (0usize, Vec::new(), 0.0_f64);
         for at in 0..count {
             let law = published[at];
@@ -3773,7 +3831,7 @@ impl InventoryPolicy {
             }
             choices.push(ReferenceChoice { law: law.clone(), runner_up });
         }
-        values.reference_error = reference_error;
+        values.reference_error.fill(reference_error);
         let ordering = (!improve).then(|| OrderingCheck { proven, unproven, largest_reference_drift });
         // The opportunity law of the published policy (`OpportunityLaw`).
         plan.begin(stages[3], work)?;
@@ -3961,6 +4019,54 @@ mod tests {
     use super::{InventoryBoundary, InventoryValues, OperatingConstraints, OrderingCheck};
 
     #[test]
+    fn funding_cash_envelope_covers_each_settlement_once() {
+        use super::{Interval, InventoryFunding, InventoryPolicy, InventoryState, ValueVector};
+        use crate::facts::SettlementCash;
+
+        let states = [-1, 0, 1].into_iter().map(|lots| InventoryState {
+            lots,
+            wait: (0.0, 1.0),
+            disposal: ValueVector::zero(),
+            reference_action: None,
+        }).collect();
+        let settlement = |time, per_long_lot, cash_by_state| InventoryFunding {
+            earliest_ns: time,
+            earliest_remaining_seconds: time as f64,
+            settlement_ns: time,
+            remaining_seconds: time as f64,
+            cash_by_state,
+            cash: SettlementCash {
+                per_long_lot,
+                conditional_per_long_lot: [(1, 2.0 * per_long_lot)].into(),
+            },
+        };
+        let mut policy = InventoryPolicy {
+            states,
+            funding: vec![
+                settlement(2, 1.0, vec![
+                    Interval { lower: -1.25, upper: -1.0 },
+                    Interval::point(0.0),
+                    Interval { lower: 1.5, upper: 2.0 },
+                ]),
+                settlement(1, -1.0, vec![
+                    Interval { lower: 1.0, upper: 1.75 },
+                    Interval::point(0.0),
+                    Interval::point(-2.0),
+                ]),
+            ],
+            maximum_solver_work: usize::MAX,
+            terminal_points: vec![None; 3],
+        };
+        let mut work = usize::MAX;
+        let error = policy.funding_cash_error(&mut work).unwrap();
+        assert!(error.contains(1.25));
+        assert!(error.upper < 1.25 + 1e-12);
+
+        policy.funding.clear();
+        assert_eq!(policy.funding_cash_error(&mut work).unwrap(), Interval::point(0.0));
+    }
+
+    #[test]
     fn ordering_check_round_trips_reference_drift() {
         let check = OrderingCheck {
             proven: 2,
@@ -4008,6 +4114,15 @@ mod tests {
         let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
         recovered.validate(&boundary, values.horizon, &constraints).unwrap();
         assert_eq!(recovered, values);
+        assert!(recovered.point_strip(-2..=-1, 0.0, recovered.nodes[0], &mut work).is_err());
+        assert!(recovered.same_time_difference(-1, 0, recovered.nodes[0]).is_err());
+        let jump = recovered.same_time_difference(-2, -1, recovered.nodes[0]).unwrap();
+        assert!(jump.contains(-0.5) && jump.contains(0.5));
+        let across_funding = recovered.same_time_difference(
+            -2, -1, (recovered.nodes[2] + recovered.nodes[3]) / 2.0,
+        ).unwrap();
+        let before_funding = (recovered.scores[3][1] - recovered.scores[3][0]) - 0.75;
+        assert!(across_funding.contains(before_funding));
         for first in 0..values.nodes.len() {
             for last in first..values.nodes.len() {
                 let strip = recovered.point_strip(-1..=1, values.nodes[first], values.nodes[last], &mut work).unwrap();

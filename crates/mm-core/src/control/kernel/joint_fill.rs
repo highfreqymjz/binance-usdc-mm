@@ -58,6 +58,7 @@ pub(super) fn service_atoms(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Order {
     pub generation: u64,
+    pub price_ticks: i64,
     pub ahead: u64,
     pub remaining: u64,
 }
@@ -67,6 +68,7 @@ pub(crate) struct State {
     /// Index of the full public conditioning state, including the book and
     /// Hawkes memory. Interning may share only identical conditional laws.
     pub market: usize,
+    /// Absolute nanoseconds on the same clock as the event and horizon.
     pub time: u64,
     pub orders: [Option<Order>; 2],
     pub pending: [Option<PendingCommand>; 2],
@@ -76,11 +78,13 @@ pub(crate) struct State {
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
+    /// The latest Funding settlement included in this path's reward.
+    pub last_funding_ns: Option<u64>,
 }
 
 /// The command identity and the generation whose venue outcome is expected.
-/// Keeping both in the state prevents a late receipt from being applied to
-/// whichever order happens to occupy the side later.
+/// For Amend, generation is the proposed replacement; the command kind
+/// also keeps the exact generation it targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PendingCommand {
     pub id: u64,
@@ -92,25 +96,33 @@ pub(crate) struct PendingCommand {
 pub(crate) enum CommandKind {
     Post,
     Cancel,
-    Amend,
+    Amend { previous_generation: u64 },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fill {
     pub side: usize,
     pub generation: u64,
+    pub price_ticks: i64,
     pub lots: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     MarkVariation { ticks_squared: f64 },
+    /// Signed cash per long lot conditional on this settlement's Mark and
+    /// rate. Its position among changes determines the booked inventory.
+    Funding { settlement_ns: u64, per_long_lot: f64 },
+    /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
+        price_ticks: i64,
         lots: u64,
     },
+    /// Identified ordinary service at this passive level.
     Serve {
         side: usize,
+        price_ticks: i64,
         lots: u64,
     },
     ServeGeneration {
@@ -150,7 +162,7 @@ impl State {
 
     fn apply(&mut self, change: Change) -> Result<Option<Fill>> {
         let side = match change {
-            Change::MarkVariation { .. } => return Ok(None),
+            Change::MarkVariation { .. } | Change::Funding { .. } => return Ok(None),
             Change::RemoveAhead { side, .. }
             | Change::Serve { side, .. }
             | Change::ServeGeneration { side, .. }
@@ -162,13 +174,21 @@ impl State {
             .orders
             .get_mut(side)
             .ok_or("unknown side of joint event")?;
+        if let Change::RemoveAhead { price_ticks, .. } | Change::Serve { price_ticks, .. } = change {
+            if price_ticks <= 0 {
+                return Err("invalid price of public joint event".into());
+            }
+            if order.is_none_or(|working| working.price_ticks != price_ticks) {
+                return Ok(None);
+            }
+        }
         if let Change::ServeGeneration { generation, .. } = change
             && order.is_none_or(|working| working.generation != generation)
         {
             return Err("joint service generation mismatch".into());
         }
         match change {
-            Change::MarkVariation { .. } => unreachable!(),
+            Change::MarkVariation { .. } | Change::Funding { .. } => unreachable!(),
             Change::RemoveAhead { lots, .. } => {
                 if let Some(order) = order {
                     order.ahead = order.ahead.saturating_sub(lots);
@@ -180,6 +200,7 @@ impl State {
                 };
                 let fill = lots.saturating_sub(working.ahead).min(working.remaining);
                 let generation = working.generation;
+                let price_ticks = working.price_ticks;
                 working.ahead = working.ahead.saturating_sub(lots);
                 working.remaining -= fill;
                 self.fills[side] = self.fills[side]
@@ -196,6 +217,7 @@ impl State {
                 return Ok((fill > 0).then_some(Fill {
                     side,
                     generation,
+                    price_ticks,
                     lots: fill,
                 }));
             }
@@ -211,11 +233,6 @@ impl State {
                 if self.awaiting_receipt[side] {
                     return Err("joint command generation mismatch".into());
                 }
-                if matches!(change, Change::Resolve { .. }) {
-                    self.pending[side] = None;
-                } else {
-                    self.awaiting_receipt[side] = true;
-                }
                 match effect {
                     Effect::Reject => {}
                     Effect::Cancel
@@ -230,23 +247,29 @@ impl State {
                         return Err("joint cancel effect does not match its command".into());
                     }
                     Effect::Replace(next) => {
-                        let old_generation_is_live = order.is_some_and(|old| {
-                            old.generation < next.generation
-                                && (pending.kind != CommandKind::Amend
-                                    || old.generation < pending.generation)
-                        });
-                        if next.remaining == 0
+                        let can_replace = match pending.kind {
+                            CommandKind::Post => order.is_none(),
+                            CommandKind::Cancel => false,
+                            CommandKind::Amend { previous_generation } => {
+                                previous_generation < next.generation
+                                    && order.is_some_and(|old| old.generation == previous_generation)
+                            }
+                        };
+                        if next.price_ticks <= 0
+                            || next.remaining == 0
+                            || next.generation == 0
                             || next.generation != pending.generation
-                            || pending.kind == CommandKind::Cancel
-                            || (pending.kind == CommandKind::Post && order.is_some())
-                            || (pending.kind == CommandKind::Amend && !old_generation_is_live)
-                            || (pending.kind == CommandKind::Post && next.generation == 0)
-                            || order.is_some_and(|old| old.generation >= next.generation)
+                            || !can_replace
                         {
                             return Err("invalid replacement generation".into());
                         }
                         *order = Some(next);
                     }
+                }
+                if matches!(change, Change::Resolve { .. }) {
+                    self.pending[side] = None;
+                } else {
+                    self.awaiting_receipt[side] = true;
                 }
             }
             Change::Receipt { command, .. } => {
@@ -279,13 +302,42 @@ pub(crate) struct Event {
 /// inventory reads are valid only when the other continuation coordinates
 /// coincide; callers needing those coordinates can read the states instead.
 pub(crate) struct TerminalLaw {
+    horizon: u64,
     pub states: BTreeMap<State, f64>,
-    /// Expected sum of conditional edge rewards up to this horizon.
+    /// Expected sum of conditional edge rewards and Funding up to this horizon.
     pub period_reward: f64,
     pub risk: super::super::reward::PathRiskMoments,
 }
 
 impl TerminalLaw {
+    /// K6 point value for a stopped-work law propagated to the actual
+    /// disposal boundary. Before that boundary work must be fully settled.
+    /// At the boundary the disposal value receives the full state, including
+    /// any remaining obligations. The supplied period reward is already net.
+    pub(crate) fn stopped_value(
+        &self,
+        mut empty: impl FnMut(&State, u64) -> Result<f64>,
+        mut disposal: impl FnMut(&State) -> Result<f64>,
+        work: &mut dyn SolverWork,
+    ) -> Result<f64> {
+        work.charge(self.states.len())?;
+        let mut value = self.period_reward;
+        for (state, mass) in &self.states {
+            let continuation = if state.time == self.horizon {
+                disposal(state)?
+            } else if state.time < self.horizon && state.settled() {
+                empty(state, self.horizon - state.time)?
+            } else {
+                return Err("joint path stopped before settlement or after the deadline".into());
+            };
+            value += mass * continuation;
+            if !value.is_finite() {
+                return Err("non-finite joint stopping value".into());
+            }
+        }
+        Ok(value)
+    }
+
     pub fn tail(&self, bid: u64, ask: u64) -> f64 {
         self.joint_tail(bid, ask)
     }
@@ -410,18 +462,19 @@ impl TerminalLaw {
                 .states
                 .keys()
                 .any(|s| {
-                    (s.time, s.market, s.orders, s.pending, s.awaiting_receipt)
+                    (s.time, s.market, s.orders, s.pending, s.awaiting_receipt, s.last_funding_ns)
                         != (
                             first.time,
                             first.market,
                             first.orders,
                             first.pending,
                             first.awaiting_receipt,
+                            first.last_funding_ns,
                         )
                 })
             {
                 return Err(
-                    "scalar joint inventory cross needs a common terminal time, market, and order obligation".into(),
+                    "scalar joint inventory cross needs common terminal time, market, order obligations, and Funding history".into(),
                 );
             }
         }
@@ -485,6 +538,8 @@ pub(crate) fn propagate(
 
 /// The edge payoff sees the pre-event inventory, the marked holding time,
 /// and the successor obligations. Weight it before merging successors.
+/// Funding changes are booked by the kernel; the callback supplies the
+/// other reward terms.
 pub(crate) fn propagate_reward(
     start: State,
     horizon: u64,
@@ -523,6 +578,7 @@ pub(crate) fn stopped_work(
 
 /// Resolve all reachable work from one identified initial law. Initial
 /// masses are joint atoms, including the two queue positions and commands.
+/// The reward callback omits Funding changes, which the kernel books.
 pub(crate) fn stopped_work_from(
     initial: impl IntoIterator<Item = (State, f64)>,
     horizon: u64,
@@ -558,19 +614,19 @@ fn propagate_until(
                     if pending.generation == 0 {
                         return true;
                     }
-                    match (pending.kind, state.orders[side], state.awaiting_receipt[side]) {
-                        (_, None, _) => false,
-                        (CommandKind::Cancel, Some(order), _) => {
-                            order.generation != pending.generation
+                    let generation = state.orders[side].map(|order| order.generation);
+                    let awaiting = state.awaiting_receipt[side];
+                    match pending.kind {
+                        CommandKind::Cancel => generation.is_some_and(|g| g != pending.generation),
+                        CommandKind::Post => {
+                            generation.is_some_and(|g| !awaiting || g != pending.generation)
                         }
-                        (CommandKind::Post | CommandKind::Amend, Some(order), true) => {
-                            order.generation != pending.generation
-                                && (pending.kind == CommandKind::Post
-                                    || order.generation > pending.generation)
-                        }
-                        (CommandKind::Post, Some(_), false) => true,
-                        (CommandKind::Amend, Some(order), false) => {
-                            order.generation >= pending.generation
+                        CommandKind::Amend { previous_generation } => {
+                            previous_generation == 0
+                                || previous_generation >= pending.generation
+                                || generation.is_some_and(|g| {
+                                    g != previous_generation && !(awaiting && g == pending.generation)
+                                })
                         }
                     }
                 })
@@ -579,7 +635,7 @@ fn propagate_until(
                 .orders
                 .iter()
                 .flatten()
-                .any(|order| order.remaining == 0)
+                .any(|order| order.remaining == 0 || order.price_ticks <= 0)
         {
             return Err("invalid initial joint state or mass".into());
         }
@@ -629,7 +685,22 @@ fn propagate_until(
             work.charge(row.changes.len())?;
             fills.clear();
             let weight = mass * row.mass;
+            if weight == 0.0 {
+                return Err("positive joint path mass underflowed".into());
+            }
+            let mut funding = 0.0;
             for &change in &row.changes {
+                if let Change::Funding { settlement_ns, per_long_lot } = change {
+                    if settlement_ns != row.time
+                        || !per_long_lot.is_finite()
+                        || next.last_funding_ns.is_some_and(|booked| settlement_ns <= booked)
+                    {
+                        return Err("invalid or repeated joint Funding settlement".into());
+                    }
+                    next.last_funding_ns = Some(settlement_ns);
+                    funding += per_long_lot * next.inventory as f64;
+                    continue;
+                }
                 if let Change::MarkVariation { ticks_squared } = change {
                     if !ticks_squared.is_finite() || ticks_squared < 0.0 {
                         return Err("invalid joint Official Mark variation".into());
@@ -649,10 +720,7 @@ fn propagate_until(
                     fills.push(fill);
                 }
             }
-            if weight == 0.0 {
-                continue;
-            }
-            period_reward += weight * reward(&state, &row, &next, &fills)?;
+            period_reward += weight * (funding + reward(&state, &row, &next, &fills)?);
             if !period_reward.is_finite() {
                 return Err("invalid joint period reward".into());
             }
@@ -664,6 +732,7 @@ fn propagate_until(
         }
     }
     Ok(TerminalLaw {
+        horizon,
         states: terminal,
         period_reward,
         risk,
@@ -680,6 +749,7 @@ mod tests {
             time: 0,
             orders: [Some(Order {
                 generation: 1,
+                price_ticks: 100,
                 ahead: 0,
                 remaining: 1,
             }); 2],
@@ -687,6 +757,7 @@ mod tests {
             awaiting_receipt: [false; 2],
             fills: [0; 2],
             inventory: 0,
+            last_funding_ns: None,
         }
     }
 
@@ -704,8 +775,8 @@ mod tests {
                         mass: 0.5,
                         market: 0,
                         changes: vec![
-                            Change::Serve { side: 0, lots: 1 },
-                            Change::Serve { side: 1, lots: 1 },
+                            Change::Serve { side: 0, price_ticks: 100, lots: 1 },
+                            Change::Serve { side: 1, price_ticks: 100, lots: 1 },
                         ],
                     })
                     .collect())
@@ -720,6 +791,44 @@ mod tests {
             .inventory_cross_at(0, |s, q| Ok(-(s.time as f64) * q.pow(2) as f64))
             .unwrap();
         assert_eq!(cross, 4.0);
+    }
+
+    #[test]
+    fn cutoff_uses_disposal_for_both_settled_and_outstanding_orders() {
+        let mut state = start();
+        state.orders[1] = None;
+        let mut budget = usize::MAX;
+        let law = stopped_work(
+            state,
+            4,
+            |_| Ok([(1, true), (4, true), (4, false)].into_iter().map(|(time, fill)| Event {
+                mass: if time == 1 { 0.5 } else { 0.25 },
+                time,
+                market: 0,
+                changes: if fill { vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }] } else { vec![] },
+            }).collect()),
+            |_, _, _| Ok(2.0),
+            &mut budget,
+        ).unwrap();
+
+        let value = law.stopped_value(
+            |end, remaining| {
+                assert!(end.settled());
+                assert_eq!(remaining, 3);
+                Ok(6.0)
+            },
+            |end| {
+                assert_eq!(end.time, 4);
+                Ok(if end.settled() { 4.0 } else { -8.0 })
+            },
+            &mut budget,
+        ).unwrap();
+        assert_eq!(value, 4.0);
+        assert!(law.stopped_value(
+            |_, _| Ok(6.0),
+            |end| if end.settled() { Ok(4.0) } else { Err("missing disposal value".into()) },
+            &mut budget,
+        ).is_err());
     }
 
     #[test]
@@ -759,12 +868,12 @@ mod tests {
         )
         .unwrap();
         let empty_value = |remaining: u64| remaining as f64;
-        let stopped = law
-            .states
-            .iter()
-            .map(|(s, p)| p * empty_value(horizon - s.time))
-            .sum::<f64>();
-        assert_eq!(law.period_reward + stopped - empty_value(horizon), -1.0);
+        let stopped = law.stopped_value(
+            |_, remaining| Ok(empty_value(remaining)),
+            |_| unreachable!("the cancellation settled before the deadline"),
+            &mut budget,
+        ).unwrap();
+        assert_eq!(stopped - empty_value(horizon), -1.0);
     }
 
     #[test]
@@ -778,7 +887,7 @@ mod tests {
                     time,
                     mass,
                     market: 0,
-                    changes: vec![Change::Serve { side, lots: 1 }],
+                    changes: vec![Change::Serve { side, price_ticks: 100, lots: 1 }],
                 };
                 if s.time == 0 {
                     Ok(vec![service(1, 0, 0.5), service(3, 0, 0.5)])
@@ -799,11 +908,13 @@ mod tests {
     fn partial_fill_before_command_effect_changes_the_same_time_value() {
         let old = Order {
             generation: 1,
+            price_ticks: 100,
             ahead: 1,
             remaining: 3,
         };
         let replacement = Order {
             generation: 2,
+            price_ticks: 101,
             ahead: 2,
             remaining: 2,
         };
@@ -815,7 +926,7 @@ mod tests {
                 kind: if matches!(effect, Effect::Cancel) {
                     CommandKind::Cancel
                 } else {
-                    CommandKind::Amend
+                    CommandKind::Amend { previous_generation: old.generation }
                 },
                 generation: if matches!(effect, Effect::Cancel) {
                     old.generation
@@ -829,7 +940,7 @@ mod tests {
                 3,
                 |s| {
                     let changes = match s.time {
-                        0 => vec![Change::Serve { side: 0, lots: 2 }],
+                        0 => vec![Change::Serve { side: 0, price_ticks: 100, lots: 2 }],
                         1 => effect
                             .into_iter()
                             .map(|effect| Change::Resolve {
@@ -839,8 +950,12 @@ mod tests {
                             })
                             .collect(),
                         _ => vec![
-                            Change::RemoveAhead { side: 0, lots: 1 },
-                            Change::Serve { side: 0, lots: 2 },
+                            Change::RemoveAhead {
+                                side: 0, price_ticks: s.orders[0].map_or(100, |order| order.price_ticks), lots: 1,
+                            },
+                            Change::Serve {
+                                side: 0, price_ticks: s.orders[0].map_or(100, |order| order.price_ticks), lots: 2,
+                            },
                         ],
                     };
                     Ok(vec![Event {
@@ -866,10 +981,93 @@ mod tests {
     }
 
     #[test]
+    fn joint_paths_keep_order_price_until_the_fill_cash_is_booked() {
+        let mut bid = start();
+        bid.orders[1] = None;
+        let mut higher_bid = bid;
+        higher_bid.orders[0].as_mut().unwrap().price_ticks += 2;
+        let mut expanded = 0;
+        let mut budget = usize::MAX;
+        let law = stopped_work_from(
+            [(bid, 0.5), (higher_bid, 0.5)],
+            1,
+            |state, _| {
+                expanded += 1;
+                Ok(vec![Event {
+                    mass: 1.0,
+                    time: 1,
+                    market: 0,
+                    changes: vec![Change::Serve { side: 0, price_ticks: state.orders[0].unwrap().price_ticks, lots: 1 }],
+                }])
+            },
+            |_, _, _, fills| Ok(-(fills[0].price_ticks as f64) * fills[0].lots as f64),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(expanded, 2);
+        assert_eq!(law.states.len(), 1);
+        assert_eq!(law.period_reward, -101.0);
+    }
+
+    #[test]
+    fn public_events_at_the_old_price_do_not_serve_a_replacement() {
+        let mut state = start();
+        state.pending[0] = Some(PendingCommand {
+            id: 7,
+            kind: CommandKind::Amend { previous_generation: 1 },
+            generation: 2,
+        });
+        let replacement = Order { generation: 2, price_ticks: 101, ahead: 1, remaining: 1 };
+        state.apply(Change::Apply {
+            side: 0, command: 7, effect: Effect::Replace(replacement),
+        }).unwrap();
+        state.apply(Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 }).unwrap();
+        let fill = state.apply(Change::Serve { side: 0, price_ticks: 100, lots: 2 }).unwrap();
+        assert!(fill.is_none());
+        assert_eq!(state.orders[0], Some(replacement));
+        let fill = state.apply(Change::Serve { side: 0, price_ticks: 101, lots: 2 })
+            .unwrap().unwrap();
+        assert_eq!((fill.generation, fill.price_ticks, fill.lots), (2, 101, 1));
+        assert!(state.awaiting_receipt[0]);
+    }
+
+    #[test]
+    fn amendment_requires_the_exact_original_generation() {
+        let mut state = start();
+        state.orders = [Some(Order { generation: 1, price_ticks: 100, ahead: 0, remaining: 1 }), None];
+        state.pending[0] = Some(PendingCommand {
+            id: 7,
+            kind: CommandKind::Amend { previous_generation: 2 },
+            generation: 3,
+        });
+        let effect = Change::Resolve {
+            side: 0,
+            command: 7,
+            effect: Effect::Replace(Order { generation: 3, price_ticks: 102, ahead: 0, remaining: 1 }),
+        };
+        let before = state;
+        assert!(state.apply(effect).is_err());
+        assert_eq!(state, before);
+
+        let mut budget = usize::MAX;
+        assert!(stopped_work(state, 1, |_| unreachable!(), |_, _, _| Ok(0.0), &mut budget)
+            .is_err());
+
+        state.pending[0].as_mut().unwrap().kind = CommandKind::Amend { previous_generation: 1 };
+        state.apply(Change::ServeGeneration { side: 0, generation: 1, lots: 1 }).unwrap();
+        let filled = state;
+        assert!(state.apply(effect).is_err());
+        assert_eq!(state, filled);
+        state.apply(Change::Resolve { side: 0, command: 7, effect: Effect::Reject }).unwrap();
+        assert!(state.settled());
+        assert_eq!(state.inventory, 1);
+    }
+
+    #[test]
     fn applied_post_and_amend_can_resume_while_waiting_for_receipt() {
-        for kind in [CommandKind::Post, CommandKind::Amend] {
+        for kind in [CommandKind::Post, CommandKind::Amend { previous_generation: 1 }] {
             let mut state = start();
-            state.orders = [Some(Order { generation: 2, ahead: 0, remaining: 1 }), None];
+            state.orders = [Some(Order { generation: 2, price_ticks: 101, ahead: 0, remaining: 1 }), None];
             state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2 });
             state.awaiting_receipt[0] = true;
             let mut budget = usize::MAX;
@@ -897,12 +1095,33 @@ mod tests {
     }
 
     #[test]
+    fn funding_books_the_inventory_at_settlement_once() {
+        let mut state = start();
+        state.orders[1] = None;
+        let funding = Change::Funding { settlement_ns: 1, per_long_lot: -2.0 };
+        let fill = Change::Serve { side: 0, price_ticks: 100, lots: 1 };
+        let mut budget = usize::MAX;
+        let value = |changes: Vec<Change>, budget: &mut usize| {
+            stopped_work(state, 1, |_| Ok(vec![Event {
+                mass: 1.0, time: 1, market: 0, changes: changes.clone(),
+            }]), |_, _, _| Ok(0.0), budget)
+        };
+        assert_eq!(value(vec![funding, fill], &mut budget).unwrap().period_reward, 0.0);
+        let law = value(vec![fill, funding], &mut budget).unwrap();
+        assert_eq!(law.period_reward, -2.0);
+        assert_eq!(law.states.first_key_value().unwrap().0.last_funding_ns, Some(1));
+        assert!(value(vec![fill, funding, funding], &mut budget).is_err());
+        let later = Change::Funding { settlement_ns: 2, per_long_lot: -2.0 };
+        assert!(value(vec![fill, later], &mut budget).is_err());
+    }
+
+    #[test]
     fn mark_variation_uses_inventory_at_its_position_in_the_event() {
-        let serve = Change::Serve { side: 0, lots: 1 };
+        let serve = Change::Serve { side: 0, price_ticks: 100, lots: 1 };
         let mark = Change::MarkVariation { ticks_squared: 4.0 };
         for (changes, expected) in [(vec![mark, serve], 0.0), (vec![serve, mark], 4.0)] {
             let mut state = start();
-            state.orders = [Some(Order { generation: 1, ahead: 0, remaining: 1 }), None];
+            state.orders = [Some(Order { generation: 1, price_ticks: 100, ahead: 0, remaining: 1 }), None];
             let mut budget = usize::MAX;
             let law = propagate(
                 state,
@@ -923,7 +1142,7 @@ mod tests {
                 start(),
                 2,
                 |state| {
-                    let hit = |side| vec![Change::Serve { side, lots: 1 }];
+                    let hit = |side| vec![Change::Serve { side, price_ticks: 100, lots: 1 }];
                     if state.time == 0 {
                         return Ok(vec![
                             Event {

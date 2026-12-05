@@ -720,7 +720,7 @@ fn run() -> Result<()> {
             per_lot_second: [0.02, 0.02],
             ahead_odds: 1.0,
             evidence: mm_core::control::model::QueueRemovalEvidence {
-                entry_cohorts: Vec::new(),
+                entry_cohorts: Default::default(),
                 removed_lots: [6_000_000.0, 6_000_000.0], lot_seconds: [300_000_000.0, 300_000_000.0],
                 reached_generations: 300, unreached_generations: 100,
                 // θ = ln ω = 0 (uniform allocation) from 300 informative generations.
