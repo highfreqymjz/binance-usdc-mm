@@ -1,5 +1,25 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-05 #407 K3 Core 联合后继首阶段（基线 main da67bc11，NotVerified）
+
+- 本轮只在 `/Users/jackyzhang/Desktop/high freq/binance-usdc-mm` 的 `main` checkout 工作，基线为 `da67bc119b4bef099aec5b844ab8f2bb7cdfef2c`。保留了进入本轮前的 `joint_fill.rs` 尾部处理和本页 K6 状态改动；没有新建分支/worktree，也没有切换到或修改其他 checkout。`git worktree list` 显示仓库中原有其他 worktree/分支，均未触碰。`economic_review_from`、`economic_value`、`economic_difference` 在 `mm-core` 内没有生产调用点。
+- 源码已具备可复用部分：`KernelInput` 上的冻结 Hawkes 首达核、`conditional_public_panels` 的首达及生存区间、`PublicArrivalCell::trade_successors` 的成交量与对齐 BBO 标记分区；`joint_fill::State::apply` 和 `PathEconomics` 可表达 FIFO 成交、命令、原生精度 Official Mark、Funding 结算、费用与资本。它们尚未由一个 Core-cut 事件生产者串成实际条件联合路径。
+- 本轮在 `joint_fill::ConditionalEvent` 增加显式 `SuccessorKnowledge`。未识别分支必须保留源市场索引、不得带点变化，且通过 `PathEconomics::unresolved_tail` 对该分支至边界的完整路径计价；边界后的所有可达后继由独立续值回调包络。预算耗尽尾部仍保留概率区间和经济值，并在时间截止后单独准入发布所需内存。它们是传播器的安全接口能力，目前无生产调用者提供真实支持或尾界。
+- 当前差异还包含 `calendar.rs` 中一处测试 fixture 初始化，它与已有 `kernel.rs::ReferenceCycle::first_review_atom` 字段对齐；未运行该测试。
+- 缺失的真实输入仍阻断首阶段验收。`ControlInputs` 有当前 Core Book、当前 Official Mark、订单/命令切面和 Funding 复核边界，但这些没有形成联合事件 producer 输入。`PublicTradeBridge` 保留成交桥接事实，没有向核提供与其同切面完整的深度变化序列。`PriceResponse::EventImpact::jump_ticks` 明确是 BBO 中价变化，不能当 Official Mark 路径。`OfficialMarkRiskEvidence` 提供局部变差/价格响应而非原生精度 Mark 转移分布。`HorizonFundingSettlement` 提供结算时间、费率区间/点估计和条件现金统计，未给出同结算切面 Mark 与费率的联合路径律。`State.market` 仍是由 producer 解释的索引，没有 registry 证明相同索引对应完全相同的后续条件规律，也没有压缩误差界。
+- `select::LiveScan` 仍走既有逐候选估值。工作单、部分余单、双侧状态及命令生效/回执分支仍在 `value_action`/`LiveScan::branch` 因缺少联合停止律而返回 `Unknown`。因此“从实际 Core 切面生成完整联合经济后继”及 Live Search/复验/Diff 接管均未完成；不使用伪造点概率填补上述缺口。
+- 按要求不运行测试或编译。仅完成源码核对和 `git diff --check`；类型/行为正确性、尾部区间前瞻有效性、资源边界和 Live 接管均为 NotVerified。
+
+## 2026-12-05 K6 日历与 Funding 剩余项执行计划（基线 da67bc11）
+
+- 基线为 `main`/`origin/main` 的 `da67bc119b4bef099aec5b844ab8f2bb7cdfef2c`，检查时工作树干净，已含 #696。实际消费者为 `InventoryPolicy::finite_horizon_values → calendar_values → quote_value` 及 `InventoryPolicy::responses → calendar_values → far_test`。#697/#698 的当前实现不构成完整隐式块、首次穿越尾证或参考价值发布验收。
+- 目标 K6 §10。以 allocation 条件的接受/拒绝周期后继库存时间律组装步内 Volterra 块，区间回代其残差，并验证正性超解；失败时局部分段，不能发布未认证时间/库存点。核对 Funding 左右极限和端点原子、到期与计算截止、抽稀残差、首次穿越外推，以及 U/V 的共同停止语义。清除被完整实现替代的旧修正路径。
+- 生产输入核对发现 `CycleRow` 只有整周期每个成交手数的总质量与一阶矩；`CycleTimeLaw` 来自名义截断周期，且不随任意 `CycleAllocation` 混合。`ReferenceCycle::truncated` 也不是按接受行条件化的时间分布，其 `TruncationError` 含经验配点余项。实现不得把这些数据重解释为精确条件律。
+- 计划读写范围为 `crates/mm-core/src/control/kernel.rs`、`crates/mm-core/src/control/calendar.rs`、`crates/mm-core/src/control/inventory.rs` 与本状态页。验收需确认 1 小时和 7 天真实声明模型参考值均可发布、12 秒附近不再无限细化，且误差覆盖实际使用的时间和库存区域。按用户要求不运行测试或编译，只做静态 diff 与独立源码/数学审查。
+- 静态检查确认 `CycleRow` 仍只有按后继库存汇总的全周期质量和一阶矩，`CycleTimeLaw` 仍来自名义接受比例，缺少实际 `CycleAllocation` 下“后继库存 × 时间格”的联合质量。当前不能据此组装真实的跨库存 (B_h)。
+- `ReferenceCycle::current_step_weights` 已改为把首达连续密度和审查端点原子分开界定接受分支的当前步坡道权重；端点原子在恰落右边界时不计作当前格内未知端点。这消除了原有在跨过 `review_seconds` 时上界跳到全部接受质量的结构性不连续，但接受分支仍只在残差中定价，尚未进入隐式块。
+- Funding 端点/到期责任、抽稀残差、首次穿越外推、完整停止 U/V 一致性及 1 小时/7 天发布均未完成验收。仅运行 `git diff --check`，未运行测试或编译。整体验收保持 NotVerified。
+
 ## 2026-12-05 #407/#696 K6 内核栈整合（基线 878c18b4）
 
 - 生产路径由参考撤单飞行计算并缓存条件矩误差，经分支与混合周期发布，由库存日历在成交后继、金额及持时三处读取。应答律统计分辨率继续用飞行变差计价，沿用主线的 Funding、单位响应与费用误差处理。

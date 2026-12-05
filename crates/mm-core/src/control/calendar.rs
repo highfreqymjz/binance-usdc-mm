@@ -3212,6 +3212,7 @@ mod tests {
         ReferenceCycle {
             side: 1,
             first_review_density: None,
+            first_review_atom: 0.0,
             receipt_thinning: 0.0,
             receipt_resolution: 0.0,
             split_fee_width: 0.0,

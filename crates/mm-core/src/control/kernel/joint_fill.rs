@@ -7,6 +7,7 @@ use crate::control::{
     reward::{CAPITAL_SECONDS, MakerFee, OperatingConstraints, REQUESTS, ValueVector, execution_cash},
 };
 use crate::facts::{MARK_EXACT_SCALE, OfficialMark, SETTLED_FUNDING_RATE_SCALE};
+use crate::control::inventory::solver_resource_exhausted;
 use std::collections::BTreeMap;
 
 /// Conditional queue successors for one published trade measure. Keep the
@@ -495,6 +496,16 @@ pub(crate) struct ConditionalEvent {
     pub holding_moment: Option<Interval>,
     /// The completed event would trigger an ordinary review in the Trader.
     pub triggers_review: bool,
+    /// Whether the Core cut identifies a complete economic successor for
+    /// this event. Unidentified successors retain their path mass and use a
+    /// bounded tail value instead of selecting a point market transition.
+    pub successor_knowledge: SuccessorKnowledge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuccessorKnowledge {
+    Identified,
+    Unidentified,
 }
 
 impl From<Event> for ConditionalEvent {
@@ -505,6 +516,7 @@ impl From<Event> for ConditionalEvent {
             holding_moment: None,
             event,
             triggers_review: false,
+            successor_knowledge: SuccessorKnowledge::Identified,
         }
     }
 }
@@ -520,6 +532,13 @@ pub(crate) enum StopReason {
     Review,
     WorkSettled,
     RunningTail,
+    /// The solver stopped before reading this state. Its probability and
+    /// every remaining economic contribution are bounded by
+    /// `PathEconomics::unresolved_tail`.
+    BudgetTail,
+    /// The event probability is known or bounded, while its joint successor
+    /// is not identified by the Core cut.
+    UnidentifiedSupport,
     OperatingEnd,
 }
 
@@ -575,6 +594,12 @@ pub(crate) struct TerminalLaw {
     /// commands not yet effective. This is a hard-resource diagnostic, not
     /// an economic capital charge.
     pub max_legal_capital_atoms: Option<i128>,
+    /// Probability mass whose successors are unresolved because the solver's
+    /// work/publication budget ended or the Core cut did not identify the
+    /// joint event outcome. Its path value remains in `economics` as an
+    /// interval and its continuation mass remains in `economic_masses` under
+    /// `BudgetTail` or `UnidentifiedSupport`.
+    pub unresolved_probability: Interval,
     economics: Option<ValueVector>,
     economic_masses: BTreeMap<(State, StopReason, [u64; 2]), Interval>,
 }
@@ -585,6 +610,14 @@ pub(crate) struct PathEconomics<'a> {
     pub maker_fee: &'a MakerFee,
     pub requests_at_cut: u32,
     pub official_mark: &'a dyn Fn(usize) -> Result<OfficialMark>,
+    /// Conditional interval per unit unresolved probability for path
+    /// economics after the current state through the stopping boundary. It
+    /// must enclose every admissible Mark, fill, Funding, fee, risk,
+    /// capital-time and request contribution on the actual Core cut's
+    /// supports. It excludes continuation after that boundary, which the
+    /// `TerminalLaw` evaluator reads separately. Returning a point value is
+    /// valid only when those supports identify it.
+    pub unresolved_tail: &'a dyn Fn(&State, [u64; 2]) -> Result<ValueVector>,
 }
 
 impl PathEconomics<'_> {
@@ -720,12 +753,20 @@ impl PathEconomics<'_> {
 
 impl TerminalLaw {
     /// Score the economic step once and read continuation on the entire
-    /// remaining-time support of each stop, in nanoseconds. The successor
-    /// state's time is the representative coordinate, not a point law.
+    /// remaining-time support of each stop, in nanoseconds. For `BudgetTail`
+    /// and `UnidentifiedSupport`, `PathEconomics::unresolved_tail` already
+    /// encloses path contributions through the stopping boundary.
+    /// `unresolved_continuation` receives the
+    /// stopping boundary and absolute time support where expansion stopped.
+    /// It must enclose only continuation after that boundary over every
+    /// successor the unread path can reach. The ordinary callback is used for
+    /// identified stopping states. The successor state's time is the
+    /// representative coordinate, not a point law.
     pub(crate) fn economic_value(
         &self,
         constraints: &OperatingConstraints,
         mut continuation: impl FnMut(&State, StopReason, [u64; 2]) -> Result<Interval>,
+        mut unresolved_continuation: impl FnMut(&State, ReviewBoundary, [u64; 2]) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         let mut value = constraints.score(self.economics.as_ref()
@@ -733,7 +774,13 @@ impl TerminalLaw {
         work.charge(self.economic_masses.len())?;
         for ((state, reason, [first, last]), mass) in &self.economic_masses {
             let end = self.stopping.operating_end_ns;
-            let next = continuation(state, *reason, [end - last, end - first])?;
+            let remaining = [end - last, end - first];
+            let next = if matches!(*reason, StopReason::BudgetTail | StopReason::UnidentifiedSupport) {
+                unresolved_continuation(state, self.stopping.boundary, [*first, *last])?
+            } else {
+                continuation(state, *reason, remaining)?
+            };
+            next.validate()?;
             value = value.add(next.mul(*mass)?)?;
         }
         Ok(value)
@@ -742,13 +789,17 @@ impl TerminalLaw {
     /// Compare laws from the same cut and frozen model, with shared market
     /// IDs and continuation coordinates. The caller must use the same
     /// market-ID mapping, economics, constraints, and continuation functions
-    /// for both laws. Bound the unmatched continuation against its signed
-    /// mass and retain the within-cell value spread on overlapping mass.
+    /// for both laws. `unresolved_continuation` receives the stopping boundary
+    /// and absolute time support, and must enclose continuation after that
+    /// boundary across every successor of an unread path. Bound the unmatched
+    /// continuation against its signed mass and retain the within-cell value
+    /// spread on overlapping mass.
     pub(crate) fn economic_difference(
         &self,
         reference: &Self,
         constraints: &OperatingConstraints,
         mut continuation: impl FnMut(&State, StopReason, [u64; 2]) -> Result<Interval>,
+        mut unresolved_continuation: impl FnMut(&State, ReviewBoundary, [u64; 2]) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         if self.stopping != reference.stopping
@@ -798,7 +849,12 @@ impl TerminalLaw {
                 continue;
             }
             let end = self.stopping.operating_end_ns;
-            let next = continuation(&state, reason, [end - last, end - first])?;
+            let remaining = [end - last, end - first];
+            let next = if matches!(reason, StopReason::BudgetTail | StopReason::UnidentifiedSupport) {
+                unresolved_continuation(&state, self.stopping.boundary, [first, last])?
+            } else {
+                continuation(&state, reason, remaining)?
+            };
             next.validate()?;
             // The two laws may place their shared mass at different times
             // within this cell. Its continuation difference is bounded by
@@ -1076,7 +1132,7 @@ pub(crate) fn propagate_reward(
             operating_end_ns: horizon,
             boundary: ReviewBoundary::Review { scheduled_ns: horizon },
         },
-        |state, _, _| events(state),
+        |state, _, _| Ok(events(state)?.into_iter().map(ConditionalEvent::from).collect()),
         |state, event, next, _| reward(state, event, next),
         None,
         work,
@@ -1117,7 +1173,7 @@ pub(crate) fn stopped_work_from(
             operating_end_ns: horizon,
             boundary: ReviewBoundary::WorkSettlement { cutoff_ns: horizon },
         },
-        |state, _, work| events(state, work),
+        |state, _, work| Ok(events(state, work)?.into_iter().map(ConditionalEvent::from).collect()),
         reward,
         None,
         work,
@@ -1129,9 +1185,12 @@ pub(crate) fn stopped_work_from(
 /// must cover integration/rounding error for each partition cell. A cell's
 /// transition and raw duration moment must be valid for any incoming mixture
 /// on its time support and market state. This makes incoming mass addition
-/// valid without identifying the within-cell arrival distribution. The
-/// producer must bound any compression of the market state and supply exact
-/// marks and changes in evidenced order for the edge.
+/// valid without identifying the within-cell arrival distribution. Fully
+/// identified cells supply exact marks and changes in evidenced order. A cell
+/// whose joint successor is not identified must be explicitly marked
+/// `Unidentified` with no point changes, so its whole path is valued by the
+/// economic tail envelope. The producer must bound any market-state
+/// compression or retain the full conditioning state.
 pub(crate) fn economic_review_from(
     initial: impl IntoIterator<Item = (State, ConditionalMass)>,
     operating_end_ns: u64,
@@ -1188,10 +1247,67 @@ pub(crate) fn economic_review_from(
     )
 }
 
-fn propagate_until<E: Into<ConditionalEvent>>(
+type FrontierKey = (u64, u64, usize, State, Option<StopReason>);
+type PathMass = (f64, Option<Interval>);
+
+/// Retain every state that has not yet been expanded after a resource stop.
+/// The tail callback supplies a value enclosure for the unobserved suffix.
+/// No probability is discarded or renormalized.
+fn retain_unread_tail(
+    frontier: &mut BTreeMap<FrontierKey, PathMass>,
+    current: Option<(FrontierKey, PathMass)>,
+    economics: &PathEconomics<'_>,
+    terminal: &mut BTreeMap<State, f64>,
+    economic_masses: &mut BTreeMap<(State, StopReason, [u64; 2]), Interval>,
+    economic_value: &mut Option<ValueVector>,
+    unresolved_probability: &mut Interval,
+    work: &mut dyn SolverWork,
+) -> Result<()> {
+    if let Some((key, mass)) = current {
+        frontier.insert(key, mass);
+    }
+    let unread = std::mem::take(frontier);
+    let item_bytes = std::mem::size_of::<(State, f64)>()
+        .saturating_add(std::mem::size_of::<((State, StopReason, [u64; 2]), Interval)>());
+    let tail_bytes = unread.len().checked_mul(item_bytes)
+        .ok_or("joint unresolved-tail allocation size overflow")?;
+    // Tail publication may follow a deadline stop. Admit the memory needed
+    // to retain probability and terminal-state records without rechecking the
+    // expired compute deadline.
+    work.reserve_memory(tail_bytes)?;
+    for ((last, first, _, state, reason), (estimate, bound)) in unread {
+        let bound = bound.ok_or("economic work tail has no probability enclosure")?
+            .probability()?;
+        if bound.upper == 0.0 {
+            continue;
+        }
+        let needs_unresolved_path = reason.is_none() || reason == Some(StopReason::BudgetTail);
+        let reason = reason.unwrap_or(StopReason::BudgetTail);
+        if needs_unresolved_path {
+            let tail = (economics.unresolved_tail)(&state, [first, last])?;
+            tail.validate()?;
+            let total = economic_value.as_mut()
+                .ok_or("economic work tail has no value accumulator")?;
+            *total = total.add(&tail.scale(bound)?)?;
+            *unresolved_probability = unresolved_probability.add(bound)?.probability()?;
+        }
+        let terminal_mass = terminal.entry(state).or_default();
+        *terminal_mass += estimate;
+        if !terminal_mass.is_finite() {
+            return Err("joint unresolved terminal estimate overflow".into());
+        }
+        let held = economic_masses
+            .entry((state, reason, [first, last]))
+            .or_insert(Interval::point(0.0));
+        *held = held.add(bound)?.probability()?;
+    }
+    Ok(())
+}
+
+fn propagate_until(
     initial: impl IntoIterator<Item = (State, f64, Option<Interval>)>,
     stopping: Stopping,
-    mut events: impl FnMut(&State, [u64; 2], &mut dyn SolverWork) -> Result<Vec<E>>,
+    mut events: impl FnMut(&State, [u64; 2], &mut dyn SolverWork) -> Result<Vec<ConditionalEvent>>,
     mut reward: impl FnMut(&State, &Event, &State, &[Fill]) -> Result<f64>,
     economics: Option<&PathEconomics<'_>>,
     work: &mut dyn SolverWork,
@@ -1201,8 +1317,6 @@ fn propagate_until<E: Into<ConditionalEvent>>(
     // use successive layers; all predecessors of a layer are processed
     // before moving on. This keeps the actual duration continuous even
     // when two events share one nanosecond panel.
-    type FrontierKey = (u64, u64, usize, State, Option<StopReason>);
-    type PathMass = (f64, Option<Interval>);
     let mut frontier = BTreeMap::<FrontierKey, PathMass>::new();
     let add_mass = |held: &mut (f64, Option<Interval>), point, bound: Option<Interval>| -> Result<()> {
         held.0 += point;
@@ -1217,8 +1331,8 @@ fn propagate_until<E: Into<ConditionalEvent>>(
     let mut common_market = None;
     let mut mixed_markets = false;
     let mut initial_inventory = None;
-    for (state, mass, enclosure) in initial {
-        work.charge(1)?;
+    let initial = initial.into_iter().collect::<Vec<_>>();
+    for &(state, mass, enclosure) in &initial {
         if state.time > horizon
             || *initial_time.get_or_insert(state.time) != state.time
             || *initial_inventory.get_or_insert(state.inventory) != state.inventory
@@ -1255,11 +1369,6 @@ fn propagate_until<E: Into<ConditionalEvent>>(
             if state.time == horizon && reason != Some(StopReason::OperatingEnd) {
                 return Err("joint review or tail cutoff must follow the opening cut".into());
             }
-            let entry = frontier.entry((state.time, state.time, 0, state, reason));
-            if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                reserve_solver_items::<(FrontierKey, PathMass)>(work, 1)?;
-            }
-            add_mass(entry.or_default(), mass, enclosure)?;
         }
     }
     if economics.is_none()
@@ -1276,16 +1385,91 @@ fn propagate_until<E: Into<ConditionalEvent>>(
     let mut period_reward = 0.0;
     let mut risk = super::super::reward::PathRiskMoments::ZERO;
     let mut max_legal_capital_atoms = None;
+    let mut unresolved_probability = Interval::point(0.0);
     let mut economic_value = economics.map(|economics| {
         let mut value = ValueVector::zero();
         value.resources[REQUESTS] = Interval::point(f64::from(economics.requests_at_cut));
         value
     });
-    while let Some(((incoming_last, incoming_first, layer, state, reason), (mass, mass_bound))) =
-        frontier.pop_first()
-    {
+    let initial_admission = work.charge(initial.len())
+        .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, initial.len()));
+    if let Err(error) = initial_admission {
+        if economics.is_none() || !solver_resource_exhausted(&error.to_string()) {
+            return Err(error);
+        }
+        let model = economics.expect("economic branch checked");
+        let tail_bytes = initial.len().checked_mul(
+            std::mem::size_of::<(State, f64)>()
+                .saturating_add(std::mem::size_of::<((State, StopReason, [u64; 2]), Interval)>()),
+        ).ok_or("joint initial-tail allocation size overflow")?;
+        work.reserve_memory(tail_bytes)?;
+        for (state, mass, bound) in initial {
+            let bound = bound.ok_or("economic initial tail has no probability enclosure")?.probability()?;
+            if bound.upper == 0.0 {
+                continue;
+            }
+            let mark = (model.official_mark)(state.market)?;
+            if !mark.valid() {
+                return Err("invalid joint opening Official Mark".into());
+            }
+            model.record_capital(
+                &mut max_legal_capital_atoms,
+                &state,
+                mark.exact_atoms()?,
+            )?;
+            let reason = stopping.at(&state, true, false, false);
+            let (reason, tail) = match reason {
+                Some(reason) => (reason, None),
+                None => (StopReason::BudgetTail, Some((model.unresolved_tail)(&state, [state.time; 2])?)),
+            };
+            if let Some(tail) = tail {
+                tail.validate()?;
+                let value = economic_value.as_mut()
+                    .ok_or("economic initial tail has no value accumulator")?;
+                *value = value.add(&tail.scale(bound)?)?;
+                unresolved_probability = unresolved_probability.add(bound)?.probability()?;
+            }
+            let terminal_mass = terminal.entry(state).or_default();
+            *terminal_mass += mass;
+            if !terminal_mass.is_finite() {
+                return Err("joint initial-tail estimate overflow".into());
+            }
+            let held = economic_masses.entry((state, reason, [state.time; 2]))
+                .or_insert(Interval::point(0.0));
+            *held = held.add(bound)?.probability()?;
+        }
+        if !Interval::sum(economic_masses.values().copied())?.contains(1.0) {
+            return Err("joint economic initial tail masses do not enclose unit mass".into());
+        }
+        return Ok(TerminalLaw {
+            stopping,
+            opening: if mixed_markets {
+                None
+            } else {
+                initial_time.zip(common_market).zip(initial_inventory)
+                    .map(|((time, market), inventory)| (time, market, inventory))
+            },
+            states: terminal,
+            period_reward,
+            risk,
+            max_legal_capital_atoms,
+            unresolved_probability,
+            economics: economic_value,
+            economic_masses,
+        });
+    }
+    for (state, mass, bound) in initial {
+        if bound.map_or(mass, |probability| probability.upper) == 0.0 {
+            continue;
+        }
+        let reason = stopping.at(&state, true, false, false);
+        let entry = frontier.entry((state.time, state.time, 0, state, reason));
+        add_mass(entry.or_default(), mass, bound)?;
+    }
+    while let Some((key, path_mass)) = frontier.pop_first() {
+        let ((incoming_last, incoming_first, layer, state, reason), (mass, mass_bound)) =
+            (key, path_mass);
         let time_support = [incoming_first, incoming_last];
-        work.charge(1)?;
         let opening_mark = economics.map(|model| (model.official_mark)(state.market)).transpose()?;
         if opening_mark.as_ref().is_some_and(|mark| !mark.valid()) {
             return Err("invalid joint opening Official Mark".into());
@@ -1295,29 +1479,123 @@ fn propagate_until<E: Into<ConditionalEvent>>(
             model.record_capital(&mut max_legal_capital_atoms, &state, mark)?;
         }
         if let Some(reason) = reason {
-            let entry = terminal.entry(state);
-            if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                reserve_solver_items::<(State, f64)>(work, 1)?;
-            }
-            *entry.or_default() += mass;
-            if let Some(bound) = mass_bound {
-                let entry = economic_masses.entry((state, reason, time_support));
-                if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                    reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, 1)?;
+            if !terminal.contains_key(&state) {
+                if let Err(error) = reserve_solver_items::<(State, f64)>(work, 1) {
+                    if economics.is_some() && solver_resource_exhausted(&error.to_string()) {
+                        retain_unread_tail(
+                            &mut frontier,
+                            Some((key, path_mass)),
+                            economics.expect("economic branch checked"),
+                            &mut terminal,
+                            &mut economic_masses,
+                            &mut economic_value,
+                            &mut unresolved_probability,
+                            work,
+                        )?;
+                        break;
+                    }
+                    return Err(error);
                 }
-                let held = entry.or_insert(Interval::point(0.0));
+            }
+            let mass_key = (state, reason, time_support);
+            if mass_bound.is_some() && !economic_masses.contains_key(&mass_key) {
+                if let Err(error) = reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, 1) {
+                    if economics.is_some() && solver_resource_exhausted(&error.to_string()) {
+                        retain_unread_tail(
+                            &mut frontier,
+                            Some((key, path_mass)),
+                            economics.expect("economic branch checked"),
+                            &mut terminal,
+                            &mut economic_masses,
+                            &mut economic_value,
+                            &mut unresolved_probability,
+                            work,
+                        )?;
+                        break;
+                    }
+                    return Err(error);
+                }
+            }
+            *terminal.entry(state).or_default() += mass;
+            if let Some(bound) = mass_bound {
+                let held = economic_masses.entry(mass_key).or_insert(Interval::point(0.0));
                 *held = held.add(bound)?.probability()?;
             }
             continue;
         }
-        let rows = events(&state, time_support, work)?;
-        work.charge(rows.len())?;
+        if let Err(error) = work.charge(1) {
+            if economics.is_some() && solver_resource_exhausted(&error.to_string()) {
+                retain_unread_tail(
+                    &mut frontier,
+                    Some((key, path_mass)),
+                    economics.expect("economic branch checked"),
+                    &mut terminal,
+                    &mut economic_masses,
+                    &mut economic_value,
+                    &mut unresolved_probability,
+                    work,
+                )?;
+                break;
+            }
+            return Err(error);
+        }
+        let rows = match events(&state, time_support, work) {
+            Ok(rows) => rows,
+            Err(error) if economics.is_some() && solver_resource_exhausted(&error.to_string()) => {
+                retain_unread_tail(
+                    &mut frontier,
+                    Some((key, path_mass)),
+                    economics.expect("economic branch checked"),
+                    &mut terminal,
+                    &mut economic_masses,
+                    &mut economic_value,
+                    &mut unresolved_probability,
+                    work,
+                )?;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let changes = rows.iter().map(|row| row.event.changes.len()).sum::<usize>();
+        fills.clear();
+        let preflight = work.charge(rows.len().saturating_add(changes))
+            .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, rows.len()))
+            .and_then(|()| reserve_solver_items::<(State, f64)>(work, rows.len()))
+            .and_then(|()| reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, rows.len()))
+            .and_then(|()| {
+                reserve_solver_items::<Fill>(work, changes.saturating_sub(fills.capacity()))
+            });
+        if let Err(error) = preflight {
+            if economics.is_some() && solver_resource_exhausted(&error.to_string()) {
+                retain_unread_tail(
+                    &mut frontier,
+                    Some((key, path_mass)),
+                    economics.expect("economic branch checked"),
+                    &mut terminal,
+                    &mut economic_masses,
+                    &mut economic_value,
+                    &mut unresolved_probability,
+                    work,
+                )?;
+                break;
+            }
+            return Err(error);
+        }
+        if fills.capacity() < changes {
+            fills.try_reserve_exact(changes)
+                .map_err(|_| "joint fill buffer allocation failed")?;
+        }
         let row_count = rows.len();
         let mut total = 0.0;
         for row in rows {
             let ConditionalEvent {
-                event: row, probability, time_support_ns: [first, last], holding_moment, triggers_review,
-            } = row.into();
+                event: row,
+                probability,
+                time_support_ns: [first, last],
+                holding_moment,
+                triggers_review,
+                successor_knowledge,
+            } = row;
             let timed_atom = first == last;
             if !(0.0..=1.0).contains(&row.mass)
                 || first < incoming_first || last < incoming_last || last > horizon
@@ -1335,7 +1613,6 @@ fn propagate_until<E: Into<ConditionalEvent>>(
                 market: row.market,
                 ..state
             };
-            work.charge(row.changes.len())?;
             fills.clear();
             let weight = mass * row.mass;
             if mass_bound.is_none() && weight == 0.0 {
@@ -1346,6 +1623,34 @@ fn propagate_until<E: Into<ConditionalEvent>>(
                     weight.max(Interval::point(0.0)).min(Interval::point(1.0))
                 }))
                 .transpose()?;
+            if successor_knowledge == SuccessorKnowledge::Unidentified {
+                if economics.is_none() || !row.changes.is_empty() || row.market != state.market {
+                    return Err("unidentified joint event must retain its source market and omit point changes".into());
+                }
+                let model = economics.ok_or("unidentified joint event requires economic accounting")?;
+                let bound = weight_bound.ok_or("unidentified joint event has no probability enclosure")?;
+                let path = (model.unresolved_tail)(&state, [first, last])?;
+                path.validate()?;
+                let value = economic_value.as_mut()
+                    .ok_or("unidentified joint event has no value accumulator")?;
+                *value = value.add(&path.scale(bound)?)?;
+                unresolved_probability = unresolved_probability.add(bound)?.probability()?;
+                let next = State { time: last, ..state };
+                let next_layer = if time_support == [first, last] {
+                    layer.checked_add(1).ok_or("joint time-cell layer overflow")?
+                } else {
+                    0
+                };
+                let entry = frontier.entry((
+                    last,
+                    first,
+                    next_layer,
+                    next,
+                    Some(StopReason::UnidentifiedSupport),
+                ));
+                add_mass(entry.or_default(), weight, Some(bound))?;
+                continue;
+            }
             let mut funding = 0.0;
             let mut mark = exact_mark;
             // The old inventory and working margin persist throughout the
@@ -1440,10 +1745,6 @@ fn propagate_until<E: Into<ConditionalEvent>>(
                         model.fill(edge, mark, fill)?;
                         continue;
                     }
-                    if fills.len() == fills.capacity() {
-                        reserve_solver_items::<Fill>(work, fills.capacity().max(1))?;
-                        fills.reserve_exact(fills.capacity().max(1));
-                    }
                     fills.push(fill);
                 }
             }
@@ -1468,9 +1769,6 @@ fn propagate_until<E: Into<ConditionalEvent>>(
                 0
             };
             let entry = frontier.entry((last, first, next_layer, next, reason));
-            if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                reserve_solver_items::<(FrontierKey, PathMass)>(work, 1)?;
-            }
             add_mass(entry.or_default(), weight, weight_bound)?;
         }
         if economics.is_none()
@@ -1494,6 +1792,7 @@ fn propagate_until<E: Into<ConditionalEvent>>(
         period_reward,
         risk,
         max_legal_capital_atoms,
+        unresolved_probability,
         economics: economic_value,
         economic_masses,
     })

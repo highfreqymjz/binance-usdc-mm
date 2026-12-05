@@ -1,6 +1,12 @@
 //! The review kernel (final design §7, K3): the joint law of one review
 //! step from a committed cut.
 //!
+//! This is the inventory review's public first-arrival law. It is not by
+//! itself the complete Core market/economic successor law: the public price
+//! response is not an Official Mark path, and the rows do not contain a full
+//! next-book transition. The joint economic producer must preserve those
+//! unidentified supports until actual conditioned evidence is available.
+//!
 //! The step ends at the first of: a public aggregate trade on either side
 //! (the marked QR-Hawkes channels, with the analytic memory decaying over
 //! the step), an observable change of the external touch, or the review
@@ -40,11 +46,12 @@ pub struct KernelInput<'a> {
     /// Maker fee as a fraction of notional; negative is a rebate.
     /// Conditional mark variance rate, ticks²/s.
     pub mark_variation: super::mark_risk::MarkVariation,
-    /// Conditional price response of the market law (K1), when published.
+    /// Conditional BBO price response of the market law (K1), when
+    /// published. This is not an Official Mark transition law.
     pub price_response: Option<&'a crate::joint::response::PriceResponse>,
-    /// Official Mark evidence identity that produced the response. It binds
-    /// the representative anchor to those marks even if Hawkes parameters
-    /// are unchanged.
+    /// Identity of the evidence publication that produced `price_response`.
+    /// It binds the representative anchor to that response even when Hawkes
+    /// parameters are unchanged. It does not identify an Official Mark path.
     pub price_response_version_sha256: Option<&'a str>,
     /// Hawkes potential at the reference memory used by the published
     /// inventory values. Live reads this from the matching queue law rather
@@ -9155,6 +9162,8 @@ pub(crate) struct ReferenceCycle {
     /// first review. Present when any atom is at `review_seconds`.
     /// Completion of an accepted cycle requires a review event.
     pub first_review_density: Option<f64>,
+    /// Total first-review atom at `review_seconds`.
+    pub first_review_atom: f64,
     pub receipt_thinning: f64,
     pub receipt_resolution: f64,
     /// The longest supported event time of this quote's review, in seconds.
@@ -9530,24 +9539,36 @@ impl ReferenceCycle {
         let zero = Interval::point(0.0);
         let duration = Interval::point(step);
         let rejected_mass = Interval::point(rejected);
-        let accepted_mass = Interval::point(1.0).sub(rejected_mass)?.upper;
-        let accepted_ramp = if step <= self.review_seconds {
-            // The review atom has zero ramp weight at the left endpoint.
-            duration.scale(0.5)?.scale(density)?.upper.min(accepted_mass)
+        let accepted_mass = Interval::point(1.0).sub(rejected_mass)?.max(zero);
+        let review = Interval::point(self.review_seconds);
+        let continuous_end = Interval::point(step.min(self.review_seconds));
+        let density = Interval::point(density.next_up());
+        let continuous_ramp = density.mul(
+            continuous_end.sub(
+                continuous_end.square()?.div_positive(duration)?.scale(0.5)?,
+            )?,
+        )?;
+        let atom_ramp = if step > self.review_seconds {
+            Interval::point(self.first_review_atom.next_up()).mul(
+                Interval::point(1.0).sub(review.div_positive(duration)?)?.max(zero),
+            )?
         } else {
-            accepted_mass
+            zero
         };
-        let accepted_inside = if step < self.review_seconds {
-            duration.scale(density)?.upper.min(accepted_mass)
-        } else {
-            // Include the atom when the step ends exactly on its age.
-            accepted_mass
-        };
+        let accepted_ramp = accepted_mass.min(continuous_ramp.add(atom_ramp)?.max(zero)).upper;
+        let accepted_cdf = density.mul(continuous_end)?.add(
+            if step > self.review_seconds {
+                Interval::point(self.first_review_atom.next_up())
+            } else {
+                zero
+            },
+        )?.max(zero);
+        let accepted_inside = accepted_mass.min(accepted_cdf).upper;
         let mut weights = CycleStepWeights {
             accepted_ramp,
-            accepted_inside,
             rejected_ramp: zero,
             widened_rejected_ramp: zero,
+            accepted_inside,
             rejected_inside: 0.0,
         };
         if rejected == 0.0 {
@@ -9588,7 +9609,7 @@ impl ReferenceCycle {
             // Each stored mass is the rounded difference of two CDF points.
             let bucket = Interval::new(mass.next_down().max(0.0), mass.next_up())?;
             let cumulative = previous.add(bucket)?;
-            if bottom < step || top == step {
+            if bottom < step {
                 cdf_upper = cumulative;
             }
             add(from, bottom, previous, previous)?;
@@ -10641,9 +10662,11 @@ impl InventoryReview {
         } else {
             None
         };
+        let first_review_atom = time_law.rows.iter().map(|row| row.atom).sum::<f64>();
         let mut cycle = ReferenceCycle {
             side,
             first_review_density,
+            first_review_atom,
             receipt_thinning: clock.thinning()?[0],
             receipt_resolution: clock.resolution()?[0],
             rows,
@@ -15279,6 +15302,7 @@ mod cycle_row_tests {
         let cycle = ReferenceCycle {
             side: 1,
             first_review_density: None,
+            first_review_atom: 0.0,
             receipt_thinning: 0.0,
             receipt_resolution: 0.0,
             split_fee_width: 0.0,
