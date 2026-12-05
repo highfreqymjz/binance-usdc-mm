@@ -3211,6 +3211,37 @@ fn calendar_check_basis(
     Ok(basis)
 }
 
+/// Enclose the physical times of the interleaved solve and check points.
+/// Segment endpoints are stored times, and so need no logarithmic mapping.
+fn calendar_node_time_bounds(
+    grid: &CalendarGrid,
+    transform: &[Interval],
+    work: &mut dyn SolverWork,
+) -> Result<Vec<Interval>> {
+    let degree = 2 * grid.order;
+    let width = degree + 1;
+    reserve_solver_items::<Interval>(work, grid.segments() * degree)?;
+    work.charge(grid.segments().saturating_mul(width).saturating_mul(256))?;
+    let zero = Interval::point(0.0);
+    let one = Interval::point(1.0);
+    let scale = Interval::point(grid.scale);
+    let mut times = Vec::with_capacity(grid.segments() * degree);
+    for pair in grid.breaks.windows(2) {
+        let origin = Interval::point(pair[0]);
+        let end = Interval::point(pair[1]);
+        let span = end.sub(origin)?.div_positive(scale)?.add(one)?.ln()?.max(zero);
+        for &weight in &transform[width + 1..width + degree] {
+            // Row one and interior columns have coefficient cos(theta)/n.
+            let cosine = weight.mul(Interval::from_integer(grid.order as i128))?;
+            let z = one.sub(cosine)?.scale(0.5)?.probability()?;
+            let offset = span.mul(z)?.exp()?.sub(one)?.max(zero).mul(scale)?;
+            times.push(origin.add(offset)?.max(origin).min(end));
+        }
+        times.push(end);
+    }
+    Ok(times)
+}
+
 /// Absolute coefficient sum for the removal-dependent reads at each stored
 /// Kronrod point. A split panel can read a point outside the target's time
 /// support using a signed coefficient, so its full-panel mass is insufficient.
@@ -4186,6 +4217,9 @@ fn calendar_collocation(
     let enclosed_check_basis = enclosed_transform
         .as_deref()
         .and_then(|transform| calendar_check_basis(order, transform, work).ok());
+    let enclosed_node_times = enclosed_transform
+        .as_deref()
+        .and_then(|transform| calendar_node_time_bounds(grid, transform, work).ok());
     let finite_mixture_coefficients = if enclosed_transform.is_some()
         && positions > removal.own_lots
         && removal.per_lot_rates[usize::from(side > 0)] > 0.0
@@ -4283,15 +4317,17 @@ fn calendar_collocation(
     let mut solve_weights = Vec::new();
     let mut solve_defects = Vec::new();
     let mut check_defects = Vec::new();
+    let mut solve_rest = Vec::new();
     if enclosed_transform.is_some()
         && reserve_solver_buffers(
             work,
-            &[(nodes * nodes, 8), ((2 * nodes + 1) * CAL_KINDS, std::mem::size_of::<Interval>())],
+            &[(nodes * nodes, 8), ((2 * nodes + 1) * CAL_KINDS + nodes, std::mem::size_of::<Interval>())],
         ).is_ok()
     {
         solve_weights.resize(nodes * nodes, 0.0);
         solve_defects.resize((nodes + 1) * CAL_KINDS, Interval::point(0.0));
         check_defects.resize(nodes * CAL_KINDS, Interval::point(0.0));
+        solve_rest.resize(nodes, Interval::point(0.0));
     }
     let mut change_matrix = vec![0.0_f64; 2 * nodes * nodes];
     let mut right = vec![0.0_f64; nodes * CAL_KINDS];
@@ -4638,10 +4674,15 @@ fn calendar_collocation(
         // One time's sums over its points with one rule: the known right
         // side of each kind, the mass by the time, and per node the lot's
         // own reads (mass, change, |change|).
+        let rest_with_time = |before_tail: f64, mass: f64, time: Interval| -> Result<Interval> {
+            let survival = Interval::point(1.0).sub(Interval::point(mass))?
+                .max(Interval::point(0.0));
+            Interval::point(before_tail).add(time.mul(survival)?)
+        };
         let gather = |target: &CalendarTarget,
                       rule_index: usize,
                       known: &mut [f64; CAL_KINDS + 1],
-                      rows: &mut [Vec<f64>; 3]| {
+                      rows: &mut [Vec<f64>; 3]| -> f64 {
             *known = [0.0; CAL_KINDS + 1];
             for row in rows.iter_mut() {
                 row.fill(0.0);
@@ -4718,7 +4759,9 @@ fn calendar_collocation(
                 }
             }
             // The events after the time leave the lot resting to it.
+            let before_tail = known[CAL_REST];
             known[CAL_REST] += target.seconds * (1.0 - known[CAL_KINDS]).max(0.0);
+            before_tail
         };
         // The node equations.
         let mut known = [0.0_f64; CAL_KINDS + 1];
@@ -4728,7 +4771,13 @@ fn calendar_collocation(
             vec![0.0_f64; nodes],
         ];
         for g in 0..nodes {
-            gather(&targets[g], 0, &mut known, &mut node_rows);
+            let before_tail = gather(&targets[g], 0, &mut known, &mut node_rows);
+            if !solve_rest.is_empty() {
+                let time = enclosed_node_times.as_ref().map_or(
+                    Interval::point(targets[g].seconds), |times| times[2 * g + 1],
+                );
+                solve_rest[g] = rest_with_time(before_tail, known[CAL_KINDS], time)?;
+            }
             right[g * CAL_KINDS..(g + 1) * CAL_KINDS].copy_from_slice(&known[..CAL_KINDS]);
             for h in 0..nodes {
                 matrix[g * nodes + h] = if g == h { 1.0 } else { 0.0 } - node_rows[0][h];
@@ -4855,7 +4904,7 @@ fn calendar_collocation(
             });
             let mut read = [[0.0_f64; CAL_KINDS]; 2];
             for (rule_index, out) in read.iter_mut().enumerate() {
-                gather(target, rule_index, &mut known, &mut node_rows);
+                let before_tail = gather(target, rule_index, &mut known, &mut node_rows);
                 if rule_index == 0 && enclosed_transform.is_some() {
                     let residual = &mut check_defects[c * CAL_KINDS..(c + 1) * CAL_KINDS];
                     for kind in 0..CAL_KINDS {
@@ -4865,7 +4914,15 @@ fn calendar_collocation(
                             let weight = enclosed_ell.map_or(Interval::point(weight), |row| row[j]);
                             value = value.add(weight.scale(held)?)?;
                         }
-                        residual[kind] = value.sub(Interval::point(known[kind]))?;
+                        let rhs = if kind == CAL_REST {
+                            let time = enclosed_node_times.as_ref().map_or(
+                                Interval::point(target.seconds), |times| times[2 * c],
+                            );
+                            rest_with_time(before_tail, known[CAL_KINDS], time)?
+                        } else {
+                            Interval::point(known[kind])
+                        };
+                        residual[kind] = value.sub(rhs)?;
                     }
                     subtract_affine_reads(residual, &node_rows[0], [&node_rows[1], &node_rows[2]])?;
                 }
@@ -4929,8 +4986,12 @@ fn calendar_collocation(
             for (g, weights) in solve_weights.chunks_exact(nodes).enumerate() {
                 let mut residual = [Interval::point(0.0); CAL_KINDS];
                 for kind in 0..CAL_KINDS {
-                    residual[kind] = Interval::point(solved[(g + 1) * CAL_KINDS + kind])
-                        .sub(Interval::point(right[g * CAL_KINDS + kind]))?;
+                    let rhs = if kind == CAL_REST {
+                        solve_rest[g]
+                    } else {
+                        Interval::point(right[g * CAL_KINDS + kind])
+                    };
+                    residual[kind] = Interval::point(solved[(g + 1) * CAL_KINDS + kind]).sub(rhs)?;
                 }
                 subtract_affine_reads(&mut residual, weights, [
                     &change_matrix[g * nodes..(g + 1) * nodes],
