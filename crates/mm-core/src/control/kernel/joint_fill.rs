@@ -399,6 +399,9 @@ pub(crate) struct Event {
 /// coincide; callers needing those coordinates can read the states instead.
 pub(crate) struct TerminalLaw {
     horizon: u64,
+    /// Shared information cut for comparisons. Orders and pending commands
+    /// may differ by action, while market, time, and inventory must match.
+    opening: Option<(u64, usize, i64)>,
     pub states: BTreeMap<State, f64>,
     /// Expected sum of conditional edge rewards and Funding up to this horizon.
     pub period_reward: f64,
@@ -511,6 +514,19 @@ impl PathEconomics<'_> {
 }
 
 impl TerminalLaw {
+    fn continuation(
+        &self,
+        state: &State,
+        empty: &mut impl FnMut(&State, u64) -> Result<Interval>,
+        disposal: &mut impl FnMut(&State) -> Result<Interval>,
+    ) -> Result<Interval> {
+        match state.time.cmp(&self.horizon) {
+            std::cmp::Ordering::Equal => disposal(state),
+            std::cmp::Ordering::Less if state.settled() => empty(state, self.horizon - state.time),
+            _ => Err("joint path stopped before settlement or after the deadline".into()),
+        }
+    }
+
     /// Score the economic step once and read continuation at each actual stop.
     pub(crate) fn economic_value(
         &self,
@@ -523,14 +539,67 @@ impl TerminalLaw {
             .ok_or("joint stopping law has no economic accounting")?)?;
         work.charge(self.economic_masses.len())?;
         for (state, mass) in &self.economic_masses {
-            let continuation = match state.time.cmp(&self.horizon) {
-                std::cmp::Ordering::Equal => disposal(state)?,
-                std::cmp::Ordering::Less if state.settled() => empty(state, self.horizon - state.time)?,
-                _ => return Err("joint path stopped before settlement or after the deadline".into()),
-            };
+            let continuation = self.continuation(state, &mut empty, &mut disposal)?;
             value = value.add(continuation.mul(*mass)?)?;
         }
         Ok(value)
+    }
+
+    /// Compare laws from the same cut and frozen model, with shared market
+    /// IDs and continuation coordinates. The caller must use the same
+    /// market-ID mapping, economics, constraints, and continuation functions
+    /// for both laws. Bound each continuation against its signed mass.
+    /// Overlapping uncertain masses alone do not prove cancellation.
+    pub(crate) fn economic_difference(
+        &self,
+        reference: &Self,
+        constraints: &OperatingConstraints,
+        mut empty: impl FnMut(&State, u64) -> Result<Interval>,
+        mut disposal: impl FnMut(&State) -> Result<Interval>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        if self.horizon != reference.horizon
+            || self.opening.is_none()
+            || self.opening != reference.opening
+        {
+            return Err("joint action comparison requires a common market cut and deadline".into());
+        }
+        let missing = || "joint stopping law has no economic accounting";
+        let reward = self.economics.as_ref().ok_or_else(missing)?
+            .sub(reference.economics.as_ref().ok_or_else(missing)?)?;
+        let mut difference = constraints.score(&reward)?;
+        let mut candidate = self.economic_masses.iter().peekable();
+        let mut baseline = reference.economic_masses.iter().peekable();
+        let zero = Interval::point(0.0);
+        loop {
+            let (state, positive, negative) = match (candidate.peek(), baseline.peek()) {
+                (Some(&a), Some(&b)) if a.0 == b.0 => {
+                    candidate.next();
+                    baseline.next();
+                    (a.0, *a.1, *b.1)
+                }
+                (Some(&a), Some(&b)) if a.0 < b.0 => {
+                    candidate.next();
+                    (a.0, *a.1, zero)
+                }
+                (Some(&a), None) => {
+                    candidate.next();
+                    (a.0, *a.1, zero)
+                }
+                (_, Some(&b)) => {
+                    baseline.next();
+                    (b.0, zero, *b.1)
+                }
+                (None, None) => break,
+            };
+            work.charge(1)?;
+            let mass = positive.sub(negative)?;
+            if mass != zero {
+                let continuation = self.continuation(state, &mut empty, &mut disposal)?;
+                difference = difference.add(continuation.mul(mass)?)?;
+            }
+        }
+        Ok(difference)
     }
 
     /// K6 point value for a stopped-work law propagated to the actual
@@ -858,6 +927,8 @@ fn propagate_until(
     let mut initial_mass_enclosure = Interval::point(0.0);
     let mut exact_initial_mass = [0_u64; EXACT_MASS_LIMBS];
     let mut initial_time = None;
+    let mut common_market = None;
+    let mut mixed_markets = false;
     let mut initial_inventory = None;
     for (state, mass) in initial {
         work.charge(1)?;
@@ -904,6 +975,7 @@ fn propagate_until(
         }
         initial_mass_enclosure = initial_mass_enclosure.add(Interval::point(mass))?;
         if mass > 0.0 {
+            mixed_markets |= *common_market.get_or_insert(state.market) != state.market;
             let entry = frontier.entry((state.time, state));
             if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
                 reserve_solver_items::<((u64, State), (f64, Option<Interval>))>(work, 1)?;
@@ -1058,6 +1130,12 @@ fn propagate_until(
     }
     Ok(TerminalLaw {
         horizon,
+        opening: if mixed_markets {
+            None
+        } else {
+            initial_time.zip(common_market).zip(initial_inventory)
+                .map(|((time, market), inventory)| (time, market, inventory))
+        },
         states: terminal,
         period_reward,
         risk,
