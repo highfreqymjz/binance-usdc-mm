@@ -3693,11 +3693,11 @@ fn calendar_collocation(
     } else {
         time.horizon
     };
-    let same_position_support = time
+    let propagation_support = time
         .source
-        .and_then(|law| law.same_position_support(&classes, propagation_end, work).ok());
-    let uniform_gap = same_position_support.as_deref().and_then(|support| {
-        calendar_same_position_gap(support, 0, 0.0, work).ok()
+        .and_then(|law| law.propagation_support(&classes, propagation_end, work).ok());
+    let uniform_weights = propagation_support.as_ref().and_then(|support| {
+        calendar_propagation_weights(support, 0, Interval::point(0.0), work).ok()
     });
     // The 15 Kronrod points on [−1, 1], increasing; the odd ones are the
     // 7 Gauss points.
@@ -4836,18 +4836,21 @@ fn calendar_collocation(
                         .fold(0.0, f64::max);
             }
         }
-        let gap = if uniform {
-            uniform_gap
+        let weights = if ahead == 0 || removal.per_lot_rates[side_index] == 0.0 {
+            uniform_weights
         } else {
-            same_position_support.as_deref().and_then(|support| {
-                calendar_same_position_gap(support, ahead, per_lot, work).ok()
+            propagation_support.as_ref().and_then(|support| {
+                let rate = removal.per_lot_rate_enclosure(side_index, ahead).ok()?;
+                calendar_propagation_weights(support, ahead, rate, work).ok()
             })
         };
-        // Keep the total and partial error diagnostics on the same
-        // divisor. An unavailable gap leaves both point-based.
-        let propagation_denominator = gap
-            .filter(|&gap| gap > 0.0)
-            .map_or(denominator, |gap| gap.min(denominator));
+        // Keep both diagnostics on the same coefficients. They still
+        // include residual terms whose quadrature is only empirical.
+        let (propagation_denominator, propagation_lower, propagation_change) = weights
+            .filter(|&(gap, _, _)| gap > 0.0)
+            .map_or((denominator, lower_mass, change_mass), |(gap, lower, change)| {
+                (gap.min(denominator), lower.max(lower_mass), change.max(change_mass))
+            });
         let mut error = [[0.0_f64; CAL_KINDS]; 2];
         for (which, (parts, time)) in [
             (&defect, last),
@@ -4870,15 +4873,15 @@ fn calendar_collocation(
                 error[which][kind] = (parts[kind]
                     + rules[kind]
                     + omitted
-                    + lower_mass * running[which][kind])
+                    + propagation_lower * running[which][kind])
                     / propagation_denominator;
             }
             for (kind, read, _) in through {
                 error[which][kind] = (parts[kind]
                     + rules[kind]
                     + share * size(kind, time)
-                    + change_mass * running[which][read].max(error[which][read])
-                    + lower_mass * running[which][kind])
+                    + propagation_change * running[which][read].max(error[which][read])
+                    + propagation_lower * running[which][kind])
                     / propagation_denominator;
             }
         }
@@ -4903,14 +4906,14 @@ fn calendar_collocation(
                 };
                 proved[which][kind] = (parts[kind]
                     + omitted
-                    + lower_mass * proved_running[which][kind])
+                    + propagation_lower * proved_running[which][kind])
                     / propagation_denominator;
             }
             for (kind, read, _) in through {
                 proved[which][kind] = (parts[kind]
                     + proved_share * size(kind, time)
-                    + change_mass * proved_running[which][read].max(proved[which][read])
-                    + lower_mass * proved_running[which][kind])
+                    + propagation_change * proved_running[which][read].max(proved[which][read])
+                    + propagation_lower * proved_running[which][kind])
                     / propagation_denominator;
             }
             for kind in 0..CAL_KINDS {
@@ -6361,6 +6364,20 @@ impl ServicePmf {
             .collect()
     }
 
+    /// Total positive-quantity mass of the frozen uniform-bin and geometric measure.
+    fn positive_mass_enclosure(&self) -> Result<Interval> {
+        let mut mass = Interval::point(0.0);
+        for &(lower, upper, weight) in &self.bins {
+            let count = Interval::from_integer(i128::from(upper) - i128::from(lower) + 1);
+            mass = mass.add(count.scale(weight)?)?;
+        }
+        if let Some((_, weight, ratio)) = self.tail {
+            mass = mass.add(Interval::point(weight)
+                .div_positive(Interval::point(1.0).sub(Interval::point(ratio))?)?)?;
+        }
+        Ok(mass.max(Interval::point(0.0)))
+    }
+
     /// Σ_{k ≥ x} of the measure; the whole of it, zero included, at x ≤ 0.
     pub(super) fn tail(&self, x: i64) -> f64 {
         let mut total = if x <= 0 { self.zero } else { 0.0 };
@@ -6702,25 +6719,36 @@ pub struct QueueTimeRow {
     pub atom: f64,
 }
 
-fn calendar_same_position_gap(
-    support: &[(f64, Interval)],
+struct QueuePropagationRow {
+    time: Interval,
+    leave: Interval,
+}
+
+struct QueuePropagationSupport {
+    rows: Vec<QueuePropagationRow>,
+    service: Interval,
+    change: Interval,
+}
+
+fn calendar_propagation_weights(
+    support: &QueuePropagationSupport,
     ahead: i64,
-    per_lot: f64,
+    per_lot: Interval,
     work: &mut dyn SolverWork,
-) -> Result<f64> {
+) -> Result<(f64, f64, f64)> {
     let one = Interval::point(1.0);
     let zero = Interval::point(0.0);
-    // Binomial removals leave the position unchanged with probability
-    // exp(-ahead * rate * t), decreasing across each support.
-    let rate = Interval::from_integer(i128::from(ahead)).scale(per_lot)?.max(zero);
+    let rate = Interval::from_integer(i128::from(ahead)).mul(per_lot)?.max(zero);
     let mut same = zero;
-    for &(start, mass) in support {
-        work.charge(if per_lot == 0.0 { 1 } else { 128 })?;
-        let exposure = rate.scale(start)?.max(zero);
-        let keep = Interval::point(-exposure.lower).exp()?.min(one);
-        same = same.add(mass.mul(keep)?)?;
+    let mut lower = support.service;
+    for row in &support.rows {
+        work.charge(if rate.upper == 0.0 { 1 } else { 128 })?;
+        let exposure = rate.mul(row.time)?.max(zero);
+        let stay = zero.sub(exposure)?.exp()?.min(one);
+        same = same.add(row.leave.mul(stay)?)?;
+        lower = lower.add(row.leave.mul(one.sub(stay)?.max(zero))?)?;
     }
-    Ok(one.sub(Interval::point(same.upper))?.lower)
+    Ok((one.sub(Interval::point(same.upper))?.lower, lower.upper, support.change.upper))
 }
 
 impl QueueTimeLaw {
@@ -6731,16 +6759,20 @@ impl QueueTimeLaw {
         -self.carried_base
     }
 
-    /// Earliest time and mass enclosure of each branch eligible to read
-    /// the same position, before applying the no-removal probability.
-    fn same_position_support(
+    /// Enclose each continuing row on its time support, before removal.
+    fn propagation_support(
         &self,
         classes: &SideClasses<'_>,
         end: f64,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<(f64, Interval)>> {
-        reserve_solver_items::<(f64, Interval)>(work, self.rows.len())?;
-        let mut support = Vec::with_capacity(self.rows.len());
+    ) -> Result<QueuePropagationSupport> {
+        let zero = Interval::point(0.0);
+        reserve_solver_items::<QueuePropagationRow>(work, self.rows.len())?;
+        let mut support = QueuePropagationSupport {
+            rows: Vec::with_capacity(self.rows.len()),
+            service: zero,
+            change: zero,
+        };
         for (row, event) in self.rows.iter().zip(classes.rows) {
             work.charge(1)?;
             match classes.own_shift(event) {
@@ -6748,21 +6780,16 @@ impl QueueTimeLaw {
                 Some(false) if !classes.in_flight => continue,
                 _ => {}
             }
-            let weight = match event.trade {
-                Some((side, _)) if side == -classes.side && event.touch_changed
-                    && !classes.in_flight => continue,
-                Some((side, measure)) if side == -classes.side => classes.pmfs[measure].zero(),
-                _ => 1.0,
-            };
-            if weight == 0.0 {
+            let serving = event.trade.filter(|&(side, _)| side == -classes.side);
+            if serving.is_some() && event.touch_changed && !classes.in_flight {
                 continue;
             }
             let upper = event.support_upper_seconds;
-            let (start, mass) = if row.atom > 0.0 {
+            let (time, mass) = if row.atom > 0.0 {
                 if upper > end {
                     continue;
                 }
-                (upper, Interval::point(row.atom))
+                (Interval::point(upper), Interval::point(row.atom))
             } else {
                 let hi = upper.min(end);
                 let lo = row.lower_seconds;
@@ -6770,9 +6797,31 @@ impl QueueTimeLaw {
                     continue;
                 }
                 work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
-                (lo, self.density_panel_mass_and_time_saved(row, lo, hi, hi)?.0)
+                (Interval::new(lo, hi)?, self.density_panel_mass_and_time_saved(row, lo, hi, hi)?.0)
             };
-            support.push((start, mass.scale(weight)?.max(Interval::point(0.0))));
+            let mark = if serving.is_some() { row.carried_ticks } else { row.change_ticks };
+            let mut carried = Interval::point(mark).add(Interval::point(self.carried_base))?;
+            for (&decay, &weight) in self.carried_decays.iter().zip(&self.carried) {
+                work.charge(128)?;
+                carried = carried.add(time.scale(-decay)?.exp()?.scale(weight)?)?;
+            }
+            let mark_abs = Interval::point(carried.lower.abs().max(carried.upper.abs()));
+            let (stay, service, change) = if let Some((_, measure)) = serving {
+                let pmf = &classes.pmfs[measure];
+                let absolute = &classes.abs_impacts[measure];
+                let stay = pmf.zero();
+                work.charge(pmf.work().saturating_add(absolute.work()))?;
+                let service = pmf.positive_mass_enclosure()?;
+                let change = absolute.positive_mass_enclosure()?
+                    .add(Interval::point(absolute.zero()))?
+                    .add(mark_abs.mul(service.add(Interval::point(stay))?)?)?;
+                (stay, service, change)
+            } else {
+                (1.0, zero, mark_abs)
+            };
+            support.rows.push(QueuePropagationRow { time, leave: mass.scale(stay)?.max(zero) });
+            support.service = support.service.add(mass.mul(service)?)?;
+            support.change = support.change.add(mass.mul(change)?)?;
         }
         Ok(support)
     }
@@ -7226,6 +7275,21 @@ impl QueueContinuationRemoval {
             return rate * odds;
         }
         rate * odds * level / (odds * ahead + level - ahead)
+    }
+
+    fn per_lot_rate_enclosure(&self, side_index: usize, ahead: i64) -> Result<Interval> {
+        let level = self.level_lots[side_index].max(ahead);
+        let rate = Interval::point(self.per_lot_rates[side_index]);
+        if level == ahead {
+            return Ok(rate);
+        }
+        let odds = Interval::point(self.ahead_odds);
+        let position = Interval::from_integer(i128::from(ahead));
+        let remaining = Interval::from_integer(i128::from(level) - i128::from(ahead));
+        let denominator = odds.mul(position)?.add(remaining)?;
+        rate.mul(odds)?
+            .mul(Interval::from_integer(i128::from(level)))?
+            .div_positive(denominator)
     }
 
     fn validate(&self) -> Result<()> {
