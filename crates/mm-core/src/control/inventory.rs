@@ -1377,6 +1377,31 @@ impl PointValueStrip<'_> {
         Self::interpolate(at, |node, pre| self.node_difference(node, low, pre))
     }
 
+    /// Enclose the exact affine read of the published binary64 nodes at
+    /// the supplied share. Errors in the share's inputs are separate.
+    pub(crate) fn difference_enclosure_on(&self, (node, share): (usize, f64), low: i64) -> Result<Interval> {
+        let pair = self.start + self.offset(low)?;
+        let difference = |node, left_limit| -> Result<Interval> {
+            let node = self.global_node(node)?;
+            let scores = &self.values.scores[node];
+            let next = scores.get(pair + 1).ok_or("inventory difference outside publication")?;
+            let value = Interval::point(*next).sub(Interval::point(scores[pair]))?;
+            if left_limit {
+                let cash = &self.values.settlements[node];
+                value.sub(Interval::point(cash[pair + 1]).sub(Interval::point(cash[pair]))?)
+            } else {
+                Ok(value)
+            }
+        };
+        let left = difference(node, false)?;
+        if share == 0.0 {
+            return Ok(left);
+        }
+        let share = Interval::new(share, share)?;
+        Interval::point(1.0).sub(share)?.mul(left)?
+            .add(share.mul(difference(node + 1, true)?)?)
+    }
+
     /// A continuous time cell can collapse to its conditional first moment
     /// only inside a single affine segment. Its upper endpoint has no mass.
     pub(crate) fn affine_average(&self, lower: f64, upper: f64, mean: f64) -> Option<(usize, f64)> {

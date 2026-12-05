@@ -3096,7 +3096,13 @@ impl LiveScan<'_> {
             }
             let step = self.values.difference_on(at, low).coverage()? * f64::from(side);
             let next = value + step;
-            roundoff = (roundoff + sum_roundoff(value, step)).next_up();
+            let step_enclosure = self.values.difference_enclosure_on(at, low).numerical()?
+                .scale(f64::from(side)).numerical()?;
+            let step_error = Interval::point(value).add(step_enclosure).numerical()?
+                .sub(Interval::point(next)).numerical()?;
+            let step_roundoff = step_error.lower.abs().max(step_error.upper.abs());
+            roundoff = Interval::point(roundoff)
+                .add(Interval::point(step_roundoff)).numerical()?.upper;
             value = next;
             prefix.push([value, roundoff]);
         }
