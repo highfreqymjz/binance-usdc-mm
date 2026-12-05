@@ -3140,6 +3140,67 @@ struct CalendarTarget {
     direct: [Vec<(usize, Vec<f64>)>; 2],
 }
 
+/// Absolute coefficient sum for the removal-dependent reads at each stored
+/// Kronrod point. A split panel can read a point outside the target's time
+/// support using a signed coefficient, so its full-panel mass is insufficient.
+fn calendar_mixture_coefficients(
+    targets: &[CalendarTarget],
+    point_classes: &[f64],
+    classes: &SideClasses<'_>,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<f64>> {
+    let width = classes.width();
+    let reads = classes.reads();
+    let serving = reads - SideClasses::LEAVE - 3;
+    let trade_end = reads + serving;
+    let absolute_sum = |weights: &[f64]| {
+        Interval::sum(weights.iter().map(|weight| Interval::point(weight.abs())))
+    };
+    let points = point_classes.len() / width;
+    reserve_solver_items::<f64>(work, points)?;
+    reserve_solver_items::<Interval>(work, 3 * points)?;
+    work.charge(point_classes.len())?;
+    let mut product_coefficients = Vec::with_capacity(points);
+    for weights in point_classes.chunks_exact(width) {
+        product_coefficients.push((
+            absolute_sum(&weights[..reads])?,
+            absolute_sum(&weights[3..trade_end])?,
+        ));
+    }
+    let mut point_sums = vec![Interval::point(0.0); points];
+    let mut maximum = vec![0.0_f64; points];
+    for target in targets {
+        let product_entries = target.products.iter().map(|entry| entry.2.len()).sum::<usize>();
+        let explicit_entries = target.explicit[0].iter().map(|entry| entry.2.len()).sum::<usize>();
+        work.charge(
+            points
+                .saturating_add(product_entries)
+                .saturating_add(explicit_entries)
+                .saturating_add(target.direct[0].len().saturating_mul(width)),
+        )?;
+        point_sums.fill(Interval::point(0.0));
+        for (point, segment, basis) in &target.products {
+            let (continuation, direct) = product_coefficients[*point];
+            let skip_zero_node = usize::from(*segment == 0);
+            let coefficient = continuation
+                .mul(absolute_sum(&basis[skip_zero_node..])?)?
+                .add(direct)?;
+            point_sums[*point] = point_sums[*point].add(coefficient)?;
+        }
+        for (point, segment, weights) in &target.explicit[0] {
+            let skip_zero_node = usize::from(*segment == 0) * reads;
+            point_sums[*point] = point_sums[*point].add(absolute_sum(&weights[skip_zero_node..])?)?;
+        }
+        for (point, weights) in &target.direct[0] {
+            point_sums[*point] = point_sums[*point].add(absolute_sum(&weights[3..trade_end])?)?;
+        }
+        for (maximum, sum) in maximum.iter_mut().zip(&point_sums) {
+            *maximum = maximum.max(sum.upper);
+        }
+    }
+    Ok(maximum)
+}
+
 /// One side's calendar tables (`calendar_collocation`): per queue position
 /// x ≥ 1 and node, the eight kinds; the limit v = ∞ of each; and per
 /// position the most a kind errs by at any time.
@@ -4050,6 +4111,20 @@ fn calendar_collocation(
         matrix
     };
     let (transform, finest_transform) = (chebyshev(finer), chebyshev(2 * finer));
+    let finite_mixture_coefficients = if positions > removal.own_lots
+        && removal.per_lot_rates[usize::from(side > 0)] > 0.0
+    {
+        calendar_mixture_coefficients(&targets, &point_classes, &classes, work).ok()
+    } else {
+        None
+    };
+    // A uniform bound on sample perturbations is multiplied by the L1 sum
+    // of the stored transform to bound the resulting polynomial everywhere.
+    let finite_mixture_transform = if finite_mixture_coefficients.is_some() {
+        Interval::sum(transform.iter().map(|entry| Interval::point(entry.abs())))?.upper
+    } else {
+        0.0
+    };
     // ℓ_j of the points of twice the degree at each verification point of
     // a segment (in the unit variable, the same for every segment).
     let finer_points = lobatto_points(finer);
@@ -4182,6 +4257,7 @@ fn calendar_collocation(
     let mut running = [[0.0_f64; CAL_KINDS]; 2];
     let mut proved_running = [[0.0_f64; CAL_KINDS]; 2];
     let mut limit_rest_span = 0.0_f64;
+    let mut mixture_read_span = 1.0_f64;
     let mut limit_end_time_span = [0.0_f64; 2];
     let (mut worst_defect, mut worst_quadrature, mut worst_left_out) = (0.0_f64, 0.0_f64, 0.0_f64);
     // The kind a price-change kind reads through the change, and whether
@@ -4244,6 +4320,8 @@ fn calendar_collocation(
         let rate_bound = removal.per_lot_rate_enclosure(side_index, ahead).ok();
         let mut mixture_tail = Interval::point(0.0);
         let mut enclosed_mixture_error = Interval::point(0.0);
+        let mut finite_mixture_error = Interval::point(0.0);
+        let mut finite_mixture_fallback = Interval::point(0.0);
         let mut mixture_tail_seconds = Interval::point(0.0);
         let mut terms = 0_usize;
         let mut admitted = Ok(());
@@ -4284,8 +4362,15 @@ fn calendar_collocation(
             };
             if let Some(bound) = checked {
                 enclosed_mixture_error = enclosed_mixture_error.add(sampled_mass.scale(bound)?)?;
+                if let Some(coefficients) = &finite_mixture_coefficients {
+                    let weighted = Interval::point(coefficients[point]).scale(bound)?;
+                    finite_mixture_error = finite_mixture_error.add(weighted)?;
+                }
             }
             let omitted = sampled_mass.scale(checked.map_or(tail, |bound| bound.max(tail)))?;
+            if checked.is_none() || finite_mixture_coefficients.is_none() {
+                finite_mixture_fallback = finite_mixture_fallback.add(omitted)?;
+            }
             mixture_tail = mixture_tail.add(omitted)?;
             mixture_tail_seconds = mixture_tail_seconds.add(omitted.scale(point_seconds[point])?)?;
             terms += weights.len();
@@ -4623,6 +4708,19 @@ fn calendar_collocation(
         if solved.iter().chain(&end_times).any(|value| !value.is_finite()) {
             return Err("Unknown: the calendar tables are not finite".into());
         }
+        if finite_mixture_coefficients.is_some() {
+            // The affine terms that depend on removals read these stored
+            // samples. For K=0 the stored own table is still in `solved`.
+            mixture_read_span = history[here..here + stride]
+                .iter()
+                .chain(&solved)
+                .chain(tails_history[(x - 1) * m..x * m].iter().flatten())
+                .map(|value| value.abs())
+                .fold(mixture_read_span, f64::max);
+            finite_mixture_error = finite_mixture_error
+                .scale(mixture_read_span)?
+                .scale(finite_mixture_transform)?;
+        }
         // The defect at the check points, and the rules' difference there.
         let mut quadrature = [0.0_f64; CAL_KINDS];
         let mut limit_quadrature = [0.0_f64; CAL_KINDS];
@@ -4815,6 +4913,10 @@ fn calendar_collocation(
         // change at most the whole law's |C|⁺ + |C^R|⁺.
         let omitted_mass = mixture_tail.add(Interval::point(beyond))?;
         let share = omitted_mass.add(Interval::point(integrals_left_out))?.upper;
+        let finite_share = finite_mixture_fallback
+            .add(Interval::point(beyond))?
+            .add(Interval::point(integrals_left_out))?
+            .upper;
         // For the uncut holding equation the omitted integrand is event
         // time plus the approximate continuation at a nonincreasing
         // queue position. Bound these contributions separately.
@@ -4887,7 +4989,7 @@ fn calendar_collocation(
                 &running,
                 [&defect, &zero_residual],
                 [&quadrature, &limit_quadrature],
-                [share; 2],
+                [finite_share, share],
                 limit_rest_omission(omitted_mass)?,
             ),
             (
@@ -4895,8 +4997,6 @@ fn calendar_collocation(
                 &proved_running,
                 [&proved_defect, &zero_residual],
                 [&zero_residual; 2],
-                // Split panels use signed integration weights. The
-                // full-panel sample masses do not bound those reads.
                 [beyond, partial_limit_mass.upper],
                 limit_rest_omission(partial_limit_mass)?,
             ),
@@ -4912,9 +5012,15 @@ fn calendar_collocation(
                         Some(bound) => bound,
                         None => Interval::point(mass[which]).scale(size(kind, time))?,
                     };
+                    let finite_mixture = if which == 0 {
+                        finite_mixture_error
+                    } else {
+                        Interval::point(0.0)
+                    };
                     Interval::point(defects[which][kind])
                         .add(Interval::point(rules[which][kind]))?
                         .add(omitted)
+                        .and_then(|bound| bound.add(finite_mixture))
                 };
                 for kind in [CAL_FILL, CAL_REST, CAL_IMPROVE, CAL_RECEDE] {
                     estimates[which][kind] =
