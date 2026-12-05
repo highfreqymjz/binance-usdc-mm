@@ -3177,6 +3177,40 @@ fn calendar_chebyshev_transform(degree: usize, work: &mut dyn SolverWork) -> Res
     Ok(transform)
 }
 
+/// Evaluate each degree-n cardinal polynomial at the odd degree-2n
+/// Lobatto points. Both transforms use the same cos(k theta) convention,
+/// where theta increases as the calendar coordinate increases.
+fn calendar_check_basis(
+    order: usize,
+    fine_transform: &[Interval],
+    work: &mut dyn SolverWork,
+) -> Result<Vec<Interval>> {
+    let width = order + 1;
+    let fine_width = 2 * order + 1;
+    let coarse_transform = calendar_chebyshev_transform(order, work)?;
+    reserve_solver_items::<Interval>(work, order * width)?;
+    work.charge(order.saturating_mul(width).saturating_mul(width))?;
+    let mut basis = Vec::with_capacity(order * width);
+    for c in 0..order {
+        let check = 2 * c + 1;
+        for j in 0..width {
+            let mut weight = Interval::point(0.0);
+            for k in 0..width {
+                let cosine = if k == 0 {
+                    Interval::point(1.0)
+                } else {
+                    // At an interior row and column, the fine transform
+                    // stores cos(k theta) divided by order.
+                    fine_transform[k * fine_width + check].scale(order as f64)?
+                };
+                weight = weight.add(coarse_transform[k * width + j].mul(cosine)?)?;
+            }
+            basis.push(weight);
+        }
+    }
+    Ok(basis)
+}
+
 /// Absolute coefficient sum for the removal-dependent reads at each stored
 /// Kronrod point. A split panel can read a point outside the target's time
 /// support using a signed coefficient, so its full-panel mass is insufficient.
@@ -4149,6 +4183,9 @@ fn calendar_collocation(
     };
     let (transform, finest_transform) = (chebyshev(finer), chebyshev(2 * finer));
     let enclosed_transform = calendar_chebyshev_transform(finer, work).ok();
+    let enclosed_check_basis = enclosed_transform
+        .as_deref()
+        .and_then(|transform| calendar_check_basis(order, transform, work).ok());
     let finite_mixture_coefficients = if enclosed_transform.is_some()
         && positions > removal.own_lots
         && removal.per_lot_rates[usize::from(side > 0)] > 0.0
@@ -4812,6 +4849,10 @@ fn calendar_collocation(
             let target = &targets[nodes + c];
             let segment = c / order;
             let ell = &interpolation[c * (order + 1)..(c + 1) * (order + 1)];
+            let enclosed_ell = enclosed_check_basis.as_ref().map(|basis| {
+                let check = c % order;
+                &basis[check * (order + 1)..(check + 1) * (order + 1)]
+            });
             let mut read = [[0.0_f64; CAL_KINDS]; 2];
             for (rule_index, out) in read.iter_mut().enumerate() {
                 gather(target, rule_index, &mut known, &mut node_rows);
@@ -4821,7 +4862,8 @@ fn calendar_collocation(
                         let mut value = Interval::point(0.0);
                         for (j, &weight) in ell.iter().enumerate() {
                             let held = solved[(segment * order + j) * CAL_KINDS + kind];
-                            value = value.add(Interval::point(held).scale(weight)?)?;
+                            let weight = enclosed_ell.map_or(Interval::point(weight), |row| row[j]);
+                            value = value.add(weight.scale(held)?)?;
                         }
                         residual[kind] = value.sub(Interval::point(known[kind]))?;
                     }
@@ -4868,8 +4910,10 @@ fn calendar_collocation(
         // ‖D_x‖ of each kind, over the segments (see above). With g = R[T̂]
         // on a segment and g₂ the diagnostic interpolant of twice the
         // degree. The interval diagnostic reevaluates the stored affine
-        // equations at the solve and check nodes. The point estimator uses
-        // T̂ at the solve nodes.
+        // equations at the solve and check nodes. At a check node the
+        // left-hand polynomial can use the exact Lobatto basis; the
+        // gathered right-hand coefficients still use the computed time.
+        // The point estimator uses T̂ at the solve nodes.
         // - g₂ − g, the interpolation's remainder, is at most twice the
         //   sum of g's coefficients past the degree. That tail is estimated
         //   from g₂'s own coefficients: a geometric decay is fitted to
