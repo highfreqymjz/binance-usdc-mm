@@ -467,8 +467,37 @@ impl History {
         let share = (time - self.times[low]) / step;
         let deviation = |row: usize| self.values[row][at] - inputs.gain[at] * self.times[row] - inputs.bias[at];
         let (left, right) = (deviation(low), deviation(high));
-        Some((inputs.gain[at] * time + inputs.bias[at] + left + share * (right - left),
-            self.errors[low][at].max(self.errors[high][at]) + (right - left).abs() + amplitude(at, step)))
+        let value = inputs.gain[at] * time + inputs.bias[at] + left + share * (right - left);
+        let error = (|| -> Result<f64> {
+            let gain = Interval::point(inputs.gain[at]);
+            let bias = Interval::point(inputs.bias[at]);
+            let left_bound = Interval::point(self.values[low][at])
+                .sub(gain.scale(self.times[low])?)?
+                .sub(bias)?;
+            let right_bound = Interval::point(self.values[high][at])
+                .sub(gain.scale(self.times[high])?)?
+                .sub(bias)?;
+            let elapsed = Interval::point(time).sub(Interval::point(self.times[low]))?;
+            let step_bound =
+                Interval::point(self.times[high]).sub(Interval::point(self.times[low]))?;
+            let share_bound = elapsed.div_positive(step_bound)?;
+            let interpolated = gain
+                .scale(time)?
+                .add(bias)?
+                .add(left_bound)?
+                .add(share_bound.mul(right_bound.sub(left_bound)?)?)?;
+            let rounding = interpolated.sub(Interval::point(value))?;
+            let deviation_change = right_bound.sub(left_bound)?;
+            let deviation_motion = deviation_change.lower.abs().max(deviation_change.upper.abs());
+            let arithmetic = rounding.lower.abs().max(rounding.upper.abs());
+            Interval::point(self.errors[low][at].max(self.errors[high][at]))
+                .add(Interval::point(deviation_motion))?
+                .add(Interval::point(amplitude(at, step_bound.upper)))?
+                .add(Interval::point(arithmetic))
+                .map(|bound| bound.upper)
+        })()
+        .unwrap_or(f64::INFINITY);
+        Some((value, error))
     }
 
     /// Keep `time` with its values, its errors and its step's bounds, and
