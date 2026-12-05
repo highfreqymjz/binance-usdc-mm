@@ -1144,21 +1144,22 @@ impl PointValueStrip<'_> {
         &self.steps
     }
 
-    pub(crate) fn certified_for(&self, lots: std::ops::RangeInclusive<i64>) -> bool {
-        let Some(first) = lots.start().checked_sub(self.first_lots)
-            .and_then(|offset| usize::try_from(offset).ok())
-        else {
-            return false;
-        };
-        let Some(last) = lots.end().checked_sub(self.first_lots)
-            .and_then(|offset| usize::try_from(offset).ok())
-        else {
-            return false;
-        };
-        if first > last || last >= self.certified_steps.len() {
+    /// Whether these actual value reads have a strict bound for each
+    /// adjacent inventory pair in the half-open range of pair lows.
+    pub(crate) fn certified_pairs(&self, pairs: std::ops::Range<i64>) -> bool {
+        if pairs.start > pairs.end {
             return false;
         }
-        self.certified_steps[first..=last].iter().all(Option::is_some)
+        let index = |lots: i64| {
+            usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
+        };
+        let (Some(first), Some(end)) = (index(pairs.start), index(pairs.end)) else {
+            return false;
+        };
+        if first > end || end > self.certified_steps.len() {
+            return false;
+        }
+        self.certified_steps[first..end].iter().all(Option::is_some)
     }
 
     /// Whether every adjacent pair in this already-local value strip has a

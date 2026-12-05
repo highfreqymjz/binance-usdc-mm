@@ -4864,6 +4864,7 @@ pub(crate) struct SurfaceHistory {
 /// The running state of one live search.
 struct Search<'s, 'a> {
     scan: &'s LiveScan<'a>,
+    baseline: &'s ScanAction,
     /// Per-inventory candidate values, reused for every price row.
     valued: Vec<Valued>,
     /// The ends of the outcome support each candidate is valued at.
@@ -4897,11 +4898,6 @@ struct Search<'s, 'a> {
     /// declared relaxation min J_a − max J_0 (`Search::value`), and the
     /// largest slack of it: the baseline's own width.
     relaxed: (usize, f64),
-    /// The support of the cut's inventory and the lots every order
-    /// generation already obliges: with a candidate's quantities, the
-    /// inventories its reads can reach (`inventory::FarValues`).
-    inventories: std::ops::RangeInclusive<i64>,
-    obligated: i64,
     /// The slowest price row so far: a row is started only with more time
     /// than that left.
     slowest: std::time::Duration,
@@ -4909,26 +4905,34 @@ struct Search<'s, 'a> {
 }
 
 impl Search<'_, '_> {
-    fn certified_for(&self, action: &ScanAction) -> bool {
-        let (Some(first), Some(last)) = (
-            self.starting_inventories.iter().min().copied(),
-            self.starting_inventories.iter().max().copied(),
-        ) else {
+    // A successful non-commanded valuation reads only the empty state or
+    // one certainly filled generation (LiveScan::branch).
+    fn inventory_reads_certified(&self, action: &ScanAction, quantity: i64) -> bool {
+        let stopped_order = |plan: &ScanAction, lots| match (plan.target, plan.other) {
+            (SideLaw::Empty, SideLaw::Empty) => Some(None),
+            (SideLaw::One(order), SideLaw::Empty) if order.life == Life::Resting => {
+                Some(Some((order.order.side, lots)))
+            }
+            (SideLaw::Empty, SideLaw::One(order)) if order.life == Life::Resting => {
+                Some(Some((order.order.side, order.lots)))
+            }
+            _ => None,
+        };
+        let Some(candidate) = stopped_order(action, quantity) else {
             return false;
         };
-        let order_reach = action
-            .target
-            .generations()
-            .chain(action.other.generations())
-            .map(|generation| generation.lots.max(0))
-            .fold(0_i64, i64::saturating_add);
-        let reach = self
-            .obligated
-            .max(0)
-            .saturating_add((*action.lots.end()).max(0))
-            .saturating_add(order_reach);
-        let needed = first.saturating_sub(reach)..=last.saturating_add(reach);
-        self.scan.values.certified_for(needed)
+        let Some(reference) = stopped_order(self.baseline, *self.baseline.lots.start()) else {
+            return false;
+        };
+        !self.starting_inventories.is_empty()
+            && self.starting_inventories.iter().all(|&q| {
+                [candidate, reference].into_iter().flatten().all(|(side, lots)| {
+                    let successor = i128::from(q) + i128::from(side) * i128::from(lots);
+                    i64::try_from(successor).is_ok_and(|successor| {
+                        self.scan.values.certified_pairs(q.min(successor)..q.max(successor))
+                    })
+                })
+            })
     }
 
     fn record_upper_bound(
@@ -5050,8 +5054,6 @@ impl Search<'_, '_> {
                 let valued = &self.valued;
                 let read = self.scan.side_discretization(&action.target)?[0]
                     .max(self.scan.side_discretization(&action.other)?[0]);
-                let certified = self.certified_for(&action);
-                self.all_values_certified &= certified;
                 let compare = |corner: usize,
                                valued: &Valued,
                                offset: usize|
@@ -5117,6 +5119,9 @@ impl Search<'_, '_> {
                 });
                 let lowest = *action.lots.start();
                 for offset in 0..count {
+                    let quantity = lowest + offset as i64;
+                    let certified = self.inventory_reads_certified(&action, quantity);
+                    self.all_values_certified &= certified;
                     let (mut least, mut high, mut increment) =
                         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
                     let (mut budget, mut increment_budget) = (0.0_f64, 0.0_f64);
@@ -5136,13 +5141,11 @@ impl Search<'_, '_> {
                             increment_budget.max(added_error.iter().sum::<f64>());
                     }
                     peak = peak.max(least);
-                    if certified {
-                        if least.is_finite() && high.is_finite() && budget.is_finite() {
-                            interval[0] = interval[0].min((least - budget).next_down());
-                            interval[1] = interval[1].max((high + budget).next_up());
-                        } else {
-                            interval = [f64::NEG_INFINITY, f64::INFINITY];
-                        }
+                    if certified && least.is_finite() && high.is_finite() && budget.is_finite() {
+                        interval[0] = interval[0].min((least - budget).next_down());
+                        interval[1] = interval[1].max((high + budget).next_up());
+                    } else {
+                        interval = [f64::NEG_INFINITY, f64::INFINITY];
                     }
                     let order = self.candidate_order;
                     self.candidate_order = self
@@ -5150,7 +5153,6 @@ impl Search<'_, '_> {
                         .checked_add(1)
                         .ok_or("live candidate ordinal overflow")?;
                     Self::record_upper_bound(&mut self.upper_bounds, order, high + budget);
-                    let quantity = lowest + offset as i64;
                     if follower.is_none()
                         && matches!(command, RowCommand::Post { .. })
                         && single_post_legal.is_some_and(|legal| legal(quantity))
@@ -6033,6 +6035,7 @@ fn score_live_candidates(
     // action's advantage is least.
     let mut search = Search {
         scan: &scan,
+        baseline: &baseline_action,
         valued: baseline_values,
         starting_inventories,
         step_error: scan.values.step_error(window.clone()),
@@ -6052,8 +6055,6 @@ fn score_live_candidates(
         },
         unresolved: 0,
         relaxed: (0, 0.0),
-        inventories: inventories.clone(),
-        obligated,
         slowest: std::time::Duration::ZERO,
         open: true,
     };
