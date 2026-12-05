@@ -6635,14 +6635,18 @@ impl QueueTimeLaw {
             }
             let mut integrate = || -> Result<_> {
                 let mut mass = zero;
+                let mut first_time_saved = zero;
+                let mut shift_time_saved = zero;
                 let mut next_improve = improve;
                 let mut next_recede = recede;
                 for (row, event) in self.rows.iter().zip(classes.rows) {
                     work.charge(1)?;
                     let end = event.support_upper_seconds;
-                    let piece = if row.atom > 0.0 {
+                    let (piece, time_saved) = if row.atom > 0.0 {
                         if (left < end || (bounds.is_empty() && end == 0.0)) && end <= right {
-                            Interval::point(row.atom)
+                            let piece = Interval::point(row.atom);
+                            let after = Interval::point(right).sub(Interval::point(end))?.max(zero);
+                            (piece, piece.mul(after)?.max(zero))
                         } else {
                             continue;
                         }
@@ -6652,27 +6656,36 @@ impl QueueTimeLaw {
                         if lo >= hi {
                             continue;
                         }
-                        work.charge(self.decays.len().saturating_add(1).saturating_mul(96))?;
-                        self.density_panel_mass(row, lo, hi)?.max(zero)
+                        work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
+                        self.density_panel_mass_and_time_saved(row, lo, hi, right)?
                     };
                     mass = mass.add(piece)?;
+                    first_time_saved = first_time_saved.add(time_saved)?;
                     match classes.own_shift(event) {
-                        Some(true) => next_improve = next_improve.add(piece)?,
-                        Some(false) if !classes.in_flight => next_recede = next_recede.add(piece)?,
+                        Some(true) => {
+                            next_improve = next_improve.add(piece)?;
+                            shift_time_saved = shift_time_saved.add(time_saved)?;
+                        }
+                        Some(false) if !classes.in_flight => {
+                            next_recede = next_recede.add(piece)?;
+                            shift_time_saved = shift_time_saved.add(time_saved)?;
+                        }
                         _ => {}
                     }
                 }
-                let cdf = cdf.add(mass)?;
                 let survival = one.sub(Interval::point(cdf.upper.min(1.0)))?.max(zero);
-                // The right-end survival lower bound applies throughout the
-                // panel, even when an atom lands on that right endpoint.
                 let width = Interval::point(right).sub(Interval::point(left))?.max(zero);
-                let holding = holding.add(width.mul(survival)?)?;
-                // A shift that ended the lot by the left endpoint cannot
-                // contribute any holding over this panel.
+                // For a stop inside the panel, remove exactly right - t
+                // from the time that would otherwise accrue through right.
+                let cdf = cdf.add(mass)?;
+                let right_survival = one.sub(Interval::point(cdf.upper.min(1.0)))?.max(zero);
+                let panel_lower = width.mul(survival)?.sub(first_time_saved)?
+                    .lower.max(width.mul(right_survival)?.lower).max(0.0);
+                let holding = holding.add(Interval::point(panel_lower))?;
                 let ended = improve.add(recede)?.lower.clamp(0.0, 1.0);
                 let still_working = one.sub(Interval::point(ended))?;
-                let holding_upper = holding_upper.add(width.mul(still_working)?)?;
+                let panel_upper = width.mul(still_working)?.sub(shift_time_saved)?.upper;
+                let holding_upper = holding_upper.add(Interval::point(panel_upper))?;
                 Ok((cdf, holding, next_improve, next_recede, holding_upper))
             };
             let Ok(next) = integrate() else { break };
@@ -6689,11 +6702,15 @@ impl QueueTimeLaw {
         bounds
     }
 
-    /// Integrate a continuous first-arrival row on one panel inside its
-    /// bucket. The rectangle applies even where the row hazard is clipped.
-    /// On a nonnegative panel, enclose the midpoint rule's second derivative
-    /// remainder for f = hazard * survival.
-    fn density_panel_mass(&self, row: &QueueTimeRow, lo: f64, hi: f64) -> Result<Interval> {
+    /// Enclose both first-arrival mass and the integral of (right - t)
+    /// against that mass. The rectangle also covers clipped hazards.
+    fn density_panel_mass_and_time_saved(
+        &self,
+        row: &QueueTimeRow,
+        lo: f64,
+        hi: f64,
+        right: f64,
+    ) -> Result<(Interval, Interval)> {
         let zero = Interval::point(0.0);
         let one = Interval::point(1.0);
         let times = Interval::new(lo, hi)?;
@@ -6733,9 +6750,11 @@ impl QueueTimeLaw {
             Ok((hazard, survival, first, second, total, total_first))
         };
         let (hazard, survival, first, second, total, total_first) = evaluate(times)?;
+        let duration = Interval::point(right).sub(times)?.max(zero);
         let rectangle = hazard.max(zero).mul(survival)?.mul(width)?.max(zero);
+        let time_rectangle = rectangle.mul(duration)?.max(zero);
         if hazard.lower < 0.0 {
-            return Ok(rectangle);
+            return Ok((rectangle, time_rectangle));
         }
         let curvature = second
             .sub(first.mul(total)?.scale(2.0)?)?
@@ -6743,22 +6762,25 @@ impl QueueTimeLaw {
             .mul(survival)?;
         let midpoint = Interval::point(lo).add(Interval::point(hi))?.scale(0.5)?;
         let (middle_hazard, middle_survival, ..) = evaluate(midpoint)?;
-        let remainder = width
+        let midpoint_mass = middle_hazard.mul(middle_survival)?.mul(width)?;
+        let midpoint_duration = Interval::point(right).sub(midpoint)?.max(zero);
+        let remainder_factor = width
             .square()?
             .mul(width)?
-            .div_positive(Interval::point(24.0))?
-            .mul(Interval::point(
-                curvature.lower.abs().max(curvature.upper.abs()),
-            ))?
-            .upper;
-        let integral = middle_hazard
-            .mul(middle_survival)?
-            .mul(width)?
-            .add(Interval::new(-remainder, remainder)?)?;
-        Interval::new(
-            rectangle.lower.max(integral.lower),
-            rectangle.upper.min(integral.upper),
-        )
+            .div_positive(Interval::point(24.0))?;
+        let enclose = |rectangle: Interval, midpoint: Interval, curvature: Interval| {
+            let magnitude = curvature.lower.abs().max(curvature.upper.abs());
+            let remainder = remainder_factor.scale(magnitude)?.upper;
+            let integral = midpoint.add(Interval::new(-remainder, remainder)?)?;
+            Interval::new(rectangle.lower.max(integral.lower), rectangle.upper.min(integral.upper))
+        };
+        // ((right - t) f)'' = (right - t) f'' - 2 f'.
+        let density_first = first.sub(hazard.mul(total)?)?.mul(survival)?;
+        let time_curvature = duration.mul(curvature)?.sub(density_first.scale(2.0)?)?;
+        Ok((
+            enclose(rectangle, midpoint_mass, curvature)?,
+            enclose(time_rectangle, midpoint_mass.mul(midpoint_duration)?, time_curvature)?,
+        ))
     }
 
     fn validate(&self, events: &[QueueEventRow]) -> Result<()> {
