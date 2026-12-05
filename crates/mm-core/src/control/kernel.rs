@@ -1053,7 +1053,8 @@ impl InventoryReview {
     /// the cutoff, or stand in for a missing allocation of positive mass.
     fn scale_live_arrivals(mut rows: Vec<LivePointRow>, arrived: f64) -> Result<Vec<LivePointRow>> {
         let total: f64 = rows.iter().filter(|row| !row.at_deadline).map(|row| row.probability).sum();
-        Self::validate_live_arrival_mass(arrived, total)?;        if total > 0.0 {
+        Self::validate_live_arrival_mass(arrived, total)?;
+        if total > 0.0 {
             for row in rows.iter_mut().filter(|row| !row.at_deadline) {
                 row.probability = (row.probability / total) * arrived;
             }
@@ -7216,6 +7217,39 @@ mod flight_deadline_tests {
     use super::InFlight;
 
     #[test]
+    fn competing_hazard_segment_preserves_mass_and_conditional_moments() {
+        use super::{PointHazards, PointIntegrals};
+        let hazard = PointHazards {
+            baseline: vec![0.25], coefficients: vec![vec![]], beta: vec![],
+            total_baseline: 0.5, total_coefficients: vec![],
+            shift: [0.25, 0.0], up_fraction: [0.0; 2],
+        };
+        let a = 2.0;
+        let b = a + 1e-8;
+        let mut work = usize::MAX;
+        let actual = hazard.integrals(a, b, None, &mut work).unwrap();
+        let mass = (-0.5_f64 * a).exp() * (-(-0.5 * (b - a)).exp_m1());
+        assert_eq!(actual.channels[0].0 + actual.shifts[0].0, mass);
+        assert_eq!(actual.channels[0], actual.shifts[0]);
+
+        let slow = PointHazards {
+            beta: vec![f64::from_bits(1)], total_coefficients: vec![1.0],
+            total_baseline: 0.0, ..hazard
+        };
+        assert_eq!(slow.compensator_increment(0.0, 0.25), 0.25);
+
+        let mut mock = PointIntegrals {
+            channels: vec![(0.5, 0.25, -0.125)],
+            shifts: [(0.0, 0.0, 0.0); 2],
+            has_price: true,
+            omitted: 0.0,
+        };
+        mock.conserve_arrival_mass(0.25).unwrap();
+        assert_eq!(mock.channels[0], (0.25, 0.125, -0.0625));
+        assert_eq!(mock.omitted, 0.25);
+    }
+
+    #[test]
     fn live_arrival_normalization_preserves_the_no_arrival_atom() {
         use super::{InventoryReview, LivePointRow, RowSource};
         let row = |probability, at_deadline| LivePointRow {
@@ -11221,6 +11255,8 @@ struct PointHazards {
     baseline: Vec<f64>,
     coefficients: Vec<Vec<f64>>,
     beta: Vec<f64>,
+    total_baseline: f64,
+    total_coefficients: Vec<f64>,
     shift: [f64; 2],
     up_fraction: [f64; 2],
 }
@@ -11238,6 +11274,29 @@ struct PointIntegrals {
 }
 
 impl PointIntegrals {
+    /// Enforce the analytic arrival mass of the complete competing-hazard
+    /// interval. Keep each source's conditional time and carry moments.
+    fn conserve_arrival_mass(&mut self, arrived: f64) -> Result<()> {
+        let total = self.channels.iter().chain(&self.shifts).map(|entry| entry.0).sum();
+        InventoryReview::validate_live_arrival_mass(arrived, total)?;
+        if total == 0.0 {
+            return Ok(());
+        }
+        let mut correction = 0.0_f64;
+        for (mass, time, carry) in self.channels.iter_mut().chain(&mut self.shifts) {
+            let normalized = (*mass / total) * arrived;
+            correction = correction.max((normalized - *mass).abs());
+            *mass = normalized;
+            *time = (*time / total) * arrived;
+            *carry = (*carry / total) * arrived;
+            if !time.is_finite() || !carry.is_finite() {
+                return Err("Unknown: normalized arrival moment is not finite".into());
+            }
+        }
+        self.omitted += correction;
+        Ok(())
+    }
+
     /// The integrals over two adjacent segments: their sum.
     fn plus(&self, other: &Self) -> Self {
         Self {
@@ -11306,28 +11365,40 @@ impl PointHazards {
         {
             return None;
         }
+        let total_baseline = baseline.iter().chain(&shift).sum::<f64>();
+        let total_coefficients: Vec<f64> = (0..beta.len())
+            .map(|k| coefficients.iter().map(|row| row[k]).sum())
+            .collect();
+        if !total_baseline.is_finite() || total_coefficients.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
         Some(Self {
             baseline: baseline.to_vec(),
             coefficients: coefficients.to_vec(),
+            total_baseline,
+            total_coefficients,
             beta,
             shift,
             up_fraction,
         })
     }
 
-    /// Λ(u) = (Σμ + Σν) u + Σ_k C_k (1 − e^{−β_k u}) / β_k from the cut.
-    fn compensator(&self, time: f64) -> f64 {
-        let rate: f64 = self.baseline.iter().sum::<f64>() + self.shift[0] + self.shift[1];
-        let excitation: f64 = self
-            .beta
-            .iter()
-            .enumerate()
-            .map(|(k, &beta)| {
-                let total: f64 = self.coefficients.iter().map(|row| row[k]).sum();
-                total * (-(-beta * time).exp_m1()) / beta
+    /// Λ(b) − Λ(a), formed directly rather than subtracting two nearly
+    /// equal compensators for a short interval late in the review.
+    fn compensator_increment(&self, a: f64, b: f64) -> f64 {
+        let span = b - a;
+        let excitation: f64 = self.beta.iter().zip(&self.total_coefficients)
+            .map(|(&beta, &coefficient)| {
+                let decay = beta * span;
+                let exposure = if decay == 0.0 { span } else { -(-decay).exp_m1() / beta };
+                coefficient * (-beta * a).exp() * exposure
             })
             .sum();
-        rate * time + excitation
+        self.total_baseline * span + excitation
+    }
+
+    fn compensator(&self, time: f64) -> f64 {
+        self.compensator_increment(0.0, time)
     }
 
     fn survival(&self, time: f64) -> f64 {
@@ -11411,7 +11482,7 @@ impl PointHazards {
             .map(|(&baseline, row)| omitted_of(baseline, row))
             .chain(self.shift.iter().map(|&rate| omitted_of(rate, &none)))
             .fold(0.0, f64::max);
-        Ok(PointIntegrals {
+        let mut integrals = PointIntegrals {
             channels: self
                 .baseline
                 .iter()
@@ -11421,7 +11492,10 @@ impl PointHazards {
             shifts: [source(self.shift[0], &none), source(self.shift[1], &none)],
             has_price: carry.is_some(),
             omitted,
-        })
+        };
+        let arrived = start * (-(-self.compensator_increment(a, b)).exp_m1());
+        integrals.conserve_arrival_mass(arrived)?;
+        Ok(integrals)
     }
 }
 
