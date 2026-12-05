@@ -44,9 +44,15 @@ pub(super) struct EntryFeedback {
     censored: u64,
     refused: u64,
     interrupted: u64,
+    #[serde(default)]
+    fill_outcome_unidentified: u64,
 }
 
 type CohortKey = (i8, i64, i64, bool);
+
+// Keep the checkpoint index bounded even when repeated Amend operations
+// produce no fills and the private stream provides no final coverage floor.
+const MAX_PENDING_CENSOR_CORRECTIONS: usize = 4096;
 
 impl Entry {
     fn cohort_key(&self) -> Option<CohortKey> {
@@ -61,6 +67,33 @@ impl EntryFeedback {
             self.last = Some((entry, "interrupted".into()));
         }
         self.open.clear();
+    }
+
+    fn trim_recovered_censor_corrections(&mut self) {
+        // Checkpoints written before the budget may contain more entries.
+        // Preserve their accepted samples and remove only the uncertain labels.
+        while self.censored_keys.len() > MAX_PENDING_CENSOR_CORRECTIONS {
+            let Some((key, cohort)) = self.censored_keys.pop_last() else { break };
+            if let Some(index) = cohort.and_then(|key| self.cohorts.binary_search_by_key(&key,
+                |c| (c.side, c.depth, c.offset_from_touch, c.amend)).ok()) {
+                self.cohorts[index].censored = self.cohorts[index].censored.saturating_sub(1);
+                self.revision = self.revision.saturating_add(1);
+            }
+            if let Some((_, outcome)) = self.last.as_mut().filter(|(entry, _)| entry.key == key) {
+                *outcome = "unidentified_fill_outcome".into();
+            }
+            self.censored = self.censored.saturating_sub(1);
+            self.fill_outcome_unidentified = self.fill_outcome_unidentified.saturating_add(1);
+        }
+    }
+
+    fn retain_censor_correction(&mut self, key: OrderKey, cohort: Option<CohortKey>) -> bool {
+        if self.censored_keys.len() >= MAX_PENDING_CENSOR_CORRECTIONS {
+            self.fill_outcome_unidentified = self.fill_outcome_unidentified.saturating_add(1);
+            return false;
+        }
+        self.censored_keys.insert(key, cohort);
+        true
     }
 
     fn reclassify_censored_fills(&mut self, fills: &std::collections::BTreeMap<OrderKey, i64>) {
@@ -117,6 +150,7 @@ impl EntryFeedback {
         }
         let fills = booked_fills(before, event, after);
         self.reclassify_censored_fills(&fills);
+        self.trim_recovered_censor_corrections();
         let mut index = 0;
         while index < self.open.len() {
             let entry = &mut self.open[index];
@@ -212,7 +246,8 @@ impl EntryFeedback {
             }
             entry.booked_fill_lots += fills.get(&entry.key).copied().unwrap_or(0);
             let accepted = intent.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::Accepted);
-            let outcome = if !accepted && intent.status == CommandStatus::Abandoned {
+            let mut censor_correction = None;
+            let mut outcome = if !accepted && intent.status == CommandStatus::Abandoned {
                 self.interrupted += 1;
                 "interrupted"
             } else if !accepted && (intent.status == CommandStatus::Rejected || intent.receipt.as_ref()
@@ -230,15 +265,23 @@ impl EntryFeedback {
                     // Its generation-tagged executions can still arrive later.
                     if superseded || after.unsettled_terminal_reports().any(|(_, report)|
                         report.order == entry.key && report.filled / units.lot > entry.booked_fill_lots) {
-                        self.censored_keys.insert(entry.key.clone(), entry.cohort_key());
+                        censor_correction = Some((entry.key.clone(), entry.cohort_key()));
                     }
-                    self.censored += 1;
                     "censored"
                 }
             } else {
                 index += 1;
                 continue;
             };
+            let entry = self.open.swap_remove(index);
+            if let Some((key, cohort)) = censor_correction
+                && !self.retain_censor_correction(key, cohort)
+            {
+                outcome = "unidentified_fill_outcome";
+            }
+            if outcome == "censored" {
+                self.censored += 1;
+            }
             if let Some(key) = entry.cohort_key()
                 && let Ok(i) = self.cohorts.binary_search_by_key(&key,
                     |c| (c.side, c.depth, c.offset_from_touch, c.amend)) {
@@ -249,7 +292,7 @@ impl EntryFeedback {
                 }
                 self.revision += 1;
             }
-            self.last = Some((self.open.swap_remove(index), outcome.into()));
+            self.last = Some((entry, outcome.into()));
         }
     }
 }
@@ -300,6 +343,29 @@ mod censored_generations {
 mod tests {
     use super::*;
     use mm_core::control::model::EntryCohort;
+
+    #[test]
+    fn correction_budget_leaves_overflow_labels_unidentified() {
+        let mut feedback = EntryFeedback::default();
+        for id in 0..MAX_PENDING_CENSOR_CORRECTIONS as u64 {
+            assert!(feedback.retain_censor_correction(OrderKey { id, generation: 1 }, None));
+        }
+        let overflow = OrderKey { id: MAX_PENDING_CENSOR_CORRECTIONS as u64, generation: 1 };
+        assert!(!feedback.retain_censor_correction(overflow, None));
+        assert_eq!(feedback.fill_outcome_unidentified, 1);
+        assert_eq!(feedback.censored_keys.len(), MAX_PENDING_CENSOR_CORRECTIONS);
+        assert!(feedback.censored_keys.contains_key(&OrderKey { id: 0, generation: 1 }));
+
+        // A legacy checkpoint can already hold more than the new budget.
+        feedback.censored_keys.insert(
+            OrderKey { id: MAX_PENDING_CENSOR_CORRECTIONS as u64, generation: 1 }, None,
+        );
+        feedback.censored = (MAX_PENDING_CENSOR_CORRECTIONS + 1) as u64;
+        feedback.trim_recovered_censor_corrections();
+        assert_eq!(feedback.censored_keys.len(), MAX_PENDING_CENSOR_CORRECTIONS);
+        assert_eq!(feedback.censored, MAX_PENDING_CENSOR_CORRECTIONS as u64);
+        assert_eq!(feedback.fill_outcome_unidentified, 2);
+    }
 
     #[test]
     fn a_late_fill_reclassifies_only_its_censored_generation_after_recovery() {
