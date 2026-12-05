@@ -370,8 +370,15 @@ fn cell_bound(low: &CycleTruncation, high: &CycleTruncation, request_weight: f64
 /// margin and `terminal_order_seconds` of holding (`kernel::CycleTruncation`,
 /// each an upper bound from that order's state over the whole cell).
 fn per_order(node: &CycleTruncation, request_weight: f64, capital_weight: f64, holding: f64) -> f64 {
-    node.terminal_order_money + request_weight.abs() + capital_weight.abs() * node.terminal_order_capital_seconds
-        + holding * node.terminal_order_seconds
+    let bound = (|| -> Result<Interval> {
+        let base = Interval::point(node.terminal_order_money)
+            .add(Interval::point(request_weight.abs()))?;
+        let capital =
+            Interval::point(capital_weight.abs()).scale(node.terminal_order_capital_seconds)?;
+        let seconds = Interval::point(holding).scale(node.terminal_order_seconds)?;
+        Ok(base.add(capital)?.add(seconds)?)
+    })();
+    bound.map_or(f64::INFINITY, |bound| bound.upper)
 }
 
 /// The history of computed calendar times kept for the reads of later
@@ -546,10 +553,28 @@ fn amplitude(
         CalendarAction::Quote(cycle, _) => {
             let index = nodes.partition_point(|&node| node < step);
             let Some(node) = cycle.truncated.get(index).or(cycle.truncated.last()) else { return f64::INFINITY };
-            let moved = node.ended.iter().sum::<f64>() + node.filled_lots;
-            holding_bound * step + inputs.request_weight.abs() * node.requests
-                + moved * (deviation_range + gain_bound * step
-                    + per_order(node, inputs.request_weight, inputs.capital_weight, holding_bound))
+            let bound = (|| -> Result<f64> {
+                let moved = Interval::sum(
+                    node.ended
+                        .iter()
+                        .copied()
+                        .map(Interval::point)
+                        .chain([Interval::point(node.filled_lots)]),
+                )?;
+                let held = Interval::point(holding_bound).scale(step)?;
+                let requested = Interval::point(inputs.request_weight.abs())
+                    .scale(node.requests)?;
+                let moved_value = Interval::point(deviation_range)
+                    .add(Interval::point(gain_bound).scale(step)?)?
+                    .add(Interval::point(per_order(
+                        node,
+                        inputs.request_weight,
+                        inputs.capital_weight,
+                        holding_bound,
+                    )))?;
+                Ok(held.add(requested)?.add(moved.mul(moved_value)?)?.upper)
+            })();
+            bound.unwrap_or(f64::INFINITY)
         }
     }
 }
