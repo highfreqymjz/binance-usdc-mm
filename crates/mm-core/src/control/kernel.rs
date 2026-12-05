@@ -3140,6 +3140,43 @@ struct CalendarTarget {
     direct: [Vec<(usize, Vec<f64>)>; 2],
 }
 
+/// Enclose the exact Lobatto transform with the endpoint halving already
+/// included. Reduce the rational angle before evaluating the cosine.
+fn calendar_chebyshev_transform(degree: usize, work: &mut dyn SolverWork) -> Result<Vec<Interval>> {
+    let width = degree + 1;
+    reserve_solver_items::<Interval>(work, width * width + width)?;
+    work.charge(width.saturating_mul(64 + width))?;
+    let n = Interval::from_integer(degree as i128);
+    let pi = Interval::new(std::f64::consts::PI, std::f64::consts::PI.next_up())?;
+    let mut cosines = Vec::with_capacity(width);
+    for j in 0..=degree {
+        let folded = j.min(degree - j);
+        let x = pi.mul(Interval::from_integer(folded as i128))?.div_positive(n)?;
+        let x2 = x.square()?;
+        let mut term = Interval::point(1.0);
+        let mut sum = term;
+        for k in 1..=12 {
+            term = term.mul(x2)?.div_positive(Interval::point((2 * k * (2 * k - 1)) as f64))?;
+            sum = if k % 2 == 0 { sum.add(term)? } else { sum.sub(term)? };
+        }
+        // For 0 <= x <= pi/2, the next term bounds the alternating tail.
+        let next = term.mul(x2)?.div_positive(Interval::point(26.0 * 25.0))?;
+        sum = sum.add(Interval::new(-next.upper, 0.0)?)?;
+        cosines.push(if j > folded { sum.scale(-1.0)? } else { sum });
+    }
+    let mut transform = Vec::with_capacity(width * width);
+    for k in 0..=degree {
+        for j in 0..=degree {
+            let phase = (k * j) % (2 * degree);
+            let reduced = phase.min(2 * degree - phase);
+            let scale = (if k == 0 || k == degree { 0.5 } else { 1.0 })
+                * (if j == 0 || j == degree { 0.5 } else { 1.0 });
+            transform.push(cosines[reduced].scale(2.0 * scale)?.div_positive(n)?);
+        }
+    }
+    Ok(transform)
+}
+
 /// Absolute coefficient sum for the removal-dependent reads at each stored
 /// Kronrod point. A split panel can read a point outside the target's time
 /// support using a signed coefficient, so its full-panel mass is insufficient.
@@ -4111,7 +4148,9 @@ fn calendar_collocation(
         matrix
     };
     let (transform, finest_transform) = (chebyshev(finer), chebyshev(2 * finer));
-    let finite_mixture_coefficients = if positions > removal.own_lots
+    let enclosed_transform = calendar_chebyshev_transform(finer, work).ok();
+    let finite_mixture_coefficients = if enclosed_transform.is_some()
+        && positions > removal.own_lots
         && removal.per_lot_rates[usize::from(side > 0)] > 0.0
     {
         calendar_mixture_coefficients(&targets, &point_classes, &classes, work).ok()
@@ -4119,9 +4158,11 @@ fn calendar_collocation(
         None
     };
     // A uniform bound on sample perturbations is multiplied by the L1 sum
-    // of the stored transform to bound the resulting polynomial everywhere.
+    // of the exact transform to bound the resulting polynomial everywhere.
     let finite_mixture_transform = if finite_mixture_coefficients.is_some() {
-        Interval::sum(transform.iter().map(|entry| Interval::point(entry.abs())))?.upper
+        Interval::sum(enclosed_transform.iter().flatten().map(|entry| {
+            Interval::point(entry.lower.abs().max(entry.upper.abs()))
+        }))?.upper
     } else {
         0.0
     };
@@ -4773,10 +4814,11 @@ fn calendar_collocation(
             }
         }
         // ‖D_x‖ of each kind, over the segments (see above). With g = R[T̂]
-        // on a segment and g₂ its interpolant of twice the degree (through
-        // the nodes, where g is T̂, and the check points):
-        // - T̂ − g₂ is a polynomial, zero at the nodes: at most the sum of
-        //   the absolute values of its Chebyshev coefficients (a theorem);
+        // on a segment and g₂ the diagnostic interpolant of twice the
+        // degree (through T̂ at the solve nodes and g at the check points):
+        // - T̂ − g₂ is a polynomial, set to zero at the solve nodes.
+        //   Its norm is at most the absolute Chebyshev coefficient sum.
+        //   The solve-node residual is a separate error;
         // - g₂ − g, the interpolation's remainder, is at most twice the
         //   sum of g's coefficients past the degree. That tail is estimated
         //   from g₂'s own coefficients: a geometric decay is fitted to
@@ -4788,6 +4830,10 @@ fn calendar_collocation(
         //   the remainder taken.
         // A kind whose coefficients do not decay (r ≥ 1), or whose check
         // fails, has no bound here: its error is the table's whole size.
+        let enclosed_transform = enclosed_transform.as_deref().filter(|_| {
+            work.charge(segments.saturating_mul(CAL_KINDS).saturating_mul(order)
+                .saturating_mul(finer + 1)).is_ok()
+        });
         let mut defect = [0.0_f64; CAL_KINDS];
         let mut proved_defect = [0.0_f64; CAL_KINDS];
         let mut unbounded = [false; CAL_KINDS];
@@ -4830,6 +4876,25 @@ fn calendar_collocation(
                 // coefficient.
                 let floor =
                     f64::EPSILON * size * (2 * (2 * finer + 1) * points * (order + 1)) as f64;
+                let enclosed_polynomial = if let Some(coefficients) = &enclosed_transform {
+                    let mut bound = Interval::point(0.0);
+                    for row in coefficients.chunks_exact(finer + 1) {
+                        let mut coefficient = Interval::point(0.0);
+                        for c in 0..order {
+                            coefficient = coefficient.add(row[2 * c + 1].scale(
+                                defects[(segment * order + c) * CAL_KINDS + kind],
+                            )?)?;
+                        }
+                        bound = bound.add(Interval::point(
+                            coefficient.lower.abs().max(coefficient.upper.abs()),
+                        ))?;
+                    }
+                    bound.upper
+                } else {
+                    0.0
+                };
+                proved_defect[kind] = proved_defect[kind].max(enclosed_polynomial);
+                let polynomial = polynomial.max(enclosed_polynomial);
                 // The decay: the least-squares slope of ln e_k over k, e_k
                 // the largest coefficient from k on (the coefficients
                 // themselves are not monotone), where e_k is above the
@@ -4900,10 +4965,8 @@ fn calendar_collocation(
                     // the remainder by `unseen`, which is no part of any
                     // estimate otherwise).
                     defect[kind] = defect[kind].max(polynomial + remainder + verified + floor);
-                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 } else {
                     unbounded[kind] = true;
-                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 }
             }
         }
