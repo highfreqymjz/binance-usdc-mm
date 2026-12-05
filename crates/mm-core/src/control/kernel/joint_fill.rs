@@ -9,6 +9,65 @@ use crate::control::{
 use crate::facts::{MARK_EXACT_SCALE, OfficialMark};
 use std::collections::BTreeMap;
 
+// 18 limbs hold every binary64 unit at 2^-1074 and sums up to usize::MAX
+// nonnegative atoms bounded by one.
+const EXACT_MASS_LIMBS: usize = 18;
+
+fn add_mass_word(limbs: &mut [u64; EXACT_MASS_LIMBS], mut at: usize, mut word: u64) -> bool {
+    while word != 0 {
+        let Some(limb) = limbs.get_mut(at) else {
+            return false;
+        };
+        let (sum, carry) = limb.overflowing_add(word);
+        *limb = sum;
+        word = u64::from(carry);
+        at += 1;
+    }
+    true
+}
+
+/// Add one nonnegative binary64 atom to an exact sum in units of 2^-1074.
+fn add_exact_mass(limbs: &mut [u64; EXACT_MASS_LIMBS], mass: f64) -> bool {
+    if !(mass.is_finite() && (0.0..=1.0).contains(&mass)) {
+        return false;
+    }
+    if mass == 0.0 {
+        return true;
+    }
+    let bits = mass.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as usize;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (significand, shift) = if exponent == 0 {
+        (fraction, 0)
+    } else {
+        ((1_u64 << 52) | fraction, exponent - 1)
+    };
+    let limb = shift / 64;
+    let offset = shift % 64;
+    let low = significand << offset;
+    let high = if offset == 0 {
+        0
+    } else {
+        significand >> (64 - offset)
+    };
+    add_mass_word(limbs, limb, low) && add_mass_word(limbs, limb + 1, high)
+}
+
+fn exact_mass_is_one(limbs: &[u64; EXACT_MASS_LIMBS]) -> bool {
+    limbs[16] == 1_u64 << 50
+        && limbs
+            .iter()
+            .enumerate()
+            .all(|(at, limb)| at == 16 || *limb == 0)
+}
+
+/// Exact dyadic sum check for nonnegative binary64 probability atoms.
+fn masses_sum_to_one(masses: impl IntoIterator<Item = f64>) -> bool {
+    let mut limbs = [0_u64; EXACT_MASS_LIMBS];
+    masses.into_iter().all(|mass| add_exact_mass(&mut limbs, mass))
+        && exact_mass_is_one(&limbs)
+}
+
 /// Conditional queue successors for one published trade measure. Keep the
 /// quantity class even when FIFO saturates: the price response and the next
 /// market state can distinguish classes at identical residual queue depth.
@@ -345,6 +404,7 @@ pub(crate) struct TerminalLaw {
     pub period_reward: f64,
     pub risk: super::super::reward::PathRiskMoments,
     economics: Option<ValueVector>,
+    economic_masses: BTreeMap<State, Interval>,
 }
 
 /// Conditional facts needed to price the same paths as the stopping law.
@@ -461,14 +521,14 @@ impl TerminalLaw {
     ) -> Result<Interval> {
         let mut value = constraints.score(self.economics.as_ref()
             .ok_or("joint stopping law has no economic accounting")?)?;
-        work.charge(self.states.len())?;
-        for (state, mass) in &self.states {
+        work.charge(self.economic_masses.len())?;
+        for (state, mass) in &self.economic_masses {
             let continuation = match state.time.cmp(&self.horizon) {
                 std::cmp::Ordering::Equal => disposal(state)?,
                 std::cmp::Ordering::Less if state.settled() => empty(state, self.horizon - state.time)?,
                 _ => return Err("joint path stopped before settlement or after the deadline".into()),
             };
-            value = value.add(continuation.scale(*mass)?)?;
+            value = value.add(continuation.mul(*mass)?)?;
         }
         Ok(value)
     }
@@ -483,6 +543,9 @@ impl TerminalLaw {
         mut disposal: impl FnMut(&State) -> Result<f64>,
         work: &mut dyn SolverWork,
     ) -> Result<f64> {
+        if self.economics.is_some() {
+            return Err("economic joint law requires interval-valued economic_value".into());
+        }
         work.charge(self.states.len())?;
         let mut value = self.period_reward;
         for (state, mass) in &self.states {
@@ -781,8 +844,19 @@ fn propagate_until(
     economics: Option<&PathEconomics<'_>>,
     work: &mut dyn SolverWork,
 ) -> Result<TerminalLaw> {
-    let mut frontier = BTreeMap::<(u64, State), f64>::new();
+    // The point mass remains available to the diagnostic consumers. The
+    // economic enclosure carries the arithmetic error of the supplied masses.
+    let mut frontier = BTreeMap::<(u64, State), (f64, Option<Interval>)>::new();
+    let add_mass = |held: &mut (f64, Option<Interval>), point, bound: Option<Interval>| -> Result<()> {
+        held.0 += point;
+        if let Some(bound) = bound {
+            held.1 = Some(held.1.unwrap_or(Interval::point(0.0)).add(bound)?);
+        }
+        Ok(())
+    };
     let (mut count, mut initial_mass) = (0usize, 0.0);
+    let mut initial_mass_enclosure = Interval::point(0.0);
+    let mut exact_initial_mass = [0_u64; EXACT_MASS_LIMBS];
     let mut initial_time = None;
     let mut initial_inventory = None;
     for (state, mass) in initial {
@@ -825,19 +899,30 @@ fn propagate_until(
         }
         count += 1;
         initial_mass += mass;
+        if economics.is_some() && !add_exact_mass(&mut exact_initial_mass, mass) {
+            return Err("invalid joint economic initial mass".into());
+        }
+        initial_mass_enclosure = initial_mass_enclosure.add(Interval::point(mass))?;
         if mass > 0.0 {
             let entry = frontier.entry((state.time, state));
             if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                reserve_solver_items::<((u64, State), f64)>(work, 1)?;
+                reserve_solver_items::<((u64, State), (f64, Option<Interval>))>(work, 1)?;
             }
-            *entry.or_default() += mass;
+            add_mass(entry.or_default(), mass, economics.map(|_| Interval::point(mass)))?;
         }
     }
     if !initial_mass.is_finite() || (initial_mass - 1.0).abs() > 16.0 * f64::EPSILON * count as f64
     {
         return Err("initial joint mass does not sum to one".into());
     }
+    if economics.is_some() && !initial_mass_enclosure.contains(1.0) {
+        return Err("joint economic initial masses do not enclose unit mass".into());
+    }
+    if economics.is_some() && !exact_mass_is_one(&exact_initial_mass) {
+        return Err("joint economic initial masses are not exactly normalized".into());
+    }
     let mut terminal = BTreeMap::new();
+    let mut economic_masses = BTreeMap::new();
     let mut fills = Vec::new();
     let mut period_reward = 0.0;
     let mut risk = super::super::reward::PathRiskMoments::ZERO;
@@ -846,7 +931,7 @@ fn propagate_until(
         value.resources[REQUESTS] = Interval::point(f64::from(economics.requests_at_cut));
         value
     });
-    while let Some(((_, state), mass)) = frontier.pop_first() {
+    while let Some(((_, state), (mass, mass_bound))) = frontier.pop_first() {
         work.charge(1)?;
         let opening_mark = economics.map(|model| (model.official_mark)(state.market)).transpose()?;
         if opening_mark.as_ref().is_some_and(|mark| !mark.valid()) {
@@ -856,6 +941,10 @@ fn propagate_until(
         if state.time == horizon || settled(&state) {
             reserve_solver_items::<(State, f64)>(work, 1)?;
             terminal.insert(state, mass);
+            if let Some(bound) = mass_bound {
+                reserve_solver_items::<(State, Interval)>(work, 1)?;
+                economic_masses.insert(state, bound);
+            }
             continue;
         }
         let rows = events(&state, work)?;
@@ -863,6 +952,12 @@ fn propagate_until(
         let total: f64 = rows.iter().map(|row| row.mass).sum();
         if !total.is_finite() || (total - 1.0).abs() > 16.0 * f64::EPSILON * rows.len() as f64 {
             return Err("joint event mass does not sum to one".into());
+        }
+        if economics.is_some()
+            && (!Interval::sum(rows.iter().map(|row| Interval::point(row.mass)))?.contains(1.0)
+                || !masses_sum_to_one(rows.iter().map(|row| row.mass)))
+        {
+            return Err("joint economic event masses do not enclose unit mass".into());
         }
         for row in rows {
             if !(0.0..=1.0).contains(&row.mass) || row.time <= state.time || row.time > horizon {
@@ -882,6 +977,9 @@ fn propagate_until(
             if weight == 0.0 {
                 return Err("positive joint path mass underflowed".into());
             }
+            let weight_bound = mass_bound
+                .map(|bound| bound.scale(row.mass).map(|weight| weight.max(Interval::point(0.0))))
+                .transpose()?;
             let mut funding = 0.0;
             let mut mark = exact_mark;
             let mut edge = economics.zip(opening_mark.as_ref())
@@ -943,7 +1041,8 @@ fn propagate_until(
                 if mark != Some((model.official_mark)(next.market)?.exact_atoms()?) {
                     return Err("joint Official Mark changes do not match the successor".into());
                 }
-                *total = total.add(&edge.scale(Interval::point(weight))?)?;
+                let bound = weight_bound.ok_or("joint economic path weight is missing")?;
+                *total = total.add(&edge.scale(bound)?)?;
             } else {
                 period_reward += weight * (funding + reward(&state, &row, &next, &fills)?);
                 if !period_reward.is_finite() {
@@ -952,9 +1051,9 @@ fn propagate_until(
             }
             let entry = frontier.entry((next.time, next));
             if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                reserve_solver_items::<((u64, State), f64)>(work, 1)?;
+                reserve_solver_items::<((u64, State), (f64, Option<Interval>))>(work, 1)?;
             }
-            *entry.or_default() += weight;
+            add_mass(entry.or_default(), weight, weight_bound)?;
         }
     }
     Ok(TerminalLaw {
@@ -963,6 +1062,7 @@ fn propagate_until(
         period_reward,
         risk,
         economics: economic_value,
+        economic_masses,
     })
 }
 
