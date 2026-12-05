@@ -10739,18 +10739,22 @@ fn truncated_cycle(
         // The Post request is certain. This policy sends at most one Cancel,
         // either within the cycle or at authorization end. Bound the joint
         // count error by the farthest vertex of that two-coordinate simplex.
-        let requested = cut.requests - 1.0;
-        let at_exit = cut.terminal_requests;
-        error.requests = (requested.abs() + at_exit.abs())
-            .max((1.0 - requested).abs() + at_exit.abs())
-            .max(requested.abs() + (1.0 - at_exit).abs());
+        let request_distance = |total: f64, at_exit: f64| -> Result<f64> {
+            let during = Interval::point(cut.requests).sub(Interval::point(total))?;
+            let terminal = Interval::point(cut.terminal_requests).sub(Interval::point(at_exit))?;
+            let magnitude = |delta: Interval| delta.lower.abs().max(delta.upper.abs());
+            Ok(Interval::point(magnitude(during))
+                .add(Interval::point(magnitude(terminal)))?
+                .upper)
+        };
+        error.requests = request_distance(1.0, 0.0)?
+            .max(request_distance(2.0, 0.0)?)
+            .max(request_distance(1.0, 1.0)?);
         cut.error = error;
         if !(cut.error.mass.is_finite()
             && cut.error.seconds.is_finite()
             && cut.error.money.is_finite()
             && cut.error.capital_seconds.is_finite()
-            && requested.is_finite()
-            && at_exit.is_finite()
             && cut.error.requests.is_finite())
         {
             return Err(format!(

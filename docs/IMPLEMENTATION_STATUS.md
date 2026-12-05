@@ -1,5 +1,11 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-05 #407.5 参考周期请求计数误差（基线 307e473e，局部推进）
+
+K3/K6 的 `truncated_cycle` 对周期内和截止后请求计数以 `(1,0)`、`(2,0)`、`(1,1)` 三个顶点分别计算向外舍入的 L1 距离上界。固定发一次 Post，Cancel 最多一次，因此任意可行期望计数落在三顶点的凸包内。L1 距离的凸性保证顶点最大值覆盖整个凸包。`calendar::quote_value` 读取 `TruncationError::requests`，以请求权重绝对值计入周期价值误差。
+
+独立源码审查对三顶点、外向舍入及日历请求权重的符号与使用范围给出 PASS。离线 `cargo check --workspace --all-features --locked --offline --message-format short` 和 `git diff --check` 通过，按要求未运行测试。证明范围限于所声明参考策略的请求计数及该局部误差界。日历求解的加权和仍需向外累计，持时上限、资本秒和严格队列残差仍待认证。生产严格动作差及 Live 联合条件后继和截止余责仍为 NotVerified。
+
 ## 2026-12-05 #407.5 Live 同刻库存动作差读取（基线 c3bd7d3d，NotVerified）
 
 `PointValueStrip::signed_pair_error_at` 现在按实际停止行的 `(node, share)` 读取时间，沿起始库存至确定成交后继的相邻库存对求和，不再用覆盖整条时间窗的最大库存误差替代该行读取。库存局部偏移加 `PointValueStrip::start` 转为已发布全局 pair 索引；有严格段界时读取该时间段，否则沿同一节点/插值段使用现有经验误差。`certified_pair_at` 与 `Search::inventory_reads_certified` 对每个实际行、起始库存、候选和基准读取检查对应相邻库存对。
