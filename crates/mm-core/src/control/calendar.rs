@@ -781,6 +781,9 @@ impl<'a> CycleAt<'a> {
 /// [0, span] with that mean (#407 P0 A: each successor read by its own mass
 /// and first moment; no law of the ends inside the window is assumed).
 struct WindowRead {
+    /// The knots (age, d̃) themselves, ascending in age from 0: d̃ is linear
+    /// between them (`cell_range`).
+    points: Vec<(f64, f64)>,
     lower: Vec<(f64, f64)>,
     upper: Vec<(f64, f64)>,
     span: f64,
@@ -873,7 +876,7 @@ impl WindowRead {
             (least, largest) = (gain, gain);
         }
         Self {
-            lower: hull_of(points, 1.0), upper: hull_of(points, -1.0), span, front: first.1, chord, envelope,
+            points: points.to_vec(), lower: hull_of(points, 1.0), upper: hull_of(points, -1.0), span, front: first.1, chord, envelope,
             slopes: (least, largest), kink: kink * crowd as f64, crowd: crowd as f64, spread: highest - lowest, error,
         }
     }
@@ -891,12 +894,160 @@ impl WindowRead {
         (low, high)
     }
 
+    /// d̃ at `age` on the knots (linear between them, held at the ends).
+    fn at(&self, age: f64) -> f64 {
+        hull_at(&self.points, age)
+    }
+
+    /// The least and the largest E[d̃] can be for a mass that ends inside
+    /// the ages [`from`, `to`] with its mean age anywhere in [`low`, `high`]
+    /// (#407 P0 A, the distribution read): the convex and the concave hull
+    /// of d̃ restricted to that cell, its knots inside it and its values at
+    /// the cell's ends, at the mean's interval. Exact over every law on the
+    /// cell with such a mean: d̃ is linear between its knots. A cell past
+    /// the window's span is not read here.
+    fn cell_range(&self, from: f64, to: f64, low: f64, high: f64) -> (f64, f64) {
+        let (from, to) = (from.clamp(0.0, self.span), to.clamp(0.0, self.span));
+        if !(to > from) {
+            let value = self.at(from);
+            return (value, value);
+        }
+        let mut local = Vec::with_capacity(4);
+        local.push((from, self.at(from)));
+        local.extend(self.points.iter().copied().filter(|&(age, _)| from < age && age < to));
+        local.push((to, self.at(to)));
+        let (low, high) = (low.clamp(from, to), high.clamp(from, to).max(low.clamp(from, to)));
+        let (convex, concave) = (hull_of(&local, 1.0), hull_of(&local, -1.0));
+        let inside = |hull: &[(f64, f64)], start: f64, pick: fn(f64, f64) -> f64| hull.iter()
+            .filter(|&&(age, _)| low < age && age < high).fold(start, |best, &(_, value)| pick(best, value));
+        (inside(&convex, hull_at(&convex, low).min(hull_at(&convex, high)), f64::min),
+         inside(&concave, hull_at(&concave, low).max(hull_at(&concave, high)), f64::max))
+    }
+
+    /// The range of d̃ over the ages [`from`, `to`] (inside the span).
+    fn cell_spread(&self, from: f64, to: f64) -> f64 {
+        let (from, to) = (from.clamp(0.0, self.span), to.clamp(0.0, self.span));
+        let (mut lowest, mut highest) = (self.at(from).min(self.at(to)), self.at(from).max(self.at(to)));
+        for &(age, value) in &self.points {
+            if from < age && age < to {
+                lowest = lowest.min(value);
+                highest = highest.max(value);
+            }
+        }
+        highest - lowest
+    }
+
     /// (middle, half width) of E[d̃] for a mass of mean age `mean`.
     fn read(&self, mean: f64) -> (f64, f64) {
         let mean = mean.clamp(0.0, self.span);
         let (low, high) = (hull_at(&self.lower, mean), hull_at(&self.upper, mean));
         (0.5 * (low + high), 0.5 * (high - low).max(0.0))
     }
+}
+
+/// A whole cycle's law of its end time by successor at shared nodes
+/// (#407 P0 A, the distribution read; published by the kernel with the
+/// cycle): at each node c_h, per number of lots filled k (the cycle's
+/// successors, in its order), the cumulative mass P(σ ≤ c_h, F = k) and
+/// first moment E[σ; σ ≤ c_h, F = k], each within its half width, and the
+/// mass past the last node.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CycleTimeLaw {
+    pub nodes: std::sync::Arc<[f64]>,
+    /// [h · width + k], cumulative.
+    pub ended: Vec<f64>,
+    pub moments: Vec<f64>,
+    pub ended_error: Vec<f64>,
+    pub moment_error: Vec<f64>,
+    /// P(σ > c_H) and its half width.
+    pub tail: (f64, f64),
+}
+
+impl CycleTimeLaw {
+    fn width(&self) -> usize {
+        self.ended.len() / self.nodes.len().max(1)
+    }
+
+    /// Whether the law is one a reader may use for a cycle of `width`
+    /// successors: nodes positive and increasing, every table of nodes ×
+    /// width finite and non-negative, the masses non-decreasing.
+    fn usable(&self, width: usize) -> bool {
+        let count = self.nodes.len().saturating_mul(width);
+        count > 0 && self.nodes.windows(2).all(|pair| pair[0] < pair[1]) && self.nodes[0] > 0.0
+            && [&self.ended, &self.moments, &self.ended_error, &self.moment_error].iter()
+                .all(|table| table.len() == count && table.iter().all(|value| value.is_finite() && *value >= 0.0))
+            && (1..self.nodes.len()).all(|h| (0..width).all(|k| self.ended[h * width + k] >= self.ended[(h - 1) * width + k]))
+            && self.tail.0.is_finite() && self.tail.1.is_finite() && self.tail.0 >= 0.0 && self.tail.1 >= 0.0
+    }
+}
+
+/// One successor's part of a whole cycle read by cells (`CycleTimeLaw`):
+/// its read of V_k(t − σ) over the ends inside the read window, and the
+/// errors of that read.
+struct CellRead {
+    /// Σ_h [g (t p_h − m_h) + p_h · middle of E[d̃] on the cell].
+    value: f64,
+    /// Σ_h p_h · half width of E[d̃] on the cell at its mean's interval
+    /// (Jensen only inside a cell), and the gain line's part of the moments'
+    /// errors.
+    hull: f64,
+    /// The published cumulative masses' errors, by summation by parts: at
+    /// each node its half width times the range of the read over the two
+    /// cells it joins (the last node read: over its cell and the value's
+    /// `range` past it).
+    misplaced: f64,
+    /// The mass that ends past the window's span (cells beyond it), read by
+    /// the caller as the cycle's tail; and its seconds.
+    beyond: f64,
+    beyond_seconds: f64,
+}
+
+/// `CellRead` of successor `k` (of `width`) with gain `gain` at `time`,
+/// reading `read`; `range` prices a mass whose end is misplaced past the
+/// last cell read.
+fn read_by_cells(law: &CycleTimeLaw, width: usize, k: usize, read: &WindowRead, gain: f64, time: f64, range: f64) -> CellRead {
+    let nodes = &law.nodes;
+    let at = |table: &[f64], h: Option<usize>| h.map_or(0.0, |h| table[h * width + k]);
+    let mut out = CellRead { value: 0.0, hull: 0.0, misplaced: 0.0, beyond: 0.0, beyond_seconds: 0.0 };
+    // Per node read, the range of V_k(t − s) over its cell (d̃ and the
+    // gain line): the summation by parts reads the two cells at a node.
+    let mut oscillations: Vec<f64> = Vec::with_capacity(nodes.len());
+    let mut last_read = None;
+    for h in 0..nodes.len() {
+        let below = h.checked_sub(1);
+        let (from, to) = (below.map_or(0.0, |below| nodes[below]), nodes[h]);
+        let mass = (at(&law.ended, Some(h)) - at(&law.ended, below)).max(0.0);
+        let moment = at(&law.moments, Some(h)) - at(&law.moments, below);
+        if from >= read.span {
+            out.beyond += mass;
+            out.beyond_seconds += moment.max(0.0);
+            continue;
+        }
+        // A cell across the span: read to the span, its part past it at the
+        // steepest slope of the window over that stretch.
+        let reach = to.min(read.span);
+        let past = (to - reach) * read.slopes.0.abs().max(read.slopes.1.abs()).max(gain.abs());
+        oscillations.push(read.cell_spread(from, reach) + gain.abs() * (to - from) + past);
+        last_read = Some(h);
+        if !(mass > 0.0) {
+            continue;
+        }
+        let moment_error = at(&law.moment_error, Some(h)) + at(&law.moment_error, below);
+        let (low, high) = ((moment - moment_error) / mass, (moment + moment_error) / mass);
+        let (least, largest) = read.cell_range(from, reach, low, high);
+        let (least, largest) = (least - past, largest + past);
+        out.value += gain * (time * mass - moment) + mass * 0.5 * (least + largest);
+        out.hull += mass * 0.5 * (largest - least) + gain.abs() * moment_error;
+    }
+    if let Some(last) = last_read {
+        for h in 0..=last {
+            let half = law.ended_error[h * width + k];
+            if half > 0.0 {
+                out.misplaced += half * if h == last { oscillations[h] + range } else { oscillations[h] + oscillations[h + 1] };
+            }
+        }
+    }
+    out
 }
 
 /// The sources of a whole-cycle value's local residual ρ (`Evaluated`),
