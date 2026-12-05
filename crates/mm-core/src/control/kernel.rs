@@ -4245,14 +4245,16 @@ fn calendar_collocation(
     let mut matrix = vec![0.0_f64; nodes * nodes];
     let mut solve_weights = Vec::new();
     let mut solve_defects = Vec::new();
+    let mut check_defects = Vec::new();
     if enclosed_transform.is_some()
         && reserve_solver_buffers(
             work,
-            &[(nodes * nodes, 8), ((nodes + 1) * CAL_KINDS, std::mem::size_of::<Interval>())],
+            &[(nodes * nodes, 8), ((2 * nodes + 1) * CAL_KINDS, std::mem::size_of::<Interval>())],
         ).is_ok()
     {
         solve_weights.resize(nodes * nodes, 0.0);
         solve_defects.resize((nodes + 1) * CAL_KINDS, Interval::point(0.0));
+        check_defects.resize(nodes * CAL_KINDS, Interval::point(0.0));
     }
     let mut change_matrix = vec![0.0_f64; 2 * nodes * nodes];
     let mut right = vec![0.0_f64; nodes * CAL_KINDS];
@@ -4776,6 +4778,30 @@ fn calendar_collocation(
                 .scale(mixture_read_span)?
                 .scale(finite_mixture_transform)?;
         }
+        let enclosed_transform = enclosed_transform.as_deref().filter(|_| {
+            !solve_weights.is_empty()
+                && work.charge(
+                    segments.saturating_mul(CAL_KINDS).saturating_mul(finer + 1)
+                        .saturating_mul(finer + 1)
+                        .saturating_add(nodes.saturating_mul(nodes).saturating_mul(24))
+                        .saturating_add(nodes.saturating_mul(order + 1).saturating_mul(CAL_KINDS)),
+                ).is_ok()
+        });
+        let subtract_affine_reads = |residual: &mut [Interval], weights: &[f64],
+                                     changes: [&[f64]; 2]| -> Result<()> {
+            for (h, &weight) in weights.iter().enumerate() {
+                let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
+                for kind in 0..CAL_KINDS {
+                    residual[kind] =
+                        residual[kind].sub(Interval::point(weight).scale(held[kind])?)?;
+                }
+                for (kind, read, absolute) in through {
+                    residual[kind] = residual[kind]
+                        .sub(Interval::point(changes[absolute - 1][h]).scale(held[read])?)?;
+                }
+            }
+            Ok(())
+        };
         // The defect at the check points, and the rules' difference there.
         let mut quadrature = [0.0_f64; CAL_KINDS];
         let mut limit_quadrature = [0.0_f64; CAL_KINDS];
@@ -4784,9 +4810,23 @@ fn calendar_collocation(
         }
         for c in 0..nodes {
             let target = &targets[nodes + c];
+            let segment = c / order;
+            let ell = &interpolation[c * (order + 1)..(c + 1) * (order + 1)];
             let mut read = [[0.0_f64; CAL_KINDS]; 2];
             for (rule_index, out) in read.iter_mut().enumerate() {
                 gather(target, rule_index, &mut known, &mut node_rows);
+                if rule_index == 0 && enclosed_transform.is_some() {
+                    let residual = &mut check_defects[c * CAL_KINDS..(c + 1) * CAL_KINDS];
+                    for kind in 0..CAL_KINDS {
+                        let mut value = Interval::point(0.0);
+                        for (j, &weight) in ell.iter().enumerate() {
+                            let held = solved[(segment * order + j) * CAL_KINDS + kind];
+                            value = value.add(Interval::point(held).scale(weight)?)?;
+                        }
+                        residual[kind] = value.sub(Interval::point(known[kind]))?;
+                    }
+                    subtract_affine_reads(residual, &node_rows[0], [&node_rows[1], &node_rows[2]])?;
+                }
                 out.copy_from_slice(&known[..CAL_KINDS]);
                 for h in 0..nodes {
                     let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
@@ -4798,8 +4838,6 @@ fn calendar_collocation(
                     }
                 }
             }
-            let segment = c / order;
-            let ell = &interpolation[c * (order + 1)..(c + 1) * (order + 1)];
             for kind in 0..CAL_KINDS {
                 let value: f64 = ell
                     .iter()
@@ -4830,7 +4868,8 @@ fn calendar_collocation(
         // ‖D_x‖ of each kind, over the segments (see above). With g = R[T̂]
         // on a segment and g₂ the diagnostic interpolant of twice the
         // degree. The interval diagnostic reevaluates the stored affine
-        // equations at the solve nodes. The point estimator uses T̂ there.
+        // equations at the solve and check nodes. The point estimator uses
+        // T̂ at the solve nodes.
         // - g₂ − g, the interpolation's remainder, is at most twice the
         //   sum of g's coefficients past the degree. That tail is estimated
         //   from g₂'s own coefficients: a geometric decay is fitted to
@@ -4842,14 +4881,6 @@ fn calendar_collocation(
         //   the remainder taken.
         // A kind whose coefficients do not decay (r ≥ 1), or whose check
         // fails, has no bound here: its error is the table's whole size.
-        let enclosed_transform = enclosed_transform.as_deref().filter(|_| {
-            !solve_weights.is_empty()
-                && work.charge(
-                    segments.saturating_mul(CAL_KINDS).saturating_mul(finer + 1)
-                        .saturating_mul(finer + 1)
-                        .saturating_add(nodes.saturating_mul(nodes).saturating_mul(12)),
-                ).is_ok()
-        });
         if enclosed_transform.is_some() {
             for (g, weights) in solve_weights.chunks_exact(nodes).enumerate() {
                 let mut residual = [Interval::point(0.0); CAL_KINDS];
@@ -4857,18 +4888,10 @@ fn calendar_collocation(
                     residual[kind] = Interval::point(solved[(g + 1) * CAL_KINDS + kind])
                         .sub(Interval::point(right[g * CAL_KINDS + kind]))?;
                 }
-                for (h, &weight) in weights.iter().enumerate() {
-                    let held = &solved[(h + 1) * CAL_KINDS..(h + 2) * CAL_KINDS];
-                    for kind in 0..CAL_KINDS {
-                        residual[kind] =
-                            residual[kind].sub(Interval::point(weight).scale(held[kind])?)?;
-                    }
-                    for (kind, read, absolute) in through {
-                        let change = change_matrix[((absolute - 1) * nodes + g) * nodes + h];
-                        residual[kind] =
-                            residual[kind].sub(Interval::point(change).scale(held[read])?)?;
-                    }
-                }
+                subtract_affine_reads(&mut residual, weights, [
+                    &change_matrix[g * nodes..(g + 1) * nodes],
+                    &change_matrix[(nodes + g) * nodes..(nodes + g + 1) * nodes],
+                ])?;
                 solve_defects[(g + 1) * CAL_KINDS..(g + 2) * CAL_KINDS]
                     .copy_from_slice(&residual);
             }
@@ -4924,7 +4947,7 @@ fn calendar_collocation(
                             let residual = if j % 2 == 0 {
                                 solve_defects[at]
                             } else {
-                                Interval::point(defects[at])
+                                check_defects[at]
                             };
                             coefficient = coefficient.add(weight.mul(residual)?)?;
                         }
