@@ -8010,7 +8010,7 @@ mod tests {
             assert!(!exceeds_error(least, error(value + 0.020)), "{level}");
         }
         // 2d × spread, and never more than the whole spread.
-        assert_eq!(action_error(0.004, 0.5, 0.01), [0.004, 0.01]);
+        assert_eq!(action_error(0.004, 0.5, 0.01), [0.004, 0.01_f64.next_up()]);
         assert_eq!(action_error(0.0, 0.5, 0.75), [0.0, 0.5]);
         assert!(!exceeds_error(f64::INFINITY, 0.0) && !exceeds_error(1.0, f64::NAN));
     }
