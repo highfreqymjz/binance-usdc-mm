@@ -1,5 +1,13 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-05 #407.5 有限期 Wait 证书复核（基线 9e675ccd，NotVerified）
+
+本轮继续目标 K6/K7，复核有限期库存值至局部动作差证书的路径。只读检查并行工作区中 `InventoryPolicy::strict_wait_step_errors` 与 `wait_difference_interval` 候选公式。它用终值、单次 Wait 的期望奖励/期望时长形成的持有率乘剩余时间，以及 Funding 构造点区间；随后比较区间端点并计入 Funding 窗口和插值浮点舍入。它没有界定实际有限期 SMDP 复核递推的内部曲率、复核时间原子及截断期间奖励，因此不是实际有限期值的严格证书。
+
+反例取确定性 2 秒复核、每次仅在复核边界支付奖励 R、剩余期限 1 秒。真实截断路径尚未到复核边界，奖励为 0；用期望奖励除以期望时长线性外推则给出 R/2。该候选不能为生产 `strict_step_errors` 提供资格。当前任务分支没有生产严格库存步误差发布者，`CalendarTables::error` 仍明确是嵌入估计，不是严格余项界。
+
+下一步须对 K6 实际有限期复核递推求全时段残差与截断奖励区间，再把首达积分、队列残差、周期传播及该有限期界传至实际动作差的带符号读取；缺少任一界时保持未认证。Issue #407 的读取仍返回 404，无法附上本反例。此次仅更新状态页，未改 Rust 逻辑或运行测试。`git diff --check` 通过。
+
 ## 2026-12-04 #407 Live 联合动作与局部证书复核（基线 10c54d8a，复核 HEAD e2b8228e，NotVerified）
 
 本轮目标 K2/K3/K6/K7，核对 `control/kernel.rs`、`control/kernel/joint_fill.rs`、`control/select.rs`、`control/inventory.rs`，唯一写入文件为本状态页。实际消费者是 Live 唯一选择器 `LiveScan::value_action` / `branch`、其候选误差与状态标记，以及 `PointValueStrip` 的局部库存差读取。核对工作区为分支 `codex/live-conditional-stop`，HEAD 为 `e2b8228e56afbb2fd58a0083acaf2619918edff8`；本地缓存的 `origin/main` 指向同一提交，但网络复核失败，不能据此确认远端当前头。
