@@ -1,14 +1,16 @@
 # 当前实施交接（非设计文档）
 
-## 2026-12-04 #407 Live 联合动作与局部证书审计（基线 10c54d8a，NotVerified）
+## 2026-12-04 #407 Live 联合动作与局部证书复核（基线 10c54d8a，复核 HEAD e2b8228e，NotVerified）
 
-本轮只做源码与调用链核验，没有移除任何 `Unknown`。`select.rs::LiveScan::value_action` 在遇到命令代际时退出；后续 `branch` 只覆盖静止订单、单侧且当前首达行能证明全成交的分支。`LivePointRow` 发布首事件点概率和边际命令节点，双侧 `couplings` 只界定同一行的未知状态耦合，不发布事件后的联合状态转移。部分成交、双侧订单、命令生效/回执后的后继，以及授权截止时含余责的终端规律没有 Live 生产发布者。
+本轮目标 K2/K3/K6/K7，核对 `control/kernel.rs`、`control/kernel/joint_fill.rs`、`control/select.rs`、`control/inventory.rs`，唯一写入文件为本状态页。实际消费者是 Live 唯一选择器 `LiveScan::value_action` / `branch`、其候选误差与状态标记，以及 `PointValueStrip` 的局部库存差读取。核对工作区为分支 `codex/live-conditional-stop`，HEAD 为 `e2b8228e56afbb2fd58a0083acaf2619918edff8`；本地缓存的 `origin/main` 指向同一提交，但网络复核失败，不能据此确认远端当前头。
+
+源码与调用链核验确认没有满足安全实现条件的新增生产输入，本轮未修改 Rust 逻辑，也未移除任何 `Unknown`。`select.rs::LiveScan::value_action` 在遇到命令代际时退出；后续 `branch` 只覆盖静止订单、单侧且当前首达行能证明全成交的分支。`LivePointRow` 发布首事件点概率和边际命令节点，双侧 `couplings` 只界定同一行的未知状态耦合，不发布事件后的联合状态转移。部分成交、双侧订单、命令生效/回执后的后继，以及授权截止时含余责的终端规律没有 Live 生产发布者。
 
 `kernel/joint_fill.rs::economic_review_from` 与 `TerminalLaw::economic_value` 仍没有生产调用者。前者要求真实联合初始状态和每个状态的条件 `Event`，经济评分还要求 Official Mark、未生效命令的增量资本及终端处置回调；当前 Live 发布资料未提供这组输入。因此没有把首事件边际拼成递推，也没有把点值或独立侧律当作联合规律。
 
 局部库存差路径已按实际签名库存读取使用 `PointValueStrip::signed_error`，但生产 `InventoryValues::strict_step_errors` 仍为空，快照反序列化也会丢弃该表。`point_strip` 缺严格项时消费的是经验 `InventoryReads::step_error`。全时间段队列残差、严格求积/输入/舍入界、周期传播、有限期价值误差和动作差带符号界仍未闭合，所以本轮不能给生产动作签发正负严格证书。
 
-下一步需要 K2/K3 的真实生产者发布双侧/部分成交/命令效果与回执的条件后继、截止余责，以及严格数值路径向实际签名动作差的完整误差传播；取得这些输入后再接 Live 唯一选择器。依据 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md) §6–7、§10–11、§17，本状态保持 NotVerified。`cargo check --workspace --all-features --locked --offline --message-format short` 和 `git diff --check` 为本轮核验命令，未新增或运行测试。GitHub Issue #407 的 API 读取返回 404，`git ls-remote origin refs/heads/main` 因主机名解析失败，Issue 评论与远端当前头本轮无法核验。
+下一步可执行操作是由 K2/K3 生产者发布可识别的双侧初始联合队列和事件后的条件市场/执行/命令后继，并提供授权截止含余责的 G；同时完成首达全区间严格余项、有证输入与舍入误差、周期及有限期传播，向实际动作差带符号读取输出局部证书，然后仅接入该证书的 Live 读取。依据 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md) §6–7、§10–11、§17，本状态保持 NotVerified。`cargo check --workspace --all-features --locked --offline --message-format short` 通过，`mm-core` 保留 41 条未使用代码警告；本轮文档更新后的 `git diff --check` 通过。未新增或运行测试。GitHub Issue #407 和 #485 的 API 读取均返回 404，`git ls-remote origin refs/heads/main` 因主机名解析失败，无法刷新远端当前头或 issue 现场。
 
 ## 2026-12-04 #407 数值路径质量舍入（基线 9dae7baa，局部改进）
 
