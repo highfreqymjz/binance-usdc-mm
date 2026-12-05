@@ -4674,10 +4674,44 @@ fn calendar_collocation(
         // One time's sums over its points with one rule: the known right
         // side of each kind, the mass by the time, and per node the lot's
         // own reads (mass, change, |change|).
-        let rest_with_time = |before_tail: f64, mass: f64, time: Interval| -> Result<Interval> {
-            let survival = Interval::point(1.0).sub(Interval::point(mass))?
-                .max(Interval::point(0.0));
-            Interval::point(before_tail).add(time.mul(survival)?)
+        let atom_shift = |seconds: f64, computed: f64, ideal: Interval| -> Result<Interval> {
+            let included = |cutoff| f64::from(u8::from(seconds <= cutoff));
+            let stored = included(computed);
+            Interval::new(included(ideal.lower) - stored, included(ideal.upper) - stored)
+        };
+        let rest_with_time = |before_tail: f64, mass: f64, computed: f64,
+                              time: Interval| -> Result<Interval> {
+            let zero = Interval::point(0.0);
+            let one = Interval::point(1.0);
+            let mass = Interval::point(mass);
+            let survival = one.sub(mass)?.max(zero);
+            let mut adjusted = Interval::point(before_tail).add(time.mul(survival)?)?;
+            let mut changed_mass = zero;
+            for atom in &atoms {
+                let shift = atom_shift(atom.seconds, computed, time)?;
+                if shift == zero {
+                    continue;
+                }
+                let delta = shift.scale(atom.mass)?;
+                changed_mass = changed_mass.add(delta)?;
+                // Restrict the time difference to the branch where the
+                // inclusion indicator changed. Equality has zero payoff.
+                let offset = Interval::point(atom.seconds).sub(time)?;
+                let offset = if atom.seconds <= computed {
+                    offset.max(zero)
+                } else {
+                    offset.min(zero)
+                };
+                adjusted = adjusted.add(delta.mul(offset)?)?;
+            }
+            if changed_mass == zero {
+                return Ok(adjusted);
+            }
+            // max(1-m, 0) = 1-m + max(m-1, 0). The linear part
+            // stays combined with the moment above even near m = 1.
+            let excess = mass.sub(one)?.max(zero);
+            let changed_excess = mass.add(changed_mass)?.sub(one)?.max(zero);
+            adjusted.add(time.mul(changed_excess.sub(excess)?)?)
         };
         let gather = |target: &CalendarTarget,
                       rule_index: usize,
@@ -4776,7 +4810,7 @@ fn calendar_collocation(
                 let time = enclosed_node_times.as_ref().map_or(
                     Interval::point(targets[g].seconds), |times| times[2 * g + 1],
                 );
-                solve_rest[g] = rest_with_time(before_tail, known[CAL_KINDS], time)?;
+                solve_rest[g] = rest_with_time(before_tail, known[CAL_KINDS], targets[g].seconds, time)?;
             }
             right[g * CAL_KINDS..(g + 1) * CAL_KINDS].copy_from_slice(&known[..CAL_KINDS]);
             for h in 0..nodes {
@@ -4870,7 +4904,7 @@ fn calendar_collocation(
                     segments.saturating_mul(CAL_KINDS).saturating_mul(finer + 1)
                         .saturating_mul(finer + 1)
                         .saturating_add(nodes.saturating_mul(nodes).saturating_mul(24))
-                        .saturating_add(nodes.saturating_mul(atoms.len()).saturating_mul(2))
+                        .saturating_add(nodes.saturating_mul(atoms.len()).saturating_mul(4))
                         .saturating_add(nodes.saturating_mul(order + 1).saturating_mul(CAL_KINDS)),
                 ).is_ok()
         });
@@ -4890,19 +4924,15 @@ fn calendar_collocation(
             Ok(())
         };
         // At a crossing the direct atom payoff changes discontinuously.
-        // The holding contribution joins the survival tail at the atom
-        // time; the continuation starts at zero. Their variation with the
-        // remaining time is a separate part of the mapped-node error.
+        // Holding is accounted for in rest_with_time. Continuation starts
+        // at zero; its variation with remaining time is a separate error.
         let subtract_atom_jumps = |residual: &mut [Interval], computed: f64,
                                    ideal: Interval| -> Result<()> {
             for (index, atom) in atoms.iter().enumerate() {
-                let stored = f64::from(u8::from(atom.seconds <= computed));
-                let lower = f64::from(u8::from(atom.seconds <= ideal.lower));
-                let upper = f64::from(u8::from(atom.seconds <= ideal.upper));
-                if lower == stored && upper == stored {
+                let shift = atom_shift(atom.seconds, computed, ideal)?;
+                if shift == Interval::point(0.0) {
                     continue;
                 }
-                let shift = Interval::new(lower - stored, upper - stored)?;
                 let payoff = &direct[15 * panels + index];
                 for kind in 0..CAL_KINDS {
                     if kind != CAL_REST {
@@ -4942,7 +4972,7 @@ fn calendar_collocation(
                             let time = enclosed_node_times.as_ref().map_or(
                                 Interval::point(target.seconds), |times| times[2 * c],
                             );
-                            rest_with_time(before_tail, known[CAL_KINDS], time)?
+                            rest_with_time(before_tail, known[CAL_KINDS], target.seconds, time)?
                         } else {
                             Interval::point(known[kind])
                         };
