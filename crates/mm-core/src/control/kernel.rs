@@ -334,7 +334,11 @@ impl InventoryReview {
         for row in &self.rows {
             rows.push(self.live_row(row, row.point)?);
         }
-        Self::normalized(rows)
+        let horizon = self.rows.last()
+            .filter(|row| row.event == EventTag::Horizon)
+            .ok_or("Unknown: live review has no horizon row")?
+            .point.elapsed_seconds;
+        self.normalize_live_arrivals(rows, horizon)
     }
 
     /// The same law cut at `seconds` after the cut, at most the review
@@ -454,7 +458,7 @@ impl InventoryReview {
                 start = stop;
             }
         }
-        Self::normalized(rows)
+        self.normalize_live_arrivals(rows, seconds)
     }
 
     /// Row `index` with its event in [a, b) ⊂ its bucket: the point
@@ -537,10 +541,6 @@ impl InventoryReview {
         calendar: &[f64],
         work: &mut dyn SolverWork,
     ) -> Result<Vec<StepPiece>> {
-        let total: f64 = self.rows.iter().map(|row| row.point.probability).sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err("Unknown: live review has no point probability mass".into());
-        }
         let mut steps = Vec::new();
         for index in 0..self.rows.len() {
             let row = &self.rows[index];
@@ -563,7 +563,7 @@ impl InventoryReview {
                 .collect();
             if event == EventTag::Horizon || points.is_empty() {
                 steps.push(StepPiece {
-                    mass: whole.probability / total,
+                    mass: whole.probability,
                     upper: support.upper,
                     ends,
                 });
@@ -577,10 +577,20 @@ impl InventoryReview {
             for pair in points.windows(2) {
                 let piece = self.row_piece(index, pair[0], pair[1], work)?;
                 steps.push(StepPiece {
-                    mass: piece.probability / total,
+                    mass: piece.probability,
                     upper: pair[1],
                     ends,
                 });
+            }
+        }
+        let (at_deadline, arrivals) = steps.split_last_mut()
+            .ok_or("Unknown: review has no tail step at the deadline")?;
+        let arrived = self.arrival_mass(at_deadline.upper)?;
+        let total = arrivals.iter().map(|step| step.mass).sum();
+        Self::validate_live_arrival_mass(arrived, total)?;
+        if total > 0.0 {
+            for step in arrivals {
+                step.mass = (step.mass / total) * arrived;
             }
         }
         Ok(steps)
@@ -1025,18 +1035,40 @@ impl InventoryReview {
         })
     }
 
-    /// The rows' point masses are the first-arrival integrals of one
-    /// normalized law, so they sum to one up to quadrature rounding; the
-    /// division removes that rounding only.
-    fn normalized(mut rows: Vec<LivePointRow>) -> Result<Vec<LivePointRow>> {
-        let total: f64 = rows.iter().map(|row| row.probability).sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err("Unknown: live review has no point probability mass".into());
-        }
-        for row in &mut rows {
-            row.probability /= total;
+    fn normalize_live_arrivals(
+        &self,
+        rows: Vec<LivePointRow>,
+        seconds: f64,
+    ) -> Result<Vec<LivePointRow>> {
+        Self::scale_live_arrivals(rows, self.arrival_mass(seconds)?)
+    }
+
+    fn arrival_mass(&self, seconds: f64) -> Result<f64> {
+        let point = self.kernel.point.as_ref().ok_or("Unknown: live review has no point hazards")?;
+        Ok(-(-point.compensator(seconds)).exp_m1())
+    }
+
+    /// Keep the analytic no-arrival atom. The quadrature only allocates
+    /// arrival mass among its positive rows. It cannot change survival at
+    /// the cutoff, or stand in for a missing allocation of positive mass.
+    fn scale_live_arrivals(mut rows: Vec<LivePointRow>, arrived: f64) -> Result<Vec<LivePointRow>> {
+        let total: f64 = rows.iter().filter(|row| !row.at_deadline).map(|row| row.probability).sum();
+        Self::validate_live_arrival_mass(arrived, total)?;        if total > 0.0 {
+            for row in rows.iter_mut().filter(|row| !row.at_deadline) {
+                row.probability = (row.probability / total) * arrived;
+            }
         }
         Ok(rows)
+    }
+
+    fn validate_live_arrival_mass(arrived: f64, total: f64) -> Result<()> {
+        if !(0.0..=1.0).contains(&arrived)
+            || !(total.is_finite() && total >= 0.0)
+            || (arrived == 0.0) != (total == 0.0)
+        {
+            return Err("Unknown: live review has no consistent arrival mass".into());
+        }
+        Ok(())
     }
 
     /// The service quantity law of `measure`, given its touch outcome.
@@ -1151,11 +1183,7 @@ impl InventoryReview {
         }
         // The background caller creates this review at the representative
         // memory. Rows, continuous densities and running tails share it.
-        let rows = self.rows
-            .iter()
-            .map(|row| self.live_row(row, row.point))
-            .collect::<Result<Vec<_>>>()?;
-        let rows = Self::normalized(rows)?;
+        let rows = self.live_point_rows(work)?;
         let expected_seconds = rows
             .iter()
             .map(|row| row.probability * row.elapsed_seconds)
@@ -7186,6 +7214,25 @@ impl InFlight {
 #[cfg(test)]
 mod flight_deadline_tests {
     use super::InFlight;
+
+    #[test]
+    fn live_arrival_normalization_preserves_the_no_arrival_atom() {
+        use super::{InventoryReview, LivePointRow, RowSource};
+        let row = |probability, at_deadline| LivePointRow {
+            probability, at_deadline, elapsed_seconds: 1.0,
+            support_lower_seconds: 0.0, support_upper_seconds: 1.0,
+            source: if at_deadline { RowSource::Deadline } else { RowSource::Channel(0) },
+            aggressor: None, measure: None, touch_changed: false,
+            price_change_ticks: 0.0, carried_ticks: 0.0, memory_offset_ticks: 0.0,
+            bid_after_ticks: 100, ask_after_ticks: 101,
+        };
+        let rows = InventoryReview::scale_live_arrivals(
+            vec![row(0.125, false), row(0.375, false), row(0.75, true)],
+            0.25,
+        ).unwrap();
+        assert_eq!(rows.iter().map(|row| row.probability).collect::<Vec<_>>(), [0.0625, 0.1875, 0.75]);
+        assert!(InventoryReview::scale_live_arrivals(vec![row(0.75, true)], 0.25).is_err());
+    }
 
     #[test]
     fn terminal_owns_equal_late_and_unanswered_mass() {
