@@ -9180,26 +9180,19 @@ impl InventoryReview {
             // P(the order is touched by s), `TruncationError` (5): its first
             // lot's cycle has ended by s, filled (a trade reached the order's
             // position) or by a change of its own touch. That is the Keep
-            // law of the lot at queue + 1 truncated at s, read from the
-            // calendar tables at their nodes with what each errs by; a time
-            // between two nodes takes the later one (the law is
-            // nondecreasing in s), one past the last node the whole unit.
+            // law of the lot at queue + 1 truncated at s. An end requires
+            // a physical event, so the first-event CDF upper bound also
+            // bounds this union without using the fitted calendar error.
+            // For a time between nodes use the later node's bound.
             let calendar = table
                 .calendar
                 .as_ref()
                 .ok_or("Unknown: the reference's queue continuation holds no calendar tables")?;
-            work.charge(months.saturating_mul(4))?;
+            work.charge(months)?;
             reserve_solver_items::<f64>(work, months + 1)?;
             let mut nodes = vec![0.0_f64];
             for g in 1..=months {
-                let (value, error) = calendar.enclosed(g, queue + 1)?;
-                nodes.push(
-                    [CAL_FILL, CAL_IMPROVE, CAL_RECEDE]
-                        .iter()
-                        .map(|&kind| value[kind] + error[kind])
-                        .sum::<f64>()
-                        .clamp(0.0, 1.0),
-                );
+                nodes.push(calendar.first_event.get(g - 1).map_or(1.0, |node| node.cdf_upper));
             }
             let touch = |seconds: f64| -> f64 {
                 let g = solved.calendar.partition_point(|&node| node < seconds);
@@ -9279,20 +9272,21 @@ impl PostTouch {
             *self.calendar.get(g).ok_or("post touch lost its node")?,
             *self.nodes.get(g).ok_or("post touch lost its node")?,
         );
-        let mut later = self.never;
+        let mut later = Interval::point(self.never);
         let mut upper = at_v;
-        let mut resolved_touch = 0.0;
+        let mut resolved_touch = Interval::point(0.0);
         let mut tail_touch = None;
         for &(time, mass, touch) in self.steps.iter().rev() {
             if time < v {
-                tail_touch.get_or_insert(at_v.min(later));
-                upper = upper.min(touch + later);
-                resolved_touch += touch.min(mass);
+                tail_touch.get_or_insert(at_v.min(later.upper));
+                upper = upper.min(Interval::point(touch).add(later)?.upper);
+                resolved_touch = resolved_touch.add(Interval::point(touch.min(mass)))?;
             }
-            later += mass;
+            later = later.add(Interval::point(mass))?;
         }
-        let by_bucket = resolved_touch + tail_touch.unwrap_or_else(|| at_v.min(later));
-        Ok(upper.min(later).min(by_bucket))
+        let tail_touch = tail_touch.unwrap_or_else(|| at_v.min(later.upper));
+        let by_bucket = resolved_touch.add(Interval::point(tail_touch))?.upper;
+        Ok(upper.min(later.upper).min(by_bucket))
     }
 }
 
