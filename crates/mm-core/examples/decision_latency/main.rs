@@ -16,8 +16,13 @@
 //! The numbers are local-machine numbers, not the Tokyo host's.
 //!
 //!     cargo build --release -p mm-core --example decision_latency
-//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=2]
+//!     decision_latency [decisions=200] [inventory_lots=0] [resting|inflight] [thin] [t7d|t1d|t1h] [f30] [paired] [renewals=2] [deep] [thickbook] [deepqueue]
 //!
+//! `deep` (with `resting`): the ask rests 15 levels behind its touch, past
+//! the queue law's table, to check the background cover end to end: the
+//! decision registers the positions, the Learner's solve on the law in
+//! force covers them, the next decision reads them, and a reference solved
+//! from that one publishes a law covering them from the start (#689 B1);
 //! `resting`: a confirmed bid of 60 lots at the touch and an ask of 60 lots
 //! one tick behind its touch; `inflight`: the same with a Cancel of the ask
 //! sent 29 ms before the cut and unanswered; `thin`: the disposal depth law
@@ -34,6 +39,14 @@
 //! lasts the Trader's 300 s check
 //! interval plus admission and timeout. Peak RSS is reported after the
 //! continuation, the reference solve and the first decision.
+//!
+//! `thickbook`: after the publication the two best levels of each side
+//! thicken (3000 and 2100 lots) past the queue positions the published
+//! continuation holds; `deepqueue` (with `resting`): the bid's queue belief
+//! reaches 3000 lots ahead, past them too. Both check the decision's
+//! behaviour past the held table and fail the run when it differs: the
+//! first decision solves nothing and says what it left out, the Learner's
+//! stage solves what it named, and the next decision reads it.
 //!
 //! Run it only under a wall-clock alarm and an RSS watchdog: the reference
 //! solve runs production code whose failure modes include unbounded loops.
@@ -141,7 +154,7 @@ fn config(expires_ns: u64) -> Result<mm_core::engine::Config> {
                 "risk_multiplier_cap": 10.0, "request_multiplier_cap": 10.0, "capital_multiplier_cap": 10.0,
                 "maximum_multiplier_step": 1.0, "signal_noise_floor": 1e-9,
                 "initial_risk_multiplier": 1.0,
-                "evidence_window_seconds": 3600.0, "minimum_window_fills": 5,
+                "evidence_window_seconds": 3600.0,
                 // The authorization's review horizon is the 7-day mandate:
                 // the finite horizon ends where the clock proof, the Funding
                 // calendar or T end it, not at a short review.
@@ -249,14 +262,15 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
         });
         classes.push(channel_classes);
     }
-    mm_core::joint::response::PriceResponse::new(model.market.parameters_sha256.clone(), impacts, classes, horizon)
+    mm_core::joint::response::PriceResponse::new(model.market.parameters_sha256.clone(), impacts, classes, Vec::new(), horizon)
 }
 
 /// The control snapshot the Learner would publish at this cut: Official
 /// Mark risk, the production structural exit and order evidence, the
 /// Funding horizon, `local_continuation_from_facts`, then the reference
 /// solve `solve_inventory_reference`.
-fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool, paired: bool)
+fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, usize, i64)], thin: bool, paired: bool,
+    source: Option<&mm_core::control::snapshot::LocalContinuation>)
     -> Result<mm_core::control::snapshot::ControlSnapshot>
 {
     use mm_core::control::{interval::Interval, mark_risk::*, snapshot::*};
@@ -285,6 +299,10 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
             Interval { lower: point_rate - 1e-4, upper: point_rate + 1e-4 }
         };
         predictions.push(mm_core::facts::LocalFundingPrediction {
+            cash: mm_core::facts::SettlementCash {
+                per_long_lot: -point_rate * state.official_mark_point_money_per_lot()?.ok_or("missing benchmark mark")?,
+                conditional_per_long_lot: Default::default(),
+            },
             target_ms, rate, point_rate, point_data_weight: if paired { 30.0 } else { 0.0 },
             evidence_sha256: mm_core::joint::controller::fingerprint(&("bench-funding-prediction", forecast, history, target_ms, paired))?,
         });
@@ -368,10 +386,12 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
     let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
     let valid_until_ns = model.expires_ns.min(continuation.valid_until_ns).min(continuation.operating_end_ns)
         .min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
+    eprintln!("solve budget {:.1} s (model {:.1} s, continuation {:.1} s)", (valid_until_ns - now_ns) as f64 / 2e9, model.expires_ns.saturating_sub(now_ns) as f64 / 1e9, continuation.valid_until_ns.saturating_sub(now_ns) as f64 / 1e9);
     let solve_started = std::time::Instant::now();
+    let mut reference_cache = mm_core::control::smdp::ReferenceSolveCache::default();
     let (certified, values) = state.solve_inventory_reference(
         now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
-        valid_until_ns, solve_started, resource_pressure::check_solver_memory, None, true,
+        valid_until_ns, solve_started, resource_pressure::check_solver_memory, source, true, &mut reference_cache,
     )?;
     eprintln!("reference solve: {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
     let mut certified = certified.ok_or("reference solve has no publication certificate")?;
@@ -387,7 +407,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         let solve_started = std::time::Instant::now();
         let (next, next_values) = state.solve_inventory_reference(
             now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
-            valid_until_ns, solve_started, resource_pressure::check_solver_memory, Some(&certified), true,
+            valid_until_ns, solve_started, resource_pressure::check_solver_memory, Some(&certified), true, &mut reference_cache,
         )?;
         eprintln!("renewal {renewal}: reference solve {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
         certified = next.ok_or("renewal solve has no publication certificate")?;
@@ -578,6 +598,12 @@ fn run() -> Result<()> {
     // side in 1–20 levels, a new book each record) instead of this cut's.
     let resting = words.iter().any(|word| word == "resting" || word == "inflight");
     let inflight = words.iter().any(|word| word == "inflight");
+    let thickbook = words.iter().any(|word| word == "thickbook");
+    let deepqueue = words.iter().any(|word| word == "deepqueue");
+    if deepqueue && !resting {
+        return Err("deepqueue needs resting".into());
+    }
+    let deep = resting && words.iter().any(|word| word == "deep");
     let thin = words.iter().any(|word| word == "thin");
     // T, the authorized operating end: 7 days after the start of the
     // mandate. `t1d` and `t1h` place the cut 1 day or 1 hour before it.
@@ -606,7 +632,6 @@ fn run() -> Result<()> {
         options: mm_core::joint::numeric::FitOptions {
             iterations: 400, initial_step: 0.5, parameter_tolerance: 1e-6, objective_tolerance: 1e-9,
         },
-        split_time: 0.8 * train_seconds,
         time_resolution: 1e-3,
         covariates: 1,
         execution_latency: 0.02,
@@ -631,20 +656,63 @@ fn run() -> Result<()> {
     let mut market = market;
     market.memory_initialization_bound = Some(stationary_memory_bound(&market, &watermark(1), 0.99, formed_ns)?);
 
-    // Execution law with the shape the Learner publishes from own lifecycles
-    // (Tokyo order of magnitude: confirmations in 3–60 ms). With n = 2000
-    // attempts the Learner keeps the answered times at the CDF levels
-    // i/⌈√n⌉: 97% answered, exponential answer times of mean 12 ms.
-    const ATTEMPTS: u64 = 2000;
-    let levels = (ATTEMPTS as f64).sqrt().ceil();
-    let latency_points = || -> Vec<mm_core::control::model::ConfirmationLatencyPoint> {
-        (1..=(0.97 * levels).floor() as u32).map(|i| {
-            let point = f64::from(i) / levels;
-            mm_core::control::model::ConfirmationLatencyPoint {
-                seconds: -0.012 * (1.0 - point / 0.97).max(f64::MIN_POSITIVE).ln(),
-                point,
-            }
-        }).collect()
+    // Execution law in the shape #638's Learner publishes once it has run a
+    // while (an explicit hypothesis, not a cold start): the order-entry
+    // channel's 2000 round trips, 3 ms plus an exponential of mean 12 ms,
+    // timeout 300 ms; 2000 own answers per operation at hazard ratio one;
+    // Post and Amend rejection share 0.02, no Amend termination, no Cancel
+    // ever refused. R thinned at 1/⌈√4000⌉ like `CommandCalibration::clock`.
+    use mm_core::control::model::{CommandLawBasis, CommandLawSource, ConfirmationLatencyPoint as P, ShareSource};
+    let step = 1.0 / (4000.0_f64).sqrt().ceil();
+    let clock: Vec<P> = {
+        let mut points = Vec::new();
+        let mut level = step;
+        while level < 1.0 - 1e-12 {
+            // The round trip is 3 ms plus an exponential of mean 12 ms: the
+            // mean and the variance of the mass between two levels are the
+            // exponential's between their quantiles a < b,
+            // E[x^n; a < x ≤ b] from Γ(n + 1, ·) in closed form.
+            let (mean, scale) = (0.012_f64, 0.003_f64);
+            let (a, b) = (-mean * (1.0 - (level - step).max(0.0)).ln(), -mean * (1.0 - level).ln());
+            let (sa, sb) = ((-a / mean).exp(), (-b / mean).exp());
+            let first = ((a + mean) * sa - (b + mean) * sb) / (sa - sb);
+            let second = ((a * a + 2.0 * mean * a + 2.0 * mean * mean) * sa - (b * b + 2.0 * mean * b + 2.0 * mean * mean) * sb) / (sa - sb);
+            points.push(P { seconds: scale + b, point: level, mean_seconds: scale + first, variance: (second - first * first).max(0.0) });
+            level += step;
+        }
+        // Past the last level: the exponential's tail, all of it by the
+        // timeout (its mass past 300 ms is below 1e-10 of the whole).
+        let from = points.last().map_or(0.003, |point: &P| point.seconds);
+        points.push(P { seconds: 0.3, point: 1.0, mean_seconds: from + 0.012, variance: 0.012 * 0.012 });
+        points
+    };
+    let scaled = |share: f64| -> Vec<P> { clock.iter().map(|p| P { point: share * p.point, ..p.clone() }).collect() };
+    let shares = [(0.02, None), (0.0, None), (0.02, Some(0.0))];
+    let basis = |operation: usize| CommandLawBasis {
+        source: CommandLawSource::CalibratedChannelResponseClock,
+        channel_samples: 2000, own_samples: 2000, hazard_ratio: 1.0, local_samples: 0,
+        outcome_share_known: true,
+        rejection_share: Some(shares[operation].0), termination_share: shares[operation].1,
+        rejection_source: ShareSource::OwnAnswers,
+    };
+    let confirmation = mm_core::control::model::ConfirmationLatencyLaw {
+        operations: [scaled(0.98), scaled(1.0), scaled(0.98)],
+        answered: [clock.clone(), clock.clone(), clock.clone()],
+        direct_answered: [clock.clone(), clock.clone(), clock.clone()],
+        direct_thinning: [step; 3],
+        direct_resolution: [0.0; 3],
+        cancel_gone: Some(clock.clone()),
+        request_timeout_seconds: Some(0.3),
+        basis: [basis(0), basis(1), basis(2)],
+        amend_terminated: Some(scaled(0.0)),
+        rejected: [Some(scaled(0.02)), Some(scaled(0.0)), Some(scaled(0.02))],
+        thinning: [step; 4],
+        resolution: [0.0; 4],
+        answered_tail_seconds: [Some(0.315); 3],
+    };
+    confirmation.validate()?;
+    let information = mm_core::control::model::CalibrationInformation {
+        prior_information: 1.0, prior_vector: 0.0, information: 1.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
     };
     let execution = mm_core::control::model::ExecutionLaw {
         // Lots ahead leaving without a trade: 0.02 per displayed lot and
@@ -653,19 +721,18 @@ fn run() -> Result<()> {
             per_lot_second: [0.02, 0.02],
             ahead_odds: 1.0,
             evidence: mm_core::control::model::QueueRemovalEvidence {
+                entry_cohorts: Default::default(),
                 removed_lots: [6_000_000.0, 6_000_000.0], lot_seconds: [300_000_000.0, 300_000_000.0],
                 reached_generations: 300, unreached_generations: 100,
                 // θ = ln ω = 0 (uniform allocation) from 300 informative generations.
                 informative_generations: 300, odds_score: 0.0, odds_information: 100.0,
+                information,
             },
         }),
-        confirmation_latency: Some(mm_core::control::model::ConfirmationLatencyLaw {
-            operations: [latency_points(), latency_points(), latency_points()],
-            amend_terminated: Vec::new(),
-            discretization: [1.0 / levels, 1.0 / levels, 1.0 / levels, 0.0],
-        }),
+        confirmation_latency: Some(confirmation),
+        fill_price_residual: mm_core::control::model::FillPriceResidualLaw { ticks: [0.0, 0.0], information: [information, information] },
         evidence: mm_core::control::model::ExecutionEvidence {
-            attempts: ATTEMPTS, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
+            attempts: 2000, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
             exposure_seconds: 20_000.0, touch_shifts: [6000, 6000], touch_shift_up: [3000, 3000],
             touch_exposure_seconds: 15_000.0, tracked_orders: 2000, through: watermark(1),
         },
@@ -754,7 +821,7 @@ fn run() -> Result<()> {
         isolated_equity: 50 * money, maintenance_and_exit: 0, free_margin: 50 * money,
     });
     if resting {
-        let orders = [(1_u64, 1_i8, mark_ticks), (2, -1, mark_ticks + 2)];
+        let orders = [(1_u64, 1_i8, mark_ticks), (2, -1, mark_ticks + if deep { 16 } else { 2 })];
         let mut beliefs = std::collections::BTreeMap::new();
         for (id, side, price_ticks) in orders {
             let managed: mm_core::engine::ManagedOrder = de(json!({
@@ -765,11 +832,11 @@ fn run() -> Result<()> {
             state.orders.insert(id, managed);
             let level = state.book.bids.get(&(price_ticks * units.tick)).or(state.book.asks.get(&(price_ticks * units.tick)))
                 .copied().ok_or("resting order outside the book")?;
-            let level_lots = level / units.lot - 60;
+            let level_lots = if deepqueue && side > 0 { 3_000 } else { level / units.lot - 60 };
             beliefs.insert(mm_core::joint::control::OrderKey { id, generation: 1 }, mm_core::control::execution::OrderBelief {
                 order_id: id, generation: 1, side, price_ticks, remaining_lots: 60,
                 queue_ahead_lots: Some(mm_core::control::interval::Interval { lower: 0.4 * level_lots as f64, upper: level_lots as f64 }),
-                same_level_ahead_lots: Some(level_lots),
+                same_level_ahead_lots: Some(level_lots), conditioned_effect_ms: None,
                 // A belief spread uniformly over 0.4–1 of the level ahead.
                 queue_ahead: Some(de(json!({ "atoms": (0..20).map(|k| {
                     let lots = (level_lots as f64 * (0.4 + 0.6 * f64::from(k) / 19.0)).round() as i64;
@@ -815,7 +882,7 @@ fn run() -> Result<()> {
         complete: true,
         regular: Some(mm_core::facts::FundingRateRange { settlements: 90, minimum_rate_atoms: -100_000_000_000_000, maximum_rate_atoms: 300_000_000_000_000 }),
         special: None,
-        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000 }),
+        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000, mark_price_18: None }),
     });
     // The latest venue request counter: 20 orders used in the current
     // 10 s window, at a server time just before the cut.
@@ -828,6 +895,7 @@ fn run() -> Result<()> {
         &[("x-mbx-order-count-10s".to_owned(), 20_u64), ("x-mbx-order-count-1m".to_owned(), 90), ("x-mbx-used-weight-1m".to_owned(), 300)].into(), None,
     )?;
     state.authority_sources.insert("/fapi/v1/exchangeInfo".into(), mm_core::input::AuthorityObservation {
+        request_started_ns: None,
         endpoint: "/fapi/v1/exchangeInfo".into(), evidence_hash: "ef".repeat(32),
         contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
         receive_ns: now_ns - 60_000_000_000, wall_time_ns: Some(now_ns - 60_000_000_000),
@@ -835,18 +903,19 @@ fn run() -> Result<()> {
         accounting_time_policy: None, rate_limits: venue_limits(),
     });
     state.authority_sources.insert("/fapi/v1/time".into(), mm_core::input::AuthorityObservation {
+        request_started_ns: None,
         endpoint: "/fapi/v1/time".into(), evidence_hash: "cd".repeat(32),
         contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
         // The Trader's clock proof: valid for its check interval (300 s)
         // plus admission and timeout after the request (`clock_check.rs`).
         receive_ns: now_ns - 1_000_000_000, wall_time_ns: Some(now_ns - 1_000_000_000),
-        valid_until_ns: Some(now_ns - 1_000_000_000 + (300_000 + 400 + 300) * 1_000_000), clock_offset_ms: Some((-5, 5)),
+        valid_until_ns: Some(now_ns - 1_000_000_000 + (900_000 + 400 + 300) * 1_000_000), clock_offset_ms: Some((-5, 5)),
         accounting_time_policy: Some(mm_core::input::AccountingTimePolicy { uncertainty_ms: 50, admission_ms: 400, timeout_ms: 300 }),
         rate_limits: Default::default(),
     });
     // The control snapshot, by the production Learner path at this cut.
     let state = verified(&state, None)?;
-    let snapshot = control_snapshot(&state, now_ns, &tail, thin, paired)?;
+    let snapshot = control_snapshot(&state, now_ns, &tail, thin, paired, None)?;
     // The snapshot as the Learner publishes it: encoded once on its thread
     // (`Encoded::of`) and written to the WAL at each renewal.
     let before = peak_rss_mib();
@@ -858,13 +927,137 @@ fn run() -> Result<()> {
     let snapshot = std::sync::Arc::clone(encoded.value());
     drop(encoded);
     let snapshot = std::sync::Arc::unwrap_or_clone(snapshot);
+    // `thickbook`: the book of the decisions, thicker at the two best levels
+    // of each side than the one the continuation was published on.
+    let state = if thickbook {
+        let mut thick = state.clone();
+        // A depth update of the same book: the two best levels of each side.
+        let thicker = |price: i64| vec![
+            mm_core::facts::Level { price, quantity: 3_000 },
+            mm_core::facts::Level { price: price + if price > mark_ticks { 1 } else { -1 }, quantity: 2_100 },
+        ];
+        let delta = mm_core::facts::Delta {
+            epoch: thick.book.epoch, parent_sequence: thick.book.sequence, sequence: thick.book.sequence + 1,
+            receive_ns: now_ns - 500_000, bids: thicker(mark_ticks), asks: thicker(mark_ticks + 1),
+        };
+        thick.book.delta(&delta)?;
+        thick
+    } else {
+        state
+    };
+    let published = std::sync::Arc::clone(&snapshot.continuation);
     let state = verified(&state, Some(snapshot))?;
+    if deep {
+        // #689 B1 end to end: register (a decision), solve in the
+        // background (the Learner's serving round), read (the next
+        // decision), and carry to the law that replaces this one.
+        let queue_law = |continuation: &mm_core::control::snapshot::LocalContinuation| match &continuation.approximation {
+            mm_core::control::snapshot::ContinuationApproximation::LocalReview { queue_law: Some(law), .. } => Some(std::sync::Arc::clone(law)),
+            _ => None,
+        };
+        let law = queue_law(&published).ok_or("deep: the reference publishes no queue law")?;
+        let covered_before = law.covered_positions();
+        let first = state.decide(now_ns, resource_pressure::check_solver_memory);
+        let requested = law.requested_positions();
+        let pending = mm_core::engine::State::queue_cover_requested(&published);
+        // `decide` returns a record also for a decision that is Unknown:
+        // the choice says which. The free ask's own queue lies past the
+        // held table and its solve is owed, so the decision waits (Unknown,
+        // no command) and values nothing in place of the missing positions.
+        let first = first?;
+        let choice = format!("{:?}", first.decision.choice);
+        eprintln!("deep: covered {covered_before:?}, the decision chose {choice} and registered {requested:?} (pending {pending})");
+        if !choice.contains("past the held queue continuation") || first.decision.live_scan.is_some() {
+            return Err(format!("deep: the decision did not wait for the order past the held table: {choice}"));
+        }
+        if !pending || requested.iter().zip(covered_before.unwrap_or([0, 0])).all(|(asked, covered)| *asked <= covered) {
+            return Err("deep: the decision registered no position past the held table".into());
+        }
+        let model = state.model.as_deref().ok_or("no model")?;
+        let solved = state.solve_requested_queue_cover(now_ns, model, &published, std::time::Instant::now(), resource_pressure::check_solver_memory)?;
+        let covered = law.covered_positions().ok_or("deep: no held table after the cover solve")?;
+        eprintln!("deep: background solve {solved}, covered {covered:?}, pending {}", mm_core::engine::State::queue_cover_requested(&published));
+        if (0..2).any(|side| covered[side] < requested[side]) || mm_core::engine::State::queue_cover_requested(&published) {
+            return Err("deep: the background solve does not cover the registered positions".into());
+        }
+        let again = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+        eprintln!("deep: the next decision reads them: choice {:?}, {} omissions", again.decision.choice, again.decision.omissions.len());
+        let renewed = control_snapshot(&state, now_ns, &tail, thin, paired, Some(&published))?;
+        let replaced = queue_law(&renewed.continuation).ok_or("deep: the renewed reference publishes no queue law")?;
+        let carried = replaced.covered_positions().ok_or("deep: the replacing law holds no table")?;
+        eprintln!("deep: the replacing law asks {:?} and covers {carried:?} from the start", replaced.requested_positions());
+        if (0..2).any(|side| carried[side] < requested[side]) {
+            return Err("deep: the replacing law drops the registered positions".into());
+        }
+    }
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
     let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
-    for (_, reason) in &first.decision.omissions {
-        *reasons.entry(reason.clone()).or_default() += 1;
+    for omission in &first.decision.omissions {
+        *reasons.entry(omission.reason()).or_default() += 1;
     }
     eprintln!("choice {:?}; omissions by reason: {reasons:?}; peak RSS {:.1} MiB", first.decision.choice, peak_rss_mib());
+    // The Learner's stage between two cuts (`learner.rs`): the decision
+    // reads the held queue continuation and solves nothing; the positions
+    // it named are solved here, off the decision, and the next cut reads
+    // them. The timed decisions below follow it, as in production.
+    let control = state.control.clone().ok_or("no control snapshot")?;
+    let past_held = "past the held queue continuation";
+    if thickbook || deepqueue {
+        // Past the held table the first decision solved nothing (what it
+        // named is still owed) and reported what it left out.
+        if !mm_core::engine::State::queue_cover_requested(&control.continuation) {
+            return Err("check failed: the first decision left no queue cover owed (it solved it, or named none)".into());
+        }
+        let choice = format!("{:?}", first.decision.choice);
+        if deepqueue {
+            if !choice.contains(past_held) {
+                return Err(format!("check failed: the order past the held table did not leave the decision waiting: {choice}"));
+            }
+        } else {
+            let scan = first.decision.live_scan.ok_or("check failed: no live scan")?;
+            let status = first.decision.live_status.ok_or("check failed: no live status")?;
+            eprintln!("past the held table: {} prices uncovered, {} capped, labels {status:?}", scan.prices_uncovered, scan.prices_support_capped);
+            if scan.prices_uncovered == 0 || scan.prices_support_capped == 0 || !status.search_incomplete || status.no_positive_edge
+                || status.model_unidentified && scan.prices_unknown == 0 && scan.cross_class_skipped == 0
+            {
+                return Err("check failed: rows past the held table are not reported as uncovered and capped under search_incomplete".into());
+            }
+        }
+    }
+    if mm_core::engine::State::queue_cover_requested(&control.continuation) {
+        let solving = std::time::Instant::now();
+        let solved = state.solve_requested_queue_cover(
+            now_ns, state.model.as_deref().ok_or("no model")?, &control.continuation, solving, resource_pressure::check_solver_memory,
+        )?;
+        eprintln!("queue cover requested by the first decision: solved {solved} off the decision in {:.1} ms, peak RSS {:.1} MiB",
+            solving.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
+        let second = state.decide(now_ns, resource_pressure::check_solver_memory)?;
+        let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
+        for omission in &second.decision.omissions {
+            *reasons.entry(omission.reason()).or_default() += 1;
+        }
+        eprintln!("after the cover solve: choice {:?}; omissions by reason: {reasons:?}", second.decision.choice);
+        if thickbook || deepqueue {
+            // The next decision reads what the solve left with the law.
+            if !solved || mm_core::engine::State::queue_cover_requested(&control.continuation) {
+                return Err("check failed: the requested queue cover was not solved off the decision".into());
+            }
+            if format!("{:?}", second.decision.choice).contains(past_held) {
+                return Err("check failed: the decision after the cover solve still waits for it".into());
+            }
+            if thickbook {
+                let scan = second.decision.live_scan.ok_or("check failed: no live scan after the cover solve")?;
+                eprintln!("after the cover solve: {} prices uncovered, {} capped, {} valued", scan.prices_uncovered, scan.prices_support_capped, scan.prices_valued);
+                let before = first.decision.live_scan.ok_or("check failed: no live scan")?;
+                if scan.prices_uncovered != 0 || scan.prices_valued <= before.prices_valued {
+                    return Err("check failed: the decision after the cover solve does not value the rows it had left out".into());
+                }
+            }
+        }
+    }
+    // Every line `queue continuation:` after this one is a solve on the
+    // decision's own thread: there must be none.
+    eprintln!("timed decisions begin; queue cover still requested: {}", mm_core::engine::State::queue_cover_requested(&control.continuation));
     let mut samples = Vec::with_capacity(decisions);
     for _ in 0..decisions {
         let started = std::time::Instant::now();
