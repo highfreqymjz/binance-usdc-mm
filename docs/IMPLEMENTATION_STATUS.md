@@ -1,5 +1,15 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-05 #407.5 Live 同刻库存动作差读取（基线 c3bd7d3d，NotVerified）
+
+`PointValueStrip::signed_pair_error_at` 现在按实际停止行的 `(node, share)` 读取时间，沿起始库存至确定成交后继的相邻库存对求和，不再用覆盖整条时间窗的最大库存误差替代该行读取。库存局部偏移加 `PointValueStrip::start` 转为已发布全局 pair 索引；有严格段界时读取该时间段，否则沿同一节点/插值段使用现有经验误差。`certified_pair_at` 与 `Search::inventory_reads_certified` 对每个实际行、起始库存、候选和基准读取检查对应相邻库存对。
+
+独立只读审查确认时间节点/插值映射、局部及全局库存索引、Funding 终节点回退均与值读取一致；资格检查对已缺席的行状态可能保守过检。该结论只覆盖局部读取映射。`strict_step_errors` 仍没有生产发布者，所有生产构造保持为空且该表不进入快照，故实际评分继续消费经验误差，本轮没有可证明的生产动作差正负证书。证书验收为 NotVerified。
+
+全动作路径仍未完成：在途命令在 `LiveScan::value_action` 返回 `Unknown`，双侧与部分成交所需的联合条件后继、命令效应/回执时钟和截止余责 `G` 没有 Live 生产发布者，`economic_review_from` 仍无生产调用者。缺少这些实际输入时保留 `Unknown`，没有拼造独立边际或删除提前退出。
+
+离线 `cargo check --workspace --all-features --locked --offline --message-format short` 通过，编译报告 `mm-core` 43 条未使用代码警告；`git diff --check` 通过。按要求未运行测试。`cargo fmt --all -- --check` 因多个未改动文件存在格式差异而返回 1，本轮没有对全仓库运行格式化。已通过 GitHub CLI 核对 #407 的验收范围。
+
 ## 2026-12-05 #407.5 终端 Cancel 已答复持时残差（基线 66ec6572，局部通过）
 
 `kernel.rs` 用截断持时的单调性及 1-Lipschitz 性将首事件节点区间扩展到实际查询时间。参考周期 `truncated_cycle` 按存储的应答时间和质量对持时增量求外向区间，并将它与每手实际混合读取比较。已答复部分的残差进入 `TruncationError::seconds` 的终端持时项。每个应答点的区间在各手间共享，节点查找计入后台预算。

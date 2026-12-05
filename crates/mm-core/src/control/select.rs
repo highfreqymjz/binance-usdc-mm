@@ -3129,7 +3129,8 @@ impl LiveScan<'_> {
             // single signed successor measure δ_successor − δ_origin. Keep
             // the telescoping score's arithmetic rounding separate so the
             // value error is charged once across the full action difference.
-            let signed_inventory_error = self.values.signed_error(&[(q, -1.0), (successor, 1.0)])
+            let signed_inventory_error = self.values
+                .signed_pair_error_at(at, q, successor)
                 .map_err(Unvalued::numerical)?;
             let error = (inventory_roundoff
                 + signed_inventory_error
@@ -4948,11 +4949,16 @@ impl Search<'_, '_> {
             return false;
         };
         !self.starting_inventories.is_empty()
-            && self.starting_inventories.iter().all(|&q| {
-                [candidate, reference].into_iter().flatten().all(|(side, lots)| {
-                    let successor = i128::from(q) + i128::from(side) * i128::from(lots);
-                    i64::try_from(successor).is_ok_and(|successor| {
-                        self.scan.values.certified_pairs(q.min(successor)..q.max(successor))
+            && self.scan.rows.iter().enumerate().all(|(row, _)| {
+                let Some(at) = self.scan.stopped_segments[row] else {
+                    return false;
+                };
+                self.starting_inventories.iter().all(|&q| {
+                    [candidate, reference].into_iter().flatten().all(|(side, lots)| {
+                        let successor = i128::from(q) + i128::from(side) * i128::from(lots);
+                        i64::try_from(successor).is_ok_and(|successor| {
+                            self.scan.values.certified_pair_at(at, q, successor)
+                        })
                     })
                 })
             })

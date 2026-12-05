@@ -1359,6 +1359,85 @@ impl PointValueStrip<'_> {
         Ok(error.upper)
     }
 
+    /// Bound one same-time successor difference using only the time node or
+    /// interpolation segment read by the stopped row.
+    pub(crate) fn signed_pair_error_at(
+        &self,
+        at: (usize, f64),
+        origin: i64,
+        target: i64,
+    ) -> Result<f64> {
+        if origin == target {
+            return Ok(0.0);
+        }
+        let index = |lots: i64| {
+            usize::try_from(i128::from(lots) - i128::from(self.first_lots))
+                .ok()
+                .filter(|&position| position <= self.steps.len())
+                .ok_or("Unknown: a successor outside the decision's value window")
+        };
+        let (first, second) = (index(origin)?, index(target)?);
+        let (low, high) = (first.min(second), first.max(second));
+        if self.cross.get(low..high).is_none_or(|pairs| pairs.iter().any(|&cross| cross)) {
+            return Err("Unknown: a signed successor measure crosses closed inventory classes far from every boundary".into());
+        }
+        let global_node = self.global_node(at.0)?;
+        let (left, right) = if at.1 == 0.0 {
+            (global_node, global_node)
+        } else {
+            (global_node, global_node + 1)
+        };
+        let mut error = Interval::point(0.0);
+        for pair in low..high {
+            let global_pair = self.start + pair;
+            let strict = self.certified_step_error_at(at, global_pair);
+            let bound = strict
+                .unwrap_or_else(|| self.reads.step_error(self.values, left, right, global_pair));
+            if !(bound.is_finite() && bound >= 0.0) {
+                return Err("Unknown: a signed successor crosses an unbounded inventory error".into());
+            }
+            error = error.add(Interval::point(bound))?;
+        }
+        Ok(error.upper)
+    }
+
+    fn certified_step_error_at(&self, at: (usize, f64), pair: usize) -> Option<f64> {
+        if self.values.strict_step_errors.is_empty() || pair + 1 >= self.values.lots.len() {
+            return None;
+        }
+        if !(at.1.is_finite() && (0.0..=1.0).contains(&at.1)) {
+            return None;
+        }
+        let node = self.global_node(at.0).ok()?;
+        // Node values use their right-hand segment. A read at the final
+        // node has no such certificate and falls back to its node error.
+        let segment = node;
+        let bound = *self.values.strict_step_errors.get(segment)?.get(pair)?.as_ref()?;
+        bound.is_finite().then_some(bound)
+    }
+
+    pub(crate) fn certified_pair_at(&self, at: (usize, f64), origin: i64, target: i64) -> bool {
+        if origin == target {
+            return true;
+        }
+        let index = |lots: i64| {
+            usize::try_from(i128::from(lots) - i128::from(self.first_lots))
+                .ok()
+                .filter(|&position| position <= self.steps.len())
+        };
+        let (Some(first), Some(second)) = (index(origin), index(target)) else {
+            return false;
+        };
+        let (low, high) = (first.min(second), first.max(second));
+        if self.cross.get(low..high).is_none_or(|pairs| pairs.iter().any(|&cross| cross)) {
+            return false;
+        }
+        (low..high).all(|pair| {
+            self.certified_step_error_at(at, self.start + pair)
+                .is_some_and(|bound| bound >= 0.0)
+        })
+    }
+
     /// Whether a difference between adjacent inventories of `lots` (clipped
     /// to the strip) crosses closed classes far from every boundary: its
     /// value is not known (`FarValues`).
