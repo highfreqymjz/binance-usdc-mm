@@ -68,6 +68,7 @@ pub(crate) struct State {
     /// Index of the full public conditioning state, including the book and
     /// Hawkes memory. Interning may share only identical conditional laws.
     pub market: usize,
+    /// Absolute nanoseconds on the same clock as the event and horizon.
     pub time: u64,
     pub orders: [Option<Order>; 2],
     pub pending: [Option<PendingCommand>; 2],
@@ -77,6 +78,8 @@ pub(crate) struct State {
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
+    /// The latest Funding settlement included in this path's reward.
+    pub last_funding_ns: Option<u64>,
 }
 
 /// The command identity and the generation whose venue outcome is expected.
@@ -107,6 +110,9 @@ pub(crate) struct Fill {
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     MarkVariation { ticks_squared: f64 },
+    /// Signed cash per long lot conditional on this settlement's Mark and
+    /// rate. Its position among changes determines the booked inventory.
+    Funding { settlement_ns: u64, per_long_lot: f64 },
     RemoveAhead {
         side: usize,
         lots: u64,
@@ -152,7 +158,7 @@ impl State {
 
     fn apply(&mut self, change: Change) -> Result<Option<Fill>> {
         let side = match change {
-            Change::MarkVariation { .. } => return Ok(None),
+            Change::MarkVariation { .. } | Change::Funding { .. } => return Ok(None),
             Change::RemoveAhead { side, .. }
             | Change::Serve { side, .. }
             | Change::ServeGeneration { side, .. }
@@ -170,7 +176,7 @@ impl State {
             return Err("joint service generation mismatch".into());
         }
         match change {
-            Change::MarkVariation { .. } => unreachable!(),
+            Change::MarkVariation { .. } | Change::Funding { .. } => unreachable!(),
             Change::RemoveAhead { lots, .. } => {
                 if let Some(order) = order {
                     order.ahead = order.ahead.saturating_sub(lots);
@@ -286,7 +292,7 @@ pub(crate) struct Event {
 pub(crate) struct TerminalLaw {
     horizon: u64,
     pub states: BTreeMap<State, f64>,
-    /// Expected sum of conditional edge rewards up to this horizon.
+    /// Expected sum of conditional edge rewards and Funding up to this horizon.
     pub period_reward: f64,
     pub risk: super::super::reward::PathRiskMoments,
 }
@@ -444,18 +450,19 @@ impl TerminalLaw {
                 .states
                 .keys()
                 .any(|s| {
-                    (s.time, s.market, s.orders, s.pending, s.awaiting_receipt)
+                    (s.time, s.market, s.orders, s.pending, s.awaiting_receipt, s.last_funding_ns)
                         != (
                             first.time,
                             first.market,
                             first.orders,
                             first.pending,
                             first.awaiting_receipt,
+                            first.last_funding_ns,
                         )
                 })
             {
                 return Err(
-                    "scalar joint inventory cross needs a common terminal time, market, and order obligation".into(),
+                    "scalar joint inventory cross needs common terminal time, market, order obligations, and Funding history".into(),
                 );
             }
         }
@@ -519,6 +526,8 @@ pub(crate) fn propagate(
 
 /// The edge payoff sees the pre-event inventory, the marked holding time,
 /// and the successor obligations. Weight it before merging successors.
+/// Funding changes are booked by the kernel; the callback supplies the
+/// other reward terms.
 pub(crate) fn propagate_reward(
     start: State,
     horizon: u64,
@@ -557,6 +566,7 @@ pub(crate) fn stopped_work(
 
 /// Resolve all reachable work from one identified initial law. Initial
 /// masses are joint atoms, including the two queue positions and commands.
+/// The reward callback omits Funding changes, which the kernel books.
 pub(crate) fn stopped_work_from(
     initial: impl IntoIterator<Item = (State, f64)>,
     horizon: u64,
@@ -663,7 +673,22 @@ fn propagate_until(
             work.charge(row.changes.len())?;
             fills.clear();
             let weight = mass * row.mass;
+            if weight == 0.0 {
+                return Err("positive joint path mass underflowed".into());
+            }
+            let mut funding = 0.0;
             for &change in &row.changes {
+                if let Change::Funding { settlement_ns, per_long_lot } = change {
+                    if settlement_ns != row.time
+                        || !per_long_lot.is_finite()
+                        || next.last_funding_ns.is_some_and(|booked| settlement_ns <= booked)
+                    {
+                        return Err("invalid or repeated joint Funding settlement".into());
+                    }
+                    next.last_funding_ns = Some(settlement_ns);
+                    funding += per_long_lot * next.inventory as f64;
+                    continue;
+                }
                 if let Change::MarkVariation { ticks_squared } = change {
                     if !ticks_squared.is_finite() || ticks_squared < 0.0 {
                         return Err("invalid joint Official Mark variation".into());
@@ -683,10 +708,7 @@ fn propagate_until(
                     fills.push(fill);
                 }
             }
-            if weight == 0.0 {
-                continue;
-            }
-            period_reward += weight * reward(&state, &row, &next, &fills)?;
+            period_reward += weight * (funding + reward(&state, &row, &next, &fills)?);
             if !period_reward.is_finite() {
                 return Err("invalid joint period reward".into());
             }
@@ -723,6 +745,7 @@ mod tests {
             awaiting_receipt: [false; 2],
             fills: [0; 2],
             inventory: 0,
+            last_funding_ns: None,
         }
     }
 
@@ -1031,6 +1054,27 @@ mod tests {
             assert_eq!(end.inventory, 1);
             assert_eq!(*mass, 1.0);
         }
+    }
+
+    #[test]
+    fn funding_books_the_inventory_at_settlement_once() {
+        let mut state = start();
+        state.orders[1] = None;
+        let funding = Change::Funding { settlement_ns: 1, per_long_lot: -2.0 };
+        let fill = Change::Serve { side: 0, lots: 1 };
+        let mut budget = usize::MAX;
+        let value = |changes: Vec<Change>, budget: &mut usize| {
+            stopped_work(state, 1, |_| Ok(vec![Event {
+                mass: 1.0, time: 1, market: 0, changes: changes.clone(),
+            }]), |_, _, _| Ok(0.0), budget)
+        };
+        assert_eq!(value(vec![funding, fill], &mut budget).unwrap().period_reward, 0.0);
+        let law = value(vec![fill, funding], &mut budget).unwrap();
+        assert_eq!(law.period_reward, -2.0);
+        assert_eq!(law.states.first_key_value().unwrap().0.last_funding_ns, Some(1));
+        assert!(value(vec![fill, funding, funding], &mut budget).is_err());
+        let later = Change::Funding { settlement_ns: 2, per_long_lot: -2.0 };
+        assert!(value(vec![fill, later], &mut budget).is_err());
     }
 
     #[test]
