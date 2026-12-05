@@ -1064,15 +1064,11 @@ impl PostRow {
     }
 }
 
-/// The largest Post a side can carry at this cut: its capacity, the
-/// support's largest order and the venue's quantity cap. None without post
+/// The largest Post before candidate-specific checks: account capacity
+/// and the venue's quantity cap. None without post
 /// only, without a request left in every window, or without capacity on
 /// the side.
-pub(crate) fn post_side_max_lots(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    side: i8,
-) -> Option<i64> {
+fn post_side_max_lots(inputs: &ControlInputs<'_>, side: i8) -> Option<i64> {
     if !inputs.contract.capabilities.post_only
         || inputs.request_headroom == 0
         || inputs.admitted(CommandOperation::Post) == Some(0)
@@ -1084,11 +1080,7 @@ pub(crate) fn post_side_max_lots(
     } else {
         inputs.ask_lots
     }?;
-    Some(
-        capacity
-            .min(model.support.maximum_order_lots)
-            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms),
-    )
+    Some(capacity.min(inputs.contract.limits.max_quantity / inputs.lot_atoms))
 }
 
 /// The terms of a Post at one price at this cut, pure in the inputs:
@@ -1097,13 +1089,12 @@ pub(crate) fn post_side_max_lots(
 /// the covered book, with displayed depth there, and the minimum within the
 /// largest). None without a Post on the side. The one test of every Post
 /// generator (`visit_post_rows`, `post_generated`).
-pub(crate) fn post_price_terms(
+fn post_price_terms(
     inputs: &ControlInputs<'_>,
-    model: &Model,
     side: i8,
     price: i64,
 ) -> Result<Option<(i64, i64, bool)>> {
-    let Some(max_lots) = post_side_max_lots(inputs, model, side) else {
+    let Some(max_lots) = post_side_max_lots(inputs, side) else {
         return Ok(None);
     };
     let price_atoms = price
@@ -1163,7 +1154,6 @@ fn price_order(
 /// an admissible quantity without evaluating or visiting its price rows.
 fn visit_post_rows(
     inputs: &ControlInputs<'_>,
-    model: &Model,
     side: i8,
     nearest_first: bool,
     retain_partial: bool,
@@ -1177,7 +1167,7 @@ fn visit_post_rows(
         uncovered: 0,
         budget_ended: false,
     };
-    let Some(max_lots) = post_side_max_lots(inputs, model, side) else {
+    let Some(max_lots) = post_side_max_lots(inputs, side) else {
         return Ok(result);
     };
     let passive = passive_price_ticks(inputs, side);
@@ -1224,7 +1214,7 @@ fn visit_post_rows(
             break;
         }
         remaining -= 1;
-        let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)?
+        let Some((minimum, max_lots, generated)) = post_price_terms(inputs, side, price)?
         else {
             break;
         };
@@ -1277,10 +1267,10 @@ pub(crate) fn post_generated(
     price: i64,
     lots: i64,
 ) -> Result<bool> {
-    let Some((minimum, max_lots, generated)) = post_price_terms(inputs, model, side, price)? else {
+    let Some((minimum, max_lots, generated)) = post_price_terms(inputs, side, price)? else {
         return Ok(false);
     };
-    if !generated || lots < minimum || lots > max_lots {
+    if !generated || lots < minimum || lots > max_lots.min(model.support.maximum_order_lots) {
         return Ok(false);
     }
     let atoms = lots
@@ -1306,10 +1296,10 @@ pub(crate) fn quote_surface_size(inputs: &ControlInputs<'_>, model: &Model) -> (
     [1i8, -1i8]
         .into_iter()
         .map(|side| {
-            let Some(max_lots) = post_side_max_lots(inputs, model, side) else {
+            let Some(max_lots) = post_side_max_lots(inputs, side) else {
                 return (0.0, 0.0);
             };
-            let max_lots = max_lots.max(0);
+            let max_lots = max_lots.min(model.support.maximum_order_lots).max(0);
             let passive = passive_price_ticks(inputs, side);
             let prices = covered_price_ticks(inputs, side, &passive).map_or(0, |covered| {
                 covered
@@ -1351,14 +1341,13 @@ fn visit_posts(
         }
         complete[index] = visit_post_rows(
             inputs,
-            model,
             side,
             false,
             false,
             None,
             work,
             &mut |row, work| {
-                for lots in row.minimum..=row.max_lots {
+                for lots in row.minimum..=row.max_lots.min(model.support.maximum_order_lots) {
                     row.visit_lots(inputs, lots, work, &mut visit)?;
                 }
                 Ok(true)
@@ -1424,6 +1413,7 @@ pub(crate) fn reference_review(
     model: &Model,
     continuation: &LocalContinuation,
     review_end_ns: u64,
+    public_kernel: &mut Option<kernel::PublicConditionKernel>,
     work: &mut dyn SolverWork,
 ) -> Result<kernel::InventoryReview> {
     let horizon_seconds = review_end_ns
@@ -1459,7 +1449,9 @@ pub(crate) fn reference_review(
         price_response_version_sha256: Some(price_response_version_sha256),
         representative_potential_ticks: Some(representative_potential_ticks),
     };
-    kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_end_ns, work)
+    kernel::InventoryReview::live(
+        &probe, continuation.operating_end_ns, review_end_ns, Some(public_kernel), work,
+    )
 }
 
 /// The reference quotes of `candidates` from `lots` of inventory (#407 K5):
@@ -1473,6 +1465,7 @@ pub(crate) fn reference_quotes(
     review: &mut kernel::InventoryReview,
     lots: i64,
     candidates: &[&Candidate],
+    cache: &mut kernel::ReferenceCycleCache,
     work: &mut dyn SolverWork,
 ) -> Result<Vec<super::inventory::ReferenceQuote>> {
     reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
@@ -1520,6 +1513,7 @@ pub(crate) fn reference_quotes(
             ahead,
             lots,
             &fee,
+            cache,
             work,
         ) {
             Ok(cycle) => quotes.push(super::inventory::ReferenceQuote {
@@ -1528,7 +1522,7 @@ pub(crate) fn reference_quotes(
                 price_ticks,
                 lots: quote_lots,
                 advantage: 0.0,
-                cycle: Some(std::sync::Arc::new(cycle)),
+                cycle: Some(cycle),
             }),
             Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
             Err(reason) => {
@@ -2131,8 +2125,6 @@ struct Fold {
     /// Σ_k m_k |X(n + 1 + s k) − X(n + s k)| by (node, left limit) and pair
     /// offset (NaN: not folded yet).
     steps: std::cell::RefCell<MixMap<(usize, bool), Vec<f64>>>,
-    /// Σ_k m_k margin(|q + s k| + j) by effective price index, then j.
-    capital: std::cell::RefCell<MixMap<usize, Vec<f64>>>,
 }
 
 #[cfg(test)]
@@ -2168,7 +2160,6 @@ impl Fold {
             rows: Default::default(),
             errors: Default::default(),
             steps: Default::default(),
-            capital: Default::default(),
         })
     }
 
@@ -2421,6 +2412,9 @@ struct LiveScan<'a> {
     /// with the others' displayed lots of each one's level at the cut (None
     /// where neither the book nor its track covers it).
     beliefs: Vec<(super::execution::QueueBelief, Option<i64>)>,
+    /// Complete, exact-context accepted-entry bridge laws, materialized only
+    /// for candidate rows that consume them during this cut.
+    entry_beliefs: std::cell::RefCell<MixMap<kernel::EntryPosition, (std::rc::Rc<super::execution::QueueBelief>, i64)>>,
     /// The exact queue law of an order at a time after the cut, by (queue,
     /// side, seconds, under the base law: `queue_under`).
     queues: std::cell::RefCell<MixMap<(QueueRef, i8, u64, bool), std::rc::Rc<kernel::QueueLaw>>>,
@@ -2437,22 +2431,26 @@ struct LiveScan<'a> {
     fill_residual: &'a super::model::FillPriceResidualLaw,
     /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
     reference_ticks: f64,
-    /// Point margin money by max(price, Mark tick) − Mark tick, then gross
-    /// lots: every price at or below the Mark tick margins at the Mark.
-    capital: std::cell::RefCell<Vec<Vec<i128>>>,
-    mark_tick: i64,
     /// The first inventory of the value window: values by inventory are
     /// indexed from it.
     value_base: i64,
     stopped_segments: Vec<Option<(usize, f64)>>,
     /// The opposite side alone, reused across every candidate that shares it.
-    alone: std::cell::RefCell<MixMap<(usize, u32, bool, i64), [f64; 2]>>,
+    alone: std::cell::RefCell<MixMap<(usize, u32, bool, i64), AloneValue>>,
+    branch_certificate: std::cell::Cell<bool>,
     /// The largest statistical part of the command-law errors any read of
     /// this decision met (`fill::conditional_share_parts`, the resolution
     /// of the answer laws' evidence): the prediction error of the
     /// identified model, not in ε. A winner chosen beside a positive one
     /// has no proven ranking (R3 §11).
     statistical: std::cell::Cell<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct AloneValue {
+    value: f64,
+    error: f64,
+    certified: bool,
 }
 
 const SERVICE_TAIL_BLOCK: usize = 32;
@@ -2498,13 +2496,22 @@ impl LiveScan<'_> {
             ));
         }
         let (belief, level) = match order.queue {
-            QueueRef::Back(lots) => (super::execution::QueueBelief::point(lots), lots),
+            QueueRef::Back(lots) => (std::rc::Rc::new(super::execution::QueueBelief::point(lots)), lots),
             QueueRef::Entry(entry) => {
-                return Err(Unvalued::model(self.review.entry_support_reason(
-                    entry,
-                    order.side,
-                    order.price,
-                )));
+                let mut beliefs = self.entry_beliefs.borrow_mut();
+                if let Some((belief, level)) = beliefs.get(&entry) {
+                    (std::rc::Rc::clone(belief), *level)
+                } else if let Some((belief, level)) = self.review.entry_queue_belief(entry) {
+                    let belief = std::rc::Rc::new(belief);
+                    beliefs.insert(entry, (std::rc::Rc::clone(&belief), level));
+                    (belief, level)
+                } else {
+                    return Err(Unvalued::model(self.review.entry_support_reason(
+                        entry,
+                        order.side,
+                        order.price,
+                    )));
+                }
             }
             QueueRef::Held(index) => {
                 let (belief, level) = self
@@ -2513,7 +2520,7 @@ impl LiveScan<'_> {
                     .ok_or("queue belief outside the scan")
                     .numerical()?;
                 (
-                    belief.clone(),
+                    std::rc::Rc::new(belief.clone()),
                     level
                         .ok_or("Unknown: the level of a resting order is not covered")
                         .coverage()?,
@@ -3252,6 +3259,7 @@ impl LiveScan<'_> {
         valued.upper.clear();
         valued.reads.clear();
         valued.spread.clear();
+        valued.certified = true;
         if needs_keep_cells {
             ensure_value_capacity(&mut valued.values, count, work)?;
             ensure_value_capacity(&mut valued.upper, count, work)?;
@@ -3276,6 +3284,7 @@ impl LiveScan<'_> {
             gain.error.fill(0.0);
             gain.spread.resize(count, 0.0);
             gain.spread.fill(0.0);
+            gain.certified = true;
         } else {
             valued.gain = None;
         }
@@ -3325,7 +3334,9 @@ impl LiveScan<'_> {
             post_errors,
         } = &mut *scratch;
         let (mut alone, mut alone_reads) = ([0.0_f64; 3], [0.0_f64; 3]);
+        let (mut reads_certified, mut gain_certified) = (true, true);
         for (index, row) in self.rows.iter().enumerate() {
+            self.branch_certificate.set(true);
             let target = self.side_states(&action.target, index)?;
             let other = self.side_states(&action.other, index)?;
             let states = [(target, other)];
@@ -3366,7 +3377,7 @@ impl LiveScan<'_> {
                     Some((generation, in_row)) => {
                         let key = (index, generation.slot, in_row, inventory);
                         let cached = self.alone.borrow().get(&key).copied();
-                        let [value, error] = if let Some(cached) = cached {
+                        let branch = if let Some(cached) = cached {
                             cached
                         } else {
                             let order = Self::present(&generation, generation.lots, in_row);
@@ -3381,14 +3392,21 @@ impl LiveScan<'_> {
                                     "a single order's branch has a two-sided range",
                                 ));
                             }
-                            reserve_solver_items::<((usize, u32, bool, i64), [f64; 2])>(work, 1)
+                            let branch = AloneValue {
+                                value: value[0],
+                                error: read[0],
+                                certified: self.branch_certificate.get(),
+                            };
+                            reserve_solver_items::<((usize, u32, bool, i64), AloneValue)>(work, 1)
                                 .spent()?;
-                            let result = [value[0], read[0]];
-                            self.alone.borrow_mut().insert(key, result);
-                            result
+                            self.alone.borrow_mut().insert(key, branch);
+                            branch
                         };
-                        alone_reads[j] = error;
-                        value
+                        alone_reads[j] = branch.error;
+                        self.branch_certificate.set(
+                            self.branch_certificate.get() && branch.certified,
+                        );
+                        branch.value
                     }
                     None => {
                         alone_reads[j] = 0.0;
@@ -3474,6 +3492,13 @@ impl LiveScan<'_> {
                     }
                 }
             }
+            let row_certified = self.branch_certificate.get();
+            if recording_keep {
+                rows[index].certified = row_certified;
+            } else if needs_keep_cells {
+                reads_certified &= row_certified && rows[index].certified;
+            }
+            gain_certified &= row_certified;
             if single_post {
                 let other = fixed_other_state.expect("single Post has a fixed other state");
                 // The rejected Post leaves no target: its branch holds no
@@ -3660,6 +3685,10 @@ impl LiveScan<'_> {
                     }
                 }
             }
+        }
+        valued.certified = reads_certified;
+        if let Some(gain) = &mut valued.gain {
+            gain.certified = gain_certified;
         }
         if single_post {
             let acceptance = [1.0 - self.rejection_ends[1], 1.0 - self.rejection_ends[0]];
@@ -3868,14 +3897,16 @@ struct KeepRow {
     sides: [f64; 2],
     range: [f64; 2],
     error: f64,
-}
-
-fn sum_roundoff(left: f64, right: f64) -> f64 {
-    (f64::EPSILON * (left.abs() + right.abs())).next_up()
+    certified: bool,
 }
 
 fn multiplication_roundoff(rounded: f64) -> f64 {
     (f64::EPSILON * rounded.abs() + f64::from_bits(1)).next_up()
+}
+
+
+fn sum_roundoff(left: f64, right: f64) -> f64 {
+    (f64::EPSILON * (left.abs() + right.abs())).next_up()
 }
 
 /// Center each side before combining them, including when Keep valued the opposite side first.
@@ -4256,6 +4287,8 @@ struct Valued {
     /// command branch values (`value_action`).
     reads: Vec<f64>,
     spread: Vec<f64>,
+    /// Every inventory error contributing to this valuation has a strict bound.
+    certified: bool,
     /// For an embedded action (`ScanAction::embedded`): its difference from
     /// the plan without the target under one joint law.
     gain: Option<Gain>,
@@ -4273,6 +4306,8 @@ struct Gain {
     high: Vec<f64>,
     error: Vec<f64>,
     spread: Vec<f64>,
+    /// Every inventory error contributing to this increment has a strict bound.
+    certified: bool,
 }
 
 /// The vertices of the transportation polytope of the 3 × 3 couplings of
@@ -4711,6 +4746,7 @@ struct RowSummary {
     interval: [f64; 2],
     accepted_radius: f64,
     best_single: Option<(f64, i64)>,
+    certified: bool,
 }
 
 /// The envelope of fill moments valued at each end of the outcome support.
@@ -4875,6 +4911,11 @@ impl SurfaceReview {
 
 #[derive(Debug, Default)]
 pub(crate) struct SurfaceHistory {
+    /// Persistent public condition basis shared by successive cuts. The
+    /// cache is keyed by the actual Hawkes/response dependencies, so a
+    /// structural change rebuilds it while unchanged cuts reuse all first-
+    /// arrival integrals and conditional response rows.
+    condition: Option<kernel::PublicConditionKernel>,
     coordinates: Option<SurfaceCoordinates>,
     review: Option<SurfaceReview>,
     continuation: std::sync::Weak<kernel::QueueContinuationLaw>,
@@ -5083,6 +5124,19 @@ impl Search<'_, '_> {
                 let valued = &self.valued;
                 let read = self.scan.side_discretization(&action.target)?[0]
                     .max(self.scan.side_discretization(&action.other)?[0]);
+                let values_certified = valued.iter().all(|value| {
+                    let advantage_certified = if follower.is_none() {
+                        value.gain.as_ref().map_or(value.certified, |gain| gain.certified)
+                    } else {
+                        value.certified
+                    };
+                    let increment_certified = value
+                        .gain
+                        .as_ref()
+                        .map_or(advantage_certified, |gain| gain.certified);
+                    advantage_certified && increment_certified
+                });
+                self.all_values_certified &= values_certified;
                 let compare = |corner: usize,
                                valued: &Valued,
                                offset: usize|
@@ -5134,6 +5188,7 @@ impl Search<'_, '_> {
                 let mut peak = f64::NEG_INFINITY;
                 let mut interval = [f64::INFINITY, f64::NEG_INFINITY];
                 let mut best_single = None;
+                let mut row_certified = values_certified;
                 let accepted_radius = valued
                     .iter()
                     .map(|value| value.accepted_radius)
@@ -5150,7 +5205,9 @@ impl Search<'_, '_> {
                 let lowest = *action.lots.start();
                 for offset in 0..count {
                     let quantity = lowest + offset as i64;
-                    let certified = self.inventory_reads_certified(&action, quantity);
+                    let inventory_certified = self.inventory_reads_certified(&action, quantity);
+                    row_certified &= inventory_certified;
+                    let certified = values_certified && inventory_certified;
                     self.all_values_certified &= certified;
                     let (mut least, mut high, mut increment) =
                         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
@@ -5182,25 +5239,32 @@ impl Search<'_, '_> {
                         .checked_add(1)
                         .ok_or("live candidate ordinal overflow")?;
                     Self::record_upper_bound(&mut self.upper_bounds, order, (high + budget).next_up());
-                    if follower.is_none()
+                    let eligible_single = follower.is_none()
                         && matches!(command, RowCommand::Post { .. })
                         && single_post_legal.is_some_and(|legal| legal(quantity))
-                        && best_single.is_none_or(|(best, _)| least > best)
-                    {
+                        && best_single.is_none_or(|(best, _)| least > best);
+                    let can_win = certified
+                        && exceeds_error(least, budget)
+                        && exceeds_error(increment, increment_budget);
+                    let improves_winner = can_win
+                        && self.winner.as_ref().is_none_or(|winner| least > winner.advantage);
+                    let validation = if eligible_single || improves_winner {
+                        if work.charge(1).is_err() {
+                            self.open = false;
+                            self.coverage.budget_ended = true;
+                            interval = [f64::NEG_INFINITY, f64::INFINITY];
+                            break;
+                        }
+                        validate_candidate(command, quantity)?
+                    } else {
+                        None
+                    };
+                    if eligible_single && validation.as_ref().is_some_and(|result| matches!(result, Ok(_))) {
                         best_single = Some((least, quantity));
                     }
-                    if certified
-                        && exceeds_error(least, budget)
-                        && exceeds_error(increment, increment_budget)
-                    {
-                        if self
-                            .winner
-                            .as_ref()
-                            .is_none_or(|winner| least > winner.advantage)
-                        {
-                            if let Some(validation) =
-                                validate_candidate(command, quantity)?
-                            {
+                    if can_win {
+                        if improves_winner {
+                            if let Some(validation) = validation {
                                 match validation {
                                     Ok((candidate, desired)) => {
                                         let forecast = match self.scan.fill_forecast_inventories(
@@ -5287,6 +5351,7 @@ impl Search<'_, '_> {
                     interval,
                     accepted_radius,
                     best_single,
+                    certified: row_certified,
                 }));
             }
             Err(Unvalued { cause, reason }) => {
@@ -5394,20 +5459,15 @@ fn exceeds_error(advantage: f64, error: f64) -> bool {
 /// Whether the published values reach every read of V a live decision at
 /// `remaining` seconds left can make: its review, `review_seconds` (this
 /// decision's own, ending by the publication's review end),
-/// then the queue law's reads after it (`QueueServiceLaw::after_review_seconds`).
 /// The publication covers them through its validity
 /// (`InventoryPolicy::finite_horizon_values`); past it, at the end of that
 /// validity, the decision is Unknown before any candidate is generated.
 fn published_values_reach(
     values: &super::inventory::InventoryValues,
-    queue_law: Option<&kernel::QueueServiceLaw>,
     remaining: f64,
     review_seconds: f64,
 ) -> Result<()> {
-    let after = queue_law
-        .and_then(kernel::QueueServiceLaw::after_review_seconds)
-        .unwrap_or(0.0);
-    let low = (remaining - review_seconds - after).max(0.0);
+    let low = (remaining - review_seconds).max(0.0);
     if !values.covers_times(low, remaining) {
         return Err(format!(
             "Unknown: the published values reach [{:.3}, …] s left, the live reads need [{low:.3}, {remaining:.3}]: the publication's validity is ending",
@@ -5508,7 +5568,7 @@ fn score_live_candidates(
         .checked_sub(inputs.now_ns)
         .ok_or("live decision follows the operating end")?;
     let remaining = remaining_ns as f64 / 1e9;
-    published_values_reach(values, queue_law, remaining, horizon)?;
+    published_values_reach(values, remaining, horizon)?;
     let representative_potential_ticks = queue_law
         .filter(|law| {
             law.market_parameters_sha256 == model.market.parameters_sha256
@@ -5532,8 +5592,13 @@ fn score_live_candidates(
         representative_potential_ticks,
     };
     // The public first-arrival law of this cut, shared by every action.
-    let mut review =
-        kernel::InventoryReview::new(&probe, continuation.operating_end_ns, review_ns, work)?;
+    let mut review = {
+        let mut held = history.and_then(|slot| slot.try_lock().ok());
+        kernel::InventoryReview::live(
+            &probe, continuation.operating_end_ns, review_ns,
+            held.as_mut().map(|history| &mut history.condition), work,
+        )?
+    };
     // The review is cut at the first calendar boundary inside it (final
     // design §10): the operating end, and the opening of a Funding
     // settlement window still ahead. The kernel's truncated branch holds
@@ -5822,8 +5887,7 @@ fn score_live_candidates(
         .saturating_sub(reach)
         .max(*lattice.start())
         ..=inventories.end().saturating_add(reach).min(*lattice.end());
-    let after_review = published.fill_seconds.max(law.in_flight_seconds);
-    let earliest = (remaining - longest - after_review).max(0.0);
+    let earliest = (remaining - longest - law.in_flight_seconds).max(0.0);
     let strip = values.point_strip(window.clone(), earliest, remaining, work)?;
     work.charge(rows.len())?;
     reserve_solver_items::<Option<(usize, f64)>>(work, rows.len())?;
@@ -5880,17 +5944,17 @@ fn score_live_candidates(
         expected_seconds,
         removal: model.execution.queue_removal.as_ref(),
         beliefs,
+        entry_beliefs: Default::default(),
         fill_residual: &model.execution.fill_price_residual,
         queues: Default::default(),
         tails: Default::default(),
         service_tails: Default::default(),
         stopped_prefixes: Default::default(),
         reference_ticks: review.point_reference_ticks()?,
-        capital: Default::default(),
-        mark_tick: inputs.touch.margin_mark_atoms.div_euclid(inputs.tick_atoms),
         value_base: *window.start(),
         stopped_segments,
         alone: Default::default(),
+        branch_certificate: std::cell::Cell::new(true),
         statistical: Default::default(),
     };
     let entry_queue =
@@ -6440,8 +6504,7 @@ fn score_live_candidates(
     let mut single_post_change = None;
     let mut unchanged_review = false;
     if let Some(h) = held_history.as_mut() {
-        if scan.values.certified() {
-            let order_depths = resting
+        let order_depths = resting
                 .iter()
                 .map(|o| others_depth_lots(inputs, o.side, o.price_ticks))
                 .chain(inputs.pending.iter().filter_map(|command| {
@@ -6525,7 +6588,6 @@ fn score_live_candidates(
                 h.continuation = continuation;
                 h.inventory_values = inventory_values;
             }
-        }
         previous = std::mem::take(&mut h.rows);
         if !unchanged_review && single_post_change.is_none() {
             previous.clear();
@@ -6535,6 +6597,11 @@ fn score_live_candidates(
         .as_mut()
         .map_or_else(MixMap::default, |history| std::mem::take(&mut history.spare_rows));
     next_rows.clear();
+    if unchanged_review {
+        // Keep certificates a budget-limited scan never reaches. The probe
+        // still checks the current quantity domain and transports quota costs.
+        std::mem::swap(&mut previous, &mut next_rows);
+    }
     let cache_rows = held_history.is_some();
     let next_rows = std::cell::RefCell::new(next_rows);
     let leading = std::cell::Cell::new([[None::<(f64, i64)>; 2]; 3]);
@@ -6557,6 +6624,14 @@ fn score_live_candidates(
     let post_cost = quota_range(&post_quota);
     let pair_cost = quota_range(&pair_quota);
     let amend_cost = quota_range(&amend_quota);
+    const MAX_CACHED_ROWS: usize = (256 * 1024)
+        / (2 * std::mem::size_of::<(SurfaceBranch, RowCertificate)>());
+    let remember = |key, certificate| {
+        let mut rows = next_rows.borrow_mut();
+        if rows.len() < MAX_CACHED_ROWS || rows.contains_key(&key) {
+            rows.insert(key, certificate);
+        }
+    };
     let value_branch = std::cell::RefCell::new(|search: &mut Search<'_, '_>,
                         action: ScanAction,
                         command,
@@ -6589,7 +6664,12 @@ fn score_live_candidates(
         } else {
             usize::from(key.amend.is_some())
         };
-        if let Some((old, costs)) = previous.get(&key).filter(|c| c.domain == domain).zip(costs) {
+        let old = if unchanged_review {
+            next_rows.borrow().get(&key).copied()
+        } else {
+            previous.get(&key).copied()
+        };
+        if let Some((old, costs)) = old.filter(|c| c.domain == domain).zip(costs) {
             let (drift, radius) = if unchanged_review {
                 (0.0, old.accepted_radius)
             } else if follower.is_none() && key.amend.is_none() {
@@ -6640,14 +6720,14 @@ fn score_live_candidates(
                     }
                 }
                 pruned_upper.set(pruned_upper.get().max(upper));
-                if cache_rows {
-                    next_rows.borrow_mut().insert(
+                if cache_rows && !unchanged_review {
+                    remember(
                         key,
                         RowCertificate {
                             interval: [transport(0, drift), upper],
                             quota: costs,
                             accepted_radius: radius,
-                            ..*old
+                            ..old
                         },
                     );
                 }
@@ -6677,9 +6757,9 @@ fn score_live_candidates(
             leaders[kind][i] = Some((best, price));
             leading.set(leaders);
         }
-        if scan.values.certified() {
+        if result.certified {
             if cache_rows && let Some(quota) = costs.filter(|_| result.interval[1].is_finite()) {
-                next_rows.borrow_mut().insert(
+                remember(
                     key,
                     RowCertificate {
                         domain,
@@ -6711,7 +6791,6 @@ fn score_live_candidates(
         let preferred_price = preferred[if follower.is_some() { 2 } else { 0 }][post];
         let visited = visit_post_rows(
             inputs,
-            model,
             side,
             true,
             true,
@@ -6730,11 +6809,10 @@ fn score_live_candidates(
                             search.coverage.prices_support_capped.saturating_add(1);
                     }
                     if maximum < row.minimum {
-                        search.coverage.prices_without_quantity =
-                            search.coverage.prices_without_quantity.saturating_add(1);
-                        search.coverage.posts[post].no_legal_quantity = search.coverage.posts[post]
-                            .no_legal_quantity
-                            .saturating_add(1);
+                        search.coverage.prices_uncovered =
+                            search.coverage.prices_uncovered.saturating_add(1);
+                        search.coverage.posts[post].uncovered =
+                            search.coverage.posts[post].uncovered.saturating_add(1);
                         return Ok(true);
                     }
                 } else if maximum < row.minimum {
@@ -7455,7 +7533,6 @@ fn score_live_candidates(
 #[cfg(test)]
 mod tests {
     use super::super::fill::conditional_share_parts;
-    use super::super::quota::QuotaTable;
     use super::{
         Baseline, Cause, Caused, Fold, JointTable, Marginals, QuantityRows, RemainderLot, Shifted, StatusFacts,
         action_error, allocate_acceptance, centered_branch, couplings, exceeds_error, live_status, reach_ends,
@@ -7592,77 +7669,6 @@ mod tests {
         assert_eq!(conditional_share_parts(0.01, 0.0, 0.02), [0.0, 1.0]);
         assert_eq!(conditional_share_parts(0.8, f64::NAN, 0.0), [1.0, 0.0]);
         assert_eq!(conditional_share_parts(0.8, 0.0, f64::NAN), [0.0, 1.0]);
-    }
-
-    /// The quota table against the closed form of its equation for one
-    /// remaining request and two advantages A₁ < A₂ (shares s₁, s₂):
-    /// W′ = λ [s₁ (A₁ − W)⁺ + s₂ (A₂ − W)⁺], W(0) = 0, which is
-    /// M (1 − e^{−λ(s₁+s₂)τ}) with M = (s₁A₁ + s₂A₂)/(s₁ + s₂) until W
-    /// reaches A₁ at τ₁ and A₂ − (A₂ − A₁) e^{−λ s₂ (τ − τ₁)} after it. The
-    /// cost of that request, W(1, τ), encloses it on both branches, with
-    /// the atoms given in either order.
-    #[test]
-    fn the_quota_table_follows_its_equation() {
-        let (lambda, a, s) = (0.8_f64, [1.0e-4_f64, 3.0e-4], [0.6_f64, 0.3]);
-        let mass = s[0] + s[1];
-        let mean = (s[0] * a[0] + s[1] * a[1]) / mass;
-        let crossing = -(1.0 - a[0] / mean).ln() / (lambda * mass);
-        let exact = |tau: f64| {
-            if tau <= crossing {
-                mean * (1.0 - (-lambda * mass * tau).exp())
-            } else {
-                a[1] - (a[1] - a[0]) * (-lambda * s[1] * (tau - crossing)).exp()
-            }
-        };
-        let mut work = usize::MAX;
-        for tau in [0.5 * crossing, crossing, 3.0 * crossing, 12.0] {
-            for atoms in [
-                vec![(s[0], a[0]), (s[1], a[1])],
-                vec![(s[1], a[1]), (s[0], a[0])],
-            ] {
-                let table = QuotaTable::solve(&(lambda, atoms), 1, tau, &mut work).unwrap();
-                let [lower, upper] = table.cost(1, 1, &mut work).unwrap();
-                let slack = 1e-7 * a[1];
-                assert!(
-                    lower - slack <= exact(tau) && exact(tau) <= upper + slack,
-                    "{tau}: {lower} {} {upper}",
-                    exact(tau)
-                );
-                assert!(upper - lower <= 1e-4 * a[1]);
-            }
-        }
-    }
-
-    #[test]
-    fn small_quota_tails_enclose_the_positive_marginal() {
-        // With identical unit rewards, the j-th request is used exactly
-        // when at least j opportunities arrive. Sum those Poisson tails.
-        let mut work = usize::MAX;
-        let table = QuotaTable::solve(&(1.0, vec![(1.0, 1.0)]), 100, 1.0, &mut work).unwrap();
-        let tail = |j| {
-            let mut mass = (-1.0_f64).exp();
-            let mut total = 0.0;
-            for i in 1..=100 {
-                mass /= i as f64;
-                if i >= j {
-                    total += mass;
-                }
-            }
-            total
-        };
-        for (n, k) in [(20, 1), (21, 2), (60, 1), (100, 2)] {
-            let exact: f64 = (n - k + 1..=n).map(tail).sum();
-            let [lo, hi] = table.cost(n, k, &mut work).unwrap();
-            assert!(0.0 < exact && lo <= exact && exact <= hi && hi <= f64::EPSILON);
-        }
-        // Both the mean and the final monetary bound can underflow in
-        // binary64 even though the exact marginal is strictly positive.
-        let tiny = f64::from_bits(1);
-        let law = (tiny, vec![(1.0, tiny)]);
-        let table = QuotaTable::solve(&law, 2, 0.5, &mut work).unwrap();
-        assert_eq!(table.cost(2, 1, &mut work).unwrap(), [0.0, tiny]);
-        let reset = QuotaTable::solve(&law, 2, 0.0, &mut work).unwrap();
-        assert_eq!(reset.cost(2, 1, &mut work).unwrap(), [0.0, 0.0]);
     }
 
     /// A failure keeps the cause stated where it arose (R3 §11): a charge

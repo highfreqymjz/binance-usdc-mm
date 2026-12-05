@@ -52,6 +52,7 @@
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::{CycleAllocation, CycleTruncation, ReferenceCycle};
+use super::reward::OperatingConstraints;
 use crate::Result;
 
 /// One state of the published policy as the calendar reads it.
@@ -718,6 +719,16 @@ struct Mixed {
     flight_fills: Vec<f64>,
 }
 
+impl CalendarInputs<'_> {
+    fn cycle_reward(&self, profit: f64, requests: f64, capital_seconds: f64) -> Result<f64> {
+        OperatingConstraints::score_cash_and_resources(
+            profit,
+            [requests, capital_seconds],
+            [self.request_weight, self.capital_weight],
+        )
+    }
+}
+
 impl<'a> CycleAt<'a> {
     fn of(
         inputs: &CalendarInputs<'_>, cycle: &'a ReferenceCycle, allocation: &CycleAllocation, at: usize,
@@ -731,7 +742,7 @@ impl<'a> CycleAt<'a> {
         let targets: Vec<Option<usize>> = (0..width).map(|k| index_of(inputs.lots[at] + side * k as i64)).collect();
         let mut rewards = Vec::with_capacity(cycle.rows.len());
         for row in &cycle.rows {
-            let mut reward = row.profit - inputs.request_weight * row.requests - inputs.capital_weight * row.capital_seconds;
+            let mut reward = inputs.cycle_reward(row.profit, row.requests, row.capital_seconds)?;
             for k in 0..width {
                 if row.holding[k] != 0.0 || row.ended[k] != 0.0 {
                     let to = targets[k].ok_or("Unknown: a cycle's fills leave the calendar lattice")?;
@@ -741,7 +752,7 @@ impl<'a> CycleAt<'a> {
             rewards.push(reward);
         }
         let published = cycle.law(allocation)?;
-        let mut reward = published.profit - inputs.request_weight * published.requests - inputs.capital_weight * published.capital_seconds
+        let mut reward = inputs.cycle_reward(published.profit, published.requests, published.capital_seconds)?
             + inputs.holding[at] * published.rejected_seconds;
         for k in 0..width {
             if published.holding[k] != 0.0 {
@@ -972,7 +983,9 @@ fn evaluate_cycle(
             declines[k] -= inputs.gain[at] - own.chord;
         }
     }
-    let per_second_own = inputs.holding[at] - inputs.capital_weight * cycle.rejection.margin;
+    let capital_rate = inputs.cycle_reward(0.0, 0.0, cycle.rejection.margin)?;
+    let request_cost = inputs.cycle_reward(0.0, 1.0, 0.0)?;
+    let per_second_own = inputs.holding[at] + capital_rate;
     // The policy's value is its cycle at the allocation it is published at;
     // its advantage over waiting is the infimum over the joint laws of its
     // acceptance and its rows (final design §6/§7), ranked on the chords.
@@ -995,7 +1008,7 @@ fn evaluate_cycle(
             }
             // A rejection: one request and the quote's margin until its
             // receipt, back at the state: the value and the holding cancel.
-            let allocation = cycle.worst(&accepted, (0.0, -inputs.request_weight), -inputs.capital_weight * cycle.rejection.margin, 0.0, work)?;
+            let allocation = cycle.worst(&accepted, (0.0, request_cost), capital_rate, 0.0, work)?;
             let mut masses = vec![0.0; width];
             let mut seconds = vec![0.0; width];
             let mut reward = 0.0;
@@ -1018,7 +1031,7 @@ fn evaluate_cycle(
             }
             masses[0] += allocation.rejected;
             seconds[0] += allocation.rejected_seconds;
-            reward += -inputs.request_weight * allocation.rejected + per_second_own * allocation.rejected_seconds;
+            reward += request_cost * allocation.rejected + per_second_own * allocation.rejected_seconds;
             ranked = Mixed { masses, rejected: allocation.rejected, seconds, reward, flight, flight_fills };
             &ranked
         }
@@ -1145,7 +1158,7 @@ fn evaluate_cycle(
     // inventory and the quote's margin are held s_P longer for an accepted
     // order, E[s_P; accepted] within [s_low, s_high] (against waiting the
     // holding cancels).
-    let held_rate = if waiting { -inputs.capital_weight * cycle.rejection.margin } else { per_second_own };
+    let held_rate = if waiting { capital_rate } else { per_second_own };
     let (held_low, held_high) = if held_rate >= 0.0 { (held_rate * early, held_rate * late) } else { (held_rate * late, held_rate * early) };
     value += 0.5 * (held_low + held_high) + shift_point;
     sources[POST_DELAY] = 0.5 * (held_high - held_low) + (shift_point - shift_low).max(shift_high - shift_point);
@@ -2517,7 +2530,7 @@ fn quote_value(
     let truncation = below.map(|h| &cycle.truncated[h]);
     // Reward to min(σ, time) and the ends inside each node cell.
     if let Some(cut) = truncation {
-        value += cut.profit - inputs.request_weight * cut.requests - inputs.capital_weight * cut.capital_seconds;
+        value += inputs.cycle_reward(cut.profit, cut.requests, cut.capital_seconds)?;
         // An inventory the cycle neither ends at nor passes may lie outside
         // the lattice (an order whose largest fill leaves it): only the
         // successors with mass or holding are read.
@@ -2535,7 +2548,7 @@ fn quote_value(
         }
     } else {
         // Before the first node only the Post has happened.
-        value -= inputs.request_weight;
+        value += inputs.cycle_reward(0.0, 1.0, 0.0)?;
     }
     // E[min(σ, v)] = Σ_k holding_k(v) and the running mass at v, per node
     // (the start: 0 and 1).
@@ -2607,8 +2620,8 @@ fn quote_value(
         value -= weighted_moment;
         add_error((weighted_moment - least).abs().max((largest - weighted_moment).abs()))?;
     }
-    // The published ends' errors, by summation by parts (#407 P0 A,
-    // FINAL_ALGORITHM §3): P(σ ≤ c_h, F = k) is within `ended_error[k]` of
+    // The published ends' errors, by summation by parts (#407 P0 A):
+    // P(σ ≤ c_h, F = k) is within `ended_error[k]` of
     // the published cumulative at each node h, so the value Σ_h ΔP_h x_h
     // moves by the mass misplaced across a node times the range of the
     // read over the two cells it joins; at the last node read the mass
@@ -2643,8 +2656,9 @@ fn quote_value(
     // Still running at `time` (the elapsed time since the Post): closed at
     // the authorization end through the terminal flight, then G.
     if let Some(cut) = truncation {
-        let mut terminal_value = cut.terminal_profit - inputs.request_weight * cut.terminal_requests
-            - inputs.capital_weight * cut.terminal_capital_seconds;
+        let mut terminal_value = inputs.cycle_reward(
+            cut.terminal_profit, cut.terminal_requests, cut.terminal_capital_seconds,
+        )?;
         for k in (0..width).filter(|&k| cut.terminal[k] != 0.0 || cut.terminal_holding[k] != 0.0) {
             let to = target(k)?;
             terminal_value += cut.terminal[k] * inputs.terminal[to] + inputs.holding[to] * cut.terminal_holding[k];
@@ -2772,13 +2786,13 @@ mod tests {
                 probability: 1.0, ended: ended.iter().map(|end| end.0).collect(), ended_seconds: ended.iter().map(|end| end.1).collect(),
                 holding: holding.to_vec(), profit: 0.0, requests: 0.0, capital_seconds: 0.0,
                 flight: FlightSlack::default(), flight_fills: vec![0.0; ended.len()],
-                thinned: FlightSlack::default(), thinned_fills: vec![0.0; ended.len()], unanswered: 0.0,
+                unanswered: 0.0,
             }],
             rejection: RejectionLaw {
                 share: super::super::interval::Interval::point(0.0), clock: Vec::new(), tail: (0.0, 0.0, None),
                 fixed: true, margin: 0.0,
             },
-            window_seconds: 1.0,
+            review_seconds: 1.0,
             post: PostDelay { seconds: (0.0, 0.0), widened: 0.0, last: 0.0, never: 0.0 },
             unanswered: 0.0, cancel_thinning: 0.0, cancel_resolution: 0.0,
             truncated,

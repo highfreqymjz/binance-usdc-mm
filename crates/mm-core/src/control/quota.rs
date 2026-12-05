@@ -56,6 +56,7 @@ impl Trajectory {
         }
         work.charge(operations)?;
         reserve_solver_items::<Interval>(work, cells)?;
+        super::performance::note(super::performance::Operation::QuotaIntegration);
         // The Euler map is monotone and nonexpansive in max norm when hλ≤1.
         // Along the exact solution |W'|≤λ·top and the vector field is
         // 2λ-Lipschitz, so a panel's local defect is at most (hλ)²·top.
@@ -331,120 +332,5 @@ impl QuotaValues {
         let time = Interval::from_integer(i128::from(latest_reset)).div_positive(Interval::point(1000.0))?;
         let total = opportunity.positive_rate.mul(time)?.mul(Interval::point(opportunity.maximum_positive_value))?;
         Ok([0.0, upper.upper.min(total.upper)])
-    }
-}
-
-/// The point quota table is retained for the existing numerical unit tests.
-/// Production reads go through `QuotaValues`, whose bound only needs the
-/// maximum value and the fixed number of commands a window can admit.
-#[cfg(test)]
-pub(crate) struct QuotaTable {
-    top: f64,
-    mean_upper: f64,
-    values: Vec<f64>,
-    error: f64,
-}
-
-#[cfg(test)]
-impl QuotaTable {
-    pub(crate) fn solve(
-        law: &(f64, Vec<(f64, f64)>),
-        most: u64,
-        tau: f64,
-        work: &mut dyn SolverWork,
-    ) -> Result<Self> {
-        let (lambda, advantages) = law;
-        let top = advantages.iter().map(|&(_, advantage)| advantage).fold(0.0, f64::max);
-        if !(lambda.is_finite() && *lambda >= 0.0 && tau.is_finite() && tau >= 0.0 && top.is_finite())
-            || advantages.iter().any(|&(share, advantage)| !(share.is_finite() && share >= 0.0 && advantage.is_finite()))
-        {
-            return Err("Unknown: invalid opportunity law".into());
-        }
-        let mean_upper = if *lambda == 0.0 || tau == 0.0 { 0.0 } else { (*lambda * tau).next_up() };
-        let mut table = Self { top, mean_upper, values: Vec::new(), error: 0.0 };
-        if top <= 0.0 || mean_upper == 0.0 || most == 0 {
-            return Ok(table);
-        }
-        let size = usize::try_from(most.min(10_000)).map_err(|_| "window quota overflow")?;
-        reserve_solver_items::<f64>(work, size.saturating_mul(12))?;
-        let search = usize::BITS as usize;
-        work.charge(size.saturating_mul(4 * search))?;
-        let mut atoms: Vec<[f64; 2]> = advantages.iter().map(|&(share, advantage)| [advantage, share]).collect();
-        atoms.sort_unstable_by(|left, right| left[0].total_cmp(&right[0]));
-        let mut above = vec![[0.0_f64; 2]; atoms.len() + 1];
-        for (index, &[advantage, share]) in atoms.iter().enumerate().rev() {
-            above[index] = [above[index + 1][0] + share, above[index + 1][1] + share * advantage];
-        }
-        let rate = |values: &[f64], out: &mut [f64]| {
-            for index in 0..values.len() {
-                let previous = index.checked_sub(1).map_or(0.0, |at| values[at]);
-                let marginal = values[index] - previous;
-                let [mass, money] = above[atoms.partition_point(|atom| atom[0] <= marginal)];
-                out[index] = lambda * (money - marginal * mass).max(0.0);
-            }
-        };
-        let rk4 = |values: &[f64], h: f64, work: &mut dyn SolverWork| -> Result<Vec<f64>> {
-            work.charge(size.saturating_mul(4 * search))?;
-            let mut k1 = vec![0.0; size];
-            let mut k2 = vec![0.0; size];
-            let mut k3 = vec![0.0; size];
-            let mut k4 = vec![0.0; size];
-            rate(values, &mut k1);
-            let step = |base: &[f64], slope: &[f64], scale: f64| base.iter().zip(slope)
-                .map(|(base, slope)| base + scale * slope).collect::<Vec<_>>();
-            rate(&step(values, &k1, h / 2.0), &mut k2);
-            rate(&step(values, &k2, h / 2.0), &mut k3);
-            rate(&step(values, &k3, h), &mut k4);
-            Ok((0..size).map(|index| values[index] + h / 6.0
-                * (k1[index] + 2.0 * k2[index] + 2.0 * k3[index] + k4[index])).collect())
-        };
-        let tolerance = f64::EPSILON.sqrt() * top;
-        let (mut values, mut elapsed, mut error) = (vec![0.0; size], 0.0, 0.0);
-        let mut step = tau.min(1.0 / lambda);
-        while elapsed < tau {
-            step = step.min(tau - elapsed);
-            let full = rk4(&values, step, work)?;
-            let half = rk4(&rk4(&values, step / 2.0, work)?, step / 2.0, work)?;
-            let gap = full.iter().zip(&half).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-            if gap > tolerance && step > tau * f64::EPSILON {
-                step /= 2.0;
-                continue;
-            }
-            values = half;
-            elapsed += step;
-            error += gap;
-            if gap < tolerance / 32.0 { step *= 2.0; }
-        }
-        table.values = values;
-        table.error = error;
-        Ok(table)
-    }
-
-    pub(crate) fn cost(&self, n: u64, k: u64, work: &mut dyn SolverWork) -> Result<[f64; 2]> {
-        if k == 0 { return Ok([0.0, 0.0]); }
-        if k > n || k > 2 { return Err("a command spends more of a window than it has left".into()); }
-        if self.top <= 0.0 || self.mean_upper == 0.0 { return Ok([0.0, 0.0]); }
-        let mut remaining = n - k + 1;
-        let mut tail = 1.0_f64;
-        while remaining > 0 && tail > f64::EPSILON / 2.0 {
-            let denominator = (remaining as f64).next_down();
-            if denominator <= self.mean_upper {
-                break;
-            }
-            work.charge(1)?;
-            tail = (tail * (self.mean_upper / denominator).next_up()).next_up().min(tail);
-            remaining -= 1;
-        }
-        if tail <= f64::EPSILON / 2.0 {
-            work.charge(1)?;
-            return Ok([0.0, (self.top * ((k as f64 * tail).next_up())).next_up()]);
-        }
-        let at = |count: u64| -> Result<f64> {
-            if count == 0 { return Ok(0.0); }
-            self.values.get(usize::try_from(count - 1).map_err(|_| "window quota overflow")?).copied()
-                .ok_or_else(|| "window quota table does not cover the count".into())
-        };
-        let value = at(n)? - at(n - k)?;
-        Ok([(value - 2.0 * self.error).max(0.0), value + 2.0 * self.error])
     }
 }

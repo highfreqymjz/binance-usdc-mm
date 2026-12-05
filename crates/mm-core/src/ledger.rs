@@ -16,6 +16,11 @@ pub struct Trade {
     /// Managed order identified by the canonical fill evidence.
     #[serde(deserialize_with = "required_option")]
     pub managed_order_id: Option<u64>,
+    /// Local order generation when private fill evidence identifies it.
+    /// The trade identity and booked cash remain authoritative before this
+    /// optional attribution arrives, and a later report can complete it.
+    #[serde(default)]
+    pub managed_order_generation: Option<u64>,
     pub side: i64,
     pub quantity: i64,
     pub price: i64,
@@ -149,6 +154,7 @@ impl TryFrom<LedgerWire> for Ledger {
                 || ![-1, 1].contains(&trade.side)
                 || trade.quantity <= 0
                 || trade.price <= 0
+                || (trade.managed_order_generation.is_some() && trade.managed_order_id.is_none())
                 || (trade.fee.is_none() && trade.fee_residual != 0)
             {
                 return Err("invalid recovered ledger trade identity or amount".into());
@@ -278,6 +284,9 @@ impl Ledger {
         if t.fee.is_none() && t.fee_residual != 0 {
             return Err("fee residual without a fee".into());
         }
+        if t.managed_order_generation.is_some() && t.managed_order_id.is_none() {
+            return Err("trade generation lacks its managed order identity".into());
+        }
         if let Some(old) = self.lookup_trade(t.id)? {
             if old.side != t.side || old.quantity != t.quantity || old.price != t.price {
                 return Err("conflicting trade ID".into());
@@ -294,20 +303,24 @@ impl Ledger {
             if matches!((old.managed_order_id, t.managed_order_id), (Some(a), Some(b)) if a != b) {
                 return Err("conflicting managed trade order".into());
             }
+            if matches!((old.managed_order_generation, t.managed_order_generation), (Some(a), Some(b)) if a != b) {
+                return Err("conflicting managed trade generation".into());
+            }
             if let (Some(a), Some(b)) = (old.fee, t.fee)
                 && (a != b || old.fee_residual != t.fee_residual)
             {
                 return Err("conflicting fee".into());
             }
-            if old.complete() { return Ok(0); }
             let mut merged = old.as_ref().clone();
             merged.maker = old.maker.or(t.maker);
             merged.execution_ms = old.execution_ms.or(t.execution_ms);
             merged.native_trade_id = old.native_trade_id.or(t.native_trade_id);
             merged.managed_order_id = old.managed_order_id.or(t.managed_order_id);
+            merged.managed_order_generation = old.managed_order_generation.or(t.managed_order_generation);
             let changed = merged.maker != old.maker || merged.execution_ms != old.execution_ms
                 || merged.native_trade_id != old.native_trade_id
-                || merged.managed_order_id != old.managed_order_id;
+                || merged.managed_order_id != old.managed_order_id
+                || merged.managed_order_generation != old.managed_order_generation;
             if merged.fee.is_none()
                 && let Some(fee) = t.fee
             {
@@ -331,9 +344,9 @@ impl Ledger {
                 self.fee_residual_total = residual;
                 merged.fee = Some(fee);
                 merged.fee_residual = t.fee_residual;
-                self.store_trade(merged);
+                self.store_existing_trade(merged)?;
             } else if changed {
-                self.store_trade(merged);
+                self.store_existing_trade(merged)?;
             }
             return Ok(0);
         }
@@ -537,6 +550,15 @@ impl Ledger {
         self.trades.insert(trade.id, trade);
     }
 
+    fn store_existing_trade(&mut self, trade: Trade) -> Result<()> {
+        if self.trades.contains_key(&trade.id) {
+            self.store_trade(trade);
+            Ok(())
+        } else {
+            self.archived_trades.replace(&trade.id, &trade)
+        }
+    }
+
     pub(crate) fn prepare_trade_frame(&mut self, incoming: usize) -> Result<()> {
         const HOT_TRADES: usize = 256;
         let moving = self.complete_trades.len().saturating_add(incoming).saturating_sub(HOT_TRADES)
@@ -627,6 +649,7 @@ mod tests {
             id: 17,
             native_trade_id: None,
             managed_order_id: None,
+            managed_order_generation: None,
             side: 1,
             quantity: 2,
             price: 3,

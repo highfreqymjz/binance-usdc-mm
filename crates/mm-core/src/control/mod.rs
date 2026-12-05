@@ -14,6 +14,7 @@ pub mod inventory;
 pub mod kernel;
 pub mod mark_risk;
 pub mod market;
+pub mod performance;
 pub mod model;
 pub mod quota;
 pub mod reward;

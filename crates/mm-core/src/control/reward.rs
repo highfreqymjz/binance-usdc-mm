@@ -287,6 +287,14 @@ impl MakerFee {
     }
 }
 
+/// Execution cash above the marked value of the new inventory.
+pub(super) fn execution_cash(mark_less_execution: Interval, side: i8, fee: Interval) -> Result<Interval> {
+    if !matches!(side, -1 | 1) {
+        return Err("invalid execution side".into());
+    }
+    mark_less_execution.scale(f64::from(side))?.sub(fee)
+}
+
 /// One step's point reward accumulated in the order of its events (design
 /// K4; module documentation). Prices are in ticks of the coordinate the
 /// caller values the step in, positions in signed lots.
@@ -641,11 +649,37 @@ impl OperatingConstraints {
         subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
     ) -> Result<T> {
         self.validate()?;
-        let mut score = subtract_weighted(profit, risk, self.running_risk)?;
-        for (component, &weight) in resources.into_iter().zip(&self.resources) {
+        Self::apply_weights(profit, risk, resources, self.running_risk, &self.resources, subtract_weighted)
+    }
+
+    fn apply_weights<T>(
+        profit: T,
+        risk: T,
+        resources: [T; RESOURCE_COUNT],
+        risk_weight: f64,
+        resource_weights: &[f64],
+        subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
+    ) -> Result<T> {
+        let mut score = subtract_weighted(profit, risk, risk_weight)?;
+        for (component, &weight) in resources.into_iter().zip(resource_weights) {
             score = subtract_weighted(score, component, weight)?;
         }
         Ok(score)
+    }
+
+    /// Reference rows whose holding payoff already includes path risk.
+    pub(super) fn score_cash_and_resources(
+        profit: f64,
+        resources: [f64; RESOURCE_COUNT],
+        weights: [f64; RESOURCE_COUNT],
+    ) -> Result<f64> {
+        if weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
+            return Err("invalid resource weights".into());
+        }
+        let score = Self::apply_weights(profit, 0.0, resources, 0.0, &weights, |total, part, weight| {
+            Ok(total - part * weight)
+        })?;
+        score.is_finite().then_some(score).ok_or("non-finite economic score".into())
     }
 
     pub(super) fn score_point(

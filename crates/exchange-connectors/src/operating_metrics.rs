@@ -251,6 +251,7 @@ struct Totals {
     decisions_unknown: u64,
     decisions_refused: u64,
     decisions_superseded: u64,
+    decisions_without_ingress: u64,
     decisions_blocked: u64,
     decisions_uncovered: u64,
     scan_prices_valued: u64,
@@ -260,6 +261,7 @@ struct Totals {
     omissions: u64,
     sends: u64,
     sends_without_response: u64,
+    certified_sends_without_ingress: u64,
     writes_not_sent: u64,
     economics: Economics,
     /// Time in a backlog (`note_ingress`), its episodes, and the public
@@ -438,6 +440,8 @@ impl Totals {
         put("omissions", i128::from(self.omissions));
         put("sends", i128::from(self.sends));
         put("sends_without_response", i128::from(self.sends_without_response));
+        put("decisions_without_ingress", i128::from(self.decisions_without_ingress));
+        put("certified_sends_without_ingress", i128::from(self.certified_sends_without_ingress));
         put("writes_not_sent", i128::from(self.writes_not_sent));
         let e = &self.economics;
         put("fills", i128::from(e.fills));
@@ -527,15 +531,20 @@ impl Wealth {
 
 /// Process and host resources at one instant (`ResourceSample`) and the CPU
 /// time of the event thread.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Resources {
     sample: Option<ResourceSample>,
     event_thread_cpu_ns: Option<u64>,
+    solver: mm_core::control::performance::SolverCounters,
 }
 use crate::model_lifecycle::resource_pressure::thread_cpu_ns;
 impl Resources {
     fn read(log: &RunLog) -> Self {
-        Self { sample: log.resources(), event_thread_cpu_ns: thread_cpu_ns() }
+        Self {
+            sample: log.resources(),
+            event_thread_cpu_ns: thread_cpu_ns(),
+            solver: mm_core::control::performance::SolverCounters::read(),
+        }
     }
     /// The change since `open`. CPU steal and memory pressure are separate
     /// sources: `host_cpu_steal_ticks` over `host_cpu_total_ticks` is the
@@ -543,6 +552,7 @@ impl Resources {
     /// time tasks stalled on memory. `resource_sources` says which the host
     /// offered (`ResourceSample::*` bits); a source not offered has no field.
     fn change(&self, open: &Self, out: &mut Vec<(&'static str, i128)>) {
+        self.solver.record_delta(open.solver, out);
         if let (Some(now), Some(then)) = (self.event_thread_cpu_ns, open.event_thread_cpu_ns) {
             out.push(("event_thread_cpu_ns", i128::from(now.saturating_sub(then))));
         }
@@ -1302,6 +1312,12 @@ impl OperatingMetrics {
     /// the refill's valuation and what an empty side is attributed to until
     /// the orders, the commands or the gates change.
     pub fn note_decision(&mut self, note: &DecisionNote, latency: &mut Latency) {
+        if note.elapsed_ns > 0 {
+            latency.record(Stage::DecisionCompute, note.elapsed_ns);
+        }
+        if let Some(elapsed_ns) = note.cut_to_proposal_ns {
+            latency.record(Stage::DecisionCutToProposal, elapsed_ns);
+        }
         if note.blocked {
             self.each(|totals| totals.decisions_blocked += 1);
             return;
@@ -1337,8 +1353,13 @@ impl OperatingMetrics {
         }
         self.valued = Some(valued);
         latency.record(Stage::DecisionDueToProposal, note.now_ns.saturating_sub(note.due_ns));
-        latency.record(Stage::DecisionCutToProposal, note.now_ns.saturating_sub(note.cut_ns));
-        latency.record(Stage::DecisionCompute, note.elapsed_ns);
+        if let Some(elapsed_ns) = note.applied_at_ns.zip(note.ingress_receive_ns)
+            .and_then(|(applied, receive)| applied.checked_sub(receive))
+        {
+            latency.record(Stage::IngressToAppliedDecision, elapsed_ns);
+        } else {
+            self.each(|totals| totals.decisions_without_ingress += 1);
+        }
         // The engine applied this record: it binds the orders as they are,
         // so it is the valuation after any order that ended before it.
         for track in &mut self.sides {
@@ -1427,6 +1448,16 @@ impl OperatingMetrics {
             return;
         };
         latency.record(Stage::AttemptToSend, send_ns.saturating_sub(trace.attempt_ns));
+        if let Some(certificate) = intent.and_then(|intent| intent.decision_certificate.as_ref()) {
+            if let Some(elapsed_ns) = send_ns.checked_sub(certificate.checked_ns) {
+                latency.record(Stage::DecisionCutToSend, elapsed_ns);
+            }
+            if let Some(elapsed_ns) = trace.decision_ingress_ns.and_then(|ns| send_ns.checked_sub(ns)) {
+                latency.record(Stage::IngressToSend, elapsed_ns);
+            } else {
+                self.each(|totals| totals.certified_sends_without_ingress += 1);
+            }
+        }
         match trace.response_ns {
             Some(response_ns) => latency.record(Stage::SendToAck, response_ns.saturating_sub(send_ns)),
             None => self.each(|totals| totals.sends_without_response += 1),

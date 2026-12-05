@@ -143,9 +143,10 @@ pub(super) struct PointPrice {
 /// The public first-arrival law for one inventory-only publication cut.
 /// With no own orders, it is independent of inventory and occupied margin.
 pub(crate) struct InventoryReview {
-    rows: Vec<StepRow>,
+    rows: std::sync::Arc<[StepRow]>,
     kernel: InventoryReviewKernel,
     market_parameters_sha256: String,
+    representative_potential_ticks: Option<f64>,
     touch: Touch,
     money_per_lot_tick: f64,
     mark_variation: super::mark_risk::MarkVariation,
@@ -155,7 +156,197 @@ pub(crate) struct InventoryReview {
     queue_law: Option<std::sync::Arc<QueueServiceLaw>>,
     /// Rejection support of a new Post at the frozen execution and market cut.
     post_rejection: Option<super::fill::PostRejectionSupport>,
+    pub(crate) reference_cancel: [Option<ReferenceCancelFlights>; 2],
     entry_cohorts: std::sync::Arc<[super::model::EntryCohort]>,
+}
+
+/// Scored Wait rows from one reference solve. The public rows are immutable;
+/// inventory-specific capital is checked independently for each lookup.
+pub(crate) struct ReferenceWaitRows {
+    rows: std::sync::Arc<[StepRow]>,
+    mark_variation: super::mark_risk::MarkVariation,
+    money_per_lot_tick: u64,
+    constraints: super::reward::OperatingConstraints,
+    first_lots: i64,
+    values: Vec<(u64, (f64, f64))>,
+}
+
+impl ReferenceWaitRows {
+    pub(crate) fn new(
+        review: &InventoryReview,
+        constraints: &super::reward::OperatingConstraints,
+        first_lots: i64,
+        count: usize,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
+        const MAX_BYTES: usize = 128 * 1024;
+        let row_bytes = review.rows.len().saturating_mul(std::mem::size_of::<StepRow>());
+        let value_bytes = count.saturating_mul(std::mem::size_of::<(u64, (f64, f64))>());
+        if row_bytes.saturating_add(value_bytes) > MAX_BYTES {
+            return Ok(None);
+        }
+        constraints.validate()?;
+        if work.reserve_memory(value_bytes).is_err() {
+            return Ok(None);
+        }
+        let mut values = Vec::new();
+        if values.try_reserve_exact(count).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            rows: review.rows.clone(),
+            mark_variation: review.mark_variation,
+            money_per_lot_tick: review.money_per_lot_tick.to_bits(),
+            constraints: constraints.clone(),
+            first_lots,
+            values,
+        }))
+    }
+
+    pub(crate) fn matches(
+        &self,
+        review: &InventoryReview,
+        constraints: &super::reward::OperatingConstraints,
+    ) -> bool {
+        std::sync::Arc::ptr_eq(&self.rows, &review.rows)
+            && self.mark_variation == review.mark_variation
+            && self.money_per_lot_tick == review.money_per_lot_tick.to_bits()
+            && self.constraints.running_risk.to_bits() == constraints.running_risk.to_bits()
+            && self.constraints.resources.iter().map(|weight| weight.to_bits())
+                .eq(constraints.resources.iter().map(|weight| weight.to_bits()))
+    }
+
+    pub(crate) fn get(&self, lots: i64, capital: f64) -> Option<(f64, f64)> {
+        let index = usize::try_from(lots.checked_sub(self.first_lots)?).ok()?;
+        self.values.get(index).filter(|(key, _)| *key == capital.to_bits()).map(|(_, wait)| *wait)
+    }
+
+    pub(crate) fn push(&mut self, capital: f64, wait: (f64, f64)) {
+        self.values.push((capital.to_bits(), wait));
+    }
+}
+
+/// The immutable public condition kernel shared by successive live cuts.
+/// Its key contains every input that changes the Hawkes first-arrival law or
+/// the conditional price response. Reward-only inputs such as Official Mark
+/// variation stay on the review, so a risk refresh can reuse the same event
+/// basis without rebuilding its integrals.
+#[derive(Debug)]
+pub(crate) struct PublicConditionKernel {
+    market_parameters_sha256: String,
+    price_response_version_sha256: Option<String>,
+    touch: Touch,
+    horizon_bits: u64,
+    representative_potential_available: bool,
+    memory_h: Vec<Vec<f64>>,
+    features: Vec<f64>,
+    shifts: ([f64; 2], [f64; 2]),
+    rows: std::sync::Arc<[StepRow]>,
+    kernel: InventoryReviewKernel,
+}
+
+impl PublicConditionKernel {
+    fn from_review(input: &KernelInput<'_>, review: &InventoryReview) -> Self {
+        Self {
+            market_parameters_sha256: input.law.parameters_sha256.clone(),
+            price_response_version_sha256: input.price_response_version_sha256.map(str::to_owned),
+            touch: input.touch.clone(),
+            horizon_bits: input.horizon_seconds.to_bits(),
+            representative_potential_available: input.representative_potential_ticks.is_some(),
+            memory_h: input.memory_h.to_vec(),
+            features: input.features.to_vec(),
+            shifts: PointHazards::shift_law(input.execution).expect("review has point hazards"),
+            rows: review.rows.clone(),
+            kernel: review.kernel.clone(),
+        }
+    }
+
+    fn same_basis(&self, input: &KernelInput<'_>) -> bool {
+        self.market_parameters_sha256 == input.law.parameters_sha256
+            && self.price_response_version_sha256.as_deref() == input.price_response_version_sha256
+            && self.representative_potential_available == input.representative_potential_ticks.is_some()
+            && self.memory_h.len() == input.memory_h.len()
+            && self.memory_h.iter().zip(input.memory_h).all(|(old, new)| old.len() == new.len())
+            && self.features == input.features
+    }
+
+    fn refresh(&mut self, input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<()> {
+        let memory_changed = self.memory_h != input.memory_h;
+        let shifts = PointHazards::shift_law(input.execution)
+            .ok_or("Unknown: no covered touch-shift law for the public condition kernel")?;
+        let shifts_changed = self.shifts != shifts;
+        let touch_changed = self.touch.bid_ticks != input.touch.bid_ticks
+            || self.touch.ask_ticks != input.touch.ask_ticks;
+        let horizon_bits = input.horizon_seconds.to_bits();
+        if !memory_changed
+            && !shifts_changed
+            && !touch_changed
+            && self.touch.next_gap_ticks == input.touch.next_gap_ticks
+            && self.horizon_bits == horizon_bits
+        {
+            return Ok(());
+        }
+
+        let mut kernel = if memory_changed || shifts_changed {
+            self.kernel.with_condition(input, memory_changed, shifts, work)?
+        } else {
+            self.kernel.clone()
+        };
+        if touch_changed && !memory_changed {
+            if let Some(prices) = kernel.point_prices.as_mut() {
+                reserve_solver_items::<PointPrices>(work, 1)?;
+                reserve_solver_items::<f64>(work, prices.carry_by_decay.len())?;
+                std::sync::Arc::make_mut(prices).refresh_reference(&input.touch)?;
+            }
+        }
+        if touch_changed
+            || shifts.1 != self.shifts.1
+            || self.touch.next_gap_ticks != input.touch.next_gap_ticks
+            || self.horizon_bits != horizon_bits
+            || !std::sync::Arc::ptr_eq(&self.kernel.point_cache, &kernel.point_cache)
+        {
+            let unchanged_prefix = !touch_changed
+                && self.touch.next_gap_ticks == input.touch.next_gap_ticks
+                && shifts.1 == self.shifts.1
+                && std::sync::Arc::ptr_eq(&self.kernel.point_cache, &kernel.point_cache);
+            let previous = unchanged_prefix.then_some((
+                f64::from_bits(self.horizon_bits),
+                self.rows.as_ref(),
+            ));
+            self.rows = kernel.review_rows(input, previous, work)?;
+        }
+        self.kernel = kernel;
+        self.touch = input.touch.clone();
+        self.horizon_bits = horizon_bits;
+        self.shifts = shifts;
+        if memory_changed {
+            for (current, updated) in self.memory_h.iter_mut().zip(input.memory_h) {
+                current.copy_from_slice(updated);
+            }
+        }
+        Ok(())
+    }
+
+    fn review(&self, input: &KernelInput<'_>) -> InventoryReview {
+        InventoryReview {
+            rows: self.rows.clone(),
+            kernel: self.kernel.clone(),
+            market_parameters_sha256: input.law.parameters_sha256.clone(),
+            representative_potential_ticks: input.representative_potential_ticks,
+            touch: input.touch.clone(),
+            money_per_lot_tick: input.money_per_lot_tick,
+            mark_variation: input.mark_variation,
+            queue_law: None,
+            post_rejection: None,
+            reference_cancel: Default::default(),
+            entry_cohorts: input
+                .execution
+                .queue_removal
+                .as_ref()
+                .map(|r| r.evidence.entry_cohorts.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// Conditional on acceptance. The remaining probability can be assigned to
@@ -211,6 +402,31 @@ impl InventoryReview {
             immediate_bits: known.to_bits(),
             cohort,
         }
+    }
+
+    pub(super) fn entry_queue_belief(&self, entry: EntryPosition) -> Option<(super::execution::QueueBelief, i64)> {
+        let cohort = self.entry_cohorts.get(entry.cohort?)?;
+        if cohort.accepted == 0 || cohort.observed != cohort.accepted || cohort.bridge_mass.is_empty() {
+            return None;
+        }
+        let observed_mass = cohort.bridge_mass.values().sum::<f64>();
+        if !observed_mass.is_finite()
+            || (observed_mass - cohort.observed as f64).abs() > 1e-9 * (cohort.observed as f64).max(1.0)
+        {
+            return None;
+        }
+        let atoms = cohort.bridge_mass.iter()
+            .filter_map(|(&lots, &mass)| (mass > 0.0).then_some((lots, mass / observed_mass)))
+            .collect();
+        let belief = super::execution::QueueBelief::from_weighted_atoms(atoms).ok()?;
+        let immediate = f64::from_bits(entry.immediate_bits);
+        let at_cut_depth = belief.atoms().iter()
+            .find(|&&(lots, _)| lots == entry.depth)
+            .map_or(0.0, |&(_, mass)| mass);
+        if at_cut_depth + 8.0 * f64::EPSILON < immediate {
+            return None;
+        }
+        Some((belief, cohort.depth))
     }
 
     pub(super) fn entry_support_reason(
@@ -273,11 +489,13 @@ impl InventoryReview {
             rows,
             kernel,
             market_parameters_sha256: input.law.parameters_sha256.clone(),
+            representative_potential_ticks: input.representative_potential_ticks,
             touch: input.touch.clone(),
             money_per_lot_tick: input.money_per_lot_tick,
             mark_variation: input.mark_variation,
             queue_law: None,
             post_rejection: None,
+            reference_cancel: Default::default(),
             entry_cohorts: input
                 .execution
                 .queue_removal
@@ -285,6 +503,41 @@ impl InventoryReview {
                 .map(|r| r.evidence.entry_cohorts.clone())
                 .unwrap_or_default(),
         })
+    }
+
+    /// Build a review from a persistent public condition kernel when all
+    /// Hawkes and response dependencies are unchanged.
+    pub(crate) fn live(
+        input: &KernelInput<'_>,
+        operating_end_ns: u64,
+        review_end_ns: u64,
+        cached: Option<&mut Option<PublicConditionKernel>>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        if review_end_ns > operating_end_ns
+            || review_end_ns
+                .checked_sub(input.now_ns)
+                .is_none_or(|duration| {
+                    duration == 0 || duration as f64 / 1e9 != input.horizon_seconds
+                })
+        {
+            return Err("inventory review deadline differs from its kernel horizon".into());
+        }
+        if let Some(cached) = cached {
+            if let Some(previous) = cached
+                .as_mut()
+                .filter(|previous| previous.same_basis(input))
+            {
+                input.validate()?;
+                work.reserve(0)?;
+                previous.refresh(input, work)?;
+                return Ok(previous.review(input));
+            }
+            let review = Self::new(input, operating_end_ns, review_end_ns, work)?;
+            *cached = Some(PublicConditionKernel::from_review(input, &review));
+            return Ok(review);
+        }
+        Self::new(input, operating_end_ns, review_end_ns, work)
     }
 
     /// The point law of waiting one review at `lots` of inventory with no
@@ -306,7 +559,7 @@ impl InventoryReview {
             return Err("invalid capital of an inventory waiting review".into());
         }
         let (mut mass, mut reward, mut seconds) = (0.0, 0.0, 0.0);
-        for row in &self.rows {
+        for row in self.rows.iter() {
             let point = row.point;
             let value = PointRowReward::of_review(self, row, lots, capital_money)
                 .ok_or("Unknown: the waiting review lacks its point reward")?
@@ -331,7 +584,7 @@ impl InventoryReview {
         work.charge(self.rows.len())?;
         reserve_solver_items::<LivePointRow>(work, self.rows.len())?;
         let mut rows = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
+        for row in self.rows.iter() {
             rows.push(self.live_row(row, row.point)?);
         }
         let horizon = self.rows.last()
@@ -721,7 +974,7 @@ impl InventoryReview {
                 .iter()
                 .map(|row| row.time_support_seconds.upper)
                 .fold(0.0, f64::max),
-            carried_decays: prices.beta.clone(),
+            carried_decays: prices.beta.to_vec(),
             carried_base: -prices.base_ticks,
             carried: prices.carry_by_decay.clone(),
             price_response_version_sha256: self.kernel.price_response_version_sha256.clone()
@@ -1040,7 +1293,10 @@ impl InventoryReview {
                 .point_prices
                 .as_ref()
                 .ok_or("Unknown: live review row lacks its conditional price response")?
-                .memory_offset_at(point.elapsed_seconds),
+                .memory_offset_at(point.elapsed_seconds)
+                - self.representative_potential_ticks.ok_or(
+                    "Unknown: live review row lacks its representative market potential",
+                )?,
             bid_after_ticks: row.bid_after_ticks,
             ask_after_ticks: row.ask_after_ticks,
         })
@@ -1173,6 +1429,7 @@ impl InventoryReview {
         level_lots: [i64; 2],
         position_limits: [i64; 2],
         calendar: Option<CalendarRequest<'_>>,
+        source: Option<&QueueServiceLaw>,
         execution: &ExecutionLaw,
         deadline: Option<std::time::Instant>,
         work: &mut dyn SolverWork,
@@ -1186,10 +1443,14 @@ impl InventoryReview {
             own_lots,
             position_limits,
         };
+        let settling = calendar.as_ref()
+            .map(|_| cycle_settling(execution, in_flight_seconds))
+            .transpose()?;
         if let Some(law) = self.queue_law.as_ref().filter(|law| {
             law.in_flight_seconds == in_flight_seconds
                 && law.removal == removal
                 && law.calendar.answers(calendar.as_ref())
+                && law.calendar.0.as_ref().map(|law| law.inputs.settling) == settling
         }) {
             return Ok(std::sync::Arc::clone(law));
         }
@@ -1224,9 +1485,9 @@ impl InventoryReview {
         let prices = self.kernel.point_prices.as_ref()
             .ok_or("Unknown: queue review lacks conditional trade marks")?;
         let marked_service = QueueMarkedService {
-            service: prices.branch_service.clone(),
-            impact: prices.branch_impact.clone(),
-            absolute_impact: prices.branch_abs_impact.clone(),
+            service: prices.branch_service.to_vec(),
+            impact: prices.branch_impact.to_vec(),
+            absolute_impact: prices.branch_abs_impact.to_vec(),
         };
         let law = QueueServiceLaw {
             market_parameters_sha256: self.market_parameters_sha256.clone(),
@@ -1242,8 +1503,18 @@ impl InventoryReview {
         let mut law = law;
         law.validate()?;
         // The tables without the calendar's, to the displayed depth.
+        let covered_by_source = source.is_some_and(|source| {
+            source.continuation.get().is_some_and(|held| {
+                (0..2).all(|side| held.sides[side].covers(position_limits[side]))
+            }) && law.inherit_cover(source)
+        });
+        // A previous budget stop alone must not suppress this request's
+        // first solve. Inherit early only when the actual table covers it.
         Self::solve_queue_continuation(&law, law.removal.position_limits, deadline, false, work)?;
-        if let Some(request) = calendar {
+        if !covered_by_source && let Some(source) = source {
+            law.inherit_cover(source);
+        }
+        if let Some((request, settling)) = calendar.zip(settling) {
             if !(request.horizon.is_finite() && request.horizon > 0.0)
                 || !(request.stop_target.is_finite() && request.stop_target > 0.0)
                 || request
@@ -1257,8 +1528,41 @@ impl InventoryReview {
             {
                 return Err("invalid calendar request".into());
             }
-            let reads = [request.reads[0].to_vec(), request.reads[1].to_vec()];
             let target = request.refine.unwrap_or(request.stop_target);
+            if let Some(previous) = request.previous
+                .filter(|previous| previous.answers(Some(&request)))
+                && let Some(previous_law) = &previous.0
+                && previous_law.reached.get().is_some_and(|&(error, _, _)| error <= target)
+            {
+                work.charge(self.rows.len())?;
+                if previous_law.inputs.matches(self, &law, settling) {
+                    // The published calendar already owns its tables. This
+                    // allocation only installs another handle to them.
+                    reserve_solver_items::<QueueServiceLaw>(work, 1)?;
+                    law.calendar = previous.clone();
+                    let law = std::sync::Arc::new(law);
+                    self.queue_law = Some(std::sync::Arc::clone(&law));
+                    eprintln!("queue calendar: reused {} nodes from the source request", law.calendar.seconds().len());
+                    return Ok(law);
+                }
+            }
+            reserve_solver_items::<CalendarInputs>(work, 1)?;
+            reserve_solver_items::<u8>(
+                work,
+                law.market_parameters_sha256.len() + law.time.price_response_version_sha256.len(),
+            )?;
+            let inputs = std::sync::Arc::new(CalendarInputs {
+                market_version: law.market_parameters_sha256.clone(),
+                response_version: law.time.price_response_version_sha256.clone(),
+                touch_ticks: [self.touch.bid_ticks, self.touch.ask_ticks],
+                rows: self.rows.clone(),
+                hazards: self.kernel.point.clone(),
+                prices: self.kernel.point_prices.clone(),
+                in_flight_seconds,
+                removal,
+                settling,
+            });
+            let reads = [request.reads[0].to_vec(), request.reads[1].to_vec()];
             // The last time: the first of the review's expected row time
             // doubling to the horizon at which every cycle's running mass
             // is within the stop target (each step then holds about as many
@@ -1282,7 +1586,7 @@ impl InventoryReview {
             // the tables' slope at every multiple kH, weighted by the
             // atom's mass to the k: a segment ends at each whose weight is
             // above the error target.
-            let breaks = law.time.with(&law.events, law.expected_seconds, |time| {
+            let base_breaks = law.time.with(&law.events, law.expected_seconds, |time| {
                 let mut breaks = vec![0.0];
                 let atom = time.atoms.iter().map(|atom| atom.mass).fold(0.0, f64::max);
                 let (mut weight, mut at) = (atom, time.horizon);
@@ -1294,7 +1598,28 @@ impl InventoryReview {
                 breaks.push(last);
                 Ok(breaks)
             })?;
+            let base_breaks: std::sync::Arc<[f64]> = base_breaks.into();
             let previous = request.previous.and_then(|calendar| calendar.0.as_ref());
+            let mut breaks = base_breaks.to_vec();
+            if let Some(previous) = previous.filter(|previous| {
+                previous.grid.scale.to_bits() == law.expected_seconds.to_bits()
+                    && previous.reached.get().is_some_and(|&(error, _, _)| error.sqrt() > target)
+            }) {
+                // A warm grid may add at most one grid's worth of segments
+                // to the first attempt. Only carry subdivisions of identical
+                // base intervals, including their atom and horizon boundaries.
+                let inherited = previous.grid.breaks.iter().copied().filter(|&point| {
+                    let at = base_breaks.partition_point(|&boundary| boundary < point);
+                    if at == 0 || at == base_breaks.len() || base_breaks[at] == point {
+                        return false;
+                    }
+                    previous.base_breaks.windows(2).any(|pair| {
+                        pair == &base_breaks[at - 1..=at]
+                    })
+                }).take(base_breaks.len() - 1);
+                breaks.extend(inherited);
+                breaks.sort_by(f64::total_cmp);
+            }
             // A renewed calendar starts at the previous one's order and
             // panels, and a step below where that one reached its own
             // target with room: the estimate falls geometrically in the
@@ -1326,15 +1651,19 @@ impl InventoryReview {
                 reserve_solver_items::<f64>(work, seconds.len().saturating_mul(4))?;
                 // Per node, the bound on a model cycle still running, and on
                 // the Keep phase itself by v, per side.
-                let running =
-                    self.model_cycle_running_bound(execution, in_flight_seconds, &seconds, work)?;
+                if seconds.is_empty() || seconds.iter().any(|&v| !(v.is_finite() && v > 0.0))
+                    || seconds.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err("cycle running bound times are not increasing positive seconds".into());
+                }
                 let steps = self.step_pieces(&seconds, work)?;
                 work.charge(
                     seconds
                         .len()
                         .saturating_mul(steps.len())
-                        .saturating_mul(8 * f64::MANTISSA_DIGITS as usize),
+                        .saturating_mul(16 * f64::MANTISSA_DIGITS as usize),
                 )?;
+                let running = running_bounds(&steps, &seconds, settling.0, settling.1);
                 let keep_tails: Vec<[f64; 2]> = seconds
                     .iter()
                     .map(|&v| {
@@ -1396,11 +1725,13 @@ impl InventoryReview {
                     Err(reason) => return Err(reason),
                 }
                 let attempt = std::sync::Arc::new(CalendarLaw {
+                    inputs: inputs.clone(),
                     horizon: request.horizon,
                     need: request.need,
                     stop_target: request.stop_target,
                     refine: request.refine,
                     reads: reads.clone(),
+                    base_breaks: base_breaks.clone(),
                     grid,
                     seconds,
                     keep_tails,
@@ -1452,6 +1783,8 @@ impl InventoryReview {
                 // the largest over the cycles (without their ranges, every
                 // position to `need` alone), and the bounds' parts.
                 let (mut reached, mut defect, mut quadrature) = (0.0_f64, 0.0_f64, 0.0_f64);
+                reserve_solver_items::<f64>(work, breaks.len() - 1)?;
+                let mut segment_defects = vec![0.0_f64; breaks.len() - 1];
                 let mut unresolved = 0_usize;
                 for (index, side) in solved.sides.iter().enumerate() {
                     let tables = side
@@ -1498,6 +1831,9 @@ impl InventoryReview {
                     });
                     defect = defect.max(tables.defect);
                     quadrature = quadrature.max(tables.quadrature + tables.left_out);
+                    for (segment, &error) in segment_defects.iter_mut().zip(&tables.segment_defects) {
+                        *segment = segment.max(error);
+                    }
                     unresolved += tables.unresolved;
                 }
                 // Against the last finished calendar, at its own nodes: how
@@ -1548,20 +1884,20 @@ impl InventoryReview {
                     reached = reached.max(1.0);
                 }
                 let _ = attempt.reached.set((reached, defect, quadrature));
+                let segments = attempt.grid.segments();
                 eprintln!(
-                    "queue calendar: order {order}, panels halved {halvings} times: error estimate {reached:.3e} (defect {defect:.3e}, time quadrature {quadrature:.3e}; {unresolved} tables of a position without a bound between their nodes), the last solve's tables moved by {moved:.3e} ({past:.3e} past the two bounds), {:.2} s",
+                    "queue calendar: {segments} segments, order {order}, panels halved {halvings} times: error estimate {reached:.3e} (defect {defect:.3e}, time quadrature {quadrature:.3e}; {unresolved} tables of a position without a bound between their nodes), the last solve's tables moved by {moved:.3e} ({past:.3e} past the two bounds), {:.2} s",
                     started.elapsed().as_secs_f64()
                 );
                 kept = Some(attempt);
                 if reached <= target {
                     break;
                 }
-                // The larger part of the bound is refined: the quadrature's
-                // panels, or the collocation's order.
+                // Prefer local refinement for an isolated interpolation defect.
                 if quadrature >= defect {
                     halvings += 1
-                } else {
-                    order *= 2
+                } else if !split_calendar_defect(&mut breaks, &segment_defects, law.expected_seconds) {
+                    order *= 2;
                 }
             }
             // The last finished calendar; without one, the last attempt
@@ -1569,62 +1905,22 @@ impl InventoryReview {
             if let Some(kept) = kept {
                 law.calendar = QueueCalendar(Some(kept));
             }
-            // The uncut tables (each row's removal at its mean time) against
-            // the whole law under the events' own times, by depth: the
-            // largest difference of each table over each quarter of the
-            // positions, and the bound a reader of the uncut tables has to
-            // count (`CalendarTables::row_mean_bound`).
-            if let Some(solved) = law.calendar.0.as_ref().and_then(|held| held.solved.get()) {
-                for (index, side) in solved.sides.iter().enumerate() {
-                    let Some(tables) = side.calendar.as_ref() else {
-                        continue;
-                    };
-                    let held = tables.positions.min(side.positions);
-                    work.charge(held.saturating_mul(4 * CAL_KINDS))?;
-                    for quarter in 0..4 {
-                        let (first, upper) = (held * quarter / 4 + 1, held * (quarter + 1) / 4);
-                        let (mut gaps, mut bound) = ([0.0_f64; 6], 0.0_f64);
-                        for x in first..=upper {
-                            let (whole, uncut) = (tables.whole(x as i64)?.0, side.lot(x as i64)?);
-                            let pairs = [
-                                (whole.fill, uncut.fill),
-                                (whole.mark, uncut.mark),
-                                (whole.fill_seconds, uncut.fill_seconds),
-                                (whole.rest_seconds, uncut.rest_seconds),
-                                (whole.recede, uncut.recede),
-                                (whole.recede_mark, uncut.recede_mark),
-                            ];
-                            for (gap, (a, b)) in gaps.iter_mut().zip(pairs) {
-                                *gap = gap.max((a - b).abs());
-                            }
-                            bound = bound.max(tables.row_mean_bound(x as i64)?);
-                        }
-                        if first <= upper {
-                            eprintln!(
-                                "queue calendar: {} positions {first}..={upper}: the uncut tables against the whole law at the events' own times differ by W {:.3e}, C {:.3e}, F {:.3e}, D {:.3e}, R {:.3e}, C_R {:.3e}; the total-variation bound of the difference {bound:.3e}",
-                                if index == 0 { "ask" } else { "bid" },
-                                gaps[0],
-                                gaps[1],
-                                gaps[2],
-                                gaps[3],
-                                gaps[4],
-                                gaps[5]
-                            );
-                        }
-                    }
-                }
-            }
             eprintln!(
                 "queue calendar: {} nodes to {:.3} s ({} segments), reached {:?} (an empirical estimate, no certificate) for the error target {target:.3e}, {rounds} solves, stopped by {stopped}",
                 law.calendar.seconds().len(),
                 law.calendar.seconds().last().copied().unwrap_or(0.0),
-                breaks.len() - 1,
+                law.calendar.0.as_ref().map_or(0, |calendar| calendar.grid.segments()),
                 law.calendar.reached()
             );
         }
         let law = std::sync::Arc::new(law);
         self.queue_law = Some(std::sync::Arc::clone(&law));
         Ok(law)
+    }
+
+    /// Restore the plain law captured by this reference before its calendar request.
+    pub(crate) fn restore_reference_queue_law(&mut self, plain: Option<std::sync::Arc<QueueServiceLaw>>) {
+        self.queue_law = plain;
     }
 
     /// The queue continuation held with `law`, without solving anything
@@ -1749,7 +2045,7 @@ impl InventoryReview {
         let uncut_work = budget.saturating_sub(work.remaining());
         // The calendar tables of each side on the law's grid, from this
         // review's own time law (the review that built the law). The ask
-        // ends by its share of the time left, as the uncut tables' sides do.
+        // ends by its share of the time left, as the base continuation does.
         if let Some(held) = held_calendar {
             let limits = removal.position_limits;
             let tables = law.time.with(&law.events, held.grid.scale, |time| {
@@ -1817,10 +2113,9 @@ impl InventoryReview {
         {
             LAST_LOG_SECONDS.store(now_seconds, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "queue continuation: positions ask {} bid {}, longest mean fill time {:.3} s, own-touch change per event ask {:?} bid {:?} (improve, recede), {} in-flight windows to {:.4} s, {} calendar nodes, solve {:.2} ms, work {charged} (positions' convolutions {}, uncut and window reads {}, calendar tables {})",
+                "queue continuation: positions ask {} bid {}, own-touch change per event ask {:?} bid {:?} (improve, recede), {} in-flight windows to {:.4} s, {} calendar nodes, solve {:.2} ms, work {charged} (positions' convolutions {}, uncut and window reads {}, calendar tables {})",
                 solved.sides[0].positions,
                 solved.sides[1].positions,
-                solved.fill_seconds,
                 solved.sides[0].ends,
                 solved.sides[1].ends,
                 solved.windows.len() - 1,
@@ -2107,10 +2402,9 @@ impl InventoryReview {
             + moment_work(cancel_answers, windows, count)
             + knots.len() * search * 3) as f64;
         // The cycle per first row of the review (`reference_cycle`): each
-        // lot through the row (`QueueContinuation::row_step`) over the
-        // removal ahead until the row's time, at the deepest lot and the
-        // faster side, a serving row's reads of its quantity law; the
-        // branch itself.
+        // lot through the row's joint event-time law over the removal
+        // ahead, at the deepest lot and faster side, plus the serving row's
+        // reads of its quantity law and the branch itself.
         if let Some(law) = &self.queue_law {
             let removable = (ahead + lots - law.removal.own_lots).max(0);
             let rate = (0..2)
@@ -2301,11 +2595,37 @@ impl InventoryReview {
         self.kernel
             .point_prices
             .as_ref()
-            .map(|prices| prices.branch_service.clone())
+            .map(|prices| prices.branch_service.to_vec())
             .ok_or_else(|| {
                 "Unknown: no joint law of the service quantity and its marks at this cut".into()
             })
     }
+}
+
+/// Split a dominant segment in the grid's logarithmic time coordinate.
+/// Broad errors still use the ordinary order refinement.
+fn split_calendar_defect(breaks: &mut Vec<f64>, defects: &[f64], scale: f64) -> bool {
+    if defects.len() < 2 {
+        return false;
+    }
+    let (mut worst, mut peak, mut next) = (0, 0.0_f64, 0.0_f64);
+    for (index, &defect) in defects.iter().enumerate() {
+        if defect > peak {
+            (worst, peak, next) = (index, defect, peak);
+        } else {
+            next = next.max(defect);
+        }
+    }
+    if peak <= 2.0 * next {
+        return false;
+    }
+    let (left, right) = (breaks[worst], breaks[worst + 1]);
+    let middle = left + scale * (0.5 * ((right - left) / scale).ln_1p()).exp_m1();
+    if !(left < middle && middle < right) {
+        return false;
+    }
+    breaks.insert(worst + 1, middle);
+    true
 }
 
 /// Index of each table of a `QueueContinuation` (`queue_continuation`):
@@ -2386,13 +2706,50 @@ pub(super) struct CalendarPiece {
 #[derive(Clone, Default)]
 pub struct QueueCalendar(Option<std::sync::Arc<CalendarLaw>>);
 
+/// Inputs to both the queue tables and `step_pieces`. The unnormalized
+/// public rows and unsplit hazards are needed for the latter even when the
+/// published time law agrees. Keep only immutable inputs, without the
+/// plain law's continuation or the mutable quadrature cache.
+struct CalendarInputs {
+    market_version: String,
+    response_version: String,
+    touch_ticks: [i64; 2],
+    rows: std::sync::Arc<[StepRow]>,
+    hazards: Option<std::sync::Arc<PointHazards>>,
+    prices: Option<std::sync::Arc<PointPrices>>,
+    in_flight_seconds: f64,
+    removal: QueueContinuationRemoval,
+    settling: (f64, f64),
+}
+
+impl CalendarInputs {
+    fn matches(&self, review: &InventoryReview, law: &QueueServiceLaw, settling: (f64, f64)) -> bool {
+        self.market_version == law.market_parameters_sha256
+            && self.response_version == law.time.price_response_version_sha256
+            && self.touch_ticks == [review.touch.bid_ticks, review.touch.ask_ticks]
+            && self.in_flight_seconds.to_bits() == law.in_flight_seconds.to_bits()
+            // Calendar solves use the request's depth on each side.
+            && QueueContinuationRemoval {
+                position_limits: law.removal.position_limits,
+                ..self.removal
+            } == law.removal
+            && self.settling == settling
+            && self.rows == review.rows
+            && self.hazards == review.kernel.point
+            && self.prices == review.kernel.point_prices
+    }
+}
+
 pub(super) struct CalendarLaw {
+    inputs: std::sync::Arc<CalendarInputs>,
     /// The request (`CalendarRequest`): its horizon, positions and targets.
     horizon: f64,
     need: [i64; 2],
     stop_target: f64,
     refine: Option<f64>,
     reads: [Vec<(i64, i64)>; 2],
+    /// Mandatory atom and horizon boundaries before local refinement.
+    base_breaks: std::sync::Arc<[f64]>,
     /// The time nodes chosen (`InventoryReview::queue_service_law`), and
     /// their times.
     grid: CalendarGrid,
@@ -2437,9 +2794,8 @@ pub(crate) struct CalendarRequest<'a> {
     /// its time quadrature's panels halved, until that sum is within it for
     /// every cycle or the next solve does not fit. None: `stop_target`.
     pub refine: Option<f64>,
-    /// The calendar of the reference this one renews, if any: its order and
-    /// panels start this choice, and its measured cost bounds the first
-    /// solve.
+    /// The calendar of the reference this one renews, if any: its order,
+    /// panels and compatible local splits seed the new grid.
     pub previous: Option<&'a QueueCalendar>,
     /// Per ask (0) and bid (1), the queue positions each reference cycle
     /// reads, (first, last): the lots ahead at its Post plus one, to that
@@ -2936,6 +3292,7 @@ fn lagrange_weights(points: &[f64]) -> Vec<f64> {
 /// LU factorization of the n × n matrix `a` (row-major) in place with
 /// partial pivoting; `pivots[k]` is the row swapped into k.
 fn lu_factor(a: &mut [f64], n: usize, pivots: &mut Vec<usize>) -> Result<()> {
+    super::performance::note(super::performance::Operation::MatrixFactor);
     pivots.clear();
     for k in 0..n {
         let pivot = (k..n)
@@ -2968,6 +3325,7 @@ fn lu_factor(a: &mut [f64], n: usize, pivots: &mut Vec<usize>) -> Result<()> {
 
 /// Solves the system factored by `lu_factor` for the right side `b`.
 fn lu_solve(a: &[f64], n: usize, pivots: &[usize], b: &mut [f64]) {
+    super::performance::note(super::performance::Operation::MatrixSolve);
     for k in 0..n {
         b.swap(k, pivots[k]);
         let value = b[k];
@@ -3334,6 +3692,8 @@ pub(super) struct CalendarTables {
     /// between the nodes, the time quadratures' embedded differences, and
     /// what the quadratures and the removal mixtures leave out.
     pub defect: f64,
+    /// Local probability defects used only to choose the next grid.
+    segment_defects: Vec<f64>,
     pub quadrature: f64,
     pub left_out: f64,
     /// How many (position, kind) have no bound: between their nodes (the
@@ -3358,8 +3718,6 @@ pub(super) struct CalendarTables {
     fill_seconds: Vec<[f64; 2]>,
     /// The same for S_R, E[time of the end; a receding end].
     recede_seconds: Vec<[f64; 2]>,
-    /// Per position, the bound of `row_mean_bound`.
-    mean_time: Vec<f64>,
     /// Per position and row of the law, the row's part of the whole law
     /// (`whole_by_row`), and the rows of the law.
     by_row: Vec<f64>,
@@ -3382,9 +3740,9 @@ impl CalendarTables {
             + self.errors.len()
             + self.proved_errors.len()
             + self.by_row.len()
-            + self.mean_time.len()
             + 2 * (self.fill_seconds.len() + self.recede_seconds.len())
             + self.keep_tails.len()
+            + self.segment_defects.len()
             + self.seconds.len())
             * std::mem::size_of::<f64>()
             + self.first_event.len() * std::mem::size_of::<FirstEventBound>()
@@ -3483,7 +3841,7 @@ impl CalendarTables {
     /// `row` of the law (`QueueServiceLaw::events`): the lot's joint law
     /// with that row, at the row's own density of times, so the rows' parts
     /// sum to `whole`. It stands for the row's probability times
-    /// `QueueContinuation::row_step` (which takes the row at its mean time).
+    /// `reference_cycle`, under the first row's joint event-time law.
     pub(super) fn whole_by_row(&self, row: usize, x: i64) -> Result<ContinuationLot> {
         if self.in_flight {
             return Err("the in-flight tables hold no limit".into());
@@ -3505,23 +3863,6 @@ impl CalendarTables {
             recede_mark: part[5],
             recede_seconds: part[6],
         })
-    }
-
-    /// An upper bound on how far a probability of the whole law at x (W,
-    /// R) under the rows' mean times (the uncut tables: each row's removal
-    /// taken at the row's conditional mean time) lies from the one under
-    /// the events' own times (`whole`): the two step laws differ by at most
-    /// the total variation of their removals, summed over the step and
-    /// carried through the positions as the tables' own errors are. A
-    /// reader of the uncut tables counts it in its error. At most one.
-    pub(super) fn row_mean_bound(&self, x: i64) -> Result<f64> {
-        if self.in_flight {
-            return Err("the in-flight tables hold no limit".into());
-        }
-        if x <= 0 {
-            return Ok(0.0);
-        }
-        Ok(self.mean_time[self.require(x)? - 1])
     }
 
     /// The error estimate of each kind at position x over all times in
@@ -3788,10 +4129,8 @@ impl CalendarTables {
 ///
 /// The limit v = ∞ (the whole Keep law under the same time law and the
 /// same removal) is solved beside the nodes, with its own error and with F,
-/// the time of the fill (`CalendarTables::whole`): it stands for the uncut
-/// tables' lot, which takes each row's removal at the row's mean time; how
-/// far a probability of that one can lie from it is bounded per position
-/// (`CalendarTables::row_mean_bound`).
+/// the time of the fill (`CalendarTables::whole`). The whole law by first
+/// row preserves each row's joint event-time density.
 ///
 /// Ends at `deadline` or the solver's resources where it has reached: the
 /// tables then hold fewer positions.
@@ -3913,9 +4252,6 @@ fn calendar_collocation(
     let mut point_classes = vec![0.0_f64; points * width];
     let mut gauss_ratio = vec![0.0_f64; points];
     let mut pieces: Vec<CalendarPiece> = Vec::new();
-    // Per point, its rows' masses by the rows' published mean times (the
-    // time the uncut tables take the row's removal at).
-    let mut point_means: Vec<Vec<(f64, f64)>> = Vec::with_capacity(15 * panels);
     // Per point, each of its rows' own classes (their sum is the point's).
     // The rows of one source (the same trade, touch change and shift) are
     // the buckets of its time support and share its density, so a panel's
@@ -3995,7 +4331,6 @@ fn calendar_collocation(
             gauss_ratio[point] = gauss / weight;
             pieces.clear();
             (time.density)(t, &mut pieces)?;
-            let mut means: Vec<(f64, f64)> = Vec::new();
             for piece in &pieces {
                 classes.add(
                     &mut point_classes[point * width..(point + 1) * width],
@@ -4025,17 +4360,11 @@ fn calendar_collocation(
                         row: mate,
                         ..*piece
                     };
-                    let mean = rows[mate].elapsed_seconds;
-                    match means.iter_mut().find(|entry| entry.0 == mean) {
-                        Some(entry) => entry.1 += share * piece.mass,
-                        None => means.push((mean, share * piece.mass)),
-                    }
                     let mut own = vec![0.0_f64; width];
                     classes.add(&mut own, &of_mate, share)?;
                     of_rows.push((mate, own));
                 }
             }
-            point_means.push(means);
             point_rows.push(std::mem::take(&mut of_rows));
         }
     }
@@ -4362,6 +4691,8 @@ fn calendar_collocation(
         vec![0.0_f64; 2 * finer + 1],
     );
     let mut unresolved = 0_usize;
+    reserve_solver_items::<f64>(work, segments)?;
+    let mut segment_defects = vec![0.0_f64; segments];
     // The whole law's time moments by end, F = E[time of the fill; filled]
     // and S_R = E[time of the end; a receding end] (the kinds `TIMED` they
     // read through the events' times): per position each one's value and,
@@ -4387,10 +4718,6 @@ fn calendar_collocation(
     let mut fill_seconds = vec![[0.0_f64; 2]; count];
     let mut recede_seconds = vec![[0.0_f64; 2]; count];
     let mut fill_running = [0.0_f64; 2];
-    // The bound on the whole law's probabilities under the rows' mean
-    // times against this one, per position, and the largest so far.
-    let mut mean_time = vec![0.0_f64; count];
-    let mut mean_running = 0.0_f64;
     // The whole law by the step's first row: per position and row, the
     // row's part of (W, C, F, D, R, C_R).
     reserve_solver_items::<f64>(
@@ -4580,28 +4907,6 @@ fn calendar_collocation(
         // time-weighted reads.
         let mut fill_sums = [[[0.0_f64; 3]; 2]; 2];
         let mut timed_mass = 0.0_f64;
-        // The mass of the step on which the removals before the event,
-        // Binomial(n, 1 − e^{−rt}) at the event's own time t, differ from
-        // those at its row's mean time t̄: at most the total variation of
-        // the two binomials, by Pinsker's inequality at most
-        // √(n·kl(p(t) ‖ p(t̄))/2), kl of the two Bernoulli laws.
-        let mut variation = 0.0_f64;
-        if !uniform {
-            for (point, means) in point_means.iter().enumerate() {
-                let t = point_seconds[point];
-                for &(mean, mass) in means {
-                    let (p, q) = (-(-per_lot * t).exp_m1(), -(-per_lot * mean).exp_m1());
-                    let divergence = if p == q {
-                        0.0
-                    } else if !(q > 0.0 && p > 0.0) {
-                        f64::INFINITY
-                    } else {
-                        p * (p / q).ln() - (1.0 - p) * per_lot * (t - mean)
-                    };
-                    variation += mass * (ahead as f64 * divergence.max(0.0) / 2.0).sqrt().min(1.0);
-                }
-            }
-        }
         for point in 0..points {
             let c = &point_classes[point * width..(point + 1) * width];
             let from = &mixed[at_point(point) * stride..(at_point(point) + 1) * stride];
@@ -5305,9 +5610,18 @@ fn calendar_collocation(
                     // of g₄ − g₂ is counted with it (the check lets it pass
                     // the remainder by `unseen`, which is no part of any
                     // estimate otherwise).
-                    defect[kind] = defect[kind].max(polynomial + remainder + verified + floor);
+                    let local = polynomial + remainder + verified + floor;
+                    defect[kind] = defect[kind].max(local);
+                    if matches!(kind, CAL_FILL | CAL_IMPROVE | CAL_RECEDE) {
+                        segment_defects[segment] = segment_defects[segment].max(local);
+                    }
+                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 } else {
                     unbounded[kind] = true;
+                    if matches!(kind, CAL_FILL | CAL_IMPROVE | CAL_RECEDE) {
+                        segment_defects[segment] = f64::INFINITY;
+                    }
+                    proved_defect[kind] = proved_defect[kind].max(polynomial + floor);
                 }
             }
         }
@@ -5606,8 +5920,6 @@ fn calendar_collocation(
                 }
             }
         }
-        mean_time[x - 1] = ((variation + lower_mass * mean_running) / denominator).min(1.0);
-        mean_running = mean_running.max(mean_time[x - 1]);
         if !(fill_time.is_finite() && fill_error.is_finite()) {
             return Err("Unknown: the calendar tables are not finite".into());
         }
@@ -5653,7 +5965,6 @@ fn calendar_collocation(
         }
     }
     fill_seconds.truncate(reached);
-    mean_time.truncate(reached);
     by_row.truncate(reached * rows.len() * BY_ROW);
     recede_seconds.truncate(reached);
     values.truncate(reached * (nodes + 1) * CAL_KINDS);
@@ -5672,6 +5983,7 @@ fn calendar_collocation(
         proved_errors,
         first_event,
         defect: worst_defect,
+        segment_defects,
         quadrature: worst_quadrature,
         left_out: worst_left_out,
         unresolved,
@@ -5680,7 +5992,6 @@ fn calendar_collocation(
         keep_tails: Vec::new(),
         fill_seconds,
         recede_seconds,
-        mean_time,
         by_row,
         rows: rows.len(),
     })
@@ -5825,6 +6136,7 @@ fn queue_continuation(
     deadline: Option<std::time::Instant>,
     work: &mut dyn SolverWork,
 ) -> Result<QueueContinuationLaw> {
+    super::performance::note(super::performance::Operation::QueueContinuation);
     if impacts.len() != pmfs.len() || abs_impacts.len() != pmfs.len() {
         return Err("queue continuation price marks do not match the service quantity laws".into());
     }
@@ -5850,9 +6162,8 @@ fn queue_continuation(
     let nodes = windows.len() - 1;
     let tables = WINDOWS + WINDOW_TABLES * nodes;
     work.charge(rows.len().saturating_mul(2 * nodes))?;
-    let mut longest_fill = 0.0_f64;
-    // The legacy mean-time projection has no continuous-window certificate.
-    let window_error = if nodes == 0 { 0.0 } else { f64::INFINITY };
+    // Linear interpolation between in-flight windows has no strict
+    // continuous-window certificate.
     let mut sides = Vec::with_capacity(2);
     let mut work_parts = [0_usize; 2];
     // The sides are solved one after the other: each ends by `deadline` in
@@ -6495,7 +6806,6 @@ fn queue_continuation(
                 .fold(mark_scale, f64::max);
             time_scale = time_scale.max(values[FILL_SECONDS]);
             if fill > 0.0 {
-                longest_fill = longest_fill.max(values[FILL_SECONDS] / fill);
             }
             // A window's K is settled when all it can still add, at most its
             // value times the equation's own amplification (1 − p₀)/ω (the
@@ -6586,13 +6896,8 @@ fn queue_continuation(
     let [ask, bid]: [QueueContinuation; 2] = sides
         .try_into()
         .map_err(|_| "queue continuation lost a side")?;
-    if !(longest_fill.is_finite() && longest_fill >= 0.0) {
-        return Err("Unknown: queue continuation duration is not finite".into());
-    }
     Ok(QueueContinuationLaw {
         sides: [ask, bid].map(std::sync::Arc::new),
-        fill_seconds: longest_fill,
-        window_error,
         windows,
         ended_by_budget,
         calendar: vec![0.0],
@@ -8069,9 +8374,7 @@ impl SolvedContinuation {
                                     current.sides[side].clone()
                                 }
                             }),
-                            fill_seconds: law.fill_seconds.max(current.fill_seconds),
                             windows: law.windows.clone(),
-                            window_error: law.window_error.max(current.window_error),
                             ended_by_budget: law.ended_by_budget,
                             calendar: vec![0.0],
                             work_parts: law.work_parts,
@@ -8118,19 +8421,8 @@ impl std::fmt::Debug for SolvedContinuation {
 pub struct QueueContinuationLaw {
     /// Index 0: an ask (served by buy aggressors); 1: a bid.
     pub(super) sides: [std::sync::Arc<QueueContinuation>; 2],
-    /// The largest conditional mean fill time E[τ | lot fills] the tables
-    /// hold, over every position and side, seconds: a remainder's lot reads
-    /// V at its own conditional mean fill time (a ratio of mixtures of these
-    /// positions' sums), so no read of the Keep policy lies further from the
-    /// step's end than this.
-    pub fill_seconds: f64,
     /// The in-flight windows, seconds, increasing from 0 (no window).
     pub(super) windows: Vec<f64>,
-    /// The most a window's K, K^C or |K^C|⁺ errs by at any position and
-    /// time, as the windows' own solve estimates it
-    /// (`CalendarTables::error`: an empirical estimate, no certificate);
-    /// infinite when a table of it has no bound between its nodes.
-    pub(super) window_error: f64,
     /// Whether a side ended where its time or the solver's resources did
     /// (its deeper positions are incomplete for that reason).
     pub ended_by_budget: bool,
@@ -8142,41 +8434,8 @@ pub struct QueueContinuationLaw {
     pub work_parts: [usize; 2],
 }
 
-/// The exposure of an order whose command is in flight, as a mixture of the
-/// published windows: `weights[g]` of the window g ≥ 1, `unanswered` the
-/// share of the command law that never answers (the order then follows the
-/// Keep policy), and the mean remaining flight of the answered share.
-pub(super) struct InFlight {
-    /// Conditional answer atoms (remaining seconds, mass), prior to the
-    /// projection onto service windows. Window interpolation changes the
-    /// mass on each side of a deadline and cannot price a stopping event.
-    answers: Vec<(f64, f64)>,
-    pub weights: Vec<f64>,
-    pub unanswered: f64,
-    pub seconds: f64,
-    /// The estimated survival of the command at the age it was read at,
-    /// Ŝ(a): the denominator of the conditional law above.
-    pub alive: f64,
-}
-
-impl InFlight {
-    /// Only the strict prefix has returned to the empty reference. Atoms
-    /// exactly on the operating end go through terminal settlement.
-    pub(super) fn answers_before(&self, remaining: f64) -> (&[(f64, f64)], &[(f64, f64)]) {
-        self.answers.split_at(
-            self.answers
-                .partition_point(|&(seconds, _)| seconds < remaining),
-        )
-    }
-
-    pub(super) fn needs_terminal(&self, remaining: f64) -> bool {
-        self.unanswered > 0.0 || !self.answers_before(remaining).1.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod flight_deadline_tests {
-    use super::InFlight;
 
     #[test]
     fn arrival_panel_enclosures_cover_constant_competing_hazards() {
@@ -8250,94 +8509,6 @@ mod flight_deadline_tests {
         ).unwrap();
         assert_eq!(rows.iter().map(|row| row.probability).collect::<Vec<_>>(), [0.0625, 0.1875, 0.75]);
         assert!(InventoryReview::scale_live_arrivals(vec![row(0.75, true)], 0.25).is_err());
-    }
-
-    #[test]
-    fn terminal_owns_equal_late_and_unanswered_mass() {
-        let mut flight = InFlight {
-            answers: vec![(0.25, 0.5), (1.0, 0.25), (1.25, 0.125)],
-            weights: vec![],
-            unanswered: 0.125,
-            seconds: 0.53125,
-            alive: 1.0,
-        };
-        let (settled, terminal) = flight.answers_before(1.0);
-        assert_eq!(settled, [(0.25, 0.5)]);
-        assert_eq!(
-            terminal.iter().map(|atom| atom.1).sum::<f64>() + flight.unanswered,
-            0.5
-        );
-        assert!(flight.needs_terminal(2.0));
-        flight.unanswered = 0.0;
-        flight.answers.last_mut().unwrap().1 += 0.125;
-        assert!(flight.needs_terminal(1.25));
-        assert!(!flight.needs_terminal(1.25_f64.next_up()));
-    }
-}
-
-impl QueueContinuationLaw {
-    /// The exposure of an order that is still live `elapsed` seconds after
-    /// its command, whose survival `alive` is a nonincreasing step function
-    /// with steps at `knots` (increasing): each step of size w at θ is a
-    /// window of θ − elapsed seconds with weight w / alive(elapsed), read
-    /// linearly between the adjacent published windows. Unknown when a step
-    /// lies past the published windows or the estimated survival at
-    /// `elapsed` is zero.
-    pub(super) fn in_flight(
-        &self,
-        knots: &[f64],
-        alive: &dyn Fn(f64) -> Result<f64>,
-        elapsed: f64,
-    ) -> Result<InFlight> {
-        let nodes = self.windows.len() - 1;
-        let start = alive(elapsed)?;
-        if !(start >= 0.0 && start <= 1.0) {
-            return Err("Unknown: the command answer law's survival is not a probability".into());
-        }
-        if start == 0.0 {
-            return Err(
-                "Unknown: the published command clock has no conditional law at this age".into(),
-            );
-        }
-        let mut flight = InFlight {
-            answers: Vec::new(),
-            weights: vec![0.0; nodes + 1],
-            unanswered: 0.0,
-            seconds: 0.0,
-            alive: start,
-        };
-        let mut previous = start;
-        for &knot in knots.iter().filter(|&&knot| knot > elapsed) {
-            let current = alive(knot)?;
-            if !(0.0..=previous).contains(&current) {
-                return Err("Unknown: conditional command survival is not nonincreasing".into());
-            }
-            let weight = (previous - current) / start;
-            previous = current;
-            if weight <= 0.0 {
-                continue;
-            }
-            let remaining = knot - elapsed;
-            flight.answers.push((remaining, weight));
-            if !(remaining <= self.windows[nodes]) {
-                return Err(
-                    "Unknown: the command answer law outlasts the published in-flight windows"
-                        .into(),
-                );
-            }
-            let low = self.windows.partition_point(|&window| window <= remaining) - 1;
-            if low == nodes {
-                flight.weights[nodes] += weight;
-            } else {
-                let upper =
-                    (remaining - self.windows[low]) / (self.windows[low + 1] - self.windows[low]);
-                flight.weights[low] += weight * (1.0 - upper);
-                flight.weights[low + 1] += weight * upper;
-            }
-            flight.seconds += weight * remaining;
-        }
-        flight.unanswered = (previous / start).clamp(0.0, 1.0);
-        Ok(flight)
     }
 }
 
@@ -8438,8 +8609,8 @@ impl ContinuationLot {
 }
 
 /// The bin sums of a serving measure's tables that `ServicePmf::convolve`
-/// reads at position x with last = x − 1 (`QueueContinuation::lot_after`
-/// and `window_after`): for each read table and each bin [lower, upper]
+/// reads at position x with last = x − 1 (`QueueContinuation::lot_after`):
+/// for each read table and each bin [lower, upper]
 /// with lower ≤ x − 1, Σ_{i=x−min(upper, x−1)}^{x−lower} f(i), and for the
 /// geometric tail from `tail_start` ≤ x − 1, Σ_{i=1}^{x−start} r^{x−start−i}
 /// f(i). They depend only on the published tables and the bins, which the
@@ -8690,33 +8861,7 @@ impl QueueContinuation {
         })
     }
 
-    /// `window` after an aggregate trade of measure `measure` that did not
-    /// fill the lot, as `lot_after`.
-    pub(super) fn window_after(
-        &self,
-        node: usize,
-        measure: usize,
-        pmf: &ServicePmf,
-        impact: &ServicePmf,
-        carried: f64,
-        x: i64,
-    ) -> Result<(f64, f64)> {
-        self.require(x)?;
-        let tables = self.tables(measure)?;
-        let first = WINDOWS + WINDOW_TABLES * (node - 1);
-        let (k, k_mark) = (&tables[first], &tables[first + 1]);
-        let passed = self.convolve(measure, tables, pmf, first, x)? + pmf.zero() * k.value(x);
-        Ok((
-            passed,
-            self.convolve(measure, tables, pmf, first + 1, x)?
-                + pmf.zero() * k_mark.value(x)
-                + self.convolve(measure, tables, impact, first, x)?
-                + impact.zero() * k.value(x)
-                + carried * passed,
-        ))
-    }
-
-    /// Work of one `lot_after` or `window_after` with this quantity law.
+    /// Work of one `lot_after` with this quantity law.
     pub(super) fn work(pmf: &ServicePmf) -> usize {
         pmf.work().saturating_mul(10)
     }
@@ -8798,36 +8943,21 @@ impl QueueServiceLaw {
         }
     }
 
+    /// The longest supported event time in this review, with the scheduled
+    /// review length as a floor.
+    pub fn review_window_seconds(&self, review_seconds: f64) -> f64 {
+        self.events
+            .iter()
+            .map(|row| row.support_upper_seconds)
+            .fold(review_seconds, f64::max)
+    }
+
     /// Whether `InventoryReview::queue_continuation_requested` would solve
     /// (`request_queue_cover` asked for positions that are not held and
     /// were not tried): the thread that owns the solves asks before it
     /// builds a review for one.
     pub(crate) fn cover_requested(&self) -> bool {
         self.continuation.pending()
-    }
-
-    /// The live decision's reads of V below its clock under this law: its
-    /// review, at most `review_seconds` long (the authorized review every
-    /// live decision is cut to, and at least this review's longest row),
-    /// then a remainder's mean fill time
-    /// (`QueueContinuationLaw::fill_seconds`) or a command's flight. None
-    /// before the continuation is solved.
-    pub fn read_window_seconds(&self, review_seconds: f64) -> Option<f64> {
-        let longest = self
-            .events
-            .iter()
-            .map(|row| row.support_upper_seconds)
-            .fold(review_seconds, f64::max);
-        self.after_review_seconds().map(|after| longest + after)
-    }
-
-    /// The reads of V after the review: a remainder's longest mean fill
-    /// time or a command's flight. None before the continuation is solved.
-    pub fn after_review_seconds(&self) -> Option<f64> {
-        self.continuation
-            .state()
-            .0
-            .map(|solved| solved.fill_seconds.max(self.in_flight_seconds))
     }
 
     /// The share of the positions to its limits the continuation held with
@@ -8952,8 +9082,8 @@ pub(crate) struct ReferenceCycle {
     /// accepted.
     pub rows: Vec<CycleRow>,
     pub rejection: RejectionLaw,
-    /// The live decision's reads of V below its clock (review, then a remainder's mean fill time or a command's flight), seconds.
-    pub window_seconds: f64,
+    /// The longest supported event time of this quote's review, in seconds.
+    pub review_seconds: f64,
     /// The Post's own answer delay (`PostDelay`): the cycle of `rows`
     /// starts when the order enters the book.
     pub post: PostDelay,
@@ -9008,7 +9138,7 @@ pub(crate) struct PostDelay {
 /// keeps its own mass and its own first moment of σ; no successor is given
 /// the row's common mean duration). Lot j enters at x_j = a_τ + j, a_τ the
 /// queue ahead thinned by the removals to the row's time τ, and its uncut
-/// tables after the row are (W, C, F, D, R, C_R) (`row_step`); lots fill in
+/// tables after the row are (W, C, F, D, R, C_R) (`whole_by_row`); lots fill in
 /// queue order, so with W_0 = 1 and R_0 = D_0 = F_0 = C^R_0 = 0:
 /// - Keep fills every lot with W_L, at E[time; filled] = F_L;
 /// - the Keep phase ends on an own-side change with exactly j lots filled
@@ -9058,20 +9188,6 @@ pub(crate) struct CycleRow {
     /// with calendar nodes).
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
-    /// What the thinning of the Cancel answer law leaves open of this
-    /// row's cycle, absolute (not per unit of anything): the flight is
-    /// read as an expectation over the answer time at the published masses'
-    /// means (`cancel_flight`, `FlightMoment`), so these are second-order
-    /// in the masses' spread and zero where the flight's functions are
-    /// linear over each mass. `thinned_fills[k]` bounds the error of
-    /// P(F ≥ k) as `flight_fills[k]` bounds its variation; `thinned.money`
-    /// the error of the flight's money (edge and price change) as
-    /// `flight.money` its size; `thinned.seconds` the error of the ends'
-    /// time moments and of the seconds held and margined in the flight,
-    /// each of them within it. The law's `resolution` (statistical) still
-    /// reads the variations above.
-    pub thinned: FlightSlack,
-    pub thinned_fills: Vec<f64>,
     /// The mass of the row on which the policy's Cancel is never answered
     /// (the own-side changes times the answer law's share with no answer
     /// by its last step). The law above takes such an order as ended at
@@ -9092,19 +9208,17 @@ pub(crate) struct FlightSlack {
 }
 
 /// One branch of a reference cycle of probability `probability` from its
-/// lots' laws `steps` (lot j at j − 1: `QueueContinuation::row_step` of
+/// lots' laws `steps` (lot j at j − 1: `CalendarTables::whole_by_row` of
 /// the branch's first row, or `lot` for the whole cycle), the Cancel
 /// flight carried to its settled time (`flight` at `settled`: every answer
 /// step and in-flight window past), the edge per fill, the money of a
 /// lot-tick and the margin each lot adds (`margins`, from index 1)
-/// (`CycleRow`), with what the flight's reads leave open of the answer
-/// law's thinning (`moment`). Linear in `steps`, so the rows' branches mix
-/// into the whole cycle's.
+/// (`CycleRow`). Linear in `steps`, so the rows' branches mix into the
+/// whole cycle's.
 fn cycle_branch(
     probability: f64,
     steps: &[ContinuationLot],
     flight: &Flight,
-    moment: &FlightMoment,
     settled: f64,
     edge: f64,
     money_per_tick: f64,
@@ -9141,8 +9255,6 @@ fn cycle_branch(
         capital_seconds: 0.0,
         flight: FlightSlack::default(),
         flight_fills: vec![0.0; count + 1],
-        thinned: FlightSlack::default(),
-        thinned_fills: vec![0.0; count + 1],
         unanswered: 0.0,
     };
     // Lot j's tables, lot 0 filled at the Post.
@@ -9227,25 +9339,7 @@ fn cycle_branch(
             row.flight_fills[j + i] += receded * filled;
             row.flight.money += receded * filled * edge.abs()
                 + money_per_tick.abs() * (receded_mark.abs() * filled + receded * marked);
-            // The same reads' errors under the moment read: P(F ≥ j + i)
-            // reads the flight's fills of front position i, the money
-            // their edge and price change.
-            row.thinned_fills[j + i] += receded * moment.fills[i];
-            row.thinned.money += receded * moment.fills[i] * edge.abs()
-                + money_per_tick.abs()
-                    * (receded_mark.abs() * moment.fills[i] + receded * moment.mark[i]);
         }
-        // The ends' time moments read, per front position, the answer time
-        // times the fills and (the changes' own time) the fills alone, each
-        // position in two adjacent ends; the seconds held and margined read
-        // the front's time ∫K, again in two ends. Position 0 (the improving
-        // changes' whole read) is exact.
-        row.thinned.seconds += (0..=remaining)
-            .map(|i| {
-                2.0 * (receded * (moment.seconds[i] + moment.occupied[i])
-                    + receded_seconds * moment.fills[i])
-            })
-            .sum::<f64>();
     }
     row
 }
@@ -9295,9 +9389,6 @@ pub(crate) struct CycleLaw {
     pub seconds: f64,
     pub flight: FlightSlack,
     pub flight_fills: Vec<f64>,
-    /// `CycleRow::thinned`, `thinned_fills` over the accepted rows.
-    pub thinned: FlightSlack,
-    pub thinned_fills: Vec<f64>,
     /// Σ over the accepted rows of `CycleRow::unanswered`.
     pub unanswered: f64,
 }
@@ -9311,27 +9402,46 @@ fn lexicographic_negative((gain, score): (f64, f64), tolerance: f64) -> bool {
 impl ReferenceCycle {
     /// The cycle under `allocation`.
     pub(crate) fn law(&self, allocation: &CycleAllocation) -> Result<CycleLaw> {
+        if allocation.accepted.len() != self.rows.len() {
+            return Err("reference cycle allocation does not match its rows".into());
+        }
+        self.mix_rows(
+            self.rows.iter().zip(allocation.accepted.iter().copied()),
+            allocation.rejected,
+            allocation.rejected_seconds,
+        )
+    }
+
+    pub(crate) fn accepted_row_law(&self, index: usize) -> Result<CycleLaw> {
+        let row = self.rows.get(index).ok_or("reference cycle row is out of bounds")?;
+        self.mix_rows(std::iter::once((row, 1.0)), 0.0, 0.0)
+    }
+
+    fn mix_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a CycleRow, f64)>,
+        rejected: f64,
+        rejected_seconds: f64,
+    ) -> Result<CycleLaw> {
         let width = self.rows.first().map_or(0, |row| row.ended.len());
-        if allocation.accepted.len() != self.rows.len() || width < 2 {
+        if width < 2 {
             return Err("reference cycle allocation does not match its rows".into());
         }
         let mut law = CycleLaw {
             ended: vec![0.0; width],
             ended_seconds: vec![0.0; width],
             holding: vec![0.0; width],
-            rejected: allocation.rejected,
-            rejected_seconds: allocation.rejected_seconds,
+            rejected,
+            rejected_seconds,
             profit: 0.0,
-            requests: allocation.rejected,
-            capital_seconds: self.rejection.margin * allocation.rejected_seconds,
+            requests: rejected,
+            capital_seconds: self.rejection.margin * rejected_seconds,
             seconds: 0.0,
             flight: FlightSlack::default(),
             flight_fills: vec![0.0; width],
-            thinned: FlightSlack::default(),
-            thinned_fills: vec![0.0; width],
             unanswered: 0.0,
         };
-        for (row, &mass) in self.rows.iter().zip(&allocation.accepted) {
+        for (row, mass) in rows {
             if mass == 0.0 {
                 continue;
             }
@@ -9340,7 +9450,6 @@ impl ReferenceCycle {
                 law.ended_seconds[k] += mass * row.ended_seconds[k];
                 law.holding[k] += mass * row.holding[k];
                 law.flight_fills[k] += mass * row.flight_fills[k];
-                law.thinned_fills[k] += mass * row.thinned_fills[k];
             }
             law.profit += mass * row.profit;
             law.requests += mass * row.requests;
@@ -9348,10 +9457,8 @@ impl ReferenceCycle {
             law.unanswered += mass * row.unanswered;
             law.flight.seconds += mass * row.flight.seconds;
             law.flight.money += mass * row.flight.money;
-            law.thinned.seconds += mass * row.thinned.seconds;
-            law.thinned.money += mass * row.thinned.money;
         }
-        law.seconds = law.ended_seconds.iter().sum::<f64>() + allocation.rejected_seconds;
+        law.seconds = law.ended_seconds.iter().sum::<f64>() + rejected_seconds;
         if !(law.seconds.is_finite()
             && law.seconds > 0.0
             && law.profit.is_finite()
@@ -9721,6 +9828,145 @@ pub(crate) struct TruncationError {
     pub requests: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReferenceCycleKey {
+    origin: i64,
+    side: i8,
+    price: i64,
+    lots: i64,
+    queue: i64,
+    edge: u64,
+    money_per_tick: u64,
+    fee_width: u64,
+}
+
+type CachedReferenceCycle = (ReferenceCycleKey, std::sync::Arc<ReferenceCycle>);
+
+#[derive(Default)]
+struct ReferenceCycles {
+    table: std::sync::Weak<QueueContinuationLaw>,
+    entries: Vec<CachedReferenceCycle>,
+    cycle_bytes: usize,
+}
+
+impl ReferenceCycles {
+    fn retained_bytes(&self) -> usize {
+        self.cycle_bytes + self.entries.capacity() * std::mem::size_of::<CachedReferenceCycle>()
+    }
+
+    fn read(&self, key: ReferenceCycleKey) -> Option<std::sync::Arc<ReferenceCycle>> {
+        let index = self.entries.binary_search_by_key(&key, |entry| entry.0).ok()?;
+        Some(self.entries[index].1.clone())
+    }
+
+    fn remember(
+        &mut self,
+        key: ReferenceCycleKey,
+        cycle: &std::sync::Arc<ReferenceCycle>,
+        work: &mut dyn SolverWork,
+    ) {
+        const MAX_BYTES_PER_TABLE: usize = 512 * 1024;
+        let Err(index) = self.entries.binary_search_by_key(&key, |entry| entry.0) else {
+            return;
+        };
+        let bytes = cycle.retained_bytes();
+        let entry_bytes = std::mem::size_of::<CachedReferenceCycle>();
+        let available = MAX_BYTES_PER_TABLE.saturating_sub(self.retained_bytes());
+        if bytes > available {
+            return;
+        }
+        if self.entries.len() == self.entries.capacity() {
+            let grow = ((available - bytes) / entry_bytes).min(16);
+            if grow == 0
+                || work.reserve_memory(grow * entry_bytes).is_err()
+                || self.entries.try_reserve_exact(grow).is_err()
+            {
+                return;
+            }
+        }
+        // Account for the capacity actually granted by the allocator.
+        if self.retained_bytes().saturating_add(bytes) > MAX_BYTES_PER_TABLE {
+            *self = Self::default();
+            return;
+        }
+        self.entries.insert(index, (key, cycle.clone()));
+        self.cycle_bytes += bytes;
+    }
+}
+
+impl ReferenceCycle {
+    fn retained_bytes(&self) -> usize {
+        fn storage<T>(values: &Vec<T>) -> usize {
+            values.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+
+        let mut bytes = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
+        bytes = bytes.saturating_add(storage(&self.rejection.clock));
+        bytes = bytes.saturating_add(storage(&self.rows));
+        bytes = bytes.saturating_add(storage(&self.truncated));
+        let row_arrays = self.rows.iter().flat_map(|row| {
+            [&row.ended, &row.ended_seconds, &row.holding, &row.flight_fills]
+        });
+        let calendar_arrays = self.truncated.iter().flat_map(|cut| {
+            [
+                &cut.running, &cut.ended, &cut.ended_seconds, &cut.holding,
+                &cut.terminal, &cut.terminal_holding, &cut.ended_error,
+            ]
+        });
+        row_arrays.chain(calendar_arrays).map(storage).fold(bytes, usize::saturating_add)
+    }
+}
+
+/// Candidate cycles retained by the background worker. A weak identity
+/// ties each set to the exact solved table without retaining that table.
+#[derive(Default)]
+pub(crate) struct ReferenceCycleCache {
+    context: Option<(String, String)>,
+    tables: [ReferenceCycles; 2],
+}
+
+impl ReferenceCycleCache {
+    pub(crate) fn synchronize(
+        &mut self,
+        contract_sha256: &str,
+        execution: &ExecutionLaw,
+        work: &mut dyn SolverWork,
+    ) {
+        let clock = execution.confirmation_latency.as_ref()
+            .and_then(|latency| crate::joint::controller::fingerprint(latency).ok());
+        let Some(clock) = clock else {
+            *self = Self::default();
+            return;
+        };
+        if !self.context.as_ref().is_some_and(|(contract, held_clock)| {
+            contract == contract_sha256 && *held_clock == clock
+        }) {
+            self.tables = Default::default();
+        }
+        for slot in &mut self.tables {
+            if slot.table.strong_count() == 0 {
+                *slot = ReferenceCycles::default();
+            }
+        }
+        let retained = self.tables.iter().map(ReferenceCycles::retained_bytes).sum();
+        if work.reserve_memory(retained).is_err() {
+            *self = Self::default();
+        } else {
+            self.context = Some((contract_sha256.to_owned(), clock));
+        }
+    }
+
+    fn for_table(&mut self, table: &std::sync::Arc<QueueContinuationLaw>) -> Option<&mut ReferenceCycles> {
+        self.context.as_ref()?;
+        let slot = &mut self.tables[usize::from(table.calendar.len() > 1)];
+        let identity = std::sync::Arc::downgrade(table);
+        if !slot.table.ptr_eq(&identity) {
+            *slot = ReferenceCycles { table: identity, ..Default::default() };
+        }
+        Some(slot)
+    }
+}
+
 impl InventoryReview {
     /// The cycle of a quote of `lots` at `price` posted at this review's cut
     /// behind `ahead` lots, from `origin` lots of inventory (which sets the
@@ -9740,8 +9986,9 @@ impl InventoryReview {
         ahead: i64,
         origin: i64,
         fee: &super::reward::MakerFee,
+        cache: &mut ReferenceCycleCache,
         work: &mut dyn SolverWork,
-    ) -> Result<ReferenceCycle> {
+    ) -> Result<std::sync::Arc<ReferenceCycle>> {
         let count = usize::try_from(lots)
             .ok()
             .filter(|&count| count > 0)
@@ -9821,16 +10068,6 @@ impl InventoryReview {
             let (points, mean) = clock.post_answer_clock()?;
             (points, mean, 1.0)
         };
-        work.charge(receipts.len())?;
-        let mut rejection_clock = Vec::with_capacity(receipts.len());
-        let (mut from, mut below) = (0.0, 0.0);
-        for point in receipts {
-            if point.point > below {
-                rejection_clock.push((from, point.seconds, point.point - below));
-            }
-            (from, below) = (point.seconds, point.point);
-        }
-        let (last_receipt, below_receipts) = (from, below);
         if !(0..i64::MAX / 4).contains(&ahead) {
             return Err("Unknown: queue position outside the queue service law".into());
         }
@@ -9842,11 +10079,39 @@ impl InventoryReview {
         let solved = self.queue_continuation_calendar(&law, need, work)?;
         let side_index = usize::from(side > 0);
         let table = &solved.sides[side_index];
+        let u = self.money_per_lot_tick;
+        let s = f64::from(side);
+        let fees = fee
+            .split_lot(price)
+            .ok_or("Unknown: the reference quote's Maker fee is outside its numeric domain")?;
+        let edge = s * u * (self.point_reference_ticks()? - price as f64) - fees.upper;
+        let key = ReferenceCycleKey {
+            origin,
+            side,
+            price,
+            lots,
+            queue,
+            edge: edge.to_bits(),
+            money_per_tick: u.to_bits(),
+            fee_width: fees.width().to_bits(),
+        };
+        let held = cache.for_table(&solved);
+        if let Some(cycle) = held.as_ref().and_then(|cycles| cycles.read(key)) {
+            return Ok(cycle);
+        }
+        work.charge(receipts.len())?;
+        let mut rejection_clock = Vec::with_capacity(receipts.len());
+        let (mut from, mut below) = (0.0, 0.0);
+        for point in receipts {
+            if point.point > below {
+                rejection_clock.push((from, point.seconds, point.point - below));
+            }
+            (from, below) = (point.seconds, point.point);
+        }
+        let (last_receipt, below_receipts) = (from, below);
         let answers = clock.cancel_answers()?;
         // The Cancel flight carried to its answer: every answer step and
-        // in-flight window past. The windows are read at each answer mass
-        // and breakpoint for every front position, and each mass against
-        // every window for what its spread leaves open (`FlightMoment`).
+        // in-flight window past.
         let windows = &solved.windows;
         let last_knot = clock.in_flight_knots()?.last().copied().unwrap_or(0.0);
         if !(last_knot <= windows[windows.len() - 1]) {
@@ -9854,23 +10119,11 @@ impl InventoryReview {
                 "Unknown: the command answer law outlasts the published in-flight windows".into(),
             );
         }
-        work.charge(
-            flight_work(answers.len(), windows.len(), count).saturating_add(moment_work(
-                answers.len(),
-                windows.len(),
-                count,
-            )),
-        )?;
-        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(18 + 3 * windows.len()))?;
         let settled = last_knot.max(windows[windows.len() - 1]);
-        let flight = cancel_flight(table, windows, &answers, last_knot, count, settled, false)?;
-        let moment = FlightMoment::of(table, windows, &answers, count)?;
-        let u = self.money_per_lot_tick;
-        let s = f64::from(side);
-        let fees = fee
-            .split_lot(price)
-            .ok_or("Unknown: the reference quote's Maker fee is outside its numeric domain")?;
-        let edge = s * u * (self.point_reference_ticks()? - price as f64) - fees.upper;
+        let flight = ReferenceCancelFlights::read(
+            &mut self.reference_cancel[side_index], &solved, side_index, answers,
+            last_knot, settled, count, work,
+        )?;
         // The margin each lot adds over the one before it.
         let mut margins = Vec::with_capacity(count + 1);
         margins.push(0.0);
@@ -9937,7 +10190,6 @@ impl InventoryReview {
                 row.probability,
                 &steps,
                 &flight,
-                &moment,
                 settled,
                 edge,
                 s * u,
@@ -9949,12 +10201,8 @@ impl InventoryReview {
                 .chain(&row.ended_seconds)
                 .chain(&row.holding)
                 .chain(&row.flight_fills)
-                .chain(&row.thinned_fills)
                 .any(|value| !value.is_finite())
-                || !(row.profit.is_finite()
-                    && row.capital_seconds.is_finite()
-                    && row.thinned.seconds.is_finite()
-                    && row.thinned.money.is_finite())
+                || !(row.profit.is_finite() && row.capital_seconds.is_finite())
             {
                 return Err("Unknown: reference cycle row is not finite".into());
             }
@@ -9987,7 +10235,6 @@ impl InventoryReview {
                 1.0,
                 &steps,
                 &flight,
-                &moment,
                 settled,
                 edge,
                 s * u,
@@ -10061,15 +10308,13 @@ impl InventoryReview {
                 fixed,
                 margin: margins.iter().sum(),
             },
-            // The live decision's reads below its clock: its review's
-            // longest row, then a remainder's mean fill time or a command's
-            // flight (`select::score_live_candidates`).
-            window_seconds: law
+            // The quote's review support, used to size the published value
+            // calendar.
+            review_seconds: law
                 .events
                 .iter()
                 .map(|row| row.support_upper_seconds)
-                .fold(0.0, f64::max)
-                + solved.fill_seconds.max(law.in_flight_seconds),
+                .fold(0.0, f64::max),
             truncated: Vec::new(),
         };
         // The truncation (#660's finite-horizon values) at the support's
@@ -10152,6 +10397,10 @@ impl InventoryReview {
             for cut in &mut cycle.truncated {
                 cut.error.money += lots as f64 * cycle.split_fee_width;
             }
+        }
+        let cycle = std::sync::Arc::new(cycle);
+        if let Some(held) = held {
+            held.remember(key, &cycle, work);
         }
         Ok(cycle)
     }
@@ -10273,6 +10522,79 @@ struct Flight {
     /// K and K^C at θ themselves.
     window: Vec<f64>,
     window_mark: Vec<f64>,
+}
+
+/// The settled reference Cancel law is independent of price and inventory.
+/// A change of continuation or of the response clock invalidates its reads.
+pub(crate) struct ReferenceCancelFlights {
+    continuation: std::sync::Weak<QueueContinuationLaw>,
+    answers: Vec<super::model::AnswerMass>,
+    last_knot: u64,
+    bytes: usize,
+    flights: Vec<(usize, std::sync::Arc<Flight>)>,
+}
+
+impl ReferenceCancelFlights {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.bytes.saturating_add(self.flights.capacity()
+            .saturating_mul(std::mem::size_of::<(usize, std::sync::Arc<Flight>)>()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        slot: &mut Option<Self>,
+        continuation: &std::sync::Arc<QueueContinuationLaw>,
+        side: usize,
+        answers: Vec<super::model::AnswerMass>,
+        last_knot: f64,
+        settled: f64,
+        count: usize,
+        work: &mut dyn SolverWork,
+    ) -> Result<std::sync::Arc<Flight>> {
+        const MAX_BYTES: usize = 128 * 1024;
+        work.charge(answers.len().max(1))?;
+        let identity = std::sync::Arc::downgrade(continuation);
+        if slot.as_ref().is_none_or(|held| {
+            !held.continuation.ptr_eq(&identity) || held.last_knot != last_knot.to_bits()
+                || held.answers != answers
+        }) {
+            *slot = None;
+        }
+        if let Some(flight) = slot.as_ref().and_then(|held| {
+            held.flights.binary_search_by_key(&count, |entry| entry.0).ok()
+                .map(|index| &held.flights[index].1)
+        }) {
+            return Ok(flight.clone());
+        }
+        let windows = &continuation.windows;
+        work.charge(flight_work(answers.len(), windows.len(), count))?;
+        reserve_solver_items::<f64>(work, (count + 2).saturating_mul(18 + 3 * windows.len()))?;
+        let flight = std::sync::Arc::new(cancel_flight(
+            &continuation.sides[side], windows, &answers, last_knot, count, settled, false,
+        )?);
+        let answer_bytes = answers.capacity().saturating_mul(std::mem::size_of::<super::model::AnswerMass>());
+        // Flight owns fourteen vectors, each with count + 2 elements.
+        let flight_bytes = (count + 2).saturating_mul(14 * std::mem::size_of::<f64>())
+            .saturating_add(std::mem::size_of::<Flight>() + 4 * std::mem::size_of::<usize>());
+        let retained_bytes = slot.as_ref().map_or(answer_bytes, |held| held.bytes);
+        if retained_bytes.saturating_add(flight_bytes) <= MAX_BYTES {
+            let held = slot.get_or_insert_with(|| Self {
+                continuation: identity,
+                answers,
+                last_knot: last_knot.to_bits(),
+                bytes: answer_bytes,
+                flights: Vec::new(),
+            });
+            if work.reserve_memory(std::mem::size_of::<(usize, std::sync::Arc<Flight>)>()).is_ok()
+                && held.flights.try_reserve_exact(1).is_ok()
+            {
+                let index = held.flights.partition_point(|entry| entry.0 < count);
+                held.flights.insert(index, (count, flight.clone()));
+                held.bytes += flight_bytes;
+            }
+        }
+        Ok(flight)
+    }
 }
 
 /// (K, K^C, |K^C|⁺) of the front position i at each published window
@@ -11706,54 +12028,50 @@ impl PointRowReward {
 
 /// The hazards of one market state, with the first-arrival integrals of
 /// each time segment memoized across the live order configurations at a cut.
+#[derive(Debug, Clone)]
 pub(super) struct InventoryReviewKernel {
     channels: usize,
     /// The hazards of the step; None where the evidence leaves a rate
     /// Unknown, and then the review has no rows.
-    point: Option<PointHazards>,
-    point_cache: std::collections::HashMap<(u64, u64), PointIntegrals>,
-    /// Σ of the mass the quadratures of this cut left out of any one source
-    /// (`PointIntegrals::omitted`): a bound on the error of a row's mass.
-    omitted: f64,
+    point: Option<std::sync::Arc<PointHazards>>,
+    point_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(u64, u64), PointIntegrals>>>,
     /// Conditional price response at this cut's memory (K1), and the
     /// identity of the published response it was read from.
-    point_prices: Option<PointPrices>,
+    point_prices: Option<std::sync::Arc<PointPrices>>,
     price_response_version_sha256: Option<String>,
 }
 
 /// The published response read at one cut: cᵀΦ(L) once, Ψ(L; h_t), and
 /// each channel's quantity law weighted by its class mark. No row forms a
 /// response of its own.
+#[derive(Debug, Clone, PartialEq)]
 struct PointPrices {
     /// cᵀΦ(L), by memory coordinate (channel·K + decay).
-    response: Vec<f64>,
-    beta: Vec<f64>,
+    response: std::sync::Arc<[f64]>,
+    beta: std::sync::Arc<[f64]>,
     /// M̃ at the cut: mid + Ψ(L; h_t), ticks.
     reference_ticks: f64,
     /// Ψ(L; h_t), ticks.
     base_ticks: f64,
-    /// Ψ(L; h_t) − Ψ(L; h̄), the current memory's coordinate offset from
-    /// the representative-market inventory reference.
-    memory_offset_ticks: f64,
     carry_by_decay: Vec<f64>,
     /// Per channel, the law of the service quantity S of one aggregate
     /// trade weighted by d_i(S) + ḡ_i(S)·e_i, from the classes of the
     /// published response (`joint::response::ClassKey`, keyed on the trade's
     /// ordinary quantity with a class of none): the mean price change of a
     /// trade row before it is split by its touch outcome.
-    impact: Vec<ServicePmf>,
+    impact: std::sync::Arc<[ServicePmf]>,
     /// The same joint law split by the touch outcome of the trade, at
     /// measure 2·channel + changed: P(touch unchanged / changed | channel),
     /// and the service law and its mark weights conditional on each.
-    branch_mass: Vec<f64>,
-    branch_service: Vec<ServicePmf>,
-    branch_impact: Vec<ServicePmf>,
+    branch_mass: std::sync::Arc<[f64]>,
+    branch_service: std::sync::Arc<[ServicePmf]>,
+    branch_impact: std::sync::Arc<[ServicePmf]>,
     /// Conditional Hawkes memory-potential jump E[Ψ(L; G g) | service,
     /// touch branch], excluding the immediate BBO jump.
-    branch_memory_kick: Vec<ServicePmf>,
+    branch_memory_kick: std::sync::Arc<[ServicePmf]>,
     /// The same law weighted by the absolute class mark |d_i(S) + ḡ_i(S)·e_i|:
     /// the measure of |price change| per trade (`queue_continuation`'s |C|⁺).
-    branch_abs_impact: Vec<ServicePmf>,
+    branch_abs_impact: std::sync::Arc<[ServicePmf]>,
 }
 
 impl PointPrices {
@@ -11778,11 +12096,9 @@ impl PointPrices {
             })
             .collect();
         let base_ticks: f64 = carry_by_decay.iter().sum();
-        let representative_ticks = input.representative_potential_ticks?;
-        if !representative_ticks.is_finite() {
+        if !input.representative_potential_ticks?.is_finite() {
             return None;
         }
-        let memory_offset_ticks = base_ticks - representative_ticks;
         let mid_ticks = (input.touch.bid_ticks as f64 + input.touch.ask_ticks as f64) / 2.0;
         // The trade rows of every review carry every channel's marks, so a
         // class with mass but no attributed mark or touch outcome leaves the
@@ -11870,19 +12186,56 @@ impl PointPrices {
         (base_ticks.is_finite()
             && service.len() == input.law.parameters.channels.len())
         .then(|| Self {
-            response,
-            beta,
+            response: response.into(),
+            beta: beta.into(),
             reference_ticks: mid_ticks + base_ticks,
             base_ticks,
-            memory_offset_ticks,
             carry_by_decay,
-            impact,
-            branch_mass,
-            branch_service,
-            branch_impact,
-            branch_memory_kick,
-            branch_abs_impact,
+            impact: impact.into(),
+            branch_mass: branch_mass.into(),
+            branch_service: branch_service.into(),
+            branch_impact: branch_impact.into(),
+            branch_memory_kick: branch_memory_kick.into(),
+            branch_abs_impact: branch_abs_impact.into(),
         })
+    }
+
+    fn refresh_memory(&mut self, input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<()> {
+        let beta_count = self.beta.len();
+        if input.law.parameters.beta.as_slice() != self.beta.as_ref()
+            || self.response.len() != input.memory_h.len().saturating_mul(beta_count)
+            || self.carry_by_decay.len() != beta_count
+        {
+            return Err("public price basis changed during a memory-only update".into());
+        }
+        reserve_solver_items::<f64>(work, beta_count)?;
+        let carry_by_decay: Vec<f64> = (0..beta_count)
+            .map(|k| {
+                input
+                    .memory_h
+                    .iter()
+                    .enumerate()
+                    .map(|(j, channel)| self.response[j * beta_count + k] * channel[k])
+                    .sum()
+            })
+            .collect();
+        let base_ticks: f64 = carry_by_decay.iter().sum();
+        if carry_by_decay.iter().any(|value| !value.is_finite()) || !base_ticks.is_finite() {
+            return Err("public price memory update is not finite".into());
+        }
+        self.carry_by_decay = carry_by_decay;
+        self.base_ticks = base_ticks;
+        self.refresh_reference(&input.touch)
+    }
+
+    fn refresh_reference(&mut self, touch: &Touch) -> Result<()> {
+        let mid_ticks = (touch.bid_ticks as f64 + touch.ask_ticks as f64) / 2.0;
+        let reference_ticks = mid_ticks + self.base_ticks;
+        if !reference_ticks.is_finite() {
+            return Err("public price reference update is not finite".into());
+        }
+        self.reference_ticks = reference_ticks;
+        Ok(())
     }
 
     // First-arrival conditioning excludes every earlier jump. The
@@ -11896,7 +12249,7 @@ impl PointPrices {
     }
 
     fn memory_offset_at(&self, elapsed: f64) -> f64 {
-        self.memory_offset_ticks + self.carried_at(elapsed)
+        self.base_ticks + self.carried_at(elapsed)
     }
 
     fn price(&self, touch: &Touch, row: &StepRow, carried: f64) -> Result<PointPrice> {
@@ -11933,7 +12286,7 @@ impl PointPrices {
 }
 
 impl InventoryReviewKernel {
-    fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<(Self, Vec<StepRow>)> {
+    fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<(Self, std::sync::Arc<[StepRow]>)> {
         input.validate()?;
         let p = &input.law.parameters;
         let n = p.channels.len();
@@ -11967,46 +12320,21 @@ impl InventoryReviewKernel {
             ],
         )?;
         // The baseline of each channel: its logistic at the cut's covariates.
-        let baseline_points = p
-            .channels
-            .iter()
-            .map(|channel| {
-                let predictor: f64 = channel
-                    .weights
-                    .iter()
-                    .zip(input.features)
-                    .map(|(&weight, &feature)| weight * feature)
-                    .sum();
-                let logistic = if predictor >= 0.0 {
-                    1.0 / (1.0 + (-predictor).exp())
-                } else {
-                    predictor.exp() / (1.0 + predictor.exp())
-                };
-                (logistic * channel.cap).clamp(0.0, channel.cap)
-            })
-            .collect::<Vec<_>>();
-        // λ_i(u) = b_i + Σ_k c_ik e^{−β_k u}, from the filter's observed memory.
-        let mut coefficient_points = vec![vec![0.0_f64; p.beta.len()]; n];
-        for (i, row) in p.excitation.iter().enumerate() {
-            for (j, a) in row.iter().enumerate() {
-                for (k, v) in a.iter().enumerate() {
-                    coefficient_points[i][k] =
-                        (coefficient_points[i][k] + input.memory_h[j][k] * v).max(0.0);
-                }
-            }
-        }
+        let baseline_points = PointHazards::baseline_rates(input);
+        let coefficient_points = PointHazards::excitation_rates(input);
         for channel in &p.channels {
             validate_aggregate_quantity(&channel.marks)?;
         }
         let mut kernel = Self {
             channels: n,
-            point_prices: PointPrices::new(input),
+            point_prices: PointPrices::new(input).map(std::sync::Arc::new),
             price_response_version_sha256: input.price_response_version_sha256.map(str::to_owned),
-            point: PointHazards::new(input, &baseline_points, &coefficient_points),
-            point_cache: std::collections::HashMap::new(),
-            omitted: 0.0,
+            point: PointHazards::shift_law(input.execution).and_then(|shifts| {
+                PointHazards::new(baseline_points, coefficient_points, p.beta.clone(), shifts)
+            }).map(std::sync::Arc::new),
+            point_cache: Default::default(),
         };
-        let rows = kernel.review_rows(input, work)?;
+        let rows = kernel.review_rows(input, None, work)?;
         Ok((kernel, rows))
     }
 
@@ -12023,15 +12351,24 @@ impl InventoryReviewKernel {
             return Ok(None);
         };
         let key = (a.to_bits(), b.to_bits());
-        if let Some(integrals) = self.point_cache.get(&key) {
+        if let Ok(cache) = self.point_cache.try_lock()
+            && let Some(integrals) = cache.get(&key)
+        {
             return Ok(Some(integrals.clone()));
         }
         reserve_solver_items::<((u64, u64), PointIntegrals)>(work, 1)?;
         reserve_solver_items::<(f64, f64, f64)>(work, self.channels.saturating_add(2))?;
         let carry = self.point_prices.as_ref().map(|prices| prices.carry_by_decay.as_slice());
         let integrals = point.integrals(a, b, carry, work)?;
-        self.omitted += integrals.omitted;
-        self.point_cache.insert(key, integrals.clone());
+        const RETAINED_BYTES: usize = 512 * 1024;
+        let entry_bytes = std::mem::size_of::<((u64, u64), PointIntegrals)>()
+            .saturating_add(self.channels.saturating_mul(std::mem::size_of::<(f64, f64, f64)>()))
+            .saturating_mul(2);
+        if let Ok(mut cache) = self.point_cache.try_lock()
+            && cache.len() < RETAINED_BYTES / entry_bytes
+        {
+            cache.insert(key, integrals.clone());
+        }
         Ok(Some(integrals))
     }
 
@@ -12042,9 +12379,10 @@ impl InventoryReviewKernel {
     fn review_rows(
         &mut self,
         input: &KernelInput<'_>,
+        previous: Option<(f64, &[StepRow])>,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<StepRow>> {
-        // Called only during construction, with its validated input.
+    ) -> Result<std::sync::Arc<[StepRow]>> {
+        // Both construction and refresh provide validated inputs.
         let horizon = input.horizon_seconds;
         work.charge(ARRIVAL_BOUNDARIES_NS.len().saturating_add(2))?;
         reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().saturating_add(2))?;
@@ -12060,6 +12398,19 @@ impl InventoryReviewKernel {
         let unknown = || -> String {
             "Unknown: the cut has no point hazards (no covered touch exposure, or a rate that is not finite)".into()
         };
+        // Completed standard segments strictly before the old horizon
+        // have the same geometry and conditional moments at either cut.
+        // A partial terminal segment can differ even when its left edge matches.
+        let (reused, first_segment) = previous.map_or((&[][..], 0), |(old_horizon, rows)| {
+            let first_segment = breaks[1..].partition_point(|end| {
+                *end < old_horizon && *end < horizon
+            });
+            let through = breaks[first_segment];
+            let retained = rows.partition_point(|row| {
+                row.event != EventTag::Horizon && row.time_support_seconds.upper <= through
+            });
+            (&rows[..retained], first_segment)
+        });
         let (up_fraction, survival) = self
             .point
             .as_ref()
@@ -12067,12 +12418,12 @@ impl InventoryReviewKernel {
             .ok_or_else(unknown)?;
         let spread = input.touch.spread_ticks();
         let rows_per_segment = self.channels.saturating_add(4);
-        let capacity = (breaks.len() - 1)
+        let capacity = (breaks.len() - 1 - first_segment)
             .saturating_mul(rows_per_segment)
             .saturating_add(1);
         reserve_solver_items::<StepRow>(work, capacity)?;
         let mut rows = Vec::with_capacity(capacity);
-        for segment in breaks.windows(2) {
+        for segment in breaks[first_segment..].windows(2) {
             let (a, b) = (segment[0], segment[1]);
             if b <= a {
                 continue;
@@ -12171,9 +12522,12 @@ impl InventoryReviewKernel {
             // own service quantity law and price change, split here once for
             // every consumer.
             work.charge(rows.len().saturating_mul(2))?;
-            reserve_solver_items::<StepRow>(work, rows.len())?;
-            let mut split = Vec::with_capacity(rows.len().saturating_mul(2));
-            for row in rows.drain(..) {
+            let capacity = reused.len().saturating_add(rows.len().saturating_mul(2));
+            work.charge(reused.len())?;
+            reserve_solver_items::<StepRow>(work, capacity)?;
+            let mut split = Vec::with_capacity(capacity);
+            split.extend_from_slice(reused);
+            for row in rows {
                 let (EventTag::AggregateTrade { .. }, Some(channel)) =
                     (row.event, row.aggregate_channel)
                 else {
@@ -12211,8 +12565,93 @@ impl InventoryReviewKernel {
             // unsplit row would keep every order past a change the law
             // counts nowhere. No path values such a review.
             return Err("Unknown: no published joint law splits the review's trade rows by their touch outcome".into());
+        } else if !reused.is_empty() {
+            let capacity = reused.len().saturating_add(rows.len());
+            work.charge(reused.len())?;
+            reserve_solver_items::<StepRow>(work, capacity)?;
+            let mut combined = Vec::with_capacity(capacity);
+            combined.extend_from_slice(reused);
+            combined.extend(rows);
+            rows = combined;
         }
-        Ok(rows)
+        // The shared slice is allocated while the temporary vector is live.
+        reserve_solver_items::<StepRow>(work, rows.len())?;
+        reserve_solver_items::<usize>(work, 2)?;
+        Ok(rows.into())
+    }
+
+    fn with_condition(
+        &self,
+        input: &KernelInput<'_>,
+        memory_changed: bool,
+        shifts: ([f64; 2], [f64; 2]),
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        let previous = self
+            .point
+            .as_ref()
+            .ok_or("public condition kernel has no reusable Hawkes basis")?;
+        let parameters = &input.law.parameters;
+        let channels = parameters.channels.len();
+        let beta_count = parameters.beta.len();
+        let coefficient_count = channels.saturating_mul(beta_count);
+        let excitation_values = if memory_changed {
+            parameters.excitation.iter().flatten().map(Vec::len).sum::<usize>()
+        } else {
+            0
+        };
+        work.charge(excitation_values
+            .saturating_add(coefficient_count)
+            .saturating_add(channels))?;
+        reserve_solver_buffers(
+            work,
+            &[
+                (
+                    channels,
+                    std::mem::size_of::<f64>() + std::mem::size_of::<Vec<f64>>(),
+                ),
+                (coefficient_count, std::mem::size_of::<f64>()),
+                (beta_count, 2 * std::mem::size_of::<f64>()),
+                (std::mem::size_of::<PointHazards>() + 2 * std::mem::size_of::<usize>(), 1),
+                (self.price_response_version_sha256.as_ref().map_or(0, String::capacity), 1),
+            ],
+        )?;
+
+        // The structural key already matched covariates and the mark response.
+        let coefficients = if memory_changed {
+            PointHazards::excitation_rates(input)
+        } else {
+            previous.coefficients.clone()
+        };
+        let mut kernel = self.clone();
+        let densities_changed = previous.coefficients != coefficients || previous.shift != shifts.0;
+        if densities_changed || previous.up_fraction != shifts.1 {
+            let point = PointHazards::new(
+                previous.baseline.clone(), coefficients, previous.beta.clone(), shifts,
+            ).ok_or("Unknown: refreshed Hawkes point hazards are unavailable")?;
+            kernel.point = Some(std::sync::Arc::new(point));
+        }
+
+        let mut carry_changed = false;
+        if memory_changed
+            && let Some(prices) = self.point_prices.as_deref()
+            && let Some(updated) = kernel.point_prices.as_mut()
+        {
+            reserve_solver_items::<PointPrices>(work, 1)?;
+            reserve_solver_items::<f64>(work, prices.carry_by_decay.len())?;
+            let updated = std::sync::Arc::make_mut(updated);
+            updated.refresh_memory(input, work)?;
+            carry_changed = updated.carry_by_decay.iter().zip(&prices.carry_by_decay)
+                .any(|(new, old)| new.to_bits() != old.to_bits());
+        }
+        // The direction split is applied while building the rows. A change
+        // in the split alone leaves all segment moments valid.
+        if densities_changed || carry_changed {
+            work.reserve(std::mem::size_of_val(self.point_cache.as_ref())
+                + 2 * std::mem::size_of::<usize>())?;
+            kernel.point_cache = Default::default();
+        }
+        Ok(kernel)
     }
 }
 
@@ -12253,6 +12692,7 @@ impl KernelInput<'_> {
 /// Hawkes intensities λ_i(u) = μ_i + Σ_k c_ik e^{−β_k u} at the
 /// point baseline and the filter's memory state, and the touch-shift rates
 /// and up shares at their evidence estimates (counts over covered exposure).
+#[derive(Debug, Clone, PartialEq)]
 struct PointHazards {
     baseline: Vec<f64>,
     coefficients: Vec<Vec<f64>>,
@@ -12263,9 +12703,398 @@ struct PointHazards {
     up_fraction: [f64; 2],
 }
 
+#[derive(Clone, Copy, Default)]
+struct Compensated {
+    high: f64,
+    low: f64,
+}
+
+impl Compensated {
+    fn two_sum(a: f64, b: f64) -> Self {
+        let high = a + b;
+        let virtual_b = high - a;
+        let low = (a - (high - virtual_b)) + (b - virtual_b);
+        Self { high, low }
+    }
+
+    fn product(a: f64, b: f64) -> Self {
+        let high = a * b;
+        Self { high, low: a.mul_add(b, -high) }
+    }
+
+    fn difference(a: f64, b: f64) -> Self {
+        Self::two_sum(a, -b)
+    }
+
+    fn add(self, other: Self) -> Self {
+        let leading = Self::two_sum(self.high, other.high);
+        let trailing = Self::two_sum(self.low, other.low);
+        let correction = Self::two_sum(leading.low, trailing.high);
+        let combined = Self::two_sum(leading.high, correction.high);
+        let remainder = correction.low + trailing.low + combined.low;
+        Self::two_sum(combined.high, remainder)
+    }
+
+    fn scale(self, value: f64) -> Self {
+        Self::product(self.high, value).add(Self::product(self.low, value))
+    }
+
+    fn value(self) -> f64 {
+        self.high + self.low
+    }
+}
+
+/// A node depends on the decay parameters and its exact elapsed time.
+struct HawkesTimeNode {
+    time_bits: u64,
+    condition_version: u64,
+    decays: Vec<(f64, f64, f64)>,
+    compensator: Option<Compensated>,
+    survival: Option<(f64, f64)>,
+}
+
+impl HawkesTimeNode {
+    fn new(beta: &[f64], time: f64) -> Self {
+        let decays = beta.iter().map(|&rate| {
+            let exponent = -rate * time;
+            let change = exponent.exp_m1();
+            let integral = if exponent == 0.0 { time } else { -change / rate };
+            (exponent.exp(), integral, change)
+        }).collect();
+        Self { time_bits: time.to_bits(), condition_version: 0, decays, compensator: None, survival: None }
+    }
+
+    fn survival_at(&mut self, compensator: f64) -> f64 {
+        if let Some((previous, survival)) = self.survival {
+            let delta = compensator - previous;
+            if delta == 0.0 {
+                return survival;
+            }
+            if delta.abs() <= 0.5 && survival.is_normal() {
+                let updated = survival * (-delta).exp();
+                if updated.is_normal() && updated <= 1.0 {
+                    self.survival = Some((compensator, updated));
+                    return updated;
+                }
+            }
+        }
+        let survival = (-compensator).exp();
+        self.survival = Some((compensator, survival));
+        survival
+    }
+}
+
+const HAWKES_TIME_NODE_SLOTS: usize = 512;
+const HAWKES_CACHED_DECAY_LIMIT: usize = 16;
+const HAWKES_TIME_BASIS_MAX_PANEL_KEYS: usize = 32;
+const HAWKES_TIME_BASIS_MAX_PANEL_CAPACITY: usize = 512;
+const HAWKES_TIME_BASIS_MAX_RETAINED_BYTES: usize = 320 * 1024;
+const HAWKES_TIME_BASIS_CACHE_SLOTS: usize = 8;
+const HAWKES_COMPENSATOR_INCREMENT_LIMIT: u8 = 16;
+const HAWKES_TIME_BASIS_ALLOCATOR_OVERHEAD_BYTES: usize = 2 * 1024;
+
+static HAWKES_TIME_BASIS_CACHES_IN_USE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Default)]
+struct HawkesTimeBasis {
+    beta: Vec<f64>,
+    nodes: Vec<Option<HawkesTimeNode>>,
+    node_decay_capacity: usize,
+    node_allocations: usize,
+    panel_order: std::collections::VecDeque<(u64, u64)>,
+    panels: std::collections::HashMap<(u64, u64), Vec<(f64, f64)>>,
+    panel_count: usize,
+    condition: Option<(f64, Vec<f64>)>,
+    condition_version: u64,
+    condition_delta: Option<(Compensated, [Compensated; HAWKES_CACHED_DECAY_LIMIT])>,
+    condition_updates: u8,
+    cache_permitted: bool,
+}
+
+const HAWKES_TIME_BASIS_WORST_CASE_BYTES: usize =
+    std::mem::size_of::<HawkesTimeBasis>()
+        + HAWKES_TIME_NODE_SLOTS * std::mem::size_of::<Option<HawkesTimeNode>>()
+        + HAWKES_TIME_NODE_SLOTS
+            * HAWKES_CACHED_DECAY_LIMIT
+            * std::mem::size_of::<(f64, f64, f64)>()
+        + HAWKES_CACHED_DECAY_LIMIT * std::mem::size_of::<f64>()
+        + HAWKES_CACHED_DECAY_LIMIT * std::mem::size_of::<f64>()
+        + 128
+            * 2
+            * std::mem::size_of::<((u64, u64), Vec<(f64, f64)>)>()
+        + HAWKES_TIME_BASIS_MAX_PANEL_CAPACITY * std::mem::size_of::<(f64, f64)>()
+        + 64 * std::mem::size_of::<(u64, u64)>()
+        + (HAWKES_TIME_NODE_SLOTS + HAWKES_TIME_BASIS_MAX_PANEL_KEYS + 8) * 32
+        + HAWKES_TIME_BASIS_ALLOCATOR_OVERHEAD_BYTES;
+
+const _: () = assert!(HAWKES_TIME_BASIS_WORST_CASE_BYTES <= HAWKES_TIME_BASIS_MAX_RETAINED_BYTES);
+
+impl HawkesTimeBasis {
+    fn for_thread() -> Self {
+        let mut current = HAWKES_TIME_BASIS_CACHES_IN_USE
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let cache_permitted = loop {
+            if current >= HAWKES_TIME_BASIS_CACHE_SLOTS {
+                break false;
+            }
+            match HAWKES_TIME_BASIS_CACHES_IN_USE.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(updated) => current = updated,
+            }
+        };
+        let mut basis = Self::default();
+        basis.cache_permitted = cache_permitted;
+        basis
+    }
+
+    fn retained_storage_bytes(&self) -> usize {
+        let node_bytes = self.node_decay_capacity
+            .saturating_mul(std::mem::size_of::<(f64, f64, f64)>());
+        let panel_entries = std::mem::size_of::<((u64, u64), Vec<(f64, f64)>)>();
+        let panel_table_bytes = self
+            .panels
+            .capacity()
+            .saturating_mul(panel_entries)
+            .saturating_mul(2)
+            .saturating_add(32);
+        let panel_values = self.panel_count.saturating_mul(std::mem::size_of::<(f64, f64)>());
+        let condition_values = self.condition.as_ref().map_or(0, |(_, values)| {
+            values
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f64>())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.beta
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f64>()),
+            )
+            .saturating_add(
+                self.nodes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<HawkesTimeNode>>()),
+            )
+            .saturating_add(node_bytes)
+            .saturating_add(panel_table_bytes)
+            .saturating_add(panel_values)
+            .saturating_add(
+                self.panel_order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, u64)>()),
+            )
+            .saturating_add(condition_values)
+            .saturating_add(
+                self.node_allocations
+                    .saturating_add(self.panels.len())
+                    .saturating_add(8)
+                    .saturating_mul(32),
+            )
+            .saturating_add(HAWKES_TIME_BASIS_ALLOCATOR_OVERHEAD_BYTES)
+    }
+
+    fn clear_nodes(&mut self) {
+        self.nodes.clear();
+        self.node_decay_capacity = 0;
+        self.node_allocations = 0;
+    }
+
+    fn compensator(time: f64, baseline: f64, coefficients: &[f64], node: &HawkesTimeNode) -> Compensated {
+        node.decays.iter().zip(coefficients)
+            .fold(Compensated::product(baseline, time), |sum, (&(_, integral, _), &coefficient)| {
+                sum.add(Compensated::product(coefficient, integral))
+            })
+    }
+
+    fn synchronize_condition(&mut self, beta: &[f64], baseline: f64, coefficients: &[f64]) {
+        if beta.len() > HAWKES_CACHED_DECAY_LIMIT {
+            self.beta.clear();
+            self.clear_nodes();
+            self.condition = None;
+            self.condition_delta = None;
+            self.condition_updates = 0;
+            return;
+        }
+        if !self.cache_permitted {
+            return;
+        }
+        if self.nodes.is_empty() || self.beta != beta {
+            self.beta.clear();
+            self.beta.extend_from_slice(beta);
+            self.clear_nodes();
+            self.nodes.resize_with(HAWKES_TIME_NODE_SLOTS, || None);
+            self.condition = None;
+            self.condition_delta = None;
+            self.condition_updates = 0;
+        }
+        let changed = self.condition.as_ref().is_none_or(|(old_baseline, old_coefficients)| {
+            *old_baseline != baseline || old_coefficients != coefficients
+        });
+        if !changed {
+            return;
+        }
+        self.condition_version = self.condition_version.wrapping_add(1);
+        if self.condition_version == 0 {
+            self.clear_nodes();
+            self.nodes.resize_with(HAWKES_TIME_NODE_SLOTS, || None);
+        }
+        if let Some((old_baseline, old_coefficients)) = self.condition.as_mut() {
+            let full_refresh = self.condition_updates >= HAWKES_COMPENSATOR_INCREMENT_LIMIT
+                || old_coefficients.len() != coefficients.len();
+            self.condition_delta = (!full_refresh).then(|| {
+                let mut deltas = [Compensated::default(); HAWKES_CACHED_DECAY_LIMIT];
+                for (delta, (&old, &new)) in deltas.iter_mut().zip(old_coefficients.iter().zip(coefficients)) {
+                    *delta = Compensated::difference(new, old);
+                }
+                (Compensated::difference(baseline, *old_baseline), deltas)
+            });
+            self.condition_updates = if full_refresh {
+                0
+            } else {
+                self.condition_updates.saturating_add(1)
+            };
+            *old_baseline = baseline;
+            old_coefficients.clear();
+            old_coefficients.extend_from_slice(coefficients);
+            return;
+        }
+        self.condition = Some((baseline, coefficients.to_vec()));
+        self.condition_updates = 0;
+    }
+
+    fn panel_partition(
+        &mut self,
+        a: f64,
+        b: f64,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Vec<(f64, f64)>>> {
+        if !self.cache_permitted {
+            return Ok(None);
+        }
+        let key = (a.to_bits(), b.to_bits());
+        let Some(partition) = self.panels.get(&key) else {
+            return Ok(None);
+        };
+        reserve_solver_items::<(f64, f64)>(work, partition.len())?;
+        let partition = partition.clone();
+        if let Some(position) = self.panel_order.iter().position(|&existing| existing == key) {
+            self.panel_order.remove(position);
+            self.panel_order.push_back(key);
+        }
+        Ok(Some(partition))
+    }
+
+    fn retain_panel_partition(&mut self, a: f64, b: f64, partition: Vec<(f64, f64)>) {
+        if !self.cache_permitted
+            || partition.is_empty()
+            || partition.capacity() > HAWKES_TIME_BASIS_MAX_PANEL_CAPACITY
+        {
+            return;
+        }
+        let key = (a.to_bits(), b.to_bits());
+        if let Some(previous) = self.panels.remove(&key) {
+            self.panel_count = self.panel_count.saturating_sub(previous.capacity());
+            self.panel_order.retain(|&existing| existing != key);
+        }
+        while self.panels.len() >= HAWKES_TIME_BASIS_MAX_PANEL_KEYS
+            || self.panel_count.saturating_add(partition.capacity())
+                > HAWKES_TIME_BASIS_MAX_PANEL_CAPACITY
+        {
+            let Some(oldest) = self.panel_order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.panels.remove(&oldest) {
+                self.panel_count = self.panel_count.saturating_sub(previous.capacity());
+            }
+        }
+        self.panel_count = self.panel_count.saturating_add(partition.capacity());
+        self.panels.insert(key, partition);
+        self.panel_order.push_back(key);
+        while self.retained_storage_bytes() > HAWKES_TIME_BASIS_MAX_RETAINED_BYTES {
+            let Some(oldest) = self.panel_order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.panels.remove(&oldest) {
+                self.panel_count = self.panel_count.saturating_sub(previous.capacity());
+            }
+        }
+    }
+
+    fn evaluate<T>(
+        &mut self,
+        beta: &[f64],
+        time: f64,
+        baseline: f64,
+        coefficients: &[f64],
+        read: impl FnOnce(&HawkesTimeNode, f64) -> T,
+    ) -> T {
+        if !self.cache_permitted || beta.len() > HAWKES_CACHED_DECAY_LIMIT {
+            let node = HawkesTimeNode::new(beta, time);
+            let compensator = Self::compensator(time, baseline, coefficients, &node);
+            return read(&node, (-compensator.value()).exp());
+        }
+        let bits = time.to_bits();
+        let mixed = (bits ^ (bits >> 32)).wrapping_mul(0x9e3779b97f4a7c15);
+        let index = (mixed >> (64 - HAWKES_TIME_NODE_SLOTS.ilog2())) as usize;
+        let slot = &mut self.nodes[index];
+        if slot.as_ref().is_none_or(|node| node.time_bits != bits) {
+            let node = HawkesTimeNode::new(beta, time);
+            let old_capacity = slot.as_ref().map_or(0, |old| old.decays.capacity());
+            let new_capacity = node.decays.capacity();
+            self.node_decay_capacity = self.node_decay_capacity - old_capacity + new_capacity;
+            self.node_allocations = self.node_allocations - usize::from(old_capacity > 0)
+                + usize::from(new_capacity > 0);
+            *slot = Some(node);
+        }
+        let node = slot.as_mut().expect("the time node was installed");
+        let updated = match node.compensator {
+            Some(held) if node.condition_version == self.condition_version => Some(held),
+            Some(held) if node.condition_version.wrapping_add(1) == self.condition_version => {
+                self.condition_delta.as_ref().map(|(base, rates)| {
+                    node.decays.iter().zip(rates).fold(held.add(base.scale(time)),
+                        |sum, (&(_, integral, _), &rate)| sum.add(rate.scale(integral)))
+                }).filter(|value| value.value().is_finite() && value.value() >= 0.0)
+            }
+            _ => None,
+        };
+        let compensator = updated.unwrap_or_else(|| {
+            node.survival = None;
+            Self::compensator(time, baseline, coefficients, node)
+        });
+        node.compensator = Some(compensator);
+        node.condition_version = self.condition_version;
+        let survival = node.survival_at(compensator.value());
+        read(node, survival)
+    }
+}
+
+thread_local! {
+    // Shared by successive reviews on each worker. Only the time basis is
+    // retained. Each cache has a fixed size bound and the process leases only
+    // a bounded number. Every visit uses this cut's rates, carry and error checks.
+    static HAWKES_TIME_BASIS: std::cell::RefCell<HawkesTimeBasis> =
+        std::cell::RefCell::new(HawkesTimeBasis::for_thread());
+}
+
+impl Drop for HawkesTimeBasis {
+    fn drop(&mut self) {
+        if self.cache_permitted {
+            HAWKES_TIME_BASIS_CACHES_IN_USE.fetch_sub(
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 /// First-arrival mass, first time moment and signed carry moment
 /// ∫ λ S (Ψ(e^{−Bu}h) − Ψ(h)) du, per channel and touch-shift side.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct PointIntegrals {
     channels: Vec<(f64, f64, f64)>,
     shifts: [(f64, f64, f64); 2],
@@ -12355,9 +13184,50 @@ impl PointHazards {
         Some(([rate(0), rate(1)], [up(0), up(1)]))
     }
 
-    fn new(input: &KernelInput<'_>, baseline: &[f64], coefficients: &[Vec<f64>]) -> Option<Self> {
-        let (shift, up_fraction) = Self::shift_law(input.execution)?;
-        let beta = input.law.parameters.beta.clone();
+    fn baseline_rates(input: &KernelInput<'_>) -> Vec<f64> {
+        input.law.parameters
+            .channels
+            .iter()
+            .map(|channel| {
+                let predictor: f64 = channel
+                    .weights
+                    .iter()
+                    .zip(input.features)
+                    .map(|(&weight, &feature)| weight * feature)
+                    .sum();
+                let logistic = if predictor >= 0.0 {
+                    1.0 / (1.0 + (-predictor).exp())
+                } else {
+                    predictor.exp() / (1.0 + predictor.exp())
+                };
+                (logistic * channel.cap).clamp(0.0, channel.cap)
+            })
+            .collect()
+    }
+
+    fn excitation_rates(input: &KernelInput<'_>) -> Vec<Vec<f64>> {
+        let parameters = &input.law.parameters;
+        let channels = parameters.channels.len();
+        let beta_count = parameters.beta.len();
+        let mut coefficients = vec![vec![0.0_f64; beta_count]; channels];
+        for (target, row) in parameters.excitation.iter().enumerate() {
+            for (source, decays) in row.iter().enumerate() {
+                for (decay, weight) in decays.iter().enumerate() {
+                    coefficients[target][decay] = (coefficients[target][decay]
+                        + input.memory_h[source][decay] * weight)
+                        .max(0.0);
+                }
+            }
+        }
+        coefficients
+    }
+
+    fn new(
+        baseline: Vec<f64>,
+        coefficients: Vec<Vec<f64>>,
+        beta: Vec<f64>,
+        (shift, up_fraction): ([f64; 2], [f64; 2]),
+    ) -> Option<Self> {
         if baseline
             .iter()
             .chain(coefficients.iter().flatten())
@@ -12375,8 +13245,8 @@ impl PointHazards {
             return None;
         }
         Some(Self {
-            baseline: baseline.to_vec(),
-            coefficients: coefficients.to_vec(),
+            baseline,
+            coefficients,
             total_baseline,
             total_coefficients,
             beta,
@@ -12527,29 +13397,43 @@ impl PointHazards {
             scales.extend(std::iter::repeat_n(start * gain, width));
             scales.extend(std::iter::repeat_n(start * loss, width));
         }
-        let (basis, left_out) =
-            gauss_kronrod(a, b, &scales, work, &mut |time, values: &mut [f64]| {
-                let (mut gain, mut loss) = (0.0, 0.0);
-                if let Some(carry) = carry {
-                    for (&beta, &held) in self.beta.iter().zip(carry) {
-                        let moved = held * (-beta * time).exp_m1();
-                        gain += moved.max(0.0);
-                        loss += (-moved).max(0.0);
-                    }
-                }
-                let survival = self.survival(time);
-                for (k, weighted) in std::iter::once(survival)
-                    .chain(self.beta.iter().map(|&beta| (-beta * time).exp() * survival))
-                    .enumerate()
-                {
-                    values[k] = weighted;
-                    values[width + k] = time * weighted;
-                    if carry.is_some() {
-                        values[2 * width + k] = gain * weighted;
-                        values[3 * width + k] = loss * weighted;
-                    }
-                }
-            })?;
+        let (basis, left_out) = HAWKES_TIME_BASIS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.synchronize_condition(&self.beta, self.total_baseline, &self.total_coefficients);
+            let initial_panels = cache
+                .panel_partition(a, b, work)?
+                .unwrap_or_else(|| vec![(a, b)]);
+            let (basis, left_out, panels) = gauss_kronrod_with_panels(
+                a, b, &scales, initial_panels, work, &mut |time, values: &mut [f64]| {
+                    cache.evaluate(
+                        &self.beta, time, self.total_baseline, &self.total_coefficients,
+                        |node, survival| {
+                        let (mut gain, mut loss) = (0.0, 0.0);
+                        if let Some(carry) = carry {
+                            for (&(_, _, change), &held) in node.decays.iter().zip(carry) {
+                                let moved = held * change;
+                                gain += moved.max(0.0);
+                                loss += (-moved).max(0.0);
+                            }
+                        }
+                        for (k, weighted) in std::iter::once(survival)
+                            .chain(node.decays.iter().map(|&(decay, _, _)| decay * survival))
+                            .enumerate()
+                        {
+                            values[k] = weighted;
+                            values[width + k] = time * weighted;
+                            if carry.is_some() {
+                                values[2 * width + k] = gain * weighted;
+                                values[3 * width + k] = loss * weighted;
+                            }
+                        }
+                        },
+                    );
+                },
+            )?;
+            cache.retain_panel_partition(a, b, panels);
+            Ok::<_, String>((basis, left_out))
+        })?;
         let source = |baseline: f64, coefficients: &[f64]| {
             let integrate = |offset: usize| {
                 basis[offset] * baseline
@@ -12667,6 +13551,20 @@ fn gauss_kronrod(
     work: &mut dyn SolverWork,
     integrand: &mut dyn FnMut(f64, &mut [f64]),
 ) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (basis, omitted, _) = gauss_kronrod_with_panels(
+        a, b, scales, vec![(a, b)], work, integrand,
+    )?;
+    Ok((basis, omitted))
+}
+
+fn gauss_kronrod_with_panels(
+    a: f64,
+    b: f64,
+    scales: &[f64],
+    mut panels: Vec<(f64, f64)>,
+    work: &mut dyn SolverWork,
+    integrand: &mut dyn FnMut(f64, &mut [f64]),
+) -> Result<(Vec<f64>, Vec<f64>, Vec<(f64, f64)>)> {
     let dimension = scales.len();
     if !(a.is_finite() && b.is_finite() && a <= b) {
         return Err("invalid point quadrature segment".into());
@@ -12677,12 +13575,24 @@ fn gauss_kronrod(
     let mut total = vec![0.0; dimension];
     let mut omitted = vec![0.0; dimension];
     if a == b {
-        return Ok((total, omitted));
+        return Ok((total, omitted, Vec::new()));
     }
     let rounding = KRONROD_NODES.len() as f64 * 2.0 * f64::EPSILON;
     let floor = f64::MIN_POSITIVE / f64::EPSILON;
     let resolution = |total: f64| floor.max(f64::EPSILON * total.abs());
-    let mut panels = vec![(a, b)];
+    panels.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut expected_left = a;
+    for &(left, right) in &panels {
+        if left.to_bits() != expected_left.to_bits() || !(right > left && right <= b) {
+            panels = vec![(a, b)];
+            break;
+        }
+        expected_left = right;
+    }
+    if expected_left.to_bits() != b.to_bits() {
+        panels = vec![(a, b)];
+    }
+    let mut completed_panels = Vec::with_capacity(panels.len());
     let mut values = vec![0.0; dimension];
     let mut kronrod = vec![0.0; dimension];
     let mut gauss = vec![0.0; dimension];
@@ -12701,6 +13611,7 @@ fn gauss_kronrod(
                     .add(Interval::point(bound))?
                     .upper;
             }
+            completed_panels.push((left, right));
             continue;
         }
         work.charge(2 * KRONROD_NODES.len() - 1)?;
@@ -12754,12 +13665,14 @@ fn gauss_kronrod(
                 omitted[component] = error.upper;
                 total[component] = rounded_total;
             }
+            completed_panels.push((left, right));
         } else {
             panels.push((center, right));
             panels.push((left, center));
         }
     }
-    Ok((total, omitted))
+    completed_panels.sort_by(|left, right| left.0.total_cmp(&right.0));
+    Ok((total, omitted, completed_panels))
 }
 
 /// A public aggregate channel describes one notification at one price.
@@ -13328,7 +14241,7 @@ mod cycle_row_tests {
     }
 
     /// Every class of first row against the whole tables: the rows'
-    /// branches mix into the cycle the tables give (`row_step`,
+    /// branches mix into the cycle the tables give (`whole_by_row`,
     /// `cycle_branch`), on both sides and over positions with removal.
     #[test]
     fn rows_mix_into_the_whole_cycle() {
@@ -13445,14 +14358,13 @@ mod cycle_row_tests {
                     })
                     .collect()
             };
-            let whole = cycle_branch(1.0, &steps(None), &flight, &moment, 0.3, 0.7, 1.3, &margins);
+            let whole = cycle_branch(1.0, &steps(None), &flight, 0.3, 0.7, 1.3, &margins);
             let branches: Vec<_> = (0..rows.len())
                 .map(|index| {
                     cycle_branch(
                         rows[index].probability,
                         &steps(Some(index)),
                         &flight,
-                        &moment,
                         0.3,
                         0.7,
                         1.3,
@@ -13492,10 +14404,6 @@ mod cycle_row_tests {
                 assert!(
                     close(mix(&|row| row.flight_fills[k]), whole.flight_fills[k]),
                     "side {side} flight fills {k}"
-                );
-                assert!(
-                    close(mix(&|row| row.thinned_fills[k]), whole.thinned_fills[k]),
-                    "side {side} thinned fills {k}"
                 );
             }
             // The ends' time moments by entry: each kind of end reads its
@@ -13550,8 +14458,6 @@ mod cycle_row_tests {
             capital_seconds: 0.0,
             flight: FlightSlack::default(),
             flight_fills: vec![0.0; 2],
-            thinned: FlightSlack::default(),
-            thinned_fills: vec![0.0; 2],
             unanswered: 0.0,
         };
         let cycle = ReferenceCycle {
@@ -13565,7 +14471,7 @@ mod cycle_row_tests {
                 fixed: false,
                 margin: 1.0,
             },
-            window_seconds: 1.0,
+            review_seconds: 1.0,
             post: PostDelay {
                 seconds: (0.0, 0.0),
                 widened: 0.0,
@@ -13794,8 +14700,7 @@ mod calendar_collocation_tests {
                     whole[CAL_FILL]
                 );
                 // The whole law as a lot: W, and F = E[time of the fill;
-                // filled] = (x/μ)(λ/μ)ˣ; without removal the rows' mean
-                // times change no probability.
+                // filled] = (x/μ)(λ/μ)ˣ.
                 let (lot, lot_error) = tables.whole(x).unwrap();
                 assert_eq!(lot.fill.to_bits(), whole[CAL_FILL].to_bits());
                 let fill_seconds = x as f64 / mu * ratio;
@@ -13805,7 +14710,6 @@ mod calendar_collocation_tests {
                     lot.fill_seconds,
                     lot_error.fill_seconds
                 );
-                assert_eq!(tables.row_mean_bound(x).unwrap(), 0.0);
                 // The whole law by first row sums to the whole law, every
                 // row's part in its own place (four rows here).
                 let mut by_rows = super::ContinuationLot::default();

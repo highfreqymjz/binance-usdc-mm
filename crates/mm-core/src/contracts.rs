@@ -280,7 +280,7 @@ impl Contract {
             .ok_or_else(|| "margin reserve overflow".into())
     }
 
-    pub(crate) fn position_margin_at_mark(&self, position: i64, mark: i64) -> Result<i128> {
+    pub fn position_margin_at_mark(&self, position: i64, mark: i64) -> Result<i128> {
         let held = position.checked_abs().ok_or("economic position overflow")?;
         self.margin_requirement(self.notional(mark, held)?)
     }
@@ -296,7 +296,8 @@ impl Contract {
         let aligned = i128::from(position) * i128::from(side);
         let before = i64::try_from(aligned.max(0)).map_err(|_| "economic position overflow")?;
         let after = i64::try_from((aligned + i128::from(quantity)).max(0)).map_err(|_| "economic order overflow")?;
-        Ok(self.margin_requirement(self.notional(price, after)?)? - self.margin_requirement(self.notional(price, before)?)?)
+        Ok((self.margin_requirement(self.notional(price, after)?)?
+            - self.margin_requirement(self.notional(price, before)?)?).max(0))
     }
 }
 impl Contract {

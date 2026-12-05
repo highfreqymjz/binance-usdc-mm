@@ -194,6 +194,8 @@ pub struct Coverage {
     pub completed_ns: u64,
     pub private_watermarks: BTreeMap<String, u64>,
     pub fills_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_history_ms: Option<[u64; 2]>,
     pub cash_complete: bool,
     pub orders_complete: bool,
     /// Independent account valuation in the contract money unit; not a copy of core cash.
@@ -244,6 +246,9 @@ pub fn snapshot(
             total: o.total,
             filled: o.filled,
             terminal: o.terminal,
+            terminal_observed_by_ms: o.updated_ms.filter(|&ms| {
+                o.terminal && ms > 0 && o.placed_ms.is_none_or(|placed| ms >= placed)
+            }),
         });
     }
     Ok(Snapshot {
@@ -253,6 +258,7 @@ pub fn snapshot(
         private_watermarks: coverage.private_watermarks,
         complete_orders: coverage.orders_complete,
         complete_fills: coverage.fills_complete,
+        fill_history_ms: coverage.fill_history_ms,
         complete_cash: coverage.cash_complete,
         position: coverage.position,
         equivalent_cash: coverage.equivalent_cash,

@@ -910,7 +910,8 @@ impl DisposalLaw {
         let scale = 10_f64.powi(i32::from(contract.money_decimals));
         let tick_money = contract.notional(units.tick, units.lot)? as f64 / scale;
         let mark = state.official_mark.as_ref().ok_or("Unknown: exit valuation needs a current Official Mark")?;
-        let mark_money = contract.notional(mark.price_atoms, units.lot)? as f64 / scale;
+        let mark_money = state.official_mark_point_money_per_lot()?
+            .ok_or("Unknown: exit valuation needs a current Official Mark")?;
         let touch = state.external_touch()?;
         let mid_ticks = (touch.bid_ticks as f64 + touch.ask_ticks as f64) / 2.0;
         let mid_money = mid_ticks * tick_money;
@@ -927,7 +928,7 @@ impl DisposalLaw {
         let margin = (0..=tracked).map(|lots| -> Result<f64> {
             let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(units.lot))
                 .ok_or("exit margin quantity overflow")?;
-            Ok(contract.required_margin(contract.notional(margin_atoms, quantity)?)? as f64 / scale)
+            Ok(contract.position_margin_at_mark(quantity, margin_atoms)? as f64 / scale)
         }).collect::<Result<Vec<f64>>>()?;
         let variance = variance.filter(|rate| rate.is_finite() && *rate >= 0.0);
         // Ticks from the mid to the covered boundary on each reducing side.
@@ -1037,8 +1038,8 @@ impl DisposalLaw {
         // what the solve budget let each side compute.
         let computed: Vec<Option<(usize, bool)>> = sides.iter()
             .map(|side| side.as_ref().map(|side: &SideLaw| (side.valid, side.remainder.is_some()))).collect();
-        let identity = fingerprint(&("exit-depth-law-v6-independent-draw-truncated-at-window", law.digest(),
-            contract, mark.price_atoms, margin_atoms, touch.bid_ticks, touch.ask_ticks,
+        let identity = fingerprint(&("exit-depth-law-v7-native-mark-economic-margin", law.digest(),
+            contract, mark.exact_atoms()?, margin_atoms, touch.bid_ticks, touch.ask_ticks,
             state.book.coverage.as_ref().map(|coverage| (coverage.bid_floor, coverage.ask_ceiling)),
             state.book.invalid.is_some(), fees.taker_fee_millibp, variance, horizon, computed))?;
         Ok(Self { tick_money, mid_money, mark_money, taker_rate, sides, identity })

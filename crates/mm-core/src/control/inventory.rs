@@ -1,4 +1,4 @@
-use super::interval::Interval;
+use super::interval::{exact_signed_unit_atoms_sum_to_zero, Interval};
 use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -351,12 +351,9 @@ pub struct InventoryValues {
     /// with their own errors, the truncation law's own error, and an affine
     /// extension's range (zero at the terminal node, which is exact).
     value_errors: Vec<Vec<f64>>,
-    /// Legacy snapshot field. It supplies no evidence for a numerical read.
-    proved: bool,
     /// A local, in-memory certificate for each time segment and adjacent
     /// inventory pair. `None` means that pair has no strict bound. It is
-    /// omitted from snapshots so a deserialized legacy value can never
-    /// inherit a certificate whose dependencies were not revalidated.
+    /// omitted from snapshots and cannot be inherited across publications.
     #[serde(skip)]
     strict_step_errors: Vec<Vec<Option<f64>>>,
     /// Per adjacent pair (n, n + 1) of the lattice, the far part of the
@@ -1144,24 +1141,6 @@ impl PointValueStrip<'_> {
         &self.steps
     }
 
-    /// Whether these actual value reads have a strict bound for each
-    /// adjacent inventory pair in the half-open range of pair lows.
-    pub(crate) fn certified_pairs(&self, pairs: std::ops::Range<i64>) -> bool {
-        if pairs.start > pairs.end {
-            return false;
-        }
-        let index = |lots: i64| {
-            usize::try_from(i128::from(lots) - i128::from(self.first_lots)).ok()
-        };
-        let (Some(first), Some(end)) = (index(pairs.start), index(pairs.end)) else {
-            return false;
-        };
-        if first > end || end > self.certified_steps.len() {
-            return false;
-        }
-        self.certified_steps[first..end].iter().all(Option::is_some)
-    }
-
     /// Whether every adjacent pair in this already-local value strip has a
     /// strict bound across its covered time window.
     pub(crate) fn certified(&self) -> bool {
@@ -1206,7 +1185,13 @@ impl PointValueStrip<'_> {
     /// the measure leaves the strip, or it crosses closed classes far from
     /// every boundary. The result inherits the published status of its
     /// adjacent-pair errors and does not certify those inputs by itself.
-    pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<f64> {
+    /// The bound and whether every adjacent inventory error it actually
+    /// crosses came from a strict certificate. Exact zero mass needs no
+    /// absolute-value correction. A multi-point read is strict only when
+    /// every adjacent pair with nonzero outward crossing weight has its own
+    /// strict certificate. A zero-width measure has no adjacent-pair evidence
+    /// and cannot qualify an action by vacuity.
+    pub(crate) fn signed_error(&self, masses: &[(i64, f64)]) -> Result<(f64, bool)> {
         if masses.len() == 2
             && masses[0].1.is_finite()
             && masses[1].1.is_finite()
@@ -1221,7 +1206,7 @@ impl PointValueStrip<'_> {
             let first = index(masses[0].0)?;
             let second = index(masses[1].0)?;
             if masses[0].1 == 0.0 || first == second {
-                return Ok(0.0);
+                return Ok((0.0, false));
             }
             let (low, high) = (first.min(second), first.max(second));
             if self.cross.get(low..high).is_none_or(|pairs| pairs.iter().any(|&cross| cross)) {
@@ -1236,10 +1221,16 @@ impl PointValueStrip<'_> {
                 }
                 Interval::sum(steps.iter().copied().map(Interval::point))?.upper
             };
-            return Interval::point(masses[0].1.abs())
+            let bound = Interval::point(masses[0].1.abs())
                 .mul(Interval::point(bound))
-                .map(|error| error.upper);
+                .map(|error| error.upper)?;
+            let proved = self.certified_steps.get(low..high)
+                .is_some_and(|steps| !steps.is_empty() && steps.iter().all(Option::is_some));
+            return Ok((bound, proved));
         }
+        let exact_zero_mass = exact_signed_unit_atoms_sum_to_zero(
+            masses.iter().map(|&(_, mass)| mass),
+        );
         let width = self.steps.len() + 1;
         let mut delta = vec![Interval::point(0.0); width];
         let mut absolute = Interval::point(0.0);
@@ -1262,13 +1253,15 @@ impl PointValueStrip<'_> {
         let total = Interval::sum(delta.iter().copied())?;
         let total_magnitude = total.lower.abs().max(total.upper.abs());
         let mass_tolerance = 4.0 * (masses.len() + width) as f64 * f64::EPSILON * absolute.upper;
-        if !(total_magnitude.is_finite() && total_magnitude <= mass_tolerance) {
+        if !exact_zero_mass
+            && !(total_magnitude.is_finite() && total_magnitude <= mass_tolerance)
+        {
             return Err(format!(
                 "Unknown: a signed successor measure has mass magnitude up to {total_magnitude:e}, not zero"
             ).into());
         }
         let mut error = Interval::point(0.0);
-        if total_magnitude > 0.0 {
+        if !exact_zero_mass && total_magnitude > 0.0 {
             if self
                 .values
                 .unknown_constants
@@ -1335,6 +1328,7 @@ impl PointValueStrip<'_> {
             )?;
         }
         let mut above = Interval::point(0.0);
+        let mut proved = exact_zero_mass && lowest < highest;
         for pair in (0..self.steps.len()).rev() {
             above = above.add(delta[pair + 1])?;
             if pair < lowest || pair >= highest {
@@ -1345,6 +1339,10 @@ impl PointValueStrip<'_> {
                 if self.cross[pair] {
                     return Err("Unknown: a signed successor measure crosses closed classes far from every boundary".into());
                 }
+                proved &= self
+                    .certified_steps
+                    .get(pair)
+                    .is_some_and(Option::is_some);
                 let step = self.steps[pair];
                 if !(step.is_finite() && step >= 0.0) {
                     return Err(
@@ -1356,7 +1354,7 @@ impl PointValueStrip<'_> {
                     .add(Interval::new(0.0, crossing)?.mul(Interval::new(0.0, step.next_up())?)?)?;
             }
         }
-        Ok(error.upper)
+        Ok((error.upper, proved))
     }
 
     /// Bound one same-time successor difference using only the time node or
@@ -2196,6 +2194,117 @@ fn statistical(line: &[f64], recursion: Option<((f64, f64), usize)>) -> (f64, f6
     statistical
 }
 
+fn wait_difference_interval(
+    terminal: &[Option<Interval>],
+    holding: &[Option<Interval>],
+    funding: &[InventoryFunding],
+    pair: usize,
+    time: f64,
+    after_settlement: bool,
+) -> Option<Interval> {
+    let mut difference = terminal.get(pair + 1)?.as_ref()?.sub(terminal.get(pair)?.as_ref().copied()?).ok()?;
+    let holding_difference = holding.get(pair + 1)?.as_ref()?.sub(holding.get(pair)?.as_ref().copied()?).ok()?;
+    difference = difference.add(holding_difference.mul(Interval::point(time)).ok()?).ok()?;
+    for settlement in funding {
+        let cash = settlement.cash_by_state.get(pair + 1)?.sub(*settlement.cash_by_state.get(pair)?).ok()?;
+        // `remaining_seconds` is the latest settlement time in the remaining-time
+        // coordinate. The earlier wall-clock endpoint has more time remaining,
+        // `earliest_remaining_seconds`. A value at `time` includes this cash
+        // only when the settlement is inside its forward horizon. At the
+        // singleton endpoint, the calendar's after-settlement node includes it
+        // and its before-settlement left limit does not.
+        let paid = time > settlement.earliest_remaining_seconds
+            || (after_settlement
+                && time == settlement.earliest_remaining_seconds);
+        let unpaid = time < settlement.remaining_seconds
+            || (!after_settlement
+                && time == settlement.remaining_seconds);
+        if paid {
+            difference = difference.add(cash).ok()?;
+        } else if !unpaid {
+            difference = difference.add(cash.hull(Interval::point(0.0))).ok()?;
+        }
+    }
+    Some(difference)
+}
+
+fn interval_point_error(interval: Interval, point: f64) -> Option<f64> {
+    let error = interval.sub(Interval::point(point)).ok()?;
+    let bound = error.lower.abs().max(error.upper.abs());
+    bound.is_finite().then_some(bound)
+}
+
+fn wait_interpolation_rounding(left_time: f64, right_time: f64, left: f64, right: f64) -> Option<f64> {
+    let duration = Interval::point(right_time).sub(Interval::point(left_time)).ok()?;
+    if duration.lower <= 0.0 {
+        return None;
+    }
+    let time_scale = left_time.abs().max(right_time.abs());
+    let unit_roundoff = f64::EPSILON / 2.0;
+    let least = f64::from_bits(1);
+
+    // Both subtractions used to form the interpolation share have absolute
+    // error at most u(|a| + |b|) + η. Bound their errors by one common value.
+    let time_subtraction_error = Interval::point(unit_roundoff)
+        .mul(Interval::point(2.0 * time_scale)).ok()?
+        .add(Interval::point(least)).ok()?.upper;
+    // The rounded denominator stays above this value. If it cannot be shown
+    // positive, the interval is too ill-conditioned to certify here.
+    let denominator = Interval::point(duration.lower)
+        .sub(Interval::point(time_subtraction_error)).ok()?.lower;
+    if denominator <= 0.0 {
+        return None;
+    }
+    let share_error = Interval::point(2.0 * time_subtraction_error)
+        .div_positive(Interval::point(denominator)).ok()?
+        .add(
+            Interval::point(unit_roundoff)
+                .mul(
+                    Interval::point(duration.upper)
+                        .add(Interval::point(time_subtraction_error)).ok()?,
+                ).ok()?
+                .div_positive(Interval::point(denominator)).ok()?,
+        ).ok()?
+        .add(Interval::point(least)).ok()?.upper;
+    let complement_error = Interval::point(share_error)
+        .add(
+            Interval::point(unit_roundoff)
+                .mul(
+                    Interval::point(2.0)
+                        .add(Interval::point(share_error)).ok()?,
+                ).ok()?,
+        ).ok()?
+        .add(Interval::point(least)).ok()?.upper;
+
+    // The interpolator rounds 1 − share, two products, and their sum. The
+    // coefficients below cover those operations plus the bounded share
+    // error, relative to the exact chord of the stored endpoint values.
+    let left_coefficient = Interval::point(complement_error)
+        .add(
+            Interval::point(2.0 * unit_roundoff)
+                .mul(
+                    Interval::point(1.0)
+                        .add(Interval::point(complement_error)).ok()?,
+                ).ok()?,
+        ).ok()?.upper;
+    let right_coefficient = Interval::point(share_error)
+        .add(
+            Interval::point(2.0 * unit_roundoff)
+                .mul(
+                    Interval::point(1.0)
+                        .add(Interval::point(share_error)).ok()?,
+                ).ok()?,
+        ).ok()?.upper;
+    let arithmetic = Interval::point(left_coefficient)
+        .mul(Interval::point(left.abs())).ok()?
+        .add(
+            Interval::point(right_coefficient)
+                .mul(Interval::point(right.abs())).ok()?,
+        ).ok()?
+        .add(Interval::point(least).mul(Interval::point(4.0)).ok()?).ok()?;
+    arithmetic.upper.is_finite().then_some(arithmetic.upper)
+}
+
 impl InventoryPolicy {
     /// Values of the fixed published policy on the finite calendar (#407 K6,
     /// final design §10): from the authorized terminal disposal at t = 0,
@@ -2206,9 +2315,8 @@ impl InventoryPolicy {
     /// waits keeps its inventory and accrues its holding reward.
     ///
     /// Published: the calendar times the live decision can read, from the
-    /// last one at or below the read window of the latest clock the
-    /// publication serves (`earliest_clock` less `window`, the live review's
-    /// longest reads, `QueueServiceLaw::read_window_seconds`) to `now` (final
+    /// last one at or below the longest supported review window
+    /// (`earliest_clock` less `window`) to `now` (final
     /// design §16.3: no repeated full payloads), each state's value and its
     /// own error at every node (`InventoryValues::value_errors`). Also
     /// returns V and ∂V/∂t at `now`, and why the recursion stopped early if
@@ -2272,6 +2380,125 @@ impl InventoryPolicy {
         Ok(error)
     }
 
+    /// Strict local reads for adjacent states whose published action is
+    /// Wait. Their finite-horizon value is terminal value plus holding flow
+    /// and settled Funding, so this bypasses the empirical quote-calendar
+    /// residual entirely. Timing uncertainty inside a Funding window is
+    /// carried as a possible signed cash jump.
+    fn strict_wait_step_errors(
+        &self,
+        constraints: &OperatingConstraints,
+        nodes: &[f64],
+        scores: &[Vec<f64>],
+        settlements: &[Vec<f64>],
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<Vec<Option<f64>>>> {
+        let segments = nodes.len().saturating_sub(1);
+        let pairs = self.states.len().saturating_sub(1);
+        if scores.len() != nodes.len() || settlements.len() != nodes.len()
+            || scores.iter().any(|row| row.len() != self.states.len())
+            || settlements.iter().any(|row| row.len() != self.states.len())
+        {
+            return Err("invalid inputs for strict Wait value reads".into());
+        }
+        if segments == 0 || !self.states.windows(2).any(|pair| {
+            pair[0].reference_action.is_none() && pair[1].reference_action.is_none()
+        }) {
+            return Ok(Vec::new());
+        }
+        let cells = segments.checked_mul(pairs).ok_or("strict Wait error table size overflow")?;
+        work.charge(cells.saturating_mul(self.funding.len().saturating_add(6)))?;
+        reserve_solver_items::<Vec<Option<f64>>>(work, segments)?;
+        reserve_solver_items::<Option<f64>>(work, cells)?;
+
+        let terminal: Vec<Option<Interval>> = self.terminal_points.iter()
+            .map(|value| value.as_ref().and_then(|value| constraints.score(value).ok()))
+            .collect();
+        let holding: Vec<Option<Interval>> = self.states.iter().map(|state| {
+            Interval::point(state.wait.0).div_positive(Interval::point(state.wait.1)).ok()
+        }).collect();
+        let mut certificates = Vec::new();
+        certificates.try_reserve_exact(segments)
+            .map_err(|_| "Unknown: strict Wait error table allocation failed")?;
+
+        for segment in 0..segments {
+            let mut row = Vec::new();
+            row.try_reserve_exact(pairs)
+                .map_err(|_| "Unknown: strict Wait error row allocation failed")?;
+            row.resize(pairs, None);
+            let (left_time, right_time) = (nodes[segment], nodes[segment + 1]);
+            for pair in 0..pairs {
+                if self.states[pair].reference_action.is_some()
+                    || self.states[pair + 1].reference_action.is_some()
+                {
+                    continue;
+                }
+                let point_read = |node: usize, after_settlement: bool| -> Option<f64> {
+                    let mut difference = scores[node][pair + 1] - scores[node][pair];
+                    if !after_settlement {
+                        let cash = settlements[node][pair + 1] - settlements[node][pair];
+                        difference -= cash;
+                    }
+                    difference.is_finite().then_some(difference)
+                };
+                let (Some(left_interval), Some(left_point)) = (
+                    wait_difference_interval(
+                        &terminal, &holding, &self.funding, pair, left_time, true,
+                    ),
+                    point_read(segment, true),
+                ) else {
+                    continue;
+                };
+                let (Some(right_interval), Some(right_point)) = (
+                    wait_difference_interval(
+                        &terminal, &holding, &self.funding, pair, right_time, false,
+                    ),
+                    point_read(segment + 1, false),
+                ) else {
+                    continue;
+                };
+                let (Some(left_error), Some(right_error)) = (
+                    interval_point_error(left_interval, left_point),
+                    interval_point_error(right_interval, right_point),
+                ) else {
+                    continue;
+                };
+
+                let mut uncertain_jumps = Interval::point(0.0);
+                for cash in &self.funding {
+                    // Include a zero-width settlement at either endpoint.
+                    // The calendar stores the post-settlement value at a
+                    // node, while the segment's right endpoint is otherwise
+                    // checked against its pre-settlement left limit. At the
+                    // final node there is no following segment to carry the
+                    // post-settlement jump into the certificate.
+                    if cash.earliest_remaining_seconds >= left_time
+                        && cash.remaining_seconds <= right_time
+                    {
+                        let change = cash.cash_by_state[pair + 1].sub(cash.cash_by_state[pair])?;
+                        let magnitude = change.lower.abs().max(change.upper.abs());
+                        uncertain_jumps = uncertain_jumps.add(Interval::point(magnitude))?;
+                    }
+                }
+                let rounding = wait_interpolation_rounding(
+                    left_time,
+                    right_time,
+                    left_point,
+                    right_point,
+                );
+                let Some(rounding) = rounding else { continue };
+                let bound = Interval::point(left_error.max(right_error))
+                    .add(uncertain_jumps)?
+                    .add(Interval::point(rounding))?;
+                if bound.upper.is_finite() {
+                    row[pair] = Some(bound.upper);
+                }
+            }
+            certificates.push(row);
+        }
+        Ok(certificates)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, earliest_clock: f64, window: f64, laws: &[&super::smdp::ReviewLaw],
@@ -2320,7 +2547,7 @@ impl InventoryPolicy {
                 // Lines: no difference departs from its chord.
                 segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; count.saturating_sub(1)]],
                 value_errors: vec![errors; 2], settlements: vec![vec![0.0; count]; 2],
-                clock_floor: earliest_clock, reference_error: vec![0.0; count], proved: false, relative,
+                clock_floor: earliest_clock, reference_error: vec![0.0; count], relative,
                 strict_step_errors: Vec::new(),
                 // A far value is read at any time: its gain carries the far
                 // part's common rate beside its own certified error.
@@ -2420,6 +2647,19 @@ impl InventoryPolicy {
                 super::calendar::SOURCE_NAMES.iter().zip(&output.sources).map(|(name, total)| format!("{name} {:.3e}", total / each))
                     .collect::<Vec<_>>().join(", "));
         }
+        let strict_step_errors = match self.strict_wait_step_errors(
+            constraints,
+            &output.nodes,
+            &output.scores,
+            &output.settlements,
+            work,
+        ) {
+            Ok(certificates) => certificates,
+            Err(reason) => {
+                eprintln!("inventory values: local strict Wait certificates unavailable: {reason}");
+                Vec::new()
+            }
+        };
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: output.nodes, scores: output.scores, errors: output.errors,
@@ -2427,8 +2667,8 @@ impl InventoryPolicy {
             value_errors: output.value_errors, settlements: output.settlements,
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
-            reference_error: vec![0.0; count], proved: false, relative, common_rate, common_spread,
-            strict_step_errors: Vec::new(),
+            reference_error: vec![0.0; count], relative, common_rate, common_spread,
+            strict_step_errors,
             statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
@@ -3047,7 +3287,7 @@ impl InventoryPolicy {
         mut self,
         horizon: f64,
         remaining: Interval,
-        read_window: f64,
+        review_window: f64,
         constraints: &OperatingConstraints,
         plan: &mut SolvePlan,
         work: &mut dyn SolverWork,
@@ -3056,8 +3296,9 @@ impl InventoryPolicy {
         start: Option<&WarmStart<'_>>,
         improve: bool,
         value_windows: &ValueWindows<'_>,
+        factors: &mut super::smdp::ReferenceFactorCache,
     ) -> Result<(Self, InventoryValues, OpportunityLaw, ReferenceSolveReport, Vec<ReferenceChoice>)> {
-        use super::kernel::{CycleAllocation, ReferenceCycle};
+        use super::kernel::{CycleAllocation, CycleLaw, ReferenceCycle};
         use super::smdp::{ReviewLaw, SmdpFailure, Solution};
         remaining.validate()?;
         constraints.validate()?;
@@ -3106,8 +3347,7 @@ impl InventoryPolicy {
         // The laws refused, each once: by its state, its cycle and its
         // allocation (one law is valued again in later rounds).
         let inconsistent = std::cell::RefCell::new(std::collections::HashSet::<(usize, usize, Vec<u64>)>::new());
-        let cycle_law = |cycle: &ReferenceCycle, allocation: &CycleAllocation, at: usize| -> Option<(ReviewLaw, f64)> {
-            let law = cycle.law(allocation).ok()?;
+        let review_law = |cycle: &ReferenceCycle, law: CycleLaw, at: usize, allocation_key: &dyn Fn() -> Vec<u64>| -> Option<(ReviewLaw, f64)> {
             let mut reward = constraints.score_point(
                 law.profit, 0.0, [law.requests, law.capital_seconds],
             ).ok()?;
@@ -3142,7 +3382,7 @@ impl InventoryPolicy {
             if !((held_seconds - ended_seconds).abs() <= tolerance) {
                 eprintln!("inventory SMDP: the cycle at state {at} holds {held_seconds:.9e} s for {ended_seconds:.9e} s of ends (apart {:.3e}, rounding {tolerance:.3e})", held_seconds - ended_seconds);
                 inconsistent.borrow_mut().insert((at, std::ptr::from_ref(cycle) as usize,
-                    allocation.accepted.iter().chain([&allocation.rejected, &allocation.rejected_seconds]).map(|share| share.to_bits()).collect()));
+                    allocation_key()));
                 return None;
             }
             // The rejected mass ends back at `at`, with the unfilled; each
@@ -3184,10 +3424,13 @@ impl InventoryPolicy {
             work.charge(rows.saturating_mul(cycle.rows.first().map_or(0, |row| row.ended.len()) + 4))?;
             let mut accepted = Vec::with_capacity(rows);
             for row in 0..rows {
-                let mut unit = vec![0.0; rows];
-                unit[row] = 1.0;
-                let one = CycleAllocation { accepted: unit, rejected: 0.0, rejected_seconds: 0.0 };
-                let Some((law, _)) = cycle_law(cycle, &one, at) else { return Ok(None) };
+                let allocation_key = || {
+                    let mut key = vec![0; rows + 2];
+                    key[row] = 1.0_f64.to_bits();
+                    key
+                };
+                let Some((law, _)) = cycle.accepted_row_law(row).ok()
+                    .and_then(|law| review_law(cycle, law, at, &allocation_key)) else { return Ok(None) };
                 accepted.push((law.expected_gain(solution), law.score(at, solution)));
             }
             let rejected = (solution.gain[at], solution.bias[at] - request_weight);
@@ -3195,7 +3438,11 @@ impl InventoryPolicy {
             let gain_scale = solution.gain.iter().fold(0.0_f64, |scale, gain| scale.max(gain.abs()));
             let tolerance = solution.gain_residual + f64::EPSILON * gain_scale;
             let allocation = cycle.worst(&accepted, rejected, per_second, tolerance, work)?;
-            Ok(cycle_law(cycle, &allocation, at).map(|(law, requests)| (law, requests, allocation)))
+            let allocation_key = || allocation.accepted.iter()
+                .chain([&allocation.rejected, &allocation.rejected_seconds])
+                .map(|share| share.to_bits()).collect();
+            Ok(cycle.law(&allocation).ok().and_then(|law| review_law(cycle, law, at, &allocation_key))
+                .map(|(law, requests)| (law, requests, allocation)))
         };
         // A fixed policy of cycles valued at its worst joint laws: the
         // allocation of each state against the policy's own values, until
@@ -3235,7 +3482,7 @@ impl InventoryPolicy {
                     return Ok((solution, laws));
                 }
                 let chosen: Vec<&ReviewLaw> = (0..count).map(|at| laws[at].as_ref().map_or(&waits[at], |law| &law.0)).collect();
-                solution = super::smdp::evaluate(&chosen, anchor, work)?;
+                solution = super::smdp::evaluate_reusing_factors(&chosen, anchor, Some(&solution), Some(factors), work)?;
             }
             Err(SmdpFailure::from(String::from("Unknown: the worst joint laws of the reference policy did not settle")))
         };
@@ -3259,10 +3506,9 @@ impl InventoryPolicy {
         let mut seed = wait_solution.clone();
         let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
         let mut materialization_by_budget = false;
-        // The live decision's reads below its clock: the published queue
-        // law's window (`QueueServiceLaw::read_window_seconds`) whatever
-        // quotes the policy holds, and at least a Wait's review.
-        let mut window = waits.iter().map(|wait| wait.seconds).fold(read_window, f64::max);
+        // The longest supported review window, including the published
+        // quote reviews and the Wait duration.
+        let mut window = waits.iter().map(|wait| wait.seconds).fold(review_window, f64::max);
         let mut improved_gain = None;
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
@@ -3521,7 +3767,7 @@ impl InventoryPolicy {
                                 continue;
                             }
                         }
-                        window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.window_seconds));
+                        window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.review_seconds));
                         materialized += 1;
                         self.states[at].reference_action = Some(quote);
                     }
@@ -3581,7 +3827,7 @@ impl InventoryPolicy {
                                 break;
                             }
                             Some(Ok(Some(_))) => {
-                                window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.window_seconds));
+                                window = window.max(quote.cycle.as_ref().map_or(0.0, |cycle| cycle.review_seconds));
                                 materialized += 1;
                                 self.states[at].reference_action = Some(quote);
                             }
@@ -3647,12 +3893,12 @@ impl InventoryPolicy {
         // `stage`: the calendar values' stage; `calendar`: the queue
         // calendar's stage before it, None where that one has passed (the
         // calendar is then solved on the values' stage).
-        let evaluate = |policy: &mut Self, published_laws: &[Option<ReviewLaw>], allocations: &[Option<CycleAllocation>],
+        let evaluate = |policy: &mut Self, reference: Solution, published_laws: &[Option<ReviewLaw>],
+                        allocations: &[Option<CycleAllocation>],
                         plan: &mut SolvePlan, stage: &'static str, calendar: Option<&'static str>,
                         scan: &mut Scan<'_>, work: &mut dyn SolverWork| {
             let published: Vec<&ReviewLaw> = (0..count)
                 .map(|at| published_laws[at].as_ref().unwrap_or(&waits[at])).collect();
-            let reference = super::smdp::evaluate(&published, anchor, work)?;
             eprintln!("inventory SMDP published policy: {} closed classes, gain at 0 {:.6}/s (improved {improved_gain:?}/s), residual {:.3e}, forward error {:.3e}, κ₁ {:.3e}",
                 reference.anchors.len(), reference.gain[anchor], reference.residual, reference.forward_error, reference.condition);
             let whole = policy.states.iter().filter_map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref()))
@@ -3833,23 +4079,24 @@ impl InventoryPolicy {
         // The published quotes at their worst joint laws under the published
         // policy's own values (`robust`), with their expected requests.
         type Joint = (Vec<Option<ReviewLaw>>, Vec<f64>, Vec<Option<CycleAllocation>>);
-        let joint = |policy: &Self, seed: &Solution, work: &mut dyn SolverWork| -> Result<Joint> {
+        let joint = |policy: &Self, seed: &Solution, work: &mut dyn SolverWork| -> Result<(Solution, Joint)> {
             let cycles: Vec<Option<&ReferenceCycle>> = policy.states.iter()
                 .map(|state| state.reference_action.as_ref().and_then(|quote| quote.cycle.as_deref())).collect();
-            let (_, laws) = robust(&cycles, seed, work)?;
+            let (solution, laws) = robust(&cycles, seed, work)?;
             let requests = laws.iter().map(|law| law.as_ref().map_or(0.0, |law| law.1)).collect();
             let (laws, allocations) = laws.into_iter().map(|law| match law {
                 Some((law, _, allocation)) => (Some(law), Some(allocation)),
                 None => (None, None),
             }).unzip();
-            Ok((laws, requests, allocations))
+            Ok((solution, (laws, requests, allocations)))
         };
         // The allocation each published quote's law is at: the finite
         // calendar values are of the same law.
         let mut published_allocations: Vec<Option<CycleAllocation>>;
-        (published_laws, published_requests, published_allocations) = joint(&self, &seed, work)?;
+        let (solved, joint_laws) = joint(&self, &seed, work)?;
+        (published_laws, published_requests, published_allocations) = joint_laws;
         let (mut values, at_now, slope, compared, mut reference, mut values_stopped, completed, mut measured_windows, (mut near_boundary, mut response_bands)) =
-            evaluate(&mut self, &published_laws, &published_allocations, &mut *plan, stages[1], Some(calendar_stage), &mut scan, work)?;
+            evaluate(&mut self, solved, &published_laws, &published_allocations, &mut *plan, stages[1], Some(calendar_stage), &mut scan, work)?;
         plan.complete(stages[1], completed);
         let mut advantage = advantages(&self, &values, &at_now, &slope, &compared, work)?;
         // The decomposition of the best published quote's advantage and of
@@ -3897,9 +4144,10 @@ impl InventoryPolicy {
                 runner_cycles[at] = None;
             }
             eprintln!("inventory SMDP: {} quotes without a positive finite-horizon advantage wait instead", reverted.len());
-            (published_laws, published_requests, published_allocations) = joint(&self, &reference, work)?;
+            let (solved, joint_laws) = joint(&self, &reference, work)?;
+            (published_laws, published_requests, published_allocations) = joint_laws;
             let (again, at_now, slope, compared, again_reference, again_stopped, completed, again_windows, (again_near, again_bands)) =
-                evaluate(&mut self, &published_laws, &published_allocations, &mut *plan, stages[2], None, &mut scan, work)?;
+                evaluate(&mut self, solved, &published_laws, &published_allocations, &mut *plan, stages[2], None, &mut scan, work)?;
             near_boundary = again_near;
             response_bands = again_bands;
             plan.complete(stages[2], completed);
@@ -4068,6 +4316,7 @@ impl InventoryPolicy {
             calendar_estimate: None,
             calendar_value_error: None,
         };
+        factors.remember(reference);
         Ok((self, values, opportunities, report, choices))
     }
 }
@@ -4188,6 +4437,283 @@ mod adaptive_budget_tests {
 mod tests {
     use super::{InventoryBoundary, InventoryValues, OperatingConstraints, OrderingCheck};
 
+    fn strict_wait_policy(
+        quoted_state: Option<usize>,
+        funding: Vec<super::InventoryFunding>,
+        terminal_points: Vec<Option<super::ValueVector>>,
+    ) -> super::InventoryPolicy {
+        let states = [-1_i64, 0, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(index, lots)| super::InventoryState {
+                lots,
+                wait: (0.5 + index as f64 * 0.5, 1.0),
+                disposal: super::ValueVector::zero(),
+                reference_action: (quoted_state == Some(index)).then_some(super::ReferenceQuote {
+                    inventory_lots: lots,
+                    side: 1,
+                    price_ticks: 100,
+                    lots: 1,
+                    advantage: 0.0,
+                    cycle: None,
+                }),
+            })
+            .collect();
+        super::InventoryPolicy {
+            states,
+            maximum_solver_work: usize::MAX,
+            funding,
+            terminal_points,
+        }
+    }
+
+    fn strict_wait_values(
+        nodes: Vec<f64>,
+        scores: Vec<Vec<f64>>,
+        settlements: Vec<Vec<f64>>,
+        strict_step_errors: Vec<Vec<Option<f64>>>,
+    ) -> InventoryValues {
+        let lots = vec![-1, 0, 1];
+        let segments = nodes.len().saturating_sub(1);
+        let states = lots.len();
+        InventoryValues {
+            horizon: *nodes.last().expect("test value calendar has a node"),
+            clock_floor: nodes[0],
+            lots,
+            errors: vec![vec![0.0; states]; segments],
+            segment_errors: vec![vec![0.0; states]; segments],
+            pair_bands: vec![vec![0.0; states - 1]; segments],
+            value_errors: vec![vec![0.0; states]; nodes.len()],
+            reference_error: vec![0.0; states],
+            relative: vec![Some(0.0); states - 1],
+            common_rate: vec![Some(0.0); states],
+            common_spread: vec![Some(0.0); states],
+            statistical_residual: (0.0, 0.0),
+            far: None,
+            unknown_constants: None,
+            reads: Default::default(),
+            nodes,
+            scores,
+            settlements,
+            strict_step_errors,
+        }
+    }
+
+    fn wait_scores(nodes: &[f64], funding: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let rates = [0.5, 1.0, 1.5];
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(node, &time)| {
+                rates
+                    .iter()
+                    .enumerate()
+                    .map(|(state, &rate)| rate * time + funding[node][state])
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn strict_wait_certificate_reaches_signed_inventory_reads() {
+        let nodes = vec![1.0, 2.0, 4.0];
+        let empty_funding = vec![vec![0.0; 3]; nodes.len()];
+        let scores = wait_scores(&nodes, &empty_funding);
+        let terminal_points = vec![Some(super::ValueVector::zero()); 3];
+        let policy = strict_wait_policy(None, Vec::new(), terminal_points);
+        let constraints = OperatingConstraints {
+            running_risk: 0.0,
+            resources: vec![0.0; 2],
+        };
+        let mut work = usize::MAX;
+        let certificates = policy
+            .strict_wait_step_errors(
+                &constraints,
+                &nodes,
+                &scores,
+                &empty_funding,
+                &mut work,
+            )
+            .unwrap();
+        assert_eq!(certificates.len(), nodes.len() - 1);
+        assert!(certificates.iter().all(|segment| {
+            segment.len() == 2 && segment.iter().all(Option::is_some)
+        }));
+
+        let values = strict_wait_values(
+            nodes.clone(),
+            scores,
+            empty_funding,
+            certificates,
+        );
+        values.prepare_reads(&mut work).unwrap();
+        let strip = values.point_strip(-1..=1, 1.0, 4.0, &mut work).unwrap();
+        assert!(strip.certified());
+        let (error, proved) = strip.signed_error(&[(-1, -1.0), (1, 1.0)]).unwrap();
+        assert!(error.is_finite() && proved);
+    }
+
+    #[test]
+    fn strict_wait_certificate_covers_funding_window_jumps() {
+        use super::{Interval, InventoryFunding};
+        use crate::facts::SettlementCash;
+
+        let nodes = vec![1.0, 2.0, 3.0];
+        let cash_by_state = [-1.0, 0.0, 1.0]
+            .into_iter()
+            .map(Interval::point)
+            .collect::<Vec<_>>();
+        let funding = InventoryFunding {
+            earliest_ns: 2,
+            earliest_remaining_seconds: 2.5,
+            settlement_ns: 3,
+            remaining_seconds: 2.0,
+            cash_by_state,
+            cash: SettlementCash {
+                per_long_lot: 1.0,
+                conditional_per_long_lot: [(1, 1.0)].into(),
+            },
+        };
+        let policy = strict_wait_policy(
+            None,
+            vec![funding],
+            vec![Some(super::ValueVector::zero()); 3],
+        );
+        let settlements = vec![vec![0.0; 3], vec![-1.0, 0.0, 1.0], vec![-1.0, 0.0, 1.0]];
+        let scores = wait_scores(&nodes, &settlements);
+        let constraints = OperatingConstraints {
+            running_risk: 0.0,
+            resources: vec![0.0; 2],
+        };
+        let mut work = usize::MAX;
+        let certificates = policy
+            .strict_wait_step_errors(
+                &constraints,
+                &nodes,
+                &scores,
+                &settlements,
+                &mut work,
+            )
+            .unwrap();
+        assert!(certificates[1][0].is_some_and(|bound| bound >= 1.0));
+        assert!(certificates[1][1].is_some_and(|bound| bound >= 1.0));
+    }
+
+    #[test]
+    fn strict_wait_certificate_covers_settlement_at_the_last_node() {
+        use super::{Interval, InventoryFunding};
+        use crate::facts::SettlementCash;
+
+        let nodes = vec![1.0, 2.0, 3.0];
+        let cash_by_state = [
+            Interval { lower: -1.2, upper: -0.8 },
+            Interval::point(0.0),
+            Interval { lower: 0.8, upper: 1.2 },
+        ];
+        let policy = strict_wait_policy(
+            None,
+            vec![InventoryFunding {
+                earliest_ns: 3,
+                earliest_remaining_seconds: 3.0,
+                settlement_ns: 3,
+                remaining_seconds: 3.0,
+                cash_by_state: cash_by_state.to_vec(),
+                cash: SettlementCash {
+                    per_long_lot: 1.0,
+                    conditional_per_long_lot: [(1, 1.0)].into(),
+                },
+            }],
+            vec![Some(super::ValueVector::zero()); 3],
+        );
+        let settlements = vec![vec![0.0; 3], vec![0.0; 3], vec![-1.0, 0.0, 1.0]];
+        let scores = wait_scores(&nodes, &settlements);
+        let constraints = OperatingConstraints {
+            running_risk: 0.0,
+            resources: vec![0.0; 2],
+        };
+        let mut work = usize::MAX;
+        let certificates = policy
+            .strict_wait_step_errors(
+                &constraints,
+                &nodes,
+                &scores,
+                &settlements,
+                &mut work,
+            )
+            .unwrap();
+        assert!(certificates[1][0].is_some_and(|bound| bound >= 1.2));
+
+        let values = strict_wait_values(nodes, scores, settlements, certificates);
+        values.prepare_reads(&mut work).unwrap();
+        let strip = values.point_strip(-1..=0, 3.0, 3.0, &mut work).unwrap();
+        let at_last_node = strip.segment(3.0).unwrap();
+        let computed = strip.difference_on(at_last_node, -1).unwrap();
+        let true_difference = Interval::new(2.3, 2.7).unwrap();
+        let actual_error = (true_difference.lower - computed)
+            .abs()
+            .max((true_difference.upper - computed).abs());
+        let (bound, proved) = strip.signed_error(&[(-1, -1.0), (0, 1.0)]).unwrap();
+        assert!(proved);
+        assert!(bound >= actual_error, "bound {bound} < error {actual_error}");
+    }
+
+    #[test]
+    fn missing_strict_wait_evidence_never_certifies_a_signed_read() {
+        let nodes = vec![1.0, 2.0];
+        let settlements = vec![vec![0.0; 3]; 2];
+        let scores = wait_scores(&nodes, &settlements);
+        let constraints = OperatingConstraints {
+            running_risk: 0.0,
+            resources: vec![0.0; 2],
+        };
+        let quoted = strict_wait_policy(
+            Some(1),
+            Vec::new(),
+            vec![Some(super::ValueVector::zero()); 3],
+        );
+        let mut work = usize::MAX;
+        let quoted_certificates = quoted
+            .strict_wait_step_errors(
+                &constraints,
+                &nodes,
+                &scores,
+                &settlements,
+                &mut work,
+            )
+            .unwrap();
+        assert!(quoted_certificates.iter().flatten().all(Option::is_none));
+
+        let missing_terminal = strict_wait_policy(
+            None,
+            Vec::new(),
+            vec![Some(super::ValueVector::zero()), None, Some(super::ValueVector::zero())],
+        );
+        let terminal_certificates = missing_terminal
+            .strict_wait_step_errors(
+                &constraints,
+                &nodes,
+                &scores,
+                &settlements,
+                &mut work,
+            )
+            .unwrap();
+        assert!(terminal_certificates.iter().flatten().all(Option::is_none));
+
+        let values = strict_wait_values(
+            nodes,
+            scores,
+            settlements,
+            vec![vec![None, None]],
+        );
+        values.prepare_reads(&mut work).unwrap();
+        let strip = values.point_strip(-1..=1, 1.0, 2.0, &mut work).unwrap();
+        assert!(!strip.certified());
+        assert!(!strip.signed_error(&[(-1, -1.0), (1, 1.0)]).unwrap().1);
+
+        let one_lot = values.point_strip(0..=0, 1.0, 2.0, &mut work).unwrap();
+        assert!(!one_lot.signed_error(&[(0, 0.0)]).unwrap().1);
+    }
+
     #[test]
     fn funding_cash_envelope_covers_each_settlement_once() {
         use super::{Interval, InventoryFunding, InventoryPolicy, InventoryState, ValueVector};
@@ -4265,7 +4791,7 @@ mod tests {
             nodes, scores, errors: errors.clone(), segment_errors: errors,
             pair_bands: (0..16).map(|i| vec![0.02 * (i % 3) as f64, 0.1, 0.2]).collect(),
             value_errors: vec![vec![0.3, 0.2, 0.1, 0.0]; 17], settlements,
-            reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3],
+            reference_error: vec![0.0; 4], relative: vec![Some(0.0); 3],
             strict_step_errors: Vec::new(),
             common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0),
             far: None, unknown_constants: Some(vec![None, None, Some(0), Some(0)]), reads: Default::default(),
@@ -4359,7 +4885,7 @@ mod tests {
             horizon: 20.0, lots: lots.clone(), nodes: vec![0.0, now], scores: vec![scores(0.0), scores(now)],
             errors: vec![errors.clone()], segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; errors.len() - 1]],
             value_errors: vec![errors.clone(), errors.clone()],
-            settlements: vec![vec![0.0; 4]; 2], clock_floor: clock, reference_error: vec![0.0; 4], proved: false,
+            settlements: vec![vec![0.0; 4]; 2], clock_floor: clock, reference_error: vec![0.0; 4],
             strict_step_errors: Vec::new(),
             relative: vec![Some(1.0e-3); 3], common_rate: vec![Some(1.0e-2); 4], common_spread: vec![Some(5.0e-3); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             reads: Default::default(),
@@ -4389,7 +4915,7 @@ mod tests {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
             errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
             pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
-            settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+            settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             strict_step_errors: Vec::new(),
             reads: Default::default(),
         };
@@ -4425,18 +4951,18 @@ mod tests {
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
                 errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
                 pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
-                settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], proved: false, relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
+                settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
                 strict_step_errors: Vec::new(),
                 reads: Default::default(),
             };
             values.prepare_reads(&mut usize::MAX).unwrap();
             let strip = values.point_strip(-1..=2, 5.0, 15.0, &mut usize::MAX).unwrap();
             // ½ moves from −1 to 1 lots: it crosses the pairs (−1, 0) and (0, 1).
-            let near = strip.signed_error(&[(-1, -0.5), (1, 0.5)]).unwrap();
+            let (near, _) = strip.signed_error(&[(-1, -0.5), (1, 0.5)]).unwrap();
             assert!((near - 0.5 * (strip.step_error(-1..=0) + strip.step_error(0..=1))).abs() <= 1e-15);
             assert!(near < 1e-5, "{near}");
             // Mass to the far state crosses its pair once, by that mass.
-            let far = strip.signed_error(&[(0, -0.25), (2, 0.25)]).unwrap();
+            let (far, _) = strip.signed_error(&[(0, -0.25), (2, 0.25)]).unwrap();
             assert!((far - 0.25 * (strip.step_error(0..=1) + strip.step_error(1..=2))).abs() <= 1e-12 * far);
             assert!(strip.signed_error(&[(0, 0.5)]).is_err());
             assert!(strip.signed_error(&[(0, -0.5), (3, 0.5)]).is_err());

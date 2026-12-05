@@ -188,6 +188,8 @@ fn emit_decision_notes(
                     "trigger": note.trigger,
                     "elapsed_ns": note.elapsed_ns,
                     "cut_ns": note.cut_ns,
+                    "ingress_receive_ns": note.ingress_receive_ns,
+                    "applied_at_ns": note.applied_at_ns,
                     "due_ns": note.due_ns,
                     "live_scan": record.decision.live_scan,
                     "model_sha256": record.decision.model_sha256,
@@ -231,6 +233,9 @@ fn emit_decision_notes(
                             "engine_sequence": note.sequence,
                             "now_ns": note.now_ns,
                             "trigger": note.trigger,
+                            "cut_ns": note.cut_ns,
+                            "ingress_receive_ns": note.ingress_receive_ns,
+                            "superseded": note.superseded,
                             "elapsed_ns": note.elapsed_ns,
                             "refusal": note.refusal,
                         })),
@@ -1172,6 +1177,7 @@ pub(crate) fn run_stoppable(
     io: VenueIo,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
+    let _foreground = mm_core::control::performance::Foreground::enter();
     config.validate()?;
     let execution = &config.execution;
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
@@ -1457,6 +1463,7 @@ pub(crate) fn run_stoppable(
     // a finished decision, a durable order attempt, a venue response.
     let service_waker = crate::wake::Waker::current();
     session.bind_waker(service_waker.clone());
+    session.bind_service_clock(origin, base_ns);
     if let Some(driver) = &mut driver {
         driver.set_waker(service_waker.clone());
     }

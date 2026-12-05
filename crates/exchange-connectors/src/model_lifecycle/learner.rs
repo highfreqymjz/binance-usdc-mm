@@ -589,6 +589,33 @@ struct QueueLabelTrack {
     generation: u64,
 }
 
+/// A generation with an unresolved fill label stays indexed until a fill
+/// identifies the outcome or account recovery covers its exposure.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingQueueLabel {
+    ended_ns: u64,
+    // Read legacy checkpoints, whose unvalidated terminal is not evidence.
+    #[serde(default, rename = "terminal_ms", skip_serializing)]
+    _legacy_terminal_ms: Option<u64>,
+    #[serde(default, rename = "filled_terminal", skip_serializing)]
+    _legacy_filled_terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_fill_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled_positive_terminal: Option<(u64, bool)>,
+    /// Exchange-time upper bound from a clean reconciled terminal record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_terminal_by_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    booked_fill_seen: bool,
+    served_ahead: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_evidence_through_ms: Option<u64>,
+    removals: mm_core::control::execution::AheadRemovals,
+    track: QueueLabelTrack,
+}
+
 /// Private calibration of the removal allocation (final design §6, §12):
 /// ω, the rate of a lot ahead of an own order leaving without a trade over
 /// that of a lot behind it, the one ω of the queue belief and the forward
@@ -624,6 +651,8 @@ struct QueueLabelTrack {
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
     open: Vec<QueueLabelTrack>,
+    #[serde(default, with = "queue_entry::generation_index")]
+    pending_unreached: BTreeMap<mm_core::joint::control::OrderKey, PendingQueueLabel>,
     reached_generations: u64,
     unreached_generations: u64,
     informative_generations: u64,
@@ -642,6 +671,8 @@ struct QueueRemovalCalibration {
     forward_log_likelihood_base: f64,
     forward_log_likelihood_corrected: f64,
     forward_outside_support: u64,
+    #[serde(default)]
+    memory_paused_generations: u64,
 }
 
 /// The removal odds with their information and the forward comparison of
@@ -650,6 +681,10 @@ struct QueueRemovalCalibration {
 struct QueueRemovalStatus {
     ahead_odds: f64,
     open_generations: usize,
+    pending_unreached_generations: usize,
+    retained_index_bytes: usize,
+    correction_budget_bytes: usize,
+    memory_paused_generations: u64,
     reached_generations: u64,
     unreached_generations: u64,
     informative_generations: u64,
@@ -662,6 +697,42 @@ struct QueueRemovalStatus {
 }
 
 impl QueueRemovalCalibration {
+    fn interrupt_unobserved_span(&mut self) {
+        // Open public exposure cannot continue through a missing span.
+        // Frozen pending labels already carry their covered public cut.
+        self.interrupted_generations = self.interrupted_generations
+            .saturating_add(self.open.len() as u64);
+        self.open = Vec::new();
+    }
+
+    fn retained_index_bytes(&self) -> usize {
+        let tree_node_overhead = 4 * std::mem::size_of::<usize>();
+        let open_bytes = queue_entry::estimated_vector_bytes::<QueueLabelTrack>(self.open.len())
+            .saturating_add(self.open.len().saturating_mul(
+                std::mem::size_of::<PendingQueueLabel>()
+                    .saturating_add(std::mem::size_of::<mm_core::joint::control::OrderKey>())
+                    .saturating_add(tree_node_overhead),
+            ));
+        let pending_bytes = self.pending_unreached.len().saturating_mul(
+            std::mem::size_of::<PendingQueueLabel>()
+                .saturating_add(std::mem::size_of::<mm_core::joint::control::OrderKey>())
+                .saturating_add(tree_node_overhead),
+        );
+        open_bytes.saturating_add(pending_bytes).saturating_mul(3)
+    }
+
+    fn can_admit_generation(&self, budget_bytes: usize) -> bool {
+        let capacity_growth = queue_entry::estimated_vector_bytes::<QueueLabelTrack>(1);
+        let pending_reservation = std::mem::size_of::<PendingQueueLabel>()
+            .saturating_add(std::mem::size_of::<mm_core::joint::control::OrderKey>())
+            .saturating_add(4 * std::mem::size_of::<usize>());
+        let added = capacity_growth
+            .saturating_add(pending_reservation)
+            .saturating_mul(3);
+        self.retained_index_bytes().saturating_add(added)
+            <= budget_bytes
+    }
+
     /// (I₀, h₀) of θ = ln ω: one generation of average information at θ = 0.
     fn prior(&self) -> (f64, f64) {
         let generations = self.informative_generations as f64;
@@ -719,19 +790,15 @@ impl QueueRemovalCalibration {
 
     /// Mature one label at `now_ns`, once: K removed ahead within
     /// [least, most], its belief's expected removals ahead `removals`.
-    fn close(
-        &mut self, now_ns: u64, reached: bool, prior_upper: i64, served_ahead: i64,
+    fn close_unreached(
+        &mut self, now_ns: u64, prior_upper: i64, served_ahead: i64,
         removals: &mm_core::control::execution::AheadRemovals,
     ) {
         let (mean, slope, offset) = (removals.expected_lots, removals.slope_lots, removals.slope_log_odds_lots);
         if ![mean, slope, offset].iter().all(|value| value.is_finite()) {
             return;
         }
-        if reached {
-            self.reached_generations = self.reached_generations.saturating_add(1);
-        } else {
-            self.unreached_generations = self.unreached_generations.saturating_add(1);
-        }
+        self.unreached_generations = self.unreached_generations.saturating_add(1);
         // Without expected removals ahead, or without their dependence on
         // ω, the label says nothing of ω.
         if !(served_ahead > 0 && served_ahead <= prior_upper && mean > 0.0 && slope > 0.0) {
@@ -768,10 +835,14 @@ impl QueueRemovalCalibration {
         self.information.consume(now_ns, prior, slope * innovation / mean, fisher, observed, vector);
     }
 
-    fn status(&self) -> QueueRemovalStatus {
+    fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
         QueueRemovalStatus {
             ahead_odds: self.odds(),
             open_generations: self.open.len(),
+            pending_unreached_generations: self.pending_unreached.len(),
+            retained_index_bytes: self.retained_index_bytes(),
+            correction_budget_bytes: budget_bytes,
+            memory_paused_generations: self.memory_paused_generations,
             reached_generations: self.reached_generations,
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
@@ -784,25 +855,131 @@ impl QueueRemovalCalibration {
         }
     }
 
-    fn observe(&mut self, before: &State, event: &Event, after: &State) {
+    fn record_positive_terminals(&mut self, state: &State) {
+        for terminal in state.settled_native_terminals().iter().filter(|terminal| terminal.filled > 0) {
+            if let Some(pending) = self.pending_unreached.get_mut(&terminal.order) {
+                pending.settled_positive_terminal = Some((terminal.transaction_ms, terminal.fully_filled));
+            }
+        }
+    }
+
+    fn observe_pending_fills(
+        &mut self,
+        fills: &BTreeMap<mm_core::joint::control::OrderKey, queue_entry::BookedFill>,
+    ) {
+        for (key, fill) in fills {
+            if let Some(pending) = self.pending_unreached.get_mut(key) {
+                pending.booked_fill_seen = true;
+                if let Some(first) = fill.execution_ms.iter().copied().min() {
+                    pending.first_fill_ms = Some(pending.first_fill_ms.map_or(first, |old| old.min(first)));
+                }
+            }
+        }
+    }
+
+    fn observe(
+        &mut self,
+        before: &State,
+        event: &Event,
+        after: &State,
+        entry_feedback: &queue_entry::EntryFeedback,
+        fills: &BTreeMap<mm_core::joint::control::OrderKey, queue_entry::BookedFill>,
+        zero_fill_terminals: &BTreeMap<&mm_core::joint::control::OrderKey, u64>,
+    ) {
         let covered = |state: &State| state.book.invalid.is_none()
             && !state.public_sources.values().any(|source| source.identified_gap());
+        let now_ns = after.clock_ns;
+        for (&key, &terminal_ms) in zero_fill_terminals {
+            if let Some(pending) = self.pending_unreached.remove(key)
+                && !pending.booked_fill_seen && terminal_ms > pending.track.anchor_ms
+            {
+                let served = pending.public_evidence_through_ms
+                    .filter(|&through| through < terminal_ms)
+                    .map_or(0, |_| pending.served_ahead);
+                self.close_unreached(now_ns, pending.track.ahead_upper, served, &pending.removals);
+            }
+        }
+        self.observe_pending_fills(fills);
+        self.record_positive_terminals(after);
+        if let Event::Reconciliation(snapshot) = event
+            && after.clock_ns >= before.clock_ns
+            && entry_feedback.reconciliation_covers_fills(after, snapshot)
+            && after.unsettled_terminal_reports().next().is_none()
+        {
+            for order in snapshot.orders.iter().filter(|order| order.terminal) {
+                let key = mm_core::joint::control::OrderKey { id: order.id, generation: order.generation };
+                if let Some(pending) = self.pending_unreached.get_mut(&key)
+                    && let Some(bound) = order.terminal_observed_by_ms
+                {
+                    pending.reconciled_terminal_by_ms = Some(
+                        pending.reconciled_terminal_by_ms.map_or(bound, |previous| previous.min(bound)),
+                    );
+                }
+            }
+            // The complete history window can settle a first fill on a
+            // live partial order or one absent from this snapshot. Recover
+            // terminal boundaries from Core's settled index.
+            let mut recovered_zero = Vec::new();
+            self.pending_unreached.retain(|key, pending| {
+                let native_terminal = if pending.settled_positive_terminal.is_none() {
+                    let Ok(terminal) = after.settled_native_terminal(key) else { return true };
+                    terminal
+                } else {
+                    None
+                };
+                if let Some(terminal) = native_terminal.as_ref().filter(|terminal| terminal.filled == 0) {
+                    if !pending.booked_fill_seen && terminal.transaction_ms > pending.track.anchor_ms {
+                        let served = pending.public_evidence_through_ms
+                            .filter(|&through| through < terminal.transaction_ms)
+                            .map_or(0, |_| pending.served_ahead);
+                        recovered_zero.push((pending.track.ahead_upper, served, pending.removals));
+                    } else {
+                        self.interrupted_generations = self.interrupted_generations.saturating_add(1);
+                    }
+                    return false;
+                }
+                let end = pending.settled_positive_terminal.or_else(|| {
+                    native_terminal.map(|terminal| (terminal.transaction_ms, terminal.fully_filled))
+                }).or_else(|| {
+                    queue_entry::amendment_end_ms(after, key).map(|ms| (ms, false))
+                });
+                if let Some(first) = pending.first_fill_ms.filter(|&ms| ms > pending.track.anchor_ms)
+                    && end.map_or_else(
+                        || after.execution.orders.get(key).is_some_and(|order| order.resting),
+                        |(ms, fully_filled)| queue_entry::before_terminal(first, ms, fully_filled),
+                    )
+                    && entry_feedback.fills_cover(after, pending.track.anchor_ms, first)
+                {
+                    self.reached_generations = self.reached_generations.saturating_add(1);
+                    return false;
+                }
+                let retirement_end = end.map(|(ms, _)| ms).or(pending.reconciled_terminal_by_ms);
+                if retirement_end.is_some_and(|ms| ms <= pending.track.anchor_ms
+                    || entry_feedback.fills_cover(after, pending.track.anchor_ms, ms))
+                {
+                    self.interrupted_generations = self.interrupted_generations.saturating_add(1);
+                    return false;
+                }
+                true
+            });
+            for (ahead_upper, served, removals) in recovered_zero {
+                self.close_unreached(now_ns, ahead_upper, served, &removals);
+            }
+        }
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
         {
             // Prints may be missing: the open generations are not evidence.
             self.interrupted_generations = self.interrupted_generations.saturating_add(self.open.len() as u64);
-            self.open.clear();
+            self.open = Vec::new();
             return;
         }
-        let now_ns = after.clock_ns;
         let units = *after.config.contract.units();
         if units.lot <= 0 {
-            self.open.clear();
+            self.open = Vec::new();
             return;
         }
         let orders = &after.execution.orders;
-        let fills = queue_entry::booked_fills(before, event, after);
         let frame = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
             _ => None,
@@ -812,7 +989,9 @@ impl QueueRemovalCalibration {
             let track = &mut self.open[index];
             let key = mm_core::joint::control::OrderKey { id: track.order_id, generation: track.generation };
             let current = orders.get(&key);
-            let reached = fills.contains_key(&key) || current.is_some_and(|o| o.queue_track.as_ref().is_some_and(|t| t.reached));
+            let reached = fills.get(&key).is_some_and(|fill| {
+                fill.execution_ms.iter().any(|&execution_ms| execution_ms > track.anchor_ms)
+            });
             if track.first_print.is_none() && let Some(old) = before.execution.orders.get(&key)
                 && let Some(frame) = frame && let Ok(Some(trade)) = frame.joint_aggregate_trade()
                 && trade.side == -old.side && Some(trade.price) == old.price_ticks.checked_mul(units.tick)
@@ -825,30 +1004,60 @@ impl QueueRemovalCalibration {
                 }).filter(|ms| *ms > track.anchor_ms) {
                 track.first_print = Some((ms, lots));
             }
-            if !reached && current.is_some_and(|order| order.resting && order.queue_track.is_some()) {
+            if !reached && current.is_some_and(|order| {
+                order.resting && order.queue_track.as_ref().is_some_and(|queue| !queue.reached)
+            }) {
                 index += 1;
                 continue;
             }
             let track = self.open.swap_remove(index);
             if let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref()) {
                 let exposure = queue.ahead_removals.since(track.initial_removals);
-                // A zero-cumulative terminal Cancel proves that a strictly
-                // earlier ordinary print took external lots from ahead.
-                let end = frame.filter(|f| f.source == "private/ORDER_TRADE_UPDATE")
-                    .and_then(|f| f.facts.iter().find_map(|fact| match fact {
-                        mm_core::input::Fact::OrderTerminal { order, transaction_ms, filled: 0, status, .. }
-                            if order == &key && matches!(status.as_str(), "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
-                                && after.orders.get(&key.id).is_some_and(|o| o.order.terminal && o.order.filled == 0) => *transaction_ms,
-                        _ => None,
-                    }));
-                let served = track.first_print.filter(|(ms, _)| end.is_some_and(|end| *ms < end))
-                    .map_or(0, |(_, lots)| lots);
-                self.close(now_ns, reached, track.ahead_upper, served, &exposure);
+                // A strictly earlier print is evidence of service ahead only
+                // with a zero cumulative terminal. Save its public cut
+                // independently, including when the terminal settles later.
+                let public_service = track.first_print.zip(queue.depth_ms)
+                    .and_then(|((print_ms, lots), depth_ms)| {
+                        let through = depth_ms.max(print_ms);
+                        before.execution.continuous_prints
+                            .filter(|&(first, last)| first < track.anchor_ms && last > through)
+                            .map(|_| (through, lots))
+                    });
+                if let Some(&end) = zero_fill_terminals.get(&key) {
+                    if end > track.anchor_ms {
+                        let served = public_service.filter(|&(through, _)| through < end)
+                            .map_or(0, |(_, lots)| lots);
+                        self.close_unreached(now_ns, track.ahead_upper, served, &exposure);
+                    }
+                } else {
+                    let fill = fills.get(&key);
+                    let first_fill_ms = fill.and_then(|fill| fill.execution_ms.iter().copied().min());
+                    let booked_fill_seen = fill.is_some() || after.execution.orders.get(&key)
+                        .or_else(|| before.execution.orders.get(&key))
+                        .is_some_and(|order| order.filled_lots > 0);
+                    self.pending_unreached.insert(key.clone(), PendingQueueLabel {
+                        ended_ns: now_ns,
+                        _legacy_terminal_ms: None,
+                        _legacy_filled_terminal: false,
+                        first_fill_ms,
+                        settled_positive_terminal: None,
+                        reconciled_terminal_by_ms: None,
+                        booked_fill_seen,
+                        served_ahead: public_service.map_or(0, |(_, lots)| lots),
+                        public_evidence_through_ms: public_service.map(|(through, _)| through),
+                        removals: exposure,
+                        track,
+                    });
+                }
             }
         }
+        // Settlements can close an exposure that was still open when this
+        // frame began, or book its final missing fill in the same frame.
+        self.record_positive_terminals(after);
         for (key, order) in orders.iter() {
             if order.reduce_only || !order.resting || order.filled_lots != 0
                 || order.queue_track.as_ref().is_none_or(|queue| queue.reached)
+                || self.pending_unreached.contains_key(key)
                 || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
                 || before.execution.orders.get(key).is_some_and(|prior| prior.queue_track.is_some()
                     && prior.same_level_ahead_lots.is_some())
@@ -859,6 +1068,10 @@ impl QueueRemovalCalibration {
             }
             let (Some(ahead_upper), Some(queue)) = (order.same_level_ahead_lots, order.queue_track.as_ref()) else { continue };
             let Some(anchor_ms) = after.execution.depth_ms else { continue };
+            if !self.can_admit_generation(after.calibration_index_budget_bytes() as usize) {
+                self.memory_paused_generations = self.memory_paused_generations.saturating_add(1);
+                continue;
+            }
             self.open.push(QueueLabelTrack {
                 ahead_upper, anchor_ms, first_print: None,
                 initial_removals: queue.ahead_removals,
@@ -866,6 +1079,7 @@ impl QueueRemovalCalibration {
                 generation: key.generation,
             });
         }
+        queue_entry::release_excess_capacity(&mut self.open);
     }
 }
 
@@ -3308,7 +3522,7 @@ impl LearnerState {
         for record in &records {
             self.execution.consume(record);
         }
-        self.execution.queue_removal.observe(state, &interruption, state);
+        self.execution.queue_removal.interrupt_unobserved_span();
         // Immature decision labels are interrupted, never zeros; matured
         // sufficient statistics stay and nothing is consumed twice. A fee
         // booked in the unobserved span was not seen arriving: the trades
@@ -3442,12 +3656,23 @@ impl LearnerState {
             Event::Decision { record, .. } => execution.revaluations.decision_cut(record.sequence),
             _ => None,
         };
-        execution.entry.observe(before, event, after, cut);
+        let (fills, repeated_history_fills) = queue_entry::booked_fills(before, event, after, |key| {
+            execution.entry.needs_fill_history(key)
+                || execution.queue_removal.pending_unreached.contains_key(key)
+        });
+        let zero_fill_terminals = after.settled_native_terminals().iter()
+            .filter(|terminal| terminal.filled == 0)
+            .map(|terminal| (&terminal.order, terminal.transaction_ms)).collect();
+        execution.entry.observe(before, event, after, cut, &fills, &zero_fill_terminals);
+        execution.entry.observe_censored_fills(after, &repeated_history_fills);
         let records = mm_core::learning::execution_increments(before, event, after);
         for record in &records {
             execution.consume(record);
         }
-        execution.queue_removal.observe(before, event, after);
+        execution.queue_removal.observe_pending_fills(&repeated_history_fills);
+        execution.queue_removal.observe(
+            before, event, after, &execution.entry, &fills, &zero_fill_terminals,
+        );
         execution.labels.observe(sequence, before, event, after);
         execution.commands.observe_channel(event);
         execution.revaluations.observe(before, event, after);
@@ -3762,6 +3987,7 @@ pub(super) enum Awaits {
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
+    reference_cache: mm_core::control::smdp::ReferenceSolveCache,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4461,6 +4687,7 @@ impl ControlSolver {
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, source, improve,
+                            &mut self.reference_cache,
                         ));
                         let report = result.as_ref().ok()
                             .and_then(|(certified, _)| certified.as_ref())
@@ -4637,6 +4864,9 @@ impl ControlSolver {
                 last_publication = Some(Arc::new(publication));
             }
         }
+        let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
+            state.calibration_index_budget_bytes() as usize
+        });
         publish(
             status_path,
             &Status {
@@ -4655,8 +4885,8 @@ impl ControlSolver {
                 command_calibration: current.execution.commands.status(),
                 decision_labels: current.execution.labels.status(),
                 revaluations: &current.execution.revaluations,
-                queue_removal_calibration: current.execution.queue_removal.status(),
-                queue_entry_feedback: current.execution.entry.status(),
+                queue_removal_calibration: current.execution.queue_removal.status(correction_budget_bytes),
+                queue_entry_feedback: current.execution.entry.status(correction_budget_bytes),
                 amendments_terminated: current.execution.outcomes.amend_terminations,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 interrupted_command_outcomes: current.execution.interrupted_command_outcomes,

@@ -446,6 +446,7 @@ const WRITE_PAUSED: u8 = 3;
 #[derive(Debug, Clone, Copy)]
 pub struct SendTrace {
     pub command_id: u64,
+    pub decision_ingress_ns: Option<u64>,
     pub attempt_ns: u64,
     /// Attempt → durable watermark, for a write that waits for it.
     pub durable_wait_ns: Option<u64>,
@@ -483,6 +484,7 @@ impl Hold {
 
 pub struct AsyncDispatch {
     id: u64,
+    decision_ingress_ns: Option<u64>,
     binding: Binding,
     accounting_time: TimeRange,
     maximum_response_bytes: usize,
@@ -782,6 +784,7 @@ impl AsyncDispatch {
         };
         Ok(Self {
             id,
+            decision_ingress_ns: None,
             binding: binding.clone(),
             accounting_time: options.accounting_time,
             maximum_response_bytes,
@@ -808,11 +811,16 @@ impl AsyncDispatch {
         let send_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
         SendTrace {
             command_id: self.id,
+            decision_ingress_ns: self.decision_ingress_ns,
             attempt_ns: self.attempt_ns,
             durable_wait_ns: self.durable_wait_ns,
             send_ns: (send_ns != 0).then_some(send_ns),
             response_ns: self.response_ns,
         }
+    }
+
+    pub(crate) fn bind_decision_ingress(&mut self, receive_ns: Option<u64>) {
+        self.decision_ingress_ns = receive_ns;
     }
 
     /// The write has not been handed to its socket and has not been

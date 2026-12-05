@@ -494,7 +494,33 @@ pub struct TerminalReport {
     #[serde(deserialize_with = "required_option")]
     pub receipt: Option<Receipt>,
     pub evidence: String,
+    /// Exchange time of a native zero cumulative Cancel or Expire report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_zero_fill_ms: Option<u64>,
+    /// Exchange time of a native terminal with positive cumulative execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_positive_fill_ms: Option<u64>,
 }
+
+#[derive(Debug, Clone)]
+pub struct SettledNativeTerminal {
+    pub order: OrderKey,
+    pub transaction_ms: u64,
+    pub filled: i64,
+    pub fully_filled: bool,
+}
+
+impl TerminalReport {
+    fn settled_native_terminal(&self) -> Option<SettledNativeTerminal> {
+        Some(SettledNativeTerminal {
+            order: self.order.clone(),
+            transaction_ms: self.native_zero_fill_ms.or(self.native_positive_fill_ms)?,
+            filled: self.filled,
+            fully_filled: self.status == "FILLED",
+        })
+    }
+}
+
 /// How far a latched emergency may go. Cancelling and refusing new risk is
 /// always allowed; sending a reduce-only order needs an explicit risk trigger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -799,6 +825,8 @@ pub enum EventOf<C, M, D, R, F> {
     },
     AuthorizeHandback { promoted_sequence: u64 },
     Health(AccountHealth),
+    /// Host-derived memory admission for the two K8 correction indexes.
+    CalibrationIndexBudget { bytes_per_index: u32 },
     HealthSystem {
         health: crate::health::SystemHealth,
         receive_ns: u64,
@@ -1238,6 +1266,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
     #[serde(skip)]
+    settled_native_terminals: Vec<SettledNativeTerminal>,
+    #[serde(skip)]
     unsettled_terminal_ids: OnceLock<imbl::OrdSet<u64>>,
     pub commands: imbl::OrdMap<u64, Intent>,
     identity_watermarks: IdentityWatermarks,
@@ -1248,6 +1278,9 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(deserialize_with = "required_option")]
     pub system_health: Option<crate::health::SystemHealth>,
+    /// WAL-ordered budget for new K8 samples. Legacy checkpoints start paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calibration_index_budget: Option<u32>,
     /// The installed released model (final design §10): shared, immutable.
     #[serde(deserialize_with = "required_option")]
     pub model: Option<Arc<Model>>,
@@ -1485,6 +1518,14 @@ impl State {
         Ok(self.settled_reports.get(&id)?.map(std::borrow::Cow::Owned))
     }
 
+    /// Recover the settled native boundary for an exact generation from the
+    /// durable terminal index, including when its WAL record was compacted.
+    pub fn settled_native_terminal(&self, key: &OrderKey) -> Result<Option<SettledNativeTerminal>> {
+        Ok(self.settled_reports.get(&key.id)?
+            .filter(|report| &report.order == key)
+            .and_then(|report| report.settled_native_terminal()))
+    }
+
     pub fn terminal_report_count(&self) -> usize {
         self.terminal_reports.len() + self.settled_reports.len()
     }
@@ -1622,10 +1663,23 @@ impl State {
             {
                 return Err("conflicting cumulative terminal evidence".into());
             }
+            let mut updated = false;
             if previous.receipt.is_none() && report.receipt.is_some() {
                 previous.receipt = report.receipt;
-                if let Some(updated) = &archived {
-                    self.settled_reports.replace(&id, updated)?;
+                updated = true;
+            }
+            let new_native_time = previous.native_zero_fill_ms.is_none()
+                && previous.native_positive_fill_ms.is_none()
+                && (report.native_zero_fill_ms.is_some() || report.native_positive_fill_ms.is_some());
+            if new_native_time {
+                previous.native_zero_fill_ms = report.native_zero_fill_ms;
+                previous.native_positive_fill_ms = report.native_positive_fill_ms;
+                updated = true;
+            }
+            if updated && let Some(archived) = &archived {
+                self.settled_reports.replace(&id, archived)?;
+                if new_native_time && let Some(terminal) = archived.settled_native_terminal() {
+                    self.settled_native_terminals.push(terminal);
                 }
             }
         } else {
@@ -1662,6 +1716,9 @@ impl State {
             && !self.terminal_report_unsettled(id, report)
         {
             self.settled_reports.insert(&id, report)?;
+            if let Some(terminal) = report.settled_native_terminal() {
+                self.settled_native_terminals.push(terminal);
+            }
             self.terminal_reports.remove(&id);
             self.refresh_order_indexes(id);
         }
@@ -1835,12 +1892,14 @@ impl State {
             working_transition_cut_cache: OnceLock::new(),
             terminal_reports: imbl::OrdMap::new(),
             settled_reports: Default::default(),
+            settled_native_terminals: Vec::new(),
             unsettled_terminal_ids: OnceLock::from(imbl::OrdSet::new()),
             commands: imbl::OrdMap::new(),
             identity_watermarks: IdentityWatermarks::default(),
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
             system_health: None,
+            calibration_index_budget: None,
             model: None,
             market: None,
             execution: ExecutionBelief::default(),
@@ -2780,11 +2839,13 @@ impl State {
         check_solver_resources: fn(usize) -> Result<()>,
         source: Option<&crate::control::snapshot::LocalContinuation>,
         improve: bool,
+        cache: &mut crate::control::smdp::ReferenceSolveCache,
     ) -> Result<(Option<crate::control::snapshot::LocalContinuation>, crate::control::inventory::InventoryValues)> {
         use crate::control::inventory::{InventoryState, ResourceLimitedWork, SolverWork, WarmStart, reserve_solver_items};
         use crate::control::select::{reference_quotes, reference_review};
         use crate::control::snapshot::ContinuationApproximation;
         use crate::joint::controller::fingerprint;
+        crate::control::performance::note(crate::control::performance::Operation::InventoryReference);
         check_solver_resources(0)?;
         let provisional_renewal = match &continuation.approximation {
             ContinuationApproximation::LocalReview { .. } =>
@@ -2869,7 +2930,10 @@ impl State {
             .map_err(|_| "inventory lattice exceeds solver budget")?;
         work.charge(count)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.saturating_mul(4))?;
-        let mut review = reference_review(&inputs, model, continuation, review_end_ns, &mut work)?;
+        let mut review = reference_review(
+            &inputs, model, continuation, review_end_ns, &mut cache.public_kernel, &mut work,
+        )?;
+        let factors = &mut cache.factors;
         // The queue service law of this review and its continuation, which
         // value every reference cycle and are published for the live
         // decision (#407 K6). The continuation covers the queue positions an
@@ -3184,16 +3248,11 @@ impl State {
         let queue_law = match model.execution.queue_removal.as_ref() {
             _ if own_lots < 1 => Err("Unknown: the continuation funds no own order".to_owned()),
             Some(removal) => review.queue_service_law(
-                in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, queue_end, &mut work,
+                in_flight_seconds, removal, own_lots, level_lots, position_limits, None,
+                source_queue_law.as_deref(), &model.execution, queue_end, &mut work,
             ),
             None => Err("Unknown: no released law of the queue ahead leaving without a trade".to_owned()),
         };
-        // The new law takes over the source's cover (`QueueServiceLaw::
-        // inherit_cover`): its held table where the two laws share their
-        // table, else the depths asked of it (already in `position_limits`).
-        if let (Ok(law), Some(source_law)) = (queue_law.as_ref(), source_queue_law.as_deref()) {
-            law.inherit_cover(source_law);
-        }
         // At a renewal the source's calendar (the one its reference cycles
         // were solved on, `LocalReview::calendar`; the published queue law
         // carries none) starts the order and panels and its measured cost
@@ -3212,15 +3271,26 @@ impl State {
             }
         };
         plan.begin("waiting laws", &work)?;
+        let previous_wait = cache.wait_rows.as_ref().filter(|rows| rows.matches(&review, constraints));
+        let mut next_wait = crate::control::kernel::ReferenceWaitRows::new(
+            &review, constraints, *lattice.start(), count, &mut work,
+        )?;
         let mut states = Vec::with_capacity(count);
         for lots in lattice.clone() {
+            work.charge(1)?;
             let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
                 .map_err(|_| "Unknown: terminal disposal does not cover the reference lattice")?;
             let waiting_position = lots.checked_mul(inputs.lot_atoms)
                 .ok_or("reference waiting exposure overflow")?;
             let waiting_capital = contract.position_margin_at_mark(waiting_position, mark)?
                 as f64 / money_scale;
-            let wait = review.wait_law(lots, waiting_capital, constraints, &mut work)?;
+            let wait = match previous_wait.and_then(|rows| rows.get(lots, waiting_capital)) {
+                Some(wait) => wait,
+                None => review.wait_law(lots, waiting_capital, constraints, &mut work)?,
+            };
+            if let Some(rows) = &mut next_wait {
+                rows.push(waiting_capital, wait);
+            }
             states.push(InventoryState {
                 lots,
                 wait,
@@ -3229,7 +3299,15 @@ impl State {
             });
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
+        cache.wait_rows = next_wait;
         eprintln!("inventory reference: waiting laws done at {} ms", started.elapsed().as_millis());
+        for (slot, held) in review.reference_cancel.iter_mut().zip(&mut cache.cancel_flights) {
+            if let Some(flights) = held.take()
+                && work.reserve_memory(flights.retained_bytes()).is_ok()
+            {
+                *slot = Some(flights);
+            }
+        }
         // The review is shared by the scan, the cycles' length tail the
         // transient bound reads, and the calendar request near a boundary.
         let review = std::cell::RefCell::new(review);
@@ -3269,7 +3347,7 @@ impl State {
                     previous: source_calendar.as_ref(),
                     reads: [&reads[0], &reads[1]],
                 }),
-                &model.execution, deadline, work,
+                queue_law.as_deref().or(source_queue_law.as_deref()), &model.execution, deadline, work,
             )?;
             eprintln!("inventory reference: queue service law chose {} calendar nodes (stop target {first_target:.3e}, refinement {refine:?}; error estimate reached {:?}: empirical, not a certificate)",
                 law.calendar.seconds().len(), law.calendar.reached());
@@ -3277,9 +3355,7 @@ impl State {
                 // No calendar finished by the stage's deadline: the review's
                 // law goes back to the one without a calendar every cycle
                 // read so far.
-                review.borrow_mut().queue_service_law(
-                    in_flight_seconds, removal, own_lots, level_lots, position_limits, None, &model.execution, None, work,
-                )?;
+                review.borrow_mut().restore_reference_queue_law(queue_law.clone());
                 return Err("Unknown: the calendar did not finish within its stage".into());
             }
             *calendar_law.borrow_mut() = Some(law);
@@ -3291,7 +3367,33 @@ impl State {
             calendar_ready: std::cell::Cell::new(false), calendar_failed: std::cell::Cell::new(false),
         };
         let mut legal_quotes = Vec::with_capacity(64);
-        let mut funding_bases: std::collections::HashMap<i64, Option<FundedExposureBase>> = std::collections::HashMap::new();
+        // All three reference reads use the same account cut. Keep at most
+        // one funding base per inventory point within the solver budget.
+        const MAX_FUNDING_CACHE_BYTES: usize = 128 * 1024;
+        type FundingSlot = Option<Option<FundedExposureBase>>;
+        let mut slots = Vec::<FundingSlot>::new();
+        if count.saturating_mul(std::mem::size_of::<FundingSlot>()) <= MAX_FUNDING_CACHE_BYTES
+            && reserve_solver_items::<FundingSlot>(&mut work, count).is_ok()
+            && slots.try_reserve_exact(count).is_ok()
+        {
+            slots.resize_with(count, || None);
+        }
+        let funding_bases = std::cell::RefCell::new(slots);
+        let funding_base_at = |lots: i64| -> Result<Option<FundedExposureBase>> {
+            let mut bases = funding_bases.borrow_mut();
+            let slot = usize::try_from(i128::from(lots) - i128::from(*lattice.start())).ok()
+                .and_then(|index| bases.get_mut(index));
+            if let Some(Some(base)) = slot.as_ref() {
+                return Ok(base.clone());
+            }
+            let base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
+            if let Some(slot) = slot {
+                *slot = Some(base.clone());
+            }
+            Ok(base)
+        };
+        let cycles = &mut cache.cycles;
+        cycles.synchronize(&model.contract_sha256, &model.execution, &mut work);
         let mut scan = |lots: i64, selected: Option<&crate::control::inventory::ReferenceQuote>, offset: usize, work: &mut dyn SolverWork| {
                 if let Some(quote) = selected {
                     work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
@@ -3302,12 +3404,12 @@ impl State {
                     if !self.check_inventory_reference_quote(
                         now_ns, &lattice, lots, continuation.maximum_gross_lots,
                         &account.obligations, account.reachable, *base_margin, *base_worst_price,
-                        health, self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
+                        health, funding_base_at(lots)?.as_ref(),
                         &reference_posts[position].plan.commands[0].action,
                     )? {
                         return Err("selected reference quote is not legal at its own inventory".into());
                     }
-                    return reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &[reference_posts[position]], work)
+                    return reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &[reference_posts[position]], cycles, work)
                         .map(|quotes| (quotes, None));
                 }
                 legal_quotes.clear();
@@ -3318,7 +3420,7 @@ impl State {
                 let buy_room = i128::from(*lattice.end()) - i128::from(lots) - buy_obligations;
                 let sell_room = i128::from(lots) - i128::from(*lattice.start()) - sell_obligations;
                 let end = offset.saturating_add(64).min(reference_posts.len());
-                let funding_base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
+                let funding_base = funding_base_at(lots)?;
                 for &at in &reference_order[offset..end] {
                     let candidate = reference_posts[at];
                     work.charge(1)?;
@@ -3338,7 +3440,7 @@ impl State {
                         legal_quotes.push(candidate);
                     }
                 }
-                let choices = match reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &legal_quotes, work) {
+                let choices = match reference_quotes(&inputs, model, &mut review.borrow_mut(), lots, &legal_quotes, cycles, work) {
                     Ok(choices) => choices,
                     // A batch of one legal quote reports that quote's refusal
                     // (`reference_quotes`): for the scan it is one refused
@@ -3375,14 +3477,7 @@ impl State {
                 if i128::from(quote.lots) > room || !self.config.mandate.allows_side(quote.side.into()) {
                     return Ok(false);
                 }
-                let base = match funding_bases.get(&lots) {
-                    Some(base) => base.clone(),
-                    None => {
-                        let base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
-                        funding_bases.insert(lots, base.clone());
-                        base
-                    }
-                };
+                let base = funding_base_at(lots)?;
                 self.check_inventory_reference_quote(
                     now_ns, &lattice, lots, continuation.maximum_gross_lots,
                     &account.obligations, account.reachable, *base_margin, *base_worst_price,
@@ -3390,7 +3485,9 @@ impl State {
                 )
             };
         let horizon = continuation.maximum_remaining_seconds;
-        let read_window = queue_law.as_ref().and_then(|law| law.read_window_seconds(review_window_seconds)).unwrap_or(review_window_seconds);
+        let review_window = queue_law.as_ref().map_or(review_window_seconds, |law| {
+            law.review_window_seconds(review_window_seconds)
+        });
         // The evaluation of the source policy, kept whatever improvement does.
         // When improvement is asked, an evaluation without a result does not
         // stop it: improvement then starts from the source policy itself (and
@@ -3398,8 +3495,9 @@ impl State {
         // a legal evaluable policy"), and the reason is reported.
         let evaluated = match &warm {
             Some((policy_geometry, choices)) => match policy.clone().improve_reference_smdp(
-                horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal,
+                horizon, remaining, review_window, constraints, &mut plan, &mut work, &mut scan, &mut legal,
                 Some(&WarmStart { policy: policy_geometry, choices }), false, &value_windows,
+                factors,
             ) {
                 Ok(evaluated) => Ok(evaluated),
                 Err(reason) if improve => Err(reason),
@@ -3420,8 +3518,8 @@ impl State {
                     _ => warm.as_ref().map(|(policy_geometry, choices)| WarmStart { policy: policy_geometry, choices }),
                 };
                 let improved = policy.improve_reference_smdp(
-                    horizon, remaining, read_window, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
-                    &value_windows,
+                    horizon, remaining, review_window, constraints, &mut plan, &mut work, &mut scan, &mut legal, start.as_ref(), true,
+                    &value_windows, factors,
                 );
                 drop(start);
                 let mut chosen = match (evaluated, improved) {
@@ -3492,6 +3590,7 @@ impl State {
                 chosen
             }
         };
+        cache.cancel_flights = std::mem::take(&mut review.borrow_mut().reference_cancel);
         solve.queue_law_unavailable = queue_law_unavailable;
         // The calendar, when one was solved (near a boundary): its precision
         // as requested and reached; far from every boundary, the source's.
@@ -4406,9 +4505,8 @@ impl State {
             if !self.config.mandate.allows_side(i64::from(side)) {
                 return Ok(None);
             }
-            let limits = &contract.limits;
-            let mut max_lots = (limits.max_quantity / units.lot).min(support.maximum_order_lots);
-            // Reachable exposure within the mandate and the support.
+            let mut max_lots = (contract.limits.max_quantity / units.lot)
+                .min(support.maximum_order_lots);
             let reach = if side > 0 {
                 support.maximum_inventory_lots.saturating_sub(high / units.lot)
             } else {
@@ -4419,14 +4517,7 @@ impl State {
                 let room = if side > 0 { limit - high } else { limit + low };
                 max_lots = max_lots.min(room / units.lot);
             }
-            if let crate::risk::GrossQuantityLimit::Fixed(limit) =
-                self.config.mandate.max_gross_quantity_atoms
-            {
-                let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
-                let room = (i128::from(limit) - gross).max(0) / i128::from(units.lot);
-                max_lots = max_lots.min(room as i64);
-            }
-            self.margin_headroom_lots(account, max_lots.max(0))
+            self.margin_headroom_lots(account, side, max_lots.max(0))
         };
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
@@ -4487,22 +4578,27 @@ impl State {
             next_command_id,
         })
     }
-    /// Necessary free-margin bound for a new order before its price is known.
-    /// The candidate gate checks the actual limit, fees and full obligations.
-    fn margin_headroom_lots(&self, account: &ControlAccountCut, maximum_lots: i64) -> Result<Option<i64>> {
+    /// Incremental opening-margin ceiling for one signed side. Reducing
+    /// orders consume no new capital until their fills cross through flat;
+    /// candidate and combined-order legality are checked at their actual prices.
+    fn margin_headroom_lots(
+        &self,
+        account: &ControlAccountCut,
+        side: i8,
+        maximum_lots: i64,
+    ) -> Result<Option<i64>> {
         let Some((margin, price)) = account.margin() else {
             return Ok(None);
         };
         let contract = &self.config.contract;
         let lot = contract.units().lot;
-        let outstanding = account.reachable.1.checked_sub(account.reachable.0)
-            .ok_or("margin headroom obligation overflow")?;
-        let (mut lower, mut upper) = (0, maximum_lots.min((i64::MAX - outstanding) / lot));
+        let position = self.ledger.position;
+        let (mut lower, mut upper) = (0, maximum_lots);
         while lower < upper {
             let middle = upper - (upper - lower) / 2;
-            let quantity = outstanding + middle * lot;
-            let need = contract.margin_requirement(contract.notional(price, quantity)?)?;
-            if need <= margin.free() {
+            let quantity = middle.checked_mul(lot).ok_or("margin headroom quantity overflow")?;
+            let need = contract.opening_order_margin(position, side, quantity, price)?;
+            if need == 0 || need <= margin.free() {
                 lower = middle;
             } else {
                 upper = middle - 1;
@@ -4958,14 +5054,15 @@ impl State {
         self.official_mark_support_money_per_lot(model)?.mul(rate)?.scale(-1.0)
     }
 
-    /// The committed Official Mark as money per lot, at the precision of the
-    /// price atom: the point the terminal disposal's point law is valued
-    /// at. None without a committed Official Mark.
+    /// The native-precision Official Mark expressed in money per lot.
+    /// Terminal disposal uses the same closing coordinate as its cashflows.
     pub fn official_mark_point_money_per_lot(&self) -> Result<Option<f64>> {
         let contract = &self.config.contract;
         let Some(mark) = &self.official_mark else { return Ok(None) };
-        let scale = 10_f64.powi(i32::from(contract.money_decimals));
-        Ok(Some(contract.notional(mark.price_atoms, contract.units().lot)? as f64 / scale))
+        let (price, denominator) = mark.exact_ticks(contract.units().tick)?;
+        let money_per_lot_tick = contract.notional(contract.units().tick, contract.units().lot)? as f64
+            / 10_f64.powi(i32::from(contract.money_decimals));
+        Ok(Some(price as f64 / denominator as f64 * money_per_lot_tick))
     }
 
     /// The Official Mark domain, in money per lot, that valuations price:
@@ -6243,6 +6340,12 @@ impl State {
         self.unsettled_terminal_ids().iter().map(|&id| (id, &self.terminal_reports[&id]))
     }
 
+    /// Native cumulative terminals whose identity and quantity are complete
+    /// in this record, including native timestamps added to archived reports.
+    pub fn settled_native_terminals(&self) -> &[SettledNativeTerminal] {
+        &self.settled_native_terminals
+    }
+
     /// Whether a reconciled flat account has settled its orders, commands and fees.
     pub fn confirmed_flat_disposal(&self, now: u64) -> bool {
         self.position_confirmed && self.session_settled()
@@ -6827,12 +6930,30 @@ impl State {
         }
     }
 
+    pub const MAX_CALIBRATION_INDEX_BYTES: u32 = 4 * 1024 * 1024;
+
+    pub fn calibration_index_budget_bytes(&self) -> u32 {
+        self.calibration_index_budget.unwrap_or(0)
+    }
+
     /// The single entry of a committed record (live commit and journal
     /// replay alike, so a restart rebuilds the same state): the event's own
     /// transitions, with every fact and nested event it carries, then the
     /// state derived from the committed facts, once (final design §4 K0,
     /// §16.3: each real event updates the state once).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
+        self.settled_native_terminals.clear();
+        if let Event::CalibrationIndexBudget { bytes_per_index } = event {
+            if *bytes_per_index > Self::MAX_CALIBRATION_INDEX_BYTES {
+                return Err("calibration index budget exceeds its allocation limit".into());
+            }
+            // This record advances the replay cut without changing any
+            // market, execution or account input to a decision.
+            self.sequence = self.sequence.checked_add(1).ok_or("core state sequence overflow")?;
+            self.service_stop = None;
+            self.calibration_index_budget = (*bytes_per_index > 0).then_some(*bytes_per_index);
+            return Ok(());
+        }
         // A public frame that this record applies (not a duplicate or a
         // repetition): its source sequence advances.
         let public_frame = match event {
@@ -7108,8 +7229,16 @@ impl State {
                     total,
                     filled,
                     status,
-                    receipt, ..
+                    receipt,
+                    transaction_ms,
                 } => {
+                    let native_zero_fill_ms = transaction_ms.filter(|_| {
+                        frame.source == "private/ORDER_TRADE_UPDATE" && *filled == 0
+                            && matches!(status.as_str(), "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
+                    });
+                    let native_positive_fill_ms = transaction_ms.filter(|_| {
+                        frame.source == "private/ORDER_TRADE_UPDATE" && *filled > 0
+                    });
                     if let Err(reason) = self.record_terminal_report(
                         TerminalReport {
                             order: order.clone(),
@@ -7118,6 +7247,8 @@ impl State {
                             status: status.clone(),
                             receipt: receipt.clone(),
                             evidence: frame.evidence_hash.clone(),
+                            native_zero_fill_ms,
+                            native_positive_fill_ms,
                         },
                         joint_frame,
                     ) {
@@ -8256,6 +8387,9 @@ impl State {
                 self.record_operating_venue_equity(h);
                 self.activate_ready(h.observed_ns)?;
             }
+            Event::CalibrationIndexBudget { .. } => {
+                return Err("calibration index budget must be a standalone record".into());
+            }
             Event::HealthSystem { health, receive_ns } => {
                 self.clock(*receive_ns)?;
                 self.system_health = Some(health.clone());
@@ -8883,7 +9017,13 @@ impl State {
                 if trade.managed_order_id != Some(*order_id) {
                     return Err("fill evidence lacks its canonical managed-order identity".into());
                 }
-                let booked = trade.clone();
+                let mut booked = trade.clone();
+                if let Some(generation) = generation {
+                    if booked.managed_order_generation.is_some_and(|known| known != *generation) {
+                        return Err("fill generation conflicts with its persistent trade identity".into());
+                    }
+                    booked.managed_order_generation = Some(*generation);
+                }
                 // Booked to the ledger for this very order while the order
                 // could not take it (a reduce fill seen before its generation
                 // was known): the order still owes the execution.
@@ -9039,6 +9179,7 @@ impl State {
                 });
             }
             Event::Restart => {
+                self.calibration_index_budget = None;
                 self.previous_service_stop = self.service_stop.take();
                 // A new run states its own identity.
                 self.service_identity = None;
@@ -10800,7 +10941,8 @@ impl Engine {
                 | Event::ReferenceTicker(_)
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
-                | Event::HealthSystem { .. } => true,
+                | Event::HealthSystem { .. }
+                | Event::CalibrationIndexBudget { .. } => true,
                 // Account-query bookkeeping (recovery reads): reads cannot
                 // change venue state, a restarted budget is not ready until
                 // its windows roll over (`RequestBudget::after_restart`), and
@@ -10866,6 +11008,15 @@ impl Engine {
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
+            }
+            // A budget reduction can still stop allocating calibration state
+            // when observations have reached the WAL's safety reserve.
+            Event::CalibrationIndexBudget { bytes_per_index } => {
+                if *bytes_per_index < self.state.calibration_index_budget_bytes() {
+                    Class::Safety
+                } else {
+                    Class::Routine
+                }
             }
             Event::OfficialMark(_)
             | Event::FundingForecast(_)

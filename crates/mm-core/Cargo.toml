@@ -15,10 +15,6 @@ libm = "0.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[[example]]
-name = "decision_latency"
-path = "../../docs/handoff/decision_latency/main.rs"
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 

@@ -278,6 +278,10 @@ pub enum Reason {
     LatencyAttemptToDurable,
     /// Attempt event → the socket handoff.
     LatencyAttemptToSend,
+    /// Evaluated decision cut → the socket handoff of its certified command.
+    LatencyDecisionCutToSend,
+    LatencyIngressToAppliedDecision,
+    LatencyIngressToSend,
     /// Socket handoff → the response read (a receipt, not venue effect).
     LatencySendToAck,
     /// Socket handoff of a post → its order's first fill seen, its full
@@ -549,6 +553,9 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::LatencyDecisionToAttempt, "latency_decision_to_attempt"),
     (Reason::LatencyAttemptToDurable, "latency_attempt_to_durable"),
     (Reason::LatencyAttemptToSend, "latency_attempt_to_send"),
+    (Reason::LatencyDecisionCutToSend, "latency_decision_cut_to_send"),
+    (Reason::LatencyIngressToAppliedDecision, "latency_ingress_to_applied_decision"),
+    (Reason::LatencyIngressToSend, "latency_ingress_to_send"),
     (Reason::LatencySendToAck, "latency_send_to_ack"),
     (Reason::LatencySendToFirstFill, "latency_send_to_first_fill"),
     (Reason::LatencySendToFilled, "latency_send_to_filled"),
@@ -1445,6 +1452,9 @@ pub enum Stage {
     Holding,
     ChangeToRevaluation,
     LeaseMargin,
+    DecisionCutToSend,
+    IngressToAppliedDecision,
+    IngressToSend,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1481,6 +1491,9 @@ impl Stage {
             Self::Holding => 27,
             Self::ChangeToRevaluation => 28,
             Self::LeaseMargin => 29,
+            Self::DecisionCutToSend => 30,
+            Self::IngressToAppliedDecision => 31,
+            Self::IngressToSend => 32,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1519,7 +1532,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 30] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 33] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1550,6 +1563,9 @@ const STAGES: [(Stage, Reason, Option<Segment>); 30] = [
     (Stage::Holding, Reason::HoldingTime, segment!("holding")),
     (Stage::ChangeToRevaluation, Reason::LatencyChangeToRevaluation, segment!("change_to_revaluation")),
     (Stage::LeaseMargin, Reason::LeaseMarginAtRenewal, segment!("lease_margin")),
+    (Stage::DecisionCutToSend, Reason::LatencyDecisionCutToSend, segment!("decision_cut_to_send")),
+    (Stage::IngressToAppliedDecision, Reason::LatencyIngressToAppliedDecision, segment!("ingress_to_applied_decision")),
+    (Stage::IngressToSend, Reason::LatencyIngressToSend, segment!("ingress_to_send")),
 ];
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
@@ -1621,7 +1637,7 @@ impl ResourceSample {
 pub struct Latency {
     window: Duration,
     started: Instant,
-    stages: [Histogram; 30],
+    stages: [Histogram; STAGES.len()],
     batches: Batches,
     /// The Core batch fsync total and the total at the last window's end.
     fsyncs: u64,

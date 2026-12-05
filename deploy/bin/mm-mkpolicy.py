@@ -9,8 +9,7 @@ usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
                       --out POLICY.json
 
 A fresh instance starts with an empty Core WAL; the capital, loss anchor,
-leverage, margin, exit and operating authorization stay exactly as reviewed
-(only the retired fixed sample gate minimum_window_fills is dropped).
+leverage, margin, exit and operating authorization stay exactly as reviewed.
 Only the deployment identity, the operating start and the operating and
 disposal deadlines (final design §16.1, deploy/README.md "Execution 启动授权文件")
 are new; all three times are absolute nanoseconds given by the approver: this
@@ -58,13 +57,6 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns):
         raise Refused("source mandate carries no operating authorization")
     if not time.time_ns() <= start_ns < expires_ns <= cutoff_ns <= U64:
         raise Refused("times must satisfy now <= start < T <= T_g")
-    # Fields R3 retired from the operating authorization (#410, final
-    # design §16.2: fixed sample gates). Only these are dropped; every
-    # limit, rate and price stays exactly as reviewed.
-    operating = dict(mandate["operating"])
-    for retired in ("minimum_window_fills",):
-        operating.pop(retired, None)
-    mandate["operating"] = operating
     mandate["operating_start_not_before_ns"] = start_ns
     mandate["expires_ns"] = expires_ns
     mandate["disposal_cutoff_ns"] = cutoff_ns

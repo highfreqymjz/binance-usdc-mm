@@ -3,70 +3,11 @@
 use super::{Result, SolverWork, reserve_solver_buffers, reserve_solver_items};
 use crate::contracts::Contract;
 use crate::control::{
-    interval::Interval,
-    reward::{CAPITAL_SECONDS, MakerFee, OperatingConstraints, REQUESTS, ValueVector},
+    interval::{exact_unit_atoms_sum_to_one, ExactUnitMass, Interval},
+    reward::{CAPITAL_SECONDS, MakerFee, OperatingConstraints, REQUESTS, ValueVector, execution_cash},
 };
-use crate::facts::{MARK_EXACT_SCALE, OfficialMark};
+use crate::facts::{MARK_EXACT_SCALE, OfficialMark, SETTLED_FUNDING_RATE_SCALE};
 use std::collections::BTreeMap;
-
-// 18 limbs hold every binary64 unit at 2^-1074 and sums up to usize::MAX
-// nonnegative atoms bounded by one.
-const EXACT_MASS_LIMBS: usize = 18;
-
-fn add_mass_word(limbs: &mut [u64; EXACT_MASS_LIMBS], mut at: usize, mut word: u64) -> bool {
-    while word != 0 {
-        let Some(limb) = limbs.get_mut(at) else {
-            return false;
-        };
-        let (sum, carry) = limb.overflowing_add(word);
-        *limb = sum;
-        word = u64::from(carry);
-        at += 1;
-    }
-    true
-}
-
-/// Add one nonnegative binary64 atom to an exact sum in units of 2^-1074.
-fn add_exact_mass(limbs: &mut [u64; EXACT_MASS_LIMBS], mass: f64) -> bool {
-    if !(mass.is_finite() && (0.0..=1.0).contains(&mass)) {
-        return false;
-    }
-    if mass == 0.0 {
-        return true;
-    }
-    let bits = mass.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as usize;
-    let fraction = bits & ((1_u64 << 52) - 1);
-    let (significand, shift) = if exponent == 0 {
-        (fraction, 0)
-    } else {
-        ((1_u64 << 52) | fraction, exponent - 1)
-    };
-    let limb = shift / 64;
-    let offset = shift % 64;
-    let low = significand << offset;
-    let high = if offset == 0 {
-        0
-    } else {
-        significand >> (64 - offset)
-    };
-    add_mass_word(limbs, limb, low) && add_mass_word(limbs, limb + 1, high)
-}
-
-fn exact_mass_is_one(limbs: &[u64; EXACT_MASS_LIMBS]) -> bool {
-    limbs[16] == 1_u64 << 50
-        && limbs
-            .iter()
-            .enumerate()
-            .all(|(at, limb)| at == 16 || *limb == 0)
-}
-
-/// Exact dyadic sum check for nonnegative binary64 probability atoms.
-fn masses_sum_to_one(masses: impl IntoIterator<Item = f64>) -> bool {
-    let mut limbs = [0_u64; EXACT_MASS_LIMBS];
-    masses.into_iter().all(|mass| add_exact_mass(&mut limbs, mass))
-        && exact_mass_is_one(&limbs)
-}
 
 /// Conditional queue successors for one published trade measure. Keep the
 /// quantity class even when FIFO saturates: the price response and the next
@@ -155,6 +96,14 @@ pub(crate) struct PendingCommand {
     pub id: u64,
     pub kind: CommandKind,
     pub generation: u64,
+    /// Requested limit and remaining lots, net of fills of the old generation.
+    pub replacement: Option<RequestedOrder>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RequestedOrder {
+    pub price_ticks: i64,
+    pub lots: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,17 +118,24 @@ pub(crate) struct Fill {
     pub side: usize,
     pub generation: u64,
     pub price_ticks: i64,
+    pub execution_price_atoms: Option<i64>,
     pub lots: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     MarkVariation { ticks_squared: f64 },
+    /// Economic requests after the initial cut that create no order intent.
+    RequestsSent { count: u32 },
+    /// Send one economic command and retain its intent until the receipt.
+    Send { side: usize, command: PendingCommand },
     /// Native-precision Official Mark in identified event order.
     OfficialMark { exact_atoms: i128 },
     /// Signed cash per long lot conditional on this settlement's Mark and
     /// rate. Its position among changes determines the booked inventory.
     Funding { settlement_ns: u64, per_long_lot: f64 },
+    /// Settlement with its marked rate and price in venue precision.
+    FundingSettlement { settlement_ns: u64, rate_atoms: i128, mark_exact_atoms: i128 },
     /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
@@ -201,7 +157,7 @@ pub(crate) enum Change {
     Execution {
         side: usize,
         generation: u64,
-        price_ticks: i64,
+        price_atoms: i64,
         lots: u64,
     },
     Apply {
@@ -227,6 +183,31 @@ pub(crate) enum Effect {
     Replace(Order),
 }
 
+impl PendingCommand {
+    fn matches_working(self, order: Option<Order>) -> bool {
+        if self.generation == 0 {
+            return false;
+        }
+        match self.kind {
+            CommandKind::Post => order.is_none(),
+            CommandKind::Cancel => order.is_some_and(|working| working.generation == self.generation),
+            CommandKind::Amend { previous_generation } => {
+                previous_generation != 0 && previous_generation < self.generation
+                    && order.is_some_and(|working| working.generation == previous_generation)
+            }
+        }
+    }
+
+    fn has_valid_intent(self) -> bool {
+        match self.kind {
+            CommandKind::Cancel => self.replacement.is_none(),
+            CommandKind::Post | CommandKind::Amend { .. } => {
+                self.replacement.is_some_and(|order| order.price_ticks > 0 && (order.lots > 0 || matches!(self.kind, CommandKind::Amend { .. })))
+            }
+        }
+    }
+}
+
 impl State {
     fn settled(&self) -> bool {
         self.orders == [None; 2]
@@ -236,8 +217,11 @@ impl State {
 
     fn apply(&mut self, change: Change) -> Result<Option<Fill>> {
         let side = match change {
-            Change::MarkVariation { .. } | Change::OfficialMark { .. } | Change::Funding { .. } => return Ok(None),
-            Change::RemoveAhead { side, .. }
+            Change::MarkVariation { .. } | Change::OfficialMark { .. }
+            | Change::Funding { .. } | Change::FundingSettlement { .. }
+            | Change::RequestsSent { .. } => return Ok(None),
+            Change::Send { side, .. }
+            | Change::RemoveAhead { side, .. }
             | Change::Serve { side, .. }
             | Change::ServeGeneration { side, .. }
             | Change::Execution { side, .. }
@@ -263,7 +247,19 @@ impl State {
             return Err("joint service generation mismatch".into());
         }
         match change {
-            Change::MarkVariation { .. } | Change::OfficialMark { .. } | Change::Funding { .. } => unreachable!(),
+            Change::MarkVariation { .. } | Change::OfficialMark { .. }
+            | Change::Funding { .. } | Change::FundingSettlement { .. }
+            | Change::RequestsSent { .. } => unreachable!(),
+            Change::Send { command, .. } => {
+                if self.pending[side].is_some()
+                    || !command.matches_working(*order)
+                    || !command.has_valid_intent()
+                    || command.replacement.is_some_and(|requested| requested.lots == 0)
+                {
+                    return Err("invalid joint command send".into());
+                }
+                self.pending[side] = Some(command);
+            }
             Change::RemoveAhead { lots, .. } => {
                 if let Some(order) = order {
                     order.ahead = order.ahead.saturating_sub(lots);
@@ -278,27 +274,29 @@ impl State {
                     }
                     return Ok(None);
                 };
-                let fill = if let Change::Execution { generation, price_ticks, .. } = change {
-                    let within_limit = if side == 0 {
-                        price_ticks <= working.price_ticks
-                    } else {
-                        price_ticks >= working.price_ticks
-                    };
-                    if working.generation != generation || price_ticks <= 0 || !within_limit
+                let (fill, execution_price_atoms) = if let Change::Execution { generation, price_atoms, .. } = change {
+                    if working.generation != generation || price_atoms <= 0
                         || lots == 0 || lots > working.remaining
                     {
                         return Err("joint execution contradicts the working order".into());
                     }
                     working.ahead = 0;
-                    (lots, price_ticks)
+                    (lots, Some(price_atoms))
                 } else {
                     let filled = lots.saturating_sub(working.ahead).min(working.remaining);
                     working.ahead = working.ahead.saturating_sub(lots);
-                    (filled, working.price_ticks)
+                    (filled, None)
                 };
                 let generation = working.generation;
-                let (fill, price_ticks) = fill;
+                let price_ticks = working.price_ticks;
                 working.remaining -= fill;
+                if !self.awaiting_receipt[side]
+                    && let Some(command) = &mut self.pending[side]
+                    && matches!(command.kind, CommandKind::Amend { previous_generation } if previous_generation == generation)
+                    && let Some(requested) = &mut command.replacement
+                {
+                    requested.lots = requested.lots.saturating_sub(fill);
+                }
                 self.fills[side] = self.fills[side]
                     .checked_add(fill)
                     .ok_or("joint fill overflow")?;
@@ -314,6 +312,7 @@ impl State {
                     side,
                     generation,
                     price_ticks,
+                    execution_price_atoms,
                     lots: fill,
                 }));
             }
@@ -331,16 +330,18 @@ impl State {
                 }
                 match effect {
                     Effect::Reject => {}
-                    Effect::Cancel
-                        if pending.kind == CommandKind::Cancel
-                            && order.is_none_or(|working| {
-                                working.generation == pending.generation
-                            }) =>
-                    {
-                        *order = None;
-                    }
                     Effect::Cancel => {
-                        return Err("joint cancel effect does not match its command".into());
+                        let cancelled_generation = match pending.kind {
+                            CommandKind::Cancel => pending.generation,
+                            CommandKind::Amend { previous_generation } => previous_generation,
+                            CommandKind::Post => {
+                                return Err("joint Post cannot cancel a working generation".into());
+                            }
+                        };
+                        if order.is_some_and(|working| working.generation != cancelled_generation) {
+                            return Err("joint cancel effect does not match its generation".into());
+                        }
+                        *order = None;
                     }
                     Effect::Replace(next) => {
                         let can_replace = match pending.kind {
@@ -355,6 +356,9 @@ impl State {
                             || next.remaining == 0
                             || next.generation == 0
                             || next.generation != pending.generation
+                            || pending.replacement.is_some_and(|requested| {
+                                next.price_ticks != requested.price_ticks || next.remaining != requested.lots
+                            })
                             || !can_replace
                         {
                             return Err("invalid replacement generation".into());
@@ -406,19 +410,20 @@ pub(crate) struct TerminalLaw {
     /// Expected sum of conditional edge rewards and Funding up to this horizon.
     pub period_reward: f64,
     pub risk: super::super::reward::PathRiskMoments,
+    /// Supremum of reachable marked capital responsibility, including
+    /// commands not yet effective. This is a hard-resource diagnostic, not
+    /// an economic capital charge.
+    pub max_legal_capital_atoms: Option<i128>,
     economics: Option<ValueVector>,
     economic_masses: BTreeMap<State, Interval>,
 }
 
 /// Conditional facts needed to price the same paths as the stopping law.
-/// Pending occupation is the incremental margin of commands whose effect
-/// has yet to occur, beyond the occupied position and working generations.
 pub(crate) struct PathEconomics<'a> {
     pub contract: &'a Contract,
     pub maker_fee: &'a MakerFee,
     pub requests_at_cut: u32,
     pub official_mark: &'a dyn Fn(usize) -> Result<OfficialMark>,
-    pub pending_capital_atoms: &'a dyn Fn(&State, i64) -> Result<i128>,
 }
 
 impl PathEconomics<'_> {
@@ -446,25 +451,16 @@ impl PathEconomics<'_> {
         let position = if state.inventory < 0 { -held } else { held };
         let mut capital = self.contract.position_margin_at_mark(position, margin_mark)?;
         for (side, order) in state.orders.iter().enumerate() {
-            if let Some(order) = order {
-                let price = order.price_ticks.checked_mul(self.contract.units().tick)
+            let signed_side = if side == 0 { 1 } else { -1 };
+            let margin = |ticks: i64, lots: u64| -> Result<i128> {
+                let price = ticks.checked_mul(self.contract.units().tick)
                     .ok_or("joint order price overflow")?;
-                let signed_side = if side == 0 { 1 } else { -1 };
-                let opening = self.contract.opening_order_margin(
-                    position, signed_side, self.quantity_atoms(order.remaining)?, price,
-                )?;
-                capital = capital.checked_add(opening).ok_or("joint economic capital overflow")?;
-            }
-        }
-        if state.pending.iter().zip(state.awaiting_receipt)
-            .any(|(pending, awaiting)| !awaiting && pending.is_some_and(|request| request.kind != CommandKind::Cancel))
-        {
-            let pending = (self.pending_capital_atoms)(state, margin_mark)?;
-            if pending < 0 {
-                return Err("invalid incremental pending capital".into());
-            }
-            capital = capital.checked_add(pending).ok_or("joint economic capital overflow")?;
-        }
+                self.contract.opening_order_margin(
+                    position, signed_side, self.quantity_atoms(lots)?, price,
+                )
+            };
+            let working = order.map_or(Ok(0), |order| margin(order.price_ticks, order.remaining))?;
+            capital = capital.checked_add(working).ok_or("joint economic capital overflow")?;        }
         let mut value = ValueVector::zero();
         let seconds = Interval::from_integer(i128::from(elapsed_ns))
             .div_positive(Interval::point(1_000_000_000.0))?;
@@ -473,10 +469,56 @@ impl PathEconomics<'_> {
         Ok(value)
     }
 
+    fn legal_capital_atoms(&self, state: &State, margin_mark: i64) -> Result<i128> {
+        let held = self.quantity_atoms(state.inventory.unsigned_abs())?;
+        let position = if state.inventory < 0 { -held } else { held };
+        let mut capital = self.contract.position_margin_at_mark(position, margin_mark)?;
+        for (side, order) in state.orders.iter().enumerate() {
+            let signed_side = if side == 0 { 1 } else { -1 };
+            let margin = |ticks: i64, lots: u64| -> Result<i128> {
+                let price = ticks.checked_mul(self.contract.units().tick)
+                    .ok_or("joint order price overflow")?;
+                self.contract.opening_order_margin(
+                    position, signed_side, self.quantity_atoms(lots)?, price,
+                )
+            };
+            let working = order.map_or(Ok(0), |order| margin(order.price_ticks, order.remaining))?;
+            let pending = state.pending[side].filter(|_| !state.awaiting_receipt[side]);
+            let responsibility = match pending.map(|command| command.kind) {
+                Some(CommandKind::Post) => {
+                    let requested = pending.and_then(|command| command.replacement)
+                        .ok_or("joint pending Post lost its replacement intent")?;
+                    working.max(margin(requested.price_ticks, requested.lots)?)
+                }
+                Some(CommandKind::Amend { .. }) => {
+                    let requested = pending.and_then(|command| command.replacement)
+                        .ok_or("joint pending Amend lost its replacement intent")?;
+                    working.max(margin(requested.price_ticks, requested.lots)?)
+                }
+                Some(CommandKind::Cancel) | None => working,
+            };
+            capital = capital.checked_add(responsibility)
+                .ok_or("joint legal capital responsibility overflow")?;
+        }
+        Ok(capital)
+    }
+
     fn mark_value(&self, change_atoms: i128, lots: u64) -> Result<Interval> {
         Interval::from_integer(change_atoms)
             .div_positive(Interval::from_integer(Self::MARK_SCALE))?
             .mul(self.notional(1, lots)?)
+    }
+
+    fn funding_cash(&self, inventory: i64, rate_atoms: i128, mark_exact_atoms: i128) -> Result<Interval> {
+        if mark_exact_atoms <= 0 {
+            return Err("invalid joint Funding settlement Mark".into());
+        }
+        let rate_scale = 10_i128.pow(u32::from(SETTLED_FUNDING_RATE_SCALE));
+        let rate = Interval::from_integer(rate_atoms)
+            .div_positive(Interval::from_integer(rate_scale))?;
+        self.mark_value(mark_exact_atoms, inventory.unsigned_abs())?
+            .mul(rate)?
+            .scale(-(inventory.signum() as f64))
     }
 
     fn mark_move(&self, value: &mut ValueVector, inventory: i64, before: i128, after: i128) -> Result<f64> {
@@ -491,11 +533,15 @@ impl PathEconomics<'_> {
         Ok(ticks * ticks)
     }
 
-    fn fill(&self, value: &mut ValueVector, mark: i128, fill: Fill, identified_execution: bool) -> Result<()> {
-        let price = fill.price_ticks.checked_mul(self.contract.units().tick)
-            .ok_or("joint execution price overflow")?;
+    fn fill(&self, value: &mut ValueVector, mark: i128, fill: Fill) -> Result<()> {
+        let limit = fill.price_ticks.checked_mul(self.contract.units().tick)
+            .ok_or("joint limit price overflow")?;
+        let price = fill.execution_price_atoms.unwrap_or(limit);
+        if (fill.side == 0 && price > limit) || (fill.side == 1 && price < limit) {
+            return Err("joint execution exceeds its limit price".into());
+        }
         let notional = self.notional(price, fill.lots)?;
-        let fee = if identified_execution {
+        let fee = if fill.execution_price_atoms.is_some() {
             self.maker_fee.execution(price, self.quantity_atoms(fill.lots)?)
                 .ok_or("joint maker fee is outside its numeric domain")?
         } else {
@@ -504,9 +550,9 @@ impl PathEconomics<'_> {
                 .ok_or("joint maker fee is outside its numeric domain")?
                 .mul(Interval::from_integer(i128::from(fill.lots)))?
         };
-        let sign = if fill.side == 0 { 1.0 } else { -1.0 };
+        let side = if fill.side == 0 { 1 } else { -1 };
         let edge = mark - i128::from(price) * Self::MARK_SCALE;
-        let cash = self.mark_value(edge, fill.lots)?.scale(sign)?.sub(fee)?;
+        let cash = execution_cash(self.mark_value(edge, fill.lots)?, side, fee)?;
         value.profit = value.profit.add(cash)?;
         value.maker_notional = value.maker_notional.add(notional)?;
         Ok(())
@@ -925,7 +971,7 @@ fn propagate_until(
     };
     let (mut count, mut initial_mass) = (0usize, 0.0);
     let mut initial_mass_enclosure = Interval::point(0.0);
-    let mut exact_initial_mass = [0_u64; EXACT_MASS_LIMBS];
+    let mut exact_initial_mass = ExactUnitMass::zero();
     let mut initial_time = None;
     let mut common_market = None;
     let mut mixed_markets = false;
@@ -940,7 +986,7 @@ fn propagate_until(
             || (0..2).any(|side| state.awaiting_receipt[side] && state.pending[side].is_none())
             || (0..2).any(|side| {
                 state.pending[side].is_some_and(|pending| {
-                    if pending.generation == 0 {
+                    if pending.generation == 0 || (economics.is_some() && !pending.has_valid_intent()) {
                         return true;
                     }
                     let generation = state.orders[side].map(|order| order.generation);
@@ -970,7 +1016,7 @@ fn propagate_until(
         }
         count += 1;
         initial_mass += mass;
-        if economics.is_some() && !add_exact_mass(&mut exact_initial_mass, mass) {
+        if economics.is_some() && !exact_initial_mass.add(mass) {
             return Err("invalid joint economic initial mass".into());
         }
         initial_mass_enclosure = initial_mass_enclosure.add(Interval::point(mass))?;
@@ -990,7 +1036,7 @@ fn propagate_until(
     if economics.is_some() && !initial_mass_enclosure.contains(1.0) {
         return Err("joint economic initial masses do not enclose unit mass".into());
     }
-    if economics.is_some() && !exact_mass_is_one(&exact_initial_mass) {
+    if economics.is_some() && !exact_initial_mass.is_one() {
         return Err("joint economic initial masses are not exactly normalized".into());
     }
     let mut terminal = BTreeMap::new();
@@ -998,6 +1044,7 @@ fn propagate_until(
     let mut fills = Vec::new();
     let mut period_reward = 0.0;
     let mut risk = super::super::reward::PathRiskMoments::ZERO;
+    let mut max_legal_capital_atoms = None;
     let mut economic_value = economics.map(|economics| {
         let mut value = ValueVector::zero();
         value.resources[REQUESTS] = Interval::point(f64::from(economics.requests_at_cut));
@@ -1010,6 +1057,10 @@ fn propagate_until(
             return Err("invalid joint opening Official Mark".into());
         }
         let exact_mark = opening_mark.as_ref().map(OfficialMark::exact_atoms).transpose()?;
+        if let (Some(model), Some(mark)) = (economics, opening_mark.as_ref()) {
+            let responsibility = model.legal_capital_atoms(&state, mark.margin_atoms()?)?;
+            max_legal_capital_atoms = Some(max_legal_capital_atoms.map_or(responsibility, |value: i128| value.max(responsibility)));
+        }
         if state.time == horizon || settled(&state) {
             reserve_solver_items::<(State, f64)>(work, 1)?;
             terminal.insert(state, mass);
@@ -1027,7 +1078,7 @@ fn propagate_until(
         }
         if economics.is_some()
             && (!Interval::sum(rows.iter().map(|row| Interval::point(row.mass)))?.contains(1.0)
-                || !masses_sum_to_one(rows.iter().map(|row| row.mass)))
+                || !exact_unit_atoms_sum_to_one(rows.iter().map(|row| row.mass)))
         {
             return Err("joint economic event masses do not enclose unit mass".into());
         }
@@ -1058,6 +1109,26 @@ fn propagate_until(
                 .map(|(model, mark)| model.hold(&state, mark.margin_atoms()?, row.time - state.time))
                 .transpose()?;
             for &change in &row.changes {
+                if let Change::RequestsSent { count } = change {
+                    let Some(edge) = &mut edge else {
+                        return Err("joint request charge requires economic accounting".into());
+                    };
+                    edge.resources[REQUESTS] = edge.resources[REQUESTS]
+                        .add(Interval::point(f64::from(count)))?;
+                    continue;
+                }
+                if let Change::FundingSettlement { settlement_ns, rate_atoms, mark_exact_atoms } = change {
+                    let (Some(model), Some(edge)) = (economics, &mut edge) else {
+                        return Err("marked Funding settlement requires joint economic accounting".into());
+                    };
+                    if settlement_ns != row.time || next.last_funding_ns.is_some_and(|booked| settlement_ns <= booked) {
+                        return Err("invalid or repeated joint Funding settlement".into());
+                    }
+                    let cash = model.funding_cash(next.inventory, rate_atoms, mark_exact_atoms)?;
+                    edge.profit = edge.profit.add(cash)?;
+                    next.last_funding_ns = Some(settlement_ns);
+                    continue;
+                }
                 if let Change::Funding { settlement_ns, per_long_lot } = change {
                     if settlement_ns != row.time
                         || !per_long_lot.is_finite()
@@ -1097,9 +1168,13 @@ fn propagate_until(
                     )?;
                     continue;
                 }
-                if let Some(fill) = next.apply(change)? {
+                let fill = next.apply(change)?;
+                if matches!(change, Change::Send { .. }) && let Some(edge) = &mut edge {
+                    edge.resources[REQUESTS] = edge.resources[REQUESTS].add(Interval::point(1.0))?;
+                }
+                if let Some(fill) = fill {
                     if let (Some(model), Some(edge), Some(mark)) = (economics, &mut edge, mark) {
-                        model.fill(edge, mark, fill, matches!(change, Change::Execution { .. }))?;
+                        model.fill(edge, mark, fill)?;
                         continue;
                     }
                     if fills.len() == fills.capacity() {
@@ -1139,6 +1214,7 @@ fn propagate_until(
         states: terminal,
         period_reward,
         risk,
+        max_legal_capital_atoms,
         economics: economic_value,
         economic_masses,
     })
@@ -1245,6 +1321,7 @@ mod tests {
                     id: 7,
                     kind: CommandKind::Cancel,
                     generation: 1,
+                    replacement: None,
                 }),
                 None,
             ],
@@ -1338,6 +1415,7 @@ mod tests {
                 } else {
                     replacement.generation
                 },
+                replacement: None,
             });
             let mut budget = usize::MAX;
             let law = propagate(
@@ -1421,6 +1499,7 @@ mod tests {
             id: 7,
             kind: CommandKind::Amend { previous_generation: 1 },
             generation: 2,
+            replacement: None,
         });
         let replacement = Order { generation: 2, price_ticks: 101, ahead: 1, remaining: 1 };
         state.apply(Change::Apply {
@@ -1444,6 +1523,7 @@ mod tests {
             id: 7,
             kind: CommandKind::Amend { previous_generation: 2 },
             generation: 3,
+            replacement: None,
         });
         let effect = Change::Resolve {
             side: 0,
@@ -1473,7 +1553,7 @@ mod tests {
         for kind in [CommandKind::Post, CommandKind::Amend { previous_generation: 1 }] {
             let mut state = start();
             state.orders = [Some(Order { generation: 2, price_ticks: 101, ahead: 0, remaining: 1 }), None];
-            state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2 });
+            state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2, replacement: None });
             state.awaiting_receipt[0] = true;
             let mut budget = usize::MAX;
             let law = stopped_work(
