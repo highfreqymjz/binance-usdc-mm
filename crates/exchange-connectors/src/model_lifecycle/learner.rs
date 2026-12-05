@@ -4,6 +4,7 @@
 //! from an immutable snapshot and hands the release back to the lifecycle.
 mod exit_value;
 mod private_calibration;
+mod queue_entry;
 
 use super::*;
 use crate::daemon::ConfigFile;
@@ -97,7 +98,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v57", policy, binding))
+    fingerprint(&("control-learner-v58", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -578,31 +579,41 @@ struct OrderTrack {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueueLabelTrack {
+    /// Hard bound at the first strictly post-effect depth observation.
+    /// All exposure and counts in this label start at that observation.
+    ahead_upper: i64,
+    anchor_ms: u64,
+    first_print: Option<(u64, i64)>,
+    initial_removals: mm_core::control::execution::AheadRemovals,
     order_id: u64,
     generation: u64,
-    side: i8,
-    price_atoms: i64,
-    /// Ordinary lots printed at the price against the order so far.
-    printed_lots: i64,
-    /// Native trade id range and lots of the latest print.
-    #[serde(deserialize_with = "Option::deserialize")]
-    last_print: Option<((u64, u64), i64)>,
-    /// The order's first fill, when the print that carried it has not
-    /// arrived yet: its native trade id, its lots, and the removal exposure
-    /// and queue at rest the Core held then.
-    #[serde(deserialize_with = "Option::deserialize")]
-    reached: Option<ReachedLabel>,
 }
 
+/// A generation with an unresolved fill label stays indexed until a fill
+/// identifies the outcome or account recovery covers its exposure.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReachedLabel {
-    native_trade_id: Option<u64>,
-    fill_lots: i64,
-    ahead_at_rest_lots: i64,
-    ahead_removals: mm_core::control::execution::AheadRemovals,
-    /// The order still had lots resting after the fill.
-    partial: bool,
+struct PendingQueueLabel {
+    ended_ns: u64,
+    // Read legacy checkpoints, whose unvalidated terminal is not evidence.
+    #[serde(default, rename = "terminal_ms", skip_serializing)]
+    _legacy_terminal_ms: Option<u64>,
+    #[serde(default, rename = "filled_terminal", skip_serializing)]
+    _legacy_filled_terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_fill_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled_positive_terminal: Option<(u64, bool)>,
+    /// Exchange-time upper bound from a clean reconciled terminal record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_terminal_by_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    booked_fill_seen: bool,
+    served_ahead: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_evidence_through_ms: Option<u64>,
+    removals: mm_core::control::execution::AheadRemovals,
+    track: QueueLabelTrack,
 }
 
 /// Private calibration of the removal allocation (final design §6, §12):
@@ -610,23 +621,10 @@ struct ReachedLabel {
 /// that of a lot behind it, the one ω of the queue belief and the forward
 /// law (`mm_core::control::model::QueueRemovalLaw`).
 ///
-/// Label of one own resting generation. Under price-time priority it is
-/// first filled when nothing external is ahead, so the A₀ lots ahead when
-/// it rested left by service or removal: K = A₀ − V lots were removed
-/// ahead, V the ordinary lots printed at its price that the queue ahead
-/// took. The Core holds A₀ and, over the identifiable removals of its
-/// generation, the removals ahead its belief expects: μ = Σ E[C] at the ω
-/// each window was conditioned under, the slope s = Σ ∂E[C]/∂θ (θ = ln ω)
-/// and b = Σ θ_w ∂E[C]/∂θ (`AheadRemovals`), so E[K](θ) ≈ μ + sθ − b. What
-/// V is known to be fixes the label's support:
-/// - reached, lots still resting after the print that reached it: that
-///   print served the queue ahead with all its other lots, K is exact;
-/// - reached and filled completely by that print: its other lots went
-///   ahead or behind, K is known within that print's other lots;
-/// - not reached when the generation ended (cancelled, amended): at least
-///   one lot was still ahead, K ≤ A₀ − V − 1 (left-censored). This is the
-///   label of the executed policy; the queue it would have had by staying
-///   is not observed.
+/// Anchor at the first strictly post-effect public depth bound U. From
+/// that cut through the first own fill or censoring, at most U external
+/// lots can leave from ahead. No positive lower bound follows from L2.
+/// Exposure before that anchor is excluded from the likelihood.
 ///
 /// Quasi-likelihood: K has mean μ + sθ − b and Poisson variance μ on that
 /// support. The lots of one removal leave together, so counts are
@@ -653,6 +651,8 @@ struct ReachedLabel {
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
     open: Vec<QueueLabelTrack>,
+    #[serde(default, with = "queue_entry::generation_index")]
+    pending_unreached: BTreeMap<mm_core::joint::control::OrderKey, PendingQueueLabel>,
     reached_generations: u64,
     unreached_generations: u64,
     informative_generations: u64,
@@ -671,6 +671,8 @@ struct QueueRemovalCalibration {
     forward_log_likelihood_base: f64,
     forward_log_likelihood_corrected: f64,
     forward_outside_support: u64,
+    #[serde(default)]
+    memory_paused_generations: u64,
 }
 
 /// The removal odds with their information and the forward comparison of
@@ -679,6 +681,10 @@ struct QueueRemovalCalibration {
 struct QueueRemovalStatus {
     ahead_odds: f64,
     open_generations: usize,
+    pending_unreached_generations: usize,
+    retained_index_bytes: usize,
+    correction_budget_bytes: usize,
+    memory_paused_generations: u64,
     reached_generations: u64,
     unreached_generations: u64,
     informative_generations: u64,
@@ -691,6 +697,42 @@ struct QueueRemovalStatus {
 }
 
 impl QueueRemovalCalibration {
+    fn interrupt_unobserved_span(&mut self) {
+        // Open public exposure cannot continue through a missing span.
+        // Frozen pending labels already carry their covered public cut.
+        self.interrupted_generations = self.interrupted_generations
+            .saturating_add(self.open.len() as u64);
+        self.open = Vec::new();
+    }
+
+    fn retained_index_bytes(&self) -> usize {
+        let tree_node_overhead = 4 * std::mem::size_of::<usize>();
+        let open_bytes = queue_entry::estimated_vector_bytes::<QueueLabelTrack>(self.open.len())
+            .saturating_add(self.open.len().saturating_mul(
+                std::mem::size_of::<PendingQueueLabel>()
+                    .saturating_add(std::mem::size_of::<mm_core::joint::control::OrderKey>())
+                    .saturating_add(tree_node_overhead),
+            ));
+        let pending_bytes = self.pending_unreached.len().saturating_mul(
+            std::mem::size_of::<PendingQueueLabel>()
+                .saturating_add(std::mem::size_of::<mm_core::joint::control::OrderKey>())
+                .saturating_add(tree_node_overhead),
+        );
+        open_bytes.saturating_add(pending_bytes).saturating_mul(3)
+    }
+
+    fn can_admit_generation(&self, budget_bytes: usize) -> bool {
+        let capacity_growth = queue_entry::estimated_vector_bytes::<QueueLabelTrack>(1);
+        let pending_reservation = std::mem::size_of::<PendingQueueLabel>()
+            .saturating_add(std::mem::size_of::<mm_core::joint::control::OrderKey>())
+            .saturating_add(4 * std::mem::size_of::<usize>());
+        let added = capacity_growth
+            .saturating_add(pending_reservation)
+            .saturating_mul(3);
+        self.retained_index_bytes().saturating_add(added)
+            <= budget_bytes
+    }
+
     /// (I₀, h₀) of θ = ln ω: one generation of average information at θ = 0.
     fn prior(&self) -> (f64, f64) {
         let generations = self.informative_generations as f64;
@@ -748,29 +790,31 @@ impl QueueRemovalCalibration {
 
     /// Mature one label at `now_ns`, once: K removed ahead within
     /// [least, most], its belief's expected removals ahead `removals`.
-    fn close(
-        &mut self, now_ns: u64, reached: bool, least: i64, most: i64,
+    fn close_unreached(
+        &mut self, now_ns: u64, prior_upper: i64, served_ahead: i64,
         removals: &mm_core::control::execution::AheadRemovals,
     ) {
         let (mean, slope, offset) = (removals.expected_lots, removals.slope_lots, removals.slope_log_odds_lots);
         if ![mean, slope, offset].iter().all(|value| value.is_finite()) {
             return;
         }
-        if reached {
-            self.reached_generations = self.reached_generations.saturating_add(1);
-        } else {
-            self.unreached_generations = self.unreached_generations.saturating_add(1);
-        }
+        self.unreached_generations = self.unreached_generations.saturating_add(1);
         // Without expected removals ahead, or without their dependence on
         // ω, the label says nothing of ω.
-        if !(mean > 0.0 && slope > 0.0) {
+        if !(served_ahead > 0 && served_ahead <= prior_upper && mean > 0.0 && slope > 0.0) {
             return;
         }
         let (prior, log_odds) = (self.prior(), self.log_odds());
         let now = (mean + slope * log_odds - offset).max(0.0);
         let base = (mean - offset).max(0.0);
-        let corrected = Self::conditional(now, least, most);
-        match corrected.zip(Self::conditional(base, least, most)) {
+        // Condition both likelihoods on the hard support already known at the anchor.
+        let update = |rate| {
+            let prior = Self::conditional(rate, 0, prior_upper)?;
+            let after = Self::conditional(rate, 0, prior_upper - served_ahead)?;
+            Some((after.0 - prior.0, after.1 - prior.1, prior.2 - after.2))
+        };
+        let corrected = update(now);
+        match corrected.zip(update(base)) {
             Some((corrected, base)) => {
                 self.forward_labels = self.forward_labels.saturating_add(1);
                 self.forward_log_likelihood_corrected += corrected.0;
@@ -778,24 +822,27 @@ impl QueueRemovalCalibration {
             }
             None => self.forward_outside_support = self.forward_outside_support.saturating_add(1),
         }
-        // Outside the law's support: the fewest removals the label allows.
-        let (removed, variance) = corrected.map_or((least.max(0) as f64, 0.0), |(_, expected, variance)| (expected, variance));
+        let Some((_, innovation, variance_reduction)) = corrected else { return };
         let fisher = slope * slope / mean;
-        let observed = fisher * (1.0 - variance / mean).clamp(0.0, 1.0);
-        let vector = log_odds * observed + slope * (removed - now) / mean;
+        let observed = fisher * (variance_reduction / mean).clamp(0.0, 1.0);
+        let vector = log_odds * observed + slope * innovation / mean;
         if !(observed.is_finite() && vector.is_finite()) {
             return;
         }
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        self.information.consume(now_ns, prior, slope * (removed - now) / mean, fisher, observed, vector);
+        self.information.consume(now_ns, prior, slope * innovation / mean, fisher, observed, vector);
     }
 
-    fn status(&self) -> QueueRemovalStatus {
+    fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
         QueueRemovalStatus {
             ahead_odds: self.odds(),
             open_generations: self.open.len(),
+            pending_unreached_generations: self.pending_unreached.len(),
+            retained_index_bytes: self.retained_index_bytes(),
+            correction_budget_bytes: budget_bytes,
+            memory_paused_generations: self.memory_paused_generations,
             reached_generations: self.reached_generations,
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
@@ -808,181 +855,238 @@ impl QueueRemovalCalibration {
         }
     }
 
-    /// The label of a reached generation once the print that carried its
-    /// first fill is known: `before_lots` printed before that print, the
-    /// print's `print_lots`.
-    fn close_reached(&mut self, now_ns: u64, label: &ReachedLabel, before_lots: i64, print_lots: Option<i64>) {
-        // Without that print's other lots the queue ahead took V₀ lots.
-        let most = label.ahead_at_rest_lots - before_lots;
-        let (least, most) = match print_lots {
-            Some(lots) => {
-                let with_print = most - (lots - label.fill_lots).max(0);
-                // All its other lots were ahead of an order it left resting.
-                (with_print, if label.partial { with_print } else { most })
+    fn record_positive_terminals(&mut self, state: &State) {
+        for terminal in state.settled_native_terminals().iter().filter(|terminal| terminal.filled > 0) {
+            if let Some(pending) = self.pending_unreached.get_mut(&terminal.order) {
+                pending.settled_positive_terminal = Some((terminal.transaction_ms, terminal.fully_filled));
             }
-            // The print never arrived: the queue ahead it took is unknown.
-            None => (0, most),
-        };
-        self.close(now_ns, true, least, most, &label.ahead_removals);
+        }
     }
 
-    fn observe(&mut self, before: &State, event: &Event, after: &State) {
+    fn observe_pending_fills(
+        &mut self,
+        fills: &BTreeMap<mm_core::joint::control::OrderKey, queue_entry::BookedFill>,
+    ) {
+        for (key, fill) in fills {
+            if let Some(pending) = self.pending_unreached.get_mut(key) {
+                pending.booked_fill_seen = true;
+                if let Some(first) = fill.execution_ms.iter().copied().min() {
+                    pending.first_fill_ms = Some(pending.first_fill_ms.map_or(first, |old| old.min(first)));
+                }
+            }
+        }
+    }
+
+    fn observe(
+        &mut self,
+        before: &State,
+        event: &Event,
+        after: &State,
+        entry_feedback: &queue_entry::EntryFeedback,
+        fills: &BTreeMap<mm_core::joint::control::OrderKey, queue_entry::BookedFill>,
+        zero_fill_terminals: &BTreeMap<&mm_core::joint::control::OrderKey, u64>,
+    ) {
         let covered = |state: &State| state.book.invalid.is_none()
             && !state.public_sources.values().any(|source| source.identified_gap());
+        let now_ns = after.clock_ns;
+        for (&key, &terminal_ms) in zero_fill_terminals {
+            if let Some(pending) = self.pending_unreached.remove(key)
+                && !pending.booked_fill_seen && terminal_ms > pending.track.anchor_ms
+            {
+                let served = pending.public_evidence_through_ms
+                    .filter(|&through| through < terminal_ms)
+                    .map_or(0, |_| pending.served_ahead);
+                self.close_unreached(now_ns, pending.track.ahead_upper, served, &pending.removals);
+            }
+        }
+        self.observe_pending_fills(fills);
+        self.record_positive_terminals(after);
+        if let Event::Reconciliation(snapshot) = event
+            && after.clock_ns >= before.clock_ns
+            && entry_feedback.reconciliation_covers_fills(after, snapshot)
+            && after.unsettled_terminal_reports().next().is_none()
+        {
+            for order in snapshot.orders.iter().filter(|order| order.terminal) {
+                let key = mm_core::joint::control::OrderKey { id: order.id, generation: order.generation };
+                if let Some(pending) = self.pending_unreached.get_mut(&key)
+                    && let Some(bound) = order.terminal_observed_by_ms
+                {
+                    pending.reconciled_terminal_by_ms = Some(
+                        pending.reconciled_terminal_by_ms.map_or(bound, |previous| previous.min(bound)),
+                    );
+                }
+            }
+            // The complete history window can settle a first fill on a
+            // live partial order or one absent from this snapshot. Recover
+            // terminal boundaries from Core's settled index.
+            let mut recovered_zero = Vec::new();
+            self.pending_unreached.retain(|key, pending| {
+                let native_terminal = if pending.settled_positive_terminal.is_none() {
+                    let Ok(terminal) = after.settled_native_terminal(key) else { return true };
+                    terminal
+                } else {
+                    None
+                };
+                if let Some(terminal) = native_terminal.as_ref().filter(|terminal| terminal.filled == 0) {
+                    if !pending.booked_fill_seen && terminal.transaction_ms > pending.track.anchor_ms {
+                        let served = pending.public_evidence_through_ms
+                            .filter(|&through| through < terminal.transaction_ms)
+                            .map_or(0, |_| pending.served_ahead);
+                        recovered_zero.push((pending.track.ahead_upper, served, pending.removals));
+                    } else {
+                        self.interrupted_generations = self.interrupted_generations.saturating_add(1);
+                    }
+                    return false;
+                }
+                let end = pending.settled_positive_terminal.or_else(|| {
+                    native_terminal.map(|terminal| (terminal.transaction_ms, terminal.fully_filled))
+                }).or_else(|| {
+                    queue_entry::amendment_end_ms(after, key).map(|ms| (ms, false))
+                });
+                if let Some(first) = pending.first_fill_ms.filter(|&ms| ms > pending.track.anchor_ms)
+                    && end.map_or_else(
+                        || after.execution.orders.get(key).is_some_and(|order| order.resting),
+                        |(ms, fully_filled)| queue_entry::before_terminal(first, ms, fully_filled),
+                    )
+                    && entry_feedback.fills_cover(after, pending.track.anchor_ms, first)
+                {
+                    self.reached_generations = self.reached_generations.saturating_add(1);
+                    return false;
+                }
+                let retirement_end = end.map(|(ms, _)| ms).or(pending.reconciled_terminal_by_ms);
+                if retirement_end.is_some_and(|ms| ms <= pending.track.anchor_ms
+                    || entry_feedback.fills_cover(after, pending.track.anchor_ms, ms))
+                {
+                    self.interrupted_generations = self.interrupted_generations.saturating_add(1);
+                    return false;
+                }
+                true
+            });
+            for (ahead_upper, served, removals) in recovered_zero {
+                self.close_unreached(now_ns, ahead_upper, served, &removals);
+            }
+        }
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
         {
             // Prints may be missing: the open generations are not evidence.
             self.interrupted_generations = self.interrupted_generations.saturating_add(self.open.len() as u64);
-            self.open.clear();
+            self.open = Vec::new();
             return;
         }
-        let now_ns = after.clock_ns;
         let units = *after.config.contract.units();
         if units.lot <= 0 {
-            self.open.clear();
+            self.open = Vec::new();
             return;
         }
-        let facts: &[mm_core::input::Fact] = match event {
-            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
-            _ => &[],
-        };
-        let key_of = |track: &QueueLabelTrack| mm_core::joint::control::OrderKey { id: track.order_id, generation: track.generation };
-        for fact in facts {
-            match fact {
-                mm_core::input::Fact::PublicTrade(trade) => {
-                    let Some(ordinary) = trade.normal_quantity else {
-                        // Without its ordinary quantity the print is no
-                        // known service: the generations it could have
-                        // served give no label.
-                        self.open.retain(|track| trade.price != track.price_atoms || trade.side != -track.side);
-                        continue;
-                    };
-                    let lots = ordinary / units.lot;
-                    let mut index = 0;
-                    while index < self.open.len() {
-                        let track = &mut self.open[index];
-                        // The trade stream is ordered by trade id: once it
-                        // is past the fill, the print that carried it is not
-                        // coming.
-                        let passed = track.reached.as_ref().is_some_and(|label| label.native_trade_id
-                            .zip(trade.trade_ids).is_some_and(|(id, (first, _))| first > id));
-                        if passed {
-                            let track = self.open.swap_remove(index);
-                            if let Some(label) = &track.reached {
-                                self.close_reached(now_ns, label, track.printed_lots, None);
-                            }
-                            continue;
-                        }
-                        // The aggressor side opposite the resting order at its price.
-                        if trade.price != track.price_atoms || trade.side != -track.side {
-                            index += 1;
-                            continue;
-                        }
-                        let carries_fill = track.reached.as_ref().is_some_and(|label| label.native_trade_id
-                            .zip(trade.trade_ids).is_some_and(|(id, (first, last))| (first..=last).contains(&id)));
-                        if carries_fill {
-                            let track = self.open.swap_remove(index);
-                            if let Some(label) = &track.reached {
-                                self.close_reached(now_ns, label, track.printed_lots, Some(lots));
-                            }
-                            continue;
-                        }
-                        if track.reached.is_none() {
-                            track.printed_lots = track.printed_lots.saturating_add(lots);
-                            track.last_print = trade.trade_ids.map(|range| (range, lots));
-                        }
-                        index += 1;
-                    }
-                }
-                mm_core::input::Fact::Fill { order_id, generation, trade } => {
-                    let Some(index) = self.open.iter().position(|track| track.order_id == *order_id
-                        && generation.is_none_or(|generation| generation == track.generation)) else { continue };
-                    if self.open[index].reached.is_some() {
-                        continue;
-                    }
-                    // The Core's queue track of the generation before this fill.
-                    let key = key_of(&self.open[index]);
-                    let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref()) else {
-                        self.open.swap_remove(index);
-                        continue;
-                    };
-                    let label = ReachedLabel {
-                        native_trade_id: trade.native_trade_id,
-                        fill_lots: trade.quantity / units.lot,
-                        ahead_at_rest_lots: queue.ahead_at_rest_lots.round() as i64,
-                        ahead_removals: queue.ahead_removals,
-                        partial: after.execution.orders.get(&key).is_some_and(|order| order.remaining_lots > 0),
-                    };
-                    let carried = self.open[index].last_print.filter(|((first, last), _)| label.native_trade_id
-                        .is_some_and(|id| (*first..=*last).contains(&id)));
-                    match carried {
-                        // The print that carried the fill is already counted.
-                        Some((_, lots)) => {
-                            let track = self.open.swap_remove(index);
-                            self.close_reached(now_ns, &label, track.printed_lots - lots, Some(lots));
-                        }
-                        None => self.open[index].reached = Some(label),
-                    }
-                }
-                _ => {}
-            }
-        }
         let orders = &after.execution.orders;
+        let frame = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
+            _ => None,
+        };
         let mut index = 0;
         while index < self.open.len() {
-            let key = key_of(&self.open[index]);
-            if orders.get(&key).is_some_and(|order| order.resting) {
-                index += 1;
-                continue;
+            let track = &mut self.open[index];
+            let key = mm_core::joint::control::OrderKey { id: track.order_id, generation: track.generation };
+            let current = orders.get(&key);
+            let reached = fills.get(&key).is_some_and(|fill| {
+                fill.execution_ms.iter().any(|&execution_ms| execution_ms > track.anchor_ms)
+            });
+            if track.first_print.is_none() && let Some(old) = before.execution.orders.get(&key)
+                && let Some(frame) = frame && let Ok(Some(trade)) = frame.joint_aggregate_trade()
+                && trade.side == -old.side && Some(trade.price) == old.price_ticks.checked_mul(units.tick)
+                && let Some(lots) = trade.normal_quantity.map(|q| q / units.lot).filter(|q| *q > 0)
+                && let Some(ms) = frame.facts.iter().find_map(|fact| match fact {
+                    mm_core::input::Fact::PublicObservation(o) if !o.historical
+                        && o.stream == mm_core::input::PublicStream::AggregateTrade
+                        && o.native_sequence == Some(trade.trade_id) => o.transaction_ms,
+                    _ => None,
+                }).filter(|ms| *ms > track.anchor_ms) {
+                track.first_print = Some((ms, lots));
             }
-            // The generation ended. One reached by a fill whose print is
-            // still to come waits for it.
-            if self.open[index].reached.as_ref().is_some_and(|label| label.native_trade_id.is_some()) {
+            if !reached && current.is_some_and(|order| {
+                order.resting && order.queue_track.as_ref().is_some_and(|queue| !queue.reached)
+            }) {
                 index += 1;
                 continue;
             }
             let track = self.open.swap_remove(index);
-            match &track.reached {
-                Some(label) => self.close_reached(now_ns, label, track.printed_lots, None),
-                None => {
-                    if let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref())
-                        .filter(|queue| !queue.reached)
-                    {
-                        // At least one lot was still ahead when it ended.
-                        let removals = queue.ahead_removals;
-                        self.close(now_ns, false, 0, queue.ahead_at_rest_lots.round() as i64 - track.printed_lots - 1, &removals);
+            if let Some(queue) = before.execution.orders.get(&key).and_then(|order| order.queue_track.as_ref()) {
+                let exposure = queue.ahead_removals.since(track.initial_removals);
+                // A strictly earlier print is evidence of service ahead only
+                // with a zero cumulative terminal. Save its public cut
+                // independently, including when the terminal settles later.
+                let public_service = track.first_print.zip(queue.depth_ms)
+                    .and_then(|((print_ms, lots), depth_ms)| {
+                        let through = depth_ms.max(print_ms);
+                        before.execution.continuous_prints
+                            .filter(|&(first, last)| first < track.anchor_ms && last > through)
+                            .map(|_| (through, lots))
+                    });
+                if let Some(&end) = zero_fill_terminals.get(&key) {
+                    if end > track.anchor_ms {
+                        let served = public_service.filter(|&(through, _)| through < end)
+                            .map_or(0, |(_, lots)| lots);
+                        self.close_unreached(now_ns, track.ahead_upper, served, &exposure);
                     }
+                } else {
+                    let fill = fills.get(&key);
+                    let first_fill_ms = fill.and_then(|fill| fill.execution_ms.iter().copied().min());
+                    let booked_fill_seen = fill.is_some() || after.execution.orders.get(&key)
+                        .or_else(|| before.execution.orders.get(&key))
+                        .is_some_and(|order| order.filled_lots > 0);
+                    self.pending_unreached.insert(key.clone(), PendingQueueLabel {
+                        ended_ns: now_ns,
+                        _legacy_terminal_ms: None,
+                        _legacy_filled_terminal: false,
+                        first_fill_ms,
+                        settled_positive_terminal: None,
+                        reconciled_terminal_by_ms: None,
+                        booked_fill_seen,
+                        served_ahead: public_service.map_or(0, |(_, lots)| lots),
+                        public_evidence_through_ms: public_service.map(|(through, _)| through),
+                        removals: exposure,
+                        track,
+                    });
                 }
             }
         }
+        // Settlements can close an exposure that was still open when this
+        // frame began, or book its final missing fill in the same frame.
+        self.record_positive_terminals(after);
         for (key, order) in orders.iter() {
             if order.reduce_only || !order.resting || order.filled_lots != 0
                 || order.queue_track.as_ref().is_none_or(|queue| queue.reached)
+                || self.pending_unreached.contains_key(key)
                 || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
-                || before.execution.orders.get(key).is_some_and(|prior| prior.queue_track.is_some())
+                || before.execution.orders.get(key).is_some_and(|prior| prior.queue_track.is_some()
+                    && prior.same_level_ahead_lots.is_some())
             {
                 // Only a generation the Core has just placed in its queue
                 // (it places one only from its recorded entry), unfilled.
                 continue;
             }
+            let (Some(ahead_upper), Some(queue)) = (order.same_level_ahead_lots, order.queue_track.as_ref()) else { continue };
+            let Some(anchor_ms) = after.execution.depth_ms else { continue };
+            if !self.can_admit_generation(after.calibration_index_budget_bytes() as usize) {
+                self.memory_paused_generations = self.memory_paused_generations.saturating_add(1);
+                continue;
+            }
             self.open.push(QueueLabelTrack {
+                ahead_upper, anchor_ms, first_print: None,
+                initial_removals: queue.ahead_removals,
                 order_id: key.id,
                 generation: key.generation,
-                side: order.side,
-                price_atoms: order.price_ticks.saturating_mul(units.tick),
-                // The prints since its effect time that the Core has placed.
-                printed_lots: order.queue_track.as_ref().map_or(0, |queue| queue.printed_lots),
-                last_print: None,
-                reached: None,
             });
         }
+        queue_entry::release_excess_capacity(&mut self.open);
     }
 }
 
 /// See `ExecutionStatistics::law_inputs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExecutionInputs {
+    entry_revision: u64,
     outcomes: CommandOutcomes,
     /// The matured labels of the queue removal odds: reached and unreached
     /// generations, the informative ones, and the bits of Σ h_obs and Σ J
@@ -992,11 +1096,14 @@ pub(super) struct ExecutionInputs {
     commands: [u64; 5],
     /// Matured blocks of the fill price residual, per side.
     residual: [u64; 2],
+    /// Booked fees consumed by the fee residual (including late commissions).
+    fee_residual_observations: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ExecutionStatistics {
+    entry: queue_entry::EntryFeedback,
     tracks: BTreeMap<u64, OrderTrack>,
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
@@ -1142,6 +1249,7 @@ impl ExecutionStatistics {
     /// outcome). An order these statistics still follow but `state` no
     /// longer holds ended in the unobserved span: its exposure is not counted.
     fn interrupt(&mut self, state: &State) {
+        self.entry.interrupt();
         use mm_core::engine::CommandStatus;
         // An answered command keeps its answer: only the still unanswered
         // ones stay marked, and the pending index names the new ones.
@@ -1296,13 +1404,15 @@ impl ExecutionStatistics {
     }
     /// Identity of every own-order statistic `law` computes the command law
     /// (rejection, amend termination, answer times), the private odds of the
-    /// queue removal law and the fill price residual from. While it is unchanged those parts of the law are
-    /// unchanged. The touch laws read `MarketStatistics`, which moves with
-    /// every ticker and is re-estimated at the public cadence. Counts `law`
-    /// only reports as evidence (fills, cancels, exposure, tracked orders)
-    /// are not part of it. A statistic added to `law` belongs here too.
+    /// queue removal law, and the fill-price and booked-fee residuals from.
+    /// While it is unchanged those parts of the law are unchanged. The touch
+    /// laws read `MarketStatistics`, which moves with every ticker and is
+    /// re-estimated at the public cadence. Counts `law` only reports as
+    /// evidence (fills, cancels, exposure, tracked orders) are not part of
+    /// it. A statistic added to `law` belongs here too.
     fn law_inputs(&self) -> ExecutionInputs {
         ExecutionInputs {
+            entry_revision: self.entry.revision,
             outcomes: self.outcomes,
             queue_removal: (
                 self.queue_removal.reached_generations, self.queue_removal.unreached_generations,
@@ -1311,6 +1421,7 @@ impl ExecutionStatistics {
             ),
             commands: self.commands.inputs(),
             residual: self.labels.residual_inputs(),
+            fee_residual_observations: self.labels.fee_residual_observations(),
         }
     }
 
@@ -1319,7 +1430,8 @@ impl ExecutionStatistics {
     /// cannot give back: the queue generations behind the removal odds
     /// (cumulative over one ledger, so statistics that continue that law's
     /// history hold at least as many) and timed confirmations for each
-    /// operation the law has times for. The outcome counts are not compared:
+    /// operation the law has times for, plus booked-fee observations.
+    /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
     fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
         let labels = |reached: u64, unreached: u64| reached.saturating_add(unreached);
@@ -1327,6 +1439,11 @@ impl ExecutionStatistics {
             .map_or(0, |removal| labels(removal.evidence.reached_generations, removal.evidence.unreached_generations));
         [
             ("queue generations", labels(self.queue_removal.reached_generations, self.queue_removal.unreached_generations), installed),
+            (
+                "booked-fee observations",
+                self.labels.fee_residual_observations(),
+                law.fee_residual.observations,
+            ),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -1345,6 +1462,7 @@ impl ExecutionStatistics {
                 per_lot_second: [0, 1].map(|side| (removal.removed_lots[side] / removal.lot_seconds[side]).max(0.0)),
                 ahead_odds: self.queue_removal.odds(),
                 evidence: mm_core::control::model::QueueRemovalEvidence {
+                    entry_cohorts: self.entry.cohorts.clone().into(),
                     removed_lots: removal.removed_lots,
                     lot_seconds: removal.lot_seconds,
                     reached_generations: self.queue_removal.reached_generations,
@@ -1363,6 +1481,7 @@ impl ExecutionStatistics {
         Ok(ExecutionLaw {
             queue_removal,
             fill_price_residual: self.labels.fill_price_residual(),
+            fee_residual: self.labels.fee_residual_law()?,
             confirmation_latency: Some(self.commands.law()?),
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
@@ -1500,7 +1619,7 @@ impl TerminalCashFlows {
         mut self,
         before: &State,
         after: &State,
-        mut observe_trade: impl FnMut(&mm_core::ledger::Trade),
+        event: &Event,
     ) -> Option<Self> {
         let contract = &after.config.contract;
         if &before.config.contract != contract {
@@ -1508,21 +1627,31 @@ impl TerminalCashFlows {
         }
         let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)?;
         let factor = 10i128.pow(u32::from(scale));
-        let mut net_fill = 0i128;
-        for (prior, trade) in before.ledger.trade_changes(&after.ledger) {
-            observe_trade(trade);
+        let mut net_fill = Some(0i128);
+        let mut gross = Some(self.gross_trade_cash_18);
+        let mut fees = Some(self.booked_fees_18);
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, prior, trade, _| {
             if prior.is_none() {
-                let signed = i128::from(trade.quantity).checked_mul(i128::from(trade.side))?;
-                net_fill = net_fill.checked_add(signed)?;
-                let gross = contract.notional(trade.price, trade.quantity).ok()?
-                    .checked_mul(factor)?.checked_mul(i128::from(trade.side))?;
-                self.gross_trade_cash_18 = self.gross_trade_cash_18.checked_sub(gross)?;
+                let side = i128::from(trade.side);
+                net_fill = net_fill.and_then(|net| {
+                    net.checked_add(i128::from(trade.quantity).checked_mul(side)?)
+                });
+                gross = gross.and_then(|total| {
+                    let amount = contract.notional(trade.price, trade.quantity).ok()?
+                        .checked_mul(factor)?.checked_mul(side)?;
+                    total.checked_sub(amount)
+                });
             }
             if prior.is_none_or(|trade| trade.fee.is_none()) && let Some(fee) = trade.fee {
-                let fee = fee.checked_mul(factor)?.checked_add(trade.fee_residual)?;
-                self.booked_fees_18 = self.booked_fees_18.checked_add(fee)?;
+                fees = fees.and_then(|total| {
+                    let amount = fee.checked_mul(factor)?.checked_add(trade.fee_residual)?;
+                    total.checked_add(amount)
+                });
             }
-        }
+        }).ok()?;
+        let net_fill = net_fill?;
+        self.gross_trade_cash_18 = gross?;
+        self.booked_fees_18 = fees?;
         if net_fill != i128::from(after.ledger.position) - i128::from(before.ledger.position) {
             return None;
         }
@@ -2303,7 +2432,7 @@ impl TerminalDisposalObservation {
                 });
             } else {
                 record.cutoff_cash_flows = record.cutoff_cash_flows
-                    .and_then(|flows| flows.advance(before, after, |_| {}));
+                    .and_then(|flows| flows.advance(before, after, event));
                 if matches!(event, Event::Attempt { .. }) {
                     record.cutoff_request_attempts = record.cutoff_request_attempts
                         .and_then(|count| count.checked_add(1));
@@ -2542,11 +2671,13 @@ struct OperatingWindows {
     attempted_requests: u64,
     maker_notional_atoms: i128,
     quadratic_variation: f64,
-    last_mark: Option<i64>,
+    last_mark: Option<i128>,
     /// Some event of the current window saw the Official Mark older than
     /// the price-band gate's maximum Mark age: the window's quadratic
     /// variation may miss Mark changes and does not estimate its risk rate.
     mark_uncovered: bool,
+    #[serde(default)]
+    capital_uncovered: bool,
     capital_seconds: f64,
     last_clock_ns: Option<u64>,
     completed: Vec<CompletedWindow>,
@@ -2615,21 +2746,26 @@ impl OperatingWindows {
         {
             let dt = (now_ns - last) as f64 / 1e9;
             // The capital the constraint prices (`RESOURCE_DIMENSIONS`): the
-            // margin of the position and of every own order resting or in
-            // flight over the interval, at the margin Mark.
-            let margin = before.occupied_margin_at(mark.margin_atoms()?)? as f64 / money_scale;
-            self.capital_seconds += margin * dt;
+            // margin of the position and the opening obligation of working
+            // orders. Unresolved venue state leaves the observation uncovered.
+            let held = before.official_mark.as_ref().map(|m| m.margin_atoms()).transpose()?;
+            match held.map(|price| before.occupied_margin_at(price)).transpose()?.flatten() {
+                Some(margin) => self.capital_seconds += margin as f64 / money_scale * dt,
+                None => self.capital_uncovered = true,
+            }
         }
+        let exact_mark = mark.exact_atoms()?;
         if let Some(last_mark) = self.last_mark
-            && mark.price_atoms != last_mark
+            && exact_mark != last_mark
         {
-            let change = (i128::from(mark.price_atoms) - i128::from(last_mark)) as f64;
+            let change = exact_mark.checked_sub(last_mark).ok_or("Official Mark change overflow")?
+                as f64 / 10_f64.powi(i32::from(mm_core::facts::MARK_EXACT_SCALE));
             let exposure = before.ledger.position as f64
                 * after.config.contract.notional_multiplier()? as f64 / money_scale;
             self.quadratic_variation += (exposure * change).powi(2);
         }
         self.last_clock_ns = Some(now_ns);
-        self.last_mark = Some(mark.price_atoms);
+        self.last_mark = Some(exact_mark);
         // The requests the constraint prices: economic commands as they are
         // sent. A protective reduction is outside the request authorization.
         if let Event::Attempt { command_id, .. } = event
@@ -2673,6 +2809,7 @@ impl OperatingWindows {
             self.maker_notional_atoms = 0;
             self.quadratic_variation = 0.0;
             self.mark_uncovered = stale;
+            self.capital_uncovered = false;
             self.capital_seconds = 0.0;
             return Ok(());
         };
@@ -2692,7 +2829,7 @@ impl OperatingWindows {
         // the position and the own orders are exact in every window; the
         // quadratic variation estimates the risk rate when the Official
         // Mark stayed fresh through the window.
-        let observed = [!self.mark_uncovered, true, true];
+        let observed = [!self.mark_uncovered, true, !self.capital_uncovered && !self.mark_uncovered];
         // Violations e (positive: the constraint is violated).
         let violations = [
             risk_rate - authorization.running_risk_rate_limit,
@@ -2761,6 +2898,7 @@ impl OperatingWindows {
         self.maker_notional_atoms = 0;
         self.quadratic_variation = 0.0;
         self.mark_uncovered = stale;
+        self.capital_uncovered = false;
         self.capital_seconds = 0.0;
         Ok(())
     }
@@ -2881,6 +3019,10 @@ fn local_mark_risk(
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastCalibration {
+    /// Private Funding updates, keyed by the exact exchange transaction time.
+    /// Conflicting positions leave the label unresolved.
+    #[serde(default)]
+    positions: BTreeMap<u64, Option<i64>>,
     /// Forecasts by target settlement (ms), by lead band.
     pending: BTreeMap<u64, BTreeMap<u32, CommittedFundingForecast>>,
     matched: u64,
@@ -2889,7 +3031,7 @@ struct FundingForecastCalibration {
     /// The most recent pair, any step and band.
     latest: Option<FundingForecastPair>,
     /// Pairs by (step j, lead band ⌊log₂ lead ms⌋), oldest first.
-    scored: BTreeMap<(u32, u32), VecDeque<FundingForecastPair>>,
+    scored: BTreeMap<u32, BTreeMap<u32, VecDeque<FundingForecastPair>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2897,6 +3039,8 @@ struct FundingForecastCalibration {
 struct CommittedFundingForecast {
     through: Watermark,
     forecast: mm_core::facts::FundingForecast,
+    #[serde(default)]
+    mark_price_18: Option<i128>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2906,6 +3050,8 @@ struct FundingForecastPair {
     actual_through: Watermark,
     actual: mm_core::facts::FundingSettlementObservation,
     actual_less_forecast_rate: Interval,
+    #[serde(default)]
+    settlement_lots: Option<i64>,
 }
 
 /// The point law of one settlement's rate (the j-th regular settlement
@@ -2944,7 +3090,7 @@ impl FundingForecastCalibration {
     ) -> (Vec<f64>, Vec<f64>, Vec<&'a FundingForecastPair>) {
         let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
         let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
-        let Some(pairs) = self.scored.get(&group) else { return (signed, absolute, evidence) };
+        let Some(pairs) = self.scored.get(&group.0).and_then(|bands| bands.get(&group.1)) else { return (signed, absolute, evidence) };
         let mut expected = last.settlement_ms;
         for pair in pairs.iter().rev()
             .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
@@ -3013,7 +3159,8 @@ impl FundingForecastCalibration {
         };
         let mut moments = Vec::new();
         let mut own = (Vec::new(), Vec::new(), Vec::new());
-        for &group in self.scored.keys().filter(|(step, _)| *step == steps) {
+        for &band in self.scored.get(&steps).into_iter().flat_map(|bands| bands.keys()) {
+            let group = (steps, band);
             let errors = self.group_errors(group, through, calendar.history, calendar.cadence);
             if errors.0.len() >= 2 {
                 moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
@@ -3049,7 +3196,7 @@ impl FundingForecastCalibration {
         let mut predictions = Vec::new();
         for step in 1..=steps {
             let Some(prediction) = self.point(&calendar, through, step)
-                .and_then(|point| Self::prediction(&calendar, through, &point)) else { break };
+                .and_then(|point| Self::prediction(state, &calendar, through, &point)) else { break };
             predictions.push(prediction);
         }
         predictions
@@ -3061,12 +3208,8 @@ impl FundingForecastCalibration {
     fn excluded_settlement(
         state: &State, scope: &mm_core::control::snapshot::HorizonFundingEvidence, point: &FundingPoint<'_>, cadence: u64,
     ) -> Option<exit_value::ExcludedSettlement> {
-        let contract = &state.config.contract;
-        let mark = state.official_mark.as_ref()?;
-        let mark_money = contract.notional(mark.price_atoms, contract.units().lot).ok()? as f64
-            / 10_f64.powi(i32::from(contract.money_decimals));
         Some(exit_value::ExcludedSettlement {
-            cash_per_long_lot: mm_core::control::reward::funding_cash_point(point.rate, mark_money)?,
+            cash: Self::settlement_cash(state, point)?,
             following_ns: scope.first_excluded_earliest_ns.checked_add(cadence.checked_mul(1_000_000)?),
         })
     }
@@ -3080,7 +3223,7 @@ impl FundingForecastCalibration {
     /// symbol, or else the standard ones of the venue's rules
     /// (`facts::standard_funding_rate_bounds`), each hulled with the point.
     fn prediction(
-        calendar: &FundingCalendar<'_>, through: &Watermark, point: &FundingPoint<'_>,
+        state: &State, calendar: &FundingCalendar<'_>, through: &Watermark, point: &FundingPoint<'_>,
     ) -> Option<mm_core::facts::LocalFundingPrediction> {
         let history = calendar.history;
         let forecast = calendar.forecast;
@@ -3101,17 +3244,65 @@ impl FundingForecastCalibration {
             }
         };
         let rate = support.hull(Interval::point(point.rate));
+        let cash = Self::settlement_cash(state, point)?;
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: point.target_ms,
             rate, point_rate: point.rate, point_data_weight: point.data_weight,
-            evidence_sha256: fingerprint(&("venue-forecast-prior-shrunk-step-band-bias-conformal-95-v7",
+            evidence_sha256: fingerprint(&("settled-mark-rate-position-v1", &cash,
                 through, history, forecast, point.steps, point.band, point.samples, point.data_weight,
                 point.within, point.between, &point.evidence, rate, point.rate)).ok()?,
+            cash,
         })
     }
 
-    fn observe(&mut self, sequence: u64, hash: &[u8; 32], before: &State, after: &State) -> Result<()> {
+    fn settlement_cash(state: &State, point: &FundingPoint<'_>) -> Option<mm_core::facts::SettlementCash> {
+        let contract = &state.config.contract;
+        let mark = state.official_mark.as_ref()?;
+        let mark_money = mark.exact_atoms().ok()? as f64 / 1e18
+            * contract.notional(1, contract.units().lot).ok()? as f64 / 10_f64.powi(i32::from(contract.money_decimals));
+        // Learn the error of the forecast in cash units, preserving the same
+        // settlement's price return and rate, and its reported inventory.
+        let mut pooled = (0.0, 0usize);
+        let mut conditional = BTreeMap::<i64, (f64, usize)>::new();
+        for pair in &point.evidence {
+            let (Some(at), Some(from)) = (pair.actual.mark_price_18, pair.forecast.mark_price_18) else { continue };
+            if at <= 0 || from <= 0 { continue; }
+            let delta = (at as f64 / from as f64) * pair.actual.rate() - pair.forecast.forecast.rate();
+            pooled.0 += delta;
+            pooled.1 += 1;
+            if let Some(q) = pair.settlement_lots {
+                let group = conditional.entry(q).or_default();
+                group.0 += delta;
+                group.1 += 1;
+            }
+        }
+        let prior = state.funding_forecast.as_ref()?.rate();
+        let estimate = |(sum, n): (f64, usize)| -mark_money * (prior + sum / n as f64);
+        let per_long_lot = if pooled.1 == 0 { -mark_money * point.rate } else { estimate(pooled) };
+        let conditional_per_long_lot = conditional.into_iter().map(|(q, sum)| (q, estimate(sum))).collect();
+        Some(mm_core::facts::SettlementCash { per_long_lot, conditional_per_long_lot })
+    }
+
+    fn observe(&mut self, sequence: u64, hash: &[u8; 32], before: &State, after: &State, event: &Event) -> Result<()> {
         let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) };
+        if let Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) = event {
+            for fact in &frame.facts {
+                if let mm_core::input::Fact::FundingPosition { transaction_ms, quantity_atoms } = fact {
+                    let lot = after.config.contract.units().lot;
+                    let lots = (quantity_atoms % lot == 0).then(|| quantity_atoms / lot);
+                    let position = self.positions.entry(*transaction_ms).or_insert(lots);
+                    if *position != lots { *position = None; }
+                    for pair in self.scored.values_mut().flat_map(|bands| bands.values_mut())
+                        .flat_map(|pairs| pairs.iter_mut().rev().take_while(|p| p.actual.settlement_ms >= *transaction_ms))
+                    {
+                        if pair.actual.settlement_ms == *transaction_ms && pair.settlement_lots != *position {
+                            pair.settlement_lots = *position;
+                            pair.actual_through = watermark();
+                        }
+                    }
+                }
+            }
+        }
         if let Some(forecast) = &after.funding_forecast
             && before.funding_forecast.as_ref() != Some(forecast)
             && let Some(band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)
@@ -3120,7 +3311,9 @@ impl FundingForecastCalibration {
                 .is_none_or(|last| last.settlement_ms < forecast.next_funding_ms)
         {
             self.pending.entry(forecast.next_funding_ms).or_default()
-                .insert(band, CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
+                .insert(band, CommittedFundingForecast { through: watermark(), forecast: forecast.clone(),
+                    mark_price_18: after.official_mark.as_ref().filter(|m| m.receive_ns == forecast.receive_ns)
+                        .and_then(|m| m.exact_atoms().ok()?.checked_div(10_i128.pow(u32::from(after.config.contract.units().price_decimals)))) });
         }
         // A settlement pairs once, when its history and a forecast of the
         // settlement after it are both committed: the history refresh and
@@ -3147,6 +3340,7 @@ impl FundingForecastCalibration {
         let horizon_steps = after.config.mandate.expires_ns
             .map_or(0, |end| end.saturating_sub(after.clock_ns) / 1_000_000 / cadence) + 2;
         let actual_rate = actual.rate_interval()?;
+        self.positions.retain(|ms, _| *ms >= history.since_ms);
         let mut paired = false;
         let mut groups_paired = BTreeSet::new();
         for (&target, bands) in self.pending.range(..=actual.settlement_ms) {
@@ -3165,9 +3359,10 @@ impl FundingForecastCalibration {
                 let pair = FundingForecastPair {
                     actual_less_forecast_rate: actual_rate.sub(forecast.forecast.rate_interval()?)?,
                     forecast: forecast.clone(), actual_through: watermark(), actual,
+                    settlement_lots: self.positions.get(&actual.settlement_ms).copied().flatten(),
                 };
                 groups_paired.insert((step, band));
-                self.scored.entry((step, band)).or_default().push_back(pair.clone());
+                self.scored.entry(step).or_default().entry(band).or_default().push_back(pair.clone());
                 self.latest = Some(pair);
                 paired = true;
             }
@@ -3195,8 +3390,11 @@ impl FundingForecastCalibration {
         // this settlement can never start its run at the latest one again,
         // and a pair older than a gap in its run or than the history cannot
         // join it. The retained history is the venue history's own span.
-        self.scored.retain(|group, _| groups_paired.contains(group));
-        for pairs in self.scored.values_mut() {
+        self.scored.retain(|&step, bands| {
+            bands.retain(|&band, _| groups_paired.contains(&(step, band)));
+            !bands.is_empty()
+        });
+        for pairs in self.scored.values_mut().flat_map(|bands| bands.values_mut()) {
             let mut expected = actual.settlement_ms;
             let mut keep = 0;
             for pair in pairs.iter().rev() {
@@ -3341,16 +3539,16 @@ impl LearnerState {
         self.rebind_terminal_disposal(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
-        let records = mm_core::learning::execution_increments(state, &interruption, state);
+        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
         for record in &records {
             self.execution.consume(record);
         }
-        self.execution.queue_removal.observe(state, &interruption, state);
+        self.execution.queue_removal.interrupt_unobserved_span();
         // Immature decision labels are interrupted, never zeros; matured
         // sufficient statistics stay and nothing is consumed twice. A fee
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
-        self.execution.labels.observe(cut.0, state, &interruption, state);
+        self.execution.labels.observe(cut.0, state, &interruption, state)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -3415,8 +3613,7 @@ impl LearnerState {
         self.previous
     }
 
-    /// What the command and queue laws of the next model would be computed
-    /// from (`ExecutionStatistics::law_inputs`).
+    /// Inputs for the next model’s private execution laws (`ExecutionStatistics::law_inputs`).
     pub(super) fn execution_inputs(&self) -> ExecutionInputs {
         self.execution.law_inputs()
     }
@@ -3474,12 +3671,29 @@ impl LearnerState {
         let previous = self.previous;
         self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
         let execution = &mut self.execution;
-        let records = mm_core::learning::execution_increments(before, event, after);
+        let cut = match event {
+            Event::Decision { record, .. } if before.sequence == record.sequence => Some(before.as_ref()),
+            Event::Decision { record, .. } => execution.revaluations.decision_cut(record.sequence),
+            _ => None,
+        };
+        let (fills, repeated_history_fills) = queue_entry::booked_fills(before, event, after, |key| {
+            execution.entry.needs_fill_history(key)
+                || execution.queue_removal.pending_unreached.contains_key(key)
+        })?;
+        let zero_fill_terminals = after.settled_native_terminals().iter()
+            .filter(|terminal| terminal.filled == 0)
+            .map(|terminal| (&terminal.order, terminal.transaction_ms)).collect();
+        execution.entry.observe(before, event, after, cut, &fills, &zero_fill_terminals);
+        execution.entry.observe_censored_fills(after, &repeated_history_fills);
+        let records = mm_core::learning::execution_increments(before, event, after)?;
         for record in &records {
             execution.consume(record);
         }
-        execution.queue_removal.observe(before, event, after);
-        execution.labels.observe(sequence, before, event, after);
+        execution.queue_removal.observe_pending_fills(&repeated_history_fills);
+        execution.queue_removal.observe(
+            before, event, after, &execution.entry, &fills, &zero_fill_terminals,
+        );
+        execution.labels.observe(sequence, before, event, after)?;
         execution.commands.observe_channel(event);
         execution.revaluations.observe(before, event, after);
         if matches!(event, Event::Restart) {
@@ -3526,7 +3740,7 @@ impl LearnerState {
             });
         }
         self.inventory_exits.observe(before, after, event);
-        self.funding_forecast_calibration.observe(sequence, &hash, before, after)?;
+        self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
         self.exit_depth.observe(after);
         TerminalDisposalObservation::observe(&mut self.terminal_disposal, sequence, hash, previous, before, after, event);
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
@@ -3726,6 +3940,7 @@ struct Status<'a> {
     decision_labels: private_calibration::DecisionLabelStatus<'a>,
     revaluations: &'a private_calibration::Revaluations,
     queue_removal_calibration: QueueRemovalStatus,
+    queue_entry_feedback: queue_entry::EntryFeedbackStatus<'a>,
     amendments_terminated: u64,
     unresolved_attempts: u64,
     interrupted_command_outcomes: u64,
@@ -3792,6 +4007,7 @@ pub(super) enum Awaits {
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
+    reference_cache: mm_core::control::smdp::ReferenceSolveCache,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4093,9 +4309,9 @@ impl ControlSolver {
                     // spends the coverage over all counts at once), so an
                     // earlier law stays a valid enclosure and a refreshed one
                     // only tightens it. The private calibration (the command
-                    // law, the odds of the queue removal law, the fill
-                    // price residual) changes only when an own label matures
-                    // and is taken at once (final design §12: the update
+                    // law, queue removal odds, and fill-price and fee
+                    // residuals) changes only when an own label matures and
+                    // is taken at once (final design §12: the update
                     // reaches the next valuation, not only a report);
                     // the touch laws, which move with every ticker, are
                     // re-estimated when the counts since refute the ones in
@@ -4103,15 +4319,19 @@ impl ControlSolver {
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
                             let prior = &previous.execution;
-                            execution.same_execution_parameters(prior)
-                                || (execution.same_command_parameters(prior)
+                            // Publish the observation watermark even when the
+                            // new observations leave the mean rate unchanged.
+                            previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
+                                && execution.fee_residual.observations == prior.fee_residual.observations
+                                && (execution.same_execution_parameters(prior)
+                                    || (execution.same_command_parameters(prior)
                                     && execution.queue_removal.is_some() == prior.queue_removal.is_some()
                                     && execution.queue_removal.as_ref().map(|law| law.ahead_odds)
                                         == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
                                     && !TouchEvidence::of(&prior.evidence).refuted_by(
                                         &TouchEvidence::of(&execution.evidence),
                                         public.statistical_confidence,
-                                    )?)
+                                    )?))
                         }
                         None => false,
                     };
@@ -4491,6 +4711,7 @@ impl ControlSolver {
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, source, improve,
+                            &mut self.reference_cache,
                         ));
                         let report = result.as_ref().ok()
                             .and_then(|(certified, _)| certified.as_ref())
@@ -4667,6 +4888,9 @@ impl ControlSolver {
                 last_publication = Some(Arc::new(publication));
             }
         }
+        let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
+            state.calibration_index_budget_bytes() as usize
+        });
         publish(
             status_path,
             &Status {
@@ -4685,7 +4909,8 @@ impl ControlSolver {
                 command_calibration: current.execution.commands.status(),
                 decision_labels: current.execution.labels.status(),
                 revaluations: &current.execution.revaluations,
-                queue_removal_calibration: current.execution.queue_removal.status(),
+                queue_removal_calibration: current.execution.queue_removal.status(correction_budget_bytes),
+                queue_entry_feedback: current.execution.entry.status(correction_budget_bytes),
                 amendments_terminated: current.execution.outcomes.amend_terminations,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 interrupted_command_outcomes: current.execution.interrupted_command_outcomes,

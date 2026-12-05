@@ -38,6 +38,7 @@
 //! Official Mark clock.
 use super::hawkes::Parameters;
 use crate::Result;
+use crate::control::interval::Interval;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
@@ -185,8 +186,184 @@ impl QuantityImpact {
         (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
     }
 
+    /// E[J | class, touch outcome] when the attributed-price and touch
+    /// outcomes cover the same observations. A row whose BBO is unchanged
+    /// has exactly zero midpoint jump. For a changed row, divide the
+    /// attributed jump sum by the weight of changed observations, rather
+    /// than reusing the unconditional class mean.
+    pub fn conditional_jump_ticks(&self, changed: bool) -> Option<f64> {
+        let probability = self.touch_change()?;
+        let scale = self.jump_weight.max(self.touch_weight);
+        let rounding = 8.0 * f64::EPSILON * scale;
+        if !(probability.is_finite() && (0.0..=1.0).contains(&probability))
+            || (self.jump_weight - self.touch_weight).abs() > rounding
+        {
+            return None;
+        }
+        if !changed {
+            return Some(0.0);
+        }
+        if self.touch_changed_weight <= 0.0 {
+            return (self.jump_ticks == 0.0).then_some(0.0);
+        }
+        let jump_sum = self.jump_ticks * self.jump_weight;
+        let conditional = jump_sum / self.touch_changed_weight;
+        conditional.is_finite().then_some(conditional)
+    }
+
     pub fn jump_standard_error(&self) -> Option<f64> {
         standard_error(self.jump_ticks, self.jump_ticks_squared, self.effective_jump_events)
+    }
+}
+
+/// One retained aggregate print and its first later BBO observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlignedTradeMark {
+    pub total_lots: i64,
+    pub ordinary_lots: Option<i64>,
+    /// Exchange-millisecond offset of the BBO observation from the print.
+    /// Zero is the same-event state. Missing in older checkpoints, whose
+    /// paired BBO chronology is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_offset_ms: Option<i64>,
+    /// Print price minus the pre-event best price on the resting side.
+    pub price_offset_ticks: i64,
+    pub bid_change_ticks: i64,
+    pub ask_change_ticks: i64,
+    /// Raw BBO quantities in atoms before and after the response window.
+    /// They constrain the transition without allocating it to FIFO service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_quantities: Option<TouchQuantities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchQuantities {
+    pub before: [i64; 2],
+    pub after: [i64; 2],
+}
+
+/// One observed joint mark class for a public aggregate event. `total_*`
+/// is the Hawkes mark (the trade's full aggregate quantity). `ordinary_*`
+/// is the reported non-RPI quantity, an upper bound on attributable ordinary
+/// service. A missing ordinary lower endpoint records unclassified quantity,
+/// with its own weight. An open upper endpoint denotes a tail class.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointQuantityImpact {
+    pub total_lower_lots: i64,
+    pub total_upper_lots: Option<i64>,
+    pub ordinary_lower_lots: Option<i64>,
+    pub ordinary_upper_lots: Option<i64>,
+    /// Discounted frequency of this joint class within its Hawkes total-quantity class.
+    pub weight: f64,
+    /// Conditional class tilt over the market covariates. Empty denotes
+    /// the empirical frequency law with no fitted covariate dependence.
+    pub tilt: Vec<f64>,
+    /// E[g(total quantity)] in this joint category.
+    pub excitation_strength: f64,
+    pub jump_weight: f64,
+    pub jump_ticks: f64,
+    pub jump_ticks_squared: f64,
+    pub touch_weight: f64,
+    pub touch_changed_weight: f64,
+    /// Discounted observations. Residual weight is unresolved and remains
+    /// in the denominator, including observations outside retained support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aligned_marks: Vec<(AlignedTradeMark, f64)>,
+    /// Exact total-quantity frequencies, including trades without aligned quotes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quantity_weights: Vec<(i64, f64)>,
+    /// Weight whose exact quantity was not retained. Older releases only
+    /// carried the class total, so their entire class weight is unresolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_quantity_weight: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AlignedTradeShares {
+    pub marks: Vec<(AlignedTradeMark, Interval)>,
+    pub unresolved: Interval,
+}
+
+impl JointQuantityImpact {
+    fn contains_total(&self, lots: i64) -> bool {
+        lots >= self.total_lower_lots && self.total_upper_lots.is_none_or(|hi| lots <= hi)
+    }
+
+    fn total_weight_upper(&self, lots: i64) -> Result<Interval> {
+        if self.total_upper_lots == Some(self.total_lower_lots) {
+            return Ok(Interval::point(self.weight));
+        }
+        let Some(unresolved) = self.unresolved_quantity_weight else {
+            return Ok(Interval::point(self.weight));
+        };
+        let exact = self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0)
+            .ok().map_or(0.0, |index| self.quantity_weights[index].1);
+        let unresolved = Interval::point(unresolved);
+        let represented = Interval::sum(self.quantity_weights.iter().map(|entry| Interval::point(entry.1)))?
+            .add(unresolved)?;
+        let other = Interval::point(self.weight).sub(represented)?.max(Interval::point(0.0));
+        Interval::point(exact).add(unresolved)?.add(other)
+    }
+
+    fn valid(&self) -> bool {
+        let ordinary_valid = match (self.ordinary_lower_lots, self.ordinary_upper_lots) {
+            (None, upper) => upper.is_none(),
+            (Some(lower), upper) => {
+                lower >= 0 && upper.is_none_or(|upper| upper >= lower)
+                    && self.total_upper_lots.is_none_or(|total| upper.is_some_and(|upper| upper <= total))
+            }
+        };
+        self.total_lower_lots > 0
+            && self.total_upper_lots.is_none_or(|upper| upper >= self.total_lower_lots)
+            && ordinary_valid
+            && self.weight.is_finite() && self.weight > 0.0
+            && self.tilt.iter().all(|value| value.is_finite())
+            && self.excitation_strength > 0.0 && self.excitation_strength <= 1.0
+            && self.jump_weight == self.touch_weight
+            && self.touch_weight >= 0.0 && self.touch_weight <= self.weight
+            && self.touch_changed_weight >= 0.0 && self.touch_changed_weight <= self.touch_weight
+            && self.jump_ticks.is_finite()
+            && self.jump_ticks_squared.is_finite() && self.jump_ticks_squared >= 0.0
+            && self.unresolved_quantity_weight.is_none_or(|weight| weight.is_finite() && weight >= 0.0)
+            && (self.unresolved_quantity_weight.is_some() || self.quantity_weights.is_empty())
+            && self.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.quantity_weights.iter().all(|&(lots, weight)| {
+                self.contains_total(lots) && weight.is_finite() && weight > 0.0
+            })
+            && self.unresolved_quantity_weight.is_none_or(|unresolved| {
+                let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + unresolved;
+                represented.is_finite()
+                    && represented <= self.weight * (1.0 + f64::EPSILON * (self.quantity_weights.len() + 2) as f64)
+            })
+            && self.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.aligned_marks.iter().all(|(mark, weight)| {
+                *weight > 0.0 && weight.is_finite()
+                    && mark.total_lots >= self.total_lower_lots
+                    && self.total_upper_lots.is_none_or(|upper| mark.total_lots <= upper)
+                    && mark.touch_quantities.is_none_or(|depth| {
+                        depth.before.into_iter().chain(depth.after).all(|quantity| quantity > 0)
+                    })
+                    && mark.event_offset_ms.is_none_or(|offset| offset == 0)
+                    && match (mark.ordinary_lots, self.ordinary_lower_lots) {
+                        (None, None) => true,
+                        (Some(lots), Some(lower)) => {
+                            lots >= lower && lots <= mark.total_lots
+                                && self.ordinary_upper_lots.is_none_or(|upper| lots <= upper)
+                        }
+                        _ => false,
+                    }
+            })
+            && self.aligned_marks.iter().map(|(_, weight)| weight).sum::<f64>()
+                <= self.touch_weight * (1.0 + f64::EPSILON * (self.aligned_marks.len() + 2) as f64)
+    }
+
+    /// Fraction among attributed observations. Unattributed mass is
+    /// retained in `weight` and has no inferred touch outcome.
+    pub fn touch_change_given_attribution(&self) -> Option<f64> {
+        (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
     }
 }
 
@@ -315,6 +492,20 @@ impl ClassKey {
         categories.sort_unstable();
         categories
     }
+
+    /// Quantity support of one ordinary-service class. A tail has no finite
+    /// upper endpoint; `None` as the class index is reserved for an
+    /// unclassified ordinary quantity and is not the zero-service class.
+    pub fn interval(marks: &super::hawkes::MarkLaw, category: usize) -> Option<(i64, Option<i64>)> {
+        if category == 0 {
+            return Some((0, Some(0)));
+        }
+        if category == marks.bins.len() + 1 {
+            return (marks.tail_offset == 0).then_some((marks.tail_start, None));
+        }
+        let bin = marks.bins.get(category - 1)?;
+        (bin.offset == 0).then_some((bin.lower, Some(bin.upper)))
+    }
 }
 
 /// The published inputs of the response operator of one market law. The
@@ -332,6 +523,11 @@ pub struct PriceResponse {
     /// `lower_lots`: the joint law of an event's quantity and its price and
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
     pub classes: Vec<Vec<QuantityImpact>>,
+    /// Per channel, the conditional joint law of full Hawkes quantity and
+    /// identified ordinary service quantity. Older publications leave this
+    /// empty and cannot seed the multi-event K3 producer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_classes: Vec<Vec<JointQuantityImpact>>,
     /// The response horizon L, seconds: the operating horizon remaining at
     /// publication. Every cut under this publication reads the potential
     /// Ψ(L; h) at this one L, at both ends of every row, so within a
@@ -375,10 +571,10 @@ impl std::fmt::Debug for CachedOperator {
 impl PriceResponse {
     pub fn new(
         market_parameters_sha256: String, impacts: Vec<EventImpact>, classes: Vec<Vec<QuantityImpact>>,
-        maximum_seconds: f64,
+        joint_classes: Vec<Vec<JointQuantityImpact>>, maximum_seconds: f64,
     ) -> Result<Self> {
         let response = Self {
-            market_parameters_sha256, impacts, classes, maximum_seconds, prospective: Vec::new(),
+            market_parameters_sha256, impacts, classes, joint_classes, maximum_seconds, prospective: Vec::new(),
             operator: CachedOperator::default(),
         };
         response.validate()?;
@@ -428,6 +624,20 @@ impl PriceResponse {
                     || !(class.forecast_weight.is_finite() && class.forecast_weight >= 0.0)
                     || !class.forecast_error_ticks.is_finite()
                     || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
+            || (!self.joint_classes.is_empty()
+                && (self.joint_classes.len() != self.impacts.len()
+                    || self.joint_classes.iter().any(|classes| {
+                        classes.windows(2).any(|pair| {
+                                (pair[0].total_lower_lots, pair[0].ordinary_lower_lots)
+                                    >= (pair[1].total_lower_lots, pair[1].ordinary_lower_lots)
+                            })
+                            || classes.iter().any(|class| !class.valid())
+                            || classes.windows(2).filter(|pair| {
+                                pair[0].total_lower_lots == pair[1].total_lower_lots
+                            }).any(|pair| {
+                                pair[0].total_upper_lots != pair[1].total_upper_lots
+                            })
+                    })))
             || self.prospective.iter().any(|score| !score.valid())
         {
             return Err("invalid conditional price response inputs".into());
@@ -460,6 +670,92 @@ impl PriceResponse {
         self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
     }
 
+    /// Conditional ordinary-quantity classes within one Hawkes total-mark
+    /// category, with the class tilt evaluated at the current covariates.
+    pub fn joint_class_probabilities(
+        &self,
+        channel: usize,
+        total_lower_lots: i64,
+        features: &[f64],
+    ) -> Option<Vec<(&JointQuantityImpact, f64)>> {
+        let classes: Vec<_> = self.joint_classes.get(channel)?.iter()
+            .filter(|class| class.total_lower_lots == total_lower_lots)
+            .collect();
+        if classes.is_empty() || features.iter().any(|value| !value.is_finite())
+            || classes.iter().any(|class| !class.tilt.is_empty() && class.tilt.len() != features.len())
+        {
+            return None;
+        }
+        let weights: Vec<_> = classes.iter().map(|class| class.weight).collect();
+        let linear: Vec<_> = classes.iter().map(|class| {
+            class.tilt.iter().zip(features).map(|(a, b)| a * b).sum()
+        }).collect();
+        let mut probabilities = Vec::with_capacity(classes.len());
+        super::online::tilted_probabilities(&weights, &linear, &mut probabilities)?;
+        Some(classes.into_iter().zip(probabilities).collect())
+    }
+
+    /// Aligned observation shares conditional on one exact total quantity.
+    /// The same denominator covers attributed, unattributed, and untracked
+    /// observations. The residual receives the unassigned share. These
+    /// intervals enclose rounding of the empirical submeasure, whose
+    /// out-of-sample use requires a separate prediction-error assessment.
+    pub(crate) fn aligned_trade_shares(
+        &self,
+        channel: usize,
+        total_lots: i64,
+        keep: impl Fn(&AlignedTradeMark) -> bool,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<AlignedTradeShares> {
+        let one = Interval::point(1.0);
+        let zero = Interval::point(0.0);
+        let mut result = AlignedTradeShares { marks: Vec::new(), unresolved: one };
+        let Some(classes) = self.joint_classes.get(channel) else {
+            return Ok(result);
+        };
+        work.charge(classes.len())?;
+        let mut denominator = zero;
+        let mut attributed = zero;
+        let mut kept = zero;
+        for class in classes.iter().filter(|class| class.contains_total(total_lots)) {
+            if !class.tilt.is_empty() {
+                return Ok(AlignedTradeShares { marks: Vec::new(), unresolved: one });
+            }
+            work.charge(class.quantity_weights.len().saturating_add(class.aligned_marks.len()))?;
+            denominator = denominator.add(class.total_weight_upper(total_lots)?)?;
+            let first = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
+            let end = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots <= total_lots);
+            for &(mark, weight) in &class.aligned_marks[first..end] {
+                if mark.event_offset_ms != Some(0) {
+                    continue;
+                }
+                let weight = Interval::point(weight);
+                attributed = attributed.add(weight)?;
+                if keep(&mark) {
+                    kept = kept.add(weight)?;
+                    if result.marks.len() == result.marks.capacity() {
+                        let additional = result.marks.capacity().max(1);
+                        crate::control::inventory::reserve_solver_items::<(AlignedTradeMark, Interval)>(work, additional)?;
+                        result.marks.reserve_exact(additional);
+                    }
+                    result.marks.push((mark, weight));
+                }
+            }
+        }
+        if result.marks.is_empty() {
+            return Ok(result);
+        }
+        // Discounted summaries are accumulated separately. Attributed
+        // observations are part of the denominator even if their stored
+        // total slightly exceeds the reported observation weight.
+        let denominator = denominator.max(attributed);
+        for (_, weight) in &mut result.marks {
+            *weight = weight.div_positive(denominator)?.probability()?;
+        }
+        result.unresolved = one.sub(kept.div_positive(denominator)?.probability()?)?.probability()?;
+        Ok(result)
+    }
+
     /// Ψ(L; h) = cᵀΦ(L)h in ticks: the potential the prediction price
     /// M̃ = mid + Ψ(L; h) adds to the BBO mid at Hawkes memory `memory_h`
     /// (h[channel][decay], the coordinates of `hawkes::Memory::h`), under
@@ -473,6 +769,93 @@ impl PriceResponse {
             return Err("conditional price response overflow".into());
         }
         Ok(potential)
+    }
+
+    /// Calendar-time representative of the local affine closure. The installed
+    /// law certifies sum_k A_ijk as a conditional dominator (g <= 1).
+    /// Freeze the same channel mean jumps used in the response generator.
+    pub fn representative_memory(&self, law: &Parameters, features: &[f64]) -> Result<Vec<Vec<f64>>> {
+        let n = law.channels.len();
+        if n == 0 || self.impacts.len() != n || law.excitation.len() != n {
+            return Err("conditional memory channel dimension".into());
+        }
+        let baseline = law.baseline(features)?;
+        let mut rates = baseline.clone();
+        let mut marked_branching = Vec::with_capacity(n);
+        let mut marked_dominator = Vec::with_capacity(n);
+        for row in &law.excitation {
+            if row.len() != n {
+                return Err("conditional memory excitation dimension".into());
+            }
+            let mut branching_row = Vec::with_capacity(n);
+            let mut dominator_row = Vec::with_capacity(n);
+            for (parent, coefficients) in row.iter().enumerate() {
+                let gain = self.impacts[parent].excitation_strength;
+                if coefficients.len() != law.beta.len()
+                    || !(gain.is_finite() && (0.0..1.0).contains(&gain))
+                {
+                    return Err("invalid conditional memory mark mean".into());
+                }
+                let mut coefficient_sum = 0.0;
+                let mut upper_marked_sum = 0.0;
+                for &coefficient in coefficients {
+                    if !(coefficient.is_finite() && coefficient >= 0.0) {
+                        return Err("invalid conditional memory excitation".into());
+                    }
+                    coefficient_sum += coefficient;
+                    upper_marked_sum = super::numeric::nonnegative_add_upper(
+                        upper_marked_sum,
+                        super::numeric::nonnegative_product_upper(coefficient, gain)?,
+                    )?;
+                }
+                branching_row.push(coefficient_sum * gain);
+                dominator_row.push(upper_marked_sum);
+            }
+            marked_branching.push(branching_row);
+            marked_dominator.push(dominator_row);
+        }
+        // Certify the actual independent-mark branching matrix B̄_ij =
+        // Σ_k A_ijk E[g_j]. Parameters also carry the stronger unmarked
+        // dominator because 0 ≤ g < 1, but this check binds the representative
+        // solve to the marks used by its local affine closure.
+        super::numeric::stability_certificate(&marked_dominator, 0.0, 10_000)?;
+        let mut system = marked_branching
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, &value)| f64::from(i == j) - value)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let original = system.clone();
+        for k in 0..n {
+            let pivot = system[k][k];
+            if !(pivot > 0.0 && pivot.is_finite()) { return Err("invalid marked branching pivot".into()) }
+            let (upper, lower) = system.split_at_mut(k + 1);
+            for (i, row) in lower.iter_mut().enumerate() {
+                let factor = row[k] / pivot;
+                for j in k + 1..n { row[j] -= factor * upper[k][j]; }
+                rates[k + 1 + i] -= factor * rates[k];
+            }
+        }
+        for k in (0..n).rev() {
+            let rest: f64 = system[k][k + 1..].iter().zip(&rates[k + 1..]).map(|(a, x)| a*x).sum();
+            rates[k] = (rates[k] - rest) / system[k][k];
+            if !(rates[k].is_finite() && rates[k] >= 0.0) { return Err("invalid representative event rate".into()) }
+        }
+        for (row, &rhs) in original.iter().zip(&baseline) {
+            let (value, scale) = row.iter().zip(&rates).fold((0.0, rhs.abs()), |(value, scale), (&a, &x)| {
+                let term = a * x;
+                (value + term, scale + term.abs())
+            });
+            if !scale.is_finite() || (value - rhs).abs() > 8.0 * n as f64 * f64::EPSILON * scale {
+                return Err("representative memory solve failed its residual check".into());
+            }
+        }
+        Ok(rates.iter().zip(&self.impacts).map(|(rate, impact)|
+            vec![rate * impact.excitation_strength; law.beta.len()]).collect())
     }
 
     /// Whether the numerical value of Ψ(L; h) at memory `memory_h` is
@@ -517,6 +900,11 @@ impl PriceResponse {
     /// `market_parameters_sha256` names (the caller holds that identity).
     /// Built at most once per value; a failed build is kept as well.
     pub fn operator(&self, law: &Parameters) -> Result<Arc<ResponseOperator>> {
+        if self.operator.0.get().is_none()
+            && super::controller::fingerprint(law)? != self.market_parameters_sha256
+        {
+            return Err("conditional price response belongs to another Hawkes parameter version".into());
+        }
         self.operator.0.get_or_init(|| {
             ResponseOperator::build(law, &self.impacts, self.maximum_seconds).map(Arc::new)
         }).clone()
@@ -791,10 +1179,10 @@ impl ResponseOperator {
     }
 
     /// rowᵀe^{D·seconds} into `out`: with `row` = cᵀΦ(L), the response
-    /// cᵀΦ(L)e^{Dv} that the memory h_t is expected to carry v seconds
-    /// later, E[Ψ(L; h_(t+v)) | h_t] = Ψ(v + L; h_t) − Ψ(v; h_t), under the
-    /// same closed affine law as Ψ (the baseline term omitted alike). The
-    /// potential a position is expected to hold at a later cut (design K4).
+    /// cᵀΦ(L)e^{Dv} that transports a difference between two initial
+    /// memories under the same closed affine law. For absolute memory the
+    /// immigration term must also be included, for example by centering at
+    /// the stationary memory.
     /// Unknown beyond the cached horizon.
     pub fn propagated_row(&self, row: &[f64], seconds: f64, out: &mut [f64]) -> Result<()> {
         let n = self.dimension;

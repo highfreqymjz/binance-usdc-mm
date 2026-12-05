@@ -39,16 +39,70 @@ use serde::{Deserialize, Serialize};
 /// the time it is sent. The authorization bounds the rate of these economic
 /// commands; the Learner measures the same count (`OperatingWindows`).
 ///
-/// `capital_money_seconds`: margin money held times seconds. The margin is
-/// the contract's required margin at the Mark of the gross quantity the
-/// account can be made to hold: |position| plus the remaining quantity of
-/// every own order that rests or is in flight (`State::occupied_margin_at`
-/// for the measurement; the same gross quantity for a valued action).
+/// `capital_money_seconds`: position margin and working opening-order
+/// margin, integrated over the modeled inventory and order path.
 pub const RESOURCE_DIMENSIONS: &[&str] = &["venue_requests", "capital_money_seconds"];
 pub const RESOURCE_COUNT: usize = 2;
 pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
 pub type ResourceVector = [Interval; RESOURCE_COUNT];
+
+/// Shared predictable path-risk moments for a conditional fill law.
+/// The six moments are accumulated once by a joint kernel and reused for
+/// every initial inventory q0.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PathRiskMoments {
+    pub b0: f64,
+    pub b_bid: f64,
+    pub b_ask: f64,
+    pub b_bid_bid: f64,
+    pub b_ask_ask: f64,
+    pub b_bid_ask: f64,
+}
+
+impl PathRiskMoments {
+    pub const ZERO: Self = Self {
+        b0: 0.0, b_bid: 0.0, b_ask: 0.0,
+        b_bid_bid: 0.0, b_ask_ask: 0.0, b_bid_ask: 0.0,
+    };
+
+    /// Add one predictable Mark quadratic-variation increment. Fill counts
+    /// are the left limits before the Mark move.
+    pub fn add(&mut self, fills_bid: f64, fills_ask: f64, mark_variation_ticks: f64) -> Result<()> {
+        if ![fills_bid, fills_ask, mark_variation_ticks].iter().all(|x| x.is_finite())
+            || fills_bid < 0.0 || fills_ask < 0.0 || mark_variation_ticks < 0.0
+        {
+            return Err("invalid path-risk moment increment".into());
+        }
+        self.b0 += mark_variation_ticks;
+        self.b_bid += fills_bid * mark_variation_ticks;
+        self.b_ask += fills_ask * mark_variation_ticks;
+        self.b_bid_bid += fills_bid * fills_bid * mark_variation_ticks;
+        self.b_ask_ask += fills_ask * fills_ask * mark_variation_ticks;
+        self.b_bid_ask += fills_bid * fills_ask * mark_variation_ticks;
+        self.validate()
+    }
+
+    /// Expected running risk divided by u² for initial inventory q0.
+    pub fn normalized_risk(&self, q0: f64) -> Result<f64> {
+        if !q0.is_finite() {
+            return Err("invalid initial inventory for path risk".into());
+        }
+        let value = q0 * q0 * self.b0
+            + 2.0 * q0 * (self.b_bid - self.b_ask)
+            + self.b_bid_bid + self.b_ask_ask - 2.0 * self.b_bid_ask;
+        value.is_finite().then_some(value).ok_or_else(|| "path-risk moments overflow".into())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if [self.b0, self.b_bid, self.b_ask, self.b_bid_bid, self.b_ask_ask, self.b_bid_ask]
+            .iter().any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return Err("invalid path-risk moments".into());
+        }
+        Ok(())
+    }
+}
 
 /// A vector of enclosures: Maker notional (money), economic profit
 /// (money), running risk (money², integrated inventory-weighted Mark variance rate) and the resources
@@ -170,22 +224,33 @@ impl ValueVector {
     }
 }
 
-/// The signed Maker fee of own fills (design K4, §16.1): the account's real
-/// rate (negative: a rebate) on the fill's notional, rounded at the venue's
-/// fee precision for the smallest quantity that can execute on its own (one
-/// lot) and accumulated over the lots: a charge rounds up, a rebate's
-/// magnitude down. Exact integers; linear in the lots filled at one price,
-/// so one per-lot fee serves every quantity of a price row.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Frozen account fee schedule. An identified private execution has one
+/// rounding operation. Public service totals do not identify that partition.
+fn zero_fee_residual() -> Interval {
+    Interval::point(0.0)
+}
+
+fn is_zero_fee_residual(rate: &Interval) -> bool {
+    *rate == Interval::point(0.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MakerFee {
     rate_millibp: i64,
-    /// Money atoms of one lot per price tick.
-    lot_tick_notional: i128,
+    notional_multiplier: i128,
+    tick_atoms: i64,
+    lot_atoms: i64,
     /// Fee units (10^−rounding_scale money) per money atom, as a ratio.
     finer: i128,
     coarser: i128,
-    /// Money of one fee unit.
-    unit_money: f64,
+    /// Number of fee units in one settlement currency unit.
+    units_per_money: i128,
+    /// Empirical booked-fee correction relative to the frozen official fee
+    /// schedule, applied per unit of notional money.
+    /// Omit the zero default so legacy decision records reserialize byte for
+    /// byte while nonzero forecasts retain the calibration they froze.
+    #[serde(default = "zero_fee_residual", skip_serializing_if = "is_zero_fee_residual")]
+    fee_residual_rate: Interval,
 }
 
 impl MakerFee {
@@ -202,40 +267,77 @@ impl MakerFee {
             .ok_or("fee scale overflow")?;
         Ok(Self {
             rate_millibp: fees.maker_fee_millibp,
-            lot_tick_notional: contract.notional(units.tick, units.lot)?,
+            notional_multiplier: contract.notional(1, 1)?,
+            tick_atoms: units.tick,
+            lot_atoms: units.lot,
             finer, coarser,
-            unit_money: 10_f64.powi(-i32::from(scale)),
+            units_per_money: 10_i128.checked_pow(u32::from(scale)).ok_or("fee scale overflow")?,
+            fee_residual_rate: zero_fee_residual(),
         })
     }
 
-    /// Signed fee, money, of one lot executed at `price_ticks`. None when
-    /// the exact product leaves the integer range.
-    pub fn per_lot(&self, price_ticks: i64) -> Option<f64> {
-        if price_ticks <= 0 {
+    /// Attach the released private calibration to the current official
+    /// schedule. The empirical interval is a valuation input, not a fee
+    /// authorization or an exchange-side fee change.
+    pub fn with_fee_residual_rate(mut self, rate: Interval) -> Result<Self> {
+        rate.validate()?;
+        self.fee_residual_rate = rate;
+        Ok(self)
+    }
+
+    /// The current official schedule's fee for an identified trade in
+    /// settlement money, without the private empirical correction.
+    pub fn official_execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
+        if price_atoms <= 0 || quantity_atoms < 0 { return None; }
+        let numerator = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
+            .checked_mul(self.notional_multiplier)?.checked_mul(i128::from(self.rate_millibp))?
+            .checked_mul(self.finer)?;
+        let denominator = crate::contracts::FEE_RATE_DENOMINATOR.checked_mul(self.coarser)?;
+        if denominator <= 0 || self.units_per_money <= 0 { return None; }
+        let lower = numerator.div_euclid(denominator);
+        let upper = lower.checked_add(i128::from(numerator.rem_euclid(denominator) != 0))?;
+        // Divide by the integer power of ten: narrowing a decimal unit to
+        // binary64 before multiplying could shift both endpoints inward.
+        Interval::from_integer(lower).hull(Interval::from_integer(upper))
+            .div_positive(Interval::from_integer(self.units_per_money)).ok()
+    }
+
+    /// Fee for one identified trade in settlement money. The official
+    /// schedule gives a precision but no rounding direction. Both adjacent
+    /// fee units cover truncation, nearest, or directed rounding, including
+    /// signed rebates. The empirical correction is measured on notional.
+    pub fn execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
+        let official = self.official_execution(price_atoms, quantity_atoms)?;
+        let notional_atoms = i128::from(price_atoms)
+            .checked_mul(i128::from(quantity_atoms))?
+            .checked_mul(self.notional_multiplier)?;
+        let money_units = if self.finer > 1 {
+            self.units_per_money.checked_div(self.finer)?
+        } else {
+            self.units_per_money.checked_mul(self.coarser)?
+        };
+        if money_units <= 0 {
             return None;
         }
-        let magnitude = i128::from(self.rate_millibp).abs();
-        let notional = self.lot_tick_notional.checked_mul(i128::from(price_ticks))?;
-        let numerator = notional.checked_mul(magnitude)?.checked_mul(self.finer)?;
-        let denominator = crate::contracts::FEE_RATE_DENOMINATOR.checked_mul(self.coarser)?;
-        let charge = self.rate_millibp > 0;
-        let units = numerator / denominator + i128::from(charge && numerator % denominator != 0);
-        let money = units as f64 * self.unit_money;
-        Some(if charge { money } else { -money })
+        let notional = Interval::from_integer(notional_atoms)
+            .div_positive(Interval::from_integer(money_units)).ok()?;
+        official.add(notional.mul(self.fee_residual_rate).ok()?).ok()
+    }
+
+    /// Per-lot envelope under every partition into private executions.
+    /// floor(mx) >= m floor(x) and ceil(mx) <= m ceil(x) for integer m.
+    pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
+        self.execution(price_ticks.checked_mul(self.tick_atoms)?, 1)?
+            .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
     }
 }
 
-/// Point Funding cash of one settlement per lot held long, money (design
-/// K4, K6): −rate × M, the settlement's point rate
-/// (`snapshot::HorizonFundingSettlement::point_rate`, the Learner's
-/// conditional mean of the settled rate) times the Official Mark money per
-/// lot at the valuation cut, the predictor of the settlement Mark (no
-/// Official Mark drift is added). The settlement's `rate` interval is its
-/// support only, never a source of this point. None when either input is
-/// not a finite point of its domain.
-pub fn funding_cash_point(point_rate: f64, mark_money_per_lot: f64) -> Option<f64> {
-    (point_rate.is_finite() && mark_money_per_lot.is_finite() && mark_money_per_lot > 0.0)
-        .then(|| -point_rate * mark_money_per_lot)
+/// Execution cash above the marked value of the new inventory.
+pub(super) fn execution_cash(mark_less_execution: Interval, side: i8, fee: Interval) -> Result<Interval> {
+    if !matches!(side, -1 | 1) {
+        return Err("invalid execution side".into());
+    }
+    mark_less_execution.scale(f64::from(side))?.sub(fee)
 }
 
 /// One step's point reward accumulated in the order of its events (design
@@ -277,11 +379,11 @@ impl StepReward {
 
     /// An own Maker fill of `lots` on `side` (+1 bought, −1 sold) at
     /// `price_ticks`, at the coordinate the holds before it reached, paying
-    /// the signed `fee_per_lot` (`MakerFee::per_lot`).
-    pub fn fill(&mut self, side: i8, lots: i64, price_ticks: i64, fee_per_lot: f64) {
+    /// the signed total fee of this execution.
+    pub fn fill(&mut self, side: i8, lots: i64, price_ticks: i64, execution_fee: f64) {
         let signed = f64::from(side) * lots as f64;
         let price = price_ticks as f64;
-        self.profit += self.money_per_lot_tick * signed * (self.coordinate_ticks - price) - lots as f64 * fee_per_lot;
+        self.profit += self.money_per_lot_tick * signed * (self.coordinate_ticks - price) - execution_fee;
         self.maker_notional += self.money_per_lot_tick * lots as f64 * price;
         self.position_lots += signed;
     }
@@ -578,13 +680,62 @@ impl OperatingConstraints {
     /// components. A resource a continuation value already charged is not
     /// charged again by the caller.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
-        self.validate()?;
         value.validate()?;
-        let mut score = value
-            .profit
-            .sub(value.running_risk.scale(self.running_risk)?)?;
-        score = score.sub(value.resources[REQUESTS].scale(self.resources[REQUESTS])?)?;
-        score = score.sub(value.resources[CAPITAL_SECONDS].scale(self.resources[CAPITAL_SECONDS])?)?;
+        self.score_components(value.profit, value.running_risk, value.resources, |total, part, weight| {
+            total.sub(part.scale(weight)?)
+        })
+    }
+
+    pub(super) fn score_components<T>(
+        &self,
+        profit: T,
+        risk: T,
+        resources: [T; RESOURCE_COUNT],
+        subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
+    ) -> Result<T> {
+        self.validate()?;
+        Self::apply_weights(profit, risk, resources, self.running_risk, &self.resources, subtract_weighted)
+    }
+
+    fn apply_weights<T>(
+        profit: T,
+        risk: T,
+        resources: [T; RESOURCE_COUNT],
+        risk_weight: f64,
+        resource_weights: &[f64],
+        subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
+    ) -> Result<T> {
+        let mut score = subtract_weighted(profit, risk, risk_weight)?;
+        for (component, &weight) in resources.into_iter().zip(resource_weights) {
+            score = subtract_weighted(score, component, weight)?;
+        }
         Ok(score)
+    }
+
+    /// Reference rows whose holding payoff already includes path risk.
+    pub(super) fn score_cash_and_resources(
+        profit: f64,
+        resources: [f64; RESOURCE_COUNT],
+        weights: [f64; RESOURCE_COUNT],
+    ) -> Result<f64> {
+        if weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
+            return Err("invalid resource weights".into());
+        }
+        let score = Self::apply_weights(profit, 0.0, resources, 0.0, &weights, |total, part, weight| {
+            Ok(total - part * weight)
+        })?;
+        score.is_finite().then_some(score).ok_or("non-finite economic score".into())
+    }
+
+    pub(super) fn score_point(
+        &self,
+        profit: f64,
+        risk: f64,
+        resources: [f64; RESOURCE_COUNT],
+    ) -> Result<f64> {
+        let score = self.score_components(profit, risk, resources, |total, part, weight| {
+            Ok(total - part * weight)
+        })?;
+        score.is_finite().then_some(score).ok_or("non-finite economic score".into())
     }
 }

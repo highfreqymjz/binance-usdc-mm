@@ -37,7 +37,9 @@ pub struct Session {
     /// Set only by the dedicated daemon entry point, never by service JSON.
     /// The daemon reviews economics after its ordered ingress batch drains.
     defer_economic_review: bool,
-    pending_review_source: Option<String>,
+    pending_review_source: Option<ReviewSource>,
+    command_receive_ns: RefCell<std::collections::BTreeMap<u64, u64>>,
+    service_clock: Option<DecisionClock>,
     /// Decision notes drained by the daemon into the run log.
     decision_notes: RefCell<Vec<DecisionNote>>,
     /// When the review now waiting for its search was first seen due.
@@ -88,12 +90,41 @@ pub struct DecisionNote {
     pub superseded: bool,
     /// The committed cut the evaluation read (its submission to the search).
     pub cut_ns: u64,
+    /// Monotonic time from submitting that cut to the encoded proposal being
+    /// ready. This includes worker scheduling and record encoding.
+    pub cut_to_proposal_ns: Option<u64>,
+    /// Receive time of the latest real ingress frame associated with this cut.
+    pub ingress_receive_ns: Option<u64>,
+    pub applied_at_ns: Option<u64>,
     /// When this review was first seen due on the event thread: the wait for
     /// a busy search and for the result to be taken are inside `now_ns − due_ns`.
     pub due_ns: u64,
     /// A dependency blocker noted without a search (no model, no control
     /// snapshot, authority facts): the state itself shows the cause.
     pub blocked: bool,
+}
+
+#[derive(Clone)]
+struct ReviewSource {
+    name: String,
+    ingress_receive_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct DecisionClock {
+    origin: std::time::Instant,
+    base_ns: u64,
+}
+
+impl DecisionClock {
+    fn now_ns(self) -> Option<u64> {
+        self.base_ns.checked_add(u64::try_from(self.origin.elapsed().as_nanos()).ok()?)
+    }
+
+    fn instant_at_ns(self, timestamp_ns: u64) -> Option<std::time::Instant> {
+        let elapsed_ns = timestamp_ns.checked_sub(self.base_ns)?;
+        self.origin.checked_add(std::time::Duration::from_nanos(elapsed_ns))
+    }
 }
 
 pub(crate) struct LearningReceipt<'a> {
@@ -287,6 +318,8 @@ impl Session {
             model: None,
             defer_economic_review: false,
             pending_review_source: None,
+            command_receive_ns: RefCell::default(),
+            service_clock: None,
             decision_notes: RefCell::new(Vec::new()),
             decision_due_ns: std::cell::Cell::new(None),
             economic_blocker: RefCell::new(None),
@@ -317,11 +350,17 @@ impl Session {
     pub(crate) fn bind_waker(&mut self, waker: crate::wake::Waker) {
         self.waker = Some(waker);
     }
+    pub(crate) fn bind_service_clock(&mut self, origin: std::time::Instant, base_ns: u64) {
+        self.service_clock = Some(DecisionClock { origin, base_ns });
+    }
     pub(crate) fn defer_economic_review(&mut self) {
         self.defer_economic_review = true;
     }
     pub(crate) fn take_decision_notes(&mut self) -> impl Iterator<Item = DecisionNote> + '_ {
         self.decision_notes.get_mut().drain(..)
+    }
+    pub(crate) fn take_command_receive_ns(&self, command_id: u64) -> Option<u64> {
+        self.command_receive_ns.borrow_mut().remove(&command_id)
     }
     /// Since when a due review has been waiting for its record, if one is.
     pub(crate) fn decision_due_since(&self) -> Option<u64> {
@@ -408,7 +447,7 @@ impl Session {
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.refresh_health(engine, now_ns)?;
         let trigger = self.pending_review_source.take();
-        self.observe_model(engine, trigger.as_deref(), now_ns, true)?;
+        self.observe_model(engine, trigger.as_ref(), now_ns, true)?;
         self.refresh_health(engine, now_ns)
     }
 
@@ -439,6 +478,9 @@ impl Session {
             refusal: Some(message),
             superseded: false,
             cut_ns: now_ns,
+            cut_to_proposal_ns: None,
+            ingress_receive_ns: None,
+            applied_at_ns: None,
             due_ns: now_ns,
             blocked: true,
         });
@@ -450,10 +492,12 @@ impl Session {
     fn observe_model(
         &self,
         engine: &mut Engine,
-        trigger: Option<&str>,
+        source: Option<&ReviewSource>,
         now_ns: u64,
         evaluate_economics: bool,
     ) -> Result<()> {
+        let trigger = source.map(|source| source.name.as_str());
+        let ingress_receive_ns = source.and_then(|source| source.ingress_receive_ns);
         // A turn that does not reach a due review (a blocker, no review due)
         // ends the wait measured for the next decision.
         let due_before = if evaluate_economics { self.decision_due_ns.take() } else { None };
@@ -534,7 +578,7 @@ impl Session {
             let mut worker = self.decision_worker.0.borrow_mut();
             let worker = match worker.as_mut() {
                 Some(worker) => worker,
-                None => worker.insert(DecisionWorker::start(self.waker.clone())?),
+                None => worker.insert(DecisionWorker::start(self.waker.clone(), self.service_clock)?),
             };
             // A result that finished while no review was due can wait here
             // past the market freshness of its cut; it can no longer bind,
@@ -542,20 +586,38 @@ impl Session {
             let maximum_age_ns = engine.state().model.as_ref()
                 .map_or(u64::MAX, |model| model.support.maximum_market_age_ns);
             match worker.poll()? {
-                Some((evaluated_ns, _, _)) if now_ns.saturating_sub(evaluated_ns) > maximum_age_ns => {
-                    worker.submit(engine.shared_state(), now_ns)?;
+                Some(finished) if now_ns.saturating_sub(finished.cut_ns) > maximum_age_ns => {
+                    self.decision_notes.borrow_mut().push(DecisionNote {
+                        sequence,
+                        wal_sequence: engine.wal_sequence(),
+                        now_ns,
+                        trigger: None,
+                        elapsed_ns: finished.elapsed_ns,
+                        record: None,
+                        refusal: Some("Unknown: decision cut expired before application".into()),
+                        superseded: true,
+                        cut_ns: finished.cut_ns,
+                        cut_to_proposal_ns: finished.cut_to_proposal_ns,
+                        ingress_receive_ns: finished.ingress_receive_ns,
+                        applied_at_ns: None,
+                        due_ns: due_ns.min(finished.cut_ns),
+                        blocked: false,
+                    });
+                    worker.submit(engine.shared_state(), now_ns, ingress_receive_ns, self.service_clock)?;
                     None
                 }
                 Some(finished) => Some(finished),
                 None => {
                     if !worker.busy {
-                        worker.submit(engine.shared_state(), now_ns)?;
+                        worker.submit(engine.shared_state(), now_ns, ingress_receive_ns, self.service_clock)?;
                     }
                     None
                 }
             }
         };
-        let Some((evaluated_ns, evaluated, elapsed_ns)) = finished else { return Ok(()) };
+        let Some(FinishedDecision { cut_ns: evaluated_ns, evaluated, elapsed_ns,
+            cut_to_proposal_ns: finished_cut_to_proposal_ns,
+            ingress_receive_ns: evaluated_receive_ns }) = finished else { return Ok(()) };
         let deferred = evaluated_ns < now_ns;
         // The record's journal form was encoded by the worker: the event
         // thread applies it and links it into the chain. The record itself
@@ -564,6 +626,11 @@ impl Session {
             engine.commit_decision(&evaluated, now_ns)?;
             Ok(std::sync::Arc::clone(evaluated.value()))
         });
+        let applied_at_ns = if result.is_ok() {
+            self.service_clock.and_then(DecisionClock::now_ns)
+        } else {
+            None
+        };
         let mut superseded = false;
         let result = match result {
             // A deferred record that no longer binds (an order or command
@@ -582,7 +649,9 @@ impl Session {
                 eprintln!("decide took {} ms: {}", elapsed_ns / 1_000_000, match &result {
                     Ok(record) => format!("evaluated {:?} candidates {} omissions {:?} choice {:?}",
                         record.decision.evaluated_count, record.decision.candidate_count(),
-                        record.decision.omissions.iter().take(2).collect::<Vec<_>>(),
+                        record.decision.omissions.iter().take(2)
+                            .map(|omission| (omission.label(), omission.reason()))
+                            .collect::<Vec<_>>(),
                         record.decision.choice).chars().take(600).collect::<String>(),
                     Err(reason) => reason.chars().take(200).collect::<String>(),
                 });
@@ -598,6 +667,9 @@ impl Session {
             refusal: None,
             superseded,
             cut_ns: evaluated_ns,
+            cut_to_proposal_ns: finished_cut_to_proposal_ns,
+            ingress_receive_ns: evaluated_receive_ns,
+            applied_at_ns,
             due_ns: due_ns.min(evaluated_ns),
             blocked: false,
         };
@@ -606,6 +678,16 @@ impl Session {
         self.decision_due_ns.set(result.is_err().then_some(due_ns));
         match result {
             Ok(record) => {
+                let mut origins = self.command_receive_ns.borrow_mut();
+                origins.retain(|id, _| engine.state().commands.get(id).is_some_and(|intent| {
+                    matches!(intent.status, mm_core::engine::CommandStatus::Waiting
+                        | mm_core::engine::CommandStatus::Prepared)
+                }));
+                if let Some(receive_ns) = evaluated_receive_ns {
+                    for command in &record.plan.commands {
+                        origins.insert(command.id, receive_ns);
+                    }
+                }
                 crate::stage_marks::stamp(crate::stage_marks::Mark::Decide);
                 self.decisions.set(self.decisions.get() + 1);
                 self.economic_candidates.set(self.economic_candidates.get().saturating_add(
@@ -656,7 +738,7 @@ impl Session {
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
             && !worker.busy
         {
-            worker.submit(engine.shared_state(), now_ns)?;
+            worker.submit(engine.shared_state(), now_ns, ingress_receive_ns, self.service_clock)?;
             if self.decision_due_ns.get().is_none() {
                 self.decision_due_ns.set(Some(now_ns));
             }
@@ -681,7 +763,7 @@ impl Session {
         // decoded public/private input. Do not let this public entry point
         // apply evidence before the adapter binding has been checked and WALed.
         self.binding.bind_engine(engine)?;
-        self.apply_frame(engine, frame, apply_ns, false)
+        self.apply_frame(engine, frame, apply_ns, false, false)
     }
     fn apply_frame(
         &mut self,
@@ -689,6 +771,7 @@ impl Session {
         frame: Frame,
         apply_ns: u64,
         public_transport: bool,
+        live_ingress: bool,
     ) -> Result<u64> {
         crate::stage_marks::stamp(crate::stage_marks::Mark::Decode);
         let private_frame = frame.source.starts_with("private/");
@@ -712,7 +795,10 @@ impl Session {
             )?;
         }
         let metadata_only = metadata_only(engine.state(), &frame)?;
-        let trigger = frame.source.clone();
+        let source = ReviewSource {
+            name: frame.source.clone(),
+            ingress_receive_ns: live_ingress.then_some(frame.receive_ns),
+        };
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: std::sync::Arc::new(frame),
             applied_ns: apply_ns,
@@ -728,10 +814,10 @@ impl Session {
         }
         self.refresh_health(engine, apply_ns)?;
         if self.defer_economic_review {
-            self.pending_review_source = Some(trigger);
+            self.pending_review_source = Some(source);
             self.observe_model(engine, None, apply_ns, false)?;
         } else {
-            self.observe_model(engine, Some(&trigger), apply_ns, true)?;
+            self.observe_model(engine, Some(&source), apply_ns, true)?;
         }
         self.refresh_health(engine, apply_ns)?;
         Ok(sequence)
@@ -923,7 +1009,7 @@ impl Session {
                     historical_trade,
                 ],
             };
-            let result = self.apply_frame(engine, frame, apply_ns, false);
+            let result = self.apply_frame(engine, frame, apply_ns, false, true);
             if let Err(reason) = &result {
                 engine.apply(Event::ModelFault {
                     reason: reason.clone(),
@@ -977,7 +1063,7 @@ impl Session {
                 frame.sequence,
                 frame.evidence_hash.clone(),
             );
-            let result = self.apply_frame(engine, frame, apply_ns, true);
+            let result = self.apply_frame(engine, frame, apply_ns, true, true);
             facts_committed = engine
                 .state()
                 .source_sequences
@@ -1053,6 +1139,18 @@ impl Session {
     ) -> Result<private::FillBatch> {
         let update = &evidence.update;
         let mut batch = private::stage_fills(&self.binding, state, &evidence.fills)?;
+        if let Some(account) = evidence.account.as_ref().filter(|a| a.reason.as_deref() == Some("FUNDING_FEE"))
+            && let Some(transaction_ms) = evidence.transaction_ms
+            && let Some(positions) = &account.positions
+        {
+            let mut own = positions.iter().filter(|p| p.symbol.as_deref() == Some(&self.binding.contract.identity.instrument)
+                && p.position_side.as_deref() == Some("BOTH"));
+            if let Some(position) = own.next() && own.next().is_none() && let Some(amount) = &position.amount {
+                batch.facts.push(mm_core::input::Fact::FundingPosition {
+                    transaction_ms, quantity_atoms: mm_core::atoms(amount, self.binding.contract.units().quantity_decimals)?,
+                });
+            }
+        }
         // Keep the terminal in the very same canonical/WAL transaction as
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
@@ -1248,6 +1346,7 @@ impl Session {
                         }
                     }
                     batch.facts.push(mm_core::input::Fact::OrderTerminal {
+                        transaction_ms: Some(event_ms),
                         order: OrderKey {
                             id,
                             generation,
@@ -1417,7 +1516,7 @@ impl Session {
         };
         let source = frame.source.clone();
         let evidence_hash = frame.evidence_hash.clone();
-        let result = self.canonical(engine, frame, apply_ns);
+        let result = self.apply_frame(engine, frame, apply_ns, false, true);
         let committed = engine
             .state()
             .source_sequences
@@ -1599,6 +1698,7 @@ impl Session {
                 facts,
             },
             now_ns,
+            false,
             false,
         )?;
         // As on the stream: the reconciliation that follows decides whether
@@ -1842,49 +1942,72 @@ pub enum Step {
 /// A decision record with its journal encoding.
 type Evaluated = mm_core::engine::Encoded<mm_core::engine::DecisionRecord>;
 
+struct DecisionJob {
+    state: std::sync::Arc<mm_core::engine::State>,
+    cut_ns: u64,
+    ingress_receive_ns: Option<u64>,
+    cut_available_at: Option<std::time::Instant>,
+}
+
+struct FinishedDecision {
+    cut_ns: u64,
+    ingress_receive_ns: Option<u64>,
+    evaluated: Result<Evaluated>,
+    elapsed_ns: u64,
+    cut_to_proposal_ns: Option<u64>,
+}
+
 /// The economic search off the event thread.
 struct DecisionWorker {
-    jobs: std::sync::mpsc::Sender<(std::sync::Arc<mm_core::engine::State>, u64)>,
-    results: std::sync::mpsc::Receiver<(u64, Result<Evaluated>, u64)>,
+    jobs: std::sync::mpsc::Sender<DecisionJob>,
+    results: std::sync::mpsc::Receiver<FinishedDecision>,
     busy: bool,
 }
 
 impl DecisionWorker {
     /// `waker`: called when a result is ready, so the event thread applies
     /// it at once instead of at its next turn for another reason.
-    fn start(waker: Option<crate::wake::Waker>) -> Result<Self> {
-        let (jobs, inbox) = std::sync::mpsc::channel::<(std::sync::Arc<mm_core::engine::State>, u64)>();
+    fn start(waker: Option<crate::wake::Waker>, clock: Option<DecisionClock>) -> Result<Self> {
+        let (jobs, inbox) = std::sync::mpsc::channel::<DecisionJob>();
         let (outbox, results) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("decision".into())
             .spawn(move || {
+                let _foreground = mm_core::control::performance::Foreground::enter();
                 // Linux nice is per thread: the event thread goes first.
                 #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
-                while let Ok((state, now_ns)) = inbox.recv() {
+                while let Ok(DecisionJob { state, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     // A deferred record applies only within the model's market
                     // freshness of its cut; the search takes at most half of
                     // it, leaving the rest for the snapshot's queueing and the
                     // event thread's application.
-                    // The cut is the triggering event's receive time; the
-                    // time it already waited (ingress and queueing) counts
-                    // against the same freshness.
-                    let waited = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
-                        .and_then(|wall| u64::try_from(wall.as_nanos()).ok())
-                        .map_or(0, |wall| wall.saturating_sub(now_ns));
+                    let waited = clock.and_then(DecisionClock::now_ns)
+                        .map_or(0, |now_ns| now_ns.saturating_sub(cut_ns));
                     let budget = state.model.as_ref()
                         .map_or(u64::MAX, |model| model.support.maximum_market_age_ns.saturating_sub(waited) / 2);
                     mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        with_solver_memory(|| state.decide(now_ns, check_solver_memory))
+                        with_solver_memory(|| state.decide(cut_ns, check_solver_memory))
                     })).unwrap_or_else(|_| Err("decision worker panicked".into()));
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     // The journal JSON of the record is encoded here, not
                     // on the event thread that commits it.
                     let result = result.and_then(|record| mm_core::engine::Encoded::of(std::sync::Arc::new(record)));
-                    if outbox.send((now_ns, result, elapsed)).is_err() {
+                    let cut_to_proposal_ns = cut_available_at
+                        .and_then(|started_at| result.as_ref().ok().map(|_| started_at))
+                        .map(|started_at| {
+                            u64::try_from(std::time::Instant::now()
+                                .saturating_duration_since(started_at)
+                                .as_nanos())
+                                .unwrap_or(u64::MAX)
+                        });
+                    if outbox.send(FinishedDecision {
+                        cut_ns, ingress_receive_ns, evaluated: result, elapsed_ns: elapsed,
+                        cut_to_proposal_ns,
+                    }).is_err() {
                         return;
                     }
                     if let Some(waker) = &waker {
@@ -1896,13 +2019,21 @@ impl DecisionWorker {
         Ok(Self { jobs, results, busy: false })
     }
 
-    fn submit(&mut self, state: std::sync::Arc<mm_core::engine::State>, now_ns: u64) -> Result<()> {
-        self.jobs.send((state, now_ns)).map_err(|_| "decision worker stopped")?;
+    fn submit(
+        &mut self,
+        state: std::sync::Arc<mm_core::engine::State>,
+        cut_ns: u64,
+        ingress_receive_ns: Option<u64>,
+        clock: Option<DecisionClock>,
+    ) -> Result<()> {
+        let cut_available_at = clock.and_then(|clock| clock.instant_at_ns(cut_ns));
+        self.jobs.send(DecisionJob { state, cut_ns, ingress_receive_ns, cut_available_at })
+            .map_err(|_| "decision worker stopped")?;
         self.busy = true;
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Option<(u64, Result<Evaluated>, u64)>> {
+    fn poll(&mut self) -> Result<Option<FinishedDecision>> {
         match self.results.try_recv() {
             Ok(finished) => {
                 self.busy = false;

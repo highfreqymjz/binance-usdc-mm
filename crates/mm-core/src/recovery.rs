@@ -16,6 +16,10 @@ pub struct OrderFact {
     pub total: i64,
     pub filled: i64,
     pub terminal: bool,
+    /// The venue's last update to a record already observed terminal.
+    /// This bounds the terminal from above in exchange time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_observed_by_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -26,6 +30,9 @@ pub struct Snapshot {
     pub private_watermarks: BTreeMap<String, u64>,
     pub complete_orders: bool,
     pub complete_fills: bool,
+    /// Exhaustively paged venue fill history as [start, end) in exchange ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_history_ms: Option<[u64; 2]>,
     pub complete_cash: bool,
     pub position: i64,
     /// Account-adapter derived self-financing equivalent cash, with explicit
@@ -104,6 +111,9 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     if !snapshot.complete_fills {
         issues.push("fills_not_complete".into());
     }
+    if snapshot.fill_history_ms.is_some_and(|[start, end]| start >= end) {
+        issues.push("invalid_fill_history_range".into());
+    }
     if !snapshot.complete_cash {
         issues.push("cash_not_complete".into());
     }
@@ -136,6 +146,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             || fact.filled < 0
             || fact.filled > fact.total
             || ![-1, 1].contains(&fact.side)
+            || fact.terminal_observed_by_ms.is_some_and(|ms| ms == 0 || !fact.terminal)
             || seen.insert(fact.id, fact).is_some()
         {
             return Err("invalid or duplicate recovery order fact".into());

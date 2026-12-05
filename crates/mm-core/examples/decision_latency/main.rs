@@ -262,7 +262,7 @@ fn price_response(model: &mm_core::control::model::Model, tape: &[(f64, usize, i
         });
         classes.push(channel_classes);
     }
-    mm_core::joint::response::PriceResponse::new(model.market.parameters_sha256.clone(), impacts, classes, horizon)
+    mm_core::joint::response::PriceResponse::new(model.market.parameters_sha256.clone(), impacts, classes, Vec::new(), horizon)
 }
 
 /// The control snapshot the Learner would publish at this cut: Official
@@ -299,6 +299,10 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
             Interval { lower: point_rate - 1e-4, upper: point_rate + 1e-4 }
         };
         predictions.push(mm_core::facts::LocalFundingPrediction {
+            cash: mm_core::facts::SettlementCash {
+                per_long_lot: -point_rate * state.official_mark_point_money_per_lot()?.ok_or("missing benchmark mark")?,
+                conditional_per_long_lot: Default::default(),
+            },
             target_ms, rate, point_rate, point_data_weight: if paired { 30.0 } else { 0.0 },
             evidence_sha256: mm_core::joint::controller::fingerprint(&("bench-funding-prediction", forecast, history, target_ms, paired))?,
         });
@@ -384,9 +388,10 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         .min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
     eprintln!("solve budget {:.1} s (model {:.1} s, continuation {:.1} s)", (valid_until_ns - now_ns) as f64 / 2e9, model.expires_ns.saturating_sub(now_ns) as f64 / 1e9, continuation.valid_until_ns.saturating_sub(now_ns) as f64 / 1e9);
     let solve_started = std::time::Instant::now();
+    let mut reference_cache = mm_core::control::smdp::ReferenceSolveCache::default();
     let (certified, values) = state.solve_inventory_reference(
         now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
-        valid_until_ns, solve_started, resource_pressure::check_solver_memory, source, true,
+        valid_until_ns, solve_started, resource_pressure::check_solver_memory, source, true, &mut reference_cache,
     )?;
     eprintln!("reference solve: {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
     let mut certified = certified.ok_or("reference solve has no publication certificate")?;
@@ -402,7 +407,7 @@ fn control_snapshot(state: &mm_core::engine::State, now_ns: u64, tape: &[(f64, u
         let solve_started = std::time::Instant::now();
         let (next, next_values) = state.solve_inventory_reference(
             now_ns, model, &continuation, &through, &constraints, authorization.review_seconds,
-            valid_until_ns, solve_started, resource_pressure::check_solver_memory, Some(&certified), true,
+            valid_until_ns, solve_started, resource_pressure::check_solver_memory, Some(&certified), true, &mut reference_cache,
         )?;
         eprintln!("renewal {renewal}: reference solve {:.1} ms, peak RSS {:.1} MiB", solve_started.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
         certified = next.ok_or("renewal solve has no publication certificate")?;
@@ -573,6 +578,11 @@ fn watermark(sequence: u64) -> mm_core::control::model::Watermark {
 }
 
 fn run() -> Result<()> {
+    let decisions = match std::env::args().nth(1) {
+        Some(count) => count.parse::<std::num::NonZeroUsize>()
+            .map_err(|_| "decisions must be a positive count")?.get(),
+        None => 200,
+    };
     let words: Vec<String> = std::env::args().skip(3).collect();
     // The cut: 188.5 minutes before a Funding settlement, or 30 minutes
     // with `f30`.
@@ -711,6 +721,7 @@ fn run() -> Result<()> {
             per_lot_second: [0.02, 0.02],
             ahead_odds: 1.0,
             evidence: mm_core::control::model::QueueRemovalEvidence {
+                entry_cohorts: Default::default(),
                 removed_lots: [6_000_000.0, 6_000_000.0], lot_seconds: [300_000_000.0, 300_000_000.0],
                 reached_generations: 300, unreached_generations: 100,
                 // θ = ln ω = 0 (uniform allocation) from 300 informative generations.
@@ -720,6 +731,7 @@ fn run() -> Result<()> {
         }),
         confirmation_latency: Some(confirmation),
         fill_price_residual: mm_core::control::model::FillPriceResidualLaw { ticks: [0.0, 0.0], information: [information, information] },
+        fee_residual: mm_core::control::model::FeeResidualLaw::ZERO,
         evidence: mm_core::control::model::ExecutionEvidence {
             attempts: 2000, fills: 300, partial_fills: 80, cancels: 1500, rejections: 40,
             exposure_seconds: 20_000.0, touch_shifts: [6000, 6000], touch_shift_up: [3000, 3000],
@@ -825,7 +837,7 @@ fn run() -> Result<()> {
             beliefs.insert(mm_core::joint::control::OrderKey { id, generation: 1 }, mm_core::control::execution::OrderBelief {
                 order_id: id, generation: 1, side, price_ticks, remaining_lots: 60,
                 queue_ahead_lots: Some(mm_core::control::interval::Interval { lower: 0.4 * level_lots as f64, upper: level_lots as f64 }),
-                same_level_ahead_lots: Some(level_lots),
+                same_level_ahead_lots: Some(level_lots), conditioned_effect_ms: None,
                 // A belief spread uniformly over 0.4–1 of the level ahead.
                 queue_ahead: Some(de(json!({ "atoms": (0..20).map(|k| {
                     let lots = (level_lots as f64 * (0.4 + 0.6 * f64::from(k) / 19.0)).round() as i64;
@@ -871,7 +883,7 @@ fn run() -> Result<()> {
         complete: true,
         regular: Some(mm_core::facts::FundingRateRange { settlements: 90, minimum_rate_atoms: -100_000_000_000_000, maximum_rate_atoms: 300_000_000_000_000 }),
         special: None,
-        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000 }),
+        latest_regular: Some(mm_core::facts::FundingSettlementObservation { settlement_ms: next_funding_ms - period_ms, rate_atoms: 100_000_000_000_000, mark_price_18: None }),
     });
     // The latest venue request counter: 20 orders used in the current
     // 10 s window, at a server time just before the cut.
@@ -979,11 +991,10 @@ fn run() -> Result<()> {
             return Err("deep: the replacing law drops the registered positions".into());
         }
     }
-    let decisions: usize = std::env::args().nth(1).map_or(Ok(200), |n| n.parse()).map_err(|_| "decisions must be a count")?;
     let first = state.decide(now_ns, resource_pressure::check_solver_memory)?;
     let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
-    for (_, reason) in &first.decision.omissions {
-        *reasons.entry(reason.clone()).or_default() += 1;
+    for omission in &first.decision.omissions {
+        *reasons.entry(omission.reason()).or_default() += 1;
     }
     eprintln!("choice {:?}; omissions by reason: {reasons:?}; peak RSS {:.1} MiB", first.decision.choice, peak_rss_mib());
     // The Learner's stage between two cuts (`learner.rs`): the decision
@@ -1023,8 +1034,8 @@ fn run() -> Result<()> {
             solving.elapsed().as_secs_f64() * 1e3, peak_rss_mib());
         let second = state.decide(now_ns, resource_pressure::check_solver_memory)?;
         let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
-        for (_, reason) in &second.decision.omissions {
-            *reasons.entry(reason.clone()).or_default() += 1;
+        for omission in &second.decision.omissions {
+            *reasons.entry(omission.reason()).or_default() += 1;
         }
         eprintln!("after the cover solve: choice {:?}; omissions by reason: {reasons:?}", second.decision.choice);
         if thickbook || deepqueue {

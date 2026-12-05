@@ -234,6 +234,7 @@ mod rejection_support_tests {
         ExecutionLaw {
             queue_removal: None,
             fill_price_residual: FillPriceResidualLaw { ticks: [0.0; 2], information: [information; 2] },
+            fee_residual: super::model::FeeResidualLaw::ZERO,
             confirmation_latency: Some(ConfirmationLatencyLaw {
                 answered: [
                     vec![
@@ -301,18 +302,31 @@ mod rejection_support_tests {
 /// Each comparison uses its own survival floor. The published conditional
 /// law must exist for the caller to use either bound.
 pub(super) fn conditional_share_parts(survival: f64, thinning: f64, resolution: f64) -> [f64; 2] {
+    fn subtract_lower(left: f64, right: f64) -> f64 {
+        Interval::point(left)
+            .sub(Interval::point(right))
+            .map_or(f64::NEG_INFINITY, |bound| bound.lower)
+    }
+
     fn bound(distance: f64, survival_floor: f64) -> f64 {
         if distance == 0.0 {
             0.0
         } else if distance.is_finite() && distance > 0.0 && survival_floor > 0.0 {
-            (2.0 * distance / survival_floor).min(1.0)
+            let twice = 2.0 * distance;
+            if twice >= survival_floor {
+                1.0
+            } else {
+                Interval::point(twice)
+                    .div_positive(Interval::point(survival_floor))
+                    .map_or(1.0, |bound| bound.upper.min(1.0))
+            }
         } else {
             1.0
         }
     }
 
-    let model_floor = survival - thinning;
-    [bound(thinning, model_floor), bound(resolution, model_floor - resolution)]
+    let model_floor = subtract_lower(survival, thinning);
+    [bound(thinning, model_floor), bound(resolution, subtract_lower(model_floor, resolution))]
 }
 
 /// The point command laws of one execution law (final design §6): the Post
@@ -338,6 +352,36 @@ impl<'a> CommandClock<'a> {
 
     pub(super) fn post_rejection(&self) -> PostRejectionSupport {
         self.rejection
+    }
+
+    /// Lower bound on P(E=0 | applied) under the released clock. Only an
+    /// applied receipt at zero proves this. Divide by an upper bound on the
+    /// eventual applied incidence, including its unresolved tail. A marginal
+    /// settlement clock alone cannot locate accepted mass at the origin.
+    pub(super) fn immediate_entry_mass(&self, op: CommandOperation) -> f64 {
+        let Some(law) = self.latency else { return 0.0 };
+        let i = match op { CommandOperation::Post => 0, CommandOperation::Amend => 2, _ => return 0.0 };
+        if !law.basis[i].outcome_share_known { return 0.0; }
+        let Some(atom) = law.operations[i].first().filter(|p| p.seconds == 0.0) else { return 0.0 };
+        let bound = || -> Result<f64> {
+            let one = Interval::point(1.0);
+            let accepted = if i == 0 {
+                one.sub(Interval::point(self.rejection.share.lower))?.upper.min(1.0)
+            } else {
+                1.0
+            };
+            if accepted <= 0.0 {
+                return Ok(0.0);
+            }
+            let error = Interval::point(law.thinning[i])
+                .add(Interval::point(law.resolution[i]))?.upper.min(1.0);
+            let applied = Interval::point(atom.point)
+                .sub(Interval::point(error))?.lower.max(0.0);
+            let lower = Interval::point(applied)
+                .div_positive(Interval::point(accepted))?.lower;
+            Ok(lower.clamp(0.0, 1.0))
+        };
+        bound().unwrap_or(0.0)
     }
 
     /// The rejection receipts of a new Post, F_rej = ρ·R (#409 M4), with
@@ -415,7 +459,17 @@ impl<'a> CommandClock<'a> {
         if !(age.is_finite() && age >= 0.0 && seconds.is_finite() && seconds >= 0.0) {
             return Err("command node time is not finite".into());
         }
-        let at = age + seconds;
+        let larger = age.max(seconds);
+        let smaller = age.min(seconds);
+        let mut at = larger + smaller;
+        if at.is_finite() {
+            // FastTwoSum gives the exact rounding residual. An upward
+            // round can cross a CDF knot; an exact tie includes the atom.
+            let residual = smaller - (at - larger);
+            if residual < 0.0 {
+                at = at.next_down();
+            }
+        }
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         self.node(
             life, age,
@@ -588,15 +642,31 @@ impl<'a> CommandClock<'a> {
     /// share answered (over all attempts), and the accepted share never
     /// answered, with `accepted` as in `post_delay`.
     pub(super) fn post_answers(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
+        self.post_answers_with(accepted, |now, previous| Ok(now - previous))
+    }
+
+    /// Upper bounds on each bucket and the unresolved tail at the stored CDF
+    /// and acceptance cap. These masses are for upper bounds, not a point law.
+    pub(super) fn post_answer_upper_masses(&self, accepted: f64) -> Result<(Vec<(f64, f64)>, f64)> {
+        self.post_answers_with(accepted, |now, previous| {
+            Ok(Interval::point(now).sub(Interval::point(previous))?.upper)
+        })
+    }
+
+    fn post_answers_with(
+        &self,
+        accepted: f64,
+        mass: impl Fn(f64, f64) -> Result<f64>,
+    ) -> Result<(Vec<(f64, f64)>, f64)> {
         let (mut steps, mut answered) = (Vec::new(), 0.0_f64);
         for point in self.post_clock()? {
             let now = point.point.min(accepted);
             if now > answered {
-                steps.push((point.seconds, now - answered));
+                steps.push((point.seconds, mass(now, answered)?));
                 answered = now;
             }
         }
-        Ok((steps, (accepted - answered).max(0.0)))
+        Ok((steps, mass(accepted, answered)?.max(0.0)))
     }
 
     /// `post_answers` for an expectation over the answer time: per step
@@ -641,7 +711,7 @@ impl<'a> CommandClock<'a> {
         let law = self.law()?;
         let missing = || -> String { "Unknown: command law lacks a point at this time".into() };
         // Σ_c F̂_c(a) of the answers that end the command's flight.
-        let answered = match life {
+        let (answered, answered_upper) = match life {
             Life::Resting => return Ok([0.0; 2]),
             Life::Posted => {
                 let rejection = self.rejection.share.upper;
@@ -655,19 +725,24 @@ impl<'a> CommandClock<'a> {
                 } else {
                     0.0
                 };
-                accepted + refused
+                (accepted + refused, Interval::point(accepted).add(Interval::point(refused))?.upper)
             }
-            Life::Cancelling => if age > 0.0 { law.cancel_gone_point(age).ok_or_else(missing)? } else { 0.0 },
+            Life::Cancelling => {
+                let gone = if age > 0.0 { law.cancel_gone_point(age).ok_or_else(missing)? } else { 0.0 };
+                (gone, gone)
+            }
             Life::Amended | Life::AmendInFlight => {
-                let before = if age > 0.0 {
-                    law.confirmed_point(CommandOperation::Amend, age).ok_or_else(missing)?
-                        + law.terminated_point(age).ok_or_else(missing)?
-                        + law.rejected_point(CommandOperation::Amend, age)
-                            .ok_or_else(|| -> String { "Unknown: no rejection answer law before the first answer".into() })?
+                if age > 0.0 {
+                    let applied = law.confirmed_point(CommandOperation::Amend, age).ok_or_else(missing)?;
+                    let terminated = law.terminated_point(age).ok_or_else(missing)?;
+                    let refused = law.rejected_point(CommandOperation::Amend, age)
+                        .ok_or_else(|| -> String { "Unknown: no rejection answer law before the first answer".into() })?;
+                    let upper = Interval::point(applied).add(Interval::point(terminated))?
+                        .add(Interval::point(refused))?.upper;
+                    (applied + terminated + refused, upper)
                 } else {
-                    0.0
-                };
-                before
+                    (0.0, 0.0)
+                }
             }
         };
         if age == 0.0 {
@@ -684,7 +759,8 @@ impl<'a> CommandClock<'a> {
             return Err("Unknown: the published command clock has no conditional law at this age".into());
         }
         let [thinning, resolution] = self.flight_discretization(life)?;
-        Ok(conditional_share_parts(survival, thinning, resolution))
+        let survival_floor = Interval::point(1.0).sub(Interval::point(answered_upper))?.lower;
+        Ok(conditional_share_parts(survival_floor, thinning, resolution))
     }
 
     /// D of the answer laws a flight of this life is read from
@@ -695,12 +771,15 @@ impl<'a> CommandClock<'a> {
     /// behind them] (`ConfirmationLatencyLaw::thinning`, `resolution`).
     pub(super) fn flight_discretization(&self, life: Life) -> Result<[f64; 2]> {
         let law = self.law()?;
-        Ok([law.thinning, law.resolution].map(|d| match life {
+        let parts = |d: [f64; 4]| -> Result<f64> { Ok(match life {
             Life::Resting => 0.0,
             Life::Posted => if self.rejection.share.upper > 0.0 { 2.0 * d[0] } else { d[0] },
             Life::Cancelling => d[1],
-            Life::Amended | Life::AmendInFlight => 2.0 * d[2] + d[3],
-        }))
+            Life::Amended | Life::AmendInFlight => {
+                Interval::point(2.0 * d[2]).add(Interval::point(d[3]))?.upper
+            }
+        }) };
+        Ok([parts(law.thinning)?, parts(law.resolution)?])
     }
 
     /// The published discretization of the Post (0), Cancel (1) and Amend

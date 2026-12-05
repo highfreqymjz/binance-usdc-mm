@@ -295,6 +295,16 @@ pub(super) fn host() -> Host {
     }
 }
 
+/// Two K8 indexes share at most one sixty-fourth of measured headroom.
+pub(super) fn calibration_index_budget() -> u32 {
+    const BYTES_PER_STEP: u64 = 64 * 1024;
+    let host = host();
+    let headroom = host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured);
+    let per_index = headroom.unwrap_or(0) / 128;
+    let rounded = (per_index / BYTES_PER_STEP) * BYTES_PER_STEP;
+    rounded.min(u64::from(mm_core::engine::State::MAX_CALIBRATION_INDEX_BYTES)) as u32
+}
+
 /// The number of observations made; a status built at one is current
 /// until the next.
 pub(super) fn samples() -> u64 {

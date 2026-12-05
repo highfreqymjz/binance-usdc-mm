@@ -440,6 +440,7 @@ pub(crate) fn stage_fills(
                 id: trade_id,
                 native_trade_id: Some(native_id),
                 managed_order_id: Some(id),
+                managed_order_generation: None,
                 side: fill.side,
                 quantity: fill.quantity,
                 price: fill.price,

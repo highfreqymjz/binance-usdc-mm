@@ -58,7 +58,7 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v4.json.gz";
+const CHECKPOINT: &str = "trader-learning-v6.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -168,7 +168,7 @@ fn identity(config: &ConfigFile) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v3",
+        "trader-learning-v6",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -1208,6 +1208,7 @@ pub(crate) struct Host {
     alarm: Option<String>,
     /// The host observation `status.background` was last filled at.
     background_sample: Option<u64>,
+    calibration_budget_retry: Option<(u32, Instant)>,
     status: LearningStatus,
 }
 
@@ -1987,7 +1988,8 @@ impl Host {
             records: queue, queued: 0, capacity: 0, queuing: true, flow: Arc::clone(&flow),
         })));
         Ok(Self {
-            control, flow, report: Arc::default(), backlog_maximum: (0, 0), alarm: None, background_sample: None, status,
+            control, flow, report: Arc::default(), backlog_maximum: (0, 0), alarm: None, background_sample: None,
+            calibration_budget_retry: None, status,
         })
     }
 
@@ -2114,6 +2116,20 @@ impl Host {
             self.alarm = alarm.take();
         }
         self.status.reading_wal = !flow.queuing.load(Ordering::Relaxed);
+        let bytes_per_index = super::resource_pressure::calibration_index_budget();
+        if bytes_per_index != engine.state().calibration_index_budget_bytes()
+            && self.calibration_budget_retry.is_none_or(|(refused, retry)| {
+                bytes_per_index < refused || Instant::now() >= retry
+            })
+        {
+            match engine.apply(Event::CalibrationIndexBudget { bytes_per_index }) {
+                Ok(_) => self.calibration_budget_retry = None,
+                Err(reason) => {
+                    self.calibration_budget_retry = Some((bytes_per_index, Instant::now() + std::time::Duration::from_secs(1)));
+                    self.alarm.get_or_insert_with(|| format!("K8 index budget change refused: {reason}"));
+                }
+            }
+        }
         if let Some(refusal) = &self.report.refusal {
             return Err(refusal.clone());
         }

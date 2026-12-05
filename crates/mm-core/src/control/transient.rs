@@ -33,8 +33,8 @@
 //! steps have in general spent different times, and from there are two
 //! shifted copies that meet the boundary in different cycles, so the
 //! embedded chain's Dobrushin coefficient does not bound their difference
-//! (`docs/handoff/k6_time_method/counter674.py`: two states with δ(P) = 0
-//! lasting 1 s and 2 s differ by ¼ after 3 s). Its transient is only within
+//! (two states can have δ(P) = 0 while their 1 s and 2 s holding times
+//! still leave values ¼ apart after 3 s). Its transient is only within
 //! the span S: contraction one at every k (R3 §10: no extrapolation
 //! without a proven contraction).
 //!

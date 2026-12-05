@@ -279,6 +279,26 @@ impl Contract {
             .checked_add(self.exit_reserve(notional)?)
             .ok_or_else(|| "margin reserve overflow".into())
     }
+
+    pub fn position_margin_at_mark(&self, position: i64, mark: i64) -> Result<i128> {
+        let held = position.checked_abs().ok_or("economic position overflow")?;
+        self.margin_requirement(self.notional(mark, held)?)
+    }
+
+    /// Economic margin for a known one-way position and a live order. The
+    /// inventory margin is priced separately at the Mark. Only lots that
+    /// open exposure on this order's side require additional order capital.
+    /// Quantities are venue atoms; this does not grant order admission.
+    pub fn opening_order_margin(&self, position: i64, side: i8, quantity: i64, price: i64) -> Result<i128> {
+        if quantity < 0 || !matches!(side, -1 | 1) {
+            return Err("invalid economic order exposure".into());
+        }
+        let aligned = i128::from(position) * i128::from(side);
+        let before = i64::try_from(aligned.max(0)).map_err(|_| "economic position overflow")?;
+        let after = i64::try_from((aligned + i128::from(quantity)).max(0)).map_err(|_| "economic order overflow")?;
+        Ok((self.margin_requirement(self.notional(price, after)?)?
+            - self.margin_requirement(self.notional(price, before)?)?).max(0))
+    }
 }
 impl Contract {
     /// Maintenance margin plus the exit reserve of `notional`: what the

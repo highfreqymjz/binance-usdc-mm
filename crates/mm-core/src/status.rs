@@ -291,7 +291,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 chosen: record
                     .decision
                     .chosen()
-                    .map(|evaluated| evaluated.candidate.label.clone()),
+                    .map(|evaluated| evaluated.candidate.label()),
                 candidates: record.decision.candidate_count(),
                 omissions: record.decision.omitted_count(),
                 prepared_commands: record.plan.commands.len(),

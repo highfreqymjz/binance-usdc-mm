@@ -2,33 +2,40 @@
 use crate::{
     engine::{Event, State},
     input::Fact,
+    ledger::Trade,
+    Result,
 };
 use imbl::ordmap::DiffItem;
 use serde_json::{Value, json};
 
 /// Emit the increments consumed by the control Learner at this Core cut.
-pub fn execution_increments(before: &State, event: &Event, after: &State) -> Vec<Value> {
+pub fn execution_increments(before: &State, event: &Event, after: &State) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     let seq = after.sequence;
     let clock = after.clock_ns;
-    match event {
-        Event::Fill { order_id, trade, .. } => fill_records(before, after, *order_id, trade.id, &mut out),
-        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
-            if before.source_sequences.get(&frame.source)
-                != after.source_sequences.get(&frame.source) =>
-        {
-            let mut seen_trades = std::collections::BTreeSet::new();
-            for fact in &frame.facts {
-                match fact {
-                    Fact::Fill { order_id, trade, .. } if seen_trades.insert(trade.id) => {
-                        fill_records(before, after, *order_id, trade.id, &mut out);
-                    }
-                    _ => {}
-                }
-            }
+    for_each_committed_fill(before, event, after, |reported, previous, booked, _| {
+        if previous == Some(booked) {
+            return;
         }
-        _ => {}
-    }
+        let order_id = booked.managed_order_id;
+        out.push(json!({
+            "kind": if previous.is_none() { "fill" } else { "fill_revision" },
+            "seq": seq,
+            "clock_ns": clock,
+            "trade_id": reported.id,
+            "native_trade_id": booked.native_trade_id,
+            "order_id": order_id,
+            "generation": booked.managed_order_generation,
+            "execution_ms": booked.execution_ms,
+            "quantity": booked.quantity,
+            "price": booked.price,
+            "maker": booked.maker,
+            "fee": booked.fee,
+            "fee_residual": booked.fee_residual,
+            "reduce_only": order_id.and_then(|id| after.orders.get(&id).or_else(|| before.orders.get(&id)))
+                .map(|order| order.reduce_only),
+        }));
+    })?;
     // Keep receipt-time revisions separate from command lifecycle transitions.
     for change in before.commands.diff(&after.commands) {
         let (id, intent, command, receipt_revision) = match change {
@@ -93,7 +100,7 @@ pub fn execution_increments(before: &State, event: &Event, after: &State) -> Vec
             "terminal": order.order.terminal,
         }));
     }
-    out
+    Ok(out)
 }
 
 /// The receive clock of a result matched to this command in the event.
@@ -127,18 +134,41 @@ pub fn command_effect_delay_ns(
     Some([lower.saturating_sub(attempt_ns), upper.checked_sub(attempt_ns)?])
 }
 
-/// One record per own fill newly booked in the ledger at this cut.
-fn fill_records(before: &State, after: &State, order_id: u64, trade_id: u64, out: &mut Vec<Value>) {
-    let Some(confirmed) = after.ledger.recorded_trade(trade_id) else {
-        return;
+/// Compare the ledger entries of fills in the committed event, including
+/// entries in the cold index. A repeated history report can still carry
+/// evidence for a censored label, so the caller receives its raw report too.
+pub fn for_each_committed_fill(
+    before: &State,
+    event: &Event,
+    after: &State,
+    mut visit: impl FnMut(&Trade, Option<&Trade>, &Trade, bool),
+) -> Result<()> {
+    let mut observe = |order_id, reported: &Trade, historical| -> Result<()> {
+        let Some(booked) = after.ledger.lookup_trade(reported.id)? else {
+            return Err("committed fill has no ledger booking".into());
+        };
+        if booked.managed_order_id == Some(order_id) {
+            let prior = before.ledger.lookup_trade(reported.id)?;
+            visit(reported, prior.as_deref(), &booked, historical);
+        }
+        Ok(())
     };
-    if !matches!(before.ledger.lookup_trade(trade_id), Ok(None)) {
-        return;
+    match event {
+        Event::Fill { order_id, trade, .. } => observe(*order_id, trade, false)?,
+        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+            if before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source) =>
+        {
+            let historical = frame.source == "private/history";
+            let mut seen = std::collections::BTreeSet::new();
+            for fact in &frame.facts {
+                if let Fact::Fill { order_id, trade, .. } = fact
+                    && seen.insert(trade.id)
+                {
+                    observe(*order_id, trade, historical)?;
+                }
+            }
+        }
+        _ => {}
     }
-    out.push(json!({
-        "kind": "fill",
-        "order_id": order_id,
-        "quantity": confirmed.quantity,
-        "reduce_only": after.orders.get(&order_id).or_else(|| before.orders.get(&order_id)).map(|order| order.reduce_only),
-    }));
+    Ok(())
 }

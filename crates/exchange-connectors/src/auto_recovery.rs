@@ -288,6 +288,7 @@ pub struct Recovery {
     /// (diagnostics of a cycle that runs past its bound).
     stage_trace: Vec<(Stage, u64, u64)>,
     end_ms: u64,
+    history_start_ms: Option<u64>,
     account_config: Option<Response>,
     account_before: Option<Response>,
     positions_before: Option<Response>,
@@ -388,6 +389,7 @@ impl Recovery {
             stage: Stage::Proof,
             started_ns,
             end_ms,
+            history_start_ms: None,
             account_config: None,
             account_before: None,
             positions_before: None,
@@ -738,6 +740,9 @@ impl Recovery {
                         completed_ns: now,
                         private_watermarks: watermarks,
                         fills_complete: !self.incomplete.contains("fills"),
+                        fill_history_ms: self.history_start_ms
+                            .filter(|_| !self.incomplete.contains("fills"))
+                            .map(|start| [start, self.end_ms]),
                         cash_complete: !self.incomplete.contains("cash"),
                         orders_complete: !self.incomplete.contains("orders"),
                         equivalent_cash: after.equivalent_cash,
@@ -832,6 +837,7 @@ impl Recovery {
                         }
                     }
                     self.plan = Some(plan);
+                    self.history_start_ms = Some(since);
                     self.funding_pager = Some(FundingPager::new(
                         binding.contract.identity.instrument.clone(),
                         since,
@@ -1818,6 +1824,7 @@ impl Refresh {
                         completed_ns: now,
                         private_watermarks: watermarks,
                         fills_complete: true,
+                        fill_history_ms: None,
                         cash_complete: true,
                         orders_complete: true,
                         equivalent_cash: observed.equivalent_cash,

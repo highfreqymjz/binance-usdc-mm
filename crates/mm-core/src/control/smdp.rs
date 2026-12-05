@@ -56,6 +56,7 @@
 //! propagation into the transient biases are carried (`Solution::
 //! forward_error`, `gain_error`).
 use super::inventory::{SolverWork, reserve_solver_buffers, reserve_solver_items};
+use super::interval::Interval;
 use crate::Result;
 
 /// Why a policy has no evaluation, by kind (`SolveStop` reads it).
@@ -208,6 +209,7 @@ pub struct Solution {
 /// The factored reduced matrices of one policy.
 #[derive(Debug, Clone)]
 struct Factors {
+    positive_edges: Option<std::sync::Arc<Vec<(usize, usize)>>>,
     /// Per closed class: its states other than the anchor, increasing, and
     /// the factors of I − P on them.
     classes: Vec<Factored>,
@@ -215,10 +217,48 @@ struct Factors {
     transient: Factored,
 }
 
+/// One bounded set of factors retained by the background reference solver.
+#[derive(Default)]
+pub struct ReferenceFactorCache {
+    class: Vec<Option<usize>>,
+    factors: Option<Factors>,
+}
+
+/// Bounded reusable state of the background inventory reference solver.
+#[derive(Default)]
+pub struct ReferenceSolveCache {
+    pub(crate) factors: ReferenceFactorCache,
+    pub(crate) public_kernel: Option<super::kernel::PublicConditionKernel>,
+    pub(crate) wait_rows: Option<super::kernel::ReferenceWaitRows>,
+    pub(crate) cancel_flights: [Option<super::kernel::ReferenceCancelFlights>; 2],
+    pub(crate) cycles: super::kernel::ReferenceCycleCache,
+}
+
+impl ReferenceFactorCache {
+    pub(super) fn remember(&mut self, solution: Solution) {
+        const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
+        let factors = solution.factors;
+        let storage = factors.classes.iter().chain(std::iter::once(&factors.transient))
+            .map(Factored::storage_bytes)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(factors.positive_edges.as_ref().map_or(0, |edges| {
+                edges.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>())
+            }))
+            .saturating_add(solution.class.capacity().saturating_mul(std::mem::size_of::<Option<usize>>()));
+        if storage <= MAX_RETAINED_BYTES {
+            self.class = solution.class;
+            self.factors = Some(factors);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Factored {
     members: Vec<usize>,
-    matrix: Option<Band>,
+    matrix: Option<std::sync::Arc<Band>>,
+    transitions: std::sync::Arc<[(usize, usize, u64)]>,
     /// κ₁ of the matrix; 1 for an empty one.
     condition: f64,
 }
@@ -280,6 +320,7 @@ impl Band {
     /// Each pivot row is charged its elimination work; the budget's own
     /// clock stops it at the solver's deadline.
     fn factor(&mut self, work: &mut dyn SolverWork) -> Result<()> {
+        super::performance::note(super::performance::Operation::MatrixFactor);
         for k in 0..self.n {
             let pivot = self.get(k, k);
             if !(pivot.is_finite() && pivot > 0.0) {
@@ -304,6 +345,7 @@ impl Band {
     }
 
     fn solve(&self, rhs: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
+        super::performance::note(super::performance::Operation::MatrixSolve);
         work.charge(self.n.saturating_mul(self.lower + self.upper + 1))?;
         for row in 0..self.n {
             let first = row.saturating_sub(self.lower);
@@ -320,6 +362,7 @@ impl Band {
 
     /// Solve Aᵀ y = c with the same factors: Uᵀ z = c forward, Lᵀ y = z back.
     fn solve_transposed(&self, rhs: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
+        super::performance::note(super::performance::Operation::MatrixSolve);
         work.charge(self.n.saturating_mul(self.lower + self.upper + 1))?;
         for row in 0..self.n {
             let first = row.saturating_sub(self.upper);
@@ -475,36 +518,75 @@ fn gamma(terms: usize) -> f64 {
 }
 
 impl Factored {
+    fn storage_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.members.capacity().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(std::mem::size_of_val(self.transitions.as_ref()))
+            .saturating_add(self.matrix.as_ref().map_or(0, |matrix| {
+                std::mem::size_of::<Band>()
+                    .saturating_add(matrix.data.capacity().saturating_mul(std::mem::size_of::<f64>()))
+            }))
+    }
+
     /// Factor I − P_SS on the subset `members` (increasing states) and
     /// estimate its condition.
-    fn new(laws: &[&ReviewLaw], members: Vec<usize>, local: &mut [usize], work: &mut dyn SolverWork) -> std::result::Result<Self, SmdpFailure> {
+    fn new(
+        laws: &[&ReviewLaw],
+        members: Vec<usize>,
+        local: &mut [usize],
+        previous: [Option<&Self>; 2],
+        work: &mut dyn SolverWork,
+    ) -> std::result::Result<Self, SmdpFailure> {
         if members.is_empty() {
-            return Ok(Self { members, matrix: None, condition: 1.0 });
+            return Ok(Self { members, matrix: None, transitions: Default::default(), condition: 1.0 });
         }
+        let edges = members.iter().map(|&state| laws[state].successors.len()).sum::<usize>();
+        work.charge(edges.saturating_add(members.len()))?;
         for (position, &state) in members.iter().enumerate() {
             local[state] = position;
         }
-        let (mut lower, mut upper) = (0usize, 0usize);
-        for (row, &state) in members.iter().enumerate() {
-            for &(target, _) in &laws[state].successors {
-                let column = local[target];
-                if column != usize::MAX {
-                    lower = lower.max(row.saturating_sub(column));
-                    upper = upper.max(column.saturating_sub(row));
-                }
+        let transitions = || {
+            let positions = &*local;
+            members.iter().enumerate().flat_map(move |(row, &state)| {
+                laws[state].successors.iter().filter_map(move |&(target, probability)| {
+                    let column = positions[target];
+                    (column != usize::MAX).then_some((row, column, probability.to_bits()))
+                })
+            })
+        };
+        // Keep the exact ordered coefficients, including repeated targets.
+        // A changed reward, duration or transition outside this block leaves
+        // its LU valid. RHS and residual checks still use the current laws.
+        if let Some(prior) = previous.into_iter().flatten().find(|prior| {
+            prior.members == members && transitions().eq(prior.transitions.iter().copied())
+        }) {
+            for &state in &members {
+                local[state] = usize::MAX;
             }
+            return Ok(Self {
+                members,
+                matrix: prior.matrix.clone(),
+                transitions: prior.transitions.clone(),
+                condition: prior.condition,
+            });
         }
-        let mut matrix = Band::new(members.len(), lower, upper, work)?;
-        for (row, &state) in members.iter().enumerate() {
-            matrix.add(row, row, 1.0)?;
-            for &(target, probability) in &laws[state].successors {
-                if local[target] != usize::MAX {
-                    matrix.add(row, local[target], -probability)?;
-                }
-            }
-        }
+        reserve_solver_items::<(usize, usize, u64)>(work, edges)?;
+        let transitions: std::sync::Arc<[_]> = transitions().collect::<Vec<_>>().into();
         for &state in &members {
             local[state] = usize::MAX;
+        }
+        let (mut lower, mut upper) = (0usize, 0usize);
+        for &(row, column, _) in transitions.iter() {
+            lower = lower.max(row.saturating_sub(column));
+            upper = upper.max(column.saturating_sub(row));
+        }
+        let mut matrix = Band::new(members.len(), lower, upper, work)?;
+        let mut row_entries = transitions.iter().peekable();
+        for row in 0..members.len() {
+            matrix.add(row, row, 1.0)?;
+            while let Some(&(_, column, probability)) = row_entries.next_if(|edge| edge.0 == row) {
+                matrix.add(row, column, -f64::from_bits(probability))?;
+            }
         }
         let norm = matrix.norm_one();
         matrix.factor(work)?;
@@ -512,7 +594,7 @@ impl Factored {
         if !(condition.is_finite() && condition * (f64::EPSILON / 2.0) < 1.0) {
             return Err(SmdpFailure::IllConditioned { condition });
         }
-        Ok(Self { members, matrix: Some(matrix), condition })
+        Ok(Self { members, matrix: Some(matrix.into()), transitions, condition })
     }
 
     /// ‖c − A x̂‖∞ for A = I − P_SS on `members` (`x`, `rhs` indexed like
@@ -592,6 +674,53 @@ impl Factored {
     /// Solve x (I − P_SS) = values in place.
     fn solve_transposed(&self, values: &mut [f64], work: &mut dyn SolverWork) -> Result<()> {
         self.matrix.as_ref().map_or(Ok(()), |matrix| matrix.solve_transposed(values, work))
+    }
+
+    /// Verify the inverse bound on the original sparse operator, including
+    /// the rounding of the witness itself. For A = I-P and w positive,
+    /// Aw >= m > 0 implies A^-1 1 <= w/m.
+    fn dual_witness(&self, laws: &[&ReviewLaw], pos: &[usize], work: &mut dyn SolverWork) -> Result<(Vec<f64>, f64)> {
+        let mut w = vec![1.0; self.members.len()];
+        self.solve(&mut w, work)?;
+        let mut least = 1.0_f64;
+        for (i, &state) in self.members.iter().enumerate() {
+            work.charge(laws[state].successors.len() + 1)?;
+            if !(w[i] > 0.0 && w[i].is_finite()) { return Err("Unknown: invalid adjoint inverse witness".into()) }
+            let mut row = Interval::point(w[i]);
+            for &(j, p) in &laws[state].successors {
+                if !(p.is_finite() && p >= 0.0) { return Err("Unknown: invalid adjoint transition mass".into()) }
+                if pos[j] != usize::MAX { row = row.sub(Interval::point(w[pos[j]]).scale(p)?)?; }
+            }
+            least = least.min(row.lower);
+        }
+        if least <= 0.0 { return Err("Unknown: fixed policy has no verified adjoint inverse bound".into()) }
+        Ok((w, least))
+    }
+
+    /// For z = d-A^T*y, ||A^-T z||_1 <= |z|^T w/m. Verify against
+    /// the input rows, independent of pivot and substitution roundoff.
+    fn dual_enclosure(
+        &self, laws: &[&ReviewLaw], pos: &[usize], witness: &(Vec<f64>, f64),
+        rhs: &[Interval], work: &mut dyn SolverWork,
+    ) -> Result<Vec<Interval>> {
+        let mut y: Vec<_> = rhs.iter().map(|v| v.midpoint()).collect();
+        self.solve_transposed(&mut y, work)?;
+        let mut z = rhs.iter().zip(&y).map(|(&d, &x)| d.sub(Interval::point(x))).collect::<Result<Vec<_>>>()?;
+        for (i, &state) in self.members.iter().enumerate() {
+            work.charge(laws[state].successors.len() + 1)?;
+            for &(j, p) in &laws[state].successors {
+                if pos[j] != usize::MAX {
+                    z[pos[j]] = z[pos[j]].add(Interval::point(y[i]).scale(p)?)?;
+                }
+            }
+        }
+        let mut norm = Interval::point(0.0);
+        for (&r, &w) in z.iter().zip(&witness.0) {
+            norm = norm.add(Interval::point(r.lower.abs().max(r.upper.abs())).scale(w)?)?;
+        }
+        let radius = norm.div_positive(Interval::point(witness.1))?.upper;
+        let uncertainty = Interval::new(-radius, radius)?;
+        y.into_iter().map(|v| Interval::point(v).add(uncertainty)).collect()
     }
 }
 
@@ -687,7 +816,19 @@ pub fn absorbed(
 /// Evaluate a fixed policy: `laws[i]` is the action of state i. The anchor
 /// of each closed class is its state nearest to `preferred`.
 pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork) -> std::result::Result<Solution, SmdpFailure> {
+    evaluate_reusing_factors(laws, preferred, None, None, work)
+}
+
+pub(super) fn evaluate_reusing_factors(
+    laws: &[&ReviewLaw],
+    preferred: usize,
+    previous: Option<&Solution>,
+    retained: Option<&ReferenceFactorCache>,
+    work: &mut dyn SolverWork,
+) -> std::result::Result<Solution, SmdpFailure> {
     let n = laws.len();
+    let previous = previous.filter(|prior| prior.class.len() == n);
+    let retained = retained.filter(|prior| prior.class.len() == n);
     if preferred >= n {
         return Err(SmdpFailure::Invalid("SMDP anchor outside the lattice".into()));
     }
@@ -695,7 +836,44 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     for law in laws {
         law.validate(n)?;
     }
-    let (class, classes) = closed_classes(laws, work)?;
+    let edges: usize = laws.iter().map(|law| law.successors.len()).sum();
+    let positive = || laws.iter().enumerate().flat_map(|(source, law)| {
+        law.successors.iter().filter_map(move |&(target, probability)| {
+            (probability > 0.0).then_some((source, target))
+        })
+    });
+    let local_topology = previous.map(|prior| (&prior.class, &prior.factors));
+    let retained_topology = retained.and_then(|prior| prior.factors.as_ref().map(|factors| (&prior.class, factors)));
+    let mut matching_topology = None;
+    for (class, factors) in [local_topology, retained_topology].into_iter().flatten() {
+        if let Some(known_edges) = &factors.positive_edges {
+            work.charge(edges)?;
+            if positive().eq(known_edges.iter().copied()) {
+                matching_topology = Some((class, factors, known_edges));
+                break;
+            }
+        }
+    }
+    let (class, classes, positive_edges) = match matching_topology {
+        Some((class, factors, known_edges)) => {
+            reserve_solver_items::<Option<usize>>(work, n)?;
+            (class.clone(), factors.classes.len(), Some(known_edges.clone()))
+        }
+        None => {
+            let (class, classes) = closed_classes(laws, work)?;
+            const MAX_GRAPH_BYTES: usize = 512 * 1024;
+            let positive_edges = if edges <= MAX_GRAPH_BYTES / std::mem::size_of::<(usize, usize)>() {
+                work.charge(edges)?;
+                reserve_solver_items::<(usize, usize)>(work, edges)?;
+                let mut graph = Vec::with_capacity(edges);
+                graph.extend(positive());
+                Some(std::sync::Arc::new(graph))
+            } else {
+                None
+            };
+            (class, classes, positive_edges)
+        }
+    };
     reserve_solver_items::<f64>(work, n.saturating_mul(6))?;
     reserve_solver_items::<usize>(work, n.saturating_mul(3))?;
     let mut local = vec![usize::MAX; n];
@@ -720,7 +898,13 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
             .ok_or_else(|| SmdpFailure::Invalid("SMDP closed class is empty".into()))?;
         anchors.push(anchor);
         let inner: Vec<usize> = members.into_iter().filter(|&state| state != anchor).collect();
-        let factored = Factored::new(laws, inner, &mut local, work)?;
+        let local_prior = previous.and_then(|prior| {
+            prior.class[anchor].map(|class| &prior.factors.classes[class])
+        });
+        let retained_prior = retained.and_then(|prior| {
+            prior.class[anchor].zip(prior.factors.as_ref()).map(|(class, factors)| &factors.classes[class])
+        });
+        let factored = Factored::new(laws, inner, &mut local, [local_prior, retained_prior], work)?;
         let reward_rhs: Vec<f64> = factored.members.iter().map(|&state| laws[state].reward).collect();
         let seconds_rhs: Vec<f64> = factored.members.iter().map(|&state| laws[state].seconds).collect();
         let (mut rewards, mut seconds) = (reward_rhs.clone(), seconds_rhs.clone());
@@ -777,7 +961,12 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
     // both on one factorization; (I − P_TT) g_T = P_TC g_C, then
     // (I − P_TT) b_T = r_T − M_T g + P_TC b_C (R3 §9).
     let transient: Vec<usize> = (0..n).filter(|&state| class[state].is_none()).collect();
-    let transient = Factored::new(laws, transient, &mut local, work)?;
+    let transient = Factored::new(
+        laws, transient, &mut local,
+        [previous.map(|prior| &prior.factors.transient),
+            retained.and_then(|prior| prior.factors.as_ref()).map(|factors| &factors.transient)],
+        work,
+    )?;
     let absorbed = |values: &[f64], state: usize| -> f64 {
         laws[state].successors.iter().filter(|(target, _)| class[*target].is_some())
             .map(|&(target, probability)| probability * values[target]).sum()
@@ -809,8 +998,7 @@ pub fn evaluate(laws: &[&ReviewLaw], preferred: usize, work: &mut dyn SolverWork
         bias[state] = values[at];
         bias_error[state] = bias_solved * w[at];
     }
-    let factors = Factors { classes: class_factors, transient };
-    let edges: usize = laws.iter().map(|law| law.successors.len()).sum();
+    let factors = Factors { positive_edges, classes: class_factors, transient };
     work.charge(n.saturating_add(edges).saturating_mul(3))?;
     let residual = laws.iter().enumerate().map(|(state, law)| {
         law.reward + law.expected_successor(&bias) - bias[state] - law.moment_gain(&gain)
@@ -855,67 +1043,71 @@ pub fn difference_bounds(
     if bound.len() != n || solution.class.len() != n {
         return Err("SMDP difference bounds do not match the policy".into());
     }
-    let shares = stationary(laws, solution, work)?;
-    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
+    if bound.iter().any(|&r| !(r.is_finite() && r >= 0.0)) { return Err("invalid fixed-policy residual radii".into()) }
+    reserve_solver_items::<Interval>(work, n.saturating_mul(12))?;
+    let zero = Interval::point(0.0);
     let mut pairs = vec![None; n];
     let mut rates = vec![None; n];
     let mut spreads = vec![None; n];
     let mut position = vec![usize::MAX; n];
-    for (class, (&anchor, factored)) in solution.anchors.iter().zip(&solution.factors.classes).enumerate() {
-        let members: Vec<usize> = (0..n).filter(|&state| solution.class[state] == Some(class)).collect();
-        let mean_time: f64 = members.iter().map(|&state| shares[state] * laws[state].seconds).sum();
-        if !(mean_time > 0.0) {
-            continue;
-        }
-        let rate = members.iter().map(|&state| shares[state] * bound[state]).sum::<f64>() / mean_time;
-        for &state in &members {
-            rates[state] = Some(rate);
-        }
-        for (at, &state) in factored.members.iter().enumerate() {
-            position[state] = at;
-        }
-        for &state in &members {
-            let next = state + 1;
-            if next >= n || solution.class[next] != Some(class) {
-                continue;
+    for (&anchor, block) in solution.anchors.iter().zip(&solution.factors.classes) {
+        let mut members = block.members.clone();
+        members.push(anchor);
+        members.sort_unstable();
+        for (i, &q) in block.members.iter().enumerate() { position[q] = i; }
+        let witness = block.dual_witness(laws, &position, work)?;
+        let mut rhs = vec![zero; block.members.len()];
+        for &(q, p) in &laws[anchor].successors {
+            if q != anchor {
+                let slot = rhs.get_mut(position[q]).ok_or("adjoint anchor leaves its class")?;
+                *slot = slot.add(Interval::point(p))?;
             }
-            work.charge(factored.members.len().saturating_mul(4).max(1))?;
-            let mut y = vec![0.0; factored.members.len()];
-            if next != anchor {
-                y[position[next]] += 1.0;
-            }
-            if state != anchor {
-                y[position[state]] -= 1.0;
-            }
-            factored.solve_transposed(&mut y, work)?;
-            let along: f64 = factored.members.iter().zip(&y).map(|(&member, &weight)| weight * laws[member].seconds).sum();
-            let mut total = 0.0;
-            for &member in &members {
-                let own = if member == anchor { 0.0 } else { y[position[member]] };
-                total += (own - along * shares[member] / mean_time).abs() * bound[member];
-            }
-            pairs[state] = Some(total);
         }
-        // |β(q) − β(anchor)| per member q: y = A^{−T} e_q.
+        let visits = block.dual_enclosure(laws, &position, &witness, &rhs, work)?;
+        let visit = |q: usize| if q == anchor { Interval::point(1.0) } else { visits[position[q]].max(zero) };
+        let mut duration = zero;
+        let mut residual = zero;
+        for &q in &members {
+            duration = duration.add(visit(q).scale(laws[q].seconds)?)?;
+            residual = residual.add(visit(q).scale(bound[q])?)?;
+        }
+        let rate = residual.div_positive(duration)?.upper;
         let mut widest = 0.0_f64;
-        for &state in &factored.members {
-            work.charge(factored.members.len().saturating_mul(4).max(1))?;
-            let mut y = vec![0.0; factored.members.len()];
-            y[position[state]] = 1.0;
-            factored.solve_transposed(&mut y, work)?;
-            let along: f64 = factored.members.iter().zip(&y).map(|(&member, &weight)| weight * laws[member].seconds).sum();
-            let total: f64 = members.iter().map(|&member| {
-                let own = if member == anchor { 0.0 } else { y[position[member]] };
-                (own - along * shares[member] / mean_time).abs() * bound[member]
-            }).sum();
-            widest = widest.max(total);
+        let mut previous: Option<(usize, Vec<Interval>)> = None;
+        for &q in &members {
+            work.charge(members.len().saturating_mul(8))?;
+            rhs.fill(zero);
+            if q != anchor { rhs[position[q]] = Interval::point(1.0); }
+            let y = if q == anchor { vec![zero; rhs.len()] } else {
+                block.dual_enclosure(laws, &position, &witness, &rhs, work)?
+            };
+            let mut along = zero;
+            for (&state, &weight) in block.members.iter().zip(&y) {
+                along = along.add(weight.scale(laws[state].seconds)?)?;
+            }
+            let factor = along.div_positive(duration)?;
+            let mut coefficients = Vec::with_capacity(members.len());
+            let mut absolute = zero;
+            let mut difference = zero;
+            for (i, &state) in members.iter().enumerate() {
+                let own = if state == anchor { zero } else { y[position[state]] };
+                let c = own.sub(factor.mul(visit(state))?)?;
+                let magnitude = |v: Interval| Interval::point(v.lower.abs().max(v.upper.abs()));
+                absolute = absolute.add(magnitude(c).scale(bound[state])?)?;
+                if let Some((_, last)) = &previous {
+                    difference = difference.add(magnitude(c.sub(last[i])?).scale(bound[state])?)?;
+                }
+                coefficients.push(c);
+            }
+            if let Some((last, _)) = previous {
+                if last + 1 == q { pairs[last] = Some(difference.upper); }
+            }
+            widest = widest.max(absolute.upper);
+            rates[q] = Some(rate);
+            previous = Some((q, coefficients));
         }
-        for &state in &members {
-            spreads[state] = Some(2.0 * widest);
-        }
-        for &state in &factored.members {
-            position[state] = usize::MAX;
-        }
+        let spread = Interval::point(widest).scale(2.0)?.upper;
+        for q in members { spreads[q] = Some(spread); position[q] = usize::MAX; }
     }
     Ok((pairs, rates, spreads))
 }

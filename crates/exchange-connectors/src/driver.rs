@@ -806,7 +806,8 @@ impl Driver {
                 self.dispatch_paused,
                 self.waker.clone(),
             ) {
-                Ok(dispatch) => {
+                Ok(mut dispatch) => {
+                    dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
                     self.hold.bind(&dispatch);
                     self.dispatch = Some(dispatch);
                     return Ok(Some(crate::session::Step::Progress));
@@ -1709,7 +1710,8 @@ impl Driver {
                     self.dispatch_paused,
                     self.waker.clone(),
                 ) {
-                    Ok(dispatch) => {
+                    Ok(mut dispatch) => {
+                        dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
                         self.hold.bind(&dispatch);
                         self.dispatch = Some(dispatch);
                     }
