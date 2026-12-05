@@ -3688,6 +3688,17 @@ fn calendar_collocation(
         ((time.survival)(end).max(0.0), None)
     };
     let panels = edges.len() - 1;
+    let propagation_end = if in_flight {
+        last.min(time.horizon)
+    } else {
+        time.horizon
+    };
+    let same_position_support = time
+        .source
+        .and_then(|law| law.same_position_support(&classes, propagation_end, work).ok());
+    let uniform_gap = same_position_support.as_deref().and_then(|support| {
+        calendar_same_position_gap(support, 0, 0.0, work).ok()
+    });
     // The 15 Kronrod points on [−1, 1], increasing; the odd ones are the
     // 7 Gauss points.
     let mut rule = [(0.0_f64, 0.0_f64, 0.0_f64); 15];
@@ -4825,6 +4836,18 @@ fn calendar_collocation(
                         .fold(0.0, f64::max);
             }
         }
+        let gap = if uniform {
+            uniform_gap
+        } else {
+            same_position_support.as_deref().and_then(|support| {
+                calendar_same_position_gap(support, ahead, per_lot, work).ok()
+            })
+        };
+        // Keep the total and partial error diagnostics on the same
+        // divisor. An unavailable gap leaves both point-based.
+        let propagation_denominator = gap
+            .filter(|&gap| gap > 0.0)
+            .map_or(denominator, |gap| gap.min(denominator));
         let mut error = [[0.0_f64; CAL_KINDS]; 2];
         for (which, (parts, time)) in [
             (&defect, last),
@@ -4848,7 +4871,7 @@ fn calendar_collocation(
                     + rules[kind]
                     + omitted
                     + lower_mass * running[which][kind])
-                    / denominator;
+                    / propagation_denominator;
             }
             for (kind, read, _) in through {
                 error[which][kind] = (parts[kind]
@@ -4856,7 +4879,7 @@ fn calendar_collocation(
                     + share * size(kind, time)
                     + change_mass * running[which][read].max(error[which][read])
                     + lower_mass * running[which][kind])
-                    / denominator;
+                    / propagation_denominator;
             }
         }
         // The proved part alone, carried through the positions the same
@@ -4881,14 +4904,14 @@ fn calendar_collocation(
                 proved[which][kind] = (parts[kind]
                     + omitted
                     + lower_mass * proved_running[which][kind])
-                    / denominator;
+                    / propagation_denominator;
             }
             for (kind, read, _) in through {
                 proved[which][kind] = (parts[kind]
                     + proved_share * size(kind, time)
                     + change_mass * proved_running[which][read].max(proved[which][read])
                     + lower_mass * proved_running[which][kind])
-                    / denominator;
+                    / propagation_denominator;
             }
             for kind in 0..CAL_KINDS {
                 proved_running[which][kind] = proved_running[which][kind].max(proved[which][kind]);
@@ -6679,12 +6702,79 @@ pub struct QueueTimeRow {
     pub atom: f64,
 }
 
+fn calendar_same_position_gap(
+    support: &[(f64, Interval)],
+    ahead: i64,
+    per_lot: f64,
+    work: &mut dyn SolverWork,
+) -> Result<f64> {
+    let one = Interval::point(1.0);
+    let zero = Interval::point(0.0);
+    // Binomial removals leave the position unchanged with probability
+    // exp(-ahead * rate * t), decreasing across each support.
+    let rate = Interval::from_integer(i128::from(ahead)).scale(per_lot)?.max(zero);
+    let mut same = zero;
+    for &(start, mass) in support {
+        work.charge(if per_lot == 0.0 { 1 } else { 128 })?;
+        let exposure = rate.scale(start)?.max(zero);
+        let keep = Interval::point(-exposure.lower).exp()?.min(one);
+        same = same.add(mass.mul(keep)?)?;
+    }
+    Ok(one.sub(Interval::point(same.upper))?.lower)
+}
+
 impl QueueTimeLaw {
     /// Ψ(L; h̄) for the representative memory used to publish this law.
     /// The stored carried path is the change from that reference potential,
     /// so its constant term is −Ψ(L; h̄).
     pub fn representative_potential_ticks(&self) -> f64 {
         -self.carried_base
+    }
+
+    /// Earliest time and mass enclosure of each branch eligible to read
+    /// the same position, before applying the no-removal probability.
+    fn same_position_support(
+        &self,
+        classes: &SideClasses<'_>,
+        end: f64,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<(f64, Interval)>> {
+        reserve_solver_items::<(f64, Interval)>(work, self.rows.len())?;
+        let mut support = Vec::with_capacity(self.rows.len());
+        for (row, event) in self.rows.iter().zip(classes.rows) {
+            work.charge(1)?;
+            match classes.own_shift(event) {
+                Some(true) => continue,
+                Some(false) if !classes.in_flight => continue,
+                _ => {}
+            }
+            let weight = match event.trade {
+                Some((side, _)) if side == -classes.side && event.touch_changed
+                    && !classes.in_flight => continue,
+                Some((side, measure)) if side == -classes.side => classes.pmfs[measure].zero(),
+                _ => 1.0,
+            };
+            if weight == 0.0 {
+                continue;
+            }
+            let upper = event.support_upper_seconds;
+            let (start, mass) = if row.atom > 0.0 {
+                if upper > end {
+                    continue;
+                }
+                (upper, Interval::point(row.atom))
+            } else {
+                let hi = upper.min(end);
+                let lo = row.lower_seconds;
+                if lo >= hi {
+                    continue;
+                }
+                work.charge(self.decays.len().saturating_add(1).saturating_mul(128))?;
+                (lo, self.density_panel_mass_and_time_saved(row, lo, hi, hi)?.0)
+            };
+            support.push((start, mass.scale(weight)?.max(Interval::point(0.0))));
+        }
+        Ok(support)
     }
 
     /// Mass and raw time moment of rows omitted when calendar quadrature ends early.
