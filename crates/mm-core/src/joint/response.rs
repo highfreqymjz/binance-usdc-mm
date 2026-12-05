@@ -215,6 +215,154 @@ impl QuantityImpact {
     }
 }
 
+/// One retained aggregate print and its first later BBO observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlignedTradeMark {
+    pub total_lots: i64,
+    pub ordinary_lots: Option<i64>,
+    /// Exchange-millisecond offset of the BBO observation from the print.
+    /// Zero is the same-event state. Missing in older checkpoints, whose
+    /// paired BBO chronology is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_offset_ms: Option<i64>,
+    /// Print price minus the pre-event best price on the resting side.
+    pub price_offset_ticks: i64,
+    pub bid_change_ticks: i64,
+    pub ask_change_ticks: i64,
+    /// Raw BBO quantities in atoms before and after the response window.
+    /// They constrain the transition without allocating it to FIFO service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_quantities: Option<TouchQuantities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchQuantities {
+    pub before: [i64; 2],
+    pub after: [i64; 2],
+}
+
+/// One observed joint mark class for a public aggregate event. `total_*`
+/// is the Hawkes mark (the trade's full aggregate quantity). `ordinary_*`
+/// is the reported non-RPI quantity, an upper bound on attributable ordinary
+/// service. A missing ordinary lower endpoint records unclassified quantity,
+/// with its own weight. An open upper endpoint denotes a tail class.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointQuantityImpact {
+    pub total_lower_lots: i64,
+    pub total_upper_lots: Option<i64>,
+    pub ordinary_lower_lots: Option<i64>,
+    pub ordinary_upper_lots: Option<i64>,
+    /// Discounted frequency of this joint class within its Hawkes total-quantity class.
+    pub weight: f64,
+    /// Conditional class tilt over the market covariates. Empty denotes
+    /// the empirical frequency law with no fitted covariate dependence.
+    pub tilt: Vec<f64>,
+    /// E[g(total quantity)] in this joint category.
+    pub excitation_strength: f64,
+    pub jump_weight: f64,
+    pub jump_ticks: f64,
+    pub jump_ticks_squared: f64,
+    pub touch_weight: f64,
+    pub touch_changed_weight: f64,
+    /// Discounted observations. Residual weight is unresolved and remains
+    /// in the denominator, including observations outside retained support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aligned_marks: Vec<(AlignedTradeMark, f64)>,
+    /// Exact total-quantity frequencies, including trades without aligned quotes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quantity_weights: Vec<(i64, f64)>,
+    /// Weight whose exact quantity was not retained. Older releases only
+    /// carried the class total, so their entire class weight is unresolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_quantity_weight: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignedTradeMass {
+    pub marks: Vec<(AlignedTradeMark, f64)>,
+    pub unresolved_mass: f64,
+}
+
+impl JointQuantityImpact {
+    fn contains_total(&self, lots: i64) -> bool {
+        lots >= self.total_lower_lots && self.total_upper_lots.is_none_or(|hi| lots <= hi)
+    }
+
+    fn total_weight_upper(&self, lots: i64) -> f64 {
+        if self.total_upper_lots == Some(self.total_lower_lots) {
+            return self.weight;
+        }
+        let Some(unresolved) = self.unresolved_quantity_weight else {
+            return self.weight;
+        };
+        let exact = self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0)
+            .ok().map_or(0.0, |index| self.quantity_weights[index].1);
+        let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + unresolved;
+        exact + unresolved + (self.weight - represented).max(0.0)
+    }
+
+    fn valid(&self) -> bool {
+        let ordinary_valid = match (self.ordinary_lower_lots, self.ordinary_upper_lots) {
+            (None, upper) => upper.is_none(),
+            (Some(lower), upper) => {
+                lower >= 0 && upper.is_none_or(|upper| upper >= lower)
+                    && self.total_upper_lots.is_none_or(|total| upper.is_some_and(|upper| upper <= total))
+            }
+        };
+        self.total_lower_lots > 0
+            && self.total_upper_lots.is_none_or(|upper| upper >= self.total_lower_lots)
+            && ordinary_valid
+            && self.weight.is_finite() && self.weight > 0.0
+            && self.tilt.iter().all(|value| value.is_finite())
+            && self.excitation_strength > 0.0 && self.excitation_strength <= 1.0
+            && self.jump_weight == self.touch_weight
+            && self.touch_weight >= 0.0 && self.touch_weight <= self.weight
+            && self.touch_changed_weight >= 0.0 && self.touch_changed_weight <= self.touch_weight
+            && self.jump_ticks.is_finite()
+            && self.jump_ticks_squared.is_finite() && self.jump_ticks_squared >= 0.0
+            && self.unresolved_quantity_weight.is_none_or(|weight| weight.is_finite() && weight >= 0.0)
+            && (self.unresolved_quantity_weight.is_some() || self.quantity_weights.is_empty())
+            && self.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.quantity_weights.iter().all(|&(lots, weight)| {
+                self.contains_total(lots) && weight.is_finite() && weight > 0.0
+            })
+            && self.unresolved_quantity_weight.is_none_or(|unresolved| {
+                let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + unresolved;
+                represented.is_finite()
+                    && represented <= self.weight * (1.0 + f64::EPSILON * (self.quantity_weights.len() + 2) as f64)
+            })
+            && self.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.aligned_marks.iter().all(|(mark, weight)| {
+                *weight > 0.0 && weight.is_finite()
+                    && mark.total_lots >= self.total_lower_lots
+                    && self.total_upper_lots.is_none_or(|upper| mark.total_lots <= upper)
+                    && mark.touch_quantities.is_none_or(|depth| {
+                        depth.before.into_iter().chain(depth.after).all(|quantity| quantity > 0)
+                    })
+                    && mark.event_offset_ms.is_none_or(|offset| offset == 0)
+                    && match (mark.ordinary_lots, self.ordinary_lower_lots) {
+                        (None, None) => true,
+                        (Some(lots), Some(lower)) => {
+                            lots >= lower && lots <= mark.total_lots
+                                && self.ordinary_upper_lots.is_none_or(|upper| lots <= upper)
+                        }
+                        _ => false,
+                    }
+            })
+            && self.aligned_marks.iter().map(|(_, weight)| weight).sum::<f64>()
+                <= self.touch_weight * (1.0 + f64::EPSILON * (self.aligned_marks.len() + 2) as f64)
+    }
+
+    /// Fraction among attributed observations. Unattributed mass is
+    /// retained in `weight` and has no inferred touch outcome.
+    pub fn touch_change_given_attribution(&self) -> Option<f64> {
+        (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
+    }
+}
+
 /// Prospective score of the response against realized BBO-mid changes over
 /// covered intervals of `receipts` consecutive Official Mark receipts
 /// (1, 2, 4, …: as long as the covered runs and the response horizon L
@@ -340,6 +488,20 @@ impl ClassKey {
         categories.sort_unstable();
         categories
     }
+
+    /// Quantity support of one ordinary-service class. A tail has no finite
+    /// upper endpoint; `None` as the class index is reserved for an
+    /// unclassified ordinary quantity and is not the zero-service class.
+    pub fn interval(marks: &super::hawkes::MarkLaw, category: usize) -> Option<(i64, Option<i64>)> {
+        if category == 0 {
+            return Some((0, Some(0)));
+        }
+        if category == marks.bins.len() + 1 {
+            return (marks.tail_offset == 0).then_some((marks.tail_start, None));
+        }
+        let bin = marks.bins.get(category - 1)?;
+        (bin.offset == 0).then_some((bin.lower, Some(bin.upper)))
+    }
 }
 
 /// The published inputs of the response operator of one market law. The
@@ -357,6 +519,11 @@ pub struct PriceResponse {
     /// `lower_lots`: the joint law of an event's quantity and its price and
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
     pub classes: Vec<Vec<QuantityImpact>>,
+    /// Per channel, the conditional joint law of full Hawkes quantity and
+    /// identified ordinary service quantity. Older publications leave this
+    /// empty and cannot seed the multi-event K3 producer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_classes: Vec<Vec<JointQuantityImpact>>,
     /// The response horizon L, seconds: the operating horizon remaining at
     /// publication. Every cut under this publication reads the potential
     /// Ψ(L; h) at this one L, at both ends of every row, so within a
@@ -400,10 +567,10 @@ impl std::fmt::Debug for CachedOperator {
 impl PriceResponse {
     pub fn new(
         market_parameters_sha256: String, impacts: Vec<EventImpact>, classes: Vec<Vec<QuantityImpact>>,
-        maximum_seconds: f64,
+        joint_classes: Vec<Vec<JointQuantityImpact>>, maximum_seconds: f64,
     ) -> Result<Self> {
         let response = Self {
-            market_parameters_sha256, impacts, classes, maximum_seconds, prospective: Vec::new(),
+            market_parameters_sha256, impacts, classes, joint_classes, maximum_seconds, prospective: Vec::new(),
             operator: CachedOperator::default(),
         };
         response.validate()?;
@@ -453,6 +620,20 @@ impl PriceResponse {
                     || !(class.forecast_weight.is_finite() && class.forecast_weight >= 0.0)
                     || !class.forecast_error_ticks.is_finite()
                     || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
+            || (!self.joint_classes.is_empty()
+                && (self.joint_classes.len() != self.impacts.len()
+                    || self.joint_classes.iter().any(|classes| {
+                        classes.windows(2).any(|pair| {
+                                (pair[0].total_lower_lots, pair[0].ordinary_lower_lots)
+                                    >= (pair[1].total_lower_lots, pair[1].ordinary_lower_lots)
+                            })
+                            || classes.iter().any(|class| !class.valid())
+                            || classes.windows(2).filter(|pair| {
+                                pair[0].total_lower_lots == pair[1].total_lower_lots
+                            }).any(|pair| {
+                                pair[0].total_upper_lots != pair[1].total_upper_lots
+                            })
+                    })))
             || self.prospective.iter().any(|score| !score.valid())
         {
             return Err("invalid conditional price response inputs".into());
@@ -483,6 +664,81 @@ impl PriceResponse {
     /// observed event.
     pub fn class_of(&self, channel: usize, lower_lots: i64) -> Option<&QuantityImpact> {
         self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
+    }
+
+    /// Conditional ordinary-quantity classes within one Hawkes total-mark
+    /// category, with the class tilt evaluated at the current covariates.
+    pub fn joint_class_probabilities(
+        &self,
+        channel: usize,
+        total_lower_lots: i64,
+        features: &[f64],
+    ) -> Option<Vec<(&JointQuantityImpact, f64)>> {
+        let classes: Vec<_> = self.joint_classes.get(channel)?.iter()
+            .filter(|class| class.total_lower_lots == total_lower_lots)
+            .collect();
+        if classes.is_empty() || features.iter().any(|value| !value.is_finite())
+            || classes.iter().any(|class| !class.tilt.is_empty() && class.tilt.len() != features.len())
+        {
+            return None;
+        }
+        let weights: Vec<_> = classes.iter().map(|class| class.weight).collect();
+        let linear: Vec<_> = classes.iter().map(|class| {
+            class.tilt.iter().zip(features).map(|(a, b)| a * b).sum()
+        }).collect();
+        let mut probabilities = Vec::with_capacity(classes.len());
+        super::online::tilted_probabilities(&weights, &linear, &mut probabilities)?;
+        Some(classes.into_iter().zip(probabilities).collect())
+    }
+
+    /// Empirical aligned submeasure at one exact total quantity. The installed
+    /// aggregate trade mark law contributes the entire quantity marginal.
+    /// Unattributed observations and an upper denominator for untracked
+    /// quantities leave residual mass for the caller to handle.
+    pub fn aligned_trade_mass(
+        &self,
+        parameters: &Parameters,
+        channel: usize,
+        total_lots: i64,
+    ) -> Result<AlignedTradeMass> {
+        let law = &parameters.channels.get(channel).ok_or("missing trade mark channel")?.marks;
+        let quantity_mass = law.quantity_interval_mass(0, total_lots, Some(total_lots))?;
+        let mut result = AlignedTradeMass { marks: Vec::new(), unresolved_mass: quantity_mass };
+        if quantity_mass == 0.0 {
+            return Ok(result);
+        }
+        let Some(classes) = self.joint_classes.get(channel) else {
+            return Ok(result);
+        };
+        let mut denominator = 0.0;
+        for class in classes.iter().filter(|class| class.contains_total(total_lots)) {
+            if !class.tilt.is_empty() {
+                return Ok(AlignedTradeMass { marks: Vec::new(), unresolved_mass: quantity_mass });
+            }
+            denominator += class.total_weight_upper(total_lots);
+            let start = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
+            result.marks.extend(class.aligned_marks[start..].iter().copied()
+                .take_while(|(mark, _)| mark.total_lots == total_lots)
+                .filter(|(mark, _)| mark.event_offset_ms == Some(0)));
+        }
+        if result.marks.is_empty() {
+            return Ok(result);
+        }
+        let aligned_weight = result.marks.iter().map(|entry| entry.1).sum::<f64>();
+        let denominator = denominator.max(aligned_weight);
+        if !denominator.is_finite() {
+            return Err("nonfinite exact-quantity observation weight".into());
+        }
+        for (_, weight) in &mut result.marks {
+            *weight = quantity_mass * (*weight / denominator);
+        }
+        let assigned = result.marks.iter().map(|entry| entry.1).sum::<f64>();
+        if assigned > quantity_mass {
+            return Err("exact-quantity aligned weights exceed aggregate mark mass".into());
+        }
+        result.marks.retain(|entry| entry.1 > 0.0);
+        result.unresolved_mass = quantity_mass - assigned;
+        Ok(result)
     }
 
     /// Ψ(L; h) = cᵀΦ(L)h in ticks: the potential the prediction price
