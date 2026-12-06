@@ -2250,6 +2250,10 @@ pub struct ReferenceSolveReport {
     pub classes: usize,
     pub residual: f64,
     pub gain_residual: f64,
+    /// Empirical forward error of the M-matrix supersolve plus γ rounding
+    /// (final design §9 and §10): an estimate from Hager's κ₁ lower bound and
+    /// table interpolation/quadrature, not a strict certificate bound.
+    /// Used only as a numerical tolerance gate, never to prove positive edge.
     pub forward_error: f64,
     pub condition: f64,
     /// The ordering check of a warm-started solve (`OrderingCheck`); None
