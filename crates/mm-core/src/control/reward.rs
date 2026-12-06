@@ -88,10 +88,20 @@ impl PathRiskMoments {
         if !q0.is_finite() {
             return Err("invalid initial inventory for path risk".into());
         }
-        let value = q0 * q0 * self.b0
-            + 2.0 * q0 * (self.b_bid - self.b_ask)
-            + self.b_bid_bid + self.b_ask_ask - 2.0 * self.b_bid_ask;
-        value.is_finite().then_some(value).ok_or_else(|| "path-risk moments overflow".into())
+        self.validate()?;
+        let initial = q0 * q0 * self.b0;
+        let cross = 2.0 * q0 * (self.b_bid - self.b_ask);
+        let filled = self.b_bid_bid + self.b_ask_ask - 2.0 * self.b_bid_ask;
+        let value = initial + cross + filled;
+        if !value.is_finite() {
+            return Err("path-risk moments overflow".into());
+        }
+        let roundoff = (initial.abs() + cross.abs() + filled.abs())
+            * (8.0 * f64::EPSILON);
+        if value < -roundoff {
+            return Err("joint path-risk moments imply negative inventory risk".into());
+        }
+        Ok(value.max(0.0))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -701,7 +711,9 @@ impl RawInterval {
 }
 
 /// Risk and resource shadow prices used by the operating constraint contract.
-/// Net profit is always scored at unit weight.
+/// Net profit is always scored at unit weight. A venue-window opportunity
+/// continuation prices its own request scarcity, so the request weight here
+/// must represent a separately authorized rate constraint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingConstraints {

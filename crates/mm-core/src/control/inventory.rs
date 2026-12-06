@@ -293,6 +293,8 @@ impl TerminalWealthMoments {
 pub struct InventoryTerminal {
     pub lots: i64,
     pub disposal: ValueVector,
+    /// Potential subtracted from disposal to match the calendar reward.
+    pub arriving_potential_money: Interval,
     /// The point law's value of the same disposal (`terminal.rs`): present
     /// only when the exit law gives every branch a point probability and a
     /// point value at the cut's Official Mark. The reference reads this;
@@ -335,6 +337,10 @@ pub struct InventoryValues {
     /// node at t = 0 is the point score of the terminal disposal plus a
     /// settlement at the operating end itself (`settlements[0]`).
     scores: Vec<Vec<f64>>,
+    /// Exact terminal disposal vectors, including any Funding settlement at
+    /// the operating end. These support signed reads at zero remaining time
+    /// without a calendar certificate.
+    terminal_values: Vec<ValueVector>,
     /// Per segment between adjacent nodes, the bound on every state's value
     /// beyond the hull of its two node scores inside it: the numerical error
     /// of the recursion (chord, affine extension, carried from earlier
@@ -361,6 +367,9 @@ pub struct InventoryValues {
     /// omitted from snapshots and cannot be inherited across publications.
     #[serde(skip)]
     strict_step_errors: Vec<Vec<Option<f64>>>,
+    /// Analytical reference holding rates for states that keep waiting.
+    #[serde(skip)]
+    strict_wait_rates: Vec<Option<Interval>>,
     /// Per adjacent pair (n, n + 1) of the lattice, the far part of the
     /// error of their difference at one time (`calendar::CalendarOutput::
     /// residuals`, `smdp::difference_bounds`): not in `value_errors`'
@@ -730,6 +739,10 @@ impl InventoryBoundary {
         }
         for state in &self.terminal {
             state.disposal.validate()?;
+            state.arriving_potential_money.validate()?;
+            if state.lots == 0 && state.arriving_potential_money != Interval::point(0.0) {
+                return Err("flat terminal inventory has nonzero arriving potential".into());
+            }
             if let Some(wealth) = &state.wealth {
                 if wealth.mean != state.disposal.profit
                     || *wealth != TerminalWealthMoments::from_bounds(wealth.mean, wealth.second, wealth.support)?
@@ -831,6 +844,8 @@ impl InventoryValues {
             || self.nodes.iter().any(|time| !time.is_finite())
             || self.nodes.windows(2).any(|pair| pair[0] >= pair[1])
             || self.scores.len() != self.nodes.len() || self.errors.len() + 1 != self.nodes.len()
+            || self.terminal_values.len() != width
+            || self.terminal_values.iter().any(|value| value.validate().is_err())
             || self.value_errors.len() != self.nodes.len()
             || self.settlements.len() != self.nodes.len()
             || self.scores.iter().chain(&self.value_errors).any(|node| node.len() != width || node.iter().any(|value| !value.is_finite()))
@@ -841,6 +856,8 @@ impl InventoryValues {
             || self.pair_bands.iter().any(|segment| segment.len() != width.saturating_sub(1)
                 || segment.iter().any(|error| !(error.is_finite() && *error >= 0.0)))
             || self.reference_error.len() != width
+            || (!self.strict_wait_rates.is_empty() && self.strict_wait_rates.len() != width)
+            || self.strict_wait_rates.iter().flatten().any(|rate| rate.validate().is_err())
             || self.reference_error.iter().any(|error| !(error.is_finite() && *error >= 0.0))
             || self.relative.len() != width.saturating_sub(1)
             || self.common_rate.len() != width || self.common_spread.len() != width
@@ -861,6 +878,20 @@ impl InventoryValues {
                             })
                     })))
         { return Err("invalid published inventory values".into()); }
+        for (at, &lots) in self.lots.iter().enumerate() {
+            let terminal_index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
+                .map_err(|_| "published terminal score leaves the authorized disposal domain")?;
+            let mut terminal = boundary.terminal[terminal_index].disposal.clone();
+            for settlement in boundary.funding.iter().filter(|settlement| settlement.remaining_seconds <= 0.0) {
+                let cash = settlement.cash_by_state.get(terminal_index)
+                    .copied()
+                    .ok_or("terminal Funding does not cover the authorized disposal domain")?;
+                terminal.profit = terminal.profit.add(cash)?;
+            }
+            if terminal != self.terminal_values[at] {
+                return Err("published terminal value differs from its authorized disposal and Funding".into());
+            }
+        }
         // Settlements inside the range are nodes carrying their cash.
         for cash in boundary.funding.iter().filter(|cash| first < cash.remaining_seconds && cash.remaining_seconds <= last) {
             let node = self.nodes.binary_search_by(|time| time.total_cmp(&cash.remaining_seconds))
@@ -943,6 +974,182 @@ impl InventoryValues {
         }
         let node = self.scores.len().checked_sub(1).ok_or("empty published inventory values")?;
         Ok((self.scores[node][state], self.reference_error[state] + self.value_errors[node][state] + self.common(state, self.nodes[node]).ok_or("Unknown: far value error is missing for this state")?))
+    }
+
+    /// The published continuation score for one inventory and remaining
+    /// time, including its local recursion and interpolation enclosure.
+    pub(crate) fn score_at(&self, lots: i64, remaining_seconds: f64) -> Result<Interval> {
+        if self.far.is_some() {
+            return Err("Unknown: far inventory continuation has no absolute value".into());
+        }
+        let (state, _) = self.covered_indices((lots, lots))?;
+        if self.unknown_constants.as_ref().is_some_and(|unknown| unknown[state].is_some()) {
+            return Err("Unknown: inventory continuation lacks its closed-class constant".into());
+        }
+        let (Some(&first), Some(&last)) = (self.nodes.first(), self.nodes.last()) else {
+            return Err("Unknown: inventory continuation has no time nodes".into());
+        };
+        if !(remaining_seconds.is_finite() && first <= remaining_seconds && remaining_seconds <= last) {
+            return Err("Unknown: inventory continuation time is outside its publication".into());
+        }
+
+        let upper = self.nodes.partition_point(|&time| time < remaining_seconds);
+        let (point, local_error) = if self.nodes[upper] == remaining_seconds {
+            (Interval::point(self.scores[upper][state]), self.value_errors[upper][state])
+        } else {
+            let lower = upper - 1;
+            let share = (remaining_seconds - self.nodes[lower])
+                / (self.nodes[upper] - self.nodes[lower]);
+            let before = self.scores[lower][state];
+            let after = self.scores[upper][state] - self.settlements[upper][state];
+            let point = Interval::point(before).add(
+                Interval::point(after - before).scale(share)?,
+            )?;
+            let local = self.value_errors[lower][state]
+                .max(self.value_errors[upper][state])
+                .max(self.errors[lower][state])
+                .max(self.segment_errors[lower][state]);
+            (point, local)
+        };
+        let common = self.common(state, remaining_seconds)
+            .ok_or("Unknown: inventory continuation lacks an absolute value error")?;
+        let radius = Interval::point(self.reference_error[state])
+            .add(Interval::point(local_error))?
+            .add(Interval::point(common))?;
+        point.add(Interval::new(-radius.upper, radius.upper)?)
+    }
+
+    /// Hull a continuation over an integer inventory support and a closed
+    /// remaining-time interval. Calendar jumps contribute both their
+    /// pre-settlement and settled values.
+    pub(crate) fn score_support(
+        &self,
+        lots: std::ops::RangeInclusive<i64>,
+        remaining: [f64; 2],
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        if remaining[0] > remaining[1]
+            || !self.covers_times(remaining[0], remaining[1])
+            || lots.start() > lots.end()
+        {
+            return Err("Unknown: inventory continuation support is outside its publication".into());
+        }
+        let count = usize::try_from(i128::from(*lots.end()) - i128::from(*lots.start()) + 1)
+            .map_err(|_| "inventory continuation support is too wide")?;
+        let knots = self.nodes.iter().filter(|&&time| remaining[0] <= time && time <= remaining[1]).count();
+        work.charge(count.saturating_mul(knots.saturating_add(2).saturating_mul(2)))?;
+        let mut held: Option<Interval> = None;
+        for inventory in lots.clone() {
+            let mut include = |time: f64| -> Result<()> {
+                let value = self.score_at(inventory, time)?;
+                held = Some(held.map_or(value, |current| current.hull(value)));
+                Ok(())
+            };
+            include(remaining[0])?;
+            include(remaining[1])?;
+            for &time in self.nodes.iter().filter(|&&time| remaining[0] <= time && time <= remaining[1]) {
+                if time > remaining[0] {
+                    include(time.next_down())?;
+                }
+                include(time)?;
+            }
+        }
+        held.ok_or_else(|| "Unknown: inventory continuation support is empty".into())
+    }
+
+    /// Enclose the reference's change at one inventory over a stopping-time
+    /// cell, relative to one exact time shared by both comparison laws.
+    pub(crate) fn strict_time_difference(
+        &self,
+        origin: i64,
+        remaining: [u64; 2],
+        anchor: u64,
+        operating_end_ns: u64,
+        boundary: &InventoryBoundary,
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        let zero = Interval::point(0.0);
+        if remaining == [anchor, anchor] {
+            return Ok(zero);
+        }
+        let [early, late] = remaining;
+        if early > late || late > operating_end_ns || anchor > operating_end_ns {
+            return Err("invalid inventory stopping-time support".into());
+        }
+        let (origin_index, _) = self.covered_indices((origin, origin))?;
+        let rate = self.strict_wait_rates.get(origin_index).copied().flatten()
+            .ok_or("Unknown: inventory reference lacks a strict stopping-time value difference")?;
+        let duration = [early, late].map(|time| {
+            Interval::from_integer(i128::from(time) - i128::from(anchor))
+        });
+        let mut change = rate.mul(duration[0].hull(duration[1])
+            .div_positive(Interval::point(1_000_000_000.0))?)?;
+
+        if !boundary.funding.is_empty() {
+            work.charge(boundary.funding.len())?;
+            let boundary_index = boundary.terminal.binary_search_by_key(&origin, |state| state.lots)
+                .map_err(|_| "inventory Funding lacks the reference inventory")?;
+            for cash in &boundary.funding {
+                let opening = operating_end_ns
+                    .checked_sub(cash.earliest_ns)
+                    .ok_or("inventory Funding opens after the operating end")?;
+                let closing = operating_end_ns
+                    .checked_sub(cash.settlement_ns)
+                    .ok_or("inventory Funding follows the operating end")?;
+                let coefficient = funding_inclusion_difference(remaining, anchor, closing, opening)?;
+                if coefficient != zero {
+                    let value = cash.cash_by_state.get(boundary_index).copied()
+                        .ok_or("inventory Funding lacks reference inventory cash support")?;
+                    change = change.add(value.mul(coefficient)?)?;
+                }
+            }
+        }
+        Ok(change)
+    }
+
+    /// Enclose V(target, t) - V(origin, t) over a contiguous inventory
+    /// support and a closed time window. Every adjacent inventory difference
+    /// actually crossed must have a local strict certificate on every time
+    /// segment read by the window. A common inventory-value level is never
+    /// read, so its absolute error cannot contaminate an action difference.
+    pub(crate) fn strict_difference_support(
+        &self,
+        origin: i64,
+        targets: std::ops::RangeInclusive<i64>,
+        remaining: [f64; 2],
+        constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        if remaining == [0.0, 0.0] {
+            let (origin_index, _) = self.covered_indices((origin, origin))?;
+            let (first_target, last_target) =
+                self.covered_indices((*targets.start(), *targets.end()))?;
+            let count = last_target.saturating_sub(first_target).saturating_add(1);
+            work.charge(count)?;
+            let mut held: Option<Interval> = None;
+            for target in first_target..=last_target {
+                let difference = self.terminal_values[target]
+                    .sub(&self.terminal_values[origin_index])?;
+                let score = constraints.score_components(
+                    difference.profit,
+                    difference.running_risk,
+                    difference.resources,
+                    |total, part, weight| total.sub(part.scale(weight)?),
+                )?;
+                held = Some(held.map_or(score, |current| current.hull(score)));
+            }
+            return held.ok_or_else(|| "Unknown: terminal inventory support is empty".into());
+        }
+        if targets.start() > targets.end()
+            || remaining[0] > remaining[1]
+            || !self.covers_times(remaining[0], remaining[1])
+        {
+            return Err("Unknown: signed inventory continuation support is outside its publication".into());
+        }
+        let first_lots = (*targets.start()).min(origin);
+        let last_lots = (*targets.end()).max(origin);
+        let mut strip = self.point_strip(first_lots..=last_lots, remaining[0], remaining[1], work)?;
+        strip.strict_difference_support(origin, targets, remaining, work)
     }
 
     /// Far from every boundary (`FarValues`): the gain, bias, the window's
@@ -1099,7 +1306,20 @@ impl InventoryValues {
         for segment in first_segment..=last_segment {
             bound = bound.max(*self.strict_step_errors[segment].get(pair)?.as_ref()?);
         }
-        bound.is_finite().then_some(bound)
+        self.strict_pair_error(pair, bound)
+    }
+
+    fn strict_pair_error(&self, pair: usize, local: f64) -> Option<f64> {
+        let relative = *self.relative.get(pair)?.as_ref()?;
+        let reference = Interval::point(*self.reference_error.get(pair)?)
+            .add(Interval::point(*self.reference_error.get(pair + 1)?))
+            .ok()?;
+        let total = Interval::point(local)
+            .add(reference)
+            .ok()?
+            .add(Interval::point(relative))
+            .ok()?;
+        total.upper.is_finite().then_some(total.upper)
     }
 }
 
@@ -1150,6 +1370,33 @@ impl PointValueStrip<'_> {
 
     pub(crate) fn steps(&self) -> &[f64] {
         &self.steps
+    }
+
+    pub(crate) fn adjacent_error(&self, low: i64) -> Option<f64> {
+        let pair = self.offset(low).ok()?;
+        if pair >= self.steps.len()
+            || self.cross.get(pair).is_none_or(|&crosses_class| crosses_class)
+        {
+            return None;
+        }
+        let error = *self.steps.get(pair)?;
+        (error.is_finite() && error >= 0.0).then_some(error)
+    }
+
+    pub(crate) fn adjacent_error_is_strict(&self, low: i64) -> bool {
+        let Some(pair) = self.offset(low).ok() else { return false };
+        pair < self.steps.len()
+            && !self.cross.get(pair).copied().unwrap_or(true)
+            && self.certified_steps.get(pair).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn inventory_value_domain(&self) -> Result<([i64; 2], [f64; 2])> {
+        let last_lots = self.first_lots
+            .checked_add(i64::try_from(self.steps.len()).map_err(|_| "inventory value domain overflow")?)
+            .ok_or("inventory value domain overflow")?;
+        let first_time = *self.nodes.first().ok_or("empty inventory value strip")?;
+        let last_time = *self.nodes.last().ok_or("empty inventory value strip")?;
+        Ok(([self.first_lots, last_lots], [first_time, last_time]))
     }
 
     /// Whether every adjacent pair in this already-local value strip has a
@@ -1430,7 +1677,7 @@ impl PointValueStrip<'_> {
             node
         };
         let bound = *self.values.strict_step_errors.get(segment)?.get(pair)?.as_ref()?;
-        bound.is_finite().then_some(bound)
+        self.values.strict_pair_error(pair, bound)
     }
 
     pub(crate) fn certified_pair_at(&self, at: (usize, f64), origin: i64, target: i64) -> bool {
@@ -1455,6 +1702,107 @@ impl PointValueStrip<'_> {
         })
     }
 
+    /// Enclose V(target, t) - V(origin, t) for every target in `targets`
+    /// and every time in `remaining`. Each adjacent pair crossed by an
+    /// actual read must have a strict local error at each calendar segment
+    /// endpoint used to form the enclosure.
+    fn strict_difference_support(
+        &self,
+        origin: i64,
+        targets: std::ops::RangeInclusive<i64>,
+        remaining: [f64; 2],
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        if targets.start() > targets.end()
+            || remaining[0] > remaining[1]
+            || self.nodes.first().is_none_or(|&first| remaining[0] < first)
+            || self.nodes.last().is_none_or(|&last| remaining[1] > last)
+        {
+            return Err("Unknown: signed inventory continuation support is outside its local strip".into());
+        }
+        let index = |lots: i64| {
+            usize::try_from(i128::from(lots) - i128::from(self.first_lots))
+                .ok()
+                .filter(|&at| at <= self.steps.len())
+                .ok_or("Unknown: signed inventory continuation leaves its local strip")
+        };
+        let (origin_index, target_first, target_last) = (
+            index(origin)?,
+            index(*targets.start())?,
+            index(*targets.end())?,
+        );
+        let support_first = origin_index.min(target_first);
+        let support_last = origin_index.max(target_last);
+        if self.cross.get(support_first..support_last)
+            .is_none_or(|pairs| pairs.iter().any(|&crosses_class| crosses_class))
+        {
+            return Err("Unknown: signed inventory continuation crosses closed classes".into());
+        }
+
+        let mut probes = Vec::new();
+        let capacity = self.nodes.len().saturating_mul(2).saturating_add(2);
+        reserve_solver_items::<(usize, f64)>(work, capacity)?;
+        probes.try_reserve_exact(capacity)
+            .map_err(|_| "Unknown: signed inventory time-probe allocation failed")?;
+        probes.push(self.segment(remaining[0])?);
+        if remaining[1] > remaining[0] {
+            for (node, &time) in self.nodes.iter().enumerate() {
+                if node > 0 && remaining[0] < time && time <= remaining[1] {
+                    probes.push((node - 1, 1.0));
+                    probes.push((node, 0.0));
+                }
+            }
+            probes.push(self.segment(remaining[1])?);
+        }
+        probes.sort_by(|left, right| {
+            left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1))
+        });
+        probes.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
+
+        let pair_count = support_last.saturating_sub(support_first);
+        let target_count = target_last.saturating_sub(target_first).saturating_add(1);
+        work.charge(pair_count.saturating_mul(probes.len())
+            .saturating_add(target_count.saturating_mul(probes.len())))?;
+        reserve_solver_items::<Interval>(work, pair_count.saturating_add(1))?;
+        let mut held: Option<Interval> = None;
+        for at in probes {
+            let mut pair_values = Vec::new();
+            pair_values.try_reserve_exact(pair_count)
+                .map_err(|_| "Unknown: signed inventory pair allocation failed")?;
+            for pair in support_first..support_last {
+                let low = self.first_lots.checked_add(i64::try_from(pair)
+                    .map_err(|_| "signed inventory pair index overflow")?)
+                    .ok_or("signed inventory lot index overflow")?;
+                let high = low.checked_add(1).ok_or("signed inventory lot index overflow")?;
+                if !self.certified_pair_at(at, low, high) {
+                    return Err("Unknown: a signed inventory continuation lacks a local strict pair certificate".into());
+                }
+                let error = self.certified_step_error_at(at, self.start + pair)
+                    .filter(|bound| *bound >= 0.0)
+                    .ok_or("Unknown: a signed inventory continuation lacks a finite strict pair error")?;
+                let point = self.difference_enclosure_on(at, low)?;
+                pair_values.push(point.add(Interval::new(-error, error)?)?);
+            }
+
+            let width = self.steps.len().saturating_add(1);
+            let mut relative = Vec::new();
+            relative.try_reserve_exact(width)
+                .map_err(|_| "Unknown: signed inventory prefix allocation failed")?;
+            relative.resize(width, Interval::point(0.0));
+            for pair in origin_index..support_last {
+                relative[pair + 1] = relative[pair].add(pair_values[pair - support_first])?;
+            }
+            for pair in (support_first..origin_index).rev() {
+                relative[pair] = relative[pair + 1].sub(pair_values[pair - support_first])?;
+            }
+            for target in target_first..=target_last {
+                let value = relative[target];
+                held = Some(held.map_or(value, |current| current.hull(value)));
+            }
+        }
+        held.ok_or_else(|| "Unknown: signed inventory continuation support is empty".into())
+    }
+
     /// Whether a difference between adjacent inventories of `lots` (clipped
     /// to the strip) crosses closed classes far from every boundary: its
     /// value is not known (`FarValues`).
@@ -1470,13 +1818,27 @@ impl PointValueStrip<'_> {
     }
 
     pub(crate) fn difference_on(&self, at: (usize, f64), low: i64) -> Result<f64> {
+        let pair = self.offset(low)?;
+        if pair >= self.steps.len() {
+            return Err("Unknown: inventory difference outside the decision's value window".into());
+        }
+        if self.cross.get(pair).is_none_or(|&crosses_class| crosses_class) {
+            return Err("Unknown: inventory difference crosses closed inventory classes".into());
+        }
         Self::interpolate(at, |node, pre| self.node_difference(node, low, pre))
     }
 
     /// Enclose the exact affine read of the published binary64 nodes at
     /// the supplied share. Errors in the share's inputs are separate.
     pub(crate) fn difference_enclosure_on(&self, (node, share): (usize, f64), low: i64) -> Result<Interval> {
-        let pair = self.start + self.offset(low)?;
+        let local_pair = self.offset(low)?;
+        if local_pair >= self.steps.len() {
+            return Err("Unknown: inventory difference outside the decision's value window".into());
+        }
+        if self.cross.get(local_pair).is_none_or(|&crosses_class| crosses_class) {
+            return Err("Unknown: inventory difference crosses closed inventory classes".into());
+        }
+        let pair = self.start + local_pair;
         let difference = |node, left_limit| -> Result<Interval> {
             let node = self.global_node(node)?;
             let scores = &self.values.scores[node];
@@ -1512,16 +1874,24 @@ impl PointValueStrip<'_> {
             return Err("invalid time window for an inventory-difference read".into());
         }
         let first = self.segment(lower)?;
-        let mut last = self.segment(upper)?;
-        if upper > lower && last.1 == 0.0 && last.0 > 0 {
-            last = (last.0 - 1, 1.0);
-        }
-        if first.0 != last.0 {
+        let upper_segment = self.segment(upper)?;
+        let (last_segment, endpoint_node) = if upper > lower
+            && upper_segment.1 == 0.0
+            && upper_segment.0 > 0
+        {
+            ((upper_segment.0 - 1, 1.0), Some(upper_segment))
+        } else {
+            (upper_segment, None)
+        };
+        if first.0 != last_segment.0 {
             return Err("Unknown: conditional time window crosses inventory-value knots".into());
         }
         let center = self.difference_enclosure_on(at, low)?;
-        let range = self.difference_enclosure_on(first, low)?
-            .hull(self.difference_enclosure_on(last, low)?);
+        let mut range = self.difference_enclosure_on(first, low)?
+            .hull(self.difference_enclosure_on(last_segment, low)?);
+        if let Some(endpoint_node) = endpoint_node {
+            range = range.hull(self.difference_enclosure_on(endpoint_node, low)?);
+        }
         let variation = range.sub(center)?;
         Ok(variation.lower.abs().max(variation.upper.abs()).next_up())
     }
@@ -2246,6 +2616,42 @@ fn statistical(line: &[f64], recursion: Option<((f64, f64), usize)>) -> (f64, f6
     statistical
 }
 
+/// The two horizons include the same settlement time and cash. Only the
+/// portion strictly between the horizons can affect their difference.
+fn funding_inclusion_difference(
+    [early, late]: [u64; 2],
+    anchor: u64,
+    closing: u64,
+    opening: u64,
+) -> Result<Interval> {
+    if early > late || closing > opening {
+        return Err("invalid Funding inclusion support".into());
+    }
+    // Positive horizons use a single inclusion threshold for both reads.
+    // The extra nanosecond allows the settlement instant itself to be open.
+    let first_threshold = u128::from(closing);
+    let last_threshold = u128::from(opening) + 1;
+    // Zero includes the disposal atom when settlement can be at the end.
+    // Include the first positive horizon to capture this discontinuity.
+    let horizons = [early, early.max(1).min(late), late];
+    let included = |time: u64, threshold| {
+        if (time == 0 && closing == 0) || u128::from(time) >= threshold { 1 } else { 0 }
+    };
+    let mut lower = 1_i32;
+    let mut upper = -1_i32;
+    for time in horizons {
+        // Between these thresholds neither indicator can change.
+        for threshold in [first_threshold, u128::from(time) + 1, u128::from(anchor) + 1] {
+            if (first_threshold..=last_threshold).contains(&threshold) {
+                let difference = included(time, threshold) - included(anchor, threshold);
+                lower = lower.min(difference);
+                upper = upper.max(difference);
+            }
+        }
+    }
+    Interval::new(f64::from(lower), f64::from(upper))
+}
+
 fn wait_difference_interval(
     terminal: &[Option<Interval>],
     holding: &[Option<Interval>],
@@ -2286,7 +2692,7 @@ fn interval_point_error(interval: Interval, point: f64) -> Option<f64> {
     bound.is_finite().then_some(bound)
 }
 
-fn wait_interpolation_rounding(left_time: f64, right_time: f64, left: f64, right: f64) -> Option<f64> {
+fn calendar_interpolation_rounding(left_time: f64, right_time: f64, left: f64, right: f64) -> Option<f64> {
     let duration = Interval::point(right_time).sub(Interval::point(left_time)).ok()?;
     if duration.lower <= 0.0 {
         return None;
@@ -2358,6 +2764,20 @@ fn wait_interpolation_rounding(left_time: f64, right_time: f64, left: f64, right
 }
 
 impl InventoryPolicy {
+    fn terminal_value_vectors(&self) -> Result<Vec<ValueVector>> {
+        self.states.iter().enumerate().map(|(index, state)| {
+            let mut terminal = state.disposal.clone();
+            for settlement in self.funding.iter().filter(|settlement| settlement.remaining_seconds <= 0.0) {
+                let cash = settlement.cash_by_state.get(index)
+                    .copied()
+                    .ok_or("terminal Funding does not cover the inventory lattice")?;
+                terminal.profit = terminal.profit.add(cash)?;
+            }
+            terminal.validate()?;
+            Ok(terminal)
+        }).collect()
+    }
+
     /// Values of the fixed published policy on the finite calendar (#407 K6,
     /// final design §10): from the authorized terminal disposal at t = 0,
     /// each Funding settlement paid at its own time on the inventory held
@@ -2534,7 +2954,7 @@ impl InventoryPolicy {
                         uncertain_jumps = uncertain_jumps.add(Interval::point(magnitude))?;
                     }
                 }
-                let rounding = wait_interpolation_rounding(
+                let rounding = calendar_interpolation_rounding(
                     left_time,
                     right_time,
                     left_point,
@@ -2568,6 +2988,14 @@ impl InventoryPolicy {
             return Err("invalid finite-horizon publication".into());
         }
         let low = (earliest_clock - window).max(0.0);
+        reserve_solver_items::<Option<Interval>>(work, count)?;
+        let strict_wait_rates = self.states.iter().map(|state| {
+            if state.reference_action.is_none() {
+                state.wait_rate_bounds
+            } else {
+                None
+            }
+        }).collect();
         let (far, clamp) = if far { (parts, None) } else { (None, parts) };
         if let Some(parts) = far {
             // Far from every boundary (`FarValues`, `transient`): the read
@@ -2597,12 +3025,13 @@ impl InventoryPolicy {
                 (0..count).filter(|&at| constants[at].is_none() && classes[at].is_none()).count());
             let values = InventoryValues {
                 horizon, lots: self.states.iter().map(|state| state.lots).collect(),
-                nodes: vec![low, now], scores: vec![score(low), at_now.clone()], errors: vec![errors.clone()],
+                nodes: vec![low, now], scores: vec![score(low), at_now.clone()],
+                terminal_values: self.terminal_value_vectors()?, errors: vec![errors.clone()],
                 // Lines: no difference departs from its chord.
                 segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; count.saturating_sub(1)]],
                 value_errors: vec![errors; 2], settlements: vec![vec![0.0; count]; 2],
                 clock_floor: earliest_clock, reference_error: vec![0.0; count], relative,
-                strict_step_errors: Vec::new(),
+                strict_step_errors: Vec::new(), strict_wait_rates,
                 // A far value is read at any time: its gain carries the far
                 // part's common rate beside its own certified error.
                 common_rate: common_rate.clone(), common_spread,
@@ -2701,28 +3130,30 @@ impl InventoryPolicy {
                 super::calendar::SOURCE_NAMES.iter().zip(&output.sources).map(|(name, total)| format!("{name} {:.3e}", total / each))
                     .collect::<Vec<_>>().join(", "));
         }
-        let strict_step_errors = match self.strict_wait_step_errors(
+        // Quote-calendar bands include empirical interpolation and
+        // quadrature estimates, so they cannot publish strict certificates.
+        // The analytical Wait producer covers only adjacent Wait states and
+        // carries exact terminal, holding, settlement-window and rounding
+        // bounds. Every other pair remains Unknown until the quote-cycle
+        // remainder is enclosed by a strict proof.
+        let strict_step_errors = self.strict_wait_step_errors(
             constraints,
             &output.nodes,
             &output.scores,
             &output.settlements,
             work,
-        ) {
-            Ok(certificates) => certificates,
-            Err(reason) => {
-                eprintln!("inventory values: local strict Wait certificates unavailable: {reason}");
-                Vec::new()
-            }
-        };
+        )?;
         let values = InventoryValues {
             horizon, lots: self.states.iter().map(|state| state.lots).collect(),
-            nodes: output.nodes, scores: output.scores, errors: output.errors,
+            nodes: output.nodes, scores: output.scores,
+            terminal_values: self.terminal_value_vectors()?, errors: output.errors,
             segment_errors: output.segment_errors, pair_bands: output.pair_bands,
             value_errors: output.value_errors, settlements: output.settlements,
             clock_floor: earliest_clock,
             // Set by the caller from the reference it publishes these with.
             reference_error: vec![0.0; count], relative, common_rate, common_spread,
             strict_step_errors,
+            strict_wait_rates,
             statistical_residual: statistical(&output.residuals[2], Some((output.statistical, output.evaluations))),
             far: None,
             unknown_constants,
@@ -4556,8 +4987,10 @@ mod tests {
             reads: Default::default(),
             nodes,
             scores,
+            terminal_values: vec![super::ValueVector::zero(); states],
             settlements,
             strict_step_errors,
+            strict_wait_rates: Vec::new(),
         }
     }
 
@@ -4852,10 +5285,12 @@ mod tests {
         let values = InventoryValues {
             horizon: nodes[16], lots: vec![-2, -1, 0, 1], clock_floor: nodes[0],
             nodes, scores, errors: errors.clone(), segment_errors: errors,
+            terminal_values: vec![super::ValueVector::zero(); 4],
             pair_bands: (0..16).map(|i| vec![0.02 * (i % 3) as f64, 0.1, 0.2]).collect(),
             value_errors: vec![vec![0.3, 0.2, 0.1, 0.0]; 17], settlements,
             reference_error: vec![0.0; 4], relative: vec![Some(0.0); 3],
             strict_step_errors: Vec::new(),
+            strict_wait_rates: Vec::new(),
             common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0),
             far: None, unknown_constants: Some(vec![None, None, Some(0), Some(0)]), reads: Default::default(),
         };
@@ -4867,7 +5302,14 @@ mod tests {
         assert_eq!(serde_json::to_string(&values).unwrap(), payload);
         let recovered: InventoryValues = serde_json::from_str(&payload).unwrap();
         let boundary = InventoryBoundary {
-            terminal: Vec::new(), funding: Vec::new(), maximum_solver_work: 1, poisson_tail_tolerance: 0.1,
+            terminal: [-2_i64, -1, 0, 1].into_iter().map(|lots| super::InventoryTerminal {
+                lots,
+                disposal: super::ValueVector::zero(),
+                arriving_potential_money: Interval::point(0.0),
+                point: Some(super::ValueVector::zero()),
+                wealth: None,
+            }).collect(),
+            funding: Vec::new(), maximum_solver_work: 1, poisson_tail_tolerance: 0.1,
             maximum_command_attempts: 0,
         };
         let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
@@ -4924,6 +5366,7 @@ mod tests {
         let tiny = InventoryValues {
             nodes: vec![0.0, 1e-309, 2e-309, 3e-309, 4e-309],
             scores: [0.0, 1.5, 3.0, 3.5, 4.0].map(|step| vec![0.0, step]).to_vec(),
+            terminal_values: vec![super::ValueVector::zero(); 2],
             lots: vec![0, 1], errors: vec![vec![0.0; 2]; 4],
             segment_errors: vec![vec![0.0; 2]; 4], value_errors: vec![vec![0.0; 2]; 5],
             pair_bands: vec![vec![0.0]; 4], settlements: vec![vec![0.0; 2]; 5], relative: vec![Some(0.0)],
@@ -4946,10 +5389,12 @@ mod tests {
         let errors = vec![0.0; 4];
         let at = |clock: f64, now: f64| InventoryValues {
             horizon: 20.0, lots: lots.clone(), nodes: vec![0.0, now], scores: vec![scores(0.0), scores(now)],
+            terminal_values: vec![super::ValueVector::zero(); 4],
             errors: vec![errors.clone()], segment_errors: vec![errors.clone()], pair_bands: vec![vec![0.0; errors.len() - 1]],
             value_errors: vec![errors.clone(), errors.clone()],
             settlements: vec![vec![0.0; 4]; 2], clock_floor: clock, reference_error: vec![0.0; 4],
             strict_step_errors: Vec::new(),
+            strict_wait_rates: Vec::new(),
             relative: vec![Some(1.0e-3); 3], common_rate: vec![Some(1.0e-2); 4], common_spread: vec![Some(5.0e-3); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             reads: Default::default(),
         };
@@ -4976,10 +5421,12 @@ mod tests {
         let errors = vec![small, small, small, large];
         let values = InventoryValues {
             horizon: 20.0, lots, nodes: vec![0.0, 10.0, 20.0], scores: vec![scores(0.0), scores(10.0), scores(20.0)],
+            terminal_values: vec![super::ValueVector::zero(); 4],
             errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
             pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors],
             settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
             strict_step_errors: Vec::new(),
+            strict_wait_rates: Vec::new(),
             reads: Default::default(),
         };
         values.prepare_reads(&mut usize::MAX).unwrap();
@@ -5012,10 +5459,12 @@ mod tests {
             let values = InventoryValues {
                 horizon: 20.0, lots: vec![-1, 0, 1, 2], nodes: vec![0.0, 10.0, 20.0],
                 scores: vec![scores(0.0), scores(10.0), scores(20.0)],
+                terminal_values: vec![super::ValueVector::zero(); 4],
                 errors: vec![errors.clone(), errors.clone()], segment_errors: vec![errors.clone(), errors.clone()],
                 pair_bands: vec![vec![0.0; errors.len() - 1]; 2], value_errors: vec![errors.clone(), errors.clone(), errors.clone()],
                 settlements: vec![vec![0.0; 4]; 3], clock_floor: 10.0, reference_error: vec![0.0; 4], relative: vec![Some(0.0); 3], common_rate: vec![Some(0.0); 4], common_spread: vec![Some(0.0); 4], statistical_residual: (0.0, 0.0), far: None, unknown_constants: None,
                 strict_step_errors: Vec::new(),
+                strict_wait_rates: Vec::new(),
                 reads: Default::default(),
             };
             values.prepare_reads(&mut usize::MAX).unwrap();

@@ -285,6 +285,64 @@ impl RiskMandate {
         self.quote_sides
             .is_some_and(|s| if side > 0 { s.bid } else { s.ask })
     }
+
+    /// Additional ordinary quote lots inside the currently reachable hard
+    /// exposure domain. Model support, the signed net cap and a fixed gross
+    /// authorization all constrain this result. Account margin and
+    /// price-specific venue filters are applied by the caller at the actual
+    /// candidate price. Economic capital-time remains a scored path resource.
+    pub(crate) fn quote_capacity_lots(
+        &self,
+        side: i8,
+        reachable_atoms: (i64, i64),
+        current_gross_atoms: i64,
+        lot_atoms: i64,
+        supported_inventory_lots: i64,
+    ) -> Result<Option<i64>> {
+        if !matches!(side, -1 | 1)
+            || reachable_atoms.0 > reachable_atoms.1
+            || current_gross_atoms < 0
+            || lot_atoms <= 0
+            || supported_inventory_lots < 0
+            || reachable_atoms.0 % lot_atoms != 0
+            || reachable_atoms.1 % lot_atoms != 0
+            || current_gross_atoms % lot_atoms != 0
+        {
+            return Err("invalid authorized quote-domain inputs".into());
+        }
+        self.validate()?;
+        if !self.allows_side(i64::from(side)) {
+            return Ok(None);
+        }
+
+        let lot = i128::from(lot_atoms);
+        let support_atoms = i128::from(supported_inventory_lots) * lot;
+        let (low, high) = (i128::from(reachable_atoms.0), i128::from(reachable_atoms.1));
+        let support_room = if side > 0 {
+            support_atoms - high
+        } else {
+            support_atoms + low
+        };
+        let net_room = self.max_absolute_quantity_atoms.map_or(i128::MAX, |limit| {
+            if side > 0 {
+                i128::from(limit) - high
+            } else {
+                i128::from(limit) + low
+            }
+        });
+        let gross_room = match self.max_gross_quantity_atoms {
+            GrossQuantityLimit::AccountResources => i128::MAX,
+            GrossQuantityLimit::Unauthorized => 0,
+            GrossQuantityLimit::Fixed(limit) => {
+                i128::from(limit) - i128::from(current_gross_atoms)
+            }
+        };
+        let capacity = (support_room.min(net_room).min(gross_room).max(0) / lot)
+            .min(i128::from(i64::MAX));
+        let capacity = i64::try_from(capacity).map_err(|_| "authorized quote capacity overflow")?;
+        Ok(Some(capacity))
+    }
+
     fn exceeds_net_limit(&self, magnitude: i128) -> bool {
         self.max_absolute_quantity_atoms
             .is_some_and(|cap| magnitude > i128::from(cap))

@@ -276,7 +276,13 @@ impl TerminalExitRow {
         } else {
             None
         };
-        Ok(InventoryTerminal { lots: self.inventory_lots, disposal, point: self.point_disposal(opening_mark_point), wealth })
+        Ok(InventoryTerminal {
+            lots: self.inventory_lots,
+            disposal,
+            arriving_potential_money: self.arriving_potential_money,
+            point: self.point_disposal(opening_mark_point),
+            wealth,
+        })
     }
 }
 
@@ -356,7 +362,7 @@ impl TerminalExitEvidence {
         // the Learner's fingerprint of every input they are built from; the
         // rows themselves are never serialized for a fingerprint.
         let evidence = Self {
-            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v2", opening_mark_domain, &values))?,
+            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v3", opening_mark_domain, &values))?,
             opening_mark_money_per_lot: opening_mark_domain,
             scope,
         };
@@ -369,7 +375,7 @@ impl TerminalExitEvidence {
         if self.scope.operating_end_ns != operating_end_ns
             || self.opening_mark_money_per_lot.lower <= 0.0
             || self.terminal_values_sha256 != fingerprint(&(
-                "terminal-exit-reduce-only-values-v2", self.opening_mark_money_per_lot, values,
+                "terminal-exit-reduce-only-values-v3", self.opening_mark_money_per_lot, values,
             ))?
         {
             return Err("Unknown: terminal exit evidence differs from the continuation terminal values or deadline".into());

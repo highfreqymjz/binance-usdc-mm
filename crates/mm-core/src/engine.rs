@@ -2723,6 +2723,7 @@ impl State {
             terminal: vec![InventoryTerminal {
                 lots: 0,
                 disposal: ValueVector::zero(),
+                arriving_potential_money: Interval::point(0.0),
                 point: Some(ValueVector::zero()),
                 wealth: Some(crate::control::inventory::TerminalWealthMoments {
                     mean: Interval::point(0.0),
@@ -4516,22 +4517,24 @@ impl State {
             .ok_or("no eligible official fee schedule")?;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
+        let current_gross_atoms = crate::risk::GrossQuantityLimit::funding_quantity(
+            self.ledger.position,
+            low,
+            high,
+        )?;
         let legal = |side: i8| -> Result<Option<i64>> {
-            if !self.config.mandate.allows_side(i64::from(side)) {
+            let Some(room) = self.config.mandate.quote_capacity_lots(
+                side,
+                account.reachable,
+                current_gross_atoms,
+                units.lot,
+                support.maximum_inventory_lots,
+            )? else {
                 return Ok(None);
-            }
-            let mut max_lots = (contract.limits.max_quantity / units.lot)
-                .min(support.maximum_order_lots);
-            let reach = if side > 0 {
-                support.maximum_inventory_lots.saturating_sub(high / units.lot)
-            } else {
-                support.maximum_inventory_lots.saturating_sub((-low) / units.lot)
             };
-            max_lots = max_lots.min(reach);
-            if let Some(limit) = self.config.mandate.max_absolute_quantity_atoms {
-                let room = if side > 0 { limit - high } else { limit + low };
-                max_lots = max_lots.min(room / units.lot);
-            }
+            let max_lots = room
+                .min(support.maximum_order_lots)
+                .min(contract.limits.max_quantity / units.lot);
             self.margin_headroom_lots(account, side, max_lots.max(0))
         };
         let bid_lots = legal(1)?;
@@ -4573,10 +4576,21 @@ impl State {
                     }
                     Action::Reduce { .. } => return None,
                 };
-                Some(crate::control::select::PendingCommand {
+                let managed = self.orders.get(&key.id);
+                let side = post.map(|(side, _, _)| side)
+                    .or_else(|| managed.and_then(|order| i8::try_from(order.order.side).ok()));
+                let Some(side @ (-1 | 1)) = side else {
+                    return Some(Err("pending economic command has no Core order side"));
+                };
+                Some(Ok(crate::control::select::PendingCommand {
                     command_id,
                     order_id: key.id,
                     operation,
+                    side,
+                    booked_filled_lots: managed.map_or(0, |order| order.order.filled / units.lot),
+                    fully_filled_generation: managed.filter(|order| {
+                        order.order.terminal && order.order.filled == order.order.total
+                    }).map(|order| order.generation),
                     order_generation: key.generation,
                     new_generation,
                     decision_ns: intent.decision_certificate.as_ref()
@@ -4585,8 +4599,8 @@ impl State {
                     sent_ns: intent.sent_ns,
                     post,
                     amend,
-                })
-            }).collect(),
+                }))
+            }).collect::<std::result::Result<Vec<_>, _>>()?,
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             own_price_bounds: account.obligations.values().flat_map(|order| {
                 order.prices.iter().map(|price| (order.side as i8, price / units.tick))
@@ -4712,18 +4726,27 @@ impl State {
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
-                    let [command] = plan.commands.as_slice() else {
-                        return Err("live plan needs exactly one command".into());
-                    };
-                    if matches!(command.action, Action::Post { .. } | Action::Amend { .. })
-                        && self.config.mandate.operating.is_none()
-                    {
-                        return Err("ordinary risk requires operating authorization".into());
+                    if plan.commands.is_empty() {
+                        return Err("live plan has no executable command".into());
                     }
-                    self.quote_gate_for_model(&command.action, now_ns, Some(model), Some(&account.obligations))?;
+                    for command in &plan.commands {
+                        if matches!(command.action, Action::Post { .. } | Action::Amend { .. })
+                            && self.config.mandate.operating.is_none()
+                        {
+                            return Err("ordinary risk requires operating authorization".into());
+                        }
+                        self.quote_gate_for_model(
+                            &command.action,
+                            now_ns,
+                            Some(model),
+                            Some(&account.obligations),
+                        )?;
+                    }
                     let preview = self.preview_plan(plan, now_ns, review_ns)?;
-                    if preview.commands.get(&command.id).is_none_or(|intent| intent.status != CommandStatus::Prepared) {
-                        return Err("candidate could not activate under current order obligations".into());
+                    if plan.commands.iter().any(|command| preview.commands.get(&command.id)
+                        .is_none_or(|intent| intent.status != CommandStatus::Prepared))
+                    {
+                        return Err("candidate command could not activate under current order obligations".into());
                     }
                     Ok(())
                 },
@@ -4796,7 +4819,8 @@ impl State {
         let crate::control::select::Choice::Candidate(index) = record.decision.choice else {
             return Err("only a decision that chose an action is revalued".into());
         };
-        let kind = &record.decision.evaluated.get(index).ok_or("decision lacks its chosen candidate")?.candidate.kind;
+        let candidate = &record.decision.evaluated.get(index)
+            .ok_or("decision lacks its chosen candidate")?.candidate;
         let now_ns = record.decision.now_ns;
         self.check_model_contract(model)?;
         let market = self.market.as_ref().ok_or("no market state")?;
@@ -4804,7 +4828,7 @@ impl State {
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let decision = crate::control::select::optimize_live_quotes(
             &inputs, model, control, record.decision.review_ns, std::time::Instant::now(), check_solver_resources,
-            |_, _| Err("a revaluation sends nothing".into()), Some((kind, record.decision.live_surface.as_ref().and_then(|surface| surface.follower.as_ref()))), None,
+            |_, _| Err("a revaluation sends nothing".into()), Some(candidate), None,
         )?;
         if let crate::control::select::Choice::Unknown(reason) = &decision.choice {
             return Err(reason.clone());
@@ -5400,26 +5424,35 @@ impl State {
                     if record.decision.selected_plan(&inputs)? != record.plan {
                         return Err("economic plan does not match the committed desired state".into());
                     }
-                    let [command] = record.plan.commands.as_slice() else {
-                        return Err("economic plan needs one command".into());
-                    };
-                    if certificate.risk_increasing != matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+                    let risk_increasing = record.plan.commands.iter().any(|command| {
+                        matches!(command.action, Action::Post { .. } | Action::Amend { .. })
+                    });
+                    if certificate.risk_increasing != risk_increasing {
                         return Err("economic certificate misclassifies command risk".into());
                     }
-                    match &command.action {
-                        Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
-                            // A Cancel is also admitted as the protection of
-                            // an order whose queue has no law at this cut.
-                            let protective = matches!(command.action, Action::Cancel { .. })
-                                && record.decision.protective_cancel_matches(chosen);
-                            if working_transition_cut.is_none()
-                                || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
-                                || !(record.decision.economic_admission_matches(chosen) || protective)
-                            {
-                                return Err("economic command lacks a positive live advantage estimate".into());
-                            }
-                        }
-                        Action::Reduce { .. } => return Err("unexpected reduce in economic quote plan".into()),
+                    if record.plan.commands.len() > 2 || record.plan.commands.iter().any(|command| {
+                        matches!(command.action, Action::Reduce { .. })
+                    }) {
+                        return Err("economic quote plan has an unsupported command set".into());
+                    }
+                    let paired_posts = if let [first, second] = record.plan.commands.as_slice() {
+                        matches!((&first.action, &second.action),
+                            (Action::Post { side: first_side, .. }, Action::Post { side: second_side, .. })
+                                if first_side != second_side)
+                    } else {
+                        false
+                    };
+                    if record.plan.commands.len() == 2 && !paired_posts {
+                        return Err("multi-command economic plan must be a two-sided Post pair".into());
+                    }
+                    let protective = record.plan.commands.len() == 1
+                        && matches!(record.plan.commands[0].action, Action::Cancel { .. })
+                        && record.decision.protective_cancel_matches(chosen);
+                    if working_transition_cut.is_none()
+                        || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
+                        || !(record.decision.economic_admission_matches(chosen) || protective)
+                    {
+                        return Err("economic command lacks a positive live advantage estimate".into());
                     }
                 }
                 if certificate.risk_increasing {

@@ -2049,11 +2049,13 @@ impl DecisionLabels {
         };
         let original = label.generation?;
         let receipt = label.command_id.and_then(|id| state.commands.get(&id))
-            .and_then(|intent| intent.receipt.as_ref());
-        if !receipt.is_some_and(|receipt| receipt.outcome == mm_core::engine::ReceiptOutcome::Accepted) {
-            return Some(original);
+            .and_then(|intent| intent.receipt.as_ref())?;
+        use mm_core::engine::ReceiptOutcome;
+        match receipt.outcome {
+            ReceiptOutcome::Rejected | ReceiptOutcome::AmendCancelled => return Some(original),
+            ReceiptOutcome::Accepted => {}
         }
-        let effective_ms = receipt?.effective_ms?;
+        let effective_ms = receipt.effective_ms?;
         let closed = label.closed.as_ref()?;
         let clock = label.execution_clock?;
         clock.history_window_ms(label.decided_ns, closed.observed_ns)?;
@@ -2092,6 +2094,122 @@ impl DecisionLabels {
         if let Some(other) = &label.other {
             return Self::generation_unfilled(state, other.order_id, other.generation);
         }
+        Ok(true)
+    }
+
+    /// Check the venue-committed generation against the frozen exposure.
+    /// A replacement generation is eligible only when the accepted amend's
+    /// effective interval proves it was active by the exposure end.
+    fn fill_generation_match(&self, order_id: u64, generation: u64, state: &State) -> Option<bool> {
+        if order_id != self.order_id {
+            return Some(self.other.as_ref().is_some_and(|other| {
+                other.order_id == order_id && other.generation == Some(generation)
+            }));
+        }
+        let original = self.generation?;
+        let Some(replacement) = self.amend_generation else {
+            return Some(generation == original);
+        };
+        let endpoint_generation = Self::label_execution_generation(self, state)?;
+        Some(generation == original
+            || endpoint_generation == replacement && generation == replacement)
+    }
+
+    /// Reconstruct settled cumulative bookings when the learner missed WAL
+    /// records. The latest terminal certifies the full order identity set;
+    /// each execution still needs frozen-cut, endpoint and generation proof.
+    fn recover_settled_fills(&mut self, index: usize, state: &State) -> mm_core::Result<bool> {
+        let label = &self.labels[index];
+        let lot = state.config.contract.units().lot;
+        if lot <= 0 {
+            return Ok(false);
+        }
+        let orders = [
+            Some(label.order_id),
+            label.other.as_ref().map(|other| other.order_id),
+        ];
+        let mut recovered = Vec::new();
+        for order_id in orders.into_iter().flatten() {
+            let Some(managed) = state.orders.get(&order_id) else {
+                return Ok(false);
+            };
+            // The durable terminal is for the order's latest generation. A
+            // label can end at an earlier generation when subsequent writes
+            // arrived while its WAL segment was unavailable. Use the latest
+            // terminal only to certify that Core's cumulative identity set is
+            // complete, then attribute each booking below against the frozen
+            // exposure generation and clock.
+            let Some(terminal) = Self::settled_generation(
+                state, order_id, Some(managed.generation),
+            )? else {
+                return Ok(false);
+            };
+            if !managed.order.terminal || managed.order.filled != terminal.filled {
+                return Ok(false);
+            }
+            let mut quantity = 0_i64;
+            for (id, amount) in managed.order.trades_in(0, u64::MAX) {
+                let Some(trade) = state.ledger.lookup_trade(id)? else {
+                    return Ok(false);
+                };
+                if trade.managed_order_id != Some(order_id) || trade.quantity != amount
+                    || amount <= 0 || amount % lot != 0
+                {
+                    return Ok(false);
+                }
+                quantity = quantity.checked_add(amount).ok_or("recovered fill quantity overflow")?;
+                if label.fills.contains(&id)
+                    || label.other.as_ref().is_some_and(|other| other.fills.contains(&id))
+                {
+                    continue;
+                }
+                let fill = UnplacedFill {
+                    sequence: 0,
+                    state_sequence: 0,
+                    recovered_booking: true,
+                    order_id,
+                    generation: trade.managed_order_generation,
+                    native_trade_id: trade.native_trade_id,
+                    trade_id: id,
+                    execution_ms: trade.execution_ms,
+                    received_ns: None,
+                    price: trade.price,
+                    side: trade.side,
+                    lots: amount / lot,
+                };
+                let already_pending = if let Some(pending) = self.unplaced_fills
+                    .iter_mut().find(|pending| pending.trade_id == id)
+                {
+                    if pending.order_id != order_id {
+                        return Err("recovered fill identity conflicts with its pending order".into());
+                    }
+                    *pending = fill;
+                    true
+                } else {
+                    false
+                };
+                match label.fill_time_match(fill) {
+                    FillTimeMatch::Outside => continue,
+                    FillTimeMatch::Uncertain => return Ok(false),
+                    FillTimeMatch::Inside => {}
+                }
+                let Some(generation) = fill.generation else {
+                    return Ok(false);
+                };
+                match label.fill_generation_match(order_id, generation, state) {
+                    Some(false) => continue,
+                    None => return Ok(false),
+                    Some(true) => {}
+                }
+                if !already_pending {
+                    recovered.push(fill);
+                }
+            }
+            if quantity != terminal.filled {
+                return Ok(false);
+            }
+        }
+        self.unplaced_fills.extend(recovered);
         Ok(true)
     }
 
@@ -2297,7 +2415,6 @@ impl DecisionLabels {
     ) -> mm_core::Result<()> {
         let mut index = 0;
         while index < self.labels.len() {
-            let uncertain_fill = self.place_pending_fills(index);
             let label = &self.labels[index];
             let Some(closed) = label.closed.as_ref().filter(|closed| {
                 !closed.effect_pending && label.command_sent_by_end(state, closed.observed_ns)
@@ -2317,13 +2434,26 @@ impl DecisionLabels {
             });
             // On a continuous WAL, Core terminal settlement guarantees the
             // executions were booked and seen by this learner. After a gap,
-            // only a newly observed complete history or cumulative zero can
-            // certify quantity. An identified print still needs that coverage.
+            // a complete history, cumulative zero or the recovered settled
+            // order's booking identities must certify quantity.
             let terminal_complete = !closed.needs_history
                 && terminal_settled && (is_print || clock_covers_step);
-            let fills_final = closed.fills_final || no_fills || history || terminal_complete;
-            let cannot_order = !closed.needs_history && terminal_settled && !fills_final;
-            if cannot_order || (fills_final && uncertain_fill) {
+            let needs_history = closed.needs_history;
+            let ready = closed.fills_final || no_fills || history || terminal_complete;
+            let recovered = !ready && needs_history && clock_covers_step
+                && self.recover_settled_fills(index, state)?;
+            let uncertain_fill = self.place_pending_fills(index, state);
+            if uncertain_fill {
+                // Keep the label open while exact time or generation
+                // attribution is unresolved. A settled quantity alone cannot
+                // turn an ambiguous booking into a zero-fill label.
+                self.labels[index].closed.as_mut().expect("closed label").fills_final = false;
+                index += 1;
+                continue;
+            }
+            let fills_final = ready || recovered;
+            let cannot_order = !needs_history && terminal_settled && !fills_final;
+            if cannot_order {
                 let count = if is_print {
                     &mut self.counts.unidentified_generation_labels
                 } else {
@@ -2333,6 +2463,7 @@ impl DecisionLabels {
                 self.censor(index, state)?;
                 continue;
             }
+            let label = &self.labels[index];
             let awaiting_endpoint = (label.filled_lots > 0
                 || label.other.as_ref().is_some_and(|other| other.filled_lots > 0))
                 && !label.endpoint_interrupted && state.clock_ns < label.endpoint_ns;
@@ -2377,7 +2508,7 @@ impl DecisionLabels {
 
     /// Consume placed identities once. Keep incomplete evidence until the
     /// ledger can revise it or a complete history requires censoring.
-    fn place_pending_fills(&mut self, index: usize) -> bool {
+    fn place_pending_fills(&mut self, index: usize, state: &State) -> bool {
         let label = &mut self.labels[index];
         if label.closed.as_ref().is_none_or(|closed| closed.fills_final) {
             return false;
@@ -2395,18 +2526,33 @@ impl DecisionLabels {
                 self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
                 return false;
             }
-            if fill.generation.is_some_and(|generation| !label.covers_generation(
-                &mm_core::joint::control::OrderKey { id: fill.order_id, generation },
-            )) {
-                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
-                return false;
-            }
             match label.fill_time_match(*fill) {
                 FillTimeMatch::Outside => {
                     self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
                     false
                 }
-                FillTimeMatch::Inside if label.attribute_fill(*fill) => false,
+                FillTimeMatch::Inside => {
+                    if let Some(generation) = fill.generation {
+                        match label.fill_generation_match(fill.order_id, generation, state) {
+                            Some(false) => {
+                                self.counts.fills_outside_labels =
+                                    self.counts.fills_outside_labels.saturating_add(1);
+                                return false;
+                            }
+                            None => {
+                                uncertain = true;
+                                return true;
+                            }
+                            Some(true) => {}
+                        }
+                    }
+                    if label.attribute_fill(*fill) {
+                        false
+                    } else {
+                        uncertain = true;
+                        true
+                    }
+                }
                 _ => {
                     uncertain = true;
                     true

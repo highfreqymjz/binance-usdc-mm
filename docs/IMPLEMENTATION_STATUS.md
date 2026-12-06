@@ -1,15 +1,69 @@
 # 当前实施交接（非设计文档）
 
-## 2026-12-05 #409 K8 迟到回报、恢复水位与适用范围（工作树基线 f8ade08e，NotVerified）
+## 2026-12-05 遗留清理（select.rs 死代码删除；cargo check 未全绿因 kernel.rs 并行编辑中）
+
+- 按 #411 "被替代路径实际删除"与独立审计 F4b，从 `select.rs` 删除已无生产消费者的旧行估值链：`Search::value_legacy`、`LiveScan::value_inventories`/`fill_forecast_inventories`/`value_action`/`branch`/`fill_forecast`/`side_discretization`、`Valued`/`Gain` 结构、`Search::errors`/`inventory_reads_certified`/`valued`/`relaxed`/`uncertified_negative` 字段及其 omission（`advantage_relaxation`/`empirically_negative`）。
+- 删除已硬关的行缓存机制全部残体：`remember`/`MAX_CACHED_ROWS`/`RowCertificate`/`SurfaceBranch`/`quota_range`/`costs`/`seed_floor`/`pruned_upper`/`pruned_single`/`unchanged_review`/`single_post_change` 路径，及 `SurfaceHistory` 的只写字段 `coordinates`/`review`/`continuation`/`inventory_values` 与 `SurfaceReview`/`SurfaceCoordinates` 结构和其唯一测试。`SurfaceHistory` 只保留 `condition`（首达核共享）与 `preferred`（行排序提示，仍有读写）。
+- 删除 `kernel/joint_fill.rs` 中已无生产消费者的 `TerminalLaw::fill_price_moments`（独立审计 F7/F10：`fill_price_moments` 无调用者，`economic_fill_moments` 仍由生产路径 `Search::difference` 使用，保留）。`fill_price_residual` 字段仍由行 838 及构造函数使用，保留。
+- 保留：真实订单/账务/恢复/授权/保护路径全部未动；`live_status` 六标签结构保留（`chosen_certified` 现接 `winner.certified`，其真值来源仍待实现者按审计 F3 收紧）；`relaxed_row_bounds` 等仍被测试与其余路径使用的函数保留。
+- `cargo check -p mm-core` 中 select.rs 已无错误与警告；kernel.rs/joint_fill.rs/calendar.rs/inventory.rs 的 7–8 个错误与 2 个警告来自并行编辑中的其他文件（非本轮删除引入），需其实现者闭合后全 crate 才能编译。`git diff --check` 通过。未运行测试或部署。
+
+## 2026-12-05 #407 K7 当前工作树状态（NotVerified）
+
+- 带符号动作差现保留同一库存跨停止时间的参考续值差。解析 Wait 用持有流与同一 Funding 结算窗口界定该项，Funding 现金按授权晶格上的库存读取。未决尾续值使用尾段实际计价终点。普通报价参考仍缺异时严格界。
+- 赢家、排序与发送前复验使用同一优势区间，已删除赢家占位的零误差字段。双侧 Post 域可能开放时，未覆盖的联合搜索会标记为 `ranking_unproven`，即使没有可评分的单边候选。
+- 终端责任仍仅覆盖可能成交、费用及库存处置。终点后的撤单在途风险和资本占用仍待按实际终端策略入界，当前不能验收普通工作单的完整优势证书。
+
+- 当前生产入口已是 `engine → optimize_live_quotes → Search::value → JointEconomicScorer::difference → TerminalLaw::economic_difference`。候选和 Keep/Wait 基准在同一 Core cut 与停止边界下直接形成带符号经济差。续值回调读取 `InventoryValues::strict_difference_support`，终点使用带符号终端责任差，非终点逐段要求被读取的相邻库存对具有严格误差界；下界为正才进入赢家。
+- 严格库存差生产者只从解析 Wait 续值发布相邻 Wait/Wait 差分证书，覆盖终端值、持有流、Funding 时间窗与插值舍入。报价日历的 `output.errors` 和 `output.segment_errors` 含经验插值/求积估计，生产路径不再把它们写入 `strict_step_errors`；引用报价状态的相邻差保持 Unknown，直到周期余项获得严格界。
+- 当前 Core 联合事件 producer 仍将公开事件后继标记为 `Unidentified`，因此 Mark、FIFO 服务、命令竞争与 Funding 的联合路径只能由保守未决尾界估值。双侧 follower 搜索仍在 `scan_posts` 跳过，单边每个合法数量仍独立建立联合核，有证分块上界也未接入。`ranking_unproven` 会反映未覆盖搜索，但 K7 联合搜索未完成。
+- Engine 已将被选命令送入既有 desired state、Order Diff、最新切面复验及 durable Attempt 流程，成交事件更新 Core 事实并触发重评入口。由于联合后继和双侧搜索缺口，尚不能验收真实双侧补单及完整责任下的持续报价。
+- 未决 Amend 的终端责任现以四种去重 bundle 覆盖旧代保留、替代代生效、两代均无及两代都可能贡献成交现金流；终端现金和 Maker 名义额按各代价格分别计入。该组合包络保守覆盖旧代与替代代先后成交，不代表联合市场后继已经识别。
+- Agent 3 仍为 0/7 可验证完成项，整体 NotVerified。按用户要求未运行测试或编译；本轮核对并收紧严格证书的生产发布范围，修复 Amend 终端订单责任，并静态确认成交后的立即重评链路已有实现。
+
+## 2026-12-05 #407 K6 联合核接管继续（95dff249，NotVerified）
+
+- 上一轮只收紧了已接受分支的步内残差包络，代码量和覆盖面不足以称为修复。本轮确认核心生产缺口仍在数据路径：`CycleTruncation` 只保留合并接受分支的累计结束库存边际和时间矩，`CycleRow` 只保留每行的全周期库存边际和时间矩；`CalendarTables` 的 `by_row` 只包含无限期表。有限期消费者因此无法生成实际 `CycleAllocation` 下的时间格 × 后继库存质量与一阶矩。
+- `calendar.rs::accepted_ramp_read_bounds` 为每个接受行各排序两次后继区间。本轮工作计量现覆盖逐行排序复杂度，不再把该部分只按线性扫描记账。它不改变残差数学，也不补足缺失的联合律。
+- 后续实现必须在 `calendar_collocation` 保留有限期的首事件行条件续值，并在周期截断中将实际分配映射到每行、每库存、每时间格的质量和矩，再以此组装真实 Volterra 块。现有 `truncated_time_law` 不能作为替代，因为其输入没有实际分配。
+- 本轮仅做源码追踪和 `git diff --check`，未运行测试或编译。K6 八项验收仍为 0/8，整体目标保持 NotVerified。
+
+## 2026-12-05/06 独立审计 #411/#408（审计人 Claude，基线 95dff249 + 当时工作树快照，完整报告见 [docs/handoff/INDEPENDENT_AUDIT_411_408.md](handoff/INDEPENDENT_AUDIT_411_408.md)）
+
+- 因果链核对确认：`JointEconomicScorer` → `Search::value` → `joint.difference` → `economic_core_review_from` → `TerminalLaw::economic_difference` → 赢家 `AdvantageBound` → `economic_admission_matches` → `apply_decision` 复验 → prepare/durable/session 发送已是真实生产调用链；`value_legacy`/`LiveScan::value_inventories` 已 `#[cfg(test)]`。联合核现金用真实 Official Mark 原子，费用与成交条件价格残差已进入 `PathEconomics` 与终端余责。K8 恢复语义（缺段回补、代际归属、已用授权不重置）核对通过。
+- **FAIL 项**：(1) `chosen_certified: chosen.is_some()` 与赢家 `error: 0.0` 把经验估计冒充严格证书，`positive_economic_advantage` 标签当前不可信（select.rs StatusFacts/live_status）；(2) `AdvantageBound` 字段改名（`advantage/error` → `lower_bound/upper_bound`，`deny_unknown_fields`）会破坏旧 checkpoint/WAL 决策记录反序列化，同版重启恢复为已知破坏；(3) 行缓存剪枝硬关（`cache_rows = false`）但 transport/prune/remember/`held_history` 机制未删；(4) 状态页此前"无生产调用点/拒绝候选"的表述与当前代码不符（strict 门已移除）。
+- **NotVerified 项**：联合核全部公开后继仍为 `Unidentified`，不存在已认证正优势路径；`fill_price_moments`/独立 `economic_public_review_from` 入口仍无消费者；赢家冻结前瞻标签仍走 BBO 中价（评分用 Mark），K8 校准闭环未成立；`forward_error` 作为估计误差进入发布容差但未标注"估计 vs 严格界"；双侧 follower 候选静默跳过无 omission 归因。#408 全部实盘项维持 NotVerified（未部署，前置未满足）。
+- #411 不能关闭。最小修复顺序与逐项判定见审计报告。本审计未运行编译/测试/部署；行号以审计时快照为准。
+
+## 2026-12-05 #410 K4/K9 统一经济消费与合法仓位域（本地，NotVerified）
+
+- 当前 Live 候选消费者使用联合经济评分接口，按实际 Official Mark、成交、费用、Funding、持仓路径风险、请求数及资本秒计算候选相对 Keep/Wait 的差值。Live 价格/队列扫描不再要求固定库存点方差，避免用该代理挡住联合风险核。预算尾部仍由条件续值回调承担，未把 Markout 诊断项并入现金。
+- 本轮额度续值只在机会律和实际窗口可由同一个固定窗口与相同命令成本表示时读取 (W(n,v)-W(n-k,v))，并按真实剩余额度与重置时间读取发布轨迹。轨迹覆盖窗口的完整请求容量，资源不足或多窗口/混合成本无法识别时，候选保持 Unknown。额度续值给出非零成本时，Live 联合评分停用对应请求的直接影子价格项，避免重复收费；成本为零时仍保留经授权的请求率价格。
+- 新增的仓位上限接口将已在途责任之后的方向性余量合并净仓授权、总责任授权和模型库存支持；Core 再以实际账户可用保证金及真实候选价格复核。Live 搜索仍枚举该合法域中的数量，使数量由候选经济差决定。既有最大损失、保证金、保护和发送前检查继续作为硬条件。
+- 联合事件生成和终端余责仍有未识别后继，尚不能证明所有生产路径均有完整条件支持或全域最优。按要求未运行测试或编译，仅做源码及差异检查；#410 整体仍为 NotVerified。
+
+## 2026-12-05 #407 K7 工作单续值与 Live Search（基线 95dff249，NotVerified）
+
+- 本轮目标是把共同停止律、真实工作单续值、带符号动作差、双侧价量联合搜索及认证赢家的 Diff 接入作为一个生产闭环。检查的现有入口为 `engine` 的 Live 决策 → `select::optimize_live_quotes` → `score_live_candidates` / `Search`。
+- 修复 `PointValueStrip::difference_variation_on` 在上界恰为结算节点时只包住结算前左极限的问题。窗口含该端点时，现在把节点后值也纳入相邻库存差范围；区间仍跨越多个线性段时返回 `Unknown`。
+- `Search::value` 现对合法单命令候选调用 `JointEconomicScorer`，以 `economic_core_review_from` 从 Core 切面构造候选和 Keep/Wait 的共同 `WorkSettlement` 核，使用 `TerminalLaw::economic_difference` 直接比较路径奖励和共同支持，并将同核成交矩作为预测。Wait/Keep 的成交矩也读同一联合核。`AdvantageBound` 改为公开下界/上界，赢家资格检查完整区间的正下界。
+- 联合核类型可表示成交、在途命令和双侧订单状态，但当前 Core producer 给全部公开事件后继标记 `Unidentified`，不能提供生产成交路径、Official Mark 与 Funding 的联合条件后继。非终点停止还会读取非零剩余时间库存续值，`JointEconomicScorer::difference` 当前将此类读数标记为未严格认证，`Search::value` 因而拒绝候选。`certified_pair_at()` 和 `signed_pair_error_at()` 尚未接入这个新的 `Search::value` 生产评分路径。
+- 生产 `Search::value` 对跟随的双侧候选直接返回未估值；价量循环虽计算双侧组合域，但当前组合均留作未覆盖。单边每个合法数量也分别调用联合核，尚未把共同服务尾部、矩和经济差折叠为共享数量前缀。候选块的旧排序缓存剪枝已停用，有证块上界剪枝尚未接入。正赢家只能基于已估单边候选，排名未证状态须准确保留。
+- `engine` 的事实帧重估、过期决策丢弃和 `apply_decision` 提交前复验路径仍在；最终选择仍是一条当前命令，进入既有 desired state / Order Diff / durable Attempt 流程。部分成交后的重估触发存在，但由于非终点严格续值、双侧搜索和数量前缀未完成，成交后真实补单闭环仍 NotVerified。
+- `InventoryValues` 现在保留由授权终端处置向量和经营终点 Funding 区间构成的完整终端 `ValueVector`，快照校验会逐库存重算并核对该值。`strict_difference_support` 在剩余时间精确为零时先对目标与起始库存做带符号向量差，再用本次比较采用的约束评分，因此终端读数不再依赖相邻库存步证书，也不会先相减两个独立绝对分值。该证书仅适用于经营终点，非终点有限期递推仍没有生产严格误差界。新增终端向量进入 `InventoryValues` 持久格式，旧格式不做兼容。
+- 当前验收仍为 0/7 可验证完成项。按要求未运行测试或编译，已做源码调用链检查及 `git diff --check`。下一步须先补齐能生成真实条件联合事件支持的生产输入，再把非终点库存差严格证书接到带符号后继差；之后实现跟随命令的真实时钟与双侧估值、共享数量前缀和有证块上界，最后逐项核实赢家进入 Diff 及成交后重估。
+
+## 2026-12-06 #409 K8 迟到回报、恢复水位与适用范围（基线 95dff249，NotVerified）
 
 - 私有标签按 Core 决策切面、订单身份、成交代际及原生成交 ID 去重。首次入账切面保留在未归属成交上，之后的 REST 历史重复行不再把当前水位冒充首次成交水位。迟到的非成交终点成交按决策时冻结的交易所时钟包络判断，包络跨终点时保留为未识别。成交打印终点仍要求相同价格、方向及原生 ID 范围。
 - Amend 标签依据已确认回执和决策切面冻结的交易所时钟，将有效时点与曝光终点排序。只有终点前确认生效的替换代或终点前仍有效的原代完成 Core 终态，才可作成熟依据。缺少可排序的生效时间时保留标签。重叠订单标签仍只开一次。
-- WAL 缺段后的未结标签要求同一干净恢复批次覆盖交易所成交时间窗；`private/history` 分片和完成快照共用恢复时刻来确认同一批次，恢复快照自身的合并历史范围不能冒充当前批次。没有历史成交覆盖且终态是正成交的标签不当作零成交。回补前标签保留，费用待决仍依账本成交 ID 独立恢复。无法回补的旧标签仍可能保持未成熟。
-- 已关闭曝光冻结当时竞争命令身份及被选命令的发送状态。跨时钟中断按冻结状态处理，不用重启后的本地时钟对比旧终点。竞争撤改单的有效时间区间由决策时冻结的交易所时钟证明；命令的生产应答律现把决策至 Send 与 Send 至应答分别接入现有延迟草图。应答律仍是“何时已证明生效”，区间生效时点未成为独立发布的条件时间律。
+- WAL 缺段后的未结标签优先要求同一干净恢复批次覆盖交易所成交时间窗；`private/history` 分片和完成快照共用恢复时刻来确认同一批次，恢复快照自身的合并历史范围不能冒充当前批次。没有完整回补时，Core 当前最终代际的已结清终态、订单累计量和持久成交身份可重建完整成交集合，即使曝光标签终止于更早的 Amend 代际；之后仍按冻结的交易所时钟、曝光终点、原生打印身份和每笔 Core 已提交成交代际逐笔归属。任一可归属成交缺少准确时间或代际时，标签保持未完成，不记作零成交；费用待决仍依账本成交 ID 独立恢复。
+- 学习检查点把控制统计、公开统计和同一 Core WAL 序号／哈希一起保存；恢复核对该共同切面。相同序号与哈希的重放幂等返回，缺段则保留已成熟充分统计并单独从权威账本重建迟到费用。待决费用和已消费标签随控制统计检查点恢复，成交身份映射阻止重复记账或重复学习。
+- 已关闭曝光冻结当时竞争命令身份及被选命令的发送状态。跨时钟中断按冻结状态处理，不用重启后的本地时钟对比旧终点。Amend 终点代际只由已确认回执的有效时间及决策时冻结的交易所时钟判定；每笔成交用 Core 已提交的订单代际与冻结标签匹配，不用成交时间相对 Amend 生效时间来猜代际。Rejected 和 AmendCancelled 保留原代际，生效区间跨越终点则不成熟。竞争撤改单的有效时间区间由决策时冻结的交易所时钟证明；命令的生产应答律现把决策至 Send 与 Send 至应答分别接入现有延迟草图。应答律仍是“何时已证明生效”，区间生效时点未成为独立发布的条件时间律。
 - 费用残差分组键现在包含官方费用表版本和合同单位映射。旧版无版本的累计均值可恢复为诊断值，但不适用于当前有版本的费用表。适用费表的费用率按名义成交额加权，遗忘速率由该校准自身的一步前瞻误差更新；费用基准与校正预测在每笔费用入账前冻结并配对评分。成交价格残差继续在去重后的重叠路径块上按前瞻误差更新。
 - 已核到的现有消费者为 LiveScan::edge 对当前官方费表应用费用均值修正，以及 LiveScan::forecast_under 对真实成交条件价格矩应用私有价格残差。决策标签的基础／校正预测误差按同一成熟样本配对。未增加独立 Learner 或新预测模型。
-- economic_public_review_from 仍无生产调用点，其公开后继仍为 Unidentified；TerminalLaw::fill_price_moments 和联合经济动作差也无生产消费者。尚无同时覆盖原生 Official Mark、双侧 FIFO、命令竞争及 Funding 的有证联合后继输入。故“真实成交条件校准进入新联合核”及整体 K8 生产验收仍为 NotVerified，不能以局部 Live 消费替代该项证据。
-- 保留既有工作树的 K6、内核和状态改动。按要求未运行测试或编译；只做源码核对及 git diff --check。
+- 当前工作树的 `JointEconomicScorer` 已从 Live Search 调用 `economic_core_review_from`、`TerminalLaw::economic_value`、`economic_difference` 和边际成交矩；Maker 费用及成交条件价格残差也传入联合 `PathEconomics` 与终端余责评分。但联合核目前把所有公开事件后继标为 `Unidentified`，所以 `TerminalLaw::fill_price_moments` 无法返回成交条件 Mark 联合矩，仍无消费者；赢家的冻结前瞻标签仍由旧 `LiveScan::forecast_label` 生成，其实际参考价是 BBO 中价。尚无证据把该 BBO 残差映射为 Official Mark 成交条件残差，也无同时覆盖原生 Official Mark、双侧 FIFO、命令竞争及 Funding 的有证联合后继输入，当前链路不能证明生产报价评分消费了真实 (E[F\Delta M])。整体 K8 验收仍为 NotVerified。
+- 保留既有工作树的 K6、内核和状态改动。本轮只做源码及差异静态核对，未运行测试、编译或其他验证命令。
 
 
 ## 2026-12-05 K6 Allocation 输入约束（基线 f8ade08e，NotVerified）
@@ -25,7 +79,7 @@
 
 - 目标是沿用 `InventoryValues::strict_step_errors`、`PointValueStrip::certified_pair_at` 和 Live 的动作误差接口，把实际条件核、库存价值差、工作单续值及共同基准下的动作优势连成生产证书；认证条件仍为 `Â(a) - ε_a > 0`。
 - Live 冻结点风险核现在以 `arrival_panel_enclosures` 给首达来源质量、首达时间矩和 Hawkes 携带价格矩生成向外区间；`PointRow`/`LivePointRow` 把这些区间传到动作扫描，满额成交分支按局部库存差、事件时间窗、价格重基、行质量和资本持时误差计价。资源评分误差也以区间运算覆盖，单 Post 的接受质量按行上界容量分配。这只覆盖已识别的冻结点风险律和单个静止工作单在单行内确定全额成交的分支。
-- 当前严格库存差生产者 `strict_wait_step_errors` 仍只覆盖相邻 Wait 参考状态。普通报价周期继续从 `CycleTruncation::error` 读取周期误差，其中 `empirical_mass` 明确包含未认证的插值尾项与 Kronrod–Gauss 嵌入差。`CalendarTables::proved` 只保留其余分量，源码明确说明该部分单独并不界定真实误差。因此不能将周期估值直接写入 `strict_step_errors`，也不能用绝对库存值容差替代局部动作差证书。
+- 生产 `strict_step_errors` 现只覆盖相邻 Wait/Wait 状态，由解析 Wait 续值误差界生成。普通报价周期仍含 `CycleTruncation::error` 的经验项，其中 `empirical_mass` 明确包含未认证的插值尾项与 Kronrod–Gauss 嵌入差；`CalendarTables::proved` 单独也不界定真实误差。因此报价相邻对继续 Unknown，不能以绝对库存值容差替代局部动作差证书。
 - `economic_public_review_from` 尚无生产调用点，现有公开事件后继被保留为 `Unidentified`，完整路径交由未决尾部回调计价。`TerminalLaw::economic_value` 和 `economic_difference` 也无生产调用点。当前切面的 Official Mark 风险证据不是原生 Mark 条件转移律，公开 BBO/成交标记也未给出与双侧 FIFO、订单命令、Funding 和截止责任相联合的完整后继支持，无法据此闭合条件核误差至终端续值的严格传播。
 - Live 的 `inventory_reads_certified` 目前只接受空状态或单个静止工作单，且工作单分支仅在该行能确定全额成交时可值。联合、部分成交、工作单剩余续值及命令分支仍未进入同一严格比较。现有区间传播不能补足缺失的周期余项、真实条件后继或终端责任界。
 - 这次生产改动没有把经验队列日历误差升级为严格界。整体验收保持 NotVerified。完成生产覆盖仍需为普通报价周期插值与积分余项提供全段严格界，为真实 Official Mark/双侧队列/命令/Funding 联合后继提供有证条件支持，并为预算截止及经营终点提供覆盖全部未决义务的严格续值区间；随后把这些误差按实际带符号后继差传播到现有 Live 动作优势接口。按用户要求未运行测试或编译，仅做静态审查。
@@ -51,6 +105,7 @@
 - 参考块用部分主元消元生成修正候选。正性超解先试单位权重，未通过时再试候选系统解出的权重，避免仅因候选权重形状不适合未知库存耦合而误细化；证书运算按实际工作计费。对每个接受行，新增逐库存坡道上界，并在总行坡道容量内按权重从大到小分配，检验未知耦合下的最坏正性超解。端点残差以所有可达库存修正与零的有符号包络计价，保留同向修正可能带来的抵消。该稳健条件比实际联合块可能更保守。候选块不是实际 (B_h)，因此真实 allocation 联合块仍未完成，失败时仅局部分段或返回 `Unknown`。
 - Funding 端点/到期责任、抽稀残差、首次穿越外推、完整停止 U/V 一致性及 1 小时/7 天发布均未完成验收。仅运行 `git diff --check`，未运行测试或编译。整体验收保持 NotVerified。
 - 进一步追踪 `calendar_collocation` 后确认，`CalendarTables::values` 只有库存位置 × 时间节点 × 事件种类；`by_row` 仅有库存位置 × 首事件行 × 事件种类，并且 `whole_by_row` 只读取无限期限表。有限时间节点没有首事件行分解。`CycleRow::ended` 与 `ended_seconds` 又只有终止库存边际和一阶时间矩。因此现有数据不能恢复 allocation 条件的结束时间 × 终止库存质量。生产修复必须把首事件行分解传过有限期限续值求解，并在周期组装时保留每个时间格的终止库存质量；不能通过重新分配全周期边际来替代。
+- 2026-12-05 在 `calendar_values` 加入整周期读窗与 Funding 结算边界 `settlement + window.seconds + PostDelay.last` 的显式日历节点。归一残差控制器在不再细化的跨越状态中遇到该已知读窗折点时，下一步直接落到边界，相关向量空间与工作量计入原求解预算，跨越步的残差仍进入误差传播。该项仅处理已知读窗折点，12 秒验收、实际条件联合核及全段误差认证仍为 NotVerified。静态 `git diff --check` 通过，未运行测试或编译。
 
 ## 2026-12-05 #407/#696 K6 内核栈整合（基线 878c18b4）
 

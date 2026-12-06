@@ -2056,11 +2056,35 @@ pub(crate) fn calendar_values(
     boundaries.sort_unstable_by(f64::total_cmp);
     boundaries.dedup();
     let first_boundary = boundaries.first().copied().unwrap_or(horizon);
+    let mut funding_read_edges = Vec::new();
+    if quotes {
+        // The whole-cycle read changes form when its left edge reaches a
+        // settlement. Put that known kink on the calendar directly.
+        let read_span = window.seconds + post_last;
+        work.charge(inputs.funding.len())?;
+        reserve_solver_items::<f64>(work, inputs.funding.len())?;
+        funding_read_edges.reserve(inputs.funding.len());
+        for &(settlement, _) in &inputs.funding {
+            let edge = settlement + read_span;
+            if edge.is_finite() && origin < edge && edge <= now {
+                funding_read_edges.push(edge);
+            }
+        }
+        funding_read_edges.sort_unstable_by(f64::total_cmp);
+        funding_read_edges.dedup();
+    }
+    let mandatory_capacity = boundaries.len()
+        .checked_add(nodes.len())
+        .and_then(|capacity| capacity.checked_add(2))
+        .and_then(|capacity| capacity.checked_add(funding_read_edges.len()))
+        .ok_or("calendar boundary capacity overflow")?;
     work.charge(boundaries.len().saturating_add(nodes.len()).saturating_add(2))?;
-    reserve_solver_items::<f64>(work, boundaries.len().saturating_add(nodes.len()).saturating_add(2))?;
-    let mut mandatory: Vec<f64> = boundaries.iter().copied()
-        .chain(nodes.iter().map(|&node| origin + node).filter(|&node| node < first_boundary))
-        .chain([now, low]).filter(|&time| origin < time && time <= now).collect();
+    reserve_solver_items::<f64>(work, mandatory_capacity)?;
+    let mut mandatory = Vec::with_capacity(mandatory_capacity);
+    mandatory.extend(boundaries.iter().copied());
+    mandatory.extend(nodes.iter().map(|&node| origin + node).filter(|&node| node < first_boundary));
+    mandatory.extend([now, low].into_iter().filter(|&time| origin < time && time <= now));
+    mandatory.extend(funding_read_edges.iter().copied());
     mandatory.sort_unstable_by(f64::total_cmp);
     mandatory.dedup();
     // Near the operating end: the nodes the cut cycles read.
@@ -2688,16 +2712,17 @@ pub(crate) fn calendar_values(
                 let weights = local_weights[at].as_ref().ok_or("calendar lost a quote's implicit weights")?;
                 let rejection = weights.rejected_ramp;
                 let widened = weights.widened_rejected_ramp;
-                let (lowest, highest) = cycle.targets.iter().flatten()
-                    .fold((0.0_f64, 0.0_f64), |(lowest, highest), &to| {
-                        (lowest.min(changes[to].lower), highest.max(changes[to].upper))
-                    });
-                // Reprice the actual equation at the rounded endpoint.
-                // The first-review ramp bounds the correction on accepted
-                // paths. No coefficient from the reference block enters
-                // this enclosure.
-                let accepted_read = Interval::new(0.0, weights.accepted_ramp)?
-                    .mul(Interval::new(lowest, highest)?)?;
+                // Reprice the endpoint against every accepted successor
+                // distribution allowed by the row- and successor-specific
+                // ramp bounds. The candidate block's coefficients do not
+                // enter this residual enclosure.
+                let accepted_read = accepted_ramp_read_bounds(
+                    weights,
+                    &cycle.targets,
+                    &held,
+                    &changes,
+                    work,
+                )?;
                 let base_residual = Interval::point(base_values[at])
                     .sub(Interval::point(result.value))?
                     .add(accepted_read)?;
@@ -2905,6 +2930,15 @@ pub(crate) fn calendar_values(
                 // next step crosses on; any step taken within its target
                 // ends the crossing.
                 crossing = ratio > 1.0 && (crossing || halved.is_some());
+                if crossing
+                    && next_mandatory > time
+                    && funding_read_edges
+                        .binary_search_by(|edge| edge.total_cmp(&next_mandatory))
+                        .is_ok()
+                {
+                    // Cross the read-window kink at its known location.
+                    step = next_mandatory - time;
+                }
                 if halved.take().is_none() && ratio < 0.25 && taken >= 0.999 * step && 2.0 * step <= ceiling {
                     grown = amplified.map(|amplification| (step, amplification));
                     step = (2.0 * step).min(0.5 * window.seconds);
@@ -3374,6 +3408,82 @@ fn quote_value(
         }
     }
     Ok((value, error.upper))
+}
+
+/// Enclose the accepted-branch correction from the allocation-conditioned
+/// successor ramp caps. Each row may place at most its ramp mass among the
+/// successors, with each successor limited by its own cap. Zero mass is
+/// allowed because the ramp is an upper bound, not an identified total.
+fn accepted_ramp_read_bounds(
+    weights: &CycleStepWeights,
+    targets: &[Option<usize>],
+    held: &[Option<CycleAt<'_>>],
+    changes: &[Interval],
+    work: &mut dyn SolverWork,
+) -> Result<Interval> {
+    if weights.accepted_ramp_by_row.len() != weights.accepted_ramp_by_successor_by_row.len()
+        || weights.accepted_ramp_by_row.iter().any(|ramp| !ramp.is_finite() || *ramp < 0.0)
+        || weights.accepted_ramp_by_successor_by_row.iter().any(|caps| {
+            caps.len() != targets.len()
+                || caps.iter().any(|cap| !cap.is_finite() || *cap < 0.0)
+        })
+        || changes.len() != held.len()
+        || targets.iter().flatten().any(|&to| to >= held.len())
+    {
+        return Err("calendar has invalid allocation-conditioned successor ramp bounds".into());
+    }
+
+    let successor_count = weights.accepted_ramp_by_successor_by_row
+        .iter().fold(0_usize, |count, caps| count.saturating_add(caps.len()));
+    let sort_levels = |length: usize| {
+        usize::BITS as usize - length.max(1).saturating_sub(1).leading_zeros() as usize
+    };
+    let sorting_work = weights.accepted_ramp_by_successor_by_row.iter()
+        .fold(0_usize, |work, caps| {
+            work.saturating_add(
+                caps.len().saturating_mul(sort_levels(caps.len())).saturating_mul(2),
+            )
+        });
+    work.charge(successor_count.saturating_add(sorting_work))?;
+    reserve_solver_items::<(f64, f64, f64)>(work, targets.len())?;
+    let mut successors = Vec::with_capacity(targets.len());
+    let (mut lower, mut upper) = (Interval::point(0.0), Interval::point(0.0));
+
+    for (row_ramp, caps) in weights.accepted_ramp_by_row.iter()
+        .zip(&weights.accepted_ramp_by_successor_by_row)
+    {
+        successors.clear();
+        for (&target, &cap) in targets.iter().zip(caps) {
+            let Some(to) = target else { continue };
+            let change = if held[to].is_some() { changes[to] } else { Interval::point(0.0) };
+            if cap > 0.0 {
+                successors.push((change.lower, change.upper, cap));
+            }
+        }
+
+        successors.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+        let mut remaining = *row_ramp;
+        for &(least, _, cap) in &successors {
+            if least >= 0.0 || remaining == 0.0 {
+                break;
+            }
+            let mass = remaining.min(cap);
+            lower = lower.add(Interval::point(mass).mul(Interval::point(least))?)?;
+            remaining = (remaining - mass).max(0.0);
+        }
+
+        successors.sort_unstable_by(|left, right| right.1.total_cmp(&left.1));
+        remaining = *row_ramp;
+        for &(_, greatest, cap) in &successors {
+            if greatest <= 0.0 || remaining == 0.0 {
+                break;
+            }
+            let mass = remaining.min(cap);
+            upper = upper.add(Interval::point(mass).mul(Interval::point(greatest))?)?;
+            remaining = (remaining - mass).max(0.0);
+        }
+    }
+    Interval::new(lower.lower, upper.upper)
 }
 
 #[cfg(test)]

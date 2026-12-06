@@ -189,7 +189,9 @@ impl MarkVariation {
     /// Point accumulated Mark variance (ticks²) over `elapsed` seconds
     /// (#407 K4 path risk). Only the local renewal estimate is a fitted point
     /// rate (its interval encloses the numerical evaluation); the other
-    /// clocks bound the variance and leave its point Unknown.
+    /// clocks bound the variance and leave its point Unknown. This value can
+    /// price a segment only while its inventory stays fixed. A path with
+    /// intervening fills must use the joint left-limit inventory moments.
     pub(crate) fn point_variance(self, elapsed: f64) -> Option<f64> {
         match self.clock {
             MarkClock::LocalRenewalEstimate { ticks_squared_per_second }

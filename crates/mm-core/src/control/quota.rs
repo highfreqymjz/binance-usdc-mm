@@ -1,8 +1,9 @@
 //! Shared, outward-bounded request-quota continuation reads.
 //!
 //! The reference opportunity law defines a compound Poisson admission model.
-//! Its unit-cost continuation is integrated at publication. Mixed-cost and
-//! overlapping windows use a bound on lost opportunities.
+//! Its continuation is published only for one fixed window whose command
+//! costs agree. Other window systems remain unvalued until their joint quota
+//! state and opportunity types are represented.
 
 use super::interval::Interval;
 use super::inventory::{reserve_solver_items, OpportunityLaw, SolverWork};
@@ -39,18 +40,40 @@ struct WindowProfile {
 }
 
 impl Trajectory {
-    fn publish(atoms: &[(Interval, f64)], rate: Interval, top: f64, horizon_ms: u64,
-        capacity: u64, work: &mut dyn SolverWork) -> Result<Option<Self>> {
+    fn publish(
+        atoms: &[(Interval, f64)],
+        rate: Interval,
+        top: f64,
+        horizon_ms: u64,
+        capacity: u64,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
         if top == 0.0 || horizon_ms == 0 || capacity == 0 {
             return Ok(None);
         }
-        let width = capacity.min(64) as usize + 1;
+        let Some(width) = usize::try_from(capacity)
+            .ok()
+            .and_then(|capacity| capacity.checked_add(1))
+        else {
+            return Ok(None);
+        };
         let step_ms = horizon_ms.div_ceil(64);
         let panels = horizon_ms.div_ceil(step_ms) as usize;
-        let step = Interval::from_integer(i128::from(step_ms)).div_positive(Interval::point(1000.0))?;
+        let step = Interval::from_integer(i128::from(step_ms))
+            .div_positive(Interval::point(1000.0))?;
         let intensity = rate.mul(step)?;
-        let cells = (panels + 1) * width;
-        let operations = cells.saturating_mul(atoms.len()).saturating_mul(2);
+        let Some(cells) = panels
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(width))
+        else {
+            return Ok(None);
+        };
+        let Some(operations) = cells
+            .checked_mul(atoms.len())
+            .and_then(|count| count.checked_mul(2))
+        else {
+            return Ok(None);
+        };
         if intensity.upper > 1.0 || operations > work.remaining() {
             return Ok(None);
         }
@@ -61,7 +84,9 @@ impl Trajectory {
         // Along the exact solution |W'|≤λ·top and the vector field is
         // 2λ-Lipschitz, so a panel's local defect is at most (hλ)²·top.
         let panel_error = intensity.square()?.mul(Interval::point(top))?.upper;
-        let atoms = atoms.iter().map(|&(rate, value)| Ok((step.mul(rate)?, value)))
+        let atoms = atoms
+            .iter()
+            .map(|&(rate, value)| Ok((step.mul(rate)?, value)))
             .collect::<Result<Vec<_>>>()?;
         let mut values = vec![Interval::point(0.0); width];
         values.reserve_exact(cells - width);
@@ -89,7 +114,7 @@ impl Trajectory {
     }
 
     fn at(&self, n: u64, tau_ms: u64) -> Result<Option<Interval>> {
-        if n >= self.width as u64 {
+        if self.width == 0 || self.values.len() % self.width != 0 || n >= self.width as u64 {
             return Ok(None);
         }
         if n == 0 || tau_ms == 0 {
@@ -226,19 +251,34 @@ impl QuotaValues {
             }
             if let Some(trajectory) = &held.trajectory {
                 let (profile, cost) = unit_window(&self.windows).ok_or("unexpected quota trajectory")?;
-                let width = (profile.capacity / cost).min(64) as usize + 1;
+                let width = usize::try_from(profile.capacity / cost)
+                    .ok()
+                    .and_then(|capacity| capacity.checked_add(1))
+                    .ok_or("request quota trajectory capacity overflow")?;
                 let step_ms = profile.duration_ms.div_ceil(64);
-                let panels = profile.duration_ms.div_ceil(step_ms) as usize;
-                let step = Interval::from_integer(i128::from(step_ms)).div_positive(Interval::point(1000.0))?;
+                let panels = usize::try_from(profile.duration_ms.div_ceil(step_ms))
+                    .map_err(|_| "request quota trajectory panel count overflow")?;
+                let expected_cells = panels
+                    .checked_add(1)
+                    .and_then(|rows| rows.checked_mul(width))
+                    .ok_or("request quota trajectory size overflow")?;
+                let step = Interval::from_integer(i128::from(step_ms))
+                    .div_positive(Interval::point(1000.0))?;
                 let intensity = expected_rate.mul(step)?;
                 let minimum_error = intensity.square()?.mul(Interval::point(expected_top))?.upper;
                 if width < 2 || trajectory.width != width || trajectory.step_ms != step_ms
-                    || trajectory.values.len() != (panels + 1) * width
+                    || trajectory.values.len() != expected_cells
                     || intensity.upper > 1.0
                     || !(trajectory.panel_error.is_finite() && trajectory.panel_error >= minimum_error)
-                    || trajectory.values.iter().any(|cell| !cell.lower.is_finite() || !cell.upper.is_finite()
-                        || cell.lower < 0.0 || cell.upper < cell.lower)
-                    || trajectory.values[..width].iter().chain(trajectory.values.iter().step_by(width))
+                    || trajectory.values.iter().any(|cell| {
+                        !cell.lower.is_finite()
+                            || !cell.upper.is_finite()
+                            || cell.lower < 0.0
+                            || cell.upper < cell.lower
+                    })
+                    || trajectory.values[..width]
+                        .iter()
+                        .chain(trajectory.values.iter().step_by(width))
                         .any(|&cell| cell != Interval::point(0.0))
                 {
                     return Err("invalid published quota trajectory".into());
@@ -248,11 +288,11 @@ impl QuotaValues {
         Ok(())
     }
 
-    /// The request cost across the fixed windows, [lower, upper]. Costs in
-    /// separate dimensions are simultaneous constraints. Coupling the same
-    /// opportunity stream, emulate the original policy and drop requests
-    /// only when they would exceed a reduced counter. The union of these
-    /// deletions bounds the joint loss even when windows overlap.
+    /// The opportunity cost of consuming `count` requests from the actual
+    /// current window, as `W(n, τ) - W(n-count, τ)`. The returned interval
+    /// encloses the published continuation difference. Multiple or
+    /// mixed-cost windows are hard-checked here but remain economically
+    /// unvalued until a joint continuation is available.
     pub(crate) fn cost(
         &self,
         inventory_lots: i64,
@@ -273,9 +313,6 @@ impl QuotaValues {
             CommandOperation::Cancel => 1,
             CommandOperation::Amend => 2,
         };
-        let zero = Interval::point(0.0);
-        let mut upper = zero;
-        let mut latest_reset = 0;
         if windows.len() != self.windows.len() {
             return Err("request capabilities changed since quota publication".into());
         }
@@ -287,50 +324,35 @@ impl QuotaValues {
                 return Err("request capabilities changed since quota publication".into());
             }
             let cost = window.costs[operation_index];
-            if cost == 0 {
-                continue;
-            }
-            let available = window.state.remaining / cost;
-            let count_before = available.checked_sub(spent)
-                .ok_or("a plan spends more of a window than it has left")?;
-            if count > count_before {
-                return Err("a plan spends more of a window than it has left".into());
-            }
-            let max_cost = profile.costs.into_iter().max().unwrap_or(cost);
-            let reset = window.state.to_reset_ms;
-            latest_reset = latest_reset.max(reset);
-            let remaining = window.state.remaining - (spent + count) * cost;
-            let threshold = i128::from(remaining / max_cost) + 1;
-            let time = Interval::from_integer(i128::from(reset)).div_positive(Interval::point(1000.0))?;
-            let mean = opportunity.positive_rate.mul(time)?;
-            let top = Interval::point(opportunity.maximum_positive_value);
-            // At most the removed number of counter units can cause a
-            // deletion, since each dropped request frees at least one unit.
-            // For Poisson N, E[(N)_j] = mean^j. On {N >= threshold},
-            // (N)_j is at least (threshold)_j, for j <= threshold.
-            let mut factorial_bound = Interval::point(1.0);
-            let mut tail = factorial_bound;
-            for offset in 0..threshold.min(4) {
-                let ratio = mean.div_positive(Interval::from_integer(threshold - offset))?;
-                // The remaining factors have smaller denominators.
-                if ratio.upper >= 1.0 {
-                    break;
+            if cost > 0 {
+                let available = window.state.remaining / cost;
+                let count_before = available.checked_sub(spent)
+                    .ok_or("a plan spends more of a window than it has left")?;
+                if count > count_before {
+                    return Err("a plan spends more of a window than it has left".into());
                 }
-                factorial_bound = factorial_bound.mul(ratio)?.max(zero);
-                tail = tail.min(factorial_bound);
             }
-            let mut bound = Interval::from_integer(i128::from(count * cost)).mul(tail)?.mul(top)?;
-            if let Some(trajectory) = &opportunity.trajectory
-                && let (Some(before), Some(after)) = (trajectory.at(count_before, reset)?, trajectory.at(count_before - count, reset)?)
-            {
-                // Under unit costs the marginal is nondecreasing in time.
-                // The proven server clock supplies only an upper time.
-                bound = bound.min(before.sub(after)?.max(zero));
-            }
-            upper = upper.add(bound)?;
         }
-        let time = Interval::from_integer(i128::from(latest_reset)).div_positive(Interval::point(1000.0))?;
-        let total = opportunity.positive_rate.mul(time)?.mul(Interval::point(opportunity.maximum_positive_value))?;
-        Ok([0.0, upper.upper.min(total.upper)])
+        if opportunity.maximum_positive_value == 0.0 || opportunity.positive_rate.upper == 0.0 {
+            return Ok([0.0, 0.0]);
+        }
+        let (_, unit_cost) = unit_window(&self.windows)
+            .ok_or("Unknown: request opportunity value requires one shared fixed window")?;
+        let window = windows.first().ok_or("missing current request quota window")?;
+        let cost = window.costs[operation_index];
+        if cost == 0 || cost != unit_cost {
+            return Err("request opportunity value has no matching command cost".into());
+        }
+        let available = window.state.remaining / cost;
+        let count_before = available.checked_sub(spent)
+            .ok_or("a plan spends more of a window than it has left")?;
+        let trajectory = opportunity.trajectory.as_ref()
+            .ok_or("Unknown: request opportunity continuation was not published")?;
+        let before = trajectory.at(count_before, window.state.to_reset_ms)?
+            .ok_or("Unknown: request quota state is outside the published continuation")?;
+        let after = trajectory.at(count_before - count, window.state.to_reset_ms)?
+            .ok_or("Unknown: request quota state is outside the published continuation")?;
+        let difference = before.sub(after)?.max(Interval::point(0.0));
+        Ok([difference.lower, difference.upper])
     }
 }
