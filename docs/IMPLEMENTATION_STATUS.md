@@ -1,5 +1,12 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-06 #409 Agent 4 内存布局与读路径（NotVerified，未运行编译/测试/部署）
+
+- Hawkes 记忆每 cut 读路径增加内部衰缓存：`State::hawkes_decayed_cache`（`Arc<Mutex<Option<(u64, Vec<Vec<f64>>)>>>`）缓存已衰减到当前 cut 的 `memory_h`。`decide` 与同一 cut 的重估（`revalue_decision`）共享该缓存，跳过 `market.memory.clone()` 与重复衰减；`control_inputs_for_model` 只在缓存命中时直接使用，未命中时再 clone + decay 并写入缓存。
+- 失效语义：任何改变 Hawkes `memory_h` 的突变立即清空缓存（公共成交激活 `observe_trade`、市场恢复 `MarketRecovery`、安装 `InstallModel`、模型切换 `switch model`），避免读到过时衰值。非记忆突变（`observe_book`）不动。
+- 读路径不改变经济语义：仍读同一 `market.memory`，仅省略同一 cut 内的重复衰减与分配；`Serialized` 字段用 `#[serde(skip)]`，不影响检查点/WAL；`State` 仍 `Clone`（缓存用 `Arc<Mutex<...>>` 同 `surface_history`）。
+- 基线 95dff249；`cargo check -p mm-core` 在 engine.rs 层无新错误。全 crate 4 个残余错误位于 `joint_fill.rs`/`select.rs`（本轮未触碰，属 Agent 3 select 核心优化，由其实现者闭合后全 crate 可编译）。未运行测试或部署，不计验收。
+
 ## 2026-12-06 #407 K7 结清时间窗与双侧数量复用（NotVerified）
 
 - 单侧或双侧全部在途写单已有拒绝回执上界、没有存续工作单及可触发的依赖单时，使用最后回执的时间支持停止该分支。联合核的期间现金、风险和资本到该停止窗，续值从同一窗进入无单参考，成交预测也使用同一窗。跨相邻 Funding 窗的路径仍由联合支持界定。
@@ -20,7 +27,8 @@
 - 按 #411 "被替代路径实际删除"与独立审计 F4b，从 `select.rs` 删除已无生产消费者的旧行估值链：`Search::value_legacy`、`LiveScan::value_inventories`/`fill_forecast_inventories`/`value_action`/`branch`/`fill_forecast`/`side_discretization`、`Valued`/`Gain` 结构、`Search::errors`/`inventory_reads_certified`/`valued`/`relaxed`/`uncertified_negative` 字段及其 omission（`advantage_relaxation`/`empirically_negative`）。
 - 删除已硬关的行缓存机制全部残体：`remember`/`MAX_CACHED_ROWS`/`RowCertificate`/`SurfaceBranch`/`quota_range`/`costs`/`seed_floor`/`pruned_upper`/`pruned_single`/`unchanged_review`/`single_post_change` 路径，及 `SurfaceHistory` 的只写字段 `coordinates`/`review`/`continuation`/`inventory_values` 与 `SurfaceReview`/`SurfaceCoordinates` 结构和其唯一测试。`SurfaceHistory` 只保留 `condition`（首达核共享）与 `preferred`（行排序提示，仍有读写）。
 - 删除 `kernel/joint_fill.rs` 中已无生产消费者的 `TerminalLaw::fill_price_moments`（独立审计 F7/F10：`fill_price_moments` 无调用者，`economic_fill_moments` 仍由生产路径 `Search::difference` 使用，保留）。`fill_price_residual` 字段仍由行 838 及构造函数使用，保留。
-- 保留：真实订单/账务/恢复/授权/保护路径全部未动；`live_status` 六标签结构保留（`chosen_certified` 现接 `winner.certified`，其真值来源仍待实现者按审计 F3 收紧）；`relaxed_row_bounds` 等仍被测试与其余路径使用的函数保留。
+- `select.rs` 删除了 LiveScan 中从未被读写的死代码：`statistical`、`branch_certificate` 字段；`alone` 字段及其 `AloneValue` 结构；`OmissionCode::StatisticalError` 与 `OmissionSubject::StatisticalError` 变体（从未被任何 `push_omission` 调用）。剩余 `OmissionCode`/`OmissionSubject` 变体均有实际消费者，保留。
+- 保留：真实订单/账务/恢复/授权/保护路径全部未动；`live_status` 六标签结构保留（`chosen_certified` 现接 `chosen.is_some() && all_values_certified`，行级严格证书）；`relaxed_row_bounds` 等仍被测试与其余路径使用的函数保留。
 - `cargo check -p mm-core` 中 select.rs 已无错误与警告；kernel.rs/joint_fill.rs/calendar.rs/inventory.rs 的 7–8 个错误与 2 个警告来自并行编辑中的其他文件（非本轮删除引入），需其实现者闭合后全 crate 才能编译。`git diff --check` 通过。未运行测试或部署。
 
 ## 2026-12-05 #407 K7 当前工作树状态（NotVerified）
