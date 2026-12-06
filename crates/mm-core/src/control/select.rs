@@ -271,7 +271,6 @@ pub enum OmissionCode {
     CandidateRejected,
     CrossClass,
     NumericalUnresolved,
-    StatisticalError,
     ForecastLabel,
     UnreachableCandidate,
 }
@@ -288,7 +287,6 @@ pub enum OmissionSubject {
     QueueLaw,
     CrossClass,
     NumericalUnresolved,
-    StatisticalError,
     ForecastLabel,
 }
 
@@ -388,7 +386,6 @@ impl Omission {
             OmissionSubject::QueueLaw => "queue-law".into(),
             OmissionSubject::CrossClass => "cross-class".into(),
             OmissionSubject::NumericalUnresolved => "numerical_unresolved".into(),
-            OmissionSubject::StatisticalError => "statistical_error".into(),
             OmissionSubject::ForecastLabel => "forecast-label".into(),
         }
     }
@@ -2653,24 +2650,7 @@ struct LiveScan<'a> {
     /// indexed from it.
     value_base: i64,
     stopped_segments: Vec<Option<(usize, f64)>>,
-    /// The opposite side alone, reused across every candidate that shares it.
-    alone: std::cell::RefCell<MixMap<(usize, u32, bool, i64), AloneValue>>,
-    branch_certificate: std::cell::Cell<bool>,
-    /// The largest statistical part of the command-law errors any read of
-    /// this decision met (`fill::conditional_share_parts`, the resolution
-    /// of the answer laws' evidence): the prediction error of the
-    /// identified model, not in ε. A winner chosen beside a positive one
-    /// has no proven ranking (R3 §11).
-    statistical: std::cell::Cell<f64>,
 }
-
-#[derive(Clone, Copy)]
-struct AloneValue {
-    value: f64,
-    error: f64,
-    certified: bool,
-}
-
 const SERVICE_TAIL_BLOCK: usize = 32;
 
 impl LiveScan<'_> {
@@ -4060,6 +4040,9 @@ struct JointEconomicScorer<'a> {
     partitions: kernel::EconomicPublicPartitions,
     baselines: std::collections::BTreeMap<i64, kernel::joint_fill::TerminalLaw>,
     baseline_values: std::collections::BTreeMap<(i64, bool), Interval>,
+    opening_posts: std::collections::BTreeMap<
+        (i64, [Option<i64>; 2]), Option<kernel::joint_fill::TerminalLaw>,
+    >,
     disposal_prefixes: std::cell::RefCell<std::collections::BTreeMap<(i64, bool), [Vec<Interval>; 2]>>,
 }
 
@@ -4096,6 +4079,7 @@ impl<'a> JointEconomicScorer<'a> {
             partitions: kernel::EconomicPublicPartitions::default(),
             baselines: std::collections::BTreeMap::new(),
             baseline_values: std::collections::BTreeMap::new(),
+            opening_posts: std::collections::BTreeMap::new(),
             disposal_prefixes: Default::default(),
         })
     }
@@ -4204,21 +4188,19 @@ impl<'a> JointEconomicScorer<'a> {
 
     fn reprice_open_posts(
         &self,
-        law: &kernel::joint_fill::TerminalLaw,
         inventory: i64,
-        side: usize,
-        command_id: u64,
-        quantity: u64,
-        requests: u32,
+        prices: [Option<i64>; 2],
+        quantities: [u64; 2],
         work: &mut dyn SolverWork,
     ) -> Result<Option<kernel::joint_fill::TerminalLaw>> {
+        let Some(Some(law)) = self.opening_posts.get(&(inventory, prices)) else {
+            return Ok(None);
+        };
         let mut cut = self.cut.clone();
         cut.inventory_lots = inventory;
         law.reprice_open_posts(
-            side,
-            command_id,
-            quantity,
-            requests,
+            prices,
+            quantities,
             |state, path| kernel::InventoryReview::core_joint_tail_economics(
                 &cut, state, path, &self.fee,
                 &self.input.execution.fill_price_residual, self.price_running_risk,
@@ -4243,7 +4225,10 @@ impl<'a> JointEconomicScorer<'a> {
                     )?)
             },
             |state, path, remaining, work| {
-                self.unresolved_value(state, inventory, path, remaining, constraints, work)
+                self.unresolved_value(state, inventory, path, remaining, constraints, work)?
+                    .add(self.values.strict_time_difference(
+                        inventory, remaining, 0, self.cut.operating_end_ns, self.inventory_boundary, work,
+                    )?)
             },
             work,
         )
@@ -4256,19 +4241,14 @@ impl<'a> JointEconomicScorer<'a> {
     /// that cell, and all candidates pay the same opening request cost.
     fn open_post_block_upper(
         &mut self,
-        law: &kernel::joint_fill::TerminalLaw,
         inventory: i64,
-        side: usize,
-        command_id: u64,
-        cap: u64,
-        requests: u32,
+        prices: [Option<i64>; 2],
+        caps: [u64; 2],
         quota: Interval,
         work: &mut dyn SolverWork,
     ) -> Result<Option<f64>> {
         let quota_priced = quota.upper > 0.0;
-        let Some(candidate) = self.reprice_open_posts(
-            law, inventory, side, command_id, cap, requests, work,
-        )? else {
+        let Some(candidate) = self.reprice_open_posts(inventory, prices, caps, work)? else {
             return Ok(None);
         };
         let constraints = if quota_priced { &self.quota_priced_constraints } else { self.constraints };
@@ -4307,8 +4287,21 @@ impl<'a> JointEconomicScorer<'a> {
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        if path.operating_end_ns != self.cut.operating_end_ns || remaining_ns != [0, 0] {
+        if path.operating_end_ns != self.cut.operating_end_ns {
             return Err("joint terminal continuation requires the Core operating end".into());
+        }
+        if let Some([first, last]) = path.certified_work_settlement(state) {
+            let end = path.operating_end_ns;
+            if remaining_ns != [end - last, end - first] {
+                return Err("joint continuation clock differs from certified work settlement".into());
+            }
+            return self.values.strict_difference_support(
+                origin_inventory, state.inventory..=state.inventory, remaining_ns, end,
+                self.inventory_boundary, constraints, work,
+            );
+        }
+        if remaining_ns != [0, 0] {
+            return Err("unread joint obligations lack a terminal continuation".into());
         }
         let low = i64::try_from(i128::from(state.inventory) - i128::from(path.remaining_fill_capacity(state, 1)?))
             .map_err(|_| "joint terminal inventory lower support overflow")?;
@@ -4391,9 +4384,10 @@ impl<'a> JointEconomicScorer<'a> {
 
     /// Cancel attempts can be delayed by a pending command and can leave
     /// working margin reserved through the authorized disposal cutoff.
-    /// Inventory capital and the reducing leg's requests belong to the
-    /// disposal row. This component charges only the order reservation
-    /// and the additional protective request support.
+    /// The empty-book disposal row starts when the inventory can be
+    /// reduced. Until then the outstanding orders may delay liquidation,
+    /// so bound the incremental position lease as well as the order
+    /// reservation and protective requests.
     fn terminal_work_charge(
         &self,
         orders: [[Option<(i64, u64)>; 3]; 2],
@@ -4415,7 +4409,12 @@ impl<'a> JointEconomicScorer<'a> {
                 .map_err(|_| "terminal working quantity overflow")
         };
         let position = inventory[0].unsigned_abs().max(inventory[1].unsigned_abs());
-        let mut margin = 0_i128;
+        let mark_price = self.cut.mark_domain_ticks
+            .mul(Interval::from_integer(i128::from(self.cut.tick_atoms)))?.upper.ceil();
+        if !(0.0 < mark_price && mark_price < i64::MAX as f64) {
+            return Err("Unknown: terminal working inventory lacks a finite Mark support".into());
+        }
+        let mut margin = contract.position_margin_at_mark(quantity_atoms(position)?, mark_price as i64)?;
         for (price, lots) in orders.into_iter().flatten().flatten() {
             if lots == 0 { continue; }
             let price = price.checked_mul(self.cut.tick_atoms).ok_or("terminal working price overflow")?;
@@ -4805,7 +4804,14 @@ impl Search<'_, '_> {
         let mut valued_count = 0_u64;
         let reuse_open_posts = matches!(command, RowCommand::Post { .. })
             && self.joint.cut.orders.is_empty() && self.joint.cut.pending.is_empty();
-        let mut opening_cells = std::collections::BTreeMap::new();
+        let mut post_prices = [None; 2];
+        post_prices[side] = Some(generation.order.price);
+        let mut post_quantities = [0; 2];
+        if let Some(other) = follower {
+            post_prices[1 - side] = Some(other.price);
+            post_quantities[1 - side] = u64::try_from(other.lots)
+                .map_err(|_| "negative fixed Post quantity")?;
+        }
         if follower.is_some() {
             self.coverage.pair_quantities_domain = self.coverage.pair_quantities_domain
                 .saturating_add(count as u64);
@@ -4833,7 +4839,9 @@ impl Search<'_, '_> {
                 row_certified = false;
                 break;
             }
-            if may_prune && opening_cells.len() == self.starting_inventories.len()
+            if may_prune && self.starting_inventories.iter().all(|inventory| {
+                self.joint.opening_posts.get(&(*inventory, post_prices)).is_some_and(Option::is_some)
+            })
                 && let Some(winner) = &self.winner
             {
                 let floor = winner.least;
@@ -4841,14 +4849,13 @@ impl Search<'_, '_> {
                 while span > 1 {
                     let cap = u64::try_from(i128::from(*action.lots.start()) + (offset + span - 1) as i128)
                         .map_err(|_| "invalid Post block quantity cap")?;
+                    post_quantities[side] = cap;
                     let upper = (|| -> Result<Option<f64>> {
                         let mut upper = f64::NEG_INFINITY;
                         for (&inventory, quota) in self.starting_inventories.iter().zip(quotas) {
-                            let Some(template) = opening_cells.get(&inventory) else { return Ok(None) };
                             let [lower, high] = quota[0];
                             let Some(bound) = self.joint.open_post_block_upper(
-                                template, inventory, side, self.joint.cut.next_command_id,
-                                cap, if follower.is_some() { 2 } else { 1 },
+                                inventory, post_prices, post_quantities,
                                 Interval::new(lower, high)?, work,
                             )? else { return Ok(None) };
                             upper = upper.max(bound);
@@ -4955,19 +4962,10 @@ impl Search<'_, '_> {
                             request_cost[1] > 0.0, work,
                         );
                     }
-                    let command_id = candidate.plan.commands.first()
-                        .ok_or("Post row lost its variable command")?.id;
-                    let lots = u64::try_from(quantity).map_err(|_| "negative Post row quantity")?;
-                    if let Some(template) = opening_cells.get(&inventory) {
-                        let repriced = self.joint.reprice_open_posts(
-                            template, inventory, side, command_id, lots, candidate.requests, work,
-                        )?;
-                        let law = match repriced {
-                            Some(law) => law,
-                            None => self.joint.candidate_law(
-                                &candidate.plan, candidate.requests, inventory, work,
-                            )?,
-                        };
+                    post_quantities[side] = u64::try_from(quantity).map_err(|_| "negative Post row quantity")?;
+                    if let Some(law) = self.joint.reprice_open_posts(
+                        inventory, post_prices, post_quantities, work,
+                    )? {
                         return self.joint.compare_law(
                             &law, inventory, side, request_cost[1] > 0.0, work,
                         );
@@ -4981,10 +4979,14 @@ impl Search<'_, '_> {
                     // The exact first quantity has already been scored.
                     // An optional shared partition cannot invalidate it
                     // if its construction exhausts the remaining budget.
-                    if let Ok(Some(template)) = law.compact_open_post_cells(work)
-                        && reserve_solver_items::<(i64, kernel::joint_fill::TerminalLaw)>(work, 1).is_ok()
+                    let key = (inventory, post_prices);
+                    if !self.joint.opening_posts.contains_key(&key)
+                        && let Ok(template) = law.compact_open_post_cells(work)
+                        && reserve_solver_items::<(
+                            (i64, [Option<i64>; 2]), Option<kernel::joint_fill::TerminalLaw>,
+                        )>(work, 1).is_ok()
                     {
-                        opening_cells.insert(inventory, template);
+                        self.joint.opening_posts.insert(key, template);
                     }
                     result
                 })();
