@@ -6110,7 +6110,7 @@ fn score_live_candidates(
     // lower bound the baseline stays.
     let rejected_count = search.rejected.count();
     let Search {
-        winner: mut chosen,
+        winner: chosen,
         rejected,
         upper_bounds,
         mut coverage,
@@ -6135,7 +6135,7 @@ fn score_live_candidates(
             });
         }
     }
-    if let Some(winner) = &mut chosen {
+    if let Some(winner) = &chosen {
         decision.advantage = Some(AdvantageBound {
             lower_bound: winner.least,
             upper_bound: winner.high,
