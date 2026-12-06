@@ -938,6 +938,7 @@ impl InventoryReview {
         state: &joint_fill::State,
         incoming_ns: [u64; 2],
         end: u64,
+        boundary: joint_fill::ReviewBoundary,
         replacement_receipts: [Option<ReplacementReceiptSupport>; 2],
         partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
@@ -974,19 +975,24 @@ impl InventoryReview {
         let unchanged_mark =
             risk.variation == super::mark_risk::MarkVariation::ZERO
             || cut.mark_domain_ticks.lower == cut.mark_domain_ticks.upper;
-        let next_funding = cut.funding_horizon.into_iter().flat_map(|horizon| horizon.settlements.iter().rev())
-            .find(|payment| state.last_funding_ns.is_none_or(|booked| booked < payment.latest_ns));
-        // When the path fixes inventory and Official Mark and settlement is an
-        // exact calendar atom, the public survival branch can apply the
-        // signed rate support at the settlement clock.
-        let funding_atom = next_funding.filter(|payment| {
+        let mut outstanding_funding = cut.funding_horizon.into_iter()
+            .flat_map(|horizon| horizon.settlements.iter().rev())
+            .filter(|payment| state.last_funding_ns.is_none_or(|booked| booked < payment.latest_ns));
+        let next_funding = outstanding_funding.next();
+        let following_funding = outstanding_funding.next();
+        // A public survival branch with neither working nor in-flight
+        // orders fixes inventory. If Official Mark is fixed as well, the
+        // settlement cash is independent of where in its clock support the
+        // payment lands. Publish it at the end of that support so earlier
+        // branches still carry the unbooked settlement.
+        let funding_window = next_funding.filter(|payment| {
             state.settled() && unchanged_mark
-                && payment.earliest_ns == payment.latest_ns
-                && state.time < payment.earliest_ns && payment.earliest_ns <= end
+                && state.time < payment.earliest_ns && payment.latest_ns <= end
+                && following_funding.is_none_or(|following| payment.latest_ns < following.earliest_ns)
         });
-        let stop = funding_atom.map_or(end, |payment| payment.earliest_ns);
+        let stop = funding_window.map_or(end, |payment| payment.latest_ns);
         let identified_deadline = state.settled() && unchanged_mark
-            && (funding_atom.is_some() || next_funding.is_none_or(|payment| payment.earliest_ns > end));
+            && (funding_window.is_some() || next_funding.is_none_or(|payment| payment.earliest_ns > end));
         let materialized = (|| -> Result<Vec<joint_fill::ConditionalEvent>> {
             let mut events = Vec::new();
             let mut emit = |
@@ -1006,17 +1012,46 @@ impl InventoryReview {
                     events.try_reserve_exact(additional)
                         .map_err(|_| "joint public successor allocation failed")?;
                 }
-                let identified = identified_deadline && cell.source == RowSource::Deadline;
+                let public_survival = cell.source == RowSource::Deadline;
+                let rejected_post = if public_survival && unchanged_mark
+                    && matches!(boundary, joint_fill::ReviewBoundary::WorkSettlement { .. })
+                    && state.orders == [None; 2] && state.deferred == [None; 2]
+                    && state.awaiting_receipt == [None; 2]
+                    && state.pending.iter().flatten().count() == 1
+                {
+                    (0..2).find_map(|side| {
+                        let command = state.pending[side]?;
+                        let by = replacement_receipt_by_ns[side]?;
+                        (command.kind == joint_fill::CommandKind::Post
+                            && state.time < by && by <= cell.time_support_ns[1]
+                            && next_funding.is_none_or(|payment| by < payment.earliest_ns))
+                            .then_some((side, command.id, by))
+                    })
+                } else {
+                    None
+                };
+                let identified = identified_deadline && public_survival;
                 let mut changes = Vec::new();
-                if identified && let Some(payment) = funding_atom {
+                let mut time_support = cell.time_support_ns;
+                if let Some((side, command, by)) = rejected_post {
+                    // This Post never had a venue order. The observed refusal
+                    // releases the local reservation when the receipt arrives.
+                    // Survival to the public boundary covers this entire
+                    // receipt cell, including the uncertain receipt time.
+                    reserve_solver_items::<joint_fill::Change>(work, 1)?;
+                    changes.push(joint_fill::Change::Resolve {
+                        side, command, effect: joint_fill::Effect::Reject,
+                    });
+                    time_support = [state.time, by];
+                } else if identified && let Some(payment) = funding_window {
                     reserve_solver_items::<joint_fill::Change>(work, 1)?;
                     changes.push(joint_fill::Change::FundingRateSupport {
-                        settlement_ns: payment.earliest_ns,
+                        window_ns: [payment.earliest_ns, payment.latest_ns],
                         rate: payment.rate,
                         cash: Interval::point(payment.cash.at(state.inventory)),
                     });
                 }
-                let knowledge = if identified {
+                let knowledge = if identified || rejected_post.is_some() {
                     joint_fill::SuccessorKnowledge::Bounded
                 } else {
                     joint_fill::SuccessorKnowledge::Unidentified(PublicSuccessorSupport {
@@ -1035,12 +1070,12 @@ impl InventoryReview {
                 events.push(joint_fill::ConditionalEvent {
                     event: joint_fill::Event {
                         mass: 0.0,
-                        time: cell.time_support_ns[1],
+                        time: time_support[1],
                         market: 0,
                         changes,
                     },
                     probability,
-                    time_support_ns: cell.time_support_ns,
+                    time_support_ns: time_support,
                     holding_moment: (!split).then_some(cell.first_moment),
                     triggers_review: false,
                     successor_knowledge: knowledge,
@@ -1068,9 +1103,12 @@ impl InventoryReview {
             };
             let bid = branches(0)?;
             let ask = branches(1)?;
+            let branch_count = |branches: &[(Option<u64>, Interval); 3]| {
+                branches.iter().filter(|(_, mass)| mass.upper > 0.0).count()
+            };
             let split = replacement_receipts.iter().any(Option::is_some);
             let one = Interval::point(1.0);
-            work.charge(cells.len().saturating_mul(if split { 9 } else { 1 }))?;
+            work.charge(cells.len().saturating_mul(branch_count(&bid).saturating_mul(branch_count(&ask))))?;
             for &(cell, trade) in cells.iter() {
                 if !split {
                     emit(cell, trade, [None; 2], cell.mass, false, work)?;
@@ -1078,8 +1116,8 @@ impl InventoryReview {
                 }
                 // All three marginals refer to the same conditioning node.
                 // No public/private or cross-side independence is assumed.
-                for (bid_by, bid_mass) in bid {
-                    for (ask_by, ask_mass) in ask {
+                for (bid_by, bid_mass) in bid.into_iter().filter(|(_, mass)| mass.upper > 0.0) {
+                    for (ask_by, ask_mass) in ask.into_iter().filter(|(_, mass)| mass.upper > 0.0) {
                         let lower = cell.mass.add(bid_mass)?.add(ask_mass)?
                             .sub(one)?.sub(one)?.lower.max(0.0);
                         let upper = cell.mass.upper.min(bid_mass.upper).min(ask_mass.upper);
@@ -1327,7 +1365,7 @@ impl InventoryReview {
                 };
                 let existing = cut.pending.iter().find(|existing| existing.command_id == command.id);
                 let decision_ns = if let Some(existing) = existing {
-                    if existing.sent_ns.or(existing.attempted_ns).is_none() {
+                    if existing.sent_ns.is_none() {
                         continue;
                     }
                     existing.decision_ns
@@ -1372,7 +1410,9 @@ impl InventoryReview {
                         }
                     }
                 }
-                self.economic_public_successors_from(cut, input, state, incoming, end, receipts, partitions, work)
+                self.economic_public_successors_from(
+                    cut, input, state, incoming, end, boundary, receipts, partitions, work,
+                )
             },
             &economics,
             work,
@@ -2036,8 +2076,7 @@ impl InventoryReview {
             };
             covered.add(variation.uncovered_review_ticks_squared.unwrap_or(zero))?
         };
-        let risk_bound = Interval::point(cut.money_per_lot_tick.abs())
-            .square()?
+        let risk_bound = lot_tick_value.square()?
             .mul(Interval::from_integer(i128::from(inventory_lots)).square()?)?
             .mul(mark_variance)?
             .upper;
@@ -14886,7 +14925,7 @@ impl ReplacementReceiptSupport {
                 return Ok(None);
             };
             let increment = cumulative.sub(past_outcome)?.probability()?;
-            Ok(Some(increment.div_positive(survival)?.probability()?))
+            Ok(Some(Self::probability_ratio(increment, survival)?))
         };
         let Some(late) = by(end)?.filter(|mass| mass.lower > 0.0) else {
             return Ok(None);
@@ -14908,8 +14947,9 @@ impl ReplacementReceiptSupport {
                 if mass.lower == 1.0 || mass.upper == 0.0 { mass } else { Interval::new(0.0, 1.0)? }
             } else {
                 let selected = Interval::point(mass_lower);
-                let lower = one.sub(one.sub(mass)?.div_positive(selected)?)?.lower.max(0.0);
-                let upper = mass.div_positive(selected)?.upper.min(1.0);
+                let complement = one.sub(mass)?.probability()?;
+                let lower = one.sub(Self::probability_ratio(complement, selected)?)?.lower.max(0.0);
+                let upper = Self::probability_ratio(mass, selected)?.upper;
                 Interval::new(lower, upper)?
             };
             Ok((at, conditioned))
@@ -14917,6 +14957,19 @@ impl ReplacementReceiptSupport {
         let early = condition(self.early)?;
         let late = condition(self.late)?;
         Ok((late.1.lower > 0.0).then_some(Self { early, late, ..self }))
+    }
+
+    fn probability_ratio(numerator: Interval, denominator: Interval) -> Result<Interval> {
+        if denominator.lower <= 0.0 {
+            return Err("joint receipt conditioning has no positive mass".into());
+        }
+        let divide = |n: f64, d: f64| {
+            Interval::point(n.min(d)).div_positive(Interval::point(d))
+        };
+        Interval::new(
+            divide(numerator.lower, denominator.upper)?.lower.max(0.0),
+            divide(numerator.upper, denominator.lower)?.upper.min(1.0),
+        )
     }
 
     fn branches(self) -> Result<[(Option<u64>, Interval); 3]> {

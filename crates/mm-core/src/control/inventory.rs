@@ -367,8 +367,8 @@ pub struct InventoryValues {
     /// omitted from snapshots and cannot be inherited across publications.
     #[serde(skip)]
     strict_step_errors: Vec<Vec<Option<f64>>>,
-    /// Analytical reference holding rates for states that keep waiting.
-    #[serde(skip)]
+    /// Strict analytical holding rates for fixed Wait states. Keep them in
+    /// the published payload so replay and live cuts read the same bounds.
     strict_wait_rates: Vec<Option<Interval>>,
     /// Per adjacent pair (n, n + 1) of the lattice, the far part of the
     /// error of their difference at one time (`calendar::CalendarOutput::

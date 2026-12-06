@@ -176,7 +176,9 @@ pub(crate) enum Change {
     Funding { settlement_ns: u64, per_long_lot: f64 },
     /// Settlement with its marked rate and price in venue precision.
     FundingSettlement { settlement_ns: u64, rate_atoms: i128, mark_exact_atoms: i128 },
-    FundingRateSupport { settlement_ns: u64, rate: Interval, cash: Interval },
+    /// Fixed-inventory, fixed-Mark cash booked by the closing frontier of
+    /// the settlement's actual time support.
+    FundingRateSupport { window_ns: [u64; 2], rate: Interval, cash: Interval },
     /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
@@ -281,7 +283,7 @@ impl State {
     /// old generation reduce the requested remainder before the replacement
     /// can become live, so the two generations are alternatives rather than
     /// additive exposure.
-    fn active_fill_capacity(&self, side: usize) -> Result<u64> {
+    pub(crate) fn active_fill_capacity(&self, side: usize) -> Result<u64> {
         let working = self.orders.get(side)
             .ok_or("unknown side of joint fill capacity")?
             .map_or(0, |order| order.remaining);
@@ -756,6 +758,25 @@ impl UnresolvedPath {
         active.checked_add(waiting).ok_or_else(|| "joint deferred fill support overflow".into())
     }
 
+    fn latest_work_stop(self, state: &State, deadline: u64) -> u64 {
+        if !matches!(self.boundary, ReviewBoundary::WorkSettlement { .. })
+            || state.orders != [None; 2]
+            || self.retained_deferred(state) != [None; 2]
+        {
+            return deadline;
+        }
+        let mut last_receipt = None;
+        for side in 0..2 {
+            if state.pending[side].is_some() {
+                let Some(receipt) = self.replacement_receipt_by_ns(side) else {
+                    return deadline;
+                };
+                last_receipt = Some(last_receipt.map_or(receipt, |last: u64| last.max(receipt)));
+            }
+        }
+        last_receipt.map_or(deadline, |last| deadline.min(last))
+    }
+
     pub(crate) fn retained_deferred(self, state: &State) -> [Option<DeferredCommand>; 2] {
         let StopReason::UnidentifiedSupport { public, .. } = self.reason else {
             return state.deferred;
@@ -981,6 +1002,82 @@ pub(super) fn reachable_capital_atoms(
 }
 
 impl TerminalLaw {
+    /// Keep a quantity-independent opening partition for fresh Posts.
+    /// The unread suffix supports depend on receipt deadlines, while the
+    /// public arrival only bounds when the unread branch started. Widen
+    /// the public cell to the full suffix and combine its mass with other
+    /// cells that have the same retained obligations. The individual law
+    /// is still used for the first candidate and any identified successor.
+    pub(super) fn compact_open_post_cells(
+        &self,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
+        let Some((opening_ns, market, inventory)) = self.opening else {
+            return Ok(None);
+        };
+        let is_fresh = |state: &State, incoming_ns, public: &PublicSuccessorSupport| {
+            incoming_ns == [opening_ns; 2] && !public.resource_limited
+                && public.rejected_predecessors == [None; 2]
+                && state.market == market && state.inventory == inventory
+                && state.orders == [None; 2] && state.deferred == [None; 2]
+                && state.awaiting_receipt == [None; 2] && state.fills == [0; 2]
+                && state.last_funding_ns.is_none()
+                && state.pending.iter().any(Option::is_some)
+                && state.pending.iter().flatten().all(|command| {
+                    command.kind == CommandKind::Post && command.replacement.is_some()
+                })
+        };
+        if self.economic_masses.is_empty() || !self.economic_masses.keys().all(|(state, reason, _)| {
+            matches!(reason, StopReason::UnidentifiedSupport { incoming_ns, public }
+                if is_fresh(state, *incoming_ns, public))
+        }) {
+            return Ok(None);
+        }
+        work.charge(self.economic_masses.len())?;
+        let mut masses = BTreeMap::<_, Interval>::new();
+        let time = [opening_ns, self.stopping.horizon()];
+        for (&(mut state, reason, _), &mass) in &self.economic_masses {
+            let StopReason::UnidentifiedSupport { incoming_ns, public } = reason else {
+                return Err("fresh Post partition lost its unread support".into());
+            };
+            // Both the payoff and forecasts are now evaluated on this
+            // widened public support. No event-specific FIFO or Mark
+            // constraint is carried across different public cells.
+            state.time = time[1];
+            let reason = StopReason::UnidentifiedSupport {
+                incoming_ns,
+                public: PublicSuccessorSupport {
+                    source: RowSource::Unresolved,
+                    trade: None,
+                    depth_history_matches_cut: false,
+                    mark_history_matches_cut: false,
+                    replacement_receipt_by_ns: public.replacement_receipt_by_ns,
+                    rejected_predecessors: [None; 2],
+                    resource_limited: false,
+                },
+            };
+            let key = (state, reason, time);
+            if let Some(held) = masses.get_mut(&key) {
+                *held = held.add(mass)?.probability()?;
+            } else {
+                reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, 1)?;
+                masses.insert(key, mass);
+            }
+        }
+        Ok(Some(Self {
+            stopping: self.stopping,
+            opening: self.opening,
+            states: BTreeMap::new(),
+            period_reward: 0.0,
+            risk: super::super::reward::PathRiskMoments::ZERO,
+            max_legal_capital_atoms: None,
+            unresolved_probability: self.unresolved_probability,
+            economics: None,
+            economic_masses: masses,
+            fill_price_residual: self.fill_price_residual,
+        }))
+    }
+
     /// The Core currently publishes quantity-independent opening cells for
     /// fresh Posts. Reuse those cells only while no private event has
     /// changed the opening inventory, generations, or stop. Rescore the
@@ -1075,9 +1172,12 @@ impl TerminalLaw {
             .div_positive(Interval::point(1_000_000_000.0));
         work.charge(self.economic_masses.len())?;
         let mut moment = Interval::point(0.0);
-        for ((_, reason, support), mass) in &self.economic_masses {
+        for ((state, reason, support), mass) in &self.economic_masses {
             let [first, last] = self.stopping.unresolved(*reason, *support)
-                .map_or(*support, |path| [path.incoming_ns[0], self.stopping.horizon()]);
+                .map_or(*support, |path| [
+                    path.incoming_ns[0],
+                    path.latest_work_stop(state, self.stopping.horizon()),
+                ]);
             let holding = seconds(first.checked_sub(opening)
                 .ok_or("joint stop precedes its opening time")?)?
                 .hull(seconds(last.checked_sub(opening)
@@ -1146,9 +1246,16 @@ impl TerminalLaw {
         mut unresolved_continuation: impl FnMut(&State, UnresolvedPath, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let mut value = constraints.score(self.economics.as_ref()
+        let value = constraints.score(self.economics.as_ref()
             .ok_or("joint stopping law has no economic accounting")?)?;
-        work.charge(self.economic_masses.len())?;
+        let count = self.economic_masses.len();
+        work.charge(count.saturating_mul(count.max(1).ilog2() as usize + 1).saturating_mul(2))?;
+        reserve_solver_buffers(work, &[
+            (count, std::mem::size_of::<(Interval, Interval)>()),
+            (count, std::mem::size_of::<(Interval, f64)>()),
+            (count, std::mem::size_of::<f64>()),
+        ])?;
+        let mut continuations = Vec::with_capacity(count);
         for ((state, reason, [first, last]), mass) in &self.economic_masses {
             let end = self.stopping.operating_end_ns;
             let remaining = [end - last, end - first];
@@ -1157,10 +1264,9 @@ impl TerminalLaw {
             } else {
                 continuation(state, *reason, remaining, work)?
             };
-            next.validate()?;
-            value = value.add(next.mul(*mass)?)?;
+            continuations.push((*mass, next));
         }
-        Ok(value)
+        value.add(MixtureScratch::default().interval(continuations.into_iter())?)
     }
 
     /// Compare laws from the same cut and frozen model, with shared market
@@ -1675,9 +1781,9 @@ fn reserve_tail_mixture(count: usize, work: &mut dyn SolverWork) -> Result<()> {
     let order = count.max(1).ilog2() as usize + 1;
     work.charge(count.saturating_mul(order).saturating_mul(10))?;
     reserve_solver_buffers(work, &[
-        (std::mem::size_of::<(Interval, ValueVector)>(), count),
-        (std::mem::size_of::<(Interval, f64)>(), count),
-        (std::mem::size_of::<f64>(), count.saturating_add(1)),
+        (count, std::mem::size_of::<(Interval, ValueVector)>()),
+        (count, std::mem::size_of::<(Interval, f64)>()),
+        (count, std::mem::size_of::<f64>()),
     ])
 }
 
@@ -2100,19 +2206,21 @@ fn propagate_until(
                         .add(Interval::point(f64::from(count)))?;
                     continue;
                 }
-                if let Change::FundingRateSupport { settlement_ns, rate, cash } = change {
+                if let Change::FundingRateSupport { window_ns: [earliest_ns, latest_ns], rate, cash } = change {
                     let (Some(model), Some(edge), Some(mark)) = (economics, &mut edge, mark) else {
                         return Err("Funding rate support requires a conditional Official Mark".into());
                     };
-                    if !timed_atom || settlement_ns != row.time
-                        || next.last_funding_ns.is_some_and(|booked| settlement_ns <= booked)
+                    if !timed_atom || latest_ns != row.time || earliest_ns > latest_ns
+                        || earliest_ns <= incoming_last
+                        || next.last_funding_ns.is_some_and(|booked| earliest_ns <= booked)
+                        || !state.settled() || row.changes.len() != 1
                     {
-                        return Err("invalid or repeated joint Funding settlement".into());
+                        return Err("invalid or repeated joint Funding settlement window".into());
                     }
                     edge.profit = edge.profit.add(
                         model.funding_cash_support(next.inventory, rate, mark)?.hull(cash),
                     )?;
-                    next.last_funding_ns = Some(settlement_ns);
+                    next.last_funding_ns = Some(latest_ns);
                     continue;
                 }
                 if let Change::FundingSettlement { settlement_ns, rate_atoms, mark_exact_atoms } = change {

@@ -4345,11 +4345,21 @@ impl<'a> JointEconomicScorer<'a> {
         let mut future_resources = super::reward::ValueVector::zero();
         future_resources.resources[super::reward::REQUESTS] = Interval::new(0.0, future_requests)?;
         let request_value = constraints.score(&future_resources)?;
+        let capacity = |side: usize| -> Result<i128> {
+            let active = state.active_fill_capacity(side)?;
+            let deferred = state.deferred[side].filter(|_| before_operating_end)
+                .and_then(|deferred| deferred.command.replacement).map_or(0, |requested| requested.lots);
+            Ok(i128::from(active) + i128::from(deferred))
+        };
+        let [bid_cap, ask_cap] = [capacity(0)?, capacity(1)?];
         let mut total: Option<Interval> = None;
         for bid in &options[0].0[..options[0].1] {
             for ask in &options[1].0[..options[1].1] {
-                let bid_lots: i128 = bid.iter().flatten().map(|order| i128::from(order.remaining)).sum();
-                let ask_lots: i128 = ask.iter().flatten().map(|order| i128::from(order.remaining)).sum();
+                let lots = |orders: &[Option<kernel::joint_fill::Order>; 3]| {
+                    orders.iter().flatten().map(|order| i128::from(order.remaining)).sum::<i128>()
+                };
+                let bid_lots = lots(bid).min(bid_cap);
+                let ask_lots = lots(ask).min(ask_cap);
                 let low = i64::try_from(i128::from(state.inventory) - ask_lots)
                     .map_err(|_| "joint terminal inventory lower support overflow")?;
                 let high = i64::try_from(i128::from(state.inventory) + bid_lots)
@@ -4363,7 +4373,7 @@ impl<'a> JointEconomicScorer<'a> {
                     )?
                 };
                 let orders = [*bid, *ask];
-                let mut order_value = self.terminal_order_score(orders, constraints)?;
+                let mut order_value = self.terminal_order_score(orders, [bid_lots, ask_lots], constraints)?;
                 if !before_operating_end {
                     let exposures = orders.map(|side| side.map(|order| {
                         order.map(|order| (order.price_ticks, order.remaining))
@@ -4551,38 +4561,38 @@ impl<'a> JointEconomicScorer<'a> {
     fn terminal_order_score(
         &self,
         orders: [[Option<kernel::joint_fill::Order>; 3]; 2],
+        fill_caps: [i128; 2],
         constraints: &super::reward::OperatingConstraints,
     ) -> Result<Interval> {
         let money_scale = 10_i128.checked_pow(u32::from(self.cut.contract.money_decimals))
             .ok_or("joint terminal money scale overflow")?;
+        let tick_money = Interval::from_integer(
+            self.cut.contract.notional(self.cut.tick_atoms, self.cut.lot_atoms)?,
+        ).div_positive(Interval::from_integer(money_scale))?;
         let mut value = super::reward::ValueVector::zero();
         for (side, side_orders) in orders.into_iter().enumerate() {
+            let mut cash = Interval::point(0.0);
+            let mut notional = Interval::point(0.0);
             for order in side_orders.into_iter().flatten() {
-                let lots = i128::from(order.remaining);
                 let side_sign = if side == 0 { 1.0 } else { -1.0 };
                 let edge = self.cut.mark_domain_ticks
                     .sub(Interval::from_integer(i128::from(order.price_ticks)))?;
                 let residual = self.input.execution.fill_price_residual
                     .of_side(if side == 0 { 1 } else { -1 });
                 let per_lot = edge.add(Interval::point(residual))?
-                    .scale(side_sign * self.cut.money_per_lot_tick)?
+                    .mul(tick_money)?.scale(side_sign)?
                     .sub(self.fee.split_lot(order.price_ticks)
                         .ok_or("joint terminal Maker fee is outside its numeric domain")?)?;
-                let fill_lots = Interval::point(0.0).hull(Interval::from_integer(lots));
-                value.profit = value.profit.add(per_lot.mul(fill_lots)?)?;
+                cash = cash.hull(per_lot);
                 let price_atoms = order.price_ticks.checked_mul(self.cut.tick_atoms)
                     .ok_or("joint terminal order price overflow")?;
-                let quantity_atoms = i64::try_from(i128::from(order.remaining)
-                    .checked_mul(i128::from(self.cut.lot_atoms))
-                    .ok_or("joint terminal order quantity overflow")?)
-                    .map_err(|_| "joint terminal order quantity overflow")?;
-                let notional = Interval::from_integer(
-                    self.cut.contract.notional(price_atoms, quantity_atoms)?,
-                ).div_positive(Interval::from_integer(money_scale))?;
-                value.maker_notional = value.maker_notional.add(
-                    Interval::new(0.0, notional.upper)?,
-                )?;
+                notional = notional.hull(Interval::from_integer(
+                    self.cut.contract.notional(price_atoms, self.cut.lot_atoms)?,
+                ).div_positive(Interval::from_integer(money_scale))?);
             }
+            let lots = Interval::from_integer(fill_caps[side]);
+            value.profit = value.profit.add(cash.mul(lots)?)?;
+            value.maker_notional = value.maker_notional.add(notional.mul(lots)?)?;
         }
         constraints.score(&value)
     }
@@ -4963,9 +4973,18 @@ impl Search<'_, '_> {
                     let law = self.joint.candidate_law(
                         &candidate.plan, candidate.requests, inventory, work,
                     )?;
-                    reserve_solver_items::<(i64, kernel::joint_fill::TerminalLaw)>(work, 1)?;
-                    let law = opening_cells.entry(inventory).or_insert(law);
-                    self.joint.compare_law(law, inventory, side, request_cost[1] > 0.0, work)
+                    let result = self.joint.compare_law(
+                        &law, inventory, side, request_cost[1] > 0.0, work,
+                    );
+                    // The exact first quantity has already been scored.
+                    // An optional shared partition cannot invalidate it
+                    // if its construction exhausts the remaining budget.
+                    if let Ok(Some(template)) = law.compact_open_post_cells(work)
+                        && reserve_solver_items::<(i64, kernel::joint_fill::TerminalLaw)>(work, 1).is_ok()
+                    {
+                        opening_cells.insert(inventory, template);
+                    }
+                    result
                 })();
                 let (difference, moments, seconds) = match result {
                     Ok(result) => result,
@@ -5208,26 +5227,12 @@ fn published_values_reach(
 /// each empty side (the side that reduces inventory first, each side from
 /// the opposite touch outward), then amendments, then two-sided plans.
 ///
-/// Scan and bounds. A price row is built once and all its legal quantities
-/// follow from one prefix pass per live row (`LiveScan::branch`). No
-/// quantity range is ended early: the marginal of a lot is not monotone in
-/// general (the value differences are arbitrary), so no concavity is
-/// claimed. When the budget ends, the rows fully valued
-/// so far stand and the rest are recorded as uncovered.
-///
-/// Two sides. With both sides empty the candidates are sendable sequences:
-/// the first Post a at this cut and the other side's Post b at the next
-/// decision (`SideLaw::Following`: b is in the book at a row only by its
-/// command node, else it rests from the row's end if accepted; never assumed
-/// resting or synchronous). J(a; b) is the joint value of that sequence:
-/// one aggregate fills one side, each side's fills move the net inventory
-/// the other's later fills start from, and the margin is that of both. A
-/// plan is sendable only when its first command adds value under the same
-/// continuation, J(a; b) − J(∅; b) > 0, beside J(a; b) − J(Keep/Wait) > 0:
-/// a first command that adds nothing is never sent for the sake of the
-/// second. Per first side, b is the other side's best single Post (a warm
-/// start, valued jointly, not spliced); the joint optimum over both legs is
-/// not proven and the coverage says so.
+/// Scan legal quantity blocks against the same Keep/Wait baseline. Shared
+/// opening Post cells support quantity reprojection and bounds on unread
+/// suffixes. A block can be skipped when its entire support lies below the
+/// incumbent. For a paired Post the other leg remains present throughout
+/// that comparison. Book entry on each side still depends on its own
+/// command outcome and clock.
 #[allow(clippy::too_many_arguments)]
 fn score_live_candidates(
     inputs: &ControlInputs<'_>,

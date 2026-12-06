@@ -1,5 +1,13 @@
 # 当前实施交接（非设计文档）
 
+## 2026-12-05 #407 K7 终端责任与数量块（NotVerified）
+
+- 生产评分直接比较同切面的带符号动作差。基准保存停止律，只有分块上界需要基准绝对值。解析 Wait 按实际停止时刻的纳秒窗口计算持有流、同一 Funding 窗口的现金差和授权终端值。解析持有率随第 79 版控制快照发布，供实时决策和重放读取。
+- 已识别终点和未决尾段都给存续的订单和在途代际计入额外保护请求与工作单资本占用，期限取绑定的授权处置截止。未决 Amend 的旧代和替代代按真实价格计价，并受两代生命周期共享的剩余成交上限约束。
+- 空切面的同价 Post 行及固定对腿的双侧 Post 行已在生产搜索共享未读开局分区。只有开局后未应用私有状态变化的分支才可合并，数量变化仍重新计算成交容量、资金和终点义务。终端处置区间按开局库存共享跨度前缀。搜索已用联合容量上界跳过严格劣于当前赢家的数量块，待估组合继续影响 `ranking_unproven`。
+- 剩余工作：为涉及报价状态的严格日历续值和未决路径的真实提前结清提供有证界。空订单处置表仍未识别撤单等待、后续 Maker 成交、Funding 和减仓动作的联合终端路径。当前共享分区给出支持包络，仍需把已识别的条件服务尾矩和双侧交叉价值折叠接入实际评分，并核对完整搜索覆盖。
+- 本轮执行源码调用链核对和 `git diff --check`，未编译、未运行测试或部署。K7 仍为 NotVerified。
+
 ## 2026-12-05 遗留清理（select.rs 死代码删除；cargo check 未全绿因 kernel.rs 并行编辑中）
 
 - 按 #411 "被替代路径实际删除"与独立审计 F4b，从 `select.rs` 删除已无生产消费者的旧行估值链：`Search::value_legacy`、`LiveScan::value_inventories`/`fill_forecast_inventories`/`value_action`/`branch`/`fill_forecast`/`side_discretization`、`Valued`/`Gain` 结构、`Search::errors`/`inventory_reads_certified`/`valued`/`relaxed`/`uncertified_negative` 字段及其 omission（`advantage_relaxation`/`empirically_negative`）。
