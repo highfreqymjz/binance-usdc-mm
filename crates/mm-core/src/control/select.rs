@@ -271,7 +271,6 @@ pub enum OmissionCode {
     CandidateRejected,
     CrossClass,
     NumericalUnresolved,
-    ForecastLabel,
     UnreachableCandidate,
 }
 
@@ -287,7 +286,6 @@ pub enum OmissionSubject {
     QueueLaw,
     CrossClass,
     NumericalUnresolved,
-    ForecastLabel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,7 +384,6 @@ impl Omission {
             OmissionSubject::QueueLaw => "queue-law".into(),
             OmissionSubject::CrossClass => "cross-class".into(),
             OmissionSubject::NumericalUnresolved => "numerical_unresolved".into(),
-            OmissionSubject::ForecastLabel => "forecast-label".into(),
         }
     }
 
@@ -436,58 +433,6 @@ impl Omission {
 /// filled lots under each, and the scalars the label is measured against.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ForecastLabel {
-    /// The resting order the forecast is about; None for a new Post, whose
-    /// identity is in the decision's plan.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub order_id: Option<u64>,
-    pub side: i8,
-    pub price_ticks: i64,
-    /// Q: the lots the forecast's order can fill.
-    pub lots: i64,
-    pub base: FillMoments,
-    /// E[Σ_k ΔM̃ · 1{lot k filled}] over the step, ticks × lots: under the
-    /// released law (with the private residual) and under the base law.
-    pub lot_change_ticks: f64,
-    pub base_lot_change_ticks: f64,
-    /// M̃ at the cut (`InventoryReview::point_reference_ticks`), ticks: the
-    /// coordinate of the price changes above.
-    pub reference_ticks: f64,
-    /// Frozen schedule for checking a private trade at its own size.
-    pub maker_fee: super::reward::MakerFee,
-    /// The other side's order resting through the same step, when there is
-    /// one (final design §12: both sides' fills share one probability mass).
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub other_side: Option<OtherSideForecast>,
-}
-
-/// The opposite side of a two-sided step: its point fill probability and
-/// fill lots, and the joint P(F_b > 0, F_a > 0) and E[F_bF_a]. A live row
-/// is one aggregate trade with one aggressor, which reaches at most one
-/// side, so both are zero on every row and in the step: the joint the
-/// valuation uses, frozen so its Fréchet bounds can be checked against the
-/// marginals and the realized fills.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OtherSideForecast {
-    pub order_id: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_lots: Option<i64>,
-    pub probability: f64,
-    pub lots: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_lots: Option<f64>,
-    /// E[Σ ΔM̃ 1{lot fills}] under the other side's current and base laws.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lot_change_ticks: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_lot_change_ticks: Option<f64>,
-    pub joint_probability: f64,
-    pub joint_lots: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Evaluated {
     pub candidate: Candidate,
     /// J(a) − J(Keep/Wait): the candidate's total advantage over the
@@ -502,10 +447,6 @@ pub struct Evaluated {
     /// Fill forecast from the same command branches used to compute value.
     #[serde(deserialize_with = "Option::deserialize")]
     pub command_fill_forecast: Option<FillMoments>,
-    /// What the decision froze beside that forecast for its matured label
-    /// (final design §12, #409 M4).
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub forecast_label: Option<ForecastLabel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1902,7 +1843,6 @@ pub(crate) fn optimize_live_quotes(
         elapsed_seconds,
         rows: 0,
         command_fill_forecast: None,
-        forecast_label: None,
     });
     let mut decision = Decision {
         now_ns: inputs.now_ns,
@@ -2998,61 +2938,6 @@ impl LiveScan<'_> {
             },
             change,
         ))
-    }
-
-    /// What a decision's fill forecast is measured against (final design
-    /// §12, #409 M4): the same moments under the base law, the price change
-    /// the filled lots carry under each, M̃ at the cut, the fee per lot the
-    /// valuation charged, and the resting order on the other side. At the
-    /// booked inventory and the first end of the outcome support.
-    fn forecast_label(
-        &self,
-        order_id: Option<u64>,
-        target: &SideLaw,
-        lots: i64,
-        other: Option<(u64, Generation)>,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<Option<ForecastLabel>> {
-        let Some(generation) = target.variable() else {
-            return Ok(None);
-        };
-        let (_, lot_change_ticks) = self.forecast_under(target, lots, false, work)?;
-        let (base, base_lot_change_ticks) = self.forecast_under(target, lots, true, work)?;
-        let other_side = match other.filter(|(_, other)| other.order.side == -generation.order.side)
-        {
-            Some((other_id, other)) => {
-                let (moments, lot_change_ticks) =
-                    self.forecast_under(&SideLaw::One(other), other.lots, false, work)?;
-                let (base_moments, base_lot_change_ticks) =
-                    self.forecast_under(&SideLaw::One(other), other.lots, true, work)?;
-                // One aggressor per row reaches one side only: the step's
-                // joint is zero.
-                Some(OtherSideForecast {
-                    order_id: other_id,
-                    max_lots: Some(other.lots),
-                    probability: moments.probability.lower,
-                    lots: moments.lots.lower,
-                    base_lots: Some(base_moments.lots.lower),
-                    lot_change_ticks: Some(lot_change_ticks),
-                    base_lot_change_ticks: Some(base_lot_change_ticks),
-                    joint_probability: 0.0,
-                    joint_lots: 0.0,
-                })
-            }
-            None => None,
-        };
-        Ok(Some(ForecastLabel {
-            order_id,
-            side: generation.order.side,
-            price_ticks: generation.order.price,
-            lots,
-            base,
-            lot_change_ticks,
-            base_lot_change_ticks,
-            reference_ticks: self.reference_ticks,
-            maker_fee: self.fee,
-            other_side,
-        }))
     }
 
     /// The command node of a generation of this life at live row `index`,
@@ -4290,26 +4175,27 @@ impl<'a> JointEconomicScorer<'a> {
         if path.operating_end_ns != self.cut.operating_end_ns {
             return Err("joint terminal continuation requires the Core operating end".into());
         }
+        let low = i64::try_from(i128::from(state.inventory) - i128::from(path.remaining_fill_capacity(state, 1)?))
+            .map_err(|_| "joint terminal inventory lower support overflow")?;
+        let high = i64::try_from(i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?))
+            .map_err(|_| "joint terminal inventory upper support overflow")?;
         if let Some([first, last]) = path.certified_work_settlement(state) {
             let end = path.operating_end_ns;
             if remaining_ns != [end - last, end - first] {
                 return Err("joint continuation clock differs from certified work settlement".into());
             }
             return self.values.strict_difference_support(
-                origin_inventory, state.inventory..=state.inventory, remaining_ns, end,
+                origin_inventory, low..=high, remaining_ns, end,
                 self.inventory_boundary, constraints, work,
             );
         }
         if remaining_ns != [0, 0] {
             return Err("unread joint obligations lack a terminal continuation".into());
         }
-        let low = i64::try_from(i128::from(state.inventory) - i128::from(path.remaining_fill_capacity(state, 1)?))
-            .map_err(|_| "joint terminal inventory lower support overflow")?;
-        let high = i64::try_from(i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?))
-            .map_err(|_| "joint terminal inventory upper support overflow")?;
         let deferred = path.retained_deferred(state);
         let exposures = [0, 1].map(|side| [
-            state.orders[side].map(|order| (order.price_ticks, order.remaining)),
+            state.orders[side].filter(|_| path.cancel_confirmed_by_ns(side).is_none())
+                .map(|order| (order.price_ticks, order.remaining)),
             state.pending[side]
                 .filter(|_| state.awaiting_receipt[side].is_none() && !path.replacement_excluded(side))
                 .and_then(|command| command.replacement)
@@ -4460,6 +4346,11 @@ impl<'a> JointEconomicScorer<'a> {
                 .ok_or("terminal Funding does not cover the origin inventory")?)?;
         }
         let difference = |target: usize| {
+            if target == origin {
+                // Both paths read the same disposal row at this coordinate.
+                // The period still owns the endpoint Funding cash.
+                return Interval::point(0.0).sub(funding);
+            }
             constraints.score(&terminal[target].disposal.sub(&terminal[origin].disposal)?)?
                 .sub(funding)
         };
@@ -4613,6 +4504,47 @@ struct Leg {
     lots: i64,
 }
 
+#[derive(Clone, Copy)]
+struct PostQuantityRow {
+    row: PostRow,
+    maximum: i64,
+}
+
+#[derive(Clone, Copy)]
+struct QuantityBlock {
+    low: [i64; 2],
+    high: [i64; 2],
+}
+
+impl QuantityBlock {
+    fn widths(self) -> [i128; 2] {
+        [0, 1].map(|side| i128::from(self.high[side]) - i128::from(self.low[side]) + 1)
+    }
+
+    fn count(self) -> u64 {
+        let [first, second] = self.widths().map(|width| u64::try_from(width).unwrap_or(u64::MAX));
+        first.saturating_mul(second)
+    }
+
+    fn split(self, balanced: bool) -> Option<(Self, Self)> {
+        let widths = self.widths();
+        let side = usize::from(widths[1] > widths[0]);
+        if widths[side] <= 1 {
+            return None;
+        }
+        let mut first = self;
+        let mut second = self;
+        let middle = if balanced {
+            self.low[side].midpoint(self.high[side])
+        } else {
+            self.low[side]
+        };
+        first.high[side] = middle;
+        second.low[side] = middle + 1;
+        Some((first, second))
+    }
+}
+
 /// A plan another plan is compared with at one end of the outcome support
 /// (Keep/Wait, or the two-sided plan without its first command): its value
 /// [least, greatest] over the joint command states it leaves open, and the
@@ -4710,8 +4642,8 @@ struct Search<'s, 'a> {
     rejected: RejectedCandidates,
     candidate_order: u64,
     upper_bounds: [Option<CandidateUpperBound>; 2],
-    /// Individually admissible Posts retained as possible legs in the joint search.
-    single_posts: [Vec<Leg>; 2],
+    /// Opposite-side price rows retained for the joint quantity search.
+    joint_post_rows: Vec<PostQuantityRow>,
     coverage: LiveScanCoverage,
     /// Possible positive advantages within their error ε: they order
     /// nothing (`LiveStatus::numerical_unresolved`).
@@ -4761,7 +4693,7 @@ impl Search<'_, '_> {
         &mut self,
         action: ScanAction,
         command: RowCommand,
-        follower: Option<Leg>,
+        follower: Option<PostQuantityRow>,
         quota: &PlanQuota,
         decision: &mut Decision,
         validate_candidate: &dyn Fn(
@@ -4789,11 +4721,7 @@ impl Search<'_, '_> {
             self.coverage.prices_uncovered += 1;
             return Ok(None);
         }
-        let count = usize::try_from(
-            i128::from(*action.lots.end()) - i128::from(*action.lots.start()) + 1,
-        )
-        .map_err(|_| "live quantity range overflow")?;
-        if count == 0 || self.starting_inventories.len() != quotas.len() {
+        if action.lots.is_empty() || self.starting_inventories.len() != quotas.len() {
             return Err("joint live valuation support does not match its request quota".into());
         }
         let generation = action.target.variable()
@@ -4806,22 +4734,25 @@ impl Search<'_, '_> {
             && self.joint.cut.orders.is_empty() && self.joint.cut.pending.is_empty();
         let mut post_prices = [None; 2];
         post_prices[side] = Some(generation.order.price);
-        let mut post_quantities = [0; 2];
+        let mut domain = QuantityBlock { low: [0; 2], high: [0; 2] };
+        domain.low[side] = *action.lots.start();
+        domain.high[side] = *action.lots.end();
         if let Some(other) = follower {
-            post_prices[1 - side] = Some(other.price);
-            post_quantities[1 - side] = u64::try_from(other.lots)
-                .map_err(|_| "negative fixed Post quantity")?;
-        }
-        if follower.is_some() {
-            self.coverage.pair_quantities_domain = self.coverage.pair_quantities_domain
-                .saturating_add(count as u64);
+            post_prices[1 - side] = Some(other.row.price);
+            domain.low[1 - side] = other.row.minimum;
+            domain.high[1 - side] = other.maximum;
         }
 
         let may_prune = reuse_open_posts && (follower.is_some()
             || self.joint.cut.admitted(CommandOperation::Post).is_some_and(|room| room < 2)
             || self.joint.cut.request_headroom < 2);
-        let mut offset = 0_usize;
-        while offset < count {
+        // Bisection keeps at most one deferred sibling per level. Each
+        // axis contains positive i64 quantities, so 127 slots cover both.
+        let mut deferred = [domain; 127];
+        let mut deferred_count = 1;
+        while deferred_count > 0 {
+            deferred_count -= 1;
+            let block = deferred[deferred_count];
             if !self.open || work.time_left().is_some_and(|left| left <= self.slowest) {
                 self.open = false;
                 self.coverage.budget_ended = true;
@@ -4839,24 +4770,21 @@ impl Search<'_, '_> {
                 row_certified = false;
                 break;
             }
-            if may_prune && self.starting_inventories.iter().all(|inventory| {
-                self.joint.opening_posts.get(&(*inventory, post_prices)).is_some_and(Option::is_some)
-            })
-                && let Some(winner) = &self.winner
-            {
-                let floor = winner.least;
-                let mut span = 1_usize << (count - offset).ilog2().min(offset.trailing_zeros());
-                while span > 1 {
-                    let cap = u64::try_from(i128::from(*action.lots.start()) + (offset + span - 1) as i128)
-                        .map_err(|_| "invalid Post block quantity cap")?;
-                    post_quantities[side] = cap;
+            if let Some((first, second)) = block.split(may_prune) {
+                let pruned = if may_prune && self.starting_inventories.iter().all(|inventory| {
+                    self.joint.opening_posts.get(&(*inventory, post_prices)).is_some_and(Option::is_some)
+                }) && let Some(winner) = &self.winner {
+                    let floor = winner.least;
+                    let caps = [0, 1].map(|axis| u64::try_from(block.high[axis])
+                        .map_err(|_| "invalid Post block quantity cap"));
+                    let [bid, ask] = caps;
+                    let caps = [bid?, ask?];
                     let upper = (|| -> Result<Option<f64>> {
                         let mut upper = f64::NEG_INFINITY;
                         for (&inventory, quota) in self.starting_inventories.iter().zip(quotas) {
                             let [lower, high] = quota[0];
                             let Some(bound) = self.joint.open_post_block_upper(
-                                inventory, post_prices, post_quantities,
-                                Interval::new(lower, high)?, work,
+                                inventory, post_prices, caps, Interval::new(lower, high)?, work,
                             )? else { return Ok(None) };
                             upper = upper.max(bound);
                             if upper >= floor {
@@ -4865,28 +4793,38 @@ impl Search<'_, '_> {
                         }
                         Ok(Some(upper))
                     })();
-                    match upper {
-                        Ok(Some(upper)) if upper < floor => {
-                            let pruned = if follower.is_some() {
-                                &mut self.coverage.pair_quantities_pruned
-                            } else {
-                                &mut self.coverage.quantities_pruned
-                            };
-                            *pruned = pruned.saturating_add(span as u64);
-                            offset += span;
-                            break;
-                        }
-                        Ok(Some(_)) => span /= 2,
-                        Ok(None) | Err(_) => break,
-                    }
+                    matches!(upper, Ok(Some(upper)) if upper < floor)
+                } else {
+                    false
+                };
+                if pruned {
+                    let pruned = if follower.is_some() {
+                        &mut self.coverage.pair_quantities_pruned
+                    } else {
+                        &mut self.coverage.quantities_pruned
+                    };
+                    *pruned = pruned.saturating_add(block.count());
+                } else {
+                    deferred[deferred_count] = second;
+                    deferred[deferred_count + 1] = first;
+                    deferred_count += 2;
                 }
-                if offset == count {
-                    break;
-                }
+                continue;
             }
-            let quantity = *action.lots.start() + offset as i64;
-            offset += 1;
-            let Some(validation) = validate_candidate(command, quantity, follower, work)? else {
+            let quantity = block.low[side];
+            let (follower, opposite_legal) = if let Some(other) = follower {
+                let lots = block.low[1 - side];
+                let legal = other.row.certified || other.row.legal(&self.joint.cut, lots)?;
+                (Some(Leg { side: other.row.side, price: other.row.price, lots }), legal)
+            } else {
+                (None, true)
+            };
+            let validation = if opposite_legal {
+                validate_candidate(command, quantity, follower, work)?
+            } else {
+                None
+            };
+            let Some(validation) = validation else {
                 if follower.is_some() {
                     self.coverage.pair_quantities_inadmissible = self
                         .coverage
@@ -4913,33 +4851,6 @@ impl Search<'_, '_> {
                 }
             };
 
-            if follower.is_none() && matches!(command, RowCommand::Post { .. }) {
-                let side_index = usize::from(generation.order.side > 0);
-                let posts = &mut self.single_posts[side_index];
-                if posts.len() == posts.capacity() {
-                    if let Err(reason) = reserve_solver_items::<Leg>(work, 1) {
-                        if solver_resource_exhausted(&reason) {
-                            self.open = false;
-                            self.coverage.budget_ended = true;
-                            self.coverage.prices_uncovered = self
-                                .coverage
-                                .prices_uncovered
-                                .saturating_add(1);
-                            row_certified = false;
-                            break;
-                        }
-                        return Err(reason);
-                    }
-                    posts.try_reserve_exact(1)
-                        .map_err(|_| "single Post search allocation failed")?;
-                }
-                posts.push(Leg {
-                    side: generation.order.side,
-                    price: generation.order.price,
-                    lots: quantity,
-                });
-            }
-
             let order = self.candidate_order;
             self.candidate_order = self.candidate_order
                 .checked_add(1)
@@ -4962,7 +4873,10 @@ impl Search<'_, '_> {
                             request_cost[1] > 0.0, work,
                         );
                     }
-                    post_quantities[side] = u64::try_from(quantity).map_err(|_| "negative Post row quantity")?;
+                    let post_quantities = [
+                        u64::try_from(block.low[0]).map_err(|_| "negative bid quantity")?,
+                        u64::try_from(block.low[1]).map_err(|_| "negative ask quantity")?,
+                    ];
                     if let Some(law) = self.joint.reprice_open_posts(
                         inventory, post_prices, post_quantities, work,
                     )? {
@@ -5445,7 +5359,7 @@ fn score_live_candidates(
         rejected: RejectedCandidates::default(),
         candidate_order: 0,
         upper_bounds: [None, None],
-        single_posts: [Vec::new(), Vec::new()],
+        joint_post_rows: Vec::new(),
         coverage: LiveScanCoverage {
             quantities_valued: 1,
             orders_in_flight,
@@ -5732,6 +5646,14 @@ fn score_live_candidates(
     // from the opposite touch outward. Paired Posts are evaluated as one
     // plan containing both executable commands at this cut.
     let first_side: i8 = if lots > 0 { -1 } else { 1 };
+    let joint_post_search_open = resting.is_empty()
+        && protected_sides.is_empty()
+        && inputs.pending.is_empty()
+        && inputs.request_headroom >= 2
+        && inputs
+            .admitted(CommandOperation::Post)
+            .is_none_or(|admitted| admitted >= 2)
+        && [-1_i8, 1].into_iter().all(|side| capacity(side).is_some());
     // Preview/replay can run beside the live worker. Contention is a cold search.
     let mut held_history = history.and_then(|slot| slot.try_lock().ok());
     let preferred = held_history
@@ -5742,7 +5664,7 @@ fn score_live_candidates(
     let value_branch = std::cell::RefCell::new(|search: &mut Search<'_, '_>,
                         action: ScanAction,
                         command,
-                        follower: Option<Leg>,
+                        follower: Option<PostQuantityRow>,
                         quota: &PlanQuota,
                         decision: &mut Decision,
                         work: &mut dyn SolverWork|
@@ -5786,7 +5708,7 @@ fn score_live_candidates(
         Ok(Some(result))
     });
     let scan_posts = |side: i8,
-                      follower: Option<Leg>,
+                      follower: Option<PostQuantityRow>,
                       search: &mut Search<'_, '_>,
                       decision: &mut Decision,
                       work: &mut dyn SolverWork|
@@ -5833,6 +5755,28 @@ fn score_live_candidates(
                         .uncovered
                         .saturating_add(u32::from(follower.is_none()));
                     return Ok(false);
+                }
+                if let Some(other) = follower {
+                    let count = QuantityBlock {
+                        low: [row.minimum, other.row.minimum],
+                        high: [maximum, other.maximum],
+                    }.count();
+                    search.coverage.pair_quantities_domain = search.coverage.pair_quantities_domain
+                        .saturating_add(count);
+                } else if joint_post_search_open && side == -first_side {
+                    if search.joint_post_rows.len() == search.joint_post_rows.capacity() {
+                        if let Err(reason) = reserve_solver_items::<PostQuantityRow>(work, 1) {
+                            if !solver_resource_exhausted(&reason) {
+                                return Err(reason);
+                            }
+                            search.open = false;
+                            search.coverage.budget_ended = true;
+                            return Ok(false);
+                        }
+                        search.joint_post_rows.try_reserve_exact(1)
+                            .map_err(|_| "joint Post row allocation failed")?;
+                    }
+                    search.joint_post_rows.push(PostQuantityRow { row, maximum });
                 }
                 let price = row.price;
                 let queue = match entry_queue(side, price, CommandOperation::Post, false) {
@@ -5913,10 +5857,9 @@ fn score_live_candidates(
                 )
             });
         }
+        search.coverage.depth_incomplete |= !visited.complete && !visited.budget_ended && search.open;
         if follower.is_none() {
             // Covered prices whose venue minimum exceeds the side's capacity.
-            search.coverage.depth_incomplete |=
-                !visited.complete && !visited.budget_ended && search.open;
             search.coverage.prices_without_quantity = search
                 .coverage
                 .prices_without_quantity
@@ -6080,22 +6023,12 @@ fn score_live_candidates(
     }
     // Two-sided plans send both Posts from this cut and value their joint
     // command, inventory, capital and stopping-time outcomes together.
-    let joint_post_search_open = resting.is_empty()
-        && protected_sides.is_empty()
-        && inputs.pending.is_empty()
-        && inputs.request_headroom >= 2
-        && inputs
-            .admitted(CommandOperation::Post)
-            .is_none_or(|admitted| admitted >= 2)
-        && [-1_i8, 1].into_iter().all(|side| capacity(side).is_some());
     if joint_post_search_open {
-        let follower_index = usize::from((-first_side) > 0);
-        let follower_count = search.single_posts[follower_index].len();
-        for index in 0..follower_count {
+        for index in 0..search.joint_post_rows.len() {
             if !search.open {
                 break;
             }
-            let follower = search.single_posts[follower_index][index];
+            let follower = search.joint_post_rows[index];
             scan_posts(first_side, Some(follower), &mut search, decision, work)?;
         }
     }
@@ -6226,7 +6159,6 @@ fn score_live_candidates(
         elapsed_seconds: winner.elapsed_seconds,
         rows: 0,
         command_fill_forecast: Some(winner.forecast),
-        forecast_label: None,
     });
     decision.desired_state = Some(winner.desired);
     Ok(())
