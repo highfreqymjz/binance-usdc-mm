@@ -1,19 +1,26 @@
-# AGENTS — 研发执行入口
+# AGENTS — R4 研发执行入口
 
-## 权威、目标与禁止事项
+先读 [唯一最终实现蓝图](docs/FINAL_SYSTEM_DESIGN.md) §0、相关 K0–K9 与 §14–17，再读 [当前状态](docs/IMPLEMENTATION_STATUS.md) 和对应 Issue。2026-12-06 后仅 R4 为活动设计。历史代码/文档/Issue 评论均不可覆盖它。
 
-先读 [唯一最终实现蓝图](docs/FINAL_SYSTEM_DESIGN.md) §0 和任务相关 K0–K9，再读 [当前实施计划/状态](docs/IMPLEMENTATION_STATUS.md) 顶部与对应 Issue。最终蓝图是唯一生产数学/行为规范；Issue #406–411 是任务边界和验收，#485 是协调与现场证据；[数学验收](docs/FINAL_SYSTEM_DESIGN.md#17-唯一数学与生产验收) 是核对方法。研究、历史、评论、现有错误代码不构成替代合同。不要读取所有历史来猜目标。README 只索引唯一规范、当前状态和操作手册；不建立任何并行数学或研究文档。
+目标：单品种、每侧一张普通 Maker，唯一 Trader/Core、独立 Watchdog，真实正经济优势时连续报价、成交立即重估。保留 Marked QR-Hawkes、条件 FIFO/价格/命令、真实经济核与真实在线校准；唯一长期参考为约化 Markov Reward（共同确定 H、仿射算子传播），唯一控制为同核 One-step Rollout。停止实现旧再生周期 SMDP、Volterra、Chebyshev 长期日历、首次穿越、专用认证和缓存，正确接管后删除。禁止独立 Learner/Shadow、回测、虚拟成交、RL/策略训练、强制探索、全域 QVI、新 CI、第二优化器、固定策略阈值。真实账务、未决责任、授权、保护、围栏及持久屏障不变。无明确维护者批准不部署、不发单、不扩权。
 
-目标：单交易对、每侧一张普通 Maker，在合法且有完整正优势时维护流动性。两个 Rust crates，Trader 唯一权威 Core 和普通决策/发送者，Watchdog 独立保护及接管。遵循蓝图冻结的加性效用、局部冷启动、动作差误差、真实周期尾部及预算内选择。前台消费适用的参考值、共享价量曲面和 Keep/Refill，后台做公共增量学习及最小私有校准。保留真账、订单、已用授权、在途及保护责任。无授权不部署、不发送、不扩权。禁止另建 Learner/Shadow、回测、虚拟成交、RL/策略训练、强制探索、全域 QVI、新 CI、Agent 编排服务或重复优化器。P99≤5ms 为同版工程验收 SLO，具体资源和持久化边界见 §16。
+## 任务及写入权
 
-## 任务执行（Claude 负责人；Codex 实现；独立 Agent 审查）
+| Agent | Issue/独占任务 |
+|---|---|
+| A0 Claude/belugaming | #485/#406，集成、共同接口、文档、共享 engine/snapshot 唯一写者安排 |
+| A1 | #407 A1：kernel/joint_fill，K1/K2/K3 局部经济核 |
+| A2 | #407 A2：inventory、参考计算和发布接口，旧 calendar/smdp/transient 退役 |
+| A3 | #407 A3：select，Live Rollout 及实际 Diff 接线 |
+| A4 | #409 A4：不冲突的性能工程，A3 移交后接 select 优化 |
+| A5 | #410：reward/mark_risk/quota/risk/terminal 经济和硬责任 |
+| A6 | #409 A6：Trader 内 model_lifecycle/公共及私有学习 |
+| A7 | #411/#408：独立只读核对，各所有者实际删除，最终现场验收 |
 
-1. 先同步远端，核对 base SHA、分支、当前工作和依赖。Claude/belugaming 为唯一集成协调者，维护者批准改变经济目标、数学语义、授权和拓扑。发现新数学问题先提交反例/影响/最小修复到现有 Issue；不自行建立新总体方案，不把研究当现行合同。
-2. 按最终设计 §15 的 M0–M5 依赖接任务，未满足依赖不得用旧代理假接管。每个任务一个负责人、一个明确完成条件和可独立验收范围；不同文件/接口已冻结的工作可用独立 git worktree/分支并行，同一核心调用链只允许一个实现写入者；独立数学/源码审查可并行。不要共享可写工作目录或覆盖他人 diff。
-3. 在现有 Issue/状态页记录本轮计划：基线、目标 K、读写文件、输入输出、实际消费者、验收、旧入口退役。实施端到端语义而非新增同名类型；缺失条件律先实现 K1–K4，不在旧区间上凑点值。每个 PR 引用 Issue/K，包含实际调用链、验证命令/结果、限制、删除项和剩余；不能把编译、诊断或旧服务器版本当完成。计算正确不等于持续经营；记录实际搜索覆盖、补单、挂单覆盖、无单原因及净财富。
-4. 自查 diff；高影响数学、风险、账务、发送、恢复由独立审查者检查公式与实际调用链，给 PASS/FAIL/NotVerified。对失败继续修复同一目标，不反复提出新架构。只有同版完整合格后由负责人请求维护者批准部署；不要通过提前实盘寻找尚未实现的逻辑。真实现场验收由 #408 记录。
-5. 在预算结束/换上下文时更新 IMPLEMENTATION_STATUS 顶部与任务 Issue：已完成、证据链接、意外发现、决定及理由、阻塞、下一条可执行操作。不要重写完整合同或新增重复计划文件。任务只有验收成立才标完成；无法取得证据明确 NotVerified。
+A2/A5/其他需要 kernel 或 engine 修改时向所有者提出明确接口 patch，由 A0 协调。禁止同一文件并行写入、共享可写 checkout、半成品直接推 main、用旧代理填新接口。先同步远端/分支与依赖；每项任务一个独立 worktree，交付前与当前 main 合并复核。
 
-支持 Codex Goals 的版本可为一个已解阻的里程碑设置 /goal：实现该 K 的真实消费者并通过其明确验收，保持全部约束；未通过继续沿证据修复，遇批准/依赖/资源阻塞更新状态并停止。Goal 不授予真实发送权限。禁止把“继续改进项目”设为无限目标。
+## 执行及关闭
 
-方法来源：[OpenAI Harness Engineering](https://openai.com/index/harness-engineering/)、[Execution Plans](https://developers.openai.com/cookbook/articles/codex_exec_plans)、[Symphony](https://openai.com/index/open-source-codex-orchestration-symphony/)、[Codex Goals](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex)。只借鉴仓库知识源、任务依赖、隔离工作区、证据闭环和可恢复计划；不新增运行系统。
+按 #485 依赖顺序：A0→A1/A5/A6→A2→A3→A4→A7；A4 非冲突基础工程、A7 独立审查可并行。采用既有类型/消费者，不新增过渡架构。每个 PR 引用 Issue/K，给出 base→SHA、实际调用链、公式和单位、假设/局部误差、验证结果、删除项与阻塞。完整编译和最小独立数值/协议核对必要，不建新框架、不通过提前实盘找源码错误。实际性能和经济效果按 #408 同版验收。模型不确定不冒充无 Edge，局部已证正赢家不被无关未认证候选封锁，经验正不得冒充证书。
+
+更新状态页当前记录而非累积历史，不新增并行文档。发现实质数学问题先向现有 Issue 提供反例、影响和最小修正，不自行换目标、拓扑或数学主线。由 A0 请求维护者批准后才进行部署。/goal 以当前 Issue 的具体工作包与关闭标准为准；未通过继续同一任务，依赖/资源/授权阻塞明确交接。

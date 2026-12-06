@@ -6,7 +6,7 @@
 
 ## 放行与连续经营合同
 
-源码/数学 K0–K9、#411 清理及维护者实际 release 批准在先；安装、编译或阶段模型不构成部署许可。当前部署身份以真实只读状态/发布摘要为准，历史现场见实现状态。前台实时条件重估、共享价量扫描与成交/终态补单不能等待后台拟合/库存全表。仅保留 Trader 内有界公共增量学习、参考估值和最小私有执行校准；不训练策略、不另建服务。#408 必须报告真实 P99 决策（目标≤5ms）、挂单覆盖、空档原因、补单、实际成交与费用/净财富；不能强制交易或将目标当实测。禁止在资源受限主机长时间运行占核诊断。实际 CPU 积分/steal 与内存压力分别取证。
+R4 源码/数学 K0–K9、#411 清理及维护者实际 release 批准在先；安装、编译或阶段模型不构成部署许可。当前部署身份以真实只读状态/发布摘要为准，历史现场以固定版本和真实证据追溯。前台实时条件重估、共享价量扫描与成交/终态补单不能等待后台拟合/Markov Reward 参考传播。仅保留 Trader 内有界公共增量学习、唯一共同边界 Markov Reward 参考和最小私有执行校准；不训练策略、不另建服务。#408 必须报告真实 P99 决策（目标≤5ms）、挂单覆盖、空档原因、补单、实际成交与费用/净财富；不能强制交易或将目标当实测。禁止在资源受限主机长时间运行占核诊断。实际 CPU 积分/steal 与内存压力分别取证。
 
 ## 发布反馈
 
@@ -169,4 +169,4 @@ mm-mkconfig.py --venue binance --symbol "$SYMBOL" --out "$INSTANCE_DIR" \
   --live-policy "$POLICY" --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
 ```
 
-策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及普通经营授权由账户负责人填写。旧版切换到 R3 使用新实例、新目录、新 WAL，`mm-mkpolicy.py --from-config 旧实例/config.json` 提供已审配置的起点。放行须核清旧义务及已用亏损，证明当前授权的剩余额度得到延续，或取得所有者明确批准的替代授权。旧 WAL 独立留证。同版重启及 Watchdog 接管/交还恢复当前检查点和必要 WAL。生成器核对实际杠杆、逐仓、单向模式、费率及分档保证金。Trader 再核对账户、仓位和订单。部署步骤见[新实例一次性部署清单](../docs/OPERATIONS.md#新实例一次性部署清单新实例新-wal)。
+策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及普通经营授权由账户负责人填写。旧版切换到 R4 使用新实例、新目录、新 WAL，`mm-mkpolicy.py --from-config 旧实例/config.json` 提供已审配置的起点。放行须核清旧义务及已用亏损，证明当前授权的剩余额度得到延续，或取得所有者明确批准的替代授权。旧 WAL 独立留证。同版重启及 Watchdog 接管/交还恢复当前检查点和必要 WAL。生成器核对实际杠杆、逐仓、单向模式、费率及分档保证金。Trader 再核对账户、仓位和订单。部署步骤见[新实例一次性部署清单](../docs/OPERATIONS.md#新实例一次性部署清单新实例新-wal)。
