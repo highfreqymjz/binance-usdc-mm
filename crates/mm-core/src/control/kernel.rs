@@ -955,10 +955,11 @@ impl InventoryReview {
             || cut.official_mark_risk.is_none()
             || end <= cut.now_ns
             || end > cut.operating_end_ns
-            || state.market != 0
-            || state.time < cut.now_ns
-            || incoming_ns != [state.time; 2]
-            || state.time >= end
+            || incoming_ns[0] < cut.now_ns
+            || incoming_ns[0] > incoming_ns[1]
+            || incoming_ns[1] != state.time
+            || incoming_ns[0] >= end
+            || state.time > end
         {
             return Err("joint public successors require one evidenced Core market cut".into());
         }
@@ -971,10 +972,14 @@ impl InventoryReview {
             pair.receive_ns[1] == cut.official_mark.receive_ns
                 && pair.exact_atoms[1] == opening_mark_exact
         });
-        let bbo = [cut.touch.bid_ticks, cut.touch.ask_ticks];
         let unchanged_mark =
             risk.variation == super::mark_risk::MarkVariation::ZERO
             || cut.mark_domain_ticks.lower == cut.mark_domain_ticks.upper;
+        let project_public = state.settled() && unchanged_mark
+            && matches!(&cut.unallocated, Ok([0, 0])) && cut.own_price_bounds.is_empty();
+        if state.market != 0 && !project_public {
+            return Err("joint market continuation lost its fixed private state or Official Mark".into());
+        }
         let mut outstanding_funding = cut.funding_horizon.into_iter()
             .flat_map(|horizon| horizon.settlements.iter().rev())
             .filter(|payment| state.last_funding_ns.is_none_or(|booked| booked < payment.latest_ns));
@@ -998,6 +1003,7 @@ impl InventoryReview {
             let mut emit = |
                 cell: PublicArrivalCell,
                 trade: Option<PublicTradeSupport>,
+                successor_market: Option<usize>,
                 replacement_receipt_by_ns: [Option<u64>; 2],
                 probability: Interval,
                 split: bool,
@@ -1051,7 +1057,7 @@ impl InventoryReview {
                         cash: Interval::point(payment.cash.at(state.inventory)),
                     });
                 }
-                let knowledge = if identified || rejected_post.is_some() {
+                let knowledge = if identified || rejected_post.is_some() || successor_market.is_some() {
                     joint_fill::SuccessorKnowledge::Bounded
                 } else {
                     joint_fill::SuccessorKnowledge::Unidentified(PublicSuccessorSupport {
@@ -1071,7 +1077,7 @@ impl InventoryReview {
                     event: joint_fill::Event {
                         mass: 0.0,
                         time: time_support[1],
-                        market: 0,
+                        market: successor_market.unwrap_or(state.market),
                         changes,
                     },
                     probability,
@@ -1082,15 +1088,13 @@ impl InventoryReview {
                 });
                 Ok(())
             };
-            let key = (state.time, stop);
-            let cells = match partitions.cells.entry(key) {
-                std::collections::btree_map::Entry::Occupied(held) => held.into_mut(),
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    reserve_solver_items::<((u64, u64), Vec<(PublicArrivalCell, Option<PublicTradeSupport>)>)>(work, 1)?;
-                    let cells = self.economic_public_partition(cut, input, incoming_ns, stop, bbo, work)?;
-                    slot.insert(cells)
-                }
-            };
+            let key = (state.market, incoming_ns, stop, project_public);
+            if !partitions.cells.contains_key(&key) {
+                reserve_solver_items::<(EconomicPublicPartitionKey, Vec<EconomicPublicCell>)>(work, 1)?;
+                let cells = self.economic_public_partition(cut, input, key, partitions, work)?;
+                partitions.cells.insert(key, cells);
+            }
+            let cells = &partitions.cells[&key];
             let branches = |side: usize| -> Result<_> {
                 replacement_receipts[side].map_or(
                     Ok([
@@ -1109,9 +1113,9 @@ impl InventoryReview {
             let split = replacement_receipts.iter().any(Option::is_some);
             let one = Interval::point(1.0);
             work.charge(cells.len().saturating_mul(branch_count(&bid).saturating_mul(branch_count(&ask))))?;
-            for &(cell, trade) in cells.iter() {
+            for &EconomicPublicCell { arrival: cell, trade, successor_market } in cells {
                 if !split {
-                    emit(cell, trade, [None; 2], cell.mass, false, work)?;
+                    emit(cell, trade, successor_market, [None; 2], cell.mass, false, work)?;
                     continue;
                 }
                 // All three marginals refer to the same conditioning node.
@@ -1121,7 +1125,7 @@ impl InventoryReview {
                         let lower = cell.mass.add(bid_mass)?.add(ask_mass)?
                             .sub(one)?.sub(one)?.lower.max(0.0);
                         let upper = cell.mass.upper.min(bid_mass.upper).min(ask_mass.upper);
-                        emit(cell, trade, [bid_by, ask_by], Interval::new(lower, upper)?, true, work)?;
+                        emit(cell, trade, successor_market, [bid_by, ask_by], Interval::new(lower, upper)?, true, work)?;
                     }
                 }
             }
@@ -1130,7 +1134,7 @@ impl InventoryReview {
         match materialized {
             Ok(events) => Ok(events),
             Err(error) if super::inventory::solver_resource_exhausted(&error.to_string()) => {
-                Self::economic_unread_successor(state, end, true, work)
+                Self::economic_unread_successor(state, incoming_ns, end, true, work)
             }
             Err(error) => Err(error),
         }
@@ -1138,6 +1142,7 @@ impl InventoryReview {
 
     fn economic_unread_successor(
         state: &joint_fill::State,
+        incoming_ns: [u64; 2],
         end: u64,
         resource_limited: bool,
         work: &mut dyn SolverWork,
@@ -1151,7 +1156,7 @@ impl InventoryReview {
                 changes: Vec::new(),
             },
             probability: Interval::point(1.0),
-            time_support_ns: [state.time, end],
+            time_support_ns: [incoming_ns[0], end],
             holding_moment: None,
             triggers_review: false,
             successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(
@@ -1172,19 +1177,36 @@ impl InventoryReview {
         &self,
         cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
-        incoming_ns: [u64; 2],
-        stop: u64,
-        bbo: [i64; 2],
+        (market, incoming_ns, stop, project_public): EconomicPublicPartitionKey,
+        partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<(PublicArrivalCell, Option<PublicTradeSupport>)>> {
-        let opening = PublicHawkesState::at_cut(input, work)?;
-        let hawkes = if incoming_ns[0] == cut.now_ns {
-            opening
+    ) -> Result<Vec<EconomicPublicCell>> {
+        let (hawkes, features, bbo, touch_atoms) = if market == 0 {
+            let opening = PublicHawkesState::at_cut(input, work)?;
+            let hawkes = if incoming_ns[0] == input.now_ns {
+                opening
+            } else {
+                opening.after_event(public_elapsed_ns([input.now_ns; 2], incoming_ns)?, None, work)?
+            };
+            reserve_solver_items::<Interval>(work, input.features.len())?;
+            let features = input.features.iter().copied().map(Interval::point).collect::<Vec<_>>();
+            let touch_atoms = cut.book.bids.last_key_value().zip(cut.book.asks.first_key_value())
+                .map(|((_, &bid), (_, &ask))| [bid, ask]);
+            (hawkes, features, Some([input.touch.bid_ticks, input.touch.ask_ticks]), touch_atoms)
         } else {
-            opening.after_event(public_elapsed_ns([cut.now_ns; 2], incoming_ns)?, None, work)?
+            let node = partitions.markets.get(market - 1)
+                .ok_or("joint public partition has no conditioning state")?;
+            reserve_solver_items::<Interval>(work, node.memory.len().saturating_add(node.features.len()))?;
+            let hawkes = PublicHawkesState { law: input.law, memory: node.memory.clone() };
+            // A funding or calendar survival atom may have advanced the
+            // clock without changing this market coordinate.
+            let hawkes = if node.time_support_ns == incoming_ns {
+                hawkes
+            } else {
+                hawkes.after_event(public_elapsed_ns(node.time_support_ns, incoming_ns)?, None, work)?
+            };
+            (hawkes, node.features.clone(), node.bbo, node.touch_atoms)
         };
-        reserve_solver_items::<Interval>(work, input.features.len())?;
-        let features = input.features.iter().copied().map(Interval::point).collect::<Vec<_>>();
         let mut stops = [stop; ARRIVAL_BOUNDARIES_NS.len() + 2];
         stops[0] = incoming_ns[0];
         let mut last = 1;
@@ -1192,18 +1214,34 @@ impl InventoryReview {
             let Some(at) = incoming_ns[0].checked_add(offset).filter(|&at| at < stop) else {
                 break;
             };
-            stops[last] = at;
-            last += 1;
+            if at >= incoming_ns[1] {
+                stops[last] = at;
+                last += 1;
+            }
         }
         let mut cells = Vec::new();
-        let mut retain = |cell, trade, work: &mut dyn SolverWork| -> Result<()> {
+        let mut retain = |
+            cell: PublicArrivalCell,
+            trade: Option<PublicTradeSupport>,
+            next: Option<&PublicHawkesState<'_>>,
+            work: &mut dyn SolverWork,
+        | -> Result<()> {
             if cells.len() == cells.capacity() {
                 let additional = cells.capacity().max(1);
-                reserve_solver_items::<(PublicArrivalCell, Option<PublicTradeSupport>)>(work, additional)?;
+                reserve_solver_items::<EconomicPublicCell>(work, additional)?;
                 cells.try_reserve_exact(additional)
                     .map_err(|_| "joint public partition allocation failed")?;
             }
-            cells.push((cell, trade));
+            let successor_market = if project_public
+                && incoming_ns[1] < cell.time_support_ns[1] && cell.time_support_ns[1] < stop
+                && let Some(next) = next
+            {
+                let mark = trade.and_then(|trade| trade.aligned);
+                Some(partitions.push_market_node(input, next, cell.time_support_ns, mark, work)?)
+            } else {
+                None
+            };
+            cells.push(EconomicPublicCell { arrival: cell, trade, successor_market });
             Ok(())
         };
         for cell in self.conditional_public_panels(
@@ -1229,12 +1267,19 @@ impl InventoryReview {
                     &hawkes,
                     incoming_ns,
                     bbo,
+                    project_public.then_some(touch_atoms).flatten(),
                     input.price_response,
                     work,
-                    |_, piece, trade, work| retain(piece, Some(trade), work),
+                    |next, piece, trade, work| retain(piece, Some(trade), Some(next), work),
                 )?;
+            } else if project_public && matches!(cell.source, RowSource::Shift(_))
+                && incoming_ns[1] < cell.time_support_ns[1] && cell.time_support_ns[1] < stop
+            {
+                let elapsed = public_elapsed_ns(incoming_ns, cell.time_support_ns)?;
+                let next = hawkes.after_event(elapsed, None, work)?;
+                retain(cell, None, Some(&next), work)?;
             } else {
-                retain(cell, None, work)?;
+                retain(cell, None, None, work)?;
             }
         }
         Ok(cells)
@@ -1320,8 +1365,10 @@ impl InventoryReview {
             return Err("joint public review Funding evidence does not cover this cut".into());
         }
         funding.through.validate()?;
+        let fixed_mark = risk.variation == super::mark_risk::MarkVariation::ZERO
+            || cut.mark_domain_ticks.lower == cut.mark_domain_ticks.upper;
         let mark_at = |market| {
-            if market == 0 {
+            if market == 0 || fixed_mark {
                 Ok(cut.official_mark.clone())
             } else {
                 Err("joint public review market is outside its Core cut".into())
@@ -1393,10 +1440,10 @@ impl InventoryReview {
                 match opening_coverage {
                     OpeningQueueCoverage::Expanded => {}
                     OpeningQueueCoverage::Unobserved => {
-                        return Self::economic_unread_successor(state, end, false, work);
+                        return Self::economic_unread_successor(state, incoming, end, false, work);
                     }
                     OpeningQueueCoverage::Budget => {
-                        return Self::economic_unread_successor(state, end, true, work);
+                        return Self::economic_unread_successor(state, incoming, end, true, work);
                     }
                 }
                 let mut receipts = [None; 2];
@@ -1847,12 +1894,14 @@ impl InventoryReview {
         fill_price_residual: &super::model::FillPriceResidualLaw,
         price_running_risk: bool,
     ) -> Result<joint_fill::TailEconomics> {
-        let stop_ns = match path.boundary {
+        let boundary_ns = match path.boundary {
             joint_fill::ReviewBoundary::Review { scheduled_ns }
             | joint_fill::ReviewBoundary::WorkSettlement { cutoff_ns: scheduled_ns } => {
                 scheduled_ns.min(path.operating_end_ns)
             }
         };
+        let work_stop = path.certified_work_settlement(state);
+        let stop_ns = work_stop.map_or(boundary_ns, |[_, last]| last);
         let start_ns = path.incoming_ns[0].min(stop_ns);
         let duration_ns = stop_ns.saturating_sub(start_ns);
         let seconds = Interval::from_integer(i128::from(duration_ns))
@@ -1888,8 +1937,9 @@ impl InventoryReview {
             .ok_or("joint tail Official Mark tick scale overflow")?;
         let opening_mark = Interval::from_integer(cut.official_mark.exact_atoms()?)
             .div_positive(Interval::from_integer(exact_scale))?;
-        let fixed_mark = state.market == 0 && cut.official_mark_risk
-            .is_some_and(|risk| risk.variation == super::mark_risk::MarkVariation::ZERO);
+        let fixed_mark = cut.official_mark_risk
+            .is_some_and(|risk| risk.variation == super::mark_risk::MarkVariation::ZERO)
+            || cut.mark_domain_ticks.lower == cut.mark_domain_ticks.upper;
         let mark_support = if fixed_mark { opening_mark } else { cut.mark_domain_ticks };
         let max_mark_atoms = mark_support
             .mul(Interval::from_integer(i128::from(cut.tick_atoms)))?
@@ -1965,7 +2015,7 @@ impl InventoryReview {
         // Mark cash and fill edges telescope to terminal Mark on every
         // ordered path. Use the opening Mark from this exact node and
         // keep path variation in the separate risk component.
-        let incoming_mark = if state.market == 0 { opening_mark } else { cut.mark_domain_ticks };
+        let incoming_mark = if state.market == 0 || fixed_mark { opening_mark } else { cut.mark_domain_ticks };
         let lot_tick_value = Interval::from_integer(cut.contract.notional(cut.tick_atoms, cut.lot_atoms)?)
             .div_positive(money_units)?;
         let mut cash = if fixed_mark {
@@ -2034,7 +2084,7 @@ impl InventoryReview {
                 for lots in [lowest_inventory, highest_inventory] {
                     payment = payment.hull(Interval::point(settlement.cash.at(lots)));
                 }
-                let payment = if stop_ns == path.operating_end_ns
+                let payment = if work_stop.is_none() && stop_ns == path.operating_end_ns
                     && start_ns < settlement.earliest_ns && settlement.latest_ns <= stop_ns
                 {
                     payment
@@ -14991,11 +15041,75 @@ fn public_elapsed_ns([before_first, before_last]: [u64; 2], [after_first, after_
         .map(|span| span.max(Interval::point(0.0)))
 }
 
-/// Public partitions are shared within one frozen Core cut. The key is
-/// the opening time and the actual boundary of that partition.
+type EconomicPublicPartitionKey = (usize, [u64; 2], u64, bool);
+
+#[derive(Clone, Copy)]
+struct EconomicPublicCell {
+    arrival: PublicArrivalCell,
+    trade: Option<PublicTradeSupport>,
+    successor_market: Option<usize>,
+}
+
+struct EconomicMarketNode {
+    memory: Vec<Interval>,
+    features: Vec<Interval>,
+    bbo: Option<[i64; 2]>,
+    touch_atoms: Option<[i64; 2]>,
+    time_support_ns: [u64; 2],
+}
+
+/// Shared only inside one frozen Core cut. The partition key includes the
+/// entire public node identity and the time support. Distinct projected
+/// trade nodes receive distinct identities even when their BBOs coincide.
 #[derive(Default)]
 pub(super) struct EconomicPublicPartitions {
-    cells: std::collections::BTreeMap<(u64, u64), Vec<(PublicArrivalCell, Option<PublicTradeSupport>)>>,
+    cells: std::collections::BTreeMap<EconomicPublicPartitionKey, Vec<EconomicPublicCell>>,
+    markets: Vec<EconomicMarketNode>,
+}
+
+impl EconomicPublicPartitions {
+    fn push_market_node(
+        &mut self,
+        input: &KernelInput<'_>,
+        next: &PublicHawkesState<'_>,
+        time_support_ns: [u64; 2],
+        mark: Option<PublicTradeEvidence>,
+        work: &mut dyn SolverWork,
+    ) -> Result<usize> {
+        use super::model::MarketFeature;
+        if self.markets.len() == self.markets.capacity() {
+            let additional = self.markets.capacity().max(1);
+            reserve_solver_items::<EconomicMarketNode>(work, additional)?;
+            self.markets.try_reserve_exact(additional)
+                .map_err(|_| "joint public market allocation failed")?;
+        }
+        let width = next.memory.len().saturating_add(input.law.features.len());
+        work.charge(width)?;
+        reserve_solver_items::<Interval>(work, width)?;
+        let touch_atoms = mark.and_then(|mark| mark.touch_quantities)
+            .map(|quantities| quantities.after);
+        let imbalance = touch_atoms.and_then(|after| {
+            let [bid, ask] = after.map(i128::from);
+            (bid >= 0 && ask >= 0 && bid + ask > 0).then_some((bid, ask))
+        }).map(|(bid, ask)| {
+            Interval::from_integer(bid - ask).div_positive(Interval::from_integer(bid + ask))
+        }).transpose()?;
+        let unknown = Interval::new(-1.0, 1.0)?;
+        let features = input.law.features.iter().map(|coordinate| match coordinate {
+            MarketFeature::Intercept => Interval::point(1.0),
+            MarketFeature::DisabledReference => Interval::point(0.0),
+            MarketFeature::DepthImbalance { levels: 1 } => imbalance.unwrap_or(unknown),
+            MarketFeature::DepthImbalance { .. } | MarketFeature::ReferenceImbalance => unknown,
+        }).collect();
+        self.markets.push(EconomicMarketNode {
+            memory: next.memory.clone(),
+            features,
+            bbo: mark.map(|mark| mark.bbo_ticks),
+            touch_atoms,
+            time_support_ns,
+        });
+        Ok(self.markets.len())
+    }
 }
 
 impl PublicArrivalCell {
@@ -15007,7 +15121,8 @@ impl PublicArrivalCell {
         &self,
         hawkes: &PublicHawkesState<'a>,
         incoming_ns: [u64; 2],
-        bbo_ticks: [i64; 2],
+        bbo_ticks: Option<[i64; 2]>,
+        touch_atoms: Option<[i64; 2]>,
         response: Option<&crate::joint::response::PriceResponse>,
         work: &mut dyn SolverWork,
         mut visit: impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport, &mut dyn SolverWork) -> Result<()>,
@@ -15023,7 +15138,7 @@ impl PublicArrivalCell {
             _ => return Err("aggregate trade source has no resting side".into()),
         };
         let response = response.filter(|response| {
-            response.market_parameters_sha256 == hawkes.law.parameters_sha256
+            bbo_ticks.is_some() && response.market_parameters_sha256 == hawkes.law.parameters_sha256
         });
         let classes = response.and_then(|model| model.joint_classes.get(channel));
         let mark_count = classes.into_iter().flatten()
@@ -15065,7 +15180,7 @@ impl PublicArrivalCell {
                 let share = weight.mul(fraction)?.probability()?;
                 total = total.add(share)?;
                 self.trade_quantity_successors(
-                    hawkes, elapsed, resting_side, (lower, upper), channel, share, bbo_ticks, response, work, &mut visit,
+                    hawkes, elapsed, resting_side, (lower, upper), channel, share, bbo_ticks, touch_atoms, response, work, &mut visit,
                 )
             };
             for &size in exact[start..].iter().take_while(|&&size| ceiling.is_none_or(|hi| size <= hi)) {
@@ -15108,7 +15223,8 @@ impl PublicArrivalCell {
         quantity: (i64, Option<i64>),
         channel: usize,
         share: Interval,
-        bbo_ticks: [i64; 2],
+        bbo_ticks: Option<[i64; 2]>,
+        touch_atoms: Option<[i64; 2]>,
         response: Option<&crate::joint::response::PriceResponse>,
         work: &mut dyn SolverWork,
         visit: &mut impl FnMut(&PublicHawkesState<'a>, Self, PublicTradeSupport, &mut dyn SolverWork) -> Result<()>,
@@ -15121,9 +15237,14 @@ impl PublicArrivalCell {
         let next = hawkes.after_event(elapsed, Some((channel, lower, upper)), work)?;
         let moment = self.first_moment.mul(share)?.max(Interval::point(0.0));
         let mut partition = Interval::point(0.0);
-        let mut emit = |fraction: Interval, evidence, work: &mut dyn SolverWork| -> Result<()> {
-            partition = partition.add(fraction)?;
-            let part = mass.mul(fraction)?.probability()?;
+        let mut emit = |
+            empirical_share: Interval,
+            certified_share: Interval,
+            evidence,
+            work: &mut dyn SolverWork,
+        | -> Result<()> {
+            partition = partition.add(empirical_share)?;
+            let part = mass.mul(certified_share)?.probability()?;
             if part.upper == 0.0 {
                 return Ok(());
             }
@@ -15142,19 +15263,37 @@ impl PublicArrivalCell {
             }, PublicTradeSupport { resting_side, quantity, aligned: evidence }, work)
         };
         let one = Interval::point(1.0);
-        let Some(response) = response.filter(|_| upper == Some(lower)) else {
-            return emit(one, None, work);
+        let (Some(response), Some(bbo_ticks)) = (response.filter(|_| upper == Some(lower)), bbo_ticks) else {
+            return emit(one, one, None, work);
         };
 
-        let project = |mark| PublicTradeEvidence::project(mark, bbo_ticks, resting_side);
-        let aligned = response.aligned_trade_shares(
+        let project = |mark: crate::joint::response::AlignedTradeMark| {
+            if let (Some(touch), Some(quantities)) = (touch_atoms, mark.touch_quantities)
+                && quantities.before != touch
+            {
+                return None;
+            }
+            PublicTradeEvidence::project(mark, bbo_ticks, resting_side)
+        };
+        let mut aligned = response.aligned_trade_shares(
             channel, lower, |mark| project(*mark).is_some(), work,
         )?;
+        if aligned.marks.is_empty() {
+            return emit(one, one, None, work);
+        }
+        // The aligned shares measure the retained observations. Their
+        // rounding bounds give no out-of-sample coverage of a depth mark.
+        // Use the empirical shares to order candidate successors and keep
+        // the entire feasible unobserved support at this quantity.
+        let count = aligned.marks.len();
+        work.charge(count.saturating_mul(count.ilog2() as usize + 1))?;
+        aligned.marks.sort_unstable_by(|(_, left), (_, right)| right.upper.total_cmp(&left.upper));
+        let unknown = Interval::new(0.0, 1.0)?;
+        emit(aligned.unresolved, unknown, None, work)?;
         for (mark, fraction) in aligned.marks {
             let evidence = project(mark).ok_or("invalid projected public mark")?;
-            emit(fraction, Some(evidence), work)?;
+            emit(fraction, unknown, Some(evidence), work)?;
         }
-        emit(aligned.unresolved, None, work)?;
         if !partition.contains(1.0) {
             return Err("aligned trade marks do not enclose unit conditional mass".into());
         }

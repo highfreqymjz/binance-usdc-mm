@@ -758,23 +758,35 @@ impl UnresolvedPath {
         active.checked_add(waiting).ok_or_else(|| "joint deferred fill support overflow".into())
     }
 
-    fn latest_work_stop(self, state: &State, deadline: u64) -> u64 {
-        if !matches!(self.boundary, ReviewBoundary::WorkSettlement { .. })
-            || state.orders != [None; 2]
+    /// The branch has a proved route back to the empty reference: every
+    /// live intent is excluded from resting and all dependent intents
+    /// have been removed. The receipt clocks bound that stopping time.
+    pub(crate) fn certified_work_settlement(self, state: &State) -> Option<[u64; 2]> {
+        let ReviewBoundary::WorkSettlement { cutoff_ns } = self.boundary else {
+            return None;
+        };
+        if state.orders != [None; 2]
             || self.retained_deferred(state) != [None; 2]
         {
-            return deadline;
+            return None;
         }
         let mut last_receipt = None;
         for side in 0..2 {
             if state.pending[side].is_some() {
-                let Some(receipt) = self.replacement_receipt_by_ns(side) else {
-                    return deadline;
-                };
+                let receipt = self.replacement_receipt_by_ns(side)?;
                 last_receipt = Some(last_receipt.map_or(receipt, |last: u64| last.max(receipt)));
             }
         }
-        last_receipt.map_or(deadline, |last| deadline.min(last))
+        let last = last_receipt?;
+        (self.incoming_ns[0] <= last && last <= cutoff_ns.min(self.operating_end_ns))
+            .then_some([self.incoming_ns[0], last])
+    }
+
+    fn continuation_remaining(self, state: &State, deadline: u64) -> [u64; 2] {
+        let boundary = self.operating_end_ns - deadline;
+        self.certified_work_settlement(state).map_or([boundary; 2], |[first, last]| {
+            [self.operating_end_ns - last, self.operating_end_ns - first]
+        })
     }
 
     pub(crate) fn retained_deferred(self, state: &State) -> [Option<DeferredCommand>; 2] {
@@ -1085,26 +1097,27 @@ impl TerminalLaw {
     /// terminal responsibility.
     pub(super) fn reprice_open_posts(
         &self,
-        side: usize,
-        command_id: u64,
-        quantity: u64,
-        requests: u32,
+        prices: [Option<i64>; 2],
+        quantities: [u64; 2],
         mut tail: impl FnMut(&State, UnresolvedPath) -> Result<TailEconomics>,
         work: &mut dyn SolverWork,
     ) -> Result<Option<Self>> {
         let Some((opening_ns, market, inventory)) = self.opening else {
             return Ok(None);
         };
-        if self.economic_masses.is_empty() || quantity == 0
+        let requests = prices.iter().flatten().count() as u32;
+        if self.economic_masses.is_empty() || requests == 0
+            || (0..2).any(|side| prices[side].is_some() != (quantities[side] > 0))
             || !self.economic_masses.keys().all(|(state, reason, _)| {
                 state.market == market && state.inventory == inventory
                     && state.orders == [None; 2] && state.deferred == [None; 2]
                     && state.awaiting_receipt == [None; 2] && state.fills == [0; 2]
                     && state.last_funding_ns.is_none()
-                    && state.pending.iter().flatten().count() == requests as usize
-                    && state.pending[side].is_some_and(|command| {
-                        command.id == command_id && command.kind == CommandKind::Post
-                            && command.replacement.is_some()
+                    && (0..2).all(|side| match (state.pending[side], prices[side]) {
+                        (None, None) => true,
+                        (Some(command), Some(price)) => command.kind == CommandKind::Post
+                            && command.replacement.is_some_and(|order| order.price_ticks == price),
+                        _ => false,
                     })
                     && matches!(reason, StopReason::UnidentifiedSupport { incoming_ns, public }
                         if *incoming_ns == [opening_ns; 2] && !public.resource_limited)
@@ -1122,10 +1135,12 @@ impl TerminalLaw {
         let mut maximum = None;
         let mut tails = Vec::with_capacity(self.economic_masses.len());
         for (&(mut state, reason, time), &mass) in &self.economic_masses {
-            let requested = state.pending[side].as_mut()
-                .and_then(|command| command.replacement.as_mut())
-                .ok_or("shared Post cell lost its replacement")?;
-            requested.lots = quantity;
+            for (side, command) in state.pending.iter_mut().enumerate() {
+                if let Some(command) = command {
+                    command.replacement.as_mut().ok_or("shared Post cell lost its replacement")?
+                        .lots = quantities[side];
+                }
+            }
             let path = self.stopping.unresolved(reason, time)
                 .ok_or("shared Post cell lost its unread suffix")?;
             let value = tail(&state, path)?;
@@ -1174,10 +1189,8 @@ impl TerminalLaw {
         let mut moment = Interval::point(0.0);
         for ((state, reason, support), mass) in &self.economic_masses {
             let [first, last] = self.stopping.unresolved(*reason, *support)
-                .map_or(*support, |path| [
-                    path.incoming_ns[0],
-                    path.latest_work_stop(state, self.stopping.horizon()),
-                ]);
+                .map_or(*support, |path| path.certified_work_settlement(state)
+                    .unwrap_or([path.incoming_ns[0], self.stopping.horizon()]));
             let holding = seconds(first.checked_sub(opening)
                 .ok_or("joint stop precedes its opening time")?)?
                 .hull(seconds(last.checked_sub(opening)
@@ -1233,10 +1246,9 @@ impl TerminalLaw {
     /// remaining-time support of each stop, in nanoseconds. For `BudgetTail`
     /// and `UnidentifiedSupport`, `PathEconomics::unresolved_tail` already
     /// encloses path contributions through the stopping boundary.
-    /// `unresolved_continuation` receives the
-    /// stopping boundary and absolute time support where expansion stopped.
-    /// It must enclose only continuation after that boundary over every
-    /// successor the unread path can reach. The ordinary callback is used for
+    /// `unresolved_continuation` receives the remaining-time support at
+    /// the tail's stop. It must enclose only continuation after that stop
+    /// over every reachable successor. The ordinary callback is used for
     /// identified stopping states. The successor state's time is the
     /// representative coordinate, not a point law.
     pub(crate) fn economic_value(
@@ -1260,7 +1272,9 @@ impl TerminalLaw {
             let end = self.stopping.operating_end_ns;
             let remaining = [end - last, end - first];
             let next = if let Some(path) = self.stopping.unresolved(*reason, [*first, *last]) {
-                unresolved_continuation(state, path, [end - self.stopping.horizon(); 2], work)?
+                unresolved_continuation(
+                    state, path, path.continuation_remaining(state, self.stopping.horizon()), work,
+                )?
             } else {
                 continuation(state, *reason, remaining, work)?
             };
@@ -1272,9 +1286,9 @@ impl TerminalLaw {
     /// Compare laws from the same cut and frozen model, with shared market
     /// IDs and continuation coordinates. The caller must use the same
     /// market-ID mapping, economics, constraints, and continuation functions
-    /// for both laws. `unresolved_continuation` receives the stopping boundary
-    /// and absolute time support, and must enclose continuation after that
-    /// boundary across every successor of an unread path. Bound the unmatched
+    /// for both laws. `unresolved_continuation` receives the remaining-time
+    /// support at the tail's stop and must enclose value after that stop
+    /// across every reachable successor. Bound the unmatched
     /// continuation against its signed mass and retain the within-cell value
     /// spread on overlapping mass. Both state continuations are relative
     /// to the opening inventory's reference at their own remaining time.
@@ -1338,9 +1352,9 @@ impl TerminalLaw {
             }
             let end = self.stopping.operating_end_ns;
             let (relative, remaining) = if let Some(path) = self.stopping.unresolved(reason, [first, last]) {
-                // The unread suffix has already accrued economics up to
-                // the boundary. Continue from that time, not its prefix.
-                let remaining = [end - self.stopping.horizon(); 2];
+                // Continue at the bounded stop when all receipts resolve
+                // the work. Other unread paths accrue to their boundary.
+                let remaining = path.continuation_remaining(&state, self.stopping.horizon());
                 (unresolved_continuation(&state, path, remaining, work)?, remaining)
             } else {
                 let remaining = [end - last, end - first];
@@ -2153,7 +2167,7 @@ fn propagate_until(
                     && (public.source != RowSource::Unresolved
                         || probability != Interval::point(1.0)
                         || !row.changes.is_empty()
-                        || [first, last] != [state.time, stopping.horizon()]
+                        || [first, last] != [incoming_first, stopping.horizon()]
                         || holding_moment.is_some());
                 if economics.is_none() || row.market != state.market
                     || malformed_resource_tail
