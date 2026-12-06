@@ -5,7 +5,7 @@ use crate::contracts::Contract;
 use crate::control::{
     fill::FillMoments,
     interval::Interval,
-    reward::{CAPITAL_SECONDS, MakerFee, OperatingConstraints, REQUESTS, ValueVector, execution_cash},
+    reward::{CAPITAL_SECONDS, MakerFee, MixtureScratch, OperatingConstraints, REQUESTS, ValueVector, execution_cash},
 };
 use crate::facts::{MARK_EXACT_SCALE, OfficialMark, SETTLED_FUNDING_RATE_SCALE};
 use crate::control::inventory::solver_resource_exhausted;
@@ -95,6 +95,8 @@ pub(crate) struct State {
     pub time: u64,
     pub orders: [Option<Order>; 2],
     pub pending: [Option<PendingCommand>; 2],
+    /// Intents retained by Core before request activation.
+    pub deferred: [Option<DeferredCommand>; 2],
     /// The known venue outcome and its clock, while the receipt is still owed.
     pub awaiting_receipt: [Option<AwaitingReceipt>; 2],
     /// Bid and ask fills since this propagation's initial cut.
@@ -114,6 +116,15 @@ pub(crate) struct PendingCommand {
     pub generation: u64,
     /// Requested limit and remaining lots, net of fills of the old generation.
     pub replacement: Option<RequestedOrder>,
+}
+
+pub(crate) const MAX_COMMAND_DEPENDENCIES: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeferredCommand {
+    pub command: PendingCommand,
+    /// Outstanding predecessor identities. Zero is an empty slot.
+    pub after_ack: [u64; MAX_COMMAND_DEPENDENCIES],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -261,6 +272,7 @@ impl State {
     pub(crate) fn settled(&self) -> bool {
         self.orders == [None; 2]
             && self.pending == [None; 2]
+            && self.deferred == [None; 2]
             && self.awaiting_receipt == [None; 2]
     }
 
@@ -269,7 +281,7 @@ impl State {
     /// old generation reduce the requested remainder before the replacement
     /// can become live, so the two generations are alternatives rather than
     /// additive exposure.
-    pub(crate) fn remaining_fill_capacity(&self, side: usize) -> Result<u64> {
+    fn active_fill_capacity(&self, side: usize) -> Result<u64> {
         let working = self.orders.get(side)
             .ok_or("unknown side of joint fill capacity")?
             .map_or(0, |order| order.remaining);
@@ -284,6 +296,29 @@ impl State {
                 .ok_or_else(|| "joint pending Post fill support overflow".into()),
             CommandKind::Cancel => Ok(working),
             CommandKind::Amend { .. } => Ok(working.max(replacement)),
+        }
+    }
+
+    fn resolve_dependencies(&mut self, predecessor: u64, confirmed: bool) {
+        for side in 0..self.deferred.len() {
+            let Some(deferred) = &mut self.deferred[side] else {
+                continue;
+            };
+            if !deferred.after_ack.contains(&predecessor) {
+                continue;
+            }
+            if confirmed {
+                for dependency in &mut deferred.after_ack {
+                    if *dependency == predecessor {
+                        *dependency = 0;
+                    }
+                }
+                deferred.after_ack.sort_unstable();
+            } else {
+                let abandoned = deferred.command.id;
+                self.deferred[side] = None;
+                self.resolve_dependencies(abandoned, false);
+            }
         }
     }
 
@@ -323,12 +358,21 @@ impl State {
             | Change::Funding { .. } | Change::FundingSettlement { .. } | Change::FundingRateSupport { .. }
             | Change::RequestsSent { .. } => unreachable!(),
             Change::Send { command, .. } => {
+                let deferred = self.deferred[side]
+                    .filter(|deferred| deferred.command.id == command.id);
                 if self.pending[side].is_some()
+                    || self.deferred[1 - side].is_some_and(|waiting| waiting.command.id == command.id)
                     || !command.matches_working(*order)
                     || !command.has_valid_intent()
                     || command.replacement.is_some_and(|requested| requested.lots == 0)
+                    || deferred.is_some_and(|deferred| {
+                        deferred.command != command || deferred.after_ack != [0; MAX_COMMAND_DEPENDENCIES]
+                    })
                 {
                     return Err("invalid joint command send".into());
+                }
+                if deferred.is_some() {
+                    self.deferred[side] = None;
                 }
                 self.pending[side] = Some(command);
             }
@@ -366,6 +410,12 @@ impl State {
                     && let Some(command) = &mut self.pending[side]
                     && matches!(command.kind, CommandKind::Amend { previous_generation } if previous_generation == generation)
                     && let Some(requested) = &mut command.replacement
+                {
+                    requested.lots = requested.lots.saturating_sub(fill);
+                }
+                if let Some(deferred) = &mut self.deferred[side]
+                    && matches!(deferred.command.kind, CommandKind::Amend { previous_generation } if previous_generation == generation)
+                    && let Some(requested) = &mut deferred.command.replacement
                 {
                     requested.lots = requested.lots.saturating_sub(fill);
                 }
@@ -442,6 +492,7 @@ impl State {
                 };
                 if matches!(change, Change::Resolve { .. }) {
                     self.pending[side] = None;
+                    self.resolve_dependencies(command, outcome != CommandOutcome::Rejected);
                 } else {
                     self.awaiting_receipt[side] = Some(AwaitingReceipt {
                         outcome,
@@ -450,8 +501,9 @@ impl State {
                 }
             }
             Change::Receipt { command, .. } => {
+                let receipt = self.awaiting_receipt[side]
+                    .ok_or("joint receipt precedes its outcome")?;
                 if !self.pending[side].is_some_and(|pending| pending.id == command)
-                    || self.awaiting_receipt[side].is_none()
                 {
                     return Err(
                         "joint receipt precedes its outcome or belongs to another command".into(),
@@ -459,6 +511,7 @@ impl State {
                 }
                 self.pending[side] = None;
                 self.awaiting_receipt[side] = None;
+                self.resolve_dependencies(command, receipt.outcome != CommandOutcome::Rejected);
             }
         }
         Ok(None)
@@ -478,6 +531,7 @@ pub(crate) struct Event {
 
 /// A probability estimate and an enclosure derived from the same conditional
 /// measure. The estimate drives diagnostics; the enclosure prices the path.
+#[derive(Clone, Copy)]
 pub(crate) struct ConditionalMass {
     pub estimate: f64,
     pub enclosure: Interval,
@@ -591,7 +645,6 @@ impl Stopping {
             StopReason::UnidentifiedSupport { incoming_ns, .. } => {
                 (incoming_ns, Some(support_ns))
             }
-            StopReason::RunningTail => (support_ns, None),
             _ => return None,
         };
         Some(UnresolvedPath {
@@ -643,7 +696,7 @@ pub(crate) struct TerminalLaw {
     pub max_legal_capital_atoms: Option<i128>,
     /// Probability mass whose successors are unresolved because the solver's
     /// work/publication budget ended, the Core cut did not identify the
-    /// joint event outcome, or live work remains at its boundary. Its path
+    /// joint event outcome. Its path
     /// value remains in `economics` as an interval and its continuation mass
     /// remains in `economic_masses` under the corresponding stop reason.
     pub unresolved_probability: Interval,
@@ -678,6 +731,41 @@ pub(crate) struct UnresolvedPath {
     pub public_time_ns: Option<[u64; 2]>,
     pub boundary: ReviewBoundary,
     pub operating_end_ns: u64,
+}
+
+impl UnresolvedPath {
+    pub(crate) fn replacement_excluded(self, side: usize) -> bool {
+        self.replacement_receipt_by_ns(side).is_some()
+    }
+
+    pub(crate) fn replacement_receipt_by_ns(self, side: usize) -> Option<u64> {
+        match self.reason {
+            StopReason::UnidentifiedSupport { public, .. } => public.replacement_receipt_by_ns[side],
+            _ => None,
+        }
+    }
+
+    pub(crate) fn remaining_fill_capacity(self, state: &State, side: usize) -> Result<u64> {
+        let active = if self.replacement_excluded(side) {
+            state.orders[side].map_or(0, |order| order.remaining)
+        } else {
+            state.active_fill_capacity(side)?
+        };
+        let waiting = self.retained_deferred(state)[side].and_then(|deferred| deferred.command.replacement)
+            .map_or(0, |requested| requested.lots);
+        active.checked_add(waiting).ok_or_else(|| "joint deferred fill support overflow".into())
+    }
+
+    pub(crate) fn retained_deferred(self, state: &State) -> [Option<DeferredCommand>; 2] {
+        let StopReason::UnidentifiedSupport { public, .. } = self.reason else {
+            return state.deferred;
+        };
+        let mut constrained = *state;
+        for predecessor in public.rejected_predecessors.into_iter().flatten() {
+            constrained.resolve_dependencies(predecessor, false);
+        }
+        constrained.deferred
+    }
 }
 
 pub(crate) struct TailEconomics {
@@ -761,14 +849,12 @@ impl PathEconomics<'_> {
         Ok(())
     }
 
-    fn price_tail(
+    fn tail_value(
         &self,
-        total: &mut ValueVector,
         maximum: &mut Option<i128>,
         state: &State,
         path: UnresolvedPath,
-        mass: Interval,
-    ) -> Result<()> {
+    ) -> Result<ValueVector> {
         let tail = (self.unresolved_tail)(state, path)?;
         tail.value.validate()?;
         if tail.max_legal_capital_atoms < 0 {
@@ -777,7 +863,18 @@ impl PathEconomics<'_> {
         *maximum = Some(maximum.map_or(tail.max_legal_capital_atoms, |before| {
             before.max(tail.max_legal_capital_atoms)
         }));
-        *total = total.add(&tail.value.scale(mass)?)?;
+        Ok(tail.value)
+    }
+
+    fn price_tail(
+        &self,
+        total: &mut ValueVector,
+        maximum: &mut Option<i128>,
+        state: &State,
+        path: UnresolvedPath,
+        mass: Interval,
+    ) -> Result<()> {
+        *total = total.add(&self.tail_value(maximum, state, path)?.scale(mass)?)?;
         Ok(())
     }
 
@@ -884,6 +981,81 @@ pub(super) fn reachable_capital_atoms(
 }
 
 impl TerminalLaw {
+    /// The Core currently publishes quantity-independent opening cells for
+    /// fresh Posts. Reuse those cells only while no private event has
+    /// changed the opening inventory, generations, or stop. Rescore the
+    /// unread suffix with the new quantity, including its capital and
+    /// terminal responsibility.
+    pub(super) fn reprice_open_posts(
+        &self,
+        side: usize,
+        command_id: u64,
+        quantity: u64,
+        requests: u32,
+        mut tail: impl FnMut(&State, UnresolvedPath) -> Result<TailEconomics>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
+        let Some((opening_ns, market, inventory)) = self.opening else {
+            return Ok(None);
+        };
+        if self.economic_masses.is_empty() || quantity == 0
+            || !self.economic_masses.keys().all(|(state, reason, _)| {
+                state.market == market && state.inventory == inventory
+                    && state.orders == [None; 2] && state.deferred == [None; 2]
+                    && state.awaiting_receipt == [None; 2] && state.fills == [0; 2]
+                    && state.last_funding_ns.is_none()
+                    && state.pending.iter().flatten().count() == requests as usize
+                    && state.pending[side].is_some_and(|command| {
+                        command.id == command_id && command.kind == CommandKind::Post
+                            && command.replacement.is_some()
+                    })
+                    && matches!(reason, StopReason::UnidentifiedSupport { incoming_ns, public }
+                        if *incoming_ns == [opening_ns; 2] && !public.resource_limited)
+            })
+        {
+            return Ok(None);
+        }
+        reserve_tail_mixture(self.economic_masses.len(), work)?;
+        reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(
+            work, self.economic_masses.len(),
+        )?;
+        let mut economics = ValueVector::zero();
+        economics.resources[REQUESTS] = Interval::point(f64::from(requests));
+        let mut masses = BTreeMap::new();
+        let mut maximum = None;
+        let mut tails = Vec::with_capacity(self.economic_masses.len());
+        for (&(mut state, reason, time), &mass) in &self.economic_masses {
+            let requested = state.pending[side].as_mut()
+                .and_then(|command| command.replacement.as_mut())
+                .ok_or("shared Post cell lost its replacement")?;
+            requested.lots = quantity;
+            let path = self.stopping.unresolved(reason, time)
+                .ok_or("shared Post cell lost its unread suffix")?;
+            let value = tail(&state, path)?;
+            if value.max_legal_capital_atoms < 0 {
+                return Err("negative joint tail capital bound".into());
+            }
+            tails.push((mass, value.value));
+            maximum = Some(maximum.map_or(value.max_legal_capital_atoms, |held: i128| {
+                held.max(value.max_legal_capital_atoms)
+            }));
+            masses.insert((state, reason, time), mass);
+        }
+        economics = economics.add(&conditional_tail_value(&tails, &mut MixtureScratch::default())?)?;
+        Ok(Some(Self {
+            stopping: self.stopping,
+            opening: self.opening,
+            states: BTreeMap::new(),
+            period_reward: 0.0,
+            risk: super::super::reward::PathRiskMoments::ZERO,
+            max_legal_capital_atoms: maximum,
+            unresolved_probability: self.unresolved_probability,
+            economics: Some(economics),
+            economic_masses: masses,
+            fill_price_residual: self.fill_price_residual,
+        }))
+    }
+
     pub(super) fn with_fill_price_residual(
         mut self, law: &crate::control::model::FillPriceResidualLaw,
     ) -> Result<Self> {
@@ -930,16 +1102,12 @@ impl TerminalLaw {
         let mut probability = Interval::point(0.0);
         let mut lots = Interval::point(0.0);
         let mut lots_squared = Interval::point(0.0);
-        for ((state, reason, _), mass) in &self.economic_masses {
+        for ((state, reason, time), mass) in &self.economic_masses {
             let observed = state.fills[side];
-            let unresolved = matches!(reason,
-                StopReason::BudgetTail
-                    | StopReason::UnidentifiedSupport { .. }
-                    | StopReason::RunningTail);
             let mut maximum = observed;
-            if unresolved {
+            if let Some(path) = self.stopping.unresolved(*reason, *time) {
                 maximum = maximum
-                    .checked_add(state.remaining_fill_capacity(side)?)
+                    .checked_add(path.remaining_fill_capacity(state, side)?)
                     .ok_or("joint fill forecast support overflow")?;
             }
             if observed > 0 {
@@ -975,7 +1143,7 @@ impl TerminalLaw {
         &self,
         constraints: &OperatingConstraints,
         mut continuation: impl FnMut(&State, StopReason, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
-        mut unresolved_continuation: impl FnMut(&State, UnresolvedPath, &mut dyn SolverWork) -> Result<Interval>,
+        mut unresolved_continuation: impl FnMut(&State, UnresolvedPath, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         let mut value = constraints.score(self.economics.as_ref()
@@ -985,7 +1153,7 @@ impl TerminalLaw {
             let end = self.stopping.operating_end_ns;
             let remaining = [end - last, end - first];
             let next = if let Some(path) = self.stopping.unresolved(*reason, [*first, *last]) {
-                unresolved_continuation(state, path, work)?
+                unresolved_continuation(state, path, [end - self.stopping.horizon(); 2], work)?
             } else {
                 continuation(state, *reason, remaining, work)?
             };
@@ -1230,12 +1398,13 @@ impl TerminalLaw {
                 .states
                 .keys()
                 .any(|s| {
-                    (s.time, s.market, s.orders, s.pending, s.awaiting_receipt, s.last_funding_ns)
+                    (s.time, s.market, s.orders, s.pending, s.deferred, s.awaiting_receipt, s.last_funding_ns)
                         != (
                             first.time,
                             first.market,
                             first.orders,
                             first.pending,
+                            first.deferred,
                             first.awaiting_receipt,
                             first.last_funding_ns,
                         )
@@ -1502,6 +1671,25 @@ fn retain_unread_tail(
     Ok(())
 }
 
+fn reserve_tail_mixture(count: usize, work: &mut dyn SolverWork) -> Result<()> {
+    let order = count.max(1).ilog2() as usize + 1;
+    work.charge(count.saturating_mul(order).saturating_mul(10))?;
+    reserve_solver_buffers(work, &[
+        (std::mem::size_of::<(Interval, ValueVector)>(), count),
+        (std::mem::size_of::<(Interval, f64)>(), count),
+        (std::mem::size_of::<f64>(), count.saturating_add(1)),
+    ])
+}
+
+fn conditional_tail_value(
+    branches: &[(Interval, ValueVector)],
+    scratch: &mut MixtureScratch,
+) -> Result<ValueVector> {
+    ValueVector::conditional_mixture_with(
+        branches.iter().map(|(mass, value)| (*mass, value)), scratch,
+    )
+}
+
 fn propagate_until(
     initial: impl IntoIterator<Item = (State, f64, Option<Interval>)>,
     stopping: Stopping,
@@ -1538,7 +1726,18 @@ fn propagate_until(
             || !(0.0..=1.0).contains(&mass)
             || (0..2).any(|side| {
                 let receipt = state.awaiting_receipt[side];
-                receipt.is_some_and(|receipt| {
+                let deferred = state.deferred[side];
+                let invalid_waiting = deferred.is_some_and(|waiting| {
+                    waiting.command.id == 0
+                        || !waiting.command.has_valid_intent()
+                        || state.pending.iter().flatten().any(|sent| sent.id == waiting.command.id)
+                        || waiting.after_ack.iter().copied().filter(|&id| id != 0).any(|id| {
+                            id == waiting.command.id
+                                || !(state.pending.iter().flatten().any(|sent| sent.id == id)
+                                    || state.deferred.iter().flatten().any(|prior| prior.command.id == id))
+                        })
+                });
+                invalid_waiting || receipt.is_some_and(|receipt| {
                     let [first, last] = receipt.outcome_support_ns;
                     first > last || last > state.time || state.pending[side].is_none()
                 }) || state.pending[side].is_some_and(|pending| {
@@ -1583,6 +1782,8 @@ fn propagate_until(
     let mut terminal = BTreeMap::new();
     let mut economic_masses = BTreeMap::new();
     let mut fills = Vec::new();
+    let mut tail_branches = Vec::new();
+    let mut tail_scratch = MixtureScratch::default();
     let mut period_reward = 0.0;
     let mut risk = super::super::reward::PathRiskMoments::ZERO;
     let mut max_legal_capital_atoms = None;
@@ -1696,21 +1897,6 @@ fn propagate_until(
                     return Err(error);
                 }
             }
-            if reason == StopReason::RunningTail && let Some(model) = economics {
-                let path = stopping.unresolved(reason, time_support)
-                    .ok_or("joint running tail has no unresolved support")?;
-                let bound = mass_bound.ok_or("joint running tail has no probability enclosure")?
-                    .probability()?;
-                model.price_tail(
-                    economic_value.as_mut()
-                        .ok_or("joint running tail has no economic value accumulator")?,
-                    &mut max_legal_capital_atoms,
-                    &state,
-                    path,
-                    bound,
-                )?;
-                unresolved_probability = unresolved_probability.add(bound)?.probability()?;
-            }
             let mass_key = (state, reason, time_support);
             if mass_bound.is_some() && !economic_masses.contains_key(&mass_key) {
                 if let Err(error) = reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, 1) {
@@ -1776,9 +1962,16 @@ fn propagate_until(
             }
             Err(error) => return Err(error),
         };
+        let has_unresolved = rows.iter().any(|row| matches!(
+            row.successor_knowledge, SuccessorKnowledge::Unidentified(_)
+        ) && row.probability.upper > 0.0);
+        tail_branches.clear();
         let changes = rows.iter().map(|row| row.event.changes.len()).sum::<usize>();
         fills.clear();
         let preflight = work.charge(rows.len().saturating_add(changes))
+            .and_then(|()| {
+                if has_unresolved { reserve_tail_mixture(rows.len(), work) } else { Ok(()) }
+            })
             .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, rows.len()))
             .and_then(|()| reserve_solver_items::<(State, f64)>(work, rows.len()))
             .and_then(|()| reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, rows.len()))
@@ -1806,6 +1999,10 @@ fn propagate_until(
         if fills.capacity() < changes {
             fills.try_reserve_exact(changes)
                 .map_err(|_| "joint fill buffer allocation failed")?;
+        }
+        if has_unresolved && tail_branches.capacity() < rows.len() {
+            tail_branches.try_reserve_exact(rows.len())
+                .map_err(|_| "joint tail mixture allocation failed")?;
         }
         let row_count = rows.len();
         let mut total = 0.0;
@@ -1863,13 +2060,17 @@ fn propagate_until(
                 let reason = StopReason::UnidentifiedSupport { incoming_ns: time_support, public };
                 let path = stopping.unresolved(reason, [first, last])
                     .ok_or("unidentified joint path has no support")?;
-                let value = economic_value.as_mut()
-                    .ok_or("unidentified joint event has no value accumulator")?;
-                model.price_tail(value, &mut max_legal_capital_atoms, &state, path, bound)?;
+                let tail = model.tail_value(&mut max_legal_capital_atoms, &state, path)?;
+                tail_branches.push((probability, tail));
                 unresolved_probability = unresolved_probability.add(bound)?.probability()?;
                 let entry = frontier.entry((last, first, 0, next, Some(reason)));
                 add_mass(entry.or_default(), 0.0, Some(bound))?;
                 continue;
+            }
+            if has_unresolved {
+                // This edge is accounted for below. The suffix mixture still
+                // needs its probability as the complement of unread branches.
+                tail_branches.push((probability, ValueVector::zero()));
             }
             let mut funding = 0.0;
             let mut mark = exact_mark;
@@ -2006,6 +2207,12 @@ fn propagate_until(
             let entry = frontier.entry((last, first, next_layer, next, reason));
             add_mass(entry.or_default(), weight, weight_bound)?;
         }
+        if has_unresolved {
+            let suffix = conditional_tail_value(&tail_branches, &mut tail_scratch)?;
+            let incoming = mass_bound.ok_or("joint economic path weight is missing")?;
+            let value = economic_value.as_mut().ok_or("joint tail has no value accumulator")?;
+            *value = value.add(&suffix.scale(incoming)?)?;
+        }
         if economics.is_none()
             && (!total.is_finite() || (total - 1.0).abs() > 16.0 * f64::EPSILON * row_count as f64)
         {
@@ -2049,6 +2256,7 @@ mod tests {
                 remaining: 1,
             }); 2],
             pending: [None; 2],
+            deferred: [None; 2],
             awaiting_receipt: [None; 2],
             fills: [0; 2],
             inventory: 0,

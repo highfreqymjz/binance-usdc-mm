@@ -4582,6 +4582,28 @@ impl State {
                 let Some(side @ (-1 | 1)) = side else {
                     return Some(Err("pending economic command has no Core order side"));
                 };
+                let waiting_after_ack = if intent.status == CommandStatus::Waiting {
+                    use crate::control::kernel::joint_fill::MAX_COMMAND_DEPENDENCIES;
+                    let mut outstanding = [0; MAX_COMMAND_DEPENDENCIES];
+                    let mut count = 0;
+                    for dependency in &intent.command.after_ack {
+                        match self.commands.get(dependency).map(|prior| prior.status) {
+                            Some(CommandStatus::Confirmed) => continue,
+                            Some(CommandStatus::Rejected | CommandStatus::Abandoned) => return None,
+                            Some(_) => {}
+                            None => return Some(Err("waiting economic command has no Core predecessor")),
+                        }
+                        let Some(slot) = outstanding.get_mut(count) else {
+                            return Some(Err("waiting economic command exceeds the joint dependency support"));
+                        };
+                        *slot = *dependency;
+                        count += 1;
+                    }
+                    outstanding.sort_unstable();
+                    Some(outstanding)
+                } else {
+                    None
+                };
                 Some(Ok(crate::control::select::PendingCommand {
                     command_id,
                     order_id: key.id,
@@ -4597,6 +4619,7 @@ impl State {
                         .map_or(intent.created_ns, |decision| decision.checked_ns),
                     attempted_ns: intent.attempted_ns,
                     sent_ns: intent.sent_ns,
+                    waiting_after_ack,
                     post,
                     amend,
                 }))

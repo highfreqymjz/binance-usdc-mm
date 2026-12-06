@@ -1116,29 +1116,79 @@ impl InventoryValues {
         &self,
         origin: i64,
         targets: std::ops::RangeInclusive<i64>,
-        remaining: [f64; 2],
+        remaining_ns: [u64; 2],
+        operating_end_ns: u64,
+        boundary: &InventoryBoundary,
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
+        let zero = Interval::point(0.0);
+        if remaining_ns[0] > remaining_ns[1] || remaining_ns[1] > operating_end_ns {
+            return Err("invalid signed inventory time support".into());
+        }
+        let (origin_index, _) = self.covered_indices((origin, origin))?;
+        let (first_target, last_target) = self.covered_indices((*targets.start(), *targets.end()))?;
+        if first_target == origin_index && last_target == origin_index {
+            return Ok(zero);
+        }
+        let count = last_target.saturating_sub(first_target).saturating_add(1);
+        let seconds = |ns| Interval::from_integer(i128::from(ns))
+            .div_positive(Interval::point(1_000_000_000.0));
+        let duration = seconds(remaining_ns[0])?.hull(seconds(remaining_ns[1])?);
+        let remaining = [duration.lower, duration.upper];
         if remaining == [0.0, 0.0] {
-            let (origin_index, _) = self.covered_indices((origin, origin))?;
-            let (first_target, last_target) =
-                self.covered_indices((*targets.start(), *targets.end()))?;
-            let count = last_target.saturating_sub(first_target).saturating_add(1);
             work.charge(count)?;
             let mut held: Option<Interval> = None;
             for target in first_target..=last_target {
-                let difference = self.terminal_values[target]
-                    .sub(&self.terminal_values[origin_index])?;
-                let score = constraints.score_components(
-                    difference.profit,
-                    difference.running_risk,
-                    difference.resources,
-                    |total, part, weight| total.sub(part.scale(weight)?),
-                )?;
+                let score = if target == origin_index { zero } else {
+                    constraints.score(&self.terminal_values[target]
+                        .sub(&self.terminal_values[origin_index])?)?
+                };
                 held = Some(held.map_or(score, |current| current.hull(score)));
             }
             return held.ok_or_else(|| "Unknown: terminal inventory support is empty".into());
+        }
+        // A fixed Wait state has the exact affine holding contribution and
+        // calendar cash jumps. Compare endpoints directly even when the
+        // inventory states between them quote or belong to other classes.
+        if let Some(origin_rate) = self.strict_wait_rates.get(origin_index).copied().flatten()
+            && let Some(rates) = self.strict_wait_rates.get(first_target..=last_target)
+            && rates.iter().all(Option::is_some)
+        {
+            let boundary_index = |lots| boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
+                .map_err(|_| "Unknown: strict Wait leaves the terminal lattice");
+            let first = boundary_index(*targets.start())?;
+            let reference = boundary_index(origin)?;
+            work.charge(count.saturating_mul(boundary.funding.len().saturating_add(1)))?;
+            let mut held: Option<Interval> = None;
+            for (offset, (lots, rate)) in targets.clone().zip(rates.iter()).enumerate() {
+                let difference = if lots == origin {
+                    zero
+                } else {
+                    let state = first + offset;
+                    let mut value = constraints.score(&boundary.terminal[state].disposal
+                        .sub(&boundary.terminal[reference].disposal)?)?
+                        .add(rate.ok_or("strict Wait holding rate disappeared")?
+                            .sub(origin_rate)?.mul(duration)?)?;
+                    for cash in &boundary.funding {
+                        let closing = operating_end_ns.checked_sub(cash.settlement_ns)
+                            .ok_or("strict Wait Funding closes after the operating end")?;
+                        let opening = operating_end_ns.checked_sub(cash.earliest_ns)
+                            .ok_or("strict Wait Funding opens after the operating end")?;
+                        let inclusion = funding_inclusion_difference(remaining_ns, 0, closing, opening)?
+                            .add(Interval::point(f64::from(u8::from(closing == 0))))?
+                            .probability()?;
+                        if inclusion.upper != 0.0 {
+                            let at = |i| cash.cash_by_state.get(i).copied()
+                                .ok_or("strict Wait Funding lacks inventory cash support");
+                            value = value.add(at(state)?.sub(at(reference)?)?.mul(inclusion)?)?;
+                        }
+                    }
+                    value
+                };
+                held = Some(held.map_or(difference, |value| value.hull(difference)));
+            }
+            return held.ok_or_else(|| "Unknown: strict Wait inventory support is empty".into());
         }
         if targets.start() > targets.end()
             || remaining[0] > remaining[1]

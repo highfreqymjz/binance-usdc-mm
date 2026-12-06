@@ -4049,6 +4049,7 @@ struct JointEconomicScorer<'a> {
     review: &'a kernel::InventoryReview,
     values: &'a super::inventory::InventoryValues,
     inventory_boundary: &'a super::inventory::InventoryBoundary,
+    terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
     constraints: &'a super::reward::OperatingConstraints,
     quota_priced_constraints: super::reward::OperatingConstraints,
     fee: super::reward::MakerFee,
@@ -4056,6 +4057,8 @@ struct JointEconomicScorer<'a> {
     price_running_risk: bool,
     partitions: kernel::EconomicPublicPartitions,
     baselines: std::collections::BTreeMap<i64, kernel::joint_fill::TerminalLaw>,
+    baseline_values: std::collections::BTreeMap<(i64, bool), Interval>,
+    disposal_prefixes: std::cell::RefCell<std::collections::BTreeMap<(i64, bool), [Vec<Interval>; 2]>>,
 }
 
 impl<'a> JointEconomicScorer<'a> {
@@ -4065,6 +4068,7 @@ impl<'a> JointEconomicScorer<'a> {
         review: &'a kernel::InventoryReview,
         values: &'a super::inventory::InventoryValues,
         inventory_boundary: &'a super::inventory::InventoryBoundary,
+        terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
         constraints: &'a super::reward::OperatingConstraints,
         price_running_risk: bool,
     ) -> Result<Self> {
@@ -4082,12 +4086,15 @@ impl<'a> JointEconomicScorer<'a> {
             review,
             values,
             inventory_boundary,
+            terminal_exit,
             constraints,
             quota_priced_constraints,
             fee,
             price_running_risk,
             partitions: kernel::EconomicPublicPartitions::default(),
             baselines: std::collections::BTreeMap::new(),
+            baseline_values: std::collections::BTreeMap::new(),
+            disposal_prefixes: Default::default(),
         })
     }
 
@@ -4240,6 +4247,44 @@ impl<'a> JointEconomicScorer<'a> {
         )
     }
 
+    /// Upper bound for an entire positive-quantity Post block. Every
+    /// unread cell retains the same order prices and opening inventory.
+    /// Widening the variable remainder to the block cap includes every
+    /// smaller fill, inventory, Funding and responsibility outcome on
+    /// that cell, and all candidates pay the same opening request cost.
+    fn open_post_block_upper(
+        &mut self,
+        law: &kernel::joint_fill::TerminalLaw,
+        inventory: i64,
+        side: usize,
+        command_id: u64,
+        cap: u64,
+        requests: u32,
+        quota: Interval,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<f64>> {
+        let quota_priced = quota.upper > 0.0;
+        let Some(candidate) = self.reprice_open_posts(
+            law, inventory, side, command_id, cap, requests, work,
+        )? else {
+            return Ok(None);
+        };
+        let constraints = if quota_priced { &self.quota_priced_constraints } else { self.constraints };
+        let key = (inventory, quota_priced);
+        let baseline = if let Some(value) = self.baseline_values.get(&key) {
+            *value
+        } else {
+            let law = self.baselines.get(&inventory).ok_or("Post block requires an evaluated baseline")?;
+            let value = self.economic_value(law, inventory, constraints, work)?;
+            reserve_solver_items::<((i64, bool), Interval)>(work, 1)?;
+            self.baseline_values.insert(key, value);
+            value
+        };
+        let upper = self.economic_value(&candidate, inventory, constraints, work)?
+            .sub(baseline)?.sub(quota)?.upper;
+        Ok(Some(upper))
+    }
+
     fn continuation_value(
         &self,
         state: &kernel::joint_fill::State,
@@ -4248,13 +4293,7 @@ impl<'a> JointEconomicScorer<'a> {
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let seconds = |nanoseconds: u64| {
-            Interval::from_integer(i128::from(nanoseconds))
-                .div_positive(Interval::point(1_000_000_000.0))
-        };
-        let lower = seconds(remaining_ns[0])?.lower;
-        let upper = seconds(remaining_ns[1])?.upper;
-        self.terminal_support_value(state, origin_inventory, [lower, upper], constraints, work)
+        self.terminal_support_value(state, origin_inventory, remaining_ns, constraints, work)
     }
 
     fn unresolved_value(
@@ -4273,18 +4312,29 @@ impl<'a> JointEconomicScorer<'a> {
             .map_err(|_| "joint terminal inventory lower support overflow")?;
         let high = i64::try_from(i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?))
             .map_err(|_| "joint terminal inventory upper support overflow")?;
-        self.disposal_difference(origin_inventory, low..=high, constraints, work)
+        let deferred = path.retained_deferred(state);
+        let exposures = [0, 1].map(|side| [
+            state.orders[side].map(|order| (order.price_ticks, order.remaining)),
+            state.pending[side]
+                .filter(|_| state.awaiting_receipt[side].is_none() && !path.replacement_excluded(side))
+                .and_then(|command| command.replacement)
+                .map(|requested| (requested.price_ticks, requested.lots)),
+            deferred[side].and_then(|command| command.command.replacement)
+                .map(|requested| (requested.price_ticks, requested.lots)),
+        ]);
+        self.disposal_difference(origin_inventory, low..=high, constraints, work)?
+            .add(self.terminal_work_charge(exposures, [low, high], constraints)?)
     }
 
     fn terminal_support_value(
         &self,
         state: &kernel::joint_fill::State,
         origin_inventory: i64,
-        remaining: [f64; 2],
+        remaining_ns: [u64; 2],
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let before_operating_end = remaining[1] > 0.0;
+        let before_operating_end = remaining_ns[1] > 0;
         let options = [0, 1].map(|side| self.terminal_order_options(state, side, before_operating_end));
         work.charge(options[0].1.saturating_mul(options[1].1))?;
         let future_requests = if before_operating_end {
@@ -4304,19 +4354,76 @@ impl<'a> JointEconomicScorer<'a> {
                     .map_err(|_| "joint terminal inventory lower support overflow")?;
                 let high = i64::try_from(i128::from(state.inventory) + bid_lots)
                     .map_err(|_| "joint terminal inventory upper support overflow")?;
-                let inventory_value = if remaining == [0.0; 2] {
+                let inventory_value = if remaining_ns == [0; 2] {
                     self.disposal_difference(origin_inventory, low..=high, constraints, work)?
                 } else {
                     self.values.strict_difference_support(
-                        origin_inventory, low..=high, remaining, constraints, work,
+                        origin_inventory, low..=high, remaining_ns, self.cut.operating_end_ns,
+                        self.inventory_boundary, constraints, work,
                     )?
                 };
-                let order_value = self.terminal_order_score([*bid, *ask], constraints)?;
+                let orders = [*bid, *ask];
+                let mut order_value = self.terminal_order_score(orders, constraints)?;
+                if !before_operating_end {
+                    let exposures = orders.map(|side| side.map(|order| {
+                        order.map(|order| (order.price_ticks, order.remaining))
+                    }));
+                    order_value = order_value.add(self.terminal_work_charge(exposures, [low, high], constraints)?)?;
+                }
                 let branch = inventory_value.add(order_value)?.add(request_value)?;
                 total = Some(total.map_or(branch, |value| value.hull(branch)));
             }
         }
         total.ok_or_else(|| "joint terminal obligation support is empty".into())
+    }
+
+    /// Cancel attempts can be delayed by a pending command and can leave
+    /// working margin reserved through the authorized disposal cutoff.
+    /// Inventory capital and the reducing leg's requests belong to the
+    /// disposal row. This component charges only the order reservation
+    /// and the additional protective request support.
+    fn terminal_work_charge(
+        &self,
+        orders: [[Option<(i64, u64)>; 3]; 2],
+        inventory: [i64; 2],
+        constraints: &super::reward::OperatingConstraints,
+    ) -> Result<Interval> {
+        use super::reward::{CAPITAL_SECONDS, REQUESTS, ValueVector};
+        if !orders.iter().flatten().flatten().any(|&(_, lots)| lots > 0) {
+            return Ok(Interval::point(0.0));
+        }
+        let exit = self.terminal_exit
+            .filter(|evidence| evidence.scope.operating_end_ns == self.cut.operating_end_ns)
+            .ok_or("Unknown: working terminal responsibility lacks an authorized disposal scope")?;
+        let duration = exit.scope.disposal_cutoff_ns.checked_sub(self.cut.operating_end_ns)
+            .ok_or("working terminal responsibility cutoff precedes the operating end")?;
+        let contract = self.cut.contract;
+        let quantity_atoms = |lots: u64| {
+            i64::try_from(i128::from(lots) * i128::from(self.cut.lot_atoms))
+                .map_err(|_| "terminal working quantity overflow")
+        };
+        let position = inventory[0].unsigned_abs().max(inventory[1].unsigned_abs());
+        let mut margin = 0_i128;
+        for (price, lots) in orders.into_iter().flatten().flatten() {
+            if lots == 0 { continue; }
+            let price = price.checked_mul(self.cut.tick_atoms).ok_or("terminal working price overflow")?;
+            let gross = position.checked_add(lots).ok_or("terminal working gross overflow")?;
+            let required = contract.margin_requirement(contract.notional(price, quantity_atoms(gross)?)?)?;
+            margin = margin.checked_add(required).ok_or("terminal working margin overflow")?;
+        }
+        let money_units = Interval::from_integer(
+            10_i128.checked_pow(u32::from(contract.money_decimals)).ok_or("terminal money scale overflow")?,
+        );
+        let seconds = Interval::from_integer(i128::from(duration))
+            .div_positive(Interval::point(1_000_000_000.0))?;
+        let mut charge = ValueVector::zero();
+        charge.resources[CAPITAL_SECONDS] = Interval::new(
+            0.0, Interval::from_integer(margin).div_positive(money_units)?.mul(seconds)?.upper,
+        )?;
+        let attempts = i128::try_from(self.inventory_boundary.maximum_command_attempts)
+            .map_err(|_| "terminal protective request support overflow")?;
+        charge.resources[REQUESTS] = Interval::new(0.0, Interval::from_integer(attempts).upper)?;
+        constraints.score(&charge)
     }
 
     /// Path cash includes settlements through the operating end. Compare
@@ -4335,15 +4442,53 @@ impl<'a> JointEconomicScorer<'a> {
         let origin = index(origin_inventory)?;
         let low = index(*targets.start())?;
         let high = index(*targets.end())?;
-        let mut reference = terminal[origin].disposal.clone();
-        work.charge(self.inventory_boundary.funding.len().saturating_add(high - low + 1))?;
+        work.charge(self.inventory_boundary.funding.len())?;
+        let mut funding = Interval::point(0.0);
         for cash in self.inventory_boundary.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
-            reference.profit = reference.profit.add(*cash.cash_by_state.get(origin)
+            funding = funding.add(*cash.cash_by_state.get(origin)
                 .ok_or("terminal Funding does not cover the origin inventory")?)?;
         }
+        let difference = |target: usize| {
+            constraints.score(&terminal[target].disposal.sub(&terminal[origin].disposal)?)?
+                .sub(funding)
+        };
+        if low <= origin && origin <= high {
+            let mut prefixes = self.disposal_prefixes.borrow_mut();
+            let key = (origin_inventory, std::ptr::eq(constraints, &self.quota_priced_constraints));
+            if !prefixes.contains_key(&key) {
+                reserve_solver_items::<((i64, bool), [Vec<Interval>; 2])>(work, 1)?;
+            }
+            let prefixes = prefixes.entry(key).or_default();
+            let at_origin = difference(origin)?;
+            let mut support = at_origin;
+            for (side, count) in [origin - low, high - origin].into_iter().enumerate() {
+                let prefix = &mut prefixes[side];
+                let additional = count.saturating_sub(prefix.len());
+                if additional > 0 {
+                    work.charge(additional)?;
+                    if prefix.capacity() < count {
+                        let additional_capacity = additional.max(prefix.capacity());
+                        reserve_solver_items::<Interval>(work, additional_capacity)?;
+                        prefix.try_reserve_exact(additional_capacity)
+                            .map_err(|_| "terminal quantity prefix allocation failed")?;
+                    }
+                    while prefix.len() < count {
+                        let distance = prefix.len() + 1;
+                        let target = if side == 0 { origin - distance } else { origin + distance };
+                        let previous = prefix.last().copied().unwrap_or(at_origin);
+                        prefix.push(previous.hull(difference(target)?));
+                    }
+                }
+                if count > 0 {
+                    support = support.hull(prefix[count - 1]);
+                }
+            }
+            return Ok(support);
+        }
+        work.charge(high - low + 1)?;
         let mut support: Option<Interval> = None;
-        for target in &terminal[low..=high] {
-            let value = constraints.score(&target.disposal.sub(&reference)?)?;
+        for target in low..=high {
+            let value = difference(target)?;
             support = Some(support.map_or(value, |held| held.hull(value)));
         }
         support.ok_or_else(|| "joint successor has empty disposal support".into())
@@ -4354,7 +4499,7 @@ impl<'a> JointEconomicScorer<'a> {
         state: &kernel::joint_fill::State,
         side: usize,
         before_operating_end: bool,
-    ) -> ([[Option<kernel::joint_fill::Order>; 2]; 8], usize) {
+    ) -> ([[Option<kernel::joint_fill::Order>; 3]; 16], usize) {
         use kernel::joint_fill::{CommandKind, Order, RequestedOrder};
         let working = state.orders[side];
         let replacement = |command: kernel::joint_fill::PendingCommand| {
@@ -4365,22 +4510,24 @@ impl<'a> JointEconomicScorer<'a> {
                 remaining: lots,
             }).filter(|order| order.remaining > 0)
         };
-        let mut options = ([[None; 2]; 8], 0);
-        let push = |options: &mut ([[Option<Order>; 2]; 8], usize), orders| {
+        let mut options = ([[None; 3]; 16], 0);
+        let push = |options: &mut ([[Option<Order>; 3]; 16], usize), orders| {
             if !options.0[..options.1].contains(&orders) {
                 options.0[options.1] = orders;
                 options.1 += 1;
             }
         };
-        push(&mut options, [working, None]);
+        push(&mut options, [working, None, None]);
         if let Some(command) = state.pending[side].filter(|_| state.awaiting_receipt[side].is_none()) {
             match command.kind {
-                CommandKind::Post => push(&mut options, [replacement(command), None]),
-                CommandKind::Cancel => push(&mut options, [None, None]),
+                CommandKind::Post => push(&mut options, [replacement(command), None, None]),
+                CommandKind::Cancel => push(&mut options, [None, None, None]),
                 CommandKind::Amend { previous_generation } => {
                     if working.is_some_and(|order| order.generation == previous_generation) {
-                        push(&mut options, [replacement(command), None]);
-                        push(&mut options, [None, None]);
+                        let requested = replacement(command);
+                        push(&mut options, [requested, None, None]);
+                        push(&mut options, [working, requested, None]);
+                        push(&mut options, [None, None, None]);
                     }
                 }
             }
@@ -4388,18 +4535,14 @@ impl<'a> JointEconomicScorer<'a> {
         if before_operating_end && let Some(deferred) = state.deferred[side] {
             let command = deferred.command;
             match command.kind {
-                CommandKind::Post => {
-                    let posted = replacement(command);
+                CommandKind::Post | CommandKind::Amend { .. } => {
+                    let requested = replacement(command);
                     for index in 0..options.1 {
-                        let before = options.0[index][0];
-                        push(&mut options, [before, posted]);
+                        let [working, pending, _] = options.0[index];
+                        push(&mut options, [working, pending, requested]);
                     }
                 }
-                CommandKind::Cancel => push(&mut options, [None, None]),
-                CommandKind::Amend { .. } => {
-                    push(&mut options, [replacement(command), None]);
-                    push(&mut options, [None, None]);
-                }
+                CommandKind::Cancel => push(&mut options, [None, None, None]),
             }
         }
         options
@@ -4407,7 +4550,7 @@ impl<'a> JointEconomicScorer<'a> {
 
     fn terminal_order_score(
         &self,
-        orders: [[Option<kernel::joint_fill::Order>; 2]; 2],
+        orders: [[Option<kernel::joint_fill::Order>; 3]; 2],
         constraints: &super::reward::OperatingConstraints,
     ) -> Result<Interval> {
         let money_scale = 10_i128.checked_pow(u32::from(self.cut.contract.money_decimals))
@@ -4556,7 +4699,6 @@ struct Search<'s, 'a> {
     rejected: RejectedCandidates,
     candidate_order: u64,
     upper_bounds: [Option<CandidateUpperBound>; 2],
-    post_quantity_domain: [u64; 2],
     /// Individually admissible Posts retained as possible legs in the joint search.
     single_posts: [Vec<Leg>; 2],
     coverage: LiveScanCoverage,
@@ -4652,8 +4794,16 @@ impl Search<'_, '_> {
         let reuse_open_posts = matches!(command, RowCommand::Post { .. })
             && self.joint.cut.orders.is_empty() && self.joint.cut.pending.is_empty();
         let mut opening_cells = std::collections::BTreeMap::new();
+        if follower.is_some() {
+            self.coverage.pair_quantities_domain = self.coverage.pair_quantities_domain
+                .saturating_add(count as u64);
+        }
 
-        for offset in 0..count {
+        let may_prune = reuse_open_posts && (follower.is_some()
+            || self.joint.cut.admitted(CommandOperation::Post).is_some_and(|room| room < 2)
+            || self.joint.cut.request_headroom < 2);
+        let mut offset = 0_usize;
+        while offset < count {
             if !self.open || work.time_left().is_some_and(|left| left <= self.slowest) {
                 self.open = false;
                 self.coverage.budget_ended = true;
@@ -4671,7 +4821,52 @@ impl Search<'_, '_> {
                 row_certified = false;
                 break;
             }
+            if may_prune && opening_cells.len() == self.starting_inventories.len()
+                && let Some(winner) = &self.winner
+            {
+                let floor = winner.least;
+                let mut span = 1_usize << (count - offset).ilog2().min(offset.trailing_zeros());
+                while span > 1 {
+                    let cap = u64::try_from(i128::from(*action.lots.start()) + (offset + span - 1) as i128)
+                        .map_err(|_| "invalid Post block quantity cap")?;
+                    let upper = (|| -> Result<Option<f64>> {
+                        let mut upper = f64::NEG_INFINITY;
+                        for (&inventory, quota) in self.starting_inventories.iter().zip(quotas) {
+                            let Some(template) = opening_cells.get(&inventory) else { return Ok(None) };
+                            let [lower, high] = quota[0];
+                            let Some(bound) = self.joint.open_post_block_upper(
+                                template, inventory, side, self.joint.cut.next_command_id,
+                                cap, if follower.is_some() { 2 } else { 1 },
+                                Interval::new(lower, high)?, work,
+                            )? else { return Ok(None) };
+                            upper = upper.max(bound);
+                            if upper >= floor {
+                                return Ok(Some(upper));
+                            }
+                        }
+                        Ok(Some(upper))
+                    })();
+                    match upper {
+                        Ok(Some(upper)) if upper < floor => {
+                            let pruned = if follower.is_some() {
+                                &mut self.coverage.pair_quantities_pruned
+                            } else {
+                                &mut self.coverage.quantities_pruned
+                            };
+                            *pruned = pruned.saturating_add(span as u64);
+                            offset += span;
+                            break;
+                        }
+                        Ok(Some(_)) => span /= 2,
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                if offset == count {
+                    break;
+                }
+            }
             let quantity = *action.lots.start() + offset as i64;
+            offset += 1;
             let Some(validation) = validate_candidate(command, quantity, follower, work)? else {
                 if follower.is_some() {
                     self.coverage.pair_quantities_pruned = self
@@ -4701,8 +4896,6 @@ impl Search<'_, '_> {
 
             if follower.is_none() && matches!(command, RowCommand::Post { .. }) {
                 let side_index = usize::from(generation.order.side > 0);
-                self.post_quantity_domain[side_index] = self.post_quantity_domain[side_index]
-                    .saturating_add(1);
                 let posts = &mut self.single_posts[side_index];
                 if posts.len() == posts.capacity() {
                     if let Err(reason) = reserve_solver_items::<Leg>(work, 1) {
@@ -5101,6 +5294,7 @@ fn score_live_candidates(
         review,
         values,
         boundary,
+        continuation.terminal_exit.as_ref(),
         constraints,
         price_running_risk,
     )?;
@@ -5242,7 +5436,6 @@ fn score_live_candidates(
         rejected: RejectedCandidates::default(),
         candidate_order: 0,
         upper_bounds: [None, None],
-        post_quantity_domain: [0; 2],
         single_posts: [Vec::new(), Vec::new()],
         coverage: LiveScanCoverage {
             quantities_valued: 1,
@@ -5887,8 +6080,6 @@ fn score_live_candidates(
             .is_none_or(|admitted| admitted >= 2)
         && [-1_i8, 1].into_iter().all(|side| capacity(side).is_some());
     if joint_post_search_open {
-        search.coverage.pair_quantities_domain = search.post_quantity_domain[0]
-            .saturating_mul(search.post_quantity_domain[1]);
         let follower_index = usize::from((-first_side) > 0);
         let follower_count = search.single_posts[follower_index].len();
         for index in 0..follower_count {

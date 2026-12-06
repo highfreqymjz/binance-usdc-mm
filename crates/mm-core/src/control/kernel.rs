@@ -938,6 +938,7 @@ impl InventoryReview {
         state: &joint_fill::State,
         incoming_ns: [u64; 2],
         end: u64,
+        replacement_receipts: [Option<ReplacementReceiptSupport>; 2],
         partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
     ) -> Result<Vec<joint_fill::ConditionalEvent>> {
@@ -986,9 +987,19 @@ impl InventoryReview {
         let stop = funding_atom.map_or(end, |payment| payment.earliest_ns);
         let identified_deadline = state.settled() && unchanged_mark
             && (funding_atom.is_some() || next_funding.is_none_or(|payment| payment.earliest_ns > end));
-        let materialized = (|| {
+        let materialized = (|| -> Result<Vec<joint_fill::ConditionalEvent>> {
             let mut events = Vec::new();
-            let mut emit = |cell: PublicArrivalCell, trade: Option<PublicTradeSupport>, work: &mut dyn SolverWork| {
+            let mut emit = |
+                cell: PublicArrivalCell,
+                trade: Option<PublicTradeSupport>,
+                replacement_receipt_by_ns: [Option<u64>; 2],
+                probability: Interval,
+                split: bool,
+                work: &mut dyn SolverWork,
+            | -> Result<()> {
+                if probability.upper == 0.0 {
+                    return Ok(());
+                }
                 if events.len() == events.capacity() {
                     let additional = events.capacity().max(1);
                     reserve_solver_items::<joint_fill::ConditionalEvent>(work, additional)?;
@@ -1013,6 +1024,11 @@ impl InventoryReview {
                         trade,
                         depth_history_matches_cut,
                         mark_history_matches_cut,
+                        replacement_receipt_by_ns,
+                        rejected_predecessors: std::array::from_fn(|side| {
+                            replacement_receipt_by_ns[side]
+                                .and(replacement_receipts[side].and_then(|support| support.rejected_predecessor))
+                        }),
                         resource_limited: false,
                     })
                 };
@@ -1023,9 +1039,9 @@ impl InventoryReview {
                         market: 0,
                         changes,
                     },
-                    probability: cell.mass,
+                    probability,
                     time_support_ns: cell.time_support_ns,
-                    holding_moment: Some(cell.first_moment),
+                    holding_moment: (!split).then_some(cell.first_moment),
                     triggers_review: false,
                     successor_knowledge: knowledge,
                 });
@@ -1040,44 +1056,78 @@ impl InventoryReview {
                     slot.insert(cells)
                 }
             };
-            work.charge(cells.len())?;
+            let branches = |side: usize| -> Result<_> {
+                replacement_receipts[side].map_or(
+                    Ok([
+                        (None, Interval::point(1.0)),
+                        (None, Interval::point(0.0)),
+                        (None, Interval::point(0.0)),
+                    ]),
+                    ReplacementReceiptSupport::branches,
+                )
+            };
+            let bid = branches(0)?;
+            let ask = branches(1)?;
+            let split = replacement_receipts.iter().any(Option::is_some);
+            let one = Interval::point(1.0);
+            work.charge(cells.len().saturating_mul(if split { 9 } else { 1 }))?;
             for &(cell, trade) in cells.iter() {
-                emit(cell, trade, work)?;
+                if !split {
+                    emit(cell, trade, [None; 2], cell.mass, false, work)?;
+                    continue;
+                }
+                // All three marginals refer to the same conditioning node.
+                // No public/private or cross-side independence is assumed.
+                for (bid_by, bid_mass) in bid {
+                    for (ask_by, ask_mass) in ask {
+                        let lower = cell.mass.add(bid_mass)?.add(ask_mass)?
+                            .sub(one)?.sub(one)?.lower.max(0.0);
+                        let upper = cell.mass.upper.min(bid_mass.upper).min(ask_mass.upper);
+                        emit(cell, trade, [bid_by, ask_by], Interval::new(lower, upper)?, true, work)?;
+                    }
+                }
             }
             Ok(events)
         })();
         match materialized {
             Ok(events) => Ok(events),
             Err(error) if super::inventory::solver_resource_exhausted(&error.to_string()) => {
-                work.reserve_memory(std::mem::size_of::<joint_fill::ConditionalEvent>())?;
-                let mut events = Vec::new();
-                events.try_reserve_exact(1)
-                    .map_err(|_| "joint public unresolved-tail allocation failed")?;
-                events.push(joint_fill::ConditionalEvent {
-                    event: joint_fill::Event {
-                        mass: 0.0,
-                        time: end,
-                        market: state.market,
-                        changes: Vec::new(),
-                    },
-                    probability: Interval::point(1.0),
-                    time_support_ns: [state.time, end],
-                    holding_moment: None,
-                    triggers_review: false,
-                    successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(
-                        PublicSuccessorSupport {
-                            source: RowSource::Unresolved,
-                            trade: None,
-                            depth_history_matches_cut: false,
-                            mark_history_matches_cut: false,
-                            resource_limited: true,
-                        },
-                    ),
-                });
-                Ok(events)
+                Self::economic_unread_successor(state, end, true, work)
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn economic_unread_successor(
+        state: &joint_fill::State,
+        end: u64,
+        resource_limited: bool,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<joint_fill::ConditionalEvent>> {
+        work.reserve_memory(std::mem::size_of::<joint_fill::ConditionalEvent>())?;
+        Ok(vec![joint_fill::ConditionalEvent {
+            event: joint_fill::Event {
+                mass: 0.0,
+                time: end,
+                market: state.market,
+                changes: Vec::new(),
+            },
+            probability: Interval::point(1.0),
+            time_support_ns: [state.time, end],
+            holding_moment: None,
+            triggers_review: false,
+            successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(
+                PublicSuccessorSupport {
+                    source: RowSource::Unresolved,
+                    trade: None,
+                    depth_history_matches_cut: false,
+                    mark_history_matches_cut: false,
+                    replacement_receipt_by_ns: [None; 2],
+                    rejected_predecessors: [None; 2],
+                    resource_limited,
+                },
+            ),
+        }])
     }
 
     fn economic_public_partition(
@@ -1162,7 +1212,9 @@ impl InventoryReview {
         &self,
         cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
-        initial: impl IntoIterator<Item = (joint_fill::State, joint_fill::ConditionalMass)>,
+        initial: Vec<(joint_fill::State, joint_fill::ConditionalMass)>,
+        opening_coverage: OpeningQueueCoverage,
+        plan: Option<&crate::joint::control::Plan>,
         boundary: joint_fill::ReviewBoundary,
         requests_at_cut: u32,
         price_running_risk: bool,
@@ -1261,15 +1313,66 @@ impl InventoryReview {
             joint_fill::ReviewBoundary::Review { scheduled_ns } => scheduled_ns,
             joint_fill::ReviewBoundary::WorkSettlement { cutoff_ns } => cutoff_ns,
         });
+        let mut replacement_receipts = [None; 2];
+        if let (OpeningQueueCoverage::Expanded, Some((state, _)), Some(latency)) = (
+            opening_coverage, initial.first(), input.execution.confirmation_latency.as_ref(),
+        ) {
+            let checkpoint = funding.settlements.iter().rev()
+                .map(|payment| payment.earliest_ns)
+                .find(|&at| cut.now_ns < at && at < end)
+                .unwrap_or_else(|| cut.now_ns + end.saturating_sub(cut.now_ns) / 2);
+            for (side, support) in replacement_receipts.iter_mut().enumerate() {
+                let Some(command) = state.pending[side].filter(|_| state.awaiting_receipt[side].is_none()) else {
+                    continue;
+                };
+                let existing = cut.pending.iter().find(|existing| existing.command_id == command.id);
+                let decision_ns = if let Some(existing) = existing {
+                    if existing.sent_ns.or(existing.attempted_ns).is_none() {
+                        continue;
+                    }
+                    existing.decision_ns
+                } else {
+                    let is_immediate = plan.is_some_and(|plan| plan.commands.iter()
+                        .any(|candidate| candidate.id == command.id && candidate.after_ack.is_empty()));
+                    if !is_immediate {
+                        continue;
+                    }
+                    cut.now_ns
+                };
+                *support = ReplacementReceiptSupport::from_clock(
+                    state, command, existing.is_some(), latency, decision_ns, checkpoint, end,
+                )?;
+            }
+        }
         joint_fill::economic_review_from(
-            initial,
+            initial.iter().copied(),
             cut.operating_end_ns,
             boundary,
             |state, incoming, limit, work| {
                 if limit != end {
                     return Err("joint economic successor horizon differs from its Core cut".into());
                 }
-                self.economic_public_successors_from(cut, input, state, incoming, end, partitions, work)
+                match opening_coverage {
+                    OpeningQueueCoverage::Expanded => {}
+                    OpeningQueueCoverage::Unobserved => {
+                        return Self::economic_unread_successor(state, end, false, work);
+                    }
+                    OpeningQueueCoverage::Budget => {
+                        return Self::economic_unread_successor(state, end, true, work);
+                    }
+                }
+                let mut receipts = [None; 2];
+                if state.time == cut.now_ns && replacement_receipts.iter().any(Option::is_some) {
+                    let index = initial.binary_search_by_key(state, |(opening, _)| *opening)
+                        .map_err(|_| "receipt support lost its opening FIFO atom")?;
+                    let opening_mass = initial[index].1.enclosure.lower;
+                    for (conditioned, marginal) in receipts.iter_mut().zip(replacement_receipts) {
+                        if let Some(marginal) = marginal {
+                            *conditioned = marginal.on_opening_atom(opening_mass)?;
+                        }
+                    }
+                }
+                self.economic_public_successors_from(cut, input, state, incoming, end, receipts, partitions, work)
             },
             &economics,
             work,
@@ -1278,15 +1381,14 @@ impl InventoryReview {
 
     /// Build the opening joint state directly from the Core cut. The queue
     /// beliefs on the two sides are kept as a support coupling. A missing
-    /// belief is retained as an unresolved support cell at the deepest
-    /// queue position recorded by the Core, rather than replaced by a mean.
-    /// The booked inventory is the representative opening coordinate. Any
-    /// unallocated inventory support remains in the economic tail envelope.
-    pub(crate) fn core_initial_joint_states(
+    /// belief uses every position within its Core depth bound. A single
+    /// unread tail retains the exposure when depth is unobserved or the
+    /// work budget prevents expansion.
+    fn core_initial_joint_states(
         cut: &super::select::ControlInputs<'_>,
         plan: Option<&crate::joint::control::Plan>,
         work: &mut dyn SolverWork,
-    ) -> Result<Vec<(joint_fill::State, joint_fill::ConditionalMass)>> {
+    ) -> Result<(Vec<(joint_fill::State, joint_fill::ConditionalMass)>, OpeningQueueCoverage)> {
         fn queue_atoms(
             order: &super::execution::OrderBelief,
             fallback_upper: Option<i64>,
@@ -1314,7 +1416,7 @@ impl InventoryReview {
         }
 
         let mut orders = [None; 2];
-        let mut order_atoms: [Vec<(u64, Interval)>; 2] = [Vec::new(), Vec::new()];
+        let mut queue_orders = [None; 2];
         for order in cut.orders.iter().filter(|order| order.remaining_lots > 0) {
             if order.reduce_only {
                 return Err("joint economic kernel requires protective-order successor evidence".into());
@@ -1351,17 +1453,18 @@ impl InventoryReview {
             let fallback = super::execution::covered_depth_lots(
                 cut.book, order.side, price_atoms, cut.lot_atoms,
             );
-            order_atoms[side] = queue_atoms(order, fallback, work)?;
+            queue_orders[side] = Some((order, fallback));
         }
 
         let mut pending = [None; 2];
         let mut awaiting_receipt = [None; 2];
+        let mut deferred = [None; 2];
         for command in &cut.pending {
             if !matches!(command.side, -1 | 1) {
                 return Err("joint Core command has an invalid physical side".into());
             }
             let side = usize::from(command.side < 0);
-            if pending[side].is_some() {
+            if command.waiting_after_ack.is_none() && pending[side].is_some() {
                 return Err("joint Core cut has more than one command on a side".into());
             }
             if command.command_id == 0 {
@@ -1467,12 +1570,22 @@ impl InventoryReview {
                     }
                 }
             };
-            pending[side] = Some(joint_fill::PendingCommand {
+            let intent = joint_fill::PendingCommand {
                 id: command.command_id,
                 kind,
                 generation,
                 replacement,
-            });
+            };
+            if let Some(after_ack) = command.waiting_after_ack {
+                if observed_outcome.is_some() || deferred[side].is_some()
+                    || command.attempted_ns.is_some() || command.sent_ns.is_some()
+                {
+                    return Err("joint waiting command contradicts the Core cut".into());
+                }
+                deferred[side] = Some(joint_fill::DeferredCommand { command: intent, after_ack });
+                continue;
+            }
+            pending[side] = Some(intent);
             if let Some((outcome, outcome_support_ns)) = observed_outcome {
                 awaiting_receipt[side] = Some(joint_fill::AwaitingReceipt {
                     outcome,
@@ -1548,61 +1661,101 @@ impl InventoryReview {
                         return Err("joint economic kernel does not price protective Reduce commands".into())
                     }
                 };
-                if pending[side].is_some() {
-                    return Err("joint candidate commands conflict on a Core order side".into());
+                if command.after_ack.is_empty() {
+                    if pending[side].is_some() {
+                        return Err("joint candidate commands conflict on a Core order side".into());
+                    }
+                    pending[side] = Some(pending_command);
+                } else {
+                    if deferred[side].is_some() || command.after_ack.len() > joint_fill::MAX_COMMAND_DEPENDENCIES {
+                        return Err("joint candidate exceeds the waiting command support on its side".into());
+                    }
+                    let mut after_ack = [0; joint_fill::MAX_COMMAND_DEPENDENCIES];
+                    after_ack[..command.after_ack.len()].copy_from_slice(&command.after_ack);
+                    after_ack.sort_unstable();
+                    deferred[side] = Some(joint_fill::DeferredCommand { command: pending_command, after_ack });
                 }
-                pending[side] = Some(pending_command);
             }
         }
 
-        let empty_queue = [(0, Interval::point(1.0))];
-        let [left, right] = order_atoms.each_ref().map(|atoms| {
-            if atoms.is_empty() { &empty_queue[..] } else { atoms.as_slice() }
-        });
-        let capacity = left.len().checked_mul(right.len()).ok_or("joint FIFO support size overflow")?;
-        work.charge(capacity)?;
-        reserve_solver_items::<(joint_fill::State, joint_fill::ConditionalMass)>(work, capacity)?;
-        let mut states = Vec::with_capacity(capacity);
-        let one = Interval::point(1.0);
-        for &(bid_ahead, bid_bound) in left {
-            for &(ask_ahead, ask_bound) in right {
-                let lower = bid_bound.add(ask_bound)?.sub(one)?.lower.max(0.0);
-                let upper = bid_bound.upper.min(ask_bound.upper);
-                if upper == 0.0 {
-                    continue;
+        let initial = joint_fill::State {
+            market: 0,
+            time: cut.now_ns,
+            orders,
+            pending,
+            deferred,
+            awaiting_receipt,
+            fills: [0; 2],
+            inventory: cut.inventory_lots,
+            last_funding_ns: None,
+        };
+        let unread = |coverage, work: &mut dyn SolverWork| -> Result<_> {
+            // These envelopes use the generations and remainders for
+            // every possible queue position, including an unseen level.
+            work.reserve_memory(std::mem::size_of::<(joint_fill::State, joint_fill::ConditionalMass)>())?;
+            let unit = joint_fill::ConditionalMass::from_estimate(1.0, Interval::point(1.0))?;
+            Ok((vec![(initial, unit)], coverage))
+        };
+        if queue_orders.iter().flatten().any(|(order, within_depth)| {
+            order.queue_ahead.is_none() && order.same_level_ahead_lots.is_none() && within_depth.is_none()
+        }) {
+            return unread(OpeningQueueCoverage::Unobserved, work);
+        }
+        let expand = |work: &mut dyn SolverWork| -> Result<_> {
+            let build = |side: usize, work: &mut dyn SolverWork| {
+                queue_orders[side].map_or_else(
+                    || Ok(Vec::new()),
+                    |(order, fallback)| queue_atoms(order, fallback, work),
+                )
+            };
+            let order_atoms = [build(0, work)?, build(1, work)?];
+            let empty_queue = [(0, Interval::point(1.0))];
+            let [left, right] = order_atoms.each_ref().map(|atoms| {
+                if atoms.is_empty() { &empty_queue[..] } else { atoms.as_slice() }
+            });
+            let capacity = left.len().checked_mul(right.len()).ok_or("joint FIFO support size overflow")?;
+            work.charge(capacity)?;
+            reserve_solver_items::<(joint_fill::State, joint_fill::ConditionalMass)>(work, capacity)?;
+            let mut states = Vec::with_capacity(capacity);
+            let one = Interval::point(1.0);
+            for &(bid_ahead, bid_bound) in left {
+                for &(ask_ahead, ask_bound) in right {
+                    let lower = bid_bound.add(ask_bound)?.sub(one)?.lower.max(0.0);
+                    let upper = bid_bound.upper.min(ask_bound.upper);
+                    if upper == 0.0 {
+                        continue;
+                    }
+                    let enclosure = Interval::new(lower, upper)?;
+                    let estimate = if enclosure.lower == enclosure.upper {
+                        enclosure.lower
+                    } else {
+                        0.0
+                    };
+                    let mut state = initial;
+                    if let Some(order) = &mut state.orders[0] {
+                        order.ahead = bid_ahead;
+                    }
+                    if let Some(order) = &mut state.orders[1] {
+                        order.ahead = ask_ahead;
+                    }
+                    states.push((
+                        state,
+                        joint_fill::ConditionalMass::from_estimate(estimate, enclosure)?,
+                    ));
                 }
-                let enclosure = Interval::new(lower, upper)?;
-                let estimate = if enclosure.lower == enclosure.upper {
-                    enclosure.lower
-                } else {
-                    0.0
-                };
-                let mut state = joint_fill::State {
-                    market: 0,
-                    time: cut.now_ns,
-                    orders,
-                    pending,
-                    awaiting_receipt,
-                    fills: [0; 2],
-                    inventory: cut.inventory_lots,
-                    last_funding_ns: None,
-                };
-                if let Some(order) = &mut state.orders[0] {
-                    order.ahead = bid_ahead;
-                }
-                if let Some(order) = &mut state.orders[1] {
-                    order.ahead = ask_ahead;
-                }
-                states.push((
-                    state,
-                    joint_fill::ConditionalMass::from_estimate(estimate, enclosure)?,
-                ));
             }
+            if states.is_empty() {
+                return Err("joint Core cut has no positive opening queue support".into());
+            }
+            Ok(states)
+        };
+        match expand(work) {
+            Ok(states) => Ok((states, OpeningQueueCoverage::Expanded)),
+            Err(error) if super::inventory::solver_resource_exhausted(&error) => {
+                unread(OpeningQueueCoverage::Budget, work)
+            }
+            Err(error) => Err(error),
         }
-        if states.is_empty() {
-            return Err("joint Core cut has no positive opening queue support".into());
-        }
-        Ok(states)
     }
 
     /// Convenience producer used by the Core and Live Search. It is the
@@ -1618,11 +1771,22 @@ impl InventoryReview {
         partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
     ) -> Result<joint_fill::TerminalLaw> {
-        let initial = Self::core_initial_joint_states(cut, plan, work)?;
+        let requests_at_cut = if let Some(plan) = plan {
+            if usize::try_from(requests_at_cut).ok() != Some(plan.commands.len()) {
+                return Err("joint candidate request count differs from its plan".into());
+            }
+            u32::try_from(plan.commands.iter().filter(|command| command.after_ack.is_empty()).count())
+                .map_err(|_| "joint opening request count overflow")?
+        } else {
+            requests_at_cut
+        };
+        let (initial, opening_coverage) = Self::core_initial_joint_states(cut, plan, work)?;
         self.economic_public_review_from(
             cut,
             input,
             initial,
+            opening_coverage,
+            plan,
             boundary,
             requests_at_cut,
             price_running_risk,
@@ -1635,7 +1799,7 @@ impl InventoryReview {
     /// the Core cut's reachable order, Mark, Funding and capital domains.
     /// These bounds deliberately retain unidentified event orderings instead
     /// of assigning them a point mass.
-    fn core_joint_tail_economics(
+    pub(super) fn core_joint_tail_economics(
         cut: &super::select::ControlInputs<'_>,
         state: &joint_fill::State,
         path: joint_fill::UnresolvedPath,
@@ -1655,16 +1819,20 @@ impl InventoryReview {
             .div_positive(Interval::point(1_000_000_000.0))?;
         let max_seconds = seconds.upper;
 
+        let deferred = path.retained_deferred(state);
         let order_exposures = [0, 1].map(|side| [
             state.orders[side].map(|order| (order.price_ticks, order.remaining)),
             state.pending[side].filter(|_| state.awaiting_receipt[side].is_none())
                 .and_then(|command| command.replacement)
                 .filter(|order| order.lots > 0)
                 .map(|order| (order.price_ticks, order.lots)),
+            deferred[side].and_then(|deferred| deferred.command.replacement)
+                .filter(|order| order.lots > 0)
+                .map(|order| (order.price_ticks, order.lots)),
         ]);
         let inventory_bounds = [
-            i128::from(state.inventory) - i128::from(state.remaining_fill_capacity(1)?),
-            i128::from(state.inventory) + i128::from(state.remaining_fill_capacity(0)?),
+            i128::from(state.inventory) - i128::from(path.remaining_fill_capacity(state, 1)?),
+            i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?),
         ];
         let [lowest_inventory, highest_inventory] = [
             i64::try_from(inventory_bounds[0]).map_err(|_| "joint tail inventory support overflow")?,
@@ -1675,7 +1843,15 @@ impl InventoryReview {
         let position_atoms = inventory_lots
             .checked_mul(cut.lot_atoms)
             .ok_or("joint tail position atoms overflow")?;
-        let max_mark_atoms = cut.mark_domain_ticks
+        let exact_scale = i128::from(cut.tick_atoms)
+            .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
+            .ok_or("joint tail Official Mark tick scale overflow")?;
+        let opening_mark = Interval::from_integer(cut.official_mark.exact_atoms()?)
+            .div_positive(Interval::from_integer(exact_scale))?;
+        let fixed_mark = state.market == 0 && cut.official_mark_risk
+            .is_some_and(|risk| risk.variation == super::mark_risk::MarkVariation::ZERO);
+        let mark_support = if fixed_mark { opening_mark } else { cut.mark_domain_ticks };
+        let max_mark_atoms = mark_support
             .mul(Interval::from_integer(i128::from(cut.tick_atoms)))?
             .upper
             .ceil();
@@ -1698,11 +1874,17 @@ impl InventoryReview {
             .into_iter()
             .max()
             .unwrap_or(0);
+        let money_seconds = |atoms, time: Interval| {
+            Interval::from_integer(atoms).div_positive(money_units)?.mul(time)
+        };
+        let mut capital_seconds = money_seconds(maximum_position_margin, seconds)?;
         let mut maximum_capital_atoms = maximum_position_margin;
         for side in 0..2 {
             let signed_side = if side == 0 { 1 } else { -1 };
-            let mut side_margin = 0_i128;
-            for &(price_ticks, lots) in order_exposures[side].iter().flatten() {
+            let margin = |exposure: Option<(i64, u64)>| -> Result<i128> {
+                let Some((price_ticks, lots)) = exposure else {
+                    return Ok(0);
+                };
                 let lots = i64::try_from(lots)
                     .map_err(|_| "joint tail order size overflow")?;
                 let quantity_atoms = lots
@@ -1720,36 +1902,48 @@ impl InventoryReview {
                         price_atoms,
                     )?);
                 }
-                side_margin = side_margin.max(exposure_margin);
-            }
+                Ok(exposure_margin)
+            };
+            let [working, requested, deferred] = order_exposures[side];
+            let permanent_margin = margin(working)?.max(margin(deferred)?);
+            let side_margin = permanent_margin.max(margin(requested)?);
             maximum_capital_atoms = maximum_capital_atoms
                 .checked_add(side_margin)
                 .ok_or("joint tail capital overflow")?;
+            let lease_ns = path.replacement_receipt_by_ns(side)
+                .map_or(duration_ns, |receipt| receipt.min(stop_ns).saturating_sub(start_ns));
+            let lease = Interval::from_integer(i128::from(lease_ns))
+                .div_positive(Interval::point(1_000_000_000.0))?;
+            // While the sent command is unresolved, its reservation can
+            // add to the maximum over the old and any later activated order.
+            capital_seconds = capital_seconds
+                .add(money_seconds(permanent_margin, seconds)?)?
+                .add(money_seconds(side_margin - permanent_margin, lease)?)?;
         }
 
         let zero = Interval::point(0.0);
-        let exact_scale = i128::from(cut.tick_atoms)
-            .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
-            .ok_or("joint tail Official Mark tick scale overflow")?;
-        let opening_mark = Interval::from_integer(cut.official_mark.exact_atoms()?)
-            .div_positive(Interval::from_integer(exact_scale))?;
         // Mark cash and fill edges telescope to terminal Mark on every
         // ordered path. Use the opening Mark from this exact node and
         // keep path variation in the separate risk component.
         let incoming_mark = if state.market == 0 { opening_mark } else { cut.mark_domain_ticks };
         let lot_tick_value = Interval::from_integer(cut.contract.notional(cut.tick_atoms, cut.lot_atoms)?)
             .div_positive(money_units)?;
-        let mut cash = cut.mark_domain_ticks
-            .sub(incoming_mark)?
-            .mul(Interval::from_integer(i128::from(state.inventory)))?
-            .mul(lot_tick_value)?
-            .hull(zero);
+        let mut cash = if fixed_mark {
+            zero
+        } else {
+            mark_support.sub(incoming_mark)?
+                .mul(Interval::from_integer(i128::from(state.inventory)))?
+                .mul(lot_tick_value)?
+                .hull(zero)
+        };
         let mut maker_notional_bound = zero;
         for (side, exposures) in order_exposures.iter().enumerate() {
             let signed_side = if side == 0 { 1 } else { -1 };
             let mut per_lot_cash = zero;
             let mut per_lot_notional = zero;
-            for &(price_ticks, _) in exposures.iter().flatten() {
+            let [working, requested, deferred] = *exposures;
+            let requested = requested.filter(|_| !path.replacement_excluded(side));
+            for (price_ticks, _) in [working, requested, deferred].into_iter().flatten() {
                 let price_atoms = price_ticks
                     .checked_mul(cut.tick_atoms)
                     .ok_or("joint tail order price overflow")?;
@@ -1758,7 +1952,7 @@ impl InventoryReview {
                 per_lot_notional = per_lot_notional.hull(notional);
                 let fee = maker_fee.split_lot(price_ticks)
                     .ok_or("joint tail Maker fee is outside its numeric domain")?;
-                let execution_edge = cut.mark_domain_ticks
+                let execution_edge = mark_support
                     .sub(Interval::from_integer(i128::from(price_ticks)))?
                     .add(Interval::point(fill_price_residual.of_side(signed_side)))?
                     .mul(lot_tick_value)?
@@ -1766,7 +1960,7 @@ impl InventoryReview {
                     .sub(fee)?;
                 per_lot_cash = per_lot_cash.hull(execution_edge);
             }
-            let lots = Interval::from_integer(i128::from(state.remaining_fill_capacity(side)?));
+            let lots = Interval::from_integer(i128::from(path.remaining_fill_capacity(state, side)?));
             cash = cash.add(per_lot_cash.mul(lots)?)?;
             maker_notional_bound = maker_notional_bound.add(per_lot_notional.mul(lots)?)?;
         }
@@ -1774,7 +1968,7 @@ impl InventoryReview {
         if let Some(funding) = cut.funding_horizon {
             let position = Interval::from_integer(inventory_bounds[0])
                 .hull(Interval::from_integer(inventory_bounds[1]));
-            let notional_per_lot = cut.mark_domain_ticks.mul(lot_tick_value)?;
+            let notional_per_lot = mark_support.mul(lot_tick_value)?;
             // Schedule is published in reverse order. Apply the signed
             // cash support once per reachable settlement. Earlier work
             // settlement can leave this payment to the continuation.
@@ -1800,11 +1994,20 @@ impl InventoryReview {
                 for lots in [lowest_inventory, highest_inventory] {
                     payment = payment.hull(Interval::point(settlement.cash.at(lots)));
                 }
-                cash = cash.add(payment.hull(zero))?;
+                let payment = if stop_ns == path.operating_end_ns
+                    && start_ns < settlement.earliest_ns && settlement.latest_ns <= stop_ns
+                {
+                    payment
+                } else {
+                    payment.hull(zero)
+                };
+                cash = cash.add(payment)?;
             }
         }
 
-        let mark_variance = if inventory_lots == 0 || !price_running_risk {
+        let mark_variance = if inventory_lots == 0 || !price_running_risk || max_seconds == 0.0 || fixed_mark
+            || cut.mark_domain_ticks.lower == cut.mark_domain_ticks.upper
+        {
             zero
         } else {
             let variation = cut
@@ -1838,15 +2041,12 @@ impl InventoryReview {
             .mul(Interval::from_integer(i128::from(inventory_lots)).square()?)?
             .mul(mark_variance)?
             .upper;
-        let capital_seconds = Interval::from_integer(maximum_capital_atoms)
-            .div_positive(money_units)?
-            .mul(Interval::point(max_seconds))?;
         let value = super::reward::ValueVector {
             maker_notional: Interval::new(0.0, maker_notional_bound.upper.next_up())?,
             profit: cash,
             running_risk: Interval::new(0.0, risk_bound.next_up())?,
             resources: [
-                zero,
+                Interval::new(0.0, deferred.iter().flatten().count() as f64)?,
                 Interval::new(0.0, capital_seconds.upper.next_up())?,
             ],
         };
@@ -14597,9 +14797,137 @@ pub(crate) struct PublicSuccessorSupport {
     /// The latest retained Official Mark receipt pair ends at the actual
     /// committed Mark. This is alignment evidence, not a future point law.
     pub mark_history_matches_cut: bool,
+    /// Latest receipt time of a rejection or terminating Amend. The
+    /// replacement never rested, and its capital lease can run until this
+    /// clock.
+    pub replacement_receipt_by_ns: [Option<u64>; 2],
+    pub rejected_predecessors: [Option<u64>; 2],
     /// The full successor marginal could not be materialized within the
     /// publication resources. The single unread cell retains unit mass.
     pub resource_limited: bool,
+}
+
+#[derive(Clone, Copy)]
+enum OpeningQueueCoverage {
+    Expanded,
+    Unobserved,
+    Budget,
+}
+
+#[derive(Clone, Copy)]
+struct ReplacementReceiptSupport {
+    early: (u64, Interval),
+    late: (u64, Interval),
+    rejected_predecessor: Option<u64>,
+}
+
+impl ReplacementReceiptSupport {
+    fn from_clock(
+        state: &joint_fill::State,
+        command: joint_fill::PendingCommand,
+        in_flight: bool,
+        latency: &super::model::ConfirmationLatencyLaw,
+        decision_ns: u64,
+        checkpoint: u64,
+        end: u64,
+    ) -> Result<Option<Self>> {
+        use super::model::CommandOperation;
+        let has_dependents = state.deferred.iter().flatten()
+            .any(|waiting| waiting.after_ack.contains(&command.id));
+        let (operation, law) = match command.kind {
+            joint_fill::CommandKind::Post => (CommandOperation::Post, 0),
+            joint_fill::CommandKind::Cancel if has_dependents => (CommandOperation::Cancel, 1),
+            joint_fill::CommandKind::Cancel => return Ok(None),
+            joint_fill::CommandKind::Amend { .. } => (CommandOperation::Amend, 2),
+        };
+        if decision_ns > state.time {
+            return Err("joint command decision follows the conditioning cut".into());
+        }
+        let one = Interval::point(1.0);
+        let zero = Interval::point(0.0);
+        let unknown = Interval::new(0.0, 1.0)?;
+        let error = latency.discretization();
+        let incidence = |read: &dyn Fn(f64) -> Option<f64>, law: usize, at: u64| -> Result<Option<Interval>> {
+            let elapsed = public_elapsed_ns([decision_ns; 2], [at; 2])?;
+            let (Some(lower), Some(upper)) = (read(elapsed.lower), read(elapsed.upper)) else {
+                return Ok(None);
+            };
+            Ok(Some(Interval::new(lower, upper)?
+                .add(Interval::new(-error[law], error[law])?)?.probability()?))
+        };
+        let outcome = |at| -> Result<Option<Interval>> {
+            let rejected = incidence(&|seconds| latency.rejected_point(operation, seconds), law, at)?;
+            if operation != CommandOperation::Amend || has_dependents {
+                return Ok(rejected);
+            }
+            let terminated = incidence(&|seconds| latency.terminated_point(seconds), 3, at)?;
+            if rejected.is_none() && terminated.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(rejected.unwrap_or(unknown).add(terminated.unwrap_or(unknown))?.probability()?))
+        };
+        let (past_outcome, survival) = if in_flight {
+            let Some(answered) = incidence(&|seconds| latency.answered_point(operation, seconds), law, state.time)? else {
+                return Ok(None);
+            };
+            let survival = one.sub(answered)?.probability()?;
+            if survival.lower == 0.0 {
+                return Ok(None);
+            }
+            (outcome(state.time)?.unwrap_or(unknown), survival)
+        } else {
+            (zero, one)
+        };
+        let by = |at| -> Result<Option<Interval>> {
+            if at <= state.time {
+                return Ok(Some(zero));
+            }
+            let Some(cumulative) = outcome(at)? else {
+                return Ok(None);
+            };
+            let increment = cumulative.sub(past_outcome)?.probability()?;
+            Ok(Some(increment.div_positive(survival)?.probability()?))
+        };
+        let Some(late) = by(end)?.filter(|mass| mass.lower > 0.0) else {
+            return Ok(None);
+        };
+        let early = by(checkpoint)?.unwrap_or(Interval::new(0.0, late.upper)?);
+        Ok(Some(Self {
+            early: (checkpoint, early),
+            late: (end, late),
+            rejected_predecessor: has_dependents.then_some(command.id),
+        }))
+    }
+
+    fn on_opening_atom(self, mass_lower: f64) -> Result<Option<Self>> {
+        let one = Interval::point(1.0);
+        let condition = |(at, mass): (u64, Interval)| -> Result<_> {
+            // The unselected opening atoms can carry up to 1 - P(atom) of
+            // either outcome. Divide through by P(atom) using its lower bound.
+            let conditioned = if mass_lower == 0.0 {
+                if mass.lower == 1.0 || mass.upper == 0.0 { mass } else { Interval::new(0.0, 1.0)? }
+            } else {
+                let selected = Interval::point(mass_lower);
+                let lower = one.sub(one.sub(mass)?.div_positive(selected)?)?.lower.max(0.0);
+                let upper = mass.div_positive(selected)?.upper.min(1.0);
+                Interval::new(lower, upper)?
+            };
+            Ok((at, conditioned))
+        };
+        let early = condition(self.early)?;
+        let late = condition(self.late)?;
+        Ok((late.1.lower > 0.0).then_some(Self { early, late, ..self }))
+    }
+
+    fn branches(self) -> Result<[(Option<u64>, Interval); 3]> {
+        let (early_ns, early) = self.early;
+        let (late_ns, late) = self.late;
+        Ok([
+            (Some(early_ns), early),
+            (Some(late_ns), late.sub(early)?.probability()?),
+            (None, Interval::point(1.0).sub(late)?.probability()?),
+        ])
+    }
 }
 
 /// Safe duration support by subtraction of two absolute time cells.
