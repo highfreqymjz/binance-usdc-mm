@@ -3795,6 +3795,8 @@ pub struct LiveScanCoverage {
     pub quantities_pruned: u64,
     #[serde(default, skip_serializing_if = "zero_u64")]
     pub pair_quantities_pruned: u64,
+    #[serde(default, skip_serializing_if = "zero_u64")]
+    pub pair_quantities_inadmissible: u64,
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
     /// Candidate quantities left out because their reads cross closed
@@ -4879,9 +4881,9 @@ impl Search<'_, '_> {
             offset += 1;
             let Some(validation) = validate_candidate(command, quantity, follower, work)? else {
                 if follower.is_some() {
-                    self.coverage.pair_quantities_pruned = self
+                    self.coverage.pair_quantities_inadmissible = self
                         .coverage
-                        .pair_quantities_pruned
+                        .pair_quantities_inadmissible
                         .saturating_add(1);
                 }
                 continue;
@@ -4895,9 +4897,9 @@ impl Search<'_, '_> {
                         reason,
                     ));
                     if follower.is_some() {
-                        self.coverage.pair_quantities_pruned = self
+                        self.coverage.pair_quantities_inadmissible = self
                             .coverage
-                            .pair_quantities_pruned
+                            .pair_quantities_inadmissible
                             .saturating_add(1);
                     }
                     continue;
@@ -6095,11 +6097,6 @@ fn score_live_candidates(
             scan_posts(first_side, Some(follower), &mut search, decision, work)?;
         }
     }
-    let joint_post_domain_uncovered = joint_post_search_open
-        && search.coverage.pair_quantities_valued
-            .saturating_add(search.coverage.pair_quantities_pruned)
-            < search.coverage.pair_quantities_domain;
-
     if let Some(h) = held_history.as_mut() {
         h.preferred = leading
             .get()
@@ -6169,10 +6166,10 @@ fn score_live_candidates(
         || coverage.depth_incomplete
         || coverage.prices_uncovered > 0
         || coverage.prices_support_capped > 0
-        || joint_post_domain_uncovered
         || coverage
             .pair_quantities_valued
             .saturating_add(coverage.pair_quantities_pruned)
+            .saturating_add(coverage.pair_quantities_inadmissible)
             < coverage.pair_quantities_domain;
     // A row left out for want of a law, or a difference across closed
     // classes, is the model's; one whose arithmetic failed is a sign the
@@ -6182,6 +6179,7 @@ fn score_live_candidates(
     let unresolved = unresolved + unvalued[1] as usize;
     let ranking_unproven = search_incomplete
         || !all_values_certified
+        || model_unidentified
         || chosen.as_ref().is_some_and(|winner| {
             let competitor_upper = upper_bounds.iter().flatten()
                 .find(|bound| bound.order != winner.order)
@@ -6200,14 +6198,7 @@ fn score_live_candidates(
     let status = live_status(&facts);
     decision.live_status = Some(status);
     coverage.elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    decision.evaluated_count = Some(
-        usize::try_from(
-            coverage
-                .quantities_valued
-                .saturating_add(coverage.pair_quantities_valued),
-        )
-        .unwrap_or(usize::MAX),
-    );
+    decision.evaluated_count = Some(usize::try_from(coverage.quantities_valued).unwrap_or(usize::MAX));
     decision.live_scan = Some(coverage);
 
     let Some(winner) = chosen else {
