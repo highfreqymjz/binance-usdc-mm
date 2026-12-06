@@ -15,7 +15,8 @@ use super::snapshot::LocalContinuation;
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
 use std::borrow::Cow;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
+use std::fmt;
 
 /// Everything the controller reads at a cut, assembled by the Core from
 /// committed facts. Prices in ticks, quantities in lots.
@@ -200,6 +201,14 @@ pub enum CandidateKind {
         side: i8,
         price_ticks: i64,
         lots: i64,
+    },
+    PostPair {
+        first_side: i8,
+        first_price_ticks: i64,
+        first_lots: i64,
+        second_side: i8,
+        second_price_ticks: i64,
+        second_lots: i64,
     },
     Amend {
         order_id: u64,
@@ -591,6 +600,64 @@ impl DesiredState {
                     lots,
                 )
             }
+            CandidateKind::PostPair {
+                first_side,
+                first_price_ticks,
+                first_lots,
+                second_side,
+                second_price_ticks,
+                second_lots,
+            } => {
+                let [first, second] = candidate.plan.commands.as_slice() else {
+                    return Err("two-sided target lacks two reserved order identities".into());
+                };
+                let expected = [
+                    (first_side, first_price_ticks, first_lots),
+                    (second_side, second_price_ticks, second_lots),
+                ];
+                let mut seen_sides = [false; 2];
+                for (command, (side, price_ticks, lots)) in
+                    [first, second].into_iter().zip(expected)
+                {
+                    let Action::Post {
+                        key,
+                        side: command_side,
+                        price,
+                        lots: command_lots,
+                    } = &command.action else {
+                        return Err("two-sided target contains a non-Post command".into());
+                    };
+                    if (*command_side, *price, *command_lots) != (side, price_ticks, lots)
+                        || !matches!(side, -1 | 1)
+                        || price_ticks <= 0
+                        || lots <= 0
+                    {
+                        return Err("two-sided target differs from its evaluated quote pair".into());
+                    }
+                    let side_index = usize::from(side > 0);
+                    if std::mem::replace(&mut seen_sides[side_index], true)
+                        || target.orders.iter().any(|order| order.key.id == key.id)
+                        || target.orders.iter().any(|order| order.side == side)
+                    {
+                        return Err("two-sided target conflicts with a working order".into());
+                    }
+                    target.reachable_inventory_lots[side_index] = target
+                        .reachable_inventory_lots[side_index]
+                        .checked_add(i64::from(side) * lots)
+                        .ok_or("desired exposure overflow")?;
+                    target.orders.push(DesiredQuote {
+                        key: key.clone(),
+                        side,
+                        price_ticks,
+                        remaining_lots: lots,
+                    });
+                }
+                if seen_sides != [true, true] || candidate.requests != 2 {
+                    return Err("two-sided target must contain one Post on each side".into());
+                }
+                target.orders.sort_unstable_by_key(|quote| (quote.key.id, quote.key.generation));
+                return Ok(target);
+            }
             CandidateKind::Amend {
                 order_id,
                 price_ticks,
@@ -676,32 +743,39 @@ impl DesiredState {
         &self,
         working: &Self,
         inputs: &ControlInputs<'_>,
-        command_id: u64,
+        expected: &Plan,
     ) -> Result<Plan> {
-        let mut removed = working
+        let removed: Vec<_> = working
             .orders
             .iter()
-            .filter(|quote| !self.orders.contains(quote));
-        let mut added = self
+            .filter(|quote| !self.orders.contains(quote))
+            .collect();
+        let added: Vec<_> = self
             .orders
             .iter()
-            .filter(|quote| !working.orders.contains(quote));
-        let (old, new) = (removed.next(), added.next());
-        if removed.next().is_some() || added.next().is_some() {
-            return Err("desired order set has no evaluated single-command transition".into());
-        }
-        let action = match (old, new) {
-            (None, None) => return Ok(Plan::default()),
-            (None, Some(quote)) => Action::Post {
+            .filter(|quote| !working.orders.contains(quote))
+            .collect();
+        let mut actions = Vec::with_capacity(expected.commands.len());
+        match (removed.as_slice(), added.as_slice()) {
+            ([], []) => {}
+            ([], [first]) => actions.push(Action::Post {
+                key: first.key.clone(),
+                side: first.side,
+                price: first.price_ticks,
+                lots: first.remaining_lots,
+            }),
+            ([], [first, second]) if first.side != second.side => {
+                actions.extend([first, second].into_iter().map(|quote| Action::Post {
+                    key: quote.key.clone(),
+                    side: quote.side,
+                    price: quote.price_ticks,
+                    lots: quote.remaining_lots,
+                }));
+            }
+            ([quote], []) => actions.push(Action::Cancel {
                 key: quote.key.clone(),
-                side: quote.side,
-                price: quote.price_ticks,
-                lots: quote.remaining_lots,
-            },
-            (Some(quote), None) => Action::Cancel {
-                key: quote.key.clone(),
-            },
-            (Some(old), Some(new)) if old.key.id == new.key.id && old.side == new.side => {
+            }),
+            ([old], [new]) if old.key.id == new.key.id && old.side == new.side => {
                 let working_order = inputs
                     .orders
                     .iter()
@@ -709,7 +783,7 @@ impl DesiredState {
                         order.order_id == old.key.id && order.generation == old.key.generation
                     })
                     .ok_or("desired amendment has no working order generation")?;
-                Action::Amend {
+                actions.push(Action::Amend {
                     key: old.key.clone(),
                     new_generation: new.key.generation,
                     price: new.price_ticks,
@@ -717,17 +791,16 @@ impl DesiredState {
                         .remaining_lots
                         .checked_add(working_order.filled_lots)
                         .ok_or("desired amendment total overflow")?,
-                }
+                });
             }
-            _ => return Err("desired replacement lacks an evaluated command sequence".into()),
-        };
-        let plan = Plan {
-            commands: vec![Command {
-                id: command_id,
-                after_ack: Vec::new(),
-                action,
-            }],
-        };
+            _ => return Err("desired order set has no evaluated command transition".into()),
+        }
+        if expected.commands.len() != actions.len()
+            || expected.commands.iter().any(|command| !actions.contains(&command.action))
+        {
+            return Err("desired order transition differs from its evaluated command plan".into());
+        }
+        let plan = expected.clone();
         plan.validate()?;
         Ok(plan)
     }
@@ -802,11 +875,75 @@ pub struct Decision {
 /// A live winner's action-difference interval under the shared declared
 /// model, including local successor support and its numerical enclosure.
 /// The action is admissible only when the lower endpoint is positive.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvantageBound {
     pub lower_bound: f64,
     pub upper_bound: f64,
+}
+
+// Historical checkpoints/WAL serialized AdvantageBound as {advantage, error}.
+// deny_unknown_fields would reject them on restore, so keep both names and
+// map advantage→lower_bound, error→upper_bound. New checkpoints use
+// lower_bound/upper_bound.
+impl<'de> Deserialize<'de> for AdvantageBound {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AdvantageBoundVisitor;
+        impl<'de> de::Visitor<'de> for AdvantageBoundVisitor {
+            type Value = AdvantageBound;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "struct AdvantageBound { lower_bound: f64, upper_bound: f64 } \
+                     (legacy: { advantage: f64, error: f64 })",
+                )
+            }
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut lower_bound: Option<f64> = None;
+                let mut upper_bound: Option<f64> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "lower_bound" | "advantage" => {
+                            if lower_bound.is_some() {
+                                return Err(de::Error::duplicate_field(
+                                    "lower_bound / advantage",
+                                ));
+                            }
+                            lower_bound = Some(map.next_value()?);
+                        }
+                        "upper_bound" | "error" => {
+                            if upper_bound.is_some() {
+                                return Err(de::Error::duplicate_field(
+                                    "upper_bound / error",
+                                ));
+                            }
+                            upper_bound = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::unknown_field(
+                                &key,
+                                &["lower_bound", "upper_bound", "advantage", "error"],
+                            ))
+                        }
+                    }
+                }
+                let lower_bound = lower_bound
+                    .ok_or_else(|| de::Error::missing_field("lower_bound"))?;
+                let upper_bound = upper_bound
+                    .ok_or_else(|| de::Error::missing_field("upper_bound"))?;
+                Ok(AdvantageBound {
+                    lower_bound,
+                    upper_bound,
+                })
+            }
+        }
+        deserializer.deserialize_map(AdvantageBoundVisitor)
+    }
 }
 
 /// The state labels of one live selection (R3 §11). A positive advantage
@@ -932,9 +1069,6 @@ impl Decision {
         let chosen = self
             .chosen()
             .ok_or("execution plan requires a chosen candidate")?;
-        let [command] = chosen.candidate.plan.commands.as_slice() else {
-            return Err("selected economic transition must have one evaluated command".into());
-        };
         let desired = self
             .desired_state
             .as_ref()
@@ -943,7 +1077,7 @@ impl Decision {
         if working.propose(inputs, &chosen.candidate)? != *desired {
             return Err("desired order set or exposure changed after valuation".into());
         }
-        let plan = desired.plan_from(&working, inputs, command.id)?;
+        let plan = desired.plan_from(&working, inputs, &chosen.candidate.plan)?;
         if plan != chosen.candidate.plan {
             return Err("desired state differs from the economically evaluated transition".into());
         }
@@ -1629,6 +1763,69 @@ fn post_candidate_unlabelled(
     }
 }
 
+fn post_pair_candidate(
+    first: Leg,
+    second: Leg,
+    first_order_id: u64,
+    first_command_id: u64,
+) -> Option<Candidate> {
+    if first.side == second.side
+        || !matches!(first.side, -1 | 1)
+        || !matches!(second.side, -1 | 1)
+        || first.price <= 0
+        || second.price <= 0
+        || first.lots <= 0
+        || second.lots <= 0
+    {
+        return None;
+    }
+    let second_order_id = first_order_id.checked_add(1)?;
+    let second_command_id = first_command_id.checked_add(1)?;
+    Some(Candidate {
+        label_style: CandidateLabelStyle::Action,
+        kind: CandidateKind::PostPair {
+            first_side: first.side,
+            first_price_ticks: first.price,
+            first_lots: first.lots,
+            second_side: second.side,
+            second_price_ticks: second.price,
+            second_lots: second.lots,
+        },
+        plan: Plan {
+            commands: vec![
+                Command {
+                    id: first_command_id,
+                    after_ack: Vec::new(),
+                    action: Action::Post {
+                        key: OrderKey {
+                            id: first_order_id,
+                            generation: 0,
+                        },
+                        side: first.side,
+                        price: first.price,
+                        lots: first.lots,
+                    },
+                },
+                Command {
+                    id: second_command_id,
+                    after_ack: Vec::new(),
+                    action: Action::Post {
+                        key: OrderKey {
+                            id: second_order_id,
+                            generation: 0,
+                        },
+                        side: second.side,
+                        price: second.price,
+                        lots: second.lots,
+                    },
+                },
+            ],
+        },
+        risk_increasing: true,
+        requests: 2,
+    })
+}
+
 fn candidate_label(kind: &CandidateKind) -> String {
     match *kind {
         CandidateKind::Keep => "keep".into(),
@@ -1638,6 +1835,16 @@ fn candidate_label(kind: &CandidateKind) -> String {
             price_ticks,
             lots,
         } => format!("post-{side}-{price_ticks}-{lots}"),
+        CandidateKind::PostPair {
+            first_side,
+            first_price_ticks,
+            first_lots,
+            second_side,
+            second_price_ticks,
+            second_lots,
+        } => format!(
+            "post-pair-{first_side}-{first_price_ticks}-{first_lots}-{second_side}-{second_price_ticks}-{second_lots}"
+        ),
         CandidateKind::Amend {
             order_id,
             price_ticks,
@@ -1662,7 +1869,7 @@ pub(crate) fn optimize_live_quotes(
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
     quote_legal: impl Fn(&Plan, u64) -> Result<()>,
-    revalue: Option<(&CandidateKind, Option<&SurfaceQuote>)>,
+    revalue: Option<(&Candidate, Option<&SurfaceQuote>)>,
     history: Option<&std::sync::Mutex<SurfaceHistory>>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
@@ -3855,11 +4062,8 @@ struct SelectedCandidate {
     high: f64,
     candidate: Candidate,
     desired: DesiredState,
-    target: SideLaw,
-    quantity: i64,
     forecast: FillMoments,
     elapsed_seconds: Interval,
-    follower: Option<Leg>,
     joint_open: bool,
 }
 
@@ -3878,7 +4082,7 @@ struct JointEconomicScorer<'a> {
     boundary: kernel::joint_fill::ReviewBoundary,
     price_running_risk: bool,
     partitions: kernel::EconomicPublicPartitions,
-    baselines: std::collections::BTreeMap<i64, kernel::joint_fill::TerminalLaw>,
+    baselines: std::collections::BTreeMap<i64, (kernel::joint_fill::TerminalLaw, Interval)>,
 }
 
 impl<'a> JointEconomicScorer<'a> {
@@ -3930,7 +4134,8 @@ impl<'a> JointEconomicScorer<'a> {
             &mut self.partitions,
             work,
         )?;
-        self.baselines.insert(inventory, law);
+        let value = self.economic_value(&law, inventory, self.constraints, work)?;
+        self.baselines.insert(inventory, (law, value));
         Ok(())
     }
 
@@ -3941,7 +4146,7 @@ impl<'a> JointEconomicScorer<'a> {
         work: &mut dyn SolverWork,
     ) -> Result<(Option<FillMoments>, Interval)> {
         self.ensure_baseline(inventory, work)?;
-        let law = self.baselines.get(&inventory)
+        let (law, _) = self.baselines.get(&inventory)
             .ok_or("joint economic baseline was not retained")?;
         let forecast = side.map(|side| law.economic_fill_moments(side, work)).transpose()?;
         Ok((forecast, law.economic_elapsed_seconds(work)?))
@@ -3969,7 +4174,7 @@ impl<'a> JointEconomicScorer<'a> {
             &mut self.partitions,
             work,
         )?;
-        let baseline = self.baselines
+        let (baseline, baseline_value) = self.baselines
             .get(&inventory)
             .ok_or("joint economic baseline was not retained")?;
         let constraints = if quota_prices_request_scarcity {
@@ -3991,8 +4196,36 @@ impl<'a> JointEconomicScorer<'a> {
             ),
             work,
         )?;
+        let separate = self.economic_value(&candidate, inventory, constraints, work)?
+            .sub(*baseline_value)?;
+        let difference = Interval::new(
+            difference.lower.max(separate.lower),
+            difference.upper.min(separate.upper),
+        )?;
         let forecast = candidate.economic_fill_moments(side, work)?;
         Ok((difference, forecast, candidate.economic_elapsed_seconds(work)?))
+    }
+
+    fn economic_value(
+        &self,
+        law: &kernel::joint_fill::TerminalLaw,
+        inventory: i64,
+        constraints: &super::reward::OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        law.economic_value(
+            constraints,
+            |state, _, remaining, work| {
+                self.continuation_value(state, inventory, remaining, constraints, work)?
+                    .add(self.values.strict_time_difference(
+                        inventory, remaining, 0, self.cut.operating_end_ns, self.inventory_boundary, work,
+                    )?)
+            },
+            |state, path, remaining, work| {
+                self.unresolved_value(state, inventory, path, remaining, constraints, work)
+            },
+            work,
+        )
     }
 
     fn continuation_value(
@@ -4009,7 +4242,7 @@ impl<'a> JointEconomicScorer<'a> {
         };
         let lower = seconds(remaining_ns[0])?.lower;
         let upper = seconds(remaining_ns[1])?.upper;
-        self.terminal_support_value(state, origin_inventory, [lower, upper], false, constraints, work)
+        self.terminal_support_value(state, origin_inventory, [lower, upper], constraints, work)
     }
 
     fn unresolved_value(
@@ -4024,7 +4257,11 @@ impl<'a> JointEconomicScorer<'a> {
         if path.operating_end_ns != self.cut.operating_end_ns || remaining_ns != [0, 0] {
             return Err("joint terminal continuation requires the Core operating end".into());
         }
-        self.terminal_support_value(state, origin_inventory, [0.0, 0.0], true, constraints, work)
+        let low = i64::try_from(i128::from(state.inventory) - i128::from(path.remaining_fill_capacity(state, 1)?))
+            .map_err(|_| "joint terminal inventory lower support overflow")?;
+        let high = i64::try_from(i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?))
+            .map_err(|_| "joint terminal inventory upper support overflow")?;
+        self.disposal_difference(origin_inventory, low..=high, constraints, work)
     }
 
     fn terminal_support_value(
@@ -4032,33 +4269,16 @@ impl<'a> JointEconomicScorer<'a> {
         state: &kernel::joint_fill::State,
         origin_inventory: i64,
         remaining: [f64; 2],
-        unresolved: bool,
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         let options = [0, 1].map(|side| self.terminal_order_options(state, side));
         work.charge(options[0].1.saturating_mul(options[1].1))?;
-        let unresolved_fill = if unresolved {
-            [
-                self.unresolved_fill_capacity(state, 0)?,
-                self.unresolved_fill_capacity(state, 1)?,
-            ]
-        } else {
-            [0, 0]
-        };
         let mut total: Option<Interval> = None;
         for bid in &options[0].0[..options[0].1] {
             for ask in &options[1].0[..options[1].1] {
-                let bid_lots = if unresolved {
-                    i128::from(unresolved_fill[0])
-                } else {
-                    bid.iter().flatten().map(|order| i128::from(order.remaining)).sum()
-                };
-                let ask_lots = if unresolved {
-                    i128::from(unresolved_fill[1])
-                } else {
-                    ask.iter().flatten().map(|order| i128::from(order.remaining)).sum()
-                };
+                let bid_lots: i128 = bid.iter().flatten().map(|order| i128::from(order.remaining)).sum();
+                let ask_lots: i128 = ask.iter().flatten().map(|order| i128::from(order.remaining)).sum();
                 let low = i64::try_from(i128::from(state.inventory) - ask_lots)
                     .map_err(|_| "joint terminal inventory lower support overflow")?;
                 let high = i64::try_from(i128::from(state.inventory) + bid_lots)
@@ -4070,11 +4290,7 @@ impl<'a> JointEconomicScorer<'a> {
                         origin_inventory, low..=high, remaining, constraints, work,
                     )?
                 };
-                let order_value = if unresolved {
-                    Interval::point(0.0)
-                } else {
-                    self.terminal_order_score([*bid, *ask], constraints)?
-                };
+                let order_value = self.terminal_order_score([*bid, *ask], constraints)?;
                 let branch = inventory_value.add(order_value)?;
                 total = Some(total.map_or(branch, |value| value.hull(branch)));
             }
@@ -4110,15 +4326,6 @@ impl<'a> JointEconomicScorer<'a> {
             support = Some(support.map_or(value, |held| held.hull(value)));
         }
         support.ok_or_else(|| "joint successor has empty disposal support".into())
-    }
-
-    fn unresolved_fill_capacity(
-        &self,
-        state: &kernel::joint_fill::State,
-        side: usize,
-    ) -> Result<i64> {
-        i64::try_from(state.remaining_fill_capacity(side)?)
-            .map_err(|_| "joint unresolved work-order fill support overflow".into())
     }
 
     fn terminal_order_options(
@@ -4220,7 +4427,6 @@ struct Leg {
     side: i8,
     price: i64,
     lots: i64,
-    queue: QueueRef,
 }
 
 /// A plan another plan is compared with at one end of the outcome support
@@ -4259,9 +4465,6 @@ fn reach_ends(plan: &[Baseline], keep: &[Baseline], least_quota: f64) -> [f64; 2
 /// Aggregate information needed after one price row has been consumed.
 struct RowSummary {
     peak: f64,
-    interval: [f64; 2],
-    accepted_radius: f64,
-    best_single: Option<(f64, i64)>,
     certified: bool,
 }
 
@@ -4324,6 +4527,9 @@ struct Search<'s, 'a> {
     candidate_order: u64,
     upper_bounds: [Option<CandidateUpperBound>; 2],
     post_quantities: [u64; 2],
+    post_quantity_domain: [u64; 2],
+    /// Individually admissible Posts retained as possible legs in the joint search.
+    single_posts: [Vec<Leg>; 2],
     coverage: LiveScanCoverage,
     /// Possible positive advantages within their error ε: they order
     /// nothing (`LiveStatus::numerical_unresolved`).
@@ -4376,8 +4582,12 @@ impl Search<'_, '_> {
         follower: Option<Leg>,
         quota: &PlanQuota,
         decision: &mut Decision,
-        validate_candidate: &dyn Fn(RowCommand, i64) -> Result<Option<CandidateValidation>>,
-        single_post_legal: Option<&dyn Fn(i64) -> bool>,
+        validate_candidate: &dyn Fn(
+            RowCommand,
+            i64,
+            Option<Leg>,
+            &mut dyn SolverWork,
+        ) -> Result<Option<CandidateValidation>>,
         work: &mut dyn SolverWork,
     ) -> Result<Option<RowSummary>> {
         let quotas = match quota {
@@ -4391,9 +4601,6 @@ impl Search<'_, '_> {
                 return Ok(None);
             }
         };
-        if follower.is_some() {
-            return Ok(None);
-        }
         if !self.open || work.time_left().is_some_and(|left| left <= self.slowest) {
             self.open = false;
             self.coverage.budget_ended = true;
@@ -4411,10 +4618,7 @@ impl Search<'_, '_> {
             .ok_or("joint live command has no target generation")?;
         let side = usize::from(generation.order.side < 0);
         let mut peak = f64::NEG_INFINITY;
-        let mut interval = [f64::INFINITY, f64::NEG_INFINITY];
-        let mut best_single = None;
         let mut row_certified = true;
-        let accepted_radius = 0.0_f64;
         let mut valued_count = 0_u64;
 
         for offset in 0..count {
@@ -4436,7 +4640,13 @@ impl Search<'_, '_> {
                 break;
             }
             let quantity = *action.lots.start() + offset as i64;
-            let Some(validation) = validate_candidate(command, quantity)? else {
+            let Some(validation) = validate_candidate(command, quantity, follower, work)? else {
+                if follower.is_some() {
+                    self.coverage.pair_quantities_pruned = self
+                        .coverage
+                        .pair_quantities_pruned
+                        .saturating_add(1);
+                }
                 continue;
             };
             let (candidate, desired) = match validation {
@@ -4447,8 +4657,48 @@ impl Search<'_, '_> {
                         OmissionCode::CandidateRejected,
                         reason,
                     ));
+                    if follower.is_some() {
+                        self.coverage.pair_quantities_pruned = self
+                            .coverage
+                            .pair_quantities_pruned
+                            .saturating_add(1);
+                    }
                     continue;
                 }
+            };
+
+            let single_post_side = if follower.is_none()
+                && matches!(command, RowCommand::Post { .. })
+            {
+                let side_index = usize::from(generation.order.side > 0);
+                self.post_quantity_domain[side_index] = self.post_quantity_domain[side_index]
+                    .saturating_add(1);
+                let posts = &mut self.single_posts[side_index];
+                if posts.len() == posts.capacity() {
+                    if let Err(reason) = reserve_solver_items::<Leg>(work, 1) {
+                        if solver_resource_exhausted(&reason) {
+                            self.open = false;
+                            self.coverage.budget_ended = true;
+                            self.coverage.prices_uncovered = self
+                                .coverage
+                                .prices_uncovered
+                                .saturating_add(1);
+                            row_certified = false;
+                            break;
+                        }
+                        return Err(reason);
+                    }
+                    posts.try_reserve_exact(1)
+                        .map_err(|_| "single Post search allocation failed")?;
+                }
+                posts.push(Leg {
+                    side: generation.order.side,
+                    price: generation.order.price,
+                    lots: quantity,
+                });
+                Some(side_index)
+            } else {
+                None
             };
 
             let order = self.candidate_order;
@@ -4537,18 +4787,16 @@ impl Search<'_, '_> {
             let forecast = forecast.ok_or("joint candidate has no opening inventory")?;
             valued_count = valued_count.saturating_add(1);
             self.coverage.quantities_valued = self.coverage.quantities_valued.saturating_add(1);
-            self.post_quantities[usize::from(generation.order.side > 0)] = self.post_quantities
-                [usize::from(generation.order.side > 0)].saturating_add(1);
+            if follower.is_some() {
+                self.coverage.pair_quantities_valued = self.coverage.pair_quantities_valued
+                    .saturating_add(1);
+            } else if let Some(side_index) = single_post_side {
+                self.post_quantities[side_index] =
+                    self.post_quantities[side_index].saturating_add(1);
+            }
             peak = peak.max(least);
-            interval[0] = interval[0].min(least);
-            interval[1] = interval[1].max(high);
             Self::record_upper_bound(&mut self.upper_bounds, order, high);
 
-            let eligible_single = matches!(command, RowCommand::Post { .. })
-                && single_post_legal.is_some_and(|legal| legal(quantity));
-            if eligible_single && best_single.is_none_or(|(known, _)| least > known) {
-                best_single = Some((least, quantity));
-            }
             let joint_open = high > least;
             if joint_open && let Some(support) = &mut decision.outcome_support {
                 support.joint_states_open = true;
@@ -4561,11 +4809,8 @@ impl Search<'_, '_> {
                         high,
                         candidate,
                         desired,
-                        target: action.target,
-                        quantity,
                         forecast,
                         elapsed_seconds: elapsed.ok_or("joint candidate has no elapsed time")?,
-                        follower: None,
                         joint_open,
                     });
                 }
@@ -4580,14 +4825,11 @@ impl Search<'_, '_> {
             self.coverage.prices_valued = self.coverage.prices_valued.saturating_add(1);
         }
         self.all_values_certified &= row_certified;
-        if valued_count == 0 || !interval[0].is_finite() || !interval[1].is_finite() {
+        if valued_count == 0 || !peak.is_finite() {
             return Ok(None);
         }
         Ok(Some(RowSummary {
             peak,
-            interval,
-            accepted_radius,
-            best_single,
             certified: row_certified,
         }))
     }
@@ -4760,7 +5002,7 @@ fn score_live_candidates(
     work: &mut dyn SolverWork,
     check_reachable: &dyn Fn(&DesiredState) -> Result<()>,
     quote_legal: &dyn Fn(&Plan, u64) -> Result<()>,
-    revalue: Option<(&CandidateKind, Option<&SurfaceQuote>)>,
+    revalue: Option<(&Candidate, Option<&SurfaceQuote>)>,
     history: Option<&std::sync::Mutex<SurfaceHistory>>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
@@ -5005,7 +5247,7 @@ fn score_live_candidates(
         }
     }
     let [cancel_quota, post_quota, amend_quota, pair_quota] = quotas;
-    if let Some((kind, _follower)) = revalue {
+    if let Some((candidate, _surface)) = revalue {
         let held = |order_id: u64| {
             free.iter()
                 .find(|(order, _)| order.order_id == order_id)
@@ -5013,86 +5255,60 @@ fn score_live_candidates(
                     "Unknown: the revalued order does not rest free at the cut".into()
                 })
         };
-        let (plan, operation, side) = match *kind {
-            CandidateKind::Keep => (None, None, None),
+        let (operation, side) = match candidate.kind {
+            CandidateKind::Keep => {
+                decision.revaluation = Some(0.0);
+                return Ok(());
+            }
             CandidateKind::Cancel { order_id } => {
                 let (order, _) = held(order_id)?;
-                (Some(Plan {
-                    commands: vec![Command {
-                        id: inputs.next_command_id,
-                        after_ack: Vec::new(),
-                        action: Action::Cancel {
-                            key: OrderKey { id: order.order_id, generation: order.generation },
-                        },
-                    }],
-                }), Some(CommandOperation::Cancel), Some(usize::from(order.side < 0)))
+                (CommandOperation::Cancel, usize::from(order.side < 0))
             }
-            CandidateKind::Post {
-                side,
-                price_ticks,
-                lots: quote_lots,
-            } => (Some(Plan {
-                commands: vec![Command {
-                    id: inputs.next_command_id,
-                    after_ack: Vec::new(),
-                    action: Action::Post {
-                        key: OrderKey { id: inputs.next_order_id, generation: 0 },
-                        side,
-                        price: price_ticks,
-                        lots: quote_lots,
-                    },
-                }],
-            }), Some(CommandOperation::Post), Some(usize::from(side < 0))),
+            CandidateKind::Post { side, .. } =>
+                (CommandOperation::Post, usize::from(side < 0)),
+            CandidateKind::PostPair { first_side, .. } =>
+                (CommandOperation::Post, usize::from(first_side < 0)),
             CandidateKind::Amend {
                 order_id,
-                price_ticks,
-                total_lots,
+                ..
             } => {
                 let (order, _) = held(order_id)?;
-                let new_generation = order.generation.checked_add(1)
-                    .ok_or("revalued order generation overflow")?;
-                (Some(Plan {
-                    commands: vec![Command {
-                        id: inputs.next_command_id,
-                        after_ack: Vec::new(),
-                        action: Action::Amend {
-                            key: OrderKey { id: order.order_id, generation: order.generation },
-                            new_generation,
-                            price: price_ticks,
-                            total_lots,
-                        },
-                    }],
-                }), Some(CommandOperation::Amend), Some(usize::from(order.side < 0)))
+                (CommandOperation::Amend, usize::from(order.side < 0))
             }
         };
-        let advantage = if let (Some(plan), Some(operation), Some(side)) = (plan, operation, side) {
-            let quota = match operation {
-                CommandOperation::Cancel => &cancel_quota,
-                CommandOperation::Post => &post_quota,
-                CommandOperation::Amend => &amend_quota,
-            }.as_ref().map_err(Clone::clone)?;
-            if quota.len() != starting_inventories.len() {
-                return Err("revaluation request quota does not cover the opening inventory support".into());
-            }
-            let mut least = f64::INFINITY;
-            for (&inventory, quota_row) in starting_inventories.iter().zip(quota) {
-                let request_cost = quota_row[0];
-                let (difference, _, _) = search.joint.difference(
-                    &plan,
-                    1,
-                    inventory,
-                    side,
-                    request_cost[1] > 0.0,
-                    work,
-                )?;
-                least = least.min(difference
-                    .sub(Interval::new(request_cost[0], request_cost[1])?)?.lower);
-            }
-            least
-        } else {
-            0.0
-        };
-        decision.revaluation = Some(advantage);
+        let quota = match (operation, candidate.requests) {
+            (CommandOperation::Cancel, 1) => &cancel_quota,
+            (CommandOperation::Post, 1) => &post_quota,
+            (CommandOperation::Post, 2) => &pair_quota,
+            (CommandOperation::Amend, 1) => &amend_quota,
+            _ => return Err("revaluation plan has an unsupported request count".into()),
+        }
+        .as_ref()
+        .map_err(Clone::clone)?;
+        if candidate.plan.commands.is_empty()
+            || candidate.plan.commands.len() != candidate.requests as usize
+        {
+            return Err("revaluation plan does not match its request count".into());
+        }
+        candidate.plan.validate()?;
+        if quota.len() != starting_inventories.len() {
+            return Err("revaluation request quota does not cover the opening inventory support".into());
+        }
+        let mut least = f64::INFINITY;
+        for (&inventory, quota_row) in starting_inventories.iter().zip(quota) {
+            let request_cost = quota_row[0];
+            let (difference, _, _) = search.joint.difference(
+                &candidate.plan,
+                candidate.requests,
+                inventory,
+                side,
+                request_cost[1] > 0.0,
+                work,
+            )?;
+            least = least.min(difference
+                .sub(Interval::new(request_cost[0], request_cost[1])?)?.lower);
+        }
+        decision.revaluation = Some(least);
         return Ok(());
     }
 
@@ -5117,7 +5333,9 @@ fn score_live_candidates(
         |row: &PostRow, lots: i64| row.certified || row.legal(inputs, lots).unwrap_or(false);
     let command_id = inputs.next_command_id;
     let executable = |command: RowCommand,
-                          quantity: i64|
+                          quantity: i64,
+                          follower: Option<Leg>,
+                          work: &mut dyn SolverWork|
      -> Result<Option<CandidateValidation>> {
             let candidate = match command {
                 RowCommand::Cancel { order_id } => {
@@ -5142,15 +5360,30 @@ fn score_live_candidates(
                         requests: 1,
                     })
                 }
-                RowCommand::Post { row } => post_legal(&row, quantity).then(|| {
-                    post_candidate_unlabelled(
-                        row.side,
-                        row.price,
-                        quantity,
-                        inputs.next_order_id,
-                        command_id,
-                    )
-                }),
+                RowCommand::Post { row } => {
+                    if !post_legal(&row, quantity) {
+                        None
+                    } else if let Some(second) = follower {
+                        post_pair_candidate(
+                            Leg {
+                                side: row.side,
+                                price: row.price,
+                                lots: quantity,
+                            },
+                            second,
+                            inputs.next_order_id,
+                            command_id,
+                        )
+                    } else {
+                        Some(post_candidate_unlabelled(
+                            row.side,
+                            row.price,
+                            quantity,
+                            inputs.next_order_id,
+                            command_id,
+                        ))
+                    }
+                }
                 RowCommand::Amend {
                     order_id,
                     price,
@@ -5207,11 +5440,12 @@ fn score_live_candidates(
             let Some(candidate) = candidate else {
                 return Ok(None);
             };
+            reserve_live_candidate_storage(work, candidate.plan.commands.len())?;
             let kind = candidate.kind.clone();
             let legal = working.propose(inputs, &candidate).and_then(|desired| {
                 check_reachable(&desired)?;
                 quote_legal(&candidate.plan, review_ns)?;
-                if desired.plan_from(working, inputs, command_id)? != candidate.plan {
+                if desired.plan_from(working, inputs, &candidate.plan)? != candidate.plan {
                     return Err("live command differs from its desired transition".into());
                 }
                 Ok(desired)
@@ -5788,7 +6022,7 @@ fn score_live_candidates(
         });
     let facts = StatusFacts {
         chosen: chosen.is_some(),
-        chosen_certified: chosen.as_ref().is_some_and(|winner| winner.least > 0.0),
+        chosen_certified: chosen.is_some() && all_values_certified,
         all_values_certified,
         ranking_unproven,
         search_incomplete,
