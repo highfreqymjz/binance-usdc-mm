@@ -187,6 +187,14 @@ pub(super) fn validate_solver_settings(maximum_work: usize, poisson_tail: f64) -
     Ok(())
 }
 
+/// Validate the solver budget settings.
+pub fn validate_solver_budget(maximum_work: usize) -> Result<()> {
+    if maximum_work == 0 {
+        return Err("invalid inventory solver budget".into());
+    }
+    Ok(())
+}
+
 /// A settlement window with a frozen reference jump at its latest endpoint.
 /// cash_by_state contains signed money amounts in the policy's state order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -332,8 +340,8 @@ pub struct ReferenceState {
 pub struct ReferenceValue {
     /// Value at each reference state: V = (I - P)^{-1} r for infinite horizon, or finite propagation
     pub values: Vec<Interval>,
-    /// State indices in the same order as values
-    pub state_indices: Vec<usize>,
+    /// Reference states in the same order as values
+    pub states: Vec<ReferenceState>,
     /// Operating end in nanoseconds
     pub operating_end_ns: u64,
     /// Grid step in seconds
@@ -436,12 +444,28 @@ impl InventoryBoundary {
                     if max_lots > 0 {
                         // Post states at each legal price from opposite touch outward
                         let touch = if side == 0 { cut.touch.bid_ticks } else { cut.touch.ask_ticks };
-                        let min_price = if side == 0 { touch - 10 } else { touch + 1 }; // TODO: use actual price bounds
-                        let max_price = if side == 0 { touch - 1 } else { touch + 10 };
+                        let passive = if side == 0 {
+                            touch - 1
+                        } else {
+                            touch + 1
+                        };
+                        // Use actual price bounds from the covered book
+                        let (min_price, max_price) = if side == 0 {
+                            // Bid prices: from opposite touch - 1 down to book coverage floor
+                            let bid_floor = cut.book.coverage.as_ref()
+                                .map(|c| c.bid_floor.div_euclid(cut.tick_atoms))
+                                .unwrap_or(touch - 20);
+                            (bid_floor.max(1), passive)
+                        } else {
+                            // Ask prices: from opposite touch + 1 up to book coverage ceiling
+                            let ask_ceiling = cut.book.coverage.as_ref()
+                                .map(|c| c.ask_ceiling.div_euclid(cut.tick_atoms))
+                                .unwrap_or(touch + 20);
+                            (passive, ask_ceiling.min(i64::MAX))
+                        };
                         for price in min_price..=max_price {
                             let max_lots_u64 = max_lots as u64;
-                            let notional_limit = terminal.disposal.maker_notional.upper.max(0.0) as u64;
-                            for lots in 1..=max_lots_u64.min(notional_limit) {
+                            for lots in 1..=max_lots_u64 {
                                 let state = ReferenceState {
                                     inventory_lots: q,
                                     side: Some(side),
@@ -562,7 +586,7 @@ impl InventoryBoundary {
 
         Ok(ReferenceValue {
             values,
-            state_indices: (0..n).collect(),
+            states,
             operating_end_ns,
             step_seconds,
         })

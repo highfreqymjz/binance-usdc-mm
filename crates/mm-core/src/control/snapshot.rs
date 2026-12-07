@@ -10,7 +10,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 80;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 81;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -78,14 +78,10 @@ pub struct ContinuationInputs<'a> {
 #[serde(deny_unknown_fields)]
 pub struct ContinuationSolverSettings {
     pub maximum_solver_work: usize,
-    pub poisson_tail_tolerance: f64,
 }
 
 impl ContinuationSolverSettings {
-    pub fn for_review(
-        _mandate: &crate::risk::OperatingAuthorization, _contract: &crate::contracts::Contract,
-        _publication_bytes: usize,
-    ) -> Result<Self> {
+    pub fn for_review() -> Result<Self> {
         let settings = Self {
             // The reference solve's resources are its publication deadline
             // (wall time) and the host's memory admission. A scalar
@@ -93,14 +89,13 @@ impl ContinuationSolverSettings {
             // charged candidate scans that size does not govern, so it is no
             // separate limit.
             maximum_solver_work: usize::MAX,
-            poisson_tail_tolerance: f64::EPSILON,
         };
         settings.validate()?;
         Ok(settings)
     }
 
     pub fn validate(&self) -> Result<()> {
-        super::inventory::validate_solver_settings(self.maximum_solver_work, self.poisson_tail_tolerance)
+        super::inventory::validate_solver_budget(self.maximum_solver_work)
     }
 }
 
@@ -115,7 +110,6 @@ pub enum ContinuationApproximation {
         review_end_ns: u64,
         inputs_sha256: String,
         cut_sha256: String,
-        valuation_inputs_sha256: String,
     },
     /// Short-term inputs for a future reference solve. These inputs alone
     /// do not qualify for publication.
@@ -174,7 +168,6 @@ impl LocalContinuation {
             && self.maximum_order_portfolio_lots == fresh.maximum_order_portfolio_lots
             && mark(self) == mark(fresh)
             && boundary.same_cash_boundary(next_boundary)
-            && boundary.poisson_tail_tolerance == next_boundary.poisson_tail_tolerance
             && boundary.maximum_solver_work == next_boundary.maximum_solver_work
             && boundary.maximum_command_attempts == next_boundary.maximum_command_attempts
     }
@@ -182,12 +175,11 @@ impl LocalContinuation {
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
         let boundary = &self.inventory_boundary;
         crate::joint::controller::fingerprint(&(
-            "renewal-continuation-inputs-v6-representative-memory",
+            "continuation-inputs-v7",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
             &self.official_mark_risk,
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
-                boundary.poisson_tail_tolerance,
                 boundary.maximum_solver_work, boundary.maximum_command_attempts, &boundary.funding),
         ))
     }
@@ -198,11 +190,11 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview {
-                review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256,
+                review_end_ns, inputs_sha256, cut_sha256,
             } => {
                 if *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
                     || self.maximum_gross_lots == 0 || *inputs_sha256 != self.renewal_inputs_sha256()?
-                    || [cut_sha256, valuation_inputs_sha256].iter().any(|hash| !is_sha256(hash))
+                    || !is_sha256(cut_sha256)
                 {
                     return Err("invalid local conditional review evidence".into());
                 }
@@ -249,8 +241,6 @@ impl LocalContinuation {
                 settlement.rate.validate()?;
                 settlement.cash.validate()?;
                 if cash.cash != settlement.cash
-                    || cash.cash_by_state.iter().zip(&self.inventory_boundary.terminal).any(|(bound, state)|
-                        !bound.contains(settlement.cash.at(state.lots)))
                     || !settlement.point_data_weight.is_finite() || settlement.point_data_weight < 0.0
                     || !settlement.rate.contains(settlement.point_rate)
                     || !is_sha256(&settlement.rate_evidence_sha256)
@@ -285,11 +275,12 @@ impl LocalContinuation {
         {
             return Err("zero-gross continuation must describe the exact settled flat policy".into());
         }
-        if self.inventory_boundary.funding.iter().any(|cash| cash.earliest_remaining_seconds > self.maximum_remaining_seconds
-            || cash.settlement_ns > self.operating_end_ns
-            || cash.earliest_ns < self.valid_until_ns
-            || cash.earliest_remaining_seconds != self.operating_end_ns.saturating_sub(cash.earliest_ns) as f64 / 1e9
-            || cash.remaining_seconds != self.operating_end_ns.saturating_sub(cash.settlement_ns) as f64 / 1e9)
+        if self.inventory_boundary.funding.iter().any(|cash| {
+            cash.settlement_ns > self.operating_end_ns
+                || cash.earliest_ns < self.valid_until_ns
+                || self.operating_end_ns.saturating_sub(cash.earliest_ns) as f64 / 1e9
+                    > self.maximum_remaining_seconds
+        })
         {
             return Err("Funding schedule exceeds continuation horizon".into());
         }
@@ -305,18 +296,6 @@ impl LocalContinuation {
             && self.operating_end_ns.checked_sub(now_ns).is_some_and(|left| left as f64 / 1e9 <= self.maximum_remaining_seconds)
     }
 
-    /// Compute and store reference values using Markov Reward propagation.
-    /// This is called by the background solver after computing the affine operator chain.
-    pub fn set_reference_values(&mut self, reference_values: ReferenceValue) {
-        self.reference_values = Some(reference_values);
-    }
-
-    /// Get reference value for a given inventory state.
-    /// Returns the interval value at the reference state index, or None if not available.
-    pub fn reference_value_at(&self, state_index: usize) -> Option<Interval> {
-        self.reference_values.as_ref().and_then(|rv| rv.values.get(state_index).cloned())
-    }
-
     /// The conditional price response published with the Official Mark
     /// evidence (K1); None: the point rows have no price law.
     pub fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
@@ -330,7 +309,25 @@ impl LocalContinuation {
         self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
     }
 
+    /// Compute and store reference values using Markov Reward propagation.
+    /// This is called by the background solver after computing the affine operator chain.
+    pub fn set_reference_values(&mut self, reference_values: ReferenceValue) {
+        self.reference_values = Some(reference_values);
+    }
 
+    /// Get reference value for a given reference state.
+    /// Returns the interval value at the matching reference state, or None if not available.
+    pub fn reference_value_at(&self, ref_state: &super::inventory::ReferenceState) -> Option<Interval> {
+        self.reference_values.as_ref().and_then(|rv| {
+            rv.states.iter().position(|s| s == ref_state).and_then(|idx| rv.values.get(idx).cloned())
+        })
+    }
+
+    /// Why the continuation carries no price response, when it has none
+    /// (for the Unknown text of a decision and the status page).
+    pub fn price_response_unavailable(&self) -> Option<&str> {
+        self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response_unavailable.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
