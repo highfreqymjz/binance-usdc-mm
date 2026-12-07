@@ -3,7 +3,7 @@
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
 use super::fill::PostRejectionBound;
-use super::fill::{FillMoments, Life};
+use super::fill::FillMoments;
 use super::interval::Interval;
 use super::inventory::{
     SolverWork, reserve_solver_buffers, reserve_solver_items, solver_resource_exhausted,
@@ -11,12 +11,10 @@ use super::inventory::{
 use super::kernel::{self, KernelInput};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
-use super::snapshot::LocalContinuation;
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
 use std::borrow::Cow;
-use serde::{de, Deserialize, Deserializer, Serialize};
-use std::fmt;
+use serde::{Deserialize, Serialize};
 
 /// Everything the controller reads at a cut, assembled by the Core from
 /// committed facts. Prices in ticks, quantities in lots.
@@ -259,17 +257,12 @@ impl Candidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OmissionCode {
-    RequestQuota,
     UnvaluedModel,
     UnvaluedCoverage,
     UnvaluedNumerical,
     UnvaluedBudget,
-    QueueContinuation,
-    QueueLawMissing,
-    QueueSupportCapped,
     SearchBudgetEnded,
     CandidateRejected,
-    CrossClass,
     NumericalUnresolved,
     UnreachableCandidate,
 }
@@ -282,39 +275,7 @@ pub enum OmissionSubject {
     PostSide { side: i8 },
     AmendPrice { order_id: u64, price_ticks: i64 },
     AmendOrder { order_id: u64 },
-    QueueContinuation,
-    QueueLaw,
-    CrossClass,
     NumericalUnresolved,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-enum OmissionDetail {
-    Text(Cow<'static, str>),
-    PrefixedText {
-        prefix: OmissionPrefix,
-        detail: Cow<'static, str>,
-    },
-    QueueRange {
-        operation: QueueRangeOperation,
-        minimum: i64,
-        maximum: i64,
-        held: i64,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum QueueRangeOperation {
-    Post,
-    Amend,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OmissionPrefix {
-    RequestQuota,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -322,7 +283,7 @@ enum OmissionPrefix {
 pub struct Omission {
     pub subject: OmissionSubject,
     pub code: OmissionCode,
-    detail: OmissionDetail,
+    detail: Cow<'static, str>,
 }
 
 impl Omission {
@@ -334,39 +295,10 @@ impl Omission {
         Self {
             subject,
             code,
-            detail: OmissionDetail::Text(detail.into()),
+            detail: detail.into(),
         }
     }
 
-    fn request_quota(subject: OmissionSubject, detail: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            subject,
-            code: OmissionCode::RequestQuota,
-            detail: OmissionDetail::PrefixedText {
-                prefix: OmissionPrefix::RequestQuota,
-                detail: detail.into(),
-            },
-        }
-    }
-
-    fn queue_range(
-        subject: OmissionSubject,
-        operation: QueueRangeOperation,
-        minimum: i64,
-        maximum: i64,
-        held: i64,
-    ) -> Self {
-        Self {
-            subject,
-            code: OmissionCode::QueueSupportCapped,
-            detail: OmissionDetail::QueueRange {
-                operation,
-                minimum,
-                maximum,
-                held,
-            },
-        }
-    }
 
     pub fn label(&self) -> String {
         match &self.subject {
@@ -380,39 +312,12 @@ impl Omission {
                 price_ticks,
             } => format!("amend-{order_id}-{price_ticks}"),
             OmissionSubject::AmendOrder { order_id } => format!("amend-{order_id}"),
-            OmissionSubject::QueueContinuation => "queue-continuation".into(),
-            OmissionSubject::QueueLaw => "queue-law".into(),
-            OmissionSubject::CrossClass => "cross-class".into(),
             OmissionSubject::NumericalUnresolved => "numerical_unresolved".into(),
         }
     }
 
     pub fn reason(&self) -> String {
-        match &self.detail {
-            OmissionDetail::Text(detail) => detail.to_string(),
-            OmissionDetail::PrefixedText { prefix, detail } => match prefix {
-                OmissionPrefix::RequestQuota => format!("request quota: {detail}"),
-            },
-            OmissionDetail::QueueRange {
-                operation,
-                minimum,
-                maximum,
-                held,
-            } => match (operation, held < minimum) {
-                (QueueRangeOperation::Post, true) => format!(
-                    "every quantity of {minimum}..={maximum} ends past the held queue continuation (requested): unvalued at this cut"
-                ),
-                (QueueRangeOperation::Post, false) => format!(
-                    "quantities above {held} of {minimum}..={maximum} end past the held queue continuation (requested): unvalued at this cut"
-                ),
-                (QueueRangeOperation::Amend, true) => format!(
-                    "every total of {minimum}..={maximum} ends past the held queue continuation (requested): unvalued at this cut"
-                ),
-                (QueueRangeOperation::Amend, false) => format!(
-                    "totals above {held} of {minimum}..={maximum} end past the held queue continuation (requested): unvalued at this cut"
-                ),
-            },
-        }
+        self.detail.to_string()
     }
 
     pub fn is_post_side(&self, side: i8) -> bool {
@@ -811,75 +716,11 @@ pub struct Decision {
 /// A live winner's action-difference interval under the shared declared
 /// model, including local successor support and its numerical enclosure.
 /// The action is admissible only when the lower endpoint is positive.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvantageBound {
     pub lower_bound: f64,
     pub upper_bound: f64,
-}
-
-// Historical checkpoints/WAL serialized AdvantageBound as {advantage, error}.
-// deny_unknown_fields would reject them on restore, so keep both names and
-// map advantage→lower_bound, error→upper_bound. New checkpoints use
-// lower_bound/upper_bound.
-impl<'de> Deserialize<'de> for AdvantageBound {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AdvantageBoundVisitor;
-        impl<'de> de::Visitor<'de> for AdvantageBoundVisitor {
-            type Value = AdvantageBound;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(
-                    "struct AdvantageBound { lower_bound: f64, upper_bound: f64 } \
-                     (legacy: { advantage: f64, error: f64 })",
-                )
-            }
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: de::MapAccess<'de>,
-            {
-                let mut lower_bound: Option<f64> = None;
-                let mut upper_bound: Option<f64> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "lower_bound" | "advantage" => {
-                            if lower_bound.is_some() {
-                                return Err(de::Error::duplicate_field(
-                                    "lower_bound / advantage",
-                                ));
-                            }
-                            lower_bound = Some(map.next_value()?);
-                        }
-                        "upper_bound" | "error" => {
-                            if upper_bound.is_some() {
-                                return Err(de::Error::duplicate_field(
-                                    "upper_bound / error",
-                                ));
-                            }
-                            upper_bound = Some(map.next_value()?);
-                        }
-                        _ => {
-                            return Err(de::Error::unknown_field(
-                                &key,
-                                &["lower_bound", "upper_bound", "advantage", "error"],
-                            ))
-                        }
-                    }
-                }
-                let lower_bound = lower_bound
-                    .ok_or_else(|| de::Error::missing_field("lower_bound"))?;
-                let upper_bound = upper_bound
-                    .ok_or_else(|| de::Error::missing_field("upper_bound"))?;
-                Ok(AdvantageBound {
-                    lower_bound,
-                    upper_bound,
-                })
-            }
-        }
-        deserializer.deserialize_map(AdvantageBoundVisitor)
-    }
 }
 
 /// The state labels of one live selection (R3 §11). A positive advantage
@@ -900,8 +741,7 @@ pub struct LiveStatus {
     /// continuation, the value window, the covered book) ends before a
     /// candidate's reads, or a two-sided domain was left open.
     pub search_incomplete: bool,
-    /// Some candidate's value is Unknown: a law without a point or support,
-    /// or a difference across closed classes far from every boundary.
+    /// A dependency lacks applicable model support for some candidate.
     pub model_unidentified: bool,
     /// Some candidate's sign is not known: a possible positive advantage
     /// within its error, a sign on either side of an error that is an
@@ -932,12 +772,6 @@ impl Decision {
         let count = self.omitted_count().saturating_add(1);
         self.omission_count = Some(count);
         self.push_omission_record(build);
-    }
-
-    fn count_omissions(&mut self, count: usize) {
-        if count > 0 {
-            self.omission_count = Some(self.omitted_count().saturating_add(count));
-        }
     }
 
     pub(crate) fn retain_execution_evidence(&mut self) {
@@ -1083,30 +917,6 @@ fn covered_price_ticks(
     })
 }
 
-/// Build the bounded quote batch used by the Learner’s reference continuation.
-/// Live Trader decisions use `optimize_live_quotes` and retain only an incumbent.
-pub(crate) fn quote_candidates_with_work(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    work: &mut dyn SolverWork,
-) -> Result<(Vec<Candidate>, [bool; 2])> {
-    let mut candidates = Vec::new();
-    reserve_candidate_batch(work, &mut candidates, 1)?;
-    candidates.push(Candidate {
-        label_style: CandidateLabelStyle::Keep,
-        kind: CandidateKind::Keep,
-        plan: Plan::default(),
-        risk_increasing: false,
-        requests: 0,
-    });
-    let complete = visit_posts(inputs, model, [false; 2], work, |candidate, work| {
-        reserve_candidate_batch(work, &mut candidates, 1)?;
-        candidates.push(candidate);
-        Ok(())
-    })?;
-    Ok((candidates, complete))
-}
-
 /// One executable Post price with its legal quantity range.
 #[derive(Debug, Clone, Copy)]
 struct PostRow {
@@ -1130,32 +940,6 @@ impl PostRow {
             .is_ok())
     }
 
-    fn visit_lots(
-        &self,
-        inputs: &ControlInputs<'_>,
-        lots: i64,
-        work: &mut dyn SolverWork,
-        visit: &mut dyn FnMut(Candidate, &mut dyn SolverWork) -> Result<()>,
-    ) -> Result<()> {
-        if lots < self.minimum || lots > self.max_lots {
-            return Ok(());
-        }
-        work.charge(1)?;
-        if self.certified || self.legal(inputs, lots)? {
-            reserve_live_candidate_storage(work, 1)?;
-            visit(
-                post_candidate(
-                    self.side,
-                    self.price,
-                    lots,
-                    inputs.next_order_id,
-                    inputs.next_command_id,
-                ),
-                work,
-            )?;
-        }
-        Ok(())
-    }
 }
 
 /// The largest Post before candidate-specific checks: account capacity
@@ -1182,7 +966,7 @@ fn post_side_max_lots(inputs: &ControlInputs<'_>, side: i8) -> Option<i64> {
 /// `post_side_max_lots`, whether the price is generated: passive, inside
 /// the covered book, with displayed depth there, and the minimum within the
 /// largest). None without a Post on the side. The one test of every Post
-/// generator (`visit_post_rows`, `post_generated`).
+/// generator (`visit_post_rows`).
 fn post_price_terms(
     inputs: &ControlInputs<'_>,
     side: i8,
@@ -1348,142 +1132,6 @@ fn visit_post_rows(
     Ok(result)
 }
 
-/// Whether `quote_candidates_with_work` would generate the Post (`side`,
-/// `price` in ticks, `lots`) at this cut, without visiting the surface:
-/// the same per-price test as `visit_post_rows` and `PostRow::visit_lots` (post
-/// only and a request left, the side's capacity, the passive and covered
-/// price range, displayed depth coverage at the price, the venue minimum
-/// and the side's largest order, the contract's price and quantity limits).
-pub(crate) fn post_generated(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    side: i8,
-    price: i64,
-    lots: i64,
-) -> Result<bool> {
-    let Some((minimum, max_lots, generated)) = post_price_terms(inputs, side, price)? else {
-        return Ok(false);
-    };
-    if !generated || lots < minimum || lots > max_lots.min(model.support.maximum_order_lots) {
-        return Ok(false);
-    }
-    let atoms = lots
-        .checked_mul(inputs.lot_atoms)
-        .ok_or("quote quantity overflow")?;
-    let price_atoms = price
-        .checked_mul(inputs.tick_atoms)
-        .ok_or("quote price overflow")?;
-    Ok(inputs
-        .contract
-        .limits
-        .check(price_atoms, atoms, false)
-        .is_ok())
-}
-
-/// The size of the quote surface, counted without visiting it, for the
-/// time plan of a reference solve (`SolvePlan`): (the Post geometries
-/// `quote_candidates_with_work` can visit, the covered passive prices times
-/// the quantities up to each side's largest order; the reference posts kept
-/// of them, per price the smallest and largest size and the powers of two
-/// between, at most ⌊log₂ max⌋ + 3).
-pub(crate) fn quote_surface_size(inputs: &ControlInputs<'_>, model: &Model) -> (f64, f64) {
-    [1i8, -1i8]
-        .into_iter()
-        .map(|side| {
-            let Some(max_lots) = post_side_max_lots(inputs, side) else {
-                return (0.0, 0.0);
-            };
-            let max_lots = max_lots.min(model.support.maximum_order_lots).max(0);
-            let passive = passive_price_ticks(inputs, side);
-            let prices = covered_price_ticks(inputs, side, &passive).map_or(0, |covered| {
-                covered
-                    .end()
-                    .saturating_sub(*covered.start())
-                    .saturating_add(1)
-                    .max(0)
-            }) as f64;
-            let kept = if max_lots > 0 {
-                f64::from(max_lots.ilog2()) + 3.0
-            } else {
-                0.0
-            };
-            (prices * max_lots as f64, prices * kept.min(max_lots as f64))
-        })
-        .fold(
-            (0.0, 0.0),
-            |(surface, posts), (side_surface, side_posts)| {
-                (surface + side_surface, posts + side_posts)
-            },
-        )
-}
-
-/// Stream executable Post geometries into the caller’s work budget.
-/// Coverage is indexed by side > 0 and is returned only after a complete scan.
-fn visit_posts(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    occupied: [bool; 2],
-    work: &mut dyn SolverWork,
-    mut visit: impl FnMut(Candidate, &mut dyn SolverWork) -> Result<()>,
-) -> Result<[bool; 2]> {
-    // Index by side > 0, matching the working-order side table.
-    let mut complete = [true; 2];
-    for side in [1_i8, -1] {
-        let index = usize::from(side > 0);
-        if occupied[index] {
-            continue;
-        }
-        complete[index] = visit_post_rows(
-            inputs,
-            side,
-            false,
-            false,
-            None,
-            work,
-            &mut |row, work| {
-                for lots in row.minimum..=row.max_lots.min(model.support.maximum_order_lots) {
-                    row.visit_lots(inputs, lots, work, &mut visit)?;
-                }
-                Ok(true)
-            },
-        )?
-        .complete;
-    }
-    Ok(complete)
-}
-
-/// Admit the quantity search before allocating its plans. The bound includes
-/// vector growth while the existing allocation is still live, one command per
-/// plan, and formatting storage for three signed 64-bit decimal integers.
-fn admit_candidate_batch(
-    work: &mut dyn SolverWork,
-    retained: usize,
-    additional: usize,
-) -> Result<()> {
-    work.charge(additional)?;
-    let capacity = retained.saturating_add(additional);
-    const LABEL_BYTES: usize = "amend-".len() + 3 * "-9223372036854775808".len() + 2;
-    reserve_solver_buffers(
-        work,
-        &[
-            (capacity, std::mem::size_of::<[Candidate; 2]>()),
-            (additional, std::mem::size_of::<Command>()),
-            (additional, std::mem::size_of::<[u8; 2 * LABEL_BYTES]>()),
-        ],
-    )
-}
-
-fn reserve_candidate_batch(
-    work: &mut dyn SolverWork,
-    candidates: &mut Vec<Candidate>,
-    additional: usize,
-) -> Result<()> {
-    admit_candidate_batch(work, candidates.len(), additional)?;
-    candidates
-        .try_reserve(additional)
-        .map_err(|_| "candidate vector allocation failed".into())
-}
-
 /// The others' displayed lots at a price: the covered level without the own
 /// confirmed quantity resting there. None where the depth is not covered.
 pub(crate) fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64) -> Option<i64> {
@@ -1497,171 +1145,6 @@ pub(crate) fn others_depth_lots(inputs: &ControlInputs<'_>, side: i8, price: i64
         .map(|order| order.remaining_lots)
         .sum();
     Some((level - own).max(0))
-}
-
-/// The public review of one reference publication cut (#407 K5): the first
-/// arrival law at the cut with no own order, shared by every inventory's
-/// Wait law and every quote's cycle.
-pub(crate) fn reference_review(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    continuation: &LocalContinuation,
-    review_end_ns: u64,
-    public_kernel: &mut Option<kernel::PublicConditionKernel>,
-    work: &mut dyn SolverWork,
-) -> Result<kernel::InventoryReview> {
-    let horizon_seconds = review_end_ns
-        .checked_sub(inputs.now_ns)
-        .filter(|&duration| duration > 0)
-        .ok_or("reference review deadline precedes its source")? as f64
-        / 1e9;
-    // Project recurrent inventory and queue reviews onto the local affine
-    // representative. Live's first marked review still starts at observed h.
-    let response = continuation
-        .price_response()
-        .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
-        .ok_or("Unknown: reference review lacks marked memory for this market law")?;
-    let price_response_version_sha256 = continuation
-        .price_response_version_sha256()
-        .ok_or("Unknown: reference review lacks its price-response evidence version")?;
-    let representative =
-        response.representative_memory(&model.market.parameters, &inputs.features)?;
-    let representative_potential_ticks =
-        response.potential_ticks(&model.market.parameters, &representative)?;
-    let probe = KernelInput {
-        now_ns: inputs.now_ns,
-        law: &model.market,
-        execution: &model.execution,
-        memory_h: &representative,
-        features: &inputs.features,
-        touch: inputs.touch.clone(),
-        // The reference state has no working order and no pending command.
-        horizon_seconds,
-        money_per_lot_tick: inputs.money_per_lot_tick,
-        mark_variation: continuation.mark_variation()?,
-        price_response: continuation.price_response(),
-        price_response_version_sha256: Some(price_response_version_sha256),
-        representative_potential_ticks: Some(representative_potential_ticks),
-    };
-    kernel::InventoryReview::live(
-        &probe, continuation.operating_end_ns, review_end_ns, Some(public_kernel), work,
-    )
-}
-
-/// The reference quotes of `candidates` from `lots` of inventory (#407 K5):
-/// each new Post with its regenerative cycle under the published
-/// continuation policy (`kernel::ReferenceCycle`). A quote without a cycle
-/// (a missing point law, a price behind its touch) is no reference action
-/// and is left out.
-pub(crate) fn reference_quotes(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    review: &mut kernel::InventoryReview,
-    lots: i64,
-    candidates: &[&Candidate],
-    cache: &mut kernel::ReferenceCycleCache,
-    work: &mut dyn SolverWork,
-) -> Result<Vec<super::inventory::ReferenceQuote>> {
-    reserve_solver_items::<super::inventory::ReferenceQuote>(work, candidates.len())?;
-    let mut quotes = Vec::with_capacity(candidates.len());
-    let fee = super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
-        .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual))
-        .map_err(|reason| format!("Unknown: reference quotes lack a maker fee law: {reason}"))?;
-    let mut first_refusal: Option<String> = None;
-    for &candidate in candidates {
-        let CandidateKind::Post {
-            side,
-            price_ticks,
-            lots: quote_lots,
-        } = candidate.kind
-        else {
-            return Err("a reference action is a new quote".into());
-        };
-        work.charge(1)?;
-        // The reference has no own order: the lots ahead of a new Post are
-        // the others' displayed lots at its price.
-        // A refused quote stays in the batch without a cycle: the scan counts
-        // it refused (the first reason is logged below).
-        let refused = |quotes: &mut Vec<super::inventory::ReferenceQuote>| {
-            quotes.push(super::inventory::ReferenceQuote {
-                inventory_lots: lots,
-                side,
-                price_ticks,
-                lots: quote_lots,
-                advantage: 0.0,
-                cycle: None,
-            })
-        };
-        let Some(ahead) = others_depth_lots(inputs, side, price_ticks) else {
-            first_refusal.get_or_insert_with(|| {
-                "Unknown: the reference quote's price has no queue coverage".into()
-            });
-            refused(&mut quotes);
-            continue;
-        };
-        match review.reference_cycle(
-            &model.execution,
-            inputs.contract,
-            side,
-            price_ticks,
-            quote_lots,
-            ahead,
-            lots,
-            &fee,
-            cache,
-            work,
-        ) {
-            Ok(cycle) => quotes.push(super::inventory::ReferenceQuote {
-                inventory_lots: lots,
-                side,
-                price_ticks,
-                lots: quote_lots,
-                advantage: 0.0,
-                cycle: Some(cycle),
-            }),
-            Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
-            Err(reason) => {
-                first_refusal.get_or_insert(reason);
-                refused(&mut quotes);
-            }
-        }
-    }
-    // Quotes refused in a batch are reported (the first reason, once a
-    // minute): a batch of several returns only the quotes with a cycle.
-    let with_cycle = quotes.iter().filter(|quote| quote.cycle.is_some()).count();
-    if let Some(reason) = first_refusal
-        .as_ref()
-        .filter(|_| with_cycle < candidates.len())
-    {
-        static LAST_LOG_SECONDS: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs());
-        if now.saturating_sub(LAST_LOG_SECONDS.load(std::sync::atomic::Ordering::Relaxed)) >= 60 {
-            LAST_LOG_SECONDS.store(now, std::sync::atomic::Ordering::Relaxed);
-            eprintln!(
-                "inventory reference: {} of {} quotes refused at {lots} lots; first: {reason}",
-                candidates.len() - with_cycle,
-                candidates.len()
-            );
-        }
-    }
-    // A single quote without a cycle says why.
-    match (candidates, first_refusal) {
-        ([_], Some(reason)) if with_cycle == 0 => Err(reason),
-        _ => Ok(quotes),
-    }
-}
-
-pub(crate) fn post_candidate(
-    side: i8,
-    price: i64,
-    lots: i64,
-    order_id: u64,
-    command_id: u64,
-) -> Candidate {
-    post_candidate_unlabelled(side, price, lots, order_id, command_id)
 }
 
 fn post_candidate_unlabelled(
@@ -1805,7 +1288,6 @@ pub(crate) fn optimize_live_quotes(
     check_solver_resources: fn(usize) -> Result<()>,
     quote_legal: impl Fn(&Plan, u64) -> Result<()>,
     revalue: Option<&Candidate>,
-    history: Option<&std::sync::Mutex<SurfaceHistory>>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
         .checked_sub(inputs.now_ns)
@@ -1877,12 +1359,12 @@ pub(crate) fn optimize_live_quotes(
         if review_ns >= inputs.funding_review_limit_ns {
             return Err("reference review reaches the Funding or clock validity limit".into());
         }
-        let values = &control.inventory_values;
+        let boundary = &control.active_continuation().inventory_boundary;
         let check_reachable = |state: &DesiredState| -> Result<()> {
             if state
                 .reachable_inventory_lots
                 .iter()
-                .any(|lots| values.lots().binary_search(lots).is_err())
+                .any(|&lots| !boundary.covers_inventory(lots))
             {
                 return Err(
                     "reachable inventory is outside the published reference lattice".into(),
@@ -1894,12 +1376,8 @@ pub(crate) fn optimize_live_quotes(
         if only_wait {
             return Ok(());
         }
-        // Live scoring at the current cut (#407 K7, #485): one point row
-        // law of this cut, a price × quantity scan, the published values V
-        // and the published queue service law for remainders.
+        // Compare the actual commands against Keep/Wait at one endpoint.
         if let super::snapshot::ContinuationApproximation::LocalReview {
-            queue_law,
-            quota_values,
             ..
         } = &control.continuation.approximation
         {
@@ -1907,8 +1385,6 @@ pub(crate) fn optimize_live_quotes(
                 inputs,
                 model,
                 control,
-                queue_law.as_deref(),
-                quota_values,
                 review_ns,
                 horizon,
                 &working,
@@ -1917,15 +1393,12 @@ pub(crate) fn optimize_live_quotes(
                 &check_reachable,
                 &quote_legal,
                 revalue,
-                history,
             );
         }
-        // Only a published SMDP policy values actions (#485). An exact settled
-        // flat continuation has none at this cut: wait, and
-        // leave a resting order to the independent risk check and protective
-        // cancels rather than value it here.
+        // An exact settled-flat publication supports waiting. A resting
+        // order requires a continuation that covers its obligations.
         if inputs.orders.iter().any(|order| order.remaining_lots > 0) {
-            return Err("Unknown: no published SMDP policy for a resting order at this cut".into());
+            return Err("Unknown: no applicable continuation for a resting order at this cut".into());
         }
         Ok(())
     })();
@@ -1948,455 +1421,11 @@ fn reserve_live_candidate_storage(work: &mut dyn SolverWork, count: usize) -> Re
     )
 }
 
-/// An own order in the live step: side, price, the queue ahead of it at the
-/// cut (final design §6), and the seconds since the cut of the decision that
-/// sent its command (zero for a resting order and for a command of this
-/// cut).
-#[derive(Debug, Clone, Copy)]
-struct ScanOrder {
+/// One price and its legal quantity range in the joint search.
+struct ScanAction {
     side: i8,
     price: i64,
-    queue: QueueRef,
-    age: f64,
-}
-
-/// The queue ahead of an order at the cut: a new generation at the back of
-/// a level of this many others' lots, or the Core's belief of a resting
-/// order (`LiveScan::beliefs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum QueueRef {
-    Entry(kernel::EntryPosition),
-    Back(i64),
-    Held(usize),
-}
-
-/// One order generation of a side through the live step. `slot` keys its
-/// cached queue laws and values: a generation in one life has one slot for
-/// the whole decision.
-#[derive(Debug, Clone, Copy)]
-struct Generation {
-    slot: u32,
-    order: ScanOrder,
-    lots: i64,
-    life: Life,
-}
-
-/// One side of the book through the live step: nothing, one generation in
-/// its life, or the two generations of an amendment (the new one lives where
-/// the venue has applied it, the old one while it is in flight).
-#[derive(Debug, Clone, Copy)]
-enum SideLaw {
-    Empty,
-    One(Generation),
-    Amend {
-        new: Generation,
-        old: Generation,
-    },
-}
-
-impl SideLaw {
-    fn generations(&self) -> impl Iterator<Item = Generation> {
-        let (first, second) = match *self {
-            Self::Empty => (None, None),
-            Self::One(generation) => (Some(generation), None),
-            Self::Amend { new, old } => (Some(new), Some(old)),
-        };
-        first.into_iter().chain(second)
-    }
-
-    /// The generation whose quantity a price row scans.
-    fn variable(&self) -> Option<Generation> {
-        match *self {
-            Self::Empty => None,
-            Self::One(generation) => Some(generation),
-            Self::Amend { new, .. } => Some(new),
-        }
-    }
-
-    /// Whether the side's states at a row read a command law.
-    fn commanded(&self) -> bool {
-        match *self {
-            Self::Empty => false,
-            Self::One(generation) => generation.life != Life::Resting,
-            Self::Amend { .. } => true,
-        }
-    }
-}
-
-/// The mutually exclusive states of one side at a live row: probability,
-/// and the generation present with whether it was in the book when the
-/// row's event arrived.
-type SideStates = [(f64, Option<(Generation, bool)>); 3];
-
-/// One side's marginal at a row, or the evaluated points of its support
-/// (`LiveScan::side_states`), without a heap allocation.
-#[derive(Clone, Copy)]
-struct Marginals {
-    states: [SideStates; 4],
-    count: usize,
-}
-
-impl Marginals {
-    fn one(states: SideStates) -> Self {
-        Self {
-            states: [states; 4],
-            count: 1,
-        }
-    }
-
-    fn as_slice(&self) -> &[SideStates] {
-        &self.states[..self.count]
-    }
-
-    fn post(generation: Generation, acceptance: Interval, confirmed: f64) -> Self {
-        let at = |accepted: f64, live: f64| {
-            [
-                (live, Some((generation, true))),
-                (accepted - live, Some((generation, false))),
-                (1.0 - accepted, None),
-            ]
-        };
-        let low = acceptance.lower;
-        let high = acceptance.upper;
-        let mut states = [at(low, 0.0); 4];
-        let mut count = 0;
-        for accepted in [low, high] {
-            for live in [confirmed, accepted] {
-                let candidate = at(accepted, live);
-                if !states[..count]
-                    .iter()
-                    .any(|state| state[0].0 == live && state[1].0 == accepted - live)
-                {
-                    states[count] = candidate;
-                    count += 1;
-                }
-            }
-        }
-        Self { states, count }
-    }
-}
-
-/// One order present in a branch of a live row: `lots` remaining of a
-/// generation whose cached queue values cover `width` lots (the largest
-/// quantity the scan gives the slot), how it lives after the step, and
-/// whether it was in the book when the row's event arrived (an accepted
-/// Post not yet applied is not: the row's trade cannot reach it).
-#[derive(Debug, Clone, Copy)]
-struct Present {
-    order: ScanOrder,
-    lots: i64,
-    life: Life,
-    in_row: bool,
-}
-
-/// One live action as the scan values it: the side whose quantity ranges
-/// over the scan (`lots` of its variable generation).
-struct ScanAction {
-    target: SideLaw,
     lots: std::ops::RangeInclusive<i64>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, Default)]
-struct RemainderLot {
-    fill: f64,
-}
-
-/// A hasher for the decision's own float-bit keys (FxHash's multiply-rotate
-/// mix): no key comes from outside the process, so no flooding defence is
-/// needed, and SipHash's cost is not.
-#[derive(Default)]
-struct MixHasher(u64);
-
-impl std::hash::Hasher for MixHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(u64::from(byte));
-        }
-    }
-    fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    fn write_usize(&mut self, value: usize) {
-        self.write_u64(value as u64);
-    }
-}
-
-type MixMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<MixHasher>>;
-
-/// The two-sided terms of one other order's later fills against every
-/// target lot, as prefix sums a target law reads in O(log ℓ_o) per lot
-/// (`LiveScan::two_sided_row`, #407 C, #409): the other order's lots with a
-/// positive later fill b_j = P(K_o ≥ j) in decreasing order of b, and per
-/// target lot i the sums over the first m of them of
-///   [κ⁺, κ⁻, b κ⁺, b κ⁻, w, b w],
-/// κ = κ(q + s_t i + s_o j) split by sign and w the error bound of that κ
-/// read (its two adjacent value differences, `LiveScan::pair_error`).
-///
-/// For a target lot with a = P(K_t ≥ i) the joint tail P(K_t ≥ i, K_o ≥ j)
-/// of any joint law lies in its Fréchet interval [L_j, U_j] =
-/// [max(0, a + b_j − 1), min(a, b_j)]: U_j = a on the m_U lots with b_j > a
-/// and b_j on the rest, L_j = a + b_j − 1 on the m_L lots with b_j > 1 − a
-/// and 0 on the rest, so every sum over j is two prefix reads:
-///   Σ_j U_j x_j = a X(m_U) + [bX(ℓ_o) − bX(m_U)],
-///   Σ_j L_j x_j = (a − 1) X(m_L) + bX(m_L).
-/// least = Σ_j (L_j κ⁺_j + U_j κ⁻_j) and greatest = Σ_j (U_j κ⁺_j + L_j κ⁻_j):
-/// the same terms as taking each lot's own end, in another order of sum.
-///
-/// The comonotone coupling of K_t and K_o attains every U at once and the
-/// antitone coupling every L at once when the b_j and the a_i are tails of
-/// the two counts (nonincreasing in the lot); κ_ij is the mixed second
-/// difference of the joint cost h(x, y) = Σ_{i≤x, j≤y} κ_ij, so when κ
-/// keeps one sign over the orders' rectangle h is Monge and the sums, added
-/// over i, are the exact extremes over the couplings. When κ changes sign,
-/// or a law's lots are not nested (a row's aggregate fills the first lots
-/// now and leaves the later ones), they are a rectangular relaxation: each
-/// term takes its own end, and the range encloses every joint law.
-#[cfg(test)]
-struct JointTable {
-    /// The other order's law, held so its address (the cache key) is not
-    /// reused while the table stands.
-    _law: std::rc::Rc<Vec<RemainderLot>>,
-    /// b of the lots with b > 0, decreasing.
-    fills: Vec<f64>,
-    /// Per target lot i − 1, `fills.len() + 1` prefix rows.
-    sums: Vec<[f64; 6]>,
-    lots: usize,
-}
-
-#[cfg(test)]
-impl JointTable {
-    /// `kappa(i, j)` = (κ, w) after target lot i and the other's lot j, both
-    /// from 1.
-    fn build(
-        law: &std::rc::Rc<Vec<RemainderLot>>,
-        other_lots: usize,
-        lots: usize,
-        mut kappa: impl FnMut(usize, usize) -> Outcome<(f64, f64)>,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<Self> {
-        let tails = law
-            .get(..other_lots)
-            .ok_or("two-sided row outside its queue laws")
-            .numerical()?;
-        if tails.iter().any(|lot| !(0.0..=1.0).contains(&lot.fill)) {
-            return Err(Unvalued::numerical(
-                "Unknown: later fill probability outside [0, 1]",
-            ));
-        }
-        let mut order: Vec<(f64, usize)> = tails
-            .iter()
-            .enumerate()
-            .filter(|(_, lot)| lot.fill > 0.0)
-            .map(|(j, lot)| (lot.fill, j + 1))
-            .collect();
-        order.sort_unstable_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
-        let width = order.len() + 1;
-        work.charge(lots.saturating_mul(width).saturating_add(width))
-            .spent()?;
-        reserve_solver_items::<[f64; 6]>(work, lots.saturating_mul(width)).spent()?;
-        reserve_solver_items::<(f64, usize)>(work, 2 * width).spent()?;
-        let mut sums = Vec::with_capacity(lots * width);
-        for i in 1..=lots {
-            let mut prefix = [0.0; 6];
-            sums.push(prefix);
-            for &(b, j) in &order {
-                let (kappa, error) = kappa(i, j)?;
-                let (plus, minus) = (kappa.max(0.0), kappa.min(0.0));
-                for (sum, term) in
-                    prefix
-                        .iter_mut()
-                        .zip([plus, minus, b * plus, b * minus, error, b * error])
-                {
-                    *sum += term;
-                }
-                sums.push(prefix);
-            }
-        }
-        Ok(Self {
-            _law: std::rc::Rc::clone(law),
-            fills: order.into_iter().map(|(b, _)| b).collect(),
-            sums,
-            lots,
-        })
-    }
-
-    /// [least, greatest, error] of target lot `i`'s two-sided row with
-    /// a = P(K_t ≥ i): the range over every joint law of the two marginals,
-    /// and the error bound of its reads of V at the largest joint mass.
-    fn bounds(&self, i: usize, a: f64) -> Outcome<[f64; 3]> {
-        if !(0.0..=1.0).contains(&a) {
-            return Err(Unvalued::numerical(
-                "Unknown: later fill probability outside [0, 1]",
-            ));
-        }
-        if i < 1 || i > self.lots {
-            return Err(Unvalued::numerical("two-sided row outside its table"));
-        }
-        let count = self.fills.len();
-        if a == 0.0 || count == 0 {
-            return Ok([0.0; 3]);
-        }
-        let row = &self.sums[(i - 1) * (count + 1)..i * (count + 1)];
-        let upper = self.fills.partition_point(|&b| b > a);
-        let lower = self.fills.partition_point(|&b| b > 1.0 - a);
-        let (all, high, low) = (&row[count], &row[upper], &row[lower]);
-        let most = |sum: usize, weighted: usize| a * high[sum] + (all[weighted] - high[weighted]);
-        let error = if all[4].is_finite() {
-            most(4, 5)
-        } else {
-            f64::INFINITY
-        };
-        let fewest = |kind: usize| (a - 1.0) * low[kind] + low[kind + 2];
-        Ok([fewest(0) + most(1, 3), most(0, 2) + fewest(1), error])
-    }
-}
-
-/// The published values folded over one order's fills at a live row (#409,
-/// `LiveScan::folded_remainder`): the row's aggregate fills k lots of that
-/// order with mass m_k and the other side's later fills then start from
-/// q + s k, so every read of theirs is Σ_k m_k V(n + s k, t). V is read on
-/// one segment of the value strip for every inventory at a time t
-/// (`PointValueStrip::segment`), so that mixture is the same read of the
-/// folded node rows X̃(n) = Σ_k m_k X(n + s k), which do not depend on the
-/// price row being scanned: each is folded once per live row and order and
-/// read by every price row of the other side. The error bounds D of the
-/// reads and the margin of the gross position fold the same way.
-#[cfg(test)]
-struct Fold {
-    /// (s k, m_k) of the fills with positive mass, and Σ m_k.
-    masses: Vec<(i64, f64)>,
-    total: f64,
-    /// X̃ by (node, left limit) and inventory offset from the value window
-    /// (NaN: not folded yet).
-    rows: std::cell::RefCell<MixMap<(usize, bool), Vec<f64>>>,
-    /// D̃ by pair offset (NaN: not folded yet).
-    errors: std::cell::RefCell<Vec<f64>>,
-    /// Σ_k m_k |X(n + 1 + s k) − X(n + s k)| by (node, left limit) and pair
-    /// offset (NaN: not folded yet).
-    steps: std::cell::RefCell<MixMap<(usize, bool), Vec<f64>>>,
-}
-
-#[cfg(test)]
-impl Fold {
-    /// The fold of F = min(`lots`, K) fills of an order on side `side`,
-    /// `tails`[k] = P(K ≥ k) from k = 0: P(F = k) = T_k − T_{k+1} below
-    /// `lots` and T_lots at it, each fill moving the inventory by `side`.
-    fn of(
-        tails: impl Fn(usize) -> f64,
-        side: i64,
-        lots: i64,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<Self> {
-        let count = usize::try_from(lots)
-            .map_err(|_| "negative fold quantity")
-            .numerical()?;
-        reserve_solver_items::<(i64, f64)>(work, count + 1).spent()?;
-        let mut masses = Vec::with_capacity(count + 1);
-        for k in 0..=count {
-            let mass = if k < count {
-                tails(k) - tails(k + 1)
-            } else {
-                tails(k)
-            }
-            .max(0.0);
-            if mass > 0.0 {
-                masses.push((side * k as i64, mass));
-            }
-        }
-        Ok(Self {
-            total: masses.iter().map(|&(_, mass)| mass).sum(),
-            masses,
-            rows: Default::default(),
-            errors: Default::default(),
-            steps: Default::default(),
-        })
-    }
-
-    /// Σ_k m_k `read`(`lots` + s k).
-    fn mix<E>(
-        &self,
-        lots: i64,
-        mut read: impl FnMut(i64) -> std::result::Result<f64, E>,
-    ) -> std::result::Result<f64, E> {
-        let mut value = 0.0;
-        for &(shift, mass) in &self.masses {
-            value += mass * read(lots + shift)?;
-        }
-        Ok(value)
-    }
-}
-
-/// The error bound of an order's later reads of V while the other side's
-/// immediate fills F move the inventory they start from (#407 B,
-/// `LiveScan::branch`): `reads` = Σ_k P(F = k) e(q + s k), accumulated by
-/// the same telescoping as the value, T_k [e(q + s k) − e(q + s (k − 1))]
-/// per fill k; and `moved`, what is left of it against the same order's
-/// reads without those fills, e(q) with weight one: the mass P(F = 0)
-/// reads the same differences from the same inventory with the same weight
-/// in both and cancels, every other mass reads different inventories and
-/// counts both,
-///   Σ_{k≥1} P(F = k) [e(q + s k) + e(q)] = reads − e(q) (1 − 2 T_1).
-#[cfg(test)]
-#[derive(Clone, Copy)]
-struct Shifted {
-    at_cut: f64,
-    last: f64,
-    first_tail: f64,
-    tail: f64,
-    completed: f64,
-}
-
-#[cfg(test)]
-impl Shifted {
-    fn new(at_cut: f64, first_tail: f64) -> Self {
-        Self {
-            at_cut,
-            last: at_cut,
-            first_tail,
-            tail: first_tail,
-            completed: 0.0,
-        }
-    }
-
-    /// Close the previous positive-fill outcome and retain the new tail.
-    fn fill(&mut self, tail: f64, error: f64) {
-        if self.tail > tail {
-            self.completed += (self.tail - tail) * self.last;
-        }
-        self.tail = tail;
-        self.last = error;
-    }
-
-    fn positive_fills(&self) -> f64 {
-        self.completed
-            + if self.tail > 0.0 {
-                self.tail * self.last
-            } else {
-                0.0
-            }
-    }
-
-    fn reads(&self) -> f64 {
-        self.positive_fills()
-            + if self.first_tail < 1.0 {
-                (1.0 - self.first_tail) * self.at_cut
-            } else {
-                0.0
-            }
-    }
-
-    fn moved(&self) -> f64 {
-        self.positive_fills()
-            + if self.first_tail > 0.0 {
-                self.first_tail * self.at_cut
-            } else {
-                0.0
-            }
-    }
 }
 
 /// Why a candidate has no value at a cut (R3 §11). Each cause has its own
@@ -2431,12 +1460,14 @@ impl From<Cause> for OmissionCode {
 }
 
 /// A candidate left without a value: the cause and its words.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct Unvalued {
     cause: Cause,
     reason: Cow<'static, str>,
 }
 
+#[cfg(test)]
 impl Unvalued {
     fn model(reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
@@ -2460,6 +1491,7 @@ impl Unvalued {
     }
 }
 
+#[cfg(test)]
 impl From<Unvalued> for String {
     fn from(unvalued: Unvalued) -> Self {
         unvalued.reason.into_owned()
@@ -2468,9 +1500,11 @@ impl From<Unvalued> for String {
 
 /// A step of a live valuation. No conversion from a bare reason exists:
 /// every failure states its cause where it arises (`Caused`).
+#[cfg(test)]
 type Outcome<T> = std::result::Result<T, Unvalued>;
 
 /// The cause of a failure, stated at the call that can fail.
+#[cfg(test)]
 trait Caused<T> {
     fn model(self) -> Outcome<T>;
     fn coverage(self) -> Outcome<T>;
@@ -2483,6 +1517,7 @@ trait Caused<T> {
     fn lawful(self) -> Outcome<T>;
 }
 
+#[cfg(test)]
 impl<T, E: Into<Cow<'static, str>>> Caused<T> for std::result::Result<T, E> {
     fn model(self) -> Outcome<T> {
         self.map_err(Unvalued::model)
@@ -2521,1122 +1556,6 @@ impl<T, E: Into<Cow<'static, str>>> Caused<T> for std::result::Result<T, E> {
     }
 }
 
-struct LiveScan<'a> {
-    /// Keep's branch origins at the same starting inventory and public row, by physical side.
-    origins: std::cell::RefCell<MixMap<i64, KeepOrigin>>,
-    /// Contiguous valuation buffers reused across price rows and inventory corners.
-    value_scratch: std::cell::RefCell<ValueScratch>,
-    review: &'a kernel::InventoryReview,
-    rows: Vec<kernel::LivePointRow>,
-    /// The published queue continuation: the continuation policy of every
-    /// order remainder to the no-order state.
-    continuation: std::sync::Arc<kernel::QueueContinuationLaw>,
-    values: super::inventory::PointValueStrip<'a>,
-    /// The point command laws, and the node of every command sent at this
-    /// cut at every row (`kernel::InventoryReview::command_nodes`). New
-    /// Posts construct their support without a point command node.
-    clock: super::fill::CommandClock<'a>,
-    nodes: kernel::CommandNodes,
-    /// The nodes of each command in flight at the cut, by its age's bits
-    /// (`kernel::InventoryReview::command_nodes_at_age`).
-    aged: Vec<(u64, kernel::CommandNodes)>,
-    /// The rejection share of a Post sent at this cut at each end of its
-    /// support (`fill::post_rejection_support`): equal ends for a point.
-    rejection_ends: [f64; 2],
-    /// The bound on the expected time a refused new Post's receipt comes
-    /// after the review (`kernel::InventoryReview::post_refusal_tail_seconds`),
-    /// once per decision.
-    refusal_tail: std::cell::OnceCell<Outcome<f64>>,
-    contract: &'a crate::contracts::Contract,
-    touch: Touch,
-    /// The inventory at the cut under valuation: one point of the support
-    /// of the unbooked and protective fills (`ControlInputs::unallocated`).
-    inventory: std::cell::Cell<i64>,
-    money_per_lot_tick: f64,
-    fee: super::reward::MakerFee,
-    constraints: &'a super::reward::OperatingConstraints,
-    capital_weight: f64,
-    remaining: f64,
-    /// Σ_r π_r τ_r: the step's expected duration, the same for every action.
-    expected_seconds: f64,
-    /// Strict enclosure radius of that duration from the conditional kernel.
-    expected_seconds_error: f64,
-    /// The released law of the queue ahead leaving without a trade.
-    removal: Option<&'a super::model::QueueRemovalLaw>,
-    /// The Core's queue beliefs of the resting orders (`QueueRef::Held`),
-    /// with the others' displayed lots of each one's level at the cut (None
-    /// where neither the book nor its track covers it).
-    beliefs: Vec<(super::execution::QueueBelief, Option<i64>)>,
-    /// Complete, exact-context accepted-entry bridge laws, materialized only
-    /// for candidate rows that consume them during this cut.
-    entry_beliefs: std::cell::RefCell<MixMap<kernel::EntryPosition, (std::rc::Rc<super::execution::QueueBelief>, i64)>>,
-    /// The exact queue law of an order at a time after the cut, by (queue,
-    /// side, seconds, under the base law: `queue_under`).
-    queues: std::cell::RefCell<MixMap<(QueueRef, i8, u64, bool), std::rc::Rc<kernel::QueueLaw>>>,
-    /// [T_k, I_k] by (channel, queue, side, seconds, under the base law).
-    tails: std::cell::RefCell<MixMap<(usize, QueueRef, i8, u64, bool), std::rc::Rc<[[f64; 2]]>>>,
-    /// Fixed blocks of unconditional service and marked tails. A point
-    /// queue reads the same block at a position shifted by its depth.
-    service_tails: std::cell::RefCell<MixMap<(usize, i64), [[f64; 2]; SERVICE_TAIL_BLOCK]>>,
-    /// Prefixes of signed inventory steps and their errors, keyed by review
-    /// row, starting inventory and direction. A price is irrelevant after
-    /// the only working order has fully settled.
-    stopped_prefixes: std::cell::RefCell<MixMap<(usize, i64, i8), Vec<[f64; 3]>>>,
-    /// The released private residual of the fill-conditional price change.
-    fill_residual: &'a super::model::FillPriceResidualLaw,
-    /// M̃ at the cut (`InventoryReview::point_reference_ticks`).
-    reference_ticks: f64,
-    /// The first inventory of the value window: values by inventory are
-    /// indexed from it.
-    value_base: i64,
-    stopped_segments: Vec<Option<(usize, f64)>>,
-}
-const SERVICE_TAIL_BLOCK: usize = 32;
-
-impl LiveScan<'_> {
-    /// The queue ahead of `order` `seconds` after the cut, exact on whole
-    /// lots: with a ahead among the L others of its level, every lot ahead
-    /// at the cut has left without a trade by then with probability
-    /// 1 − e^{−r(a)t}, r the released rate of a lot ahead
-    /// (`QueueRemovalLaw::ahead_rate`), each atom a becoming
-    /// Binomial(a, e^{−r(a)t}) (final design §6: removals first, then the
-    /// service of the event). A new order joins the back: its level is
-    /// what is ahead of it.
-    fn queue_at(
-        &self,
-        order: &ScanOrder,
-        seconds: f64,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<std::rc::Rc<kernel::QueueLaw>> {
-        self.queue_under(order, seconds, false, work)
-    }
-
-    /// `queue_at` under the released law, or under its base law (`base`):
-    /// the public removal rate at the uniform allocation, odds 1.
-    fn queue_under(
-        &self,
-        order: &ScanOrder,
-        seconds: f64,
-        base: bool,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<std::rc::Rc<kernel::QueueLaw>> {
-        let key = (order.queue, order.side, seconds.to_bits(), base);
-        if let Some(law) = self.queues.borrow().get(&key) {
-            return Ok(std::rc::Rc::clone(law));
-        }
-        let removal = self
-            .removal
-            .ok_or("Unknown: no released law of the queue ahead leaving without a trade")
-            .model()?;
-        if !(seconds.is_finite() && seconds >= 0.0) {
-            return Err(Unvalued::numerical(
-                "Unknown: queue removal over the row is not finite",
-            ));
-        }
-        let (belief, level) = match order.queue {
-            QueueRef::Back(lots) => (std::rc::Rc::new(super::execution::QueueBelief::point(lots)), lots),
-            QueueRef::Entry(entry) => {
-                let mut beliefs = self.entry_beliefs.borrow_mut();
-                if let Some((belief, level)) = beliefs.get(&entry) {
-                    (std::rc::Rc::clone(belief), *level)
-                } else if let Some((belief, level)) = self.review.entry_queue_belief(entry) {
-                    let belief = std::rc::Rc::new(belief);
-                    beliefs.insert(entry, (std::rc::Rc::clone(&belief), level));
-                    (belief, level)
-                } else {
-                    return Err(Unvalued::model(self.review.entry_support_reason(
-                        entry,
-                        order.side,
-                        order.price,
-                    )));
-                }
-            }
-            QueueRef::Held(index) => {
-                let (belief, level) = self
-                    .beliefs
-                    .get(index)
-                    .ok_or("queue belief outside the scan")
-                    .numerical()?;
-                (
-                    std::rc::Rc::new(belief.clone()),
-                    level
-                        .ok_or("Unknown: the level of a resting order is not covered")
-                        .coverage()?,
-                )
-            }
-        };
-        let rate = |ahead: i64| {
-            if base {
-                removal.per_lot_second[usize::from(order.side < 0)]
-            } else {
-                removal.ahead_rate(order.side, ahead, level)
-            }
-        };
-        let thinned = belief.thinned(|ahead| (-rate(ahead) * seconds).exp());
-        work.charge(
-            thinned
-                .atoms()
-                .len()
-                .saturating_mul(2)
-                .saturating_add(belief.atoms().len()),
-        )
-        .spent()?;
-        reserve_solver_items::<f64>(work, thinned.atoms().len().saturating_mul(4)).spent()?;
-        let law = std::rc::Rc::new(kernel::QueueLaw::new(&thinned));
-        self.queues
-            .borrow_mut()
-            .insert(key, std::rc::Rc::clone(&law));
-        Ok(law)
-    }
-
-    /// [T_k, I_k] for k = 0..=lots (at least) on the live measure `measure`,
-    /// with A_t the order's exact queue ahead `seconds` after the cut:
-    /// T_k = P(S ≥ A_t + k) (T_0 = 1) and I_k = E[d(S) + ḡ(S)e; S ≥ A_t + k]
-    /// (I_0 over every S), both from the one joint law of the trade's
-    /// service quantity, its marks and its touch outcome, over the same
-    /// atoms of A_t (`kernel::ServicePmf::expected_tails`, #407 K1/K2).
-    /// Shared by every action and quantity of the decision.
-    fn tails(
-        &self,
-        measure: usize,
-        order: &ScanOrder,
-        seconds: f64,
-        lots: i64,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<std::rc::Rc<[[f64; 2]]>> {
-        self.tails_under(measure, order, seconds, lots, false, work)
-    }
-
-    /// `tails` under the released law, or under its base law (`base`).
-    fn tails_under(
-        &self,
-        measure: usize,
-        order: &ScanOrder,
-        seconds: f64,
-        lots: i64,
-        base: bool,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<std::rc::Rc<[[f64; 2]]>> {
-        let lots = usize::try_from(lots)
-            .map_err(|_| "negative point service quantity")
-            .numerical()?;
-        let key = (measure, order.queue, order.side, seconds.to_bits(), base);
-        if let Some(tails) = self
-            .tails
-            .borrow()
-            .get(&key)
-            .filter(|tails| tails.len() > lots)
-        {
-            return Ok(std::rc::Rc::clone(tails));
-        }
-        let queue = self.queue_under(order, seconds, base, work)?;
-        let (service, marks) = (
-            self.review.service_pmf(measure).model()?,
-            self.review.impact_pmf(measure).model()?,
-        );
-        reserve_solver_items::<[f64; 2]>(work, lots.saturating_add(1)).spent()?;
-        let mut tails = Vec::with_capacity(lots + 1);
-        tails.push([1.0, marks.tail(0)]);
-        if let Some(ahead) = queue.point_ahead() {
-            let width = SERVICE_TAIL_BLOCK as i64;
-            let last = ahead
-                .checked_add(lots as i64)
-                .ok_or("service tail position overflow")
-                .numerical()?;
-            if lots > 0 {
-                let first = ahead + 1;
-                let mut blocks = self.service_tails.borrow_mut();
-                work.charge(lots).spent()?;
-                for block in first.div_euclid(width)..=last.div_euclid(width) {
-                    let begin = block * width;
-                    let key = (measure, block);
-                    if !blocks.contains_key(&key) {
-                        work.charge(
-                            SERVICE_TAIL_BLOCK
-                                .saturating_mul(service.work().saturating_add(marks.work())),
-                        )
-                        .spent()?;
-                        reserve_solver_items::<((usize, i64), [[f64; 2]; SERVICE_TAIL_BLOCK])>(
-                            work, 1,
-                        )
-                        .spent()?;
-                        let values = std::array::from_fn(|i| {
-                            let position = begin + i as i64;
-                            [service.tail(position).clamp(0.0, 1.0), marks.tail(position)]
-                        });
-                        blocks.insert(key, values);
-                    }
-                    let from = (first - begin).max(0) as usize;
-                    let to = (last - begin).min(width - 1) as usize;
-                    tails.extend_from_slice(&blocks[&key][from..=to]);
-                }
-            }
-        } else {
-            work.charge(
-                lots.saturating_add(1)
-                    .saturating_mul(service.work().saturating_add(marks.work()))
-                    .saturating_add(queue.len().saturating_mul(2)),
-            )
-            .spent()?;
-            let (reached, changes) = (
-                service.expected_tails(&queue, lots),
-                marks.expected_tails(&queue, lots),
-            );
-            for k in 1..=lots {
-                tails.push([reached[k].clamp(0.0, 1.0), changes[k]]);
-            }
-        }
-        let tails: std::rc::Rc<[[f64; 2]]> = tails.into();
-        self.tails
-            .borrow_mut()
-            .insert(key, std::rc::Rc::clone(&tails));
-        Ok(tails)
-    }
-
-    /// C_k = E[ΔM̃ · 1{S ≥ A_t + k}] of a trade row (#407 K4): I_k + k_row·T_k,
-    /// ticks, from the row's `carried_ticks` and the channel's [T_k, I_k].
-    fn reached_change(carried_ticks: f64, tail: [f64; 2]) -> f64 {
-        tail[1] + carried_ticks * tail[0]
-    }
-
-    /// Opening margin at this generation's limit price while it is working.
-    fn working_margin(&self, generation: Generation, lots: i64) -> Outcome<i128> {
-        if self.capital_weight == 0.0 {
-            return Ok(0);
-        }
-        let units = self.contract.units();
-        let position = self
-            .inventory
-            .get()
-            .checked_mul(units.lot)
-            .ok_or("economic position overflow")
-            .numerical()?;
-        let quantity = lots
-            .checked_mul(units.lot)
-            .ok_or("economic order quantity overflow")
-            .numerical()?;
-        let price = generation
-            .order
-            .price
-            .checked_mul(units.tick)
-            .ok_or("economic order price overflow")
-            .numerical()?;
-        self.contract
-            .opening_order_margin(position, generation.order.side, quantity, price)
-            .numerical()
-    }
-
-    fn margin_money(&self, atoms: i128) -> f64 {
-        atoms as f64 / 10_f64.powi(i32::from(self.contract.money_decimals))
-    }
-
-    /// e = s u (M̃ + ε_s − p) − fee(p): the value of one lot filled at the
-    /// order's price against the cut's prediction price with the private
-    /// residual ε_s of the price change given a fill on its side
-    /// (`model::FillPriceResidualLaw`, zero without matured labels), less the
-    /// signed per-lot Maker fee (`reward::MakerFee`, the reference rows' own
-    /// fee).
-    fn edge(&self, order: &ScanOrder) -> Outcome<(f64, f64, f64)> {
-        let fee = self
-            .fee
-            .split_lot(order.price)
-            .ok_or_else(|| Unvalued::numerical("Unknown: Maker fee outside its numeric domain"))?;
-        let residual = self.fill_residual.of_side(order.side);
-        let reference = self.reference_ticks + residual;
-        let price = order.price as f64;
-        let relative = reference - price;
-        let scale = f64::from(order.side) * self.money_per_lot_tick;
-        let gross = scale * relative;
-        let value = gross - fee.upper;
-        let price_interval = Interval::from_integer(i128::from(order.price));
-        let price_conversion = (price - price_interval.lower)
-            .abs()
-            .max((price_interval.upper - price).abs());
-        let relative_error = sum_roundoff(self.reference_ticks, residual)
-            + sum_roundoff(reference, -price)
-            + price_conversion;
-        let error = (scale.abs() * relative_error
-            + multiplication_roundoff(gross)
-            + sum_roundoff(gross, -fee.upper))
-            .next_up();
-        Ok((value, fee.width(), error))
-    }
-
-    /// The point fill moments of the side law `target` with `lots` on its
-    /// variable generation through the live step, at the end of the outcome
-    /// support under valuation, under the released law or under its base
-    /// law (`base`: removal odds 1 and no private fill-conditional price
-    /// residual), with E[Σ_k ΔM̃·1{lot k filled}]: Σ_k C_k (`reached_change`)
-    /// plus the residual per filled lot. Each generation in the book at a
-    /// row weighs by its mass there (`side_states`).
-    fn forecast_under(
-        &self,
-        target: &SideLaw,
-        lots: i64,
-        base: bool,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<(FillMoments, f64)> {
-        let variable = target.variable().map(|generation| generation.slot);
-        let (mut fill, mut expected, mut squared, mut change) = (0.0, 0.0, 0.0, 0.0);
-        for (index, row) in self.rows.iter().enumerate() {
-            if row.aggressor.zip(row.measure).is_none() {
-                continue;
-            }
-            let states = self.side_states(target, index)?;
-            let [states] = states.as_slice() else {
-                return Err(Unvalued::model(
-                    "fill support does not identify a point prediction",
-                ));
-            };
-            for &(mass, state) in states {
-                let Some((generation, in_row)) = state.filter(|_| mass > 0.0) else {
-                    continue;
-                };
-                let quantity = if Some(generation.slot) == variable {
-                    lots
-                } else {
-                    generation.lots
-                };
-                let present = Self::present(&generation, quantity, in_row);
-                let Some(measure) = self.serves(row, &present) else {
-                    continue;
-                };
-                if mass != 1.0 {
-                    return Err(Unvalued::model(
-                        "Unknown: no joint point law of command status and trade size",
-                    ));
-                }
-                let tails = self.tails_under(
-                    measure,
-                    &generation.order,
-                    row.elapsed_seconds,
-                    quantity,
-                    base,
-                    work,
-                )?;
-                let residual = if base {
-                    0.0
-                } else {
-                    self.fill_residual.of_side(generation.order.side)
-                };
-                let weight = row.probability * mass;
-                fill += weight * tails[1][0];
-                for k in 1..=quantity as usize {
-                    expected += weight * tails[k][0];
-                    squared += weight * (2 * k - 1) as f64 * tails[k][0];
-                    change += weight
-                        * (Self::reached_change(row.carried_ticks, tails[k])
-                            + residual * tails[k][0]);
-                }
-            }
-        }
-        Ok((
-            FillMoments {
-                probability: Interval::point(fill.clamp(0.0, 1.0)),
-                lots: Interval::point(expected),
-                lots_squared: Interval::point(squared),
-            },
-            change,
-        ))
-    }
-
-    /// The command node of a generation of this life at live row `index`,
-    /// its command sent `age` seconds before the cut.
-    fn node(&self, life: Life, age: f64, index: usize) -> Outcome<super::fill::Standing> {
-        if age > 0.0 {
-            let nodes = self
-                .aged
-                .iter()
-                .find(|(bits, _)| *bits == age.to_bits())
-                .ok_or("command age without its nodes")
-                .numerical()?;
-            return nodes.1.standing(life, index).model();
-        }
-        self.nodes.standing(life, index).model()
-    }
-
-    fn new_post_acceptance(&self, index: usize) -> Outcome<Interval> {
-        let point = self.rows[index].probability;
-        let probability = self.rows[index]
-            .probability_bounds
-            .hull(Interval::point(point))
-            .probability()
-            .numerical()?;
-        if probability.upper == 0.0 {
-            return Err(Unvalued::model(
-                "Unknown: a zero-mass row cannot condition a Post acceptance",
-            ));
-        }
-        if probability.lower == 0.0 {
-            return Ok(Interval::new(0.0, 1.0).numerical()?);
-        }
-        // Fréchet bounds on acceptance intersected with this row.
-        let rejection = Interval::new(self.rejection_ends[0], self.rejection_ends[1])
-            .numerical()?
-            .probability()
-            .numerical()?;
-        let accepted = Interval::point(1.0)
-            .sub(rejection)
-            .numerical()?
-            .probability()
-            .numerical()?;
-        let lower = Interval::point(1.0)
-            .sub(Interval::point(rejection.upper).div_positive(Interval::point(probability.lower)).numerical()?)
-            .numerical()?
-            .max(Interval::point(0.0));
-        let upper = accepted
-            .div_positive(Interval::point(probability.lower))
-            .numerical()?
-            .min(Interval::point(1.0));
-        Interval::new(lower.lower, upper.upper)
-            .numerical()?
-            .probability()
-            .numerical()
-    }
-
-    /// The states of one side at live row `index`, as one marginal, or as
-    /// the ends of its support when a command outcome is not determined.
-    fn side_states(&self, side: &SideLaw, index: usize) -> Outcome<Marginals> {
-        let none = (0.0, None);
-        Ok(match *side {
-            SideLaw::Empty => Marginals::one([(1.0, None), none, none]),
-            SideLaw::One(generation)
-                if generation.life == Life::Posted && generation.order.age == 0.0 =>
-            {
-                Marginals::post(generation, self.new_post_acceptance(index)?, 0.0)
-            }
-            SideLaw::One(generation) => {
-                let node = self.node(generation.life, generation.order.age, index)?;
-                if generation.life == Life::Posted {
-                    if node.rejection_pending > 0.0 {
-                        return Err(Unvalued::model(
-                            "Unknown: pending rejection receipt has no conditional stopped value",
-                        ));
-                    }
-                    Marginals::post(
-                        generation,
-                        Interval::point(node.live + node.pending),
-                        node.live,
-                    )
-                } else {
-                    Marginals::one([
-                        (node.live, Some((generation, true))),
-                        (node.pending, Some((generation, false))),
-                        (node.gone, None),
-                    ])
-                }
-            }
-            SideLaw::Amend { new, old } => {
-                // Applied (the new generation), in flight or refused (the
-                // old one), or terminated by the venue.
-                let node = self.node(Life::Amended, new.order.age, index)?;
-                Marginals::one([
-                    (node.live, Some((new, true))),
-                    (node.pending, Some((old, true))),
-                    (node.gone, None),
-                ])
-            }
-        })
-    }
-
-
-    fn at_or_inside(side: i8, price: i64, bid: i64, ask: i64) -> bool {
-        if side > 0 { price >= bid } else { price <= ask }
-    }
-
-    /// The channel of the row's aggregate trade when it reaches `order`: an
-    /// order in the book on side −aggressor at or inside the cut touch.
-    fn serves(&self, row: &kernel::LivePointRow, order: &Present) -> Option<usize> {
-        let (aggressor, measure) = row.aggressor.zip(row.measure)?;
-        (order.in_row
-            && order.lots > 0
-            && order.order.side == -aggressor
-            && Self::at_or_inside(
-                order.order.side,
-                order.order.price,
-                self.touch.bid_ticks,
-                self.touch.ask_ticks,
-            ))
-        .then_some(measure)
-    }
-
-
-    fn present(generation: &Generation, lots: i64, in_row: bool) -> Present {
-        Present {
-            order: generation.order,
-            lots,
-            life: generation.life,
-            in_row,
-        }
-    }
-
-
-
-
-}
-
-#[derive(Default)]
-struct KeepOrigin {
-    margin: i128,
-    rows: Vec<KeepRow>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct KeepRow {
-    sides: [f64; 2],
-    range: [f64; 2],
-    error: f64,
-    certified: bool,
-}
-
-fn multiplication_roundoff(rounded: f64) -> f64 {
-    (f64::EPSILON * rounded.abs() + f64::from_bits(1)).next_up()
-}
-
-
-fn sum_roundoff(left: f64, right: f64) -> f64 {
-    (f64::EPSILON * (left.abs() + right.abs())).next_up()
-}
-
-/// Center each side before combining them, including when Keep valued the opposite side first.
-fn centered_branch(target: f64, other: f64, origin: [f64; 2], side: usize) -> f64 {
-    (target - origin[side]) + (other - origin[1 - side])
-}
-
-/// A contiguous set of equally sized quantity rows reused across actions.
-#[derive(Default)]
-struct QuantityRows {
-    values: Vec<f64>,
-    width: usize,
-}
-
-impl QuantityRows {
-    fn reset(&mut self, rows: usize, width: usize, work: &mut dyn SolverWork) -> Outcome<()> {
-        let items = rows
-            .checked_mul(width)
-            .ok_or("live quantity buffer size overflow")
-            .numerical()?;
-        ensure_value_capacity(&mut self.values, items, work)?;
-        self.values.resize(items, 0.0);
-        self.values.fill(0.0);
-        self.width = width;
-        Ok(())
-    }
-
-    fn row(&self, index: usize) -> &[f64] {
-        let start = index * self.width;
-        &self.values[start..start + self.width]
-    }
-
-    fn row_mut(&mut self, index: usize) -> &mut [f64] {
-        let start = index * self.width;
-        &mut self.values[start..start + self.width]
-    }
-
-    fn three_rows_mut(&mut self, first: usize) -> (&mut [f64], &mut [f64], &mut [f64]) {
-        let start = first * self.width;
-        let (_, rows) = self.values.split_at_mut(start);
-        let (first_row, rows) = rows.split_at_mut(self.width);
-        let (second_row, third_row) = rows.split_at_mut(self.width);
-        (first_row, second_row, third_row)
-    }
-}
-
-#[derive(Default)]
-struct ValueScratch {
-    branches: QuantityRows,
-    branch_upper: QuantityRows,
-    branch_reads: QuantityRows,
-    branch_delta: QuantityRows,
-    row_extremes: QuantityRows,
-    state_bounds: QuantityRows,
-    side_bounds: QuantityRows,
-    vertices: Vec<[f64; 9]>,
-    post_increments: Vec<(f64, f64, f64)>,
-    post_errors: Vec<(f64, f64, f64)>,
-}
-
-impl ValueScratch {
-    fn prepare(
-        &mut self,
-        quantities: usize,
-        rows: usize,
-        single_post: bool,
-        work: &mut dyn SolverWork,
-    ) -> Outcome<()> {
-        self.branches.reset(9, quantities, work)?;
-        self.branch_upper.reset(9, quantities, work)?;
-        self.branch_reads.reset(9, quantities, work)?;
-        self.branch_delta.reset(9, quantities, work)?;
-        self.row_extremes.reset(3, quantities, work)?;
-        self.state_bounds.reset(9, quantities, work)?;
-        self.side_bounds.reset(3, quantities, work)?;
-        self.vertices.clear();
-
-        if single_post {
-            let items = quantities
-                .checked_mul(rows)
-                .ok_or("single Post allocation size overflow")
-                .numerical()?;
-            ensure_value_capacity(&mut self.post_increments, items, work)?;
-            ensure_value_capacity(&mut self.post_errors, items, work)?;
-            self.post_increments.resize(items, (0.0, 0.0, 0.0));
-            self.post_increments.fill((0.0, 0.0, 0.0));
-            self.post_errors.resize(items, (0.0, 0.0, 0.0));
-            self.post_errors.fill((0.0, 0.0, 0.0));
-        } else {
-            self.post_increments.clear();
-            self.post_errors.clear();
-        }
-        Ok(())
-    }
-}
-
-fn ensure_value_capacity<T>(
-    values: &mut Vec<T>,
-    items: usize,
-    work: &mut dyn SolverWork,
-) -> Outcome<()> {
-    if items > values.capacity() {
-        let additional = items.saturating_sub(values.len());
-        reserve_solver_items::<T>(work, additional).spent()?;
-        values
-            .try_reserve_exact(additional)
-            .map_err(|_| "live decision buffer allocation failed")
-            .numerical()?;
-    }
-    Ok(())
-}
-
-impl std::ops::Index<usize> for QuantityRows {
-    type Output = [f64];
-
-    fn index(&self, index: usize) -> &Self::Output {
-        self.row(index)
-    }
-}
-
-impl std::ops::IndexMut<usize> for QuantityRows {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.row_mut(index)
-    }
-}
-
-/// [least, greatest, error] by quantity, into `extremes`, of Σ_ij J_ij C_ij
-/// over the joint masses J of one live row, for the cells C given as
-/// [least C, greatest C, error] by cell 3i + j and quantity: the values of
-/// an action, or their differences from the plan without its target
-/// (`LiveScan::value_action`). When one side's state is determined, or each
-/// side has one marginal, the range is over the vertices of the
-/// transportation polytope of each pair of alternatives (`couplings`); when
-/// both sides are uncertain and a marginal has a support, it is the bound
-/// linear in each marginal (`relaxed_row_bounds`).
-#[allow(clippy::too_many_arguments)]
-fn row_ranges(
-    cells: [&QuantityRows; 3],
-    count: usize,
-    target_present: [bool; 3],
-    other_present: [bool; 3],
-    target: &Marginals,
-    other: &Marginals,
-    vertices: &mut Vec<[f64; 9]>,
-    extremes: &mut QuantityRows,
-    state_bounds: &mut QuantityRows,
-    side_bounds: &mut QuantityRows,
-    work: &mut dyn SolverWork,
-) -> Result<()> {
-    let target_count = target_present.iter().filter(|&&present| present).count();
-    let other_count = other_present.iter().filter(|&&present| present).count();
-    if target_count > 1 && other_count > 1 && (target.count > 1 || other.count > 1) {
-        return relaxed_row_bounds(
-            cells,
-            count,
-            target_present,
-            other_present,
-            target,
-            other,
-            extremes,
-            state_bounds,
-            side_bounds,
-            work,
-        );
-    }
-    let [low, high, error] = cells;
-    extremes.row_mut(0).fill(f64::INFINITY);
-    extremes.row_mut(1).fill(f64::NEG_INFINITY);
-    extremes.row_mut(2).fill(0.0);
-    for target_states in target.as_slice() {
-        let p: [f64; 3] = [0, 1, 2].map(|i| target_states[i].0.max(0.0));
-        for other_states in other.as_slice() {
-            let q: [f64; 3] = [0, 1, 2].map(|j| other_states[j].0.max(0.0));
-            couplings(p, q, vertices, work)?;
-            work.charge(count.saturating_mul(vertices.len()))?;
-            for coupling in vertices.iter() {
-                for offset in 0..count {
-                    let (mut least, mut greatest, mut read) = (0.0, 0.0, 0.0);
-                    for (cell, &mass) in coupling.iter().enumerate() {
-                        if mass > 0.0 {
-                            least += mass * low.row(cell)[offset];
-                            greatest += mass * high.row(cell)[offset];
-                            read += mass * error.row(cell)[offset];
-                        }
-                    }
-                    extremes[0][offset] = extremes[0][offset].min(least);
-                    extremes[1][offset] = extremes[1][offset].max(greatest);
-                    extremes[2][offset] = extremes[2][offset].max(read);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The range of Σ_ij J_ij B_ij over every coupling J of every pair of
-/// marginals p ∈ `target`, q ∈ `other` (each the convex hull of its
-/// alternatives), with the largest error, by quantity into `extremes`:
-/// [lower, upper, error] (#407 K7). `cells` are [least B, greatest B,
-/// error] by cell 3i + j and quantity. Each side is bounded with the
-/// opposite marginal relaxed, Σ_ij J_ij B_ij ≥ Σ_i p_i min_j B_ij, and the
-/// two bounds are intersected. Each bound is linear in its own marginal, so
-/// its extremum over the hull is at an alternative, and it holds at every
-/// marginal inside the hull, not only at the alternatives: the exact
-/// minimum over the couplings is convex in the marginals and can lie inside
-/// (final design §17, "冷启动拒单与相关性"), and it is never below this bound.
-/// Every step runs over the quantities of one cell or state at a time.
-fn relaxed_row_bounds(
-    cells: [&QuantityRows; 3],
-    count: usize,
-    target_present: [bool; 3],
-    other_present: [bool; 3],
-    target: &Marginals,
-    other: &Marginals,
-    extremes: &mut QuantityRows,
-    state_bounds: &mut QuantityRows,
-    side_bounds: &mut QuantityRows,
-    work: &mut dyn SolverWork,
-) -> Result<()> {
-    let [low, high, error] = cells;
-    // Per own state: min_j least, max_j greatest, max_j error; then the
-    // side's bounds over its alternatives.
-    for (transpose, marginals) in [(false, target), (true, other)] {
-        work.charge(count.saturating_mul(9 + 3 * marginals.as_slice().len()))?;
-        let (own, opposite) = if transpose {
-            (other_present, target_present)
-        } else {
-            (target_present, other_present)
-        };
-        for i in 0..3 {
-            let (lower, upper, reads) = state_bounds.three_rows_mut(3 * i);
-            if !own[i] {
-                lower.fill(0.0);
-                upper.fill(0.0);
-                reads.fill(0.0);
-                continue;
-            }
-            lower.fill(f64::INFINITY);
-            upper.fill(f64::NEG_INFINITY);
-            reads.fill(0.0);
-            for j in (0..3).filter(|&j| opposite[j]) {
-                let cell = if transpose { 3 * j + i } else { 3 * i + j };
-                for offset in 0..count {
-                    lower[offset] = lower[offset].min(low[cell][offset]);
-                    upper[offset] = upper[offset].max(high[cell][offset]);
-                    reads[offset] = reads[offset].max(error[cell][offset]);
-                }
-            }
-        }
-        side_bounds.row_mut(0).fill(f64::INFINITY);
-        side_bounds.row_mut(1).fill(f64::NEG_INFINITY);
-        side_bounds.row_mut(2).fill(0.0);
-        for states in marginals.as_slice() {
-            let mass = [states[0].0, states[1].0, states[2].0];
-            for kind in 0..3 {
-                let [first, second, third] = [
-                    state_bounds.row(kind),
-                    state_bounds.row(3 + kind),
-                    state_bounds.row(6 + kind),
-                ];
-                let bound = side_bounds.row_mut(kind);
-                for offset in 0..count {
-                    let weighted = mass
-                        .into_iter()
-                        .zip([first[offset], second[offset], third[offset]])
-                        .filter(|(mass, _)| *mass > 0.0)
-                        .map(|(mass, value)| mass * value)
-                        .sum::<f64>();
-                    bound[offset] = if kind == 0 {
-                        bound[offset].min(weighted)
-                    } else {
-                        bound[offset].max(weighted)
-                    };
-                }
-            }
-        }
-        for offset in 0..count {
-            if transpose {
-                extremes[0][offset] = extremes[0][offset].max(side_bounds.row(0)[offset]);
-                extremes[1][offset] = extremes[1][offset].min(side_bounds.row(1)[offset]);
-                extremes[2][offset] = extremes[2][offset].min(side_bounds.row(2)[offset]);
-            } else {
-                extremes[0][offset] = side_bounds.row(0)[offset];
-                extremes[1][offset] = side_bounds.row(1)[offset];
-                extremes[2][offset] = side_bounds.row(2)[offset];
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Optimize a linear objective over per-row mass capacities and one common
-/// interval on their sum. Negative costs are taken up to the upper total;
-/// nonnegative costs are taken only to satisfy the lower total.
-fn allocate_acceptance(
-    rows: &mut [(f64, f64, f64)],
-    acceptance: [f64; 2],
-    maximize: bool,
-    work: &mut dyn SolverWork,
-) -> Result<f64> {
-    let cost = |row: &(f64, f64, f64)| if maximize { -row.1 } else { row.0 };
-    let direction = if maximize { -1.0 } else { 1.0 };
-    if !(acceptance[0].is_finite()
-        && acceptance[1].is_finite()
-        && 0.0 <= acceptance[0]
-        && acceptance[0] <= acceptance[1]
-        && acceptance[1] <= 1.0
-        && rows.iter().all(|row| {
-            row.0.is_finite() && row.1.is_finite() && row.0 <= row.1
-                && row.2.is_finite() && row.2 >= 0.0
-        }))
-    {
-        return Err("invalid accepted-mass objective".into());
-    }
-    if acceptance[1] == 0.0 {
-        return Ok(0.0);
-    }
-    fn add_roundoff(bound: &mut f64, amount: f64) -> Result<()> {
-        *bound = Interval::point(*bound).add(Interval::point(amount))?.upper;
-        Ok(())
-    }
-    fn tracked_add(left: f64, right: f64, bound: &mut f64) -> Result<f64> {
-        let rounded = left + right;
-        let exact = Interval::point(left).add(Interval::point(right))?;
-        let error = exact.sub(Interval::point(rounded))?;
-        add_roundoff(bound, error.lower.abs().max(error.upper.abs()))?;
-        Ok(rounded)
-    }
-    fn tracked_subtract(left: f64, right: f64, bound: &mut f64) -> Result<f64> {
-        let rounded = left - right;
-        let exact = Interval::point(left).sub(Interval::point(right))?;
-        let error = exact.sub(Interval::point(rounded))?;
-        add_roundoff(bound, error.lower.abs().max(error.upper.abs()))?;
-        Ok(rounded)
-    }
-    fn tracked_product(left: f64, right: f64, bound: &mut f64) -> Result<f64> {
-        let rounded = left * right;
-        let exact = Interval::point(left).mul(Interval::point(right))?;
-        let error = exact.sub(Interval::point(rounded))?;
-        add_roundoff(bound, error.lower.abs().max(error.upper.abs()))?;
-        Ok(rounded)
-    }
-    work.charge(rows.len())?;
-    let largest_cost = rows
-        .iter()
-        .map(|row| cost(row).abs())
-        .fold(0.0_f64, f64::max);
-    let mut mass_roundoff = 0.0;
-    let mut value_roundoff = 0.0;
-    let mut negative_mass = 0.0;
-    for row in rows.iter().filter(|row| cost(row) < 0.0) {
-        negative_mass = tracked_add(negative_mass, row.2, &mut mass_roundoff)?;
-    }
-    let mut remaining = negative_mass.clamp(acceptance[0], acceptance[1]);
-    let mut total = 0.0;
-    let mut active = rows;
-    while remaining > 0.0 && !active.is_empty() {
-        work.charge(active.len().saturating_mul(2))?;
-        // The count median keeps either strict partition at most half the
-        // size of the input, even when almost all the mass is on one atom.
-        let middle = active.len() / 2;
-        let (_, median, _) =
-            active.select_nth_unstable_by(middle, |a, b| cost(a).total_cmp(&cost(b)));
-        let pivot = cost(median);
-        let (mut lower, mut index, mut upper) = (0, 0, active.len());
-        let (mut lower_mass, mut equal_mass, mut lower_cost) = (0.0, 0.0, 0.0);
-        while index < upper {
-            let (value, mass) = (cost(&active[index]), active[index].2);
-            if value < pivot {
-                lower_mass = tracked_add(lower_mass, mass, &mut mass_roundoff)?;
-                let contribution = tracked_product(value, mass, &mut value_roundoff)?;
-                lower_cost = tracked_add(lower_cost, contribution, &mut value_roundoff)?;
-                active.swap(lower, index);
-                lower += 1;
-            } else if value > pivot {
-                upper -= 1;
-                active.swap(index, upper);
-                continue;
-            } else {
-                equal_mass = tracked_add(equal_mass, mass, &mut mass_roundoff)?;
-            }
-            index += 1;
-        }
-        if remaining < lower_mass {
-            active = &mut active[..lower];
-        } else {
-            remaining = tracked_subtract(remaining, lower_mass, &mut mass_roundoff)?;
-            let taken = remaining.min(equal_mass);
-            let equal_cost = tracked_product(taken, pivot, &mut value_roundoff)?;
-            let selected_cost = tracked_add(lower_cost, equal_cost, &mut value_roundoff)?;
-            total = tracked_add(total, selected_cost, &mut value_roundoff)?;
-            remaining = tracked_subtract(remaining, taken, &mut mass_roundoff)?;
-            active = &mut active[upper..];
-        }
-    }
-    if remaining > 0.0 {
-        return Err("accepted-mass lower bound exceeds enclosed row capacities".into());
-    }
-    let mass_effect = Interval::point(largest_cost)
-        .mul(Interval::point(mass_roundoff))?;
-    let error = Interval::point(value_roundoff)
-        .add(Interval::point(mass_effect.upper))?
-        .upper;
-    let center = direction * total;
-    let enclosure = Interval::point(center).add(Interval::new(-error, error)?)?;
-    Ok(if maximize { enclosure.upper } else { enclosure.lower })
-}
-
-
-
-/// The vertices of the transportation polytope of the 3 × 3 couplings of
-/// marginals `p` and `q` (equal totals), as joint masses by cell 3i + j: a
-/// linear function of the coupling takes its extremes there. A marginal
-/// with one positive state has the one coupling p_i q_j = the other
-/// marginal. Otherwise every basic solution is enumerated: each spanning
-/// tree of the bipartite graph of the positive states carries a unique
-/// flow, solved from its leaves, which is a vertex when nonnegative.
-fn couplings(
-    p: [f64; 3],
-    q: [f64; 3],
-    vertices: &mut Vec<[f64; 9]>,
-    work: &mut dyn SolverWork,
-) -> Result<()> {
-    vertices.clear();
-    let positive = |masses: [f64; 3]| {
-        let (mut states, mut count) = ([0_usize; 3], 0);
-        for (state, &mass) in masses.iter().enumerate() {
-            if mass > 0.0 {
-                states[count] = state;
-                count += 1;
-            }
-        }
-        (states, count)
-    };
-    let ((row_states, row_count), (column_states, column_count)) = (positive(p), positive(q));
-    let (rows, columns) = (&row_states[..row_count], &column_states[..column_count]);
-    if rows.len() <= 1 || columns.len() <= 1 {
-        let mut joint = [0.0; 9];
-        for &i in rows {
-            for &j in columns {
-                joint[3 * i + j] = if rows.len() == 1 { q[j] } else { p[i] };
-            }
-        }
-        push_coupling(vertices, joint, work)?;
-        return Ok(());
-    }
-    let mut edges = [(0_usize, 0_usize); 9];
-    let mut edge_count = 0;
-    for &i in rows {
-        for &j in columns {
-            edges[edge_count] = (i, j);
-            edge_count += 1;
-        }
-    }
-    let tree_size = rows.len() + columns.len() - 1;
-    let tolerance = 64.0 * f64::EPSILON;
-    let subsets = 1_u32 << edge_count;
-    work.charge(usize::try_from(subsets).unwrap_or(usize::MAX))?;
-    for mask in 0..subsets {
-        if mask.count_ones() as usize != tree_size {
-            continue;
-        }
-        let mut tree = [(0_usize, 0_usize); 5];
-        let mut tree_count = 0;
-        for (index, &edge) in edges[..edge_count].iter().enumerate() {
-            if mask & (1 << index) != 0 {
-                tree[tree_count] = edge;
-                tree_count += 1;
-            }
-        }
-        // Leaf elimination: a node of degree one carries its remaining
-        // mass on its one edge. A tree empties every node; a set with a
-        // cycle (hence not spanning) leaves nodes behind.
-        let mut supply = p;
-        let mut demand = q;
-        let mut open = tree;
-        let mut open_count = tree_count;
-        let mut joint = [0.0; 9];
-        let mut negative = false;
-        while open_count > 0 {
-            let degree = |node: (bool, usize), open: &[(usize, usize)]| {
-                open.iter()
-                    .filter(|&&(i, j)| if node.0 { i == node.1 } else { j == node.1 })
-                    .count()
-            };
-            let leaf = rows
-                .iter()
-                .map(|&i| (true, i))
-                .chain(columns.iter().map(|&j| (false, j)))
-                .find(|&node| degree(node, &open[..open_count]) == 1);
-            let Some(leaf) = leaf else { break };
-            let position = open[..open_count]
-                .iter()
-                .position(|&(i, j)| if leaf.0 { i == leaf.1 } else { j == leaf.1 })
-                .ok_or("coupling leaf lost its edge")?;
-            let (i, j) = open[position];
-            open_count -= 1;
-            open[position] = open[open_count];
-            let flow = if leaf.0 { supply[i] } else { demand[j] };
-            negative |= flow < -tolerance;
-            joint[3 * i + j] = flow.max(0.0);
-            supply[i] -= flow;
-            demand[j] -= flow;
-        }
-        if open_count > 0
-            || negative
-            || rows.iter().any(|&i| supply[i].abs() > tolerance)
-            || columns.iter().any(|&j| demand[j].abs() > tolerance)
-        {
-            continue;
-        }
-        if !vertices.iter().any(|known| {
-            known
-                .iter()
-                .zip(&joint)
-                .all(|(a, b)| (a - b).abs() <= tolerance)
-        }) {
-            push_coupling(vertices, joint, work)?;
-        }
-    }
-    if vertices.is_empty() {
-        return Err("Unknown: the two sides' command marginals admit no coupling".into());
-    }
-    Ok(())
-}
-
-fn push_coupling(
-    vertices: &mut Vec<[f64; 9]>,
-    coupling: [f64; 9],
-    work: &mut dyn SolverWork,
-) -> Result<()> {
-    if vertices.len() == vertices.capacity() {
-        reserve_solver_items::<[f64; 9]>(work, 1)?;
-        vertices
-            .try_reserve_exact(1)
-            .map_err(|_| "coupling allocation failed")?;
-    }
-    vertices.push(coupling);
-    Ok(())
-}
-
 /// Coverage of one live price × quantity scan (#407 K7). A price row is
 /// counted once: every legal quantity of it valued (`prices_valued`),
 /// excluded by a proven upper bound (`prices_bounded`: out of every live
@@ -3664,10 +1583,6 @@ pub struct LiveScanCoverage {
     pub pair_quantities_inadmissible: u64,
     pub prices_uncovered: u32,
     pub quantities_valued: u64,
-    /// Candidate quantities left out because their reads cross closed
-    /// classes far from every boundary (`inventory::FarValues`), among the
-    /// `quantities_valued`: their share is this over that.
-    pub cross_class_skipped: u64,
     pub elapsed_ns: u64,
     pub prices_without_quantity: u32,
     pub prices_unknown: u32,
@@ -3845,57 +1760,6 @@ impl From<RowCommand> for OmissionSubject {
 type CandidateValidation =
     std::result::Result<(Candidate, DesiredState), (CandidateKind, String)>;
 
-struct RejectedCandidate {
-    order: u64,
-    advantage: f64,
-    kind: CandidateKind,
-    reason: String,
-}
-
-struct RejectedCandidates {
-    best: [Option<RejectedCandidate>; 4],
-    count: usize,
-}
-
-impl Default for RejectedCandidates {
-    fn default() -> Self {
-        Self {
-            best: std::array::from_fn(|_| None),
-            count: 0,
-        }
-    }
-}
-
-impl RejectedCandidates {
-    fn precedes(left: &RejectedCandidate, right: &RejectedCandidate) -> bool {
-        left.advantage.total_cmp(&right.advantage).is_gt()
-            || (left.advantage == right.advantage && left.order < right.order)
-    }
-
-    fn consider(&mut self, candidate: RejectedCandidate) {
-        self.count = self.count.saturating_add(1);
-        let Some(index) = self.best.iter().position(|known| {
-            known
-                .as_ref()
-                .is_none_or(|known| Self::precedes(&candidate, known))
-        }) else {
-            return;
-        };
-        for destination in (index + 1..self.best.len()).rev() {
-            self.best[destination] = self.best[destination - 1].take();
-        }
-        self.best[index] = Some(candidate);
-    }
-
-    fn into_sorted(self) -> impl Iterator<Item = RejectedCandidate> {
-        self.best.into_iter().flatten()
-    }
-
-    fn count(&self) -> usize {
-        self.count
-    }
-}
-
 struct SelectedCandidate {
     order: u64,
     least: f64,
@@ -3907,6 +1771,22 @@ struct SelectedCandidate {
     joint_open: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DisposalRead<'a> {
+    origin: usize,
+    inventory: i64,
+    constraints: &'a super::reward::OperatingConstraints,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DisposalRange {
+    origin: usize,
+    inventory: i64,
+    slopes: [[u64; 2]; 2],
+    start: usize,
+    len: usize,
+}
+
 /// One Core cut's economic baseline and action comparisons. Every candidate
 /// is evaluated on the same public propagation, stopping boundary and
 /// terminal inventory policy.
@@ -3914,21 +1794,19 @@ struct JointEconomicScorer<'a> {
     cut: ControlInputs<'a>,
     input: KernelInput<'a>,
     review: &'a kernel::InventoryReview,
-    values: &'a super::inventory::InventoryValues,
     inventory_boundary: &'a super::inventory::InventoryBoundary,
     terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
     constraints: &'a super::reward::OperatingConstraints,
-    quota_priced_constraints: super::reward::OperatingConstraints,
     fee: super::reward::MakerFee,
     boundary: kernel::joint_fill::ReviewBoundary,
     price_running_risk: bool,
     partitions: kernel::EconomicPublicPartitions,
     baselines: std::collections::BTreeMap<i64, kernel::joint_fill::TerminalLaw>,
-    baseline_values: std::collections::BTreeMap<(i64, bool), Interval>,
     opening_posts: std::collections::BTreeMap<
         (i64, [Option<i64>; 2]), Option<kernel::joint_fill::TerminalLaw>,
     >,
-    disposal_prefixes: std::cell::RefCell<std::collections::BTreeMap<(i64, bool), [Vec<Interval>; 2]>>,
+    disposal_prefixes: std::cell::RefCell<std::collections::BTreeMap<i64, [Vec<Interval>; 2]>>,
+    disposal_ranges: std::cell::RefCell<std::collections::BTreeMap<DisposalRange, [f64; 2]>>,
 }
 
 impl<'a> JointEconomicScorer<'a> {
@@ -3936,36 +1814,30 @@ impl<'a> JointEconomicScorer<'a> {
         cut: ControlInputs<'a>,
         input: KernelInput<'a>,
         review: &'a kernel::InventoryReview,
-        values: &'a super::inventory::InventoryValues,
         inventory_boundary: &'a super::inventory::InventoryBoundary,
         terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
         constraints: &'a super::reward::OperatingConstraints,
         price_running_risk: bool,
+        review_ns: u64,
     ) -> Result<Self> {
         let fee = super::reward::MakerFee::new(cut.contract, cut.now_ns)?
             .with_fee_residual_law(&input.execution.fee_residual)?;
-        let boundary = kernel::joint_fill::ReviewBoundary::WorkSettlement {
-            cutoff_ns: cut.operating_end_ns,
-        };
-        let mut quota_priced_constraints = constraints.clone();
-        quota_priced_constraints.resources[super::reward::REQUESTS] = 0.0;
+        let boundary = kernel::joint_fill::ReviewBoundary { scheduled_ns: review_ns };
         Ok(Self {
             boundary,
             cut,
             input,
             review,
-            values,
             inventory_boundary,
             terminal_exit,
             constraints,
-            quota_priced_constraints,
             fee,
             price_running_risk,
             partitions: kernel::EconomicPublicPartitions::default(),
             baselines: std::collections::BTreeMap::new(),
-            baseline_values: std::collections::BTreeMap::new(),
             opening_posts: std::collections::BTreeMap::new(),
             disposal_prefixes: Default::default(),
+            disposal_ranges: Default::default(),
         })
     }
 
@@ -4008,11 +1880,10 @@ impl<'a> JointEconomicScorer<'a> {
         requests: u32,
         inventory: i64,
         side: usize,
-        quota_prices_request_scarcity: bool,
         work: &mut dyn SolverWork,
     ) -> Result<(Interval, FillMoments, Interval)> {
         let candidate = self.candidate_law(plan, requests, inventory, work)?;
-        self.compare_law(&candidate, inventory, side, quota_prices_request_scarcity, work)
+        self.compare_law(&candidate, inventory, side, work)
     }
 
     fn candidate_law(
@@ -4041,19 +1912,24 @@ impl<'a> JointEconomicScorer<'a> {
         candidate: &kernel::joint_fill::TerminalLaw,
         inventory: i64,
         side: usize,
-        quota_prices_request_scarcity: bool,
         work: &mut dyn SolverWork,
     ) -> Result<(Interval, FillMoments, Interval)> {
+        let difference = self.signed_law_value(candidate, inventory, work)?;
+        let forecast = candidate.economic_fill_moments(side, work)?;
+        Ok((difference, forecast, candidate.economic_elapsed_seconds(work)?))
+    }
+
+    fn signed_law_value(
+        &mut self,
+        candidate: &kernel::joint_fill::TerminalLaw,
+        inventory: i64,
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
         self.ensure_baseline(inventory, work)?;
-        let baseline = self.baselines
-            .get(&inventory)
+        let baseline = self.baselines.get(&inventory)
             .ok_or("joint economic baseline was not retained")?;
-        let constraints = if quota_prices_request_scarcity {
-            &self.quota_priced_constraints
-        } else {
-            self.constraints
-        };
-        let difference = candidate.economic_difference(
+        let constraints = self.constraints;
+        candidate.economic_difference(
             baseline,
             constraints,
             |state, _, remaining, work| {
@@ -4062,13 +1938,8 @@ impl<'a> JointEconomicScorer<'a> {
             |state, path, remaining, work| {
                 self.unresolved_value(state, inventory, path, remaining, constraints, work)
             },
-            |remaining, anchor, work| self.values.strict_time_difference(
-                inventory, remaining, anchor, self.cut.operating_end_ns, self.inventory_boundary, work,
-            ),
             work,
-        )?;
-        let forecast = candidate.economic_fill_moments(side, work)?;
-        Ok((difference, forecast, candidate.economic_elapsed_seconds(work)?))
+        )
     }
 
     fn reprice_open_posts(
@@ -4076,6 +1947,7 @@ impl<'a> JointEconomicScorer<'a> {
         inventory: i64,
         prices: [Option<i64>; 2],
         quantities: [u64; 2],
+        block: bool,
         work: &mut dyn SolverWork,
     ) -> Result<Option<kernel::joint_fill::TerminalLaw>> {
         let Some(Some(law)) = self.opening_posts.get(&(inventory, prices)) else {
@@ -4086,34 +1958,17 @@ impl<'a> JointEconomicScorer<'a> {
         law.reprice_open_posts(
             prices,
             quantities,
-            |state, path| kernel::InventoryReview::core_joint_tail_economics(
-                &cut, state, path, &self.fee,
-                &self.input.execution.fill_price_residual, self.price_running_risk,
-            ),
-            work,
-        )
-    }
-
-    fn economic_value(
-        &self,
-        law: &kernel::joint_fill::TerminalLaw,
-        inventory: i64,
-        constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        law.economic_value(
-            constraints,
-            |state, _, remaining, work| {
-                self.continuation_value(state, inventory, remaining, constraints, work)?
-                    .add(self.values.strict_time_difference(
-                        inventory, remaining, 0, self.cut.operating_end_ns, self.inventory_boundary, work,
-                    )?)
-            },
-            |state, path, remaining, work| {
-                self.unresolved_value(state, inventory, path, remaining, constraints, work)?
-                    .add(self.values.strict_time_difference(
-                        inventory, remaining, 0, self.cut.operating_end_ns, self.inventory_boundary, work,
-                    )?)
+            |state, path| {
+                let mut tail = kernel::InventoryReview::core_joint_tail_economics(
+                    &cut, state, path, &self.fee,
+                    &self.input.execution.fill_price_residual, self.price_running_risk,
+                )?;
+                if block {
+                    // A smaller order can reserve less capital than the
+                    // cap, even with the same rejection receipt and stop.
+                    tail.value.resources[super::reward::CAPITAL_SECONDS].lower = 0.0;
+                }
+                Ok(tail)
             },
             work,
         )
@@ -4129,26 +1984,12 @@ impl<'a> JointEconomicScorer<'a> {
         inventory: i64,
         prices: [Option<i64>; 2],
         caps: [u64; 2],
-        quota: Interval,
         work: &mut dyn SolverWork,
     ) -> Result<Option<f64>> {
-        let quota_priced = quota.upper > 0.0;
-        let Some(candidate) = self.reprice_open_posts(inventory, prices, caps, work)? else {
+        let Some(candidate) = self.reprice_open_posts(inventory, prices, caps, true, work)? else {
             return Ok(None);
         };
-        let constraints = if quota_priced { &self.quota_priced_constraints } else { self.constraints };
-        let key = (inventory, quota_priced);
-        let baseline = if let Some(value) = self.baseline_values.get(&key) {
-            *value
-        } else {
-            let law = self.baselines.get(&inventory).ok_or("Post block requires an evaluated baseline")?;
-            let value = self.economic_value(law, inventory, constraints, work)?;
-            reserve_solver_items::<((i64, bool), Interval)>(work, 1)?;
-            self.baseline_values.insert(key, value);
-            value
-        };
-        let upper = self.economic_value(&candidate, inventory, constraints, work)?
-            .sub(baseline)?.sub(quota)?.upper;
+        let upper = self.signed_law_value(&candidate, inventory, work)?.upper;
         Ok(Some(upper))
     }
 
@@ -4179,22 +2020,12 @@ impl<'a> JointEconomicScorer<'a> {
             .map_err(|_| "joint terminal inventory lower support overflow")?;
         let high = i64::try_from(i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?))
             .map_err(|_| "joint terminal inventory upper support overflow")?;
-        if let Some([first, last]) = path.certified_work_settlement(state) {
-            let end = path.operating_end_ns;
-            if remaining_ns != [end - last, end - first] {
-                return Err("joint continuation clock differs from certified work settlement".into());
-            }
-            return self.values.strict_difference_support(
-                origin_inventory, low..=high, remaining_ns, end,
-                self.inventory_boundary, constraints, work,
-            );
-        }
         if remaining_ns != [0, 0] {
             return Err("unread joint obligations lack a terminal continuation".into());
         }
         let deferred = path.retained_deferred(state);
         let exposures = [0, 1].map(|side| [
-            state.orders[side].filter(|_| path.cancel_confirmed_by_ns(side).is_none())
+            state.orders[side].filter(|_| path.previous_generation_ends_by_ns(side).is_none())
                 .map(|order| (order.price_ticks, order.remaining)),
             state.pending[side]
                 .filter(|_| state.awaiting_receipt[side].is_none() && !path.replacement_excluded(side))
@@ -4203,8 +2034,12 @@ impl<'a> JointEconomicScorer<'a> {
             deferred[side].and_then(|command| command.command.replacement)
                 .map(|requested| (requested.price_ticks, requested.lots)),
         ]);
-        self.disposal_difference(origin_inventory, low..=high, constraints, work)?
-            .add(self.terminal_work_charge(exposures, [low, high], constraints)?)
+        self.terminal_fill_and_disposal(
+            state.inventory, origin_inventory, low..=high, exposures, true, constraints, work,
+        )?
+            .add(self.terminal_work_charge(
+                exposures, [low, high], path.has_unread_command_at_boundary(state), constraints,
+            )?)
     }
 
     fn terminal_support_value(
@@ -4215,23 +2050,12 @@ impl<'a> JointEconomicScorer<'a> {
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let before_operating_end = remaining_ns[1] > 0;
-        let options = [0, 1].map(|side| self.terminal_order_options(state, side, before_operating_end));
+        if remaining_ns != [0; 2] {
+            return Err("Unknown: no R4 reference value for this nonterminal endpoint".into());
+        }
+        let options = [0, 1].map(|side| self.terminal_order_options(state, side));
         work.charge(options[0].1.saturating_mul(options[1].1))?;
-        let future_requests = if before_operating_end {
-            state.deferred.iter().flatten().count() as f64
-        } else {
-            0.0
-        };
-        let mut future_resources = super::reward::ValueVector::zero();
-        future_resources.resources[super::reward::REQUESTS] = Interval::new(0.0, future_requests)?;
-        let request_value = constraints.score(&future_resources)?;
-        let capacity = |side: usize| -> Result<i128> {
-            let active = state.active_fill_capacity(side)?;
-            let deferred = state.deferred[side].filter(|_| before_operating_end)
-                .and_then(|deferred| deferred.command.replacement).map_or(0, |requested| requested.lots);
-            Ok(i128::from(active) + i128::from(deferred))
-        };
+        let capacity = |side| state.active_fill_capacity(side).map(i128::from);
         let [bid_cap, ask_cap] = [capacity(0)?, capacity(1)?];
         let mut total: Option<Interval> = None;
         for bid in &options[0].0[..options[0].1] {
@@ -4245,48 +2069,40 @@ impl<'a> JointEconomicScorer<'a> {
                     .map_err(|_| "joint terminal inventory lower support overflow")?;
                 let high = i64::try_from(i128::from(state.inventory) + bid_lots)
                     .map_err(|_| "joint terminal inventory upper support overflow")?;
-                let inventory_value = if remaining_ns == [0; 2] {
-                    self.disposal_difference(origin_inventory, low..=high, constraints, work)?
-                } else {
-                    self.values.strict_difference_support(
-                        origin_inventory, low..=high, remaining_ns, self.cut.operating_end_ns,
-                        self.inventory_boundary, constraints, work,
-                    )?
-                };
-                let orders = [*bid, *ask];
-                let mut order_value = self.terminal_order_score(orders, [bid_lots, ask_lots], constraints)?;
-                if !before_operating_end {
-                    let exposures = orders.map(|side| side.map(|order| {
-                        order.map(|order| (order.price_ticks, order.remaining))
-                    }));
-                    order_value = order_value.add(self.terminal_work_charge(exposures, [low, high], constraints)?)?;
-                }
-                let branch = inventory_value.add(order_value)?.add(request_value)?;
+                let exposures = [*bid, *ask].map(|side| side.map(|order| {
+                    order.map(|order| (order.price_ticks, order.remaining))
+                }));
+                let branch = self.terminal_fill_and_disposal(
+                    state.inventory, origin_inventory, low..=high, exposures, false, constraints, work,
+                )?.add(self.terminal_work_charge(
+                    exposures, [low, high], state.pending.iter().any(Option::is_some), constraints,
+                )?)?;
                 total = Some(total.map_or(branch, |value| value.hull(branch)));
             }
         }
         total.ok_or_else(|| "joint terminal obligation support is empty".into())
     }
 
-    /// Cancel attempts can be delayed by a pending command and can leave
-    /// working margin reserved through the authorized disposal cutoff.
-    /// The empty-book disposal row starts when the inventory can be
-    /// reduced. Until then the outstanding orders may delay liquidation,
-    /// so bound the incremental position lease as well as the order
-    /// reservation and protective requests.
+    /// Flat residual work can carry an order reservation and use protective
+    /// requests through the authorized disposal cutoff. With inventory, a
+    /// delay in settling the work also needs conditional exit cash and risk.
     fn terminal_work_charge(
         &self,
         orders: [[Option<(i64, u64)>; 3]; 2],
         inventory: [i64; 2],
+        unread_command: bool,
         constraints: &super::reward::OperatingConstraints,
     ) -> Result<Interval> {
         use super::reward::{CAPITAL_SECONDS, REQUESTS, ValueVector};
-        if !orders.iter().flatten().flatten().any(|&(_, lots)| lots > 0) {
+        if !unread_command && !orders.iter().flatten().flatten().any(|&(_, lots)| lots > 0) {
             return Ok(Interval::point(0.0));
         }
         let exit = self.terminal_exit
             .filter(|evidence| evidence.scope.operating_end_ns == self.cut.operating_end_ns)
             .ok_or("Unknown: working terminal responsibility lacks an authorized disposal scope")?;
+        if inventory != [0, 0] {
+            return Err("Unknown: residual orders or receipts can delay inventory disposal beyond the evidenced exit path".into());
+        }
         let duration = exit.scope.disposal_cutoff_ns.checked_sub(self.cut.operating_end_ns)
             .ok_or("working terminal responsibility cutoff precedes the operating end")?;
         let contract = self.cut.contract;
@@ -4294,18 +2110,12 @@ impl<'a> JointEconomicScorer<'a> {
             i64::try_from(i128::from(lots) * i128::from(self.cut.lot_atoms))
                 .map_err(|_| "terminal working quantity overflow")
         };
-        let position = inventory[0].unsigned_abs().max(inventory[1].unsigned_abs());
-        let mark_price = self.cut.mark_domain_ticks
-            .mul(Interval::from_integer(i128::from(self.cut.tick_atoms)))?.upper.ceil();
-        if !(0.0 < mark_price && mark_price < i64::MAX as f64) {
-            return Err("Unknown: terminal working inventory lacks a finite Mark support".into());
-        }
-        let mut margin = contract.position_margin_at_mark(quantity_atoms(position)?, mark_price as i64)?;
+        let mut margin = 0_i128;
         for (price, lots) in orders.into_iter().flatten().flatten() {
             if lots == 0 { continue; }
             let price = price.checked_mul(self.cut.tick_atoms).ok_or("terminal working price overflow")?;
-            let gross = position.checked_add(lots).ok_or("terminal working gross overflow")?;
-            let required = contract.margin_requirement(contract.notional(price, quantity_atoms(gross)?)?)?;
+            let quantity = quantity_atoms(lots)?;
+            let required = contract.opening_order_margin_upper(quantity, quantity, price)?;
             margin = margin.checked_add(required).ok_or("terminal working margin overflow")?;
         }
         let money_units = Interval::from_integer(
@@ -4333,32 +2143,13 @@ impl<'a> JointEconomicScorer<'a> {
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let terminal = &self.inventory_boundary.terminal;
-        let index = |lots| terminal.binary_search_by_key(&lots, |state| state.lots)
-            .map_err(|_| "Unknown: joint successor leaves the disposal lattice");
-        let origin = index(origin_inventory)?;
-        let low = index(*targets.start())?;
-        let high = index(*targets.end())?;
-        work.charge(self.inventory_boundary.funding.len())?;
-        let mut funding = Interval::point(0.0);
-        for cash in self.inventory_boundary.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
-            funding = funding.add(*cash.cash_by_state.get(origin)
-                .ok_or("terminal Funding does not cover the origin inventory")?)?;
-        }
-        let difference = |target: usize| {
-            if target == origin {
-                // Both paths read the same disposal row at this coordinate.
-                // The period still owns the endpoint Funding cash.
-                return Interval::point(0.0).sub(funding);
-            }
-            constraints.score(&terminal[target].disposal.sub(&terminal[origin].disposal)?)?
-                .sub(funding)
-        };
+        let (origin, low, high) = self.disposal_coordinates(origin_inventory, targets)?;
+        let difference = |target| self.disposal_at(origin, target, constraints);
         if low <= origin && origin <= high {
             let mut prefixes = self.disposal_prefixes.borrow_mut();
-            let key = (origin_inventory, std::ptr::eq(constraints, &self.quota_priced_constraints));
+            let key = origin_inventory;
             if !prefixes.contains_key(&key) {
-                reserve_solver_items::<((i64, bool), [Vec<Interval>; 2])>(work, 1)?;
+                reserve_solver_items::<(i64, [Vec<Interval>; 2])>(work, 1)?;
             }
             let prefixes = prefixes.entry(key).or_default();
             let at_origin = difference(origin)?;
@@ -4396,11 +2187,212 @@ impl<'a> JointEconomicScorer<'a> {
         support.ok_or_else(|| "joint successor has empty disposal support".into())
     }
 
+    fn disposal_coordinates(
+        &self,
+        origin_inventory: i64,
+        targets: std::ops::RangeInclusive<i64>,
+    ) -> Result<(usize, usize, usize)> {
+        let terminal = &self.inventory_boundary.terminal;
+        let index = |lots| terminal.binary_search_by_key(&lots, |state| state.lots)
+            .map_err(|_| "Unknown: joint successor leaves the disposal lattice");
+        let origin = index(origin_inventory)?;
+        let low = index(*targets.start())?;
+        let high = index(*targets.end())?;
+        let width = i128::from(*targets.end()) - i128::from(*targets.start());
+        if width < 0 || high.checked_sub(low).map(|slots| slots as u128) != Some(width as u128) {
+            return Err("Unknown: joint successor encounters a gap in the disposal lattice".into());
+        }
+        Ok((origin, low, high))
+    }
+
+    fn disposal_at(
+        &self,
+        origin: usize,
+        target: usize,
+            constraints: &super::reward::OperatingConstraints,
+    ) -> Result<Interval> {
+        let terminal = &self.inventory_boundary.terminal;
+        let origin_row = &terminal[origin];
+        let target_row = &terminal[target];
+        if target == origin {
+            return Ok(Interval::point(0.0));
+        }
+        constraints.score(&target_row.disposal.sub(&origin_row.disposal)?)
+    }
+
+    /// Read the extrema of a disposal range plus affine Maker cash. Aligned
+    /// binary ranges are reused across quantity candidates and search
+    /// blocks. The intercept may change with quantity without invalidating
+    /// these extrema. The two endpoints may use different slopes.
+    fn affine_disposal_range(
+        &self,
+        read: DisposalRead<'_>,
+        start: usize,
+        end: usize,
+        slopes: [Interval; 2],
+        intercepts: [Interval; 2],
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        let mut ranges = self.disposal_ranges.borrow_mut();
+        let mut least = f64::INFINITY;
+        let mut most = f64::NEG_INFINITY;
+        let mut start = start;
+        while start < end {
+            let length = end - start;
+            let power = (usize::BITS - 1 - length.leading_zeros()).min(start.trailing_zeros());
+            let len = 1_usize << power;
+            let [lower, upper] = self.affine_disposal_cell(read, start, len, slopes, &mut ranges, work)?;
+            least = least.min(lower);
+            most = most.max(upper);
+            start += len;
+        }
+        Interval::new(
+            Interval::point(least).add(intercepts[0])?.lower,
+            Interval::point(most).add(intercepts[1])?.upper,
+        )
+    }
+
+    fn affine_disposal_cell(
+        &self,
+        read: DisposalRead<'_>,
+        start: usize,
+        len: usize,
+        slopes: [Interval; 2],
+        ranges: &mut std::collections::BTreeMap<DisposalRange, [f64; 2]>,
+        work: &mut dyn SolverWork,
+    ) -> Result<[f64; 2]> {
+        work.charge(1)?;
+        let key = DisposalRange {
+            origin: read.origin,
+            inventory: read.inventory,
+            slopes: slopes.map(|slope| [slope.lower.to_bits(), slope.upper.to_bits()]),
+            start,
+            len,
+        };
+        if let Some(&extrema) = ranges.get(&key) {
+            return Ok(extrema);
+        }
+        let extrema = if len == 1 {
+            let disposal = self.disposal_at(read.origin, start, read.constraints)?;
+            let lots = self.inventory_boundary.terminal[start].lots;
+            let net = Interval::from_integer(i128::from(lots) - i128::from(read.inventory));
+            [
+                Interval::point(disposal.lower).add(slopes[0].mul(net)?)?.lower,
+                Interval::point(disposal.upper).add(slopes[1].mul(net)?)?.upper,
+            ]
+        } else {
+            let half = len / 2;
+            let left = self.affine_disposal_cell(read, start, half, slopes, ranges, work)?;
+            let right = self.affine_disposal_cell(read, start + half, half, slopes, ranges, work)?;
+            [left[0].min(right[0]), left[1].max(right[1])]
+        };
+        reserve_solver_items::<(DisposalRange, [f64; 2])>(work, 1)?;
+        ranges.insert(key, extrema);
+        Ok(extrema)
+    }
+
+    /// For a fixed net inventory the residual cash bounds are piecewise
+    /// affine. The knots are where a side reaches its feasible fill cap or
+    /// where an identified net fill changes sign.
+    fn terminal_disposal_range(
+        &self,
+        read: DisposalRead<'_>,
+        first: usize,
+        total_caps: [i128; 2],
+        residual_caps: [i128; 2],
+        cash: [Interval; 3],
+        unread_arrival: bool,
+        work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
+        let [bid, ask] = total_caps;
+        let bid_residual = residual_caps[0].min(bid);
+        let ask_residual = residual_caps[1].min(ask);
+        let bid_cap_at = bid_residual - ask;
+        let ask_decreases_at = bid - ask_residual + 1;
+        let first_net = -ask;
+        let after_last_net = bid + 1;
+        let knots = if unread_arrival {
+            [bid_cap_at, ask_decreases_at]
+        } else {
+            [0, bid - ask]
+        };
+        let mut cuts = [
+            first_net,
+            knots[0].clamp(first_net, after_last_net),
+            knots[1].clamp(first_net, after_last_net),
+            after_last_net,
+        ];
+        cuts.sort_unstable();
+        let index = |net: i128| {
+            usize::try_from(net - first_net)
+                .ok()
+                .and_then(|delta| first.checked_add(delta))
+                .ok_or("terminal disposal range index overflow")
+        };
+        let mut value: Option<Interval> = None;
+        for (from, to) in cuts.into_iter().zip(cuts.into_iter().skip(1)) {
+            if from == to {
+                continue;
+            }
+            let zero = Interval::point(0.0);
+            let (terms, coefficients) = if unread_arrival {
+                let bid_fill = if from < bid_cap_at {
+                    (ask, 1.0)
+                } else {
+                    (bid_residual, 0.0)
+                };
+                let ask_fill = if from < ask_decreases_at {
+                    (ask_residual, 0.0)
+                } else {
+                    (bid, -1.0)
+                };
+                (
+                    [bid_fill, ask_fill, (0, 0.0)],
+                    [cash[0].hull(zero), cash[1].hull(zero), zero],
+                )
+            } else {
+                let (bid_fill, ask_fill) = if from >= 0 {
+                    ((0, 1.0), (0, 0.0))
+                } else {
+                    ((0, 0.0), (0, -1.0))
+                };
+                // The two sides of a pair cancel their common Mark. At
+                // the knot either expression gives the same pair cap.
+                let pair_cap = match (from >= 0, from < bid - ask) {
+                    (true, true) => (ask, 0.0),
+                    (true, false) => (bid, -1.0),
+                    (false, true) => (ask, 1.0),
+                    (false, false) => (bid, 0.0),
+                };
+                (
+                    [bid_fill, ask_fill, pair_cap],
+                    [cash[0], cash[1], cash[2].hull(zero)],
+                )
+            };
+            let affine = |endpoints: [f64; 3]| -> Result<(Interval, Interval)> {
+                let (mut slope, mut intercept) = (zero, zero);
+                for ((base, increment), endpoint) in terms.into_iter().zip(endpoints) {
+                    let coefficient = Interval::point(endpoint);
+                    slope = slope.add(coefficient.scale(increment)?)?;
+                    intercept = intercept.add(coefficient.mul(Interval::from_integer(base))?)?;
+                }
+                Ok((slope, intercept))
+            };
+            let (lower_slope, lower_offset) = affine(coefficients.map(|term| term.lower))?;
+            let (upper_slope, upper_offset) = affine(coefficients.map(|term| term.upper))?;
+            let scored = self.affine_disposal_range(
+                read, index(from)?, index(to)?, [lower_slope, upper_slope],
+                [lower_offset, upper_offset], work,
+            )?;
+            value = Some(value.map_or(scored, |held| held.hull(scored)));
+        }
+        value.ok_or_else(|| "joint terminal fill and disposal support is empty".into())
+    }
+
     fn terminal_order_options(
         &self,
         state: &kernel::joint_fill::State,
         side: usize,
-        before_operating_end: bool,
     ) -> ([[Option<kernel::joint_fill::Order>; 3]; 16], usize) {
         use kernel::joint_fill::{CommandKind, Order, RequestedOrder};
         let working = state.orders[side];
@@ -4434,59 +2426,61 @@ impl<'a> JointEconomicScorer<'a> {
                 }
             }
         }
-        if before_operating_end && let Some(deferred) = state.deferred[side] {
-            let command = deferred.command;
-            match command.kind {
-                CommandKind::Post | CommandKind::Amend { .. } => {
-                    let requested = replacement(command);
-                    for index in 0..options.1 {
-                        let [working, pending, _] = options.0[index];
-                        push(&mut options, [working, pending, requested]);
-                    }
-                }
-                CommandKind::Cancel => push(&mut options, [None, None, None]),
-            }
-        }
         options
     }
 
-    fn terminal_order_score(
+    /// Fold residual Maker cash and disposal over the same net inventory.
+    /// If the path before the operating end is unread, the net inventory
+    /// constrains total fills across the boundary. Only the fraction filled
+    /// after the boundary belongs in this continuation's cash.
+    fn terminal_fill_and_disposal(
         &self,
-        orders: [[Option<kernel::joint_fill::Order>; 3]; 2],
-        fill_caps: [i128; 2],
+        inventory: i64,
+        origin_inventory: i64,
+        targets: std::ops::RangeInclusive<i64>,
+        exposures: [[Option<(i64, u64)>; 3]; 2],
+        unread_arrival: bool,
         constraints: &super::reward::OperatingConstraints,
+        work: &mut dyn SolverWork,
     ) -> Result<Interval> {
+        let bid_cap = i128::from(*targets.end()) - i128::from(inventory);
+        let ask_cap = i128::from(inventory) - i128::from(*targets.start());
+        let residual_caps = exposures.map(|orders| {
+            orders.into_iter().flatten().map(|(_, lots)| i128::from(lots)).sum::<i128>()
+        });
+        if (bid_cap == 0 && ask_cap == 0) || residual_caps == [0, 0] {
+            return self.disposal_difference(origin_inventory, targets, constraints, work);
+        }
+        let (origin, low, _) = self.disposal_coordinates(origin_inventory, targets)?;
         let money_scale = 10_i128.checked_pow(u32::from(self.cut.contract.money_decimals))
             .ok_or("joint terminal money scale overflow")?;
         let tick_money = Interval::from_integer(
             self.cut.contract.notional(self.cut.tick_atoms, self.cut.lot_atoms)?,
         ).div_positive(Interval::from_integer(money_scale))?;
-        let mut value = super::reward::ValueVector::zero();
-        for (side, side_orders) in orders.into_iter().enumerate() {
-            let mut cash = Interval::point(0.0);
-            let mut notional = Interval::point(0.0);
-            for order in side_orders.into_iter().flatten() {
-                let side_sign = if side == 0 { 1.0 } else { -1.0 };
-                let edge = self.cut.mark_domain_ticks
-                    .sub(Interval::from_integer(i128::from(order.price_ticks)))?;
-                let residual = self.input.execution.fill_price_residual
-                    .of_side(if side == 0 { 1 } else { -1 });
-                let per_lot = edge.add(Interval::point(residual))?
-                    .mul(tick_money)?.scale(side_sign)?
-                    .sub(self.fee.split_lot(order.price_ticks)
+        let mark_money = self.cut.mark_domain_ticks.mul(tick_money)?;
+        let mut excluding_mark = [Interval::point(0.0); 2];
+        for (side, side_orders) in exposures.into_iter().enumerate() {
+            let sign = if side == 0 { 1 } else { -1 };
+            let residual = Interval::point(self.input.execution.fill_price_residual.of_side(sign));
+            let mut cash: Option<Interval> = None;
+            for (price_ticks, _) in side_orders.into_iter().flatten().filter(|&(_, lots)| lots > 0) {
+                let price = Interval::from_integer(i128::from(price_ticks));
+                let per_lot = residual.sub(price)?.mul(tick_money)?.scale(f64::from(sign))?
+                    .sub(self.fee.split_lot(price_ticks)
                         .ok_or("joint terminal Maker fee is outside its numeric domain")?)?;
-                cash = cash.hull(per_lot);
-                let price_atoms = order.price_ticks.checked_mul(self.cut.tick_atoms)
-                    .ok_or("joint terminal order price overflow")?;
-                notional = notional.hull(Interval::from_integer(
-                    self.cut.contract.notional(price_atoms, self.cut.lot_atoms)?,
-                ).div_positive(Interval::from_integer(money_scale))?);
+                cash = Some(cash.map_or(per_lot, |value| value.hull(per_lot)));
             }
-            let lots = Interval::from_integer(fill_caps[side]);
-            value.profit = value.profit.add(cash.mul(lots)?)?;
-            value.maker_notional = value.maker_notional.add(notional.mul(lots)?)?;
+            if let Some(cash) = cash {
+                excluding_mark[side] = cash;
+            }
         }
-        constraints.score(&value)
+        let paired_cash = excluding_mark[0].add(excluding_mark[1])?;
+        let bid_cash = excluding_mark[0].add(mark_money)?;
+        let ask_cash = excluding_mark[1].sub(mark_money)?;
+        self.terminal_disposal_range(
+            DisposalRead { origin, inventory, constraints }, low,
+            [bid_cap, ask_cap], residual_caps, [bid_cash, ask_cash, paired_cash], unread_arrival, work,
+        )
     }
 }
 
@@ -4545,60 +2539,11 @@ impl QuantityBlock {
     }
 }
 
-/// A plan another plan is compared with at one end of the outcome support
-/// (Keep/Wait, or the two-sided plan without its first command): its value
-/// [least, greatest] over the joint command states it leaves open, and the
-/// weights of its ordering error (`Valued::reads`, `Valued::spread`).
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-struct Baseline {
-    row_width: f64,
-    value: [f64; 2],
-    reads: f64,
-    spread: f64,
-}
-
-/// [bound, floor] of a plan against Keep/Wait over the inventories of the
-/// cut's support, less the least quota a command of its kind can cost: the
-/// greatest and the least advantage, each at the inventory where it is
-/// smallest. A candidate worth at most `plan` under every joint law, at
-/// every inventory, with a quota of at least `least_quota`, has its
-/// greatest advantage at some inventory at most `bound` and its least
-/// advantage over the support at most `floor` (`Search::value` takes the
-/// least over the inventories, so min_c (x_c − y_c − z_c) ≤ min_c (x_c − y_c)
-/// − min_c z_c bounds it).
-#[cfg(test)]
-fn reach_ends(plan: &[Baseline], keep: &[Baseline], least_quota: f64) -> [f64; 2] {
-    [1, 0].map(|end| {
-        plan.iter()
-            .zip(keep)
-            .map(|(plan, keep)| plan.value[end] - keep.value[1 - end])
-            .fold(f64::INFINITY, f64::min)
-            - least_quota
-    })
-}
-
 /// Aggregate information needed after one price row has been consumed.
 struct RowSummary {
     peak: f64,
     certified: bool,
 }
-
-/// The envelope of fill moments valued at each end of the outcome support.
-fn envelope(mut moments: impl Iterator<Item = FillMoments>) -> Result<FillMoments> {
-    let mut all = moments.next().ok_or("no fill moments to enclose")?;
-    for next in moments {
-        all.probability = all.probability.hull(next.probability);
-        all.lots = all.lots.hull(next.lots);
-        all.lots_squared = all.lots_squared.hull(next.lots_squared);
-    }
-    Ok(all)
-}
-
-/// The quota cost of one kind of plan at each inventory of the cut's
-/// support (`quota::QuotaValues::cost`): (the plan's requests, its first
-/// command beyond the plan without it), [lower, upper] each.
-type PlanQuota = Result<Vec<[[f64; 2]; 2]>>;
 
 fn zero_u64(value: &u64) -> bool {
     *value == 0
@@ -4608,38 +2553,18 @@ fn zero_u32(value: &u32) -> bool {
 }
 
 
-
-#[derive(Debug, Default)]
-pub(crate) struct SurfaceHistory {
-    /// Persistent public condition basis shared by successive cuts. The
-    /// cache is keyed by the actual Hawkes/response dependencies, so a
-    /// structural change rebuilds it while unchanged cuts reuse all first-
-    /// arrival integrals and conditional response rows.
-    condition: Option<kernel::PublicConditionKernel>,
-    // Old scores only order work. They have no authority at a new cut.
-    preferred: [[Option<i64>; 2]; 3],
-}
-
 /// The running state of one live search.
 struct Search<'s, 'a> {
     joint: &'s mut JointEconomicScorer<'a>,
     /// The ends of the outcome support each candidate is valued at.
     starting_inventories: &'s [i64],
-    /// The largest D of an adjacent pair over the decision's value window
-    /// (`PointValueStrip::step_error`), for the decision's record only: the
-    /// gate charges every read at its own pair.
-    step_error: f64,
-    /// The nearest unsigned candidate: (Â − ε, Â, ε by part).
-    nearest: Option<(f64, f64, [f64; 2])>,
     /// Every valued candidate so far had strict certificates for the
     /// inventory pairs its action can read.
-    all_values_certified: bool,
     /// Rows left without a value by cause: [for want of a law, by an
     /// arithmetic failure] (`Cause::Model`, `Cause::Numerical`); the first
     /// commands of two-sided plans count too.
     unvalued: [u32; 2],
     winner: Option<SelectedCandidate>,
-    rejected: RejectedCandidates,
     candidate_order: u64,
     upper_bounds: [Option<CandidateUpperBound>; 2],
     /// Opposite-side price rows retained for the joint quantity search.
@@ -4686,15 +2611,13 @@ impl Search<'_, '_> {
 
 
     /// Value a legal Core command on the sparse joint economic stopping law.
-    /// The older row marginal remains available only to unit tests and
-    /// presentation diagnostics. It does not decide a live action.
     #[allow(clippy::too_many_arguments)]
     fn value(
         &mut self,
         action: ScanAction,
         command: RowCommand,
         follower: Option<PostQuantityRow>,
-        quota: &PlanQuota,
+
         decision: &mut Decision,
         validate_candidate: &dyn Fn(
             RowCommand,
@@ -4704,36 +2627,23 @@ impl Search<'_, '_> {
         ) -> Result<Option<CandidateValidation>>,
         work: &mut dyn SolverWork,
     ) -> Result<Option<RowSummary>> {
-        let quotas = match quota {
-            Ok(quotas) => quotas,
-            Err(reason) => {
-                self.coverage.prices_unknown += u32::from(follower.is_none());
-                self.unvalued[0] += 1;
-                self.all_values_certified = false;
-                let subject = command.into();
-                decision.push_omission(|| Omission::request_quota(subject, reason.clone()));
-                return Ok(None);
-            }
-        };
         if !self.open || work.time_left().is_some_and(|left| left <= self.slowest) {
             self.open = false;
             self.coverage.budget_ended = true;
             self.coverage.prices_uncovered += 1;
             return Ok(None);
         }
-        if action.lots.is_empty() || self.starting_inventories.len() != quotas.len() {
-            return Err("joint live valuation support does not match its request quota".into());
+        if action.lots.is_empty() || self.starting_inventories.is_empty() {
+            return Err("joint live valuation has empty quantity or inventory support".into());
         }
-        let generation = action.target.variable()
-            .ok_or("joint live command has no target generation")?;
-        let side = usize::from(generation.order.side < 0);
+        let side = usize::from(action.side < 0);
         let mut peak = f64::NEG_INFINITY;
         let mut row_certified = true;
         let mut valued_count = 0_u64;
         let reuse_open_posts = matches!(command, RowCommand::Post { .. })
             && self.joint.cut.orders.is_empty() && self.joint.cut.pending.is_empty();
         let mut post_prices = [None; 2];
-        post_prices[side] = Some(generation.order.price);
+        post_prices[side] = Some(action.price);
         let mut domain = QuantityBlock { low: [0; 2], high: [0; 2] };
         domain.low[side] = *action.lots.start();
         domain.high[side] = *action.lots.end();
@@ -4773,18 +2683,20 @@ impl Search<'_, '_> {
             if let Some((first, second)) = block.split(may_prune) {
                 let pruned = if may_prune && self.starting_inventories.iter().all(|inventory| {
                     self.joint.opening_posts.get(&(*inventory, post_prices)).is_some_and(Option::is_some)
-                }) && let Some(winner) = &self.winner {
-                    let floor = winner.least;
+                }) {
+                    // The legal Keep/Wait comparison starts with exact zero
+                    // advantage. The floor can only increase as certified
+                    // actions become incumbents.
+                    let floor = self.winner.as_ref().map_or(0.0, |winner| winner.least);
                     let caps = [0, 1].map(|axis| u64::try_from(block.high[axis])
                         .map_err(|_| "invalid Post block quantity cap"));
                     let [bid, ask] = caps;
                     let caps = [bid?, ask?];
                     let upper = (|| -> Result<Option<f64>> {
                         let mut upper = f64::NEG_INFINITY;
-                        for (&inventory, quota) in self.starting_inventories.iter().zip(quotas) {
-                            let [lower, high] = quota[0];
+                        for &inventory in self.starting_inventories {
                             let Some(bound) = self.joint.open_post_block_upper(
-                                inventory, post_prices, caps, Interval::new(lower, high)?, work,
+                                inventory, post_prices, caps, work,
                             )? else { return Ok(None) };
                             upper = upper.max(bound);
                             if upper >= floor {
@@ -4861,16 +2773,12 @@ impl Search<'_, '_> {
             let mut elapsed: Option<Interval> = None;
             let mut scored = true;
             let mut failure: Option<(Cause, String)> = None;
-            for (&inventory, quota_row) in self.starting_inventories
-                .iter()
-                .zip(quotas)
-            {
-                let request_cost = quota_row[0];
+            for &inventory in self.starting_inventories {
                 let result = (|| {
                     if !reuse_open_posts {
                         return self.joint.difference(
                             &candidate.plan, candidate.requests, inventory, side,
-                            request_cost[1] > 0.0, work,
+                            work,
                         );
                     }
                     let post_quantities = [
@@ -4878,17 +2786,17 @@ impl Search<'_, '_> {
                         u64::try_from(block.low[1]).map_err(|_| "negative ask quantity")?,
                     ];
                     if let Some(law) = self.joint.reprice_open_posts(
-                        inventory, post_prices, post_quantities, work,
+                        inventory, post_prices, post_quantities, false, work,
                     )? {
                         return self.joint.compare_law(
-                            &law, inventory, side, request_cost[1] > 0.0, work,
+                            &law, inventory, side, work,
                         );
                     }
                     let law = self.joint.candidate_law(
                         &candidate.plan, candidate.requests, inventory, work,
                     )?;
                     let result = self.joint.compare_law(
-                        &law, inventory, side, request_cost[1] > 0.0, work,
+                        &law, inventory, side, work,
                     );
                     // The exact first quantity has already been scored.
                     // An optional shared partition cannot invalidate it
@@ -4919,15 +2827,14 @@ impl Search<'_, '_> {
                         break;
                     }
                 };
-                let net = difference.sub(Interval::new(request_cost[0], request_cost[1])?)?;
-                if !net.lower.is_finite() || !net.upper.is_finite() {
+                if !difference.lower.is_finite() || !difference.upper.is_finite() {
                     failure = Some((Cause::Numerical, "joint economic advantage is not finite".into()));
                     scored = false;
                     break;
                 }
                 elapsed = Some(elapsed.map_or(seconds, |held| held.hull(seconds)));
-                least = least.min(net.lower);
-                high = high.max(net.upper);
+                least = least.min(difference.lower);
+                high = high.max(difference.upper);
                 forecast = Some(forecast.map_or(moments, |held| FillMoments {
                     probability: held.probability.hull(moments.probability),
                     lots: held.lots.hull(moments.lots),
@@ -4936,7 +2843,6 @@ impl Search<'_, '_> {
             }
             if !scored {
                 row_certified = false;
-                self.all_values_certified = false;
                 let (cause, reason) = failure.ok_or("joint candidate failure lost its cause")?;
                 match cause {
                     Cause::Budget => {
@@ -4993,15 +2899,11 @@ impl Search<'_, '_> {
                 }
             } else if high > 0.0 {
                 self.unresolved += 1;
-                if self.nearest.is_none_or(|(known, ..)| least > known) {
-                    self.nearest = Some((least, least, [0.0; 2]));
-                }
             }
         }
         if valued_count > 0 {
             self.coverage.prices_valued = self.coverage.prices_valued.saturating_add(1);
         }
-        self.all_values_certified &= row_certified;
         if valued_count == 0 || !peak.is_finite() {
             return Ok(None);
         }
@@ -5019,8 +2921,6 @@ struct StatusFacts {
     chosen: bool,
     /// The chosen candidate's local reads all had strict certificates.
     chosen_certified: bool,
-    /// Every candidate value covered during the scan had strict certificates.
-    all_values_certified: bool,
     ranking_unproven: bool,
     search_incomplete: bool,
     model_unidentified: bool,
@@ -5048,61 +2948,10 @@ fn live_status(facts: &StatusFacts) -> LiveStatus {
         model_unidentified: facts.model_unidentified,
         numerical_unresolved: facts.unresolved > 0 || empirical,
         no_positive_edge: !facts.chosen
-            && facts.all_values_certified
             && !facts.search_incomplete
             && !facts.model_unidentified
             && facts.unresolved == 0,
     }
-}
-
-/// [value, command] of `Search::errors`: the reads of V the two plans do
-/// not share, and min(1, 2d) × the branch spread.
-fn action_error(value: f64, spread: f64, discretization: f64) -> [f64; 2] {
-    let mass = (2.0 * discretization).min(1.0);
-    let command = if mass == 0.0 || spread == 0.0 {
-        0.0
-    } else if mass == 1.0 {
-        spread
-    } else {
-        (mass * spread).next_up()
-    };
-    [value, command]
-}
-
-fn total_action_error([value, command]: [f64; 2]) -> f64 {
-    if value == 0.0 || command == 0.0 {
-        value + command
-    } else {
-        (value + command).next_up()
-    }
-}
-
-/// Â − ε_num > 0 (R3 §11): an advantage orders a command only beyond the
-/// bound on its computation error; within it the sign is not known and the
-/// candidate is `numerical_unresolved`, never a proven zero.
-fn exceeds_error(advantage: f64, error: f64) -> bool {
-    advantage.is_finite() && error.is_finite() && advantage > error
-}
-
-/// Whether the published values reach every read of V a live decision at
-/// `remaining` seconds left can make: its review, `review_seconds` (this
-/// decision's own, ending by the publication's review end),
-/// The publication covers them through its validity
-/// (`InventoryPolicy::finite_horizon_values`); past it, at the end of that
-/// validity, the decision is Unknown before any candidate is generated.
-fn published_values_reach(
-    values: &super::inventory::InventoryValues,
-    remaining: f64,
-    review_seconds: f64,
-) -> Result<()> {
-    let low = (remaining - review_seconds).max(0.0);
-    if !values.covers_times(low, remaining) {
-        return Err(format!(
-            "Unknown: the published values reach [{:.3}, …] s left, the live reads need [{low:.3}, {remaining:.3}]: the publication's validity is ending",
-            values.first_node()
-        ));
-    }
-    Ok(())
 }
 
 /// Compare covered live actions with the legal Keep/Wait at this cut.
@@ -5116,30 +2965,10 @@ fn published_values_reach(
 /// the published value lattice; nothing is clipped to a size, spread or
 /// share of capital.
 ///
-/// Orders in flight. An order whose command is unresolved keeps its
-/// obligation and is valued by the node of its command conditioned on the
-/// time already in flight (`kernel::InventoryReview::command_nodes_at_age`):
-/// a Post by its acceptance and answer, a Cancel by its confirmation, an
-/// Amend by both generations. It is not the target of another command (the
-/// venue's answer to the first decides which generation exists), and its
-/// side takes no Post (one order per side). The other side is valued and
-/// can be sent. Quantity that no order accounts for and protective
-/// reduce-only fills leave the inventory of the cut within a support: every
-/// inventory in it is valued.
+/// Unresolved commands retain their old and proposed order obligations.
+/// Outcome supports come from the joint economic kernel. Its result includes
+/// the remaining uncertainty in the comparison against Keep/Wait.
 ///
-/// Outcome supports. A Post rejection share ρ without a point law has an
-/// interval support [ρ_lo, ρ_hi] (`fill::post_rejection_support`), and a
-/// candidate's lower value holds at every ρ inside it, not only at its
-/// ends: the minimum over couplings is convex in the marginals and can lie
-/// inside (final design §17). A single new Post beside a fixed other side
-/// is linear in its per-row acceptance masses, and those masses are one
-/// linear program over every allocation whose total acceptance lies in
-/// [1 − ρ_hi, 1 − ρ_lo] (`allocate_acceptance`), so its minimum is over the
-/// whole support at once. Every other plan takes, per row, the Fréchet
-/// acceptance interval over the whole support (`new_post_acceptance`) and
-/// a bound linear in each side's marginal (`relaxed_row_bounds`), valid at
-/// every marginal of that interval. Keep/Wait sends no Post and does not
-/// depend on ρ (`Decision::outcome_support` records the support).
 ///
 /// Order. Keep/Wait, then Cancel of each resting order, then the Posts of
 /// each empty side (the side that reduces inventory first, each side from
@@ -5156,8 +2985,6 @@ fn score_live_candidates(
     inputs: &ControlInputs<'_>,
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
-    queue_law: Option<&kernel::QueueServiceLaw>,
-    quota_values: &super::quota::QuotaValues,
     review_ns: u64,
     horizon: f64,
     working: &DesiredState,
@@ -5166,25 +2993,16 @@ fn score_live_candidates(
     check_reachable: &dyn Fn(&DesiredState) -> Result<()>,
     quote_legal: &dyn Fn(&Plan, u64) -> Result<()>,
     revalue: Option<&Candidate>,
-    history: Option<&std::sync::Mutex<SurfaceHistory>>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let continuation = control.active_continuation();
+    // Check for published reference values for the common endpoint
     let boundary = &continuation.inventory_boundary;
-    let values = control.inventory_values.as_ref();
     let constraints = &control.constraints;
     constraints.validate()?;
     let lots = inputs.inventory_lots;
-    let lattice = *values.lots().first().ok_or("empty inventory lattice")?
-        ..=*values.lots().last().ok_or("empty inventory lattice")?;
-    let representative_potential_ticks = queue_law
-        .filter(|law| {
-            law.market_parameters_sha256 == model.market.parameters_sha256
-                && Some(law.time.price_response_version_sha256.as_str())
-                    == continuation.price_response_version_sha256()
-        })
-        .map(|law| law.time.representative_potential_ticks())
-        .filter(|potential| potential.is_finite());
+    let lattice = boundary.lots().next().ok_or("empty inventory lattice")?
+        ..=boundary.lots().next_back().ok_or("empty inventory lattice")?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         law: &model.market,
@@ -5193,33 +3011,24 @@ fn score_live_candidates(
         features: &inputs.features,
         touch: inputs.touch.clone(),
         horizon_seconds: horizon,
-        money_per_lot_tick: inputs.money_per_lot_tick,
-        mark_variation: continuation.mark_variation()?,
         price_response: continuation.price_response(),
-        price_response_version_sha256: continuation.price_response_version_sha256(),
-        representative_potential_ticks,
     };
     // The public first-arrival law of this cut, shared by every action.
-    let review = {
-        let mut held = history.and_then(|slot| slot.try_lock().ok());
-        kernel::InventoryReview::live(
-            &probe, continuation.operating_end_ns, review_ns,
-            held.as_mut().map(|history| &mut history.condition), work,
-        )?
-    };
-    let clock = super::fill::CommandClock::of(&model.execution);
-    let rejection = clock.post_rejection();
+    let review = kernel::InventoryReview::live(
+        &probe, continuation.operating_end_ns, review_ns, work,
+    )?;
+    let rejection = super::fill::post_rejection_support(&model.execution, [], None);
     let review = &review;
     let price_running_risk = constraints.running_risk > 0.0;
     let mut joint_scorer = JointEconomicScorer::new(
         (*inputs).clone(),
         probe.clone(),
         review,
-        values,
         boundary,
         continuation.terminal_exit.as_ref(),
         constraints,
         price_running_risk,
+        review_ns,
     )?;
     let resting: Vec<&OrderBelief> = inputs
         .orders
@@ -5249,32 +3058,7 @@ fn score_live_candidates(
         ..=lots
             .checked_add(unallocated[1])
             .ok_or("inventory support overflow")?;
-    if !inventories
-        .clone()
-        .all(|inventory| lattice.contains(&inventory))
-    {
-        return Err(
-            "Unknown: the support of the cut's inventory leaves the published value lattice".into(),
-        );
-    }
-    let entry_queue = |side: i8, price: i64, op: CommandOperation, delayed: bool| -> Outcome<QueueRef> {
-        let depth = others_depth_lots(inputs, side, price)
-            .ok_or("Unknown: candidate price has no queue coverage")
-            .coverage()?;
-        let entry = review.entry_position(&clock, op, side, price, depth, delayed);
-        Ok(entry.exact().map_or(QueueRef::Entry(entry), QueueRef::Back))
-    };
-    let slots = std::cell::Cell::new(0_u32);
-    let slot = || {
-        slots.set(slots.get() + 1);
-        slots.get()
-    };
-    let generation = |order: ScanOrder, lots: i64, life: Life| Generation {
-        slot: slot(),
-        order,
-        lots,
-        life,
-    };
+    boundary.require_lattice_coverage(&inventories)?;
     let mut occupied = [false; 2];
     let mut free = Vec::with_capacity(2);
     for order in &resting {
@@ -5292,13 +3076,8 @@ fn score_live_candidates(
             let ahead = order.queue_ahead.as_ref().map(|belief| belief.deepest())
                 .or_else(|| others_depth_lots(inputs, order.side, order.price_ticks))
                 .or(order.same_level_ahead_lots);
-            if let Some(ahead) = ahead {
-                free.push((*order, ScanOrder {
-                    side: order.side,
-                    price: order.price_ticks,
-                    queue: QueueRef::Back(ahead),
-                    age: 0.0,
-                }));
+            if ahead.is_some() {
+                free.push(*order);
             }
         }
     }
@@ -5351,12 +3130,8 @@ fn score_live_candidates(
     let mut search = Search {
         joint: &mut joint_scorer,
         starting_inventories,
-        step_error: 0.0,
-        nearest: None,
-        all_values_certified: true,
         unvalued: [0; 2],
         winner: None,
-        rejected: RejectedCandidates::default(),
         candidate_order: 0,
         upper_bounds: [None, None],
         joint_post_rows: Vec::new(),
@@ -5373,48 +3148,10 @@ fn score_live_candidates(
     // command storage before the search consumes its computation budget.
     reserve_live_candidate_storage(work, 2)?;
 
-    // The quota cost of each kind of plan (`quota::QuotaValues::cost`) at each
-    // inventory of the support, the same for every price and quantity of
-    // the decision: (the plan's requests, its first command beyond the plan
-    // without it). Read each inventory's published trajectory at current window counters and clocks.
-    let mut quotas: [PlanQuota; 4] = [
-        Ok(Vec::new()),
-        Ok(Vec::new()),
-        Ok(Vec::new()),
-        Ok(Vec::new()),
-    ];
-    for inventory in inventories.clone() {
-        let cost = |operation: CommandOperation, spent: u64, count: u64| -> Result<[f64; 2]> {
-            let windows = inputs
-                .request_windows
-                .as_ref()
-                .map_err(|reason| reason.to_string())?;
-            quota_values.cost(inventory, windows, operation, spent, count)
-        };
-        let single = |operation: CommandOperation| -> Result<[[f64; 2]; 2]> {
-            cost(operation, 0, 1).map(|value| [value, value])
-        };
-        let costs = [
-            single(CommandOperation::Cancel),
-            single(CommandOperation::Post),
-            single(CommandOperation::Amend),
-            cost(CommandOperation::Post, 0, 2)
-                .and_then(|both| Ok([both, cost(CommandOperation::Post, 1, 1)?])),
-        ];
-        for (quota, cost) in quotas.iter_mut().zip(costs) {
-            match (quota.as_mut(), cost) {
-                (Ok(costs), Ok(cost)) => costs.push(cost),
-                (Ok(_), Err(reason)) if solver_resource_exhausted(&reason) => return Err(reason),
-                (Ok(_), Err(reason)) => *quota = Err(reason),
-                (Err(_), _) => {}
-            }
-        }
-    }
-    let [cancel_quota, post_quota, amend_quota, pair_quota] = quotas;
     if let Some(candidate) = revalue {
         let held = |order_id: u64| {
             free.iter()
-                .find(|(order, _)| order.order_id == order_id)
+                .find(|order| order.order_id == order_id)
                 .ok_or_else(|| -> String {
                     "Unknown: the revalued order does not rest free at the cut".into()
                 })
@@ -5425,7 +3162,7 @@ fn score_live_candidates(
                 return Ok(());
             }
             CandidateKind::Cancel { order_id } => {
-                let (order, _) = held(order_id)?;
+                let order = held(order_id)?;
                 (CommandOperation::Cancel, usize::from(order.side < 0))
             }
             CandidateKind::Post { side, .. } =>
@@ -5436,41 +3173,31 @@ fn score_live_candidates(
                 order_id,
                 ..
             } => {
-                let (order, _) = held(order_id)?;
+                let order = held(order_id)?;
                 (CommandOperation::Amend, usize::from(order.side < 0))
             }
         };
-        let quota = match (operation, candidate.requests) {
-            (CommandOperation::Cancel, 1) => &cancel_quota,
-            (CommandOperation::Post, 1) => &post_quota,
-            (CommandOperation::Post, 2) => &pair_quota,
-            (CommandOperation::Amend, 1) => &amend_quota,
-            _ => return Err("revaluation plan has an unsupported request count".into()),
+        if !matches!((operation, candidate.requests),
+            (CommandOperation::Cancel | CommandOperation::Amend, 1) | (CommandOperation::Post, 1 | 2))
+        {
+            return Err("revaluation plan has an unsupported request count".into());
         }
-        .as_ref()
-        .map_err(Clone::clone)?;
         if candidate.plan.commands.is_empty()
             || candidate.plan.commands.len() != candidate.requests as usize
         {
             return Err("revaluation plan does not match its request count".into());
         }
         candidate.plan.validate()?;
-        if quota.len() != starting_inventories.len() {
-            return Err("revaluation request quota does not cover the opening inventory support".into());
-        }
         let mut least = f64::INFINITY;
-        for (&inventory, quota_row) in starting_inventories.iter().zip(quota) {
-            let request_cost = quota_row[0];
+        for &inventory in starting_inventories {
             let (difference, _, _) = search.joint.difference(
                 &candidate.plan,
                 candidate.requests,
                 inventory,
                 side,
-                request_cost[1] > 0.0,
                 work,
             )?;
-            least = least.min(difference
-                .sub(Interval::new(request_cost[0], request_cost[1])?)?.lower);
+            least = least.min(difference.lower);
         }
         decision.revaluation = Some(least);
         return Ok(());
@@ -5499,13 +3226,13 @@ fn score_live_candidates(
     let executable = |command: RowCommand,
                           quantity: i64,
                           follower: Option<Leg>,
-                          work: &mut dyn SolverWork|
+                          _work: &mut dyn SolverWork|
      -> Result<Option<CandidateValidation>> {
             let candidate = match command {
                 RowCommand::Cancel { order_id } => {
                     let key = free.iter()
-                        .find(|(order, _)| order.order_id == order_id)
-                        .map(|(order, _)| OrderKey {
+                        .find(|order| order.order_id == order_id)
+                        .map(|order| OrderKey {
                             id: order.order_id,
                             generation: order.generation,
                         })
@@ -5555,8 +3282,8 @@ fn score_live_candidates(
                     filled,
                     unchanged,
                 } => {
-                    let (order, _) = free.iter()
-                        .find(|(order, _)| order.order_id == order_id)
+                    let order = free.iter()
+                        .find(|order| order.order_id == order_id)
                         .ok_or("amended order left the cut")?;
                     let total_lots = quantity + filled;
                     let legal = unchanged != Some(total_lots)
@@ -5625,17 +3352,17 @@ fn score_live_candidates(
         && inputs.request_headroom > 0
         && inputs.admitted(CommandOperation::Cancel) != Some(0)
     {
-        for (order, scan_order) in free.iter() {
-            let cancelling = generation(*scan_order, order.remaining_lots, Life::Cancelling);
+        for order in &free {
             let order_id = order.order_id;
             search.value(
                 ScanAction {
-                    target: SideLaw::One(cancelling),
+                    side: order.side,
+                    price: order.price_ticks,
                     lots: order.remaining_lots..=order.remaining_lots,
                 },
                 RowCommand::Cancel { order_id },
                 None,
-                &cancel_quota,
+
                 decision,
                 &executable,
                 work,
@@ -5655,25 +3382,18 @@ fn score_live_candidates(
             .is_none_or(|admitted| admitted >= 2)
         && [-1_i8, 1].into_iter().all(|side| capacity(side).is_some());
     // Preview/replay can run beside the live worker. Contention is a cold search.
-    let mut held_history = history.and_then(|slot| slot.try_lock().ok());
-    let preferred = held_history
-        .as_ref()
-        .map_or([[None; 2]; 3], |h| h.preferred);
+    let preferred = [[None; 2]; 3];
     let leading = std::cell::Cell::new([[None::<(f64, i64)>; 2]; 3]);
     let floor = std::cell::Cell::new(0.0_f64); // Keep/Wait is always feasible here.
     let value_branch = std::cell::RefCell::new(|search: &mut Search<'_, '_>,
                         action: ScanAction,
                         command,
                         follower: Option<PostQuantityRow>,
-                        quota: &PlanQuota,
+
                         decision: &mut Decision,
                         work: &mut dyn SolverWork|
      -> Result<Option<RowSummary>> {
-        let target = action
-            .target
-            .variable()
-            .ok_or("variable quote row has no target")?;
-        let (side, price) = (target.order.side, target.order.price);
+        let (side, price) = (action.side, action.price);
         let i = usize::from(side > 0);
         let kind = if follower.is_some() {
             2
@@ -5684,7 +3404,7 @@ fn score_live_candidates(
             action,
             command,
             follower,
-            quota,
+
             decision,
             &executable,
             work,
@@ -5714,7 +3434,6 @@ fn score_live_candidates(
                       work: &mut dyn SolverWork|
      -> Result<()> {
         let room = room(side).min(own_lots);
-        let variable_slot = slot();
         let post = usize::from(side > 0);
         let preferred_price = preferred[if follower.is_some() { 2 } else { 0 }][post];
         let visited = visit_post_rows(
@@ -5779,42 +3498,16 @@ fn score_live_candidates(
                     search.joint_post_rows.push(PostQuantityRow { row, maximum });
                 }
                 let price = row.price;
-                let queue = match entry_queue(side, price, CommandOperation::Post, false) {
-                    Ok(queue) => queue,
-                    Err(reason) => {
-                        if matches!(reason.cause, Cause::Model) {
-                            search.unvalued[0] += 1;
-                            search.coverage.prices_unknown += u32::from(follower.is_none());
-                        } else {
-                            search.coverage.prices_uncovered += u32::from(follower.is_none());
-                            search.coverage.posts[post].uncovered += u32::from(follower.is_none());
-                        }
-                        let code = reason.cause.into();
-                        let detail = reason.reason;
-                        decision.push_omission(|| {
-                            Omission::text(
-                                OmissionSubject::PostPrice {
-                                    side,
-                                    price_ticks: price,
-                                },
-                                code,
-                                detail,
-                            )
-                        });
-                        return Ok(true);
-                    }
-                };
-                let target = Generation {
-                    slot: variable_slot,
-                    order: ScanOrder {
-                        side,
-                        price,
-                        queue,
-                        age: 0.0,
-                    },
-                    lots: maximum,
-                    life: Life::Posted,
-                };
+                if others_depth_lots(inputs, side, price).is_none() {
+                    search.coverage.prices_uncovered += u32::from(follower.is_none());
+                    search.coverage.posts[post].uncovered += u32::from(follower.is_none());
+                    decision.push_omission(|| Omission::text(
+                        OmissionSubject::PostPrice { side, price_ticks: price },
+                        Cause::Coverage.into(),
+                        "Unknown: candidate price has no queue coverage",
+                    ));
+                    return Ok(true);
+                }
                 let (valued, uncovered) = (
                     search.coverage.prices_valued,
                     search.coverage.prices_uncovered,
@@ -5822,16 +3515,12 @@ fn score_live_candidates(
                 value_branch.borrow_mut()(
                     search,
                     ScanAction {
-                        target: SideLaw::One(target),
+                        side,
+                        price,
                         lots: row.minimum..=maximum,
                     },
                     RowCommand::Post { row },
                     follower,
-                    if follower.is_some() {
-                        &pair_quota
-                    } else {
-                        &post_quota
-                    },
                     decision,
                     work,
                 )?;
@@ -5889,7 +3578,7 @@ fn score_live_candidates(
         }
     }
     // Each amendment introduces a new generation at the back of its level.
-    for (order, scan_order) in free.iter() {
+    for order in &free {
         let passive = passive_price_ticks(inputs, order.side);
         let (true, Some(_), true) = (
             inputs.amend_allowed,
@@ -5903,9 +3592,6 @@ fn score_live_candidates(
             continue;
         };
         search.coverage.depth_incomplete |= !passive.is_empty() && covered != passive;
-        let old = generation(*scan_order, order.remaining_lots, Life::AmendInFlight);
-        let other = SideLaw::Empty;
-        let variable_slot = slot();
         let minimum_total = order
             .filled_lots
             .checked_add(1)
@@ -5965,46 +3651,21 @@ fn score_live_candidates(
                     search.coverage.prices_without_quantity.saturating_add(1);
                 continue;
             }
-            let queue = match entry_queue(order.side, price, CommandOperation::Amend, false) {
-                Ok(queue) => queue,
-                Err(reason) => {
-                    if matches!(reason.cause, Cause::Model) {
-                        search.unvalued[0] += 1;
-                        search.coverage.prices_unknown += 1;
-                    } else {
-                        search.coverage.prices_uncovered += 1;
-                    }
-                    let code = reason.cause.into();
-                    let detail = reason.reason;
-                    decision.push_omission(|| {
-                        Omission::text(
-                            OmissionSubject::AmendPrice {
-                                order_id: order.order_id,
-                                price_ticks: price,
-                            },
-                            code,
-                            detail,
-                        )
-                    });
-                    continue;
-                }
-            };
-            let new = Generation {
-                slot: variable_slot,
-                order: ScanOrder {
-                    side: order.side,
-                    price,
-                    queue,
-                    age: 0.0,
-                },
-                lots: maximum_total - order.filled_lots,
-                life: Life::Amended,
-            };
+            if others_depth_lots(inputs, order.side, price).is_none() {
+                search.coverage.prices_uncovered += 1;
+                decision.push_omission(|| Omission::text(
+                    OmissionSubject::AmendPrice { order_id: order.order_id, price_ticks: price },
+                    Cause::Coverage.into(),
+                    "Unknown: candidate price has no queue coverage",
+                ));
+                continue;
+            }
             let order_id = order.order_id;
             value_branch.borrow_mut()(
                 &mut search,
                 ScanAction {
-                    target: SideLaw::Amend { new, old },
+                    side: order.side,
+                    price,
                     lots: minimum - order.filled_lots..=maximum_total - order.filled_lots,
                 },
                 RowCommand::Amend {
@@ -6015,7 +3676,7 @@ fn score_live_candidates(
                     unchanged: (price == order.price_ticks).then_some(total),
                 },
                 None,
-                &amend_quota,
+
                 decision,
                 work,
             )?;
@@ -6032,61 +3693,21 @@ fn score_live_candidates(
             scan_posts(first_side, Some(follower), &mut search, decision, work)?;
         }
     }
-    if let Some(h) = held_history.as_mut() {
-        h.preferred = leading
-            .get()
-            .map(|sides| sides.map(|leader| leader.map(|(_, price)| price)));
-    }
-    drop(held_history);
     // The winner is the admissible single- or two-sided plan with the largest
     // certified advantage lower bound over Keep/Wait. Without a positive
     // lower bound the baseline stays.
-    let rejected_count = search.rejected.count();
     let Search {
         winner: chosen,
-        rejected,
         upper_bounds,
         mut coverage,
         unresolved,
-        all_values_certified,
         unvalued,
         ..
     } = search;
-    decision.count_omissions(rejected_count);
-    for rejected in rejected.into_sorted() {
-        let precedes_winner = chosen.as_ref().is_none_or(|winner| {
-            rejected.advantage > winner.least
-                || (rejected.advantage == winner.least && rejected.order < winner.order)
-        });
-        if precedes_winner {
-            decision.push_omission_record(|| {
-                Omission::text(
-                    OmissionSubject::Candidate(rejected.kind),
-                    OmissionCode::CandidateRejected,
-                    rejected.reason,
-                )
-            });
-        }
-    }
     if let Some(winner) = &chosen {
         decision.advantage = Some(AdvantageBound {
             lower_bound: winner.least,
             upper_bound: winner.high,
-        });
-    }
-    if coverage.cross_class_skipped > 0 {
-        let share = coverage.cross_class_skipped as f64 / coverage.quantities_valued.max(1) as f64;
-        decision.push_omission(|| {
-            Omission::text(
-                OmissionSubject::CrossClass,
-                OmissionCode::CrossClass,
-                format!(
-                    "{} of {} candidate quantities ({:.1} %) read a value difference across closed classes far from every boundary and were left out",
-                    coverage.cross_class_skipped,
-                    coverage.quantities_valued,
-                    share * 100.0
-                ),
-            )
         });
     }
     if unresolved > 0 {
@@ -6106,15 +3727,12 @@ fn score_live_candidates(
             .saturating_add(coverage.pair_quantities_pruned)
             .saturating_add(coverage.pair_quantities_inadmissible)
             < coverage.pair_quantities_domain;
-    // A row left out for want of a law, or a difference across closed
-    // classes, is the model's; one whose arithmetic failed is a sign the
-    // computation did not fix; one a published table does not reach is
-    // counted with the uncovered rows above.
-    let model_unidentified = unvalued[0] > 0 || coverage.cross_class_skipped > 0;
+    // Track model gaps apart from numerical failures and uncovered rows.
+    let model_unidentified = unvalued[0] > 0;
     let unresolved = unresolved + unvalued[1] as usize;
     let ranking_unproven = search_incomplete
-        || !all_values_certified
         || model_unidentified
+        || unvalued[1] > 0
         || chosen.as_ref().is_some_and(|winner| {
             let competitor_upper = upper_bounds.iter().flatten()
                 .find(|bound| bound.order != winner.order)
@@ -6123,8 +3741,10 @@ fn score_live_candidates(
         });
     let facts = StatusFacts {
         chosen: chosen.is_some(),
-        chosen_certified: chosen.is_some() && all_values_certified,
-        all_values_certified,
+        // An uncovered quantity on the same row only affects ranking.
+        // Keep the existing gate for ranged outcomes until those bounds
+        // are verified against the common-horizon continuation.
+        chosen_certified: chosen.as_ref().is_some_and(|winner| !winner.joint_open),
         ranking_unproven,
         search_incomplete,
         model_unidentified,
@@ -6167,50 +3787,7 @@ fn score_live_candidates(
 #[cfg(test)]
 mod tests {
     use super::super::fill::conditional_share_parts;
-    use super::{
-        Baseline, Cause, Caused, Fold, JointTable, Marginals, QuantityRows, RemainderLot, Shifted, StatusFacts,
-        action_error, allocate_acceptance, centered_branch, couplings, exceeds_error, live_status, reach_ends,
-        relaxed_row_bounds, row_ranges, solver_resource_exhausted,
-    };
-
-    #[test]
-    fn a_post_action_error_uses_the_same_feasible_acceptance_mass() {
-        let mut errors = [(0.1, 0.1, 0.5), (0.8, 0.8, 0.5)];
-        let mut work = usize::MAX;
-        let error = allocate_acceptance(&mut errors, [0.25, 0.75], true, &mut work).unwrap();
-        assert!((error - 0.425).abs() <= 1e-15, "{error}");
-
-        let mut point_errors = [(0.1, 0.1, 0.5), (0.8, 0.8, 0.5)];
-        let point = allocate_acceptance(&mut point_errors, [0.5, 0.5], true, &mut work).unwrap();
-        assert!((point - 0.4).abs() <= 1e-15, "{point}");
-    }
-
-    #[test]
-    fn confirmed_post_mass_cannot_return_to_pending_entry() {
-        use super::{Generation, Interval, Life, QueueRef, ScanOrder};
-        let order = ScanOrder {
-            side: 1,
-            price: 10,
-            queue: QueueRef::Back(2),
-            age: 1.0,
-        };
-        let post = Generation {
-            slot: 1,
-            order,
-            lots: 3,
-            life: Life::Posted,
-        };
-        let support = Marginals::post(post, Interval::point(0.75), 0.5);
-        let probabilities: Vec<_> = support
-            .as_slice()
-            .iter()
-            .map(|states| states.map(|state| state.0))
-            .collect();
-        assert_eq!(probabilities, [[0.5, 0.25, 0.25], [0.75, 0.0, 0.25]]);
-        let applied = Marginals::post(post, Interval::point(1.0), 1.0);
-        assert_eq!(applied.as_slice().len(), 1);
-        assert_eq!(applied.as_slice()[0].map(|state| state.0), [1.0, 0.0, 0.0]);
-    }
+    use super::{Cause, Caused, StatusFacts, live_status, solver_resource_exhausted};
 
     /// R3 §4/K2: a share of the conditional law (F(t) − F(a))/S(a) read
     /// from an estimate within D of the truth is within 2D/s_min, s_min =
@@ -6304,7 +3881,6 @@ mod tests {
         let facts = |chosen: bool, certified: bool| StatusFacts {
             chosen,
             chosen_certified: certified,
-            all_values_certified: certified,
             ranking_unproven: false,
             search_incomplete: false,
             model_unidentified: false,
@@ -6329,7 +3905,6 @@ mod tests {
         assert!(!certified.numerical_unresolved && !certified.no_positive_edge);
         let none = live_status(&facts(false, true));
         assert!(none.no_positive_edge && !none.numerical_unresolved);
-        assert!(!live_status(&facts(false, false)).no_positive_edge);
         for blocked in [
             StatusFacts {
                 unresolved: 1,
@@ -6349,507 +3924,5 @@ mod tests {
             assert_eq!(status.numerical_unresolved, blocked.unresolved > 0);
             assert_eq!(status.model_unidentified, blocked.model_unidentified);
         }
-    }
-
-    fn law(fills: &[f64]) -> std::rc::Rc<Vec<RemainderLot>> {
-        std::rc::Rc::new(
-            fills
-                .iter()
-                .map(|&fill| RemainderLot {
-                    fill,
-                    ..RemainderLot::default()
-                })
-                .collect(),
-        )
-    }
-
-    fn one_quantity_rows(values: impl IntoIterator<Item = f64>) -> QuantityRows {
-        QuantityRows { values: values.into_iter().collect(), width: 1 }
-    }
-
-    /// "最小数学关闭证据" (#407 C): a bid and an ask of one lot each, each
-    /// filled later with probability 1/2, from q = 0 under V(n) = −n². The
-    /// value E[V(F_b − F_a)] = −E[(F_b − F_a)²] is −1, −1/2 and 0 under the
-    /// antitone, independent and comonotone couplings. Its marginal terms
-    /// are −1/2 − 1/2 and its two-sided term P(both) κ with κ = 2: the
-    /// range is exactly [−1, 0], and the product of the marginals (−1/2) is
-    /// one point inside it, not the value.
-    #[test]
-    fn two_sided_rows_span_every_coupling_of_bernoulli_fills() {
-        let value = |n: i64| -(n * n) as f64;
-        let kappa = |n: i64| 2.0 * value(n) - value(n - 1) - value(n + 1);
-        let marginal = 0.5 * (value(1) - value(0)) + 0.5 * (value(-1) - value(0));
-        let mut work = usize::MAX;
-        let table =
-            JointTable::build(&law(&[0.5]), 1, 1, |_, _| Ok((kappa(0), 2.0)), &mut work).unwrap();
-        let [low, high, error] = table.bounds(1, 0.5).unwrap();
-        assert_eq!(
-            [value(0) + marginal + low, value(0) + marginal + high, error],
-            [-1.0, 0.0, 1.0]
-        );
-        let independent = value(0) + marginal + 0.25 * kappa(0);
-        assert!(
-            value(0) + marginal + low < independent && independent < value(0) + marginal + high
-        );
-    }
-
-    /// Two lots a side, every joint law of K_t, K_o ∈ {0, 1, 2} with their
-    /// marginals (the vertices of the transportation polytope): the summed
-    /// lot rows are the exact extremes when κ keeps one sign and enclose
-    /// them when it does not.
-    #[test]
-    fn two_sided_rows_are_the_coupling_extremes_under_one_curvature_sign() {
-        let (target, other) = ([0.7, 0.25], [0.6, 0.45]);
-        let tails = |tails: [f64; 2]| [1.0 - tails[0], tails[0] - tails[1], tails[1]];
-        let mut vertices = Vec::new();
-        let mut work = usize::MAX;
-        couplings(tails(target), tails(other), &mut vertices, &mut work).unwrap();
-        for kappas in [
-            [[1.0, 0.5], [2.0, 0.25]],
-            [[-1.0, -0.5], [-2.0, -0.25]],
-            [[1.0, -0.5], [-2.0, 0.25]],
-        ] {
-            let cost = |x: usize, y: usize| -> f64 {
-                (0..x)
-                    .flat_map(|i| (0..y).map(move |j| (i, j)))
-                    .map(|(i, j)| kappas[i][j])
-                    .sum()
-            };
-            let values: Vec<f64> = vertices
-                .iter()
-                .map(|coupling| {
-                    (0..9)
-                        .map(|cell| coupling[cell] * cost(cell / 3, cell % 3))
-                        .sum()
-                })
-                .collect();
-            let exact = [
-                values.iter().copied().fold(f64::INFINITY, f64::min),
-                values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ];
-            let table = JointTable::build(
-                &law(&other),
-                2,
-                2,
-                |i, j| Ok((kappas[i - 1][j - 1], 0.0)),
-                &mut work,
-            )
-            .unwrap();
-            let mut bounds = [0.0; 2];
-            for (i, &a) in target.iter().enumerate() {
-                let [low, high, _] = table.bounds(i + 1, a).unwrap();
-                bounds[0] += low;
-                bounds[1] += high;
-            }
-            let one_sign = kappas.iter().flatten().all(|&k| k >= 0.0)
-                || kappas.iter().flatten().all(|&k| k <= 0.0);
-            if one_sign {
-                assert!(
-                    (bounds[0] - exact[0]).abs() < 1e-12 && (bounds[1] - exact[1]).abs() < 1e-12,
-                    "{bounds:?} {exact:?}"
-                );
-            } else {
-                assert!(
-                    bounds[0] <= exact[0] + 1e-12 && exact[1] <= bounds[1] + 1e-12,
-                    "{bounds:?} {exact:?}"
-                );
-                assert!(
-                    bounds[0] < exact[0] - 1e-9 || exact[1] < bounds[1] - 1e-9,
-                    "{bounds:?} {exact:?}"
-                );
-            }
-        }
-    }
-
-    /// The prefix table reads the same sums as taking each lot pair's own
-    /// Fréchet end (#409: the table is an equivalent computation): a law
-    /// that is not monotone and has lots that never fill, κ of both signs,
-    /// every target tail from 0 to 1.
-    #[test]
-    fn the_joint_table_equals_the_lot_by_lot_frechet_sum() {
-        let other = [0.31, 0.0, 0.92, 0.5, 0.5, 0.07, 1.0, 0.0, 0.64];
-        let kappa = |i: usize, j: usize| ((i * 7 + j * 13) % 11) as f64 - 4.5;
-        let error = |i: usize, j: usize| 0.25 + ((i + 3 * j) % 5) as f64;
-        let mut work = usize::MAX;
-        let table = JointTable::build(
-            &law(&other),
-            other.len(),
-            6,
-            |i, j| Ok((kappa(i, j), error(i, j))),
-            &mut work,
-        )
-        .unwrap();
-        for i in 1..=6 {
-            for step in 0..=40 {
-                let a = step as f64 / 40.0;
-                let mut direct = [0.0; 3];
-                for (offset, &b) in other.iter().enumerate() {
-                    let (low, high) = ((a + b - 1.0).max(0.0), a.min(b));
-                    let kappa = kappa(i, offset + 1);
-                    direct[0] += if kappa >= 0.0 { low } else { high } * kappa;
-                    direct[1] += if kappa >= 0.0 { high } else { low } * kappa;
-                    direct[2] += high * error(i, offset + 1);
-                }
-                let bounds = table.bounds(i, a).unwrap();
-                for (bound, direct) in bounds.iter().zip(direct) {
-                    assert!(
-                        (bound - direct).abs() < 1e-12,
-                        "lot {i}, a {a}: {bounds:?} {direct}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// "最小数学关闭证据" (#407 C), the same θ: the other side's order is
-    /// in the book with an unknown share θ ∈ [0, 1], J_0 = θ without the
-    /// target and J_a = θ + 0.02 with it. Ranged under one θ, the
-    /// difference is +0.02 at every θ; min J_a − max J_0 is −0.98, a
-    /// relaxation whose slack is the baseline's whole width.
-    #[test]
-    fn a_candidate_and_its_baseline_share_one_theta() {
-        let alone = [1.0, 0.0, 0.0];
-        let cells = |value: &dyn Fn(usize) -> f64| one_quantity_rows((0..9).map(value));
-        let with = cells(&|cell| alone[cell % 3] + 0.02);
-        let relative = cells(&|cell| alone[cell % 3] + 0.02 - alone[cell % 3]);
-        let baseline = cells(&|cell| alone[cell % 3]);
-        let exact = cells(&|_| 0.0);
-        let present = Marginals::one([(1.0, None), (0.0, None), (0.0, None)]);
-        let share = |theta: f64| [(theta, None), (0.0, None), (1.0 - theta, None)];
-        let mut other = Marginals::one(share(0.0));
-        other.states[1] = share(1.0);
-        other.count = 2;
-        let (mut vertices, mut work) = (Vec::new(), usize::MAX);
-        let mut range = |cells: &QuantityRows| {
-            let mut extremes = one_quantity_rows([0.0; 3]);
-            let mut state_bounds = one_quantity_rows([0.0; 9]);
-            let mut side_bounds = one_quantity_rows([0.0; 3]);
-            row_ranges(
-                [cells, cells, &exact],
-                1,
-                [true, false, false],
-                [true, false, true],
-                &present,
-                &other,
-                &mut vertices,
-                &mut extremes,
-                &mut state_bounds,
-                &mut side_bounds,
-                &mut work,
-            )
-            .unwrap();
-            [extremes[0][0], extremes[1][0]]
-        };
-        let (with, relative, baseline) = (range(&with), range(&relative), range(&baseline));
-        assert!(
-            (relative[0] - 0.02).abs() < 1e-15 && (relative[1] - 0.02).abs() < 1e-15,
-            "{relative:?}"
-        );
-        assert_eq!(baseline, [0.0, 1.0]);
-        let relaxed = with[0] - baseline[1];
-        assert!((relaxed + 0.98).abs() < 1e-15, "{relaxed}");
-        // The slack of the relaxation is at most the baseline's width.
-        assert!(relative[0] - relaxed <= baseline[1] - baseline[0] + 1e-15);
-    }
-
-    /// "最小数学关闭证据" (#407 B): a common level B of both plans' values
-    /// cancels in the action difference the scan forms (`relative_cells`,
-    /// then `row_ranges` under one θ of the other side's state): B + 0.030
-    /// against B + 0.010 is +0.020 at B = 0, 49.68 and 10⁶ alike, signed
-    /// with ε = 0.005 and unresolved with ε = 0.025; a cell without the
-    /// target is the baseline itself.
-    #[test]
-    fn a_common_level_cancels_in_the_action_difference() {
-        let present = Marginals::one([(1.0, None), (0.0, None), (0.0, None)]);
-        let share = |theta: f64| [(theta, None), (0.0, None), (1.0 - theta, None)];
-        let mut other = Marginals::one(share(0.0));
-        other.states[1] = share(1.0);
-        other.count = 2;
-        let (mut vertices, mut work) = (Vec::new(), usize::MAX);
-        for level in [0.0, 49.68, 1e6, 1e30] {
-            let low = one_quantity_rows([centered_branch(0.030, level, [level, 0.010], 1); 9]);
-            let change = one_quantity_rows([0.004; 9]);
-            let mut extremes = one_quantity_rows([0.0; 3]);
-            let mut state_bounds = one_quantity_rows([0.0; 9]);
-            let mut side_bounds = one_quantity_rows([0.0; 3]);
-            row_ranges(
-                [&low, &low, &change],
-                1,
-                [true, false, false],
-                [true, false, true],
-                &present,
-                &other,
-                &mut vertices,
-                &mut extremes,
-                &mut state_bounds,
-                &mut side_bounds,
-                &mut work,
-            )
-            .unwrap();
-            let [least, greatest, value] = [extremes[0][0], extremes[1][0], extremes[2][0]];
-            assert!(
-                (least - 0.020).abs() < 1e-9 && least == greatest,
-                "{level}: {least} {greatest}"
-            );
-            assert_eq!(value, 0.004);
-            let error = |value: f64| action_error(value, 0.5, 0.001).iter().sum::<f64>();
-            assert!(exceeds_error(least, error(value)), "{level}");
-            assert!(!exceeds_error(least, error(value + 0.020)), "{level}");
-        }
-        // 2d × spread, and never more than the whole spread.
-        assert_eq!(action_error(0.004, 0.5, 0.01), [0.004, 0.01_f64.next_up()]);
-        assert_eq!(action_error(0.0, 0.5, 0.75), [0.0, 0.5]);
-        assert!(!exceeds_error(f64::INFINITY, 0.0) && !exceeds_error(1.0, f64::NAN));
-    }
-
-    /// #409: the fold reads Σ_k P(F = k) V(n + s k, t) from the mixtures of
-    /// the two node rows of t's segment, the same as summing V over the
-    /// fills: either side's step, the last mass taking the whole tail at the
-    /// order's quantity, a row that fills nothing, an order of no lots, and
-    /// a fill that is certain (no mass at k = 0).
-    #[test]
-    fn a_fold_equals_the_sum_over_the_fills() {
-        let node = |node: usize, lots: i64, left_limit: bool| {
-            (lots * lots) as f64 * 0.01 + (node as f64 + 1.0) * 0.3 * lots as f64
-                - if left_limit { 0.07 * lots as f64 } else { 0.0 }
-        };
-        let value = |lots: i64, share: f64| {
-            let left = node(0, lots, false);
-            if share == 0.0 {
-                left
-            } else {
-                left + share * (node(1, lots, true) - left)
-            }
-        };
-        let mut work = usize::MAX;
-        let cases: [(&[f64], i64, usize); 6] = [
-            (&[1.0, 0.6, 0.25, 0.1, 0.03], 1, 3),
-            (&[1.0, 0.6, 0.25, 0.1, 0.03], -1, 3),
-            (&[1.0, 0.6, 0.25, 0.1, 0.03], -1, 4),
-            (&[1.0, 0.0, 0.0], 1, 2),
-            (&[1.0], -1, 0),
-            (&[1.0, 1.0, 0.4], 1, 2),
-        ];
-        for (tails, side, lots) in cases {
-            let fold = Fold::of(|k| tails[k], side, lots as i64, &mut work).unwrap();
-            let mass = |k: usize| {
-                if k < lots {
-                    tails[k] - tails[k + 1]
-                } else {
-                    tails[k]
-                }
-            };
-            assert!((fold.total - 1.0).abs() < 1e-15, "{tails:?}");
-            assert_eq!(
-                fold.masses.len(),
-                (0..=lots).filter(|&k| mass(k) > 0.0).count()
-            );
-            for inventory in [-3_i64, 0, 5] {
-                for share in [0.0, 0.37] {
-                    let direct: f64 = (0..=lots)
-                        .map(|k| mass(k) * value(inventory + side * k as i64, share))
-                        .sum();
-                    let left = fold
-                        .mix(inventory, |lots| Ok::<_, String>(node(0, lots, false)))
-                        .unwrap();
-                    let folded = if share == 0.0 {
-                        left
-                    } else {
-                        left + share
-                            * (fold
-                                .mix(inventory, |lots| Ok::<_, String>(node(1, lots, true)))
-                                .unwrap()
-                                - left)
-                    };
-                    assert!(
-                        (folded - direct).abs() < 1e-12,
-                        "{tails:?} {side} {lots} {inventory} {share}: {folded} {direct}"
-                    );
-                }
-            }
-            // A read outside the window is Unknown for the whole fold.
-            let outside = fold.masses[fold.masses.len() - 1].0;
-            assert!(
-                fold.mix(0, |lots| if lots == outside {
-                    Err(String::from("Unknown"))
-                } else {
-                    Ok(0.0)
-                })
-                .is_err()
-            );
-        }
-    }
-
-    /// #407 B: against the same order's reads without the target, only the
-    /// mass that the target's immediate fills leave at the cut's inventory
-    /// cancels (the same differences, the same weight); every moved mass
-    /// counts at both inventories, even where their error bounds are equal.
-    #[test]
-    fn only_the_unmoved_mass_of_the_other_sides_reads_cancels() {
-        let tails = [1.0, 0.5, 0.2, 0.05];
-        for errors in [[0.3, 0.7, 0.1, 0.9], [0.4, 0.4, 0.4, 0.4]] {
-            for lots in 1..=3_usize {
-                let mut shifted = Shifted::new(errors[0], tails[1]);
-                for k in 1..=lots {
-                    shifted.fill(tails[k], errors[k]);
-                }
-                let mass = |k: usize| {
-                    if k < lots {
-                        tails[k] - tails[k + 1]
-                    } else {
-                        tails[k]
-                    }
-                };
-                let reads: f64 = (0..=lots).map(|k| mass(k) * errors[k]).sum();
-                let moved: f64 = (1..=lots).map(|k| mass(k) * (errors[k] + errors[0])).sum();
-                assert!(
-                    (shifted.reads() - reads).abs() < 1e-15,
-                    "{lots}: {} {reads}",
-                    shifted.reads()
-                );
-                assert!(
-                    (shifted.moved() - moved).abs() < 1e-15,
-                    "{lots}: {} {moved}",
-                    shifted.moved()
-                );
-                // Never less than the moved mass's reads at the cut alone.
-                assert!(shifted.moved() >= tails[1] * errors[0] - 1e-15);
-            }
-        }
-        // No immediate fill: everything is common and cancels.
-        let unmoved = Shifted::new(0.3, 0.0);
-        assert_eq!((unmoved.reads(), unmoved.moved()), (0.3, 0.0));
-    }
-
-    /// #409: a candidate worth at most a plan at every inventory and under
-    /// every joint law, with a quota no less than the least, has its least
-    /// advantage over the support at most the plan's floor and, at the
-    /// inventory where it is smallest, its greatest at most the bound: a
-    /// floor that is not positive leaves nothing of the row to sign.
-    #[test]
-    fn an_out_of_reach_amendment_is_bounded_by_its_old_generation_alone() {
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 11) as f64 / (1_u64 << 53) as f64
-        };
-        let range = |low: f64, width: f64| Baseline {
-            row_width: 0.0,
-            value: [low, low + width],
-            reads: 0.0,
-            spread: 0.0,
-        };
-        for _ in 0..500 {
-            let corners = 1 + (next() * 3.0) as usize;
-            let keep: Vec<Baseline> = (0..corners)
-                .map(|_| range(next() - 0.5, next() * 0.3))
-                .collect();
-            let plan: Vec<Baseline> = (0..corners)
-                .map(|_| range(next() - 0.5, next() * 0.3))
-                .collect();
-            let quotas: Vec<[f64; 2]> = (0..corners)
-                .map(|_| {
-                    let low = next() * 0.1;
-                    [low, low + next() * 0.1]
-                })
-                .collect();
-            let least_quota = quotas
-                .iter()
-                .map(|quota| quota[0])
-                .fold(f64::INFINITY, f64::min);
-            let [bound, floor] = reach_ends(&plan, &keep, least_quota);
-            assert!(floor <= bound);
-            // The candidate: below the plan at each end, by any amount.
-            let candidate: Vec<[f64; 2]> = plan
-                .iter()
-                .map(|plan| {
-                    let low = plan.value[0] - next() * 0.2;
-                    [low, (plan.value[1] - next() * 0.2).max(low)]
-                })
-                .collect();
-            let least = (0..corners)
-                .map(|c| candidate[c][0] - keep[c].value[1] - quotas[c][1])
-                .fold(f64::INFINITY, f64::min);
-            let greatest = (0..corners)
-                .map(|c| candidate[c][1] - keep[c].value[0] - quotas[c][0])
-                .fold(f64::INFINITY, f64::min);
-            assert!(least <= floor + 1e-15, "{least} > {floor}");
-            assert!(greatest <= bound + 1e-15, "{greatest} > {bound}");
-        }
-    }
-
-    /// Final design §17 "冷启动拒单与相关性": a two-sided plan whose
-    /// exact value over the couplings, as a function of the acceptance
-    /// 1 − ρ shared by both Posts, is positive at both ends of the rejection
-    /// support and negative inside it. The row's bound is not positive, so
-    /// the plan cannot be selected; and it lies below the exact minimum at
-    /// every acceptance of the support.
-    #[test]
-    fn a_two_sided_plan_negative_inside_the_rejection_support_is_not_positive() {
-        // States 0 (live) and 2 (rejected); B_00 − B_02 − B_20 + B_22 = 1.
-        let mut branches = [0.0_f64; 9];
-        branches[0] = 0.8;
-        branches[2] = -0.05;
-        branches[6] = -0.05;
-        branches[8] = 0.1;
-        let (low, high) = (0.3_f64, 0.7_f64);
-        let marginal = |accepted: f64| [accepted, 0.0, 1.0 - accepted];
-        let mut vertices = Vec::new();
-        let mut work = usize::MAX;
-        let mut exact = |accepted: f64| -> f64 {
-            couplings(
-                marginal(accepted),
-                marginal(accepted),
-                &mut vertices,
-                &mut work,
-            )
-            .unwrap();
-            vertices
-                .iter()
-                .map(|coupling| {
-                    (0..9)
-                        .map(|cell| coupling[cell] * branches[cell])
-                        .sum::<f64>()
-                })
-                .fold(f64::INFINITY, f64::min)
-        };
-        assert!(
-            exact(low) > 0.0 && exact(high) > 0.0,
-            "{} {}",
-            exact(low),
-            exact(high)
-        );
-        let inside = (0..=400)
-            .map(|step| exact(low + (high - low) * step as f64 / 400.0))
-            .fold(f64::INFINITY, f64::min);
-        assert!(inside < 0.0, "{inside}");
-        let state = |accepted: f64| [(accepted, None), (0.0, None), (1.0 - accepted, None)];
-        let mut ends = Marginals::one(state(low));
-        ends.states[1] = state(high);
-        ends.count = 2;
-        let present = [true, false, true];
-        let cells = one_quantity_rows(branches);
-        let exact = one_quantity_rows([0.0; 9]);
-        let mut extremes = one_quantity_rows([0.0; 3]);
-        let mut state_bounds = one_quantity_rows([0.0; 9]);
-        let mut side_bounds = one_quantity_rows([0.0; 3]);
-        relaxed_row_bounds(
-            [&cells, &cells, &exact],
-            1,
-            present,
-            present,
-            &ends,
-            &ends,
-            &mut extremes,
-            &mut state_bounds,
-            &mut side_bounds,
-            &mut work,
-        )
-        .unwrap();
-        let bound = extremes[0][0];
-        assert!(bound <= inside + 1e-12, "{bound} > {inside}");
-        assert!(bound <= 0.0, "{bound}");
     }
 }

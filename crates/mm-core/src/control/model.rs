@@ -701,7 +701,7 @@ pub struct FeeResidualLaw {
     pub observed_mean_rate: Interval,
     pub observations: u64,
     /// Official schedule and contract unit mapping under which the mean was
-    /// observed. None on older checkpoints whose aggregate crossed schedules.
+    /// observed. An empty calibration has no schedule identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<super::reward::MakerFeeScheduleIdentity>,
 }
@@ -1124,46 +1124,10 @@ impl ConfirmationLatencyLaw {
         }).collect()
     }
 
-    /// `masses` of the resend law of a Cancel (`cancel_gone`). None before
-    /// the first answered Cancel.
-    pub fn cancel_gone_masses(&self) -> Option<Vec<AnswerMass>> {
-        self.cancel_gone.as_deref().map(Self::masses)
-    }
-
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
         self.operations.iter().chain(&self.answered).chain(&self.direct_answered).chain(self.amend_terminated.as_ref())
             .chain(self.cancel_gone.as_ref())
             .chain(self.rejected.iter().flatten())
-    }
-
-    /// The times at which the point answer laws of a Cancel and an Amend
-    /// step, increasing: an order whose command is in flight stays exposed
-    /// to one of them (#407 K6).
-    pub fn in_flight_knots(&self) -> Vec<f64> {
-        let mut knots: Vec<f64> = self.cancel_gone.iter().flatten().chain(&self.operations[2])
-            .chain(self.amend_terminated.iter().flatten()).chain(self.rejected[2].iter().flatten())
-            .map(|point| point.seconds).collect();
-        knots.sort_unstable_by(f64::total_cmp);
-        knots.dedup();
-        knots
-    }
-
-    /// The last step of `in_flight_knots`: past it no retained answer ends
-    /// a command's flight. Zero without retained Cancel or Amend evidence.
-    pub fn in_flight_seconds(&self) -> f64 {
-        self.in_flight_knots().last().copied().unwrap_or(0.0)
-    }
-
-    /// E[F(T)] of the point CDF F behind `points` at a random time T with
-    /// P(T ≥ s) = `reached(s)`: F steps by ΔF_i at its retained times s_i, so
-    /// E[F(T)] = Σ_i ΔF_i P(T ≥ s_i). `reached` is read at those times only.
-    fn point_cdf_over(points: &[ConfirmationLatencyPoint], reached: &dyn Fn(f64) -> f64) -> f64 {
-        let (mut total, mut before) = (0.0, 0.0);
-        for point in points {
-            total += (point.point - before) * reached(point.seconds);
-            before = point.point;
-        }
-        total
     }
 
     /// The rejection share of a new Post from the matured own Posts, a
@@ -1175,38 +1139,9 @@ impl ConfirmationLatencyLaw {
         self.basis[0].rejection_share.filter(|share| (0.0..=1.0).contains(share)).map(Interval::point)
     }
 
-    /// `rejected_point` over a random time, as `confirmed_point_over`.
-    pub fn rejected_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        self.rejected[Self::index(operation)].as_ref().map(|points| Self::point_cdf_over(points, reached))
-    }
-
     /// What the point law of `operation` rests on.
     pub fn basis(&self, operation: CommandOperation) -> &CommandLawBasis {
         &self.basis[Self::index(operation)]
-    }
-
-    /// E[P(applied and answered within T of the cut)] over a random time
-    /// T with P(T ≥ s) = `reached(s)` (#407 K2): the command's answer time
-    /// integrated against the time of a review node on the law's own steps.
-    /// None when the operation has no base law.
-    pub fn confirmed_point_over(&self, operation: CommandOperation, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        let points = &self.operations[Self::index(operation)];
-        (!points.is_empty()).then(|| Self::point_cdf_over(points, reached))
-    }
-
-    /// `terminated_point` over a random time, as `confirmed_point_over`.
-    pub fn terminated_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        self.amend_terminated.as_ref().map(|points| Self::point_cdf_over(points, reached))
-    }
-
-    /// Every time at which a point CDF of this law steps, increasing: the
-    /// nodes of an integral against it.
-    pub fn step_seconds(&self) -> Vec<f64> {
-        let mut seconds: Vec<f64> = self.laws().flatten().map(|point| point.seconds)
-            .filter(|seconds| seconds.is_finite()).collect();
-        seconds.sort_by(f64::total_cmp);
-        seconds.dedup();
-        seconds
     }
 
     /// Point P(applied and answered within `seconds` of the cut) (#407 K2),
@@ -1219,13 +1154,6 @@ impl ConfirmationLatencyLaw {
         Self::point_cdf(points, seconds)
     }
 
-    /// Point P(the venue rejected the command and answered within
-    /// `seconds` of the cut) (#409 M4). None before the operation's first
-    /// answer; zero everywhere when no answer of it was a rejection.
-    pub fn rejected_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
-        Self::point_cdf(self.rejected[Self::index(operation)].as_ref()?, seconds)
-    }
-
     /// Point P(the command is settled, whatever its outcome, within
     /// `seconds` of the cut) (`answered`, #409 M4): published from the base
     /// law before the operation's first answer. None without a base law.
@@ -1235,25 +1163,6 @@ impl ConfirmationLatencyLaw {
             return None;
         }
         Self::point_cdf(points, seconds)
-    }
-
-    /// Point P(a resting order has left the book within `seconds` of its
-    /// first Cancel's cut, refused Cancels sent again) (`cancel_gone`).
-    /// None before the first answered Cancel.
-    pub fn cancel_gone_point(&self, seconds: f64) -> Option<f64> {
-        Self::point_cdf(self.cancel_gone.as_ref()?, seconds)
-    }
-
-    /// `cancel_gone_point` over a random time, as `confirmed_point_over`.
-    pub fn cancel_gone_point_over(&self, reached: &dyn Fn(f64) -> f64) -> Option<f64> {
-        self.cancel_gone.as_ref().map(|points| Self::point_cdf_over(points, reached))
-    }
-
-    /// Point P(the venue terminated an amendment and answered within
-    /// `seconds` of the cut) (#407 K2). None before the first answered
-    /// amendment; zero everywhere when none was terminated.
-    pub fn terminated_point(&self, seconds: f64) -> Option<f64> {
-        Self::point_cdf(self.amend_terminated.as_ref()?, seconds)
     }
 
     /// The largest number of retained points of one law: the work of a
@@ -1494,14 +1403,10 @@ impl Model {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        let schema_supported = self.schema_version == MODEL_SCHEMA_VERSION
-            || (self.schema_version == 41 && self.execution.fee_residual.schedule.is_none())
-            || (self.schema_version == 40 && self.execution.fee_residual.is_zero());
-        if !schema_supported || !is_sha256(&self.contract_sha256) {
+        if self.schema_version != MODEL_SCHEMA_VERSION || !is_sha256(&self.contract_sha256) {
             return Err("unsupported model schema or contract identity".into());
         }
-        if self.schema_version == MODEL_SCHEMA_VERSION
-            && self.execution.fee_residual.observations > 0
+        if self.execution.fee_residual.observations > 0
             && self.execution.fee_residual.schedule.is_none()
         {
             return Err("booked-fee observations lack their official schedule identity".into());

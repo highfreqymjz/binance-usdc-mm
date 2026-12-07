@@ -786,10 +786,8 @@ impl ResponseScore {
 /// trade matched only against RPI liquidity serves no ordinary queue), then
 /// the offset-0 quantity bins of the channel's mark law in order, then its
 /// geometric tail. The learner keys its sums with `quantity_lots` and
-/// `category`, publishes classes from `categories`, and the kernel builds
-/// the service quantity law and its mark weights from the same classes
-/// (`control::kernel::ServicePmf::joint`), reading a class only through
-/// `PriceResponse::class_of`.
+/// `category` and publishes classes from `categories`. Consumers resolve
+/// the same class through `PriceResponse::class_of`.
 pub struct ClassKey;
 
 impl ClassKey {

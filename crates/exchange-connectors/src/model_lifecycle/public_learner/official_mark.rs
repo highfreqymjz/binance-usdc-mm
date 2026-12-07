@@ -1664,16 +1664,16 @@ impl Learning {
                     self.trade_marks.make_contiguous().sort_unstable_by_key(|trade|
                         (trade.record_sequence, trade.trade_id));
                     self.trade_clock = Some((ms, batch.record_sequence, batch.frame.receive_ns));
-                    for transition in self.depth_transitions.iter_mut().filter(|row| !row.trades_complete) {
+                    for transition in self.depth_transitions.iter_mut().filter(|transition| !transition.trades_complete) {
                         let from = self.trade_coverage_from_ms.map(|from|
-                            row.trade_coverage_from_ms.map_or(from, |prior| prior.max(from)));
+                            transition.trade_coverage_from_ms.map_or(from, |prior| prior.max(from)));
                         transition.trade_coverage_from_ms = from;
                         transition.trade_clock_through_ms = Some(ms);
                         transition.trade_clock_through_sequence = Some(batch.record_sequence);
                         transition.trade_clock_through_receive_ns = Some(batch.frame.receive_ns);
                         transition.trades_complete = from
-                            .is_some_and(|from| row.exchange_transaction_ms >= from)
-                            && ms > row.exchange_transaction_ms;
+                            .is_some_and(|from| transition.exchange_transaction_ms >= from)
+                            && ms > transition.exchange_transaction_ms;
                     }
                 }
             }
@@ -2105,7 +2105,7 @@ impl Learning {
             || self.depth_transitions.len() > mm_core::joint::response::DepthTransition::CAPACITY
             || self.trade_marks.len() > mm_core::joint::response::DepthTransition::MAX_LEVEL_CHANGES
             || self.trade_marks.iter().any(|trade| !trade.valid())
-            || self.trade_marks.windows(2).any(|pair|
+            || self.trade_marks.iter().collect::<Vec<_>>().windows(2).any(|pair|
                 (pair[0].record_sequence, pair[0].trade_id)
                     >= (pair[1].record_sequence, pair[1].trade_id))
             || self.trade_clock.is_some_and(|(ms, sequence, _)| sequence == 0

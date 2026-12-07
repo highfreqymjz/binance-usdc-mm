@@ -1,7 +1,7 @@
 //! Self-financing terminal valuation of the authorized exit policy.
 use super::{
     interval::Interval,
-    inventory::{InventoryTerminal, SolverWork, TerminalWealthMoments, reserve_solver_items},
+    inventory::{InventoryTerminal, SolverWork, reserve_solver_items},
     model::{Watermark, is_sha256},
     reward::{CAPITAL_SECONDS, MixtureScratch, REQUESTS, ValueVector},
 };
@@ -126,20 +126,6 @@ pub struct TerminalExitRow {
     /// Inventory at the beginning of the conditional path.
     pub inventory_lots: i64,
     pub opening_mark_money_per_lot: Interval,
-    /// Φ(s_T) = u·q_T·α(s_T), money: what the step rewards have credited
-    /// this arriving inventory above its Official Mark value, in the
-    /// prediction coordinate M̃ = M + α they are valued in (design K4;
-    /// `kernel::PointPrice`: α(s_T) = mid_T − M_T + Ψ(L; h_T)).
-    /// The terminal value is G(s_T) − Φ(s_T): subtracting it returns the
-    /// accumulated wealth to Official Mark accounting, where every branch
-    /// below is priced. Zero for a flat arrival.
-    pub arriving_potential_money: Interval,
-    /// Φ(s_T) computed in binary64 from the point inputs it is made of (the
-    /// touch, the Official Mark at its venue precision, the response's
-    /// memory term): the point the point disposal subtracts. None when an
-    /// input has no point. Never taken from `arriving_potential_money`,
-    /// whose outward rounding is that of its inputs' magnitude.
-    pub arriving_potential_point: Option<f64>,
     pub valuation: TerminalExitValuation,
 }
 
@@ -156,95 +142,9 @@ impl TerminalExitRow {
         Ok(())
     }
 
-    /// One branch's value less the arriving inventory's potential.
-    fn transformed_branch(&self, outcome: &TerminalExitOutcome, opening_mark_domain: Interval) -> Result<Option<ValueVector>> {
-        self.arriving_potential_money.validate()?;
-        if self.inventory_lots == 0 && self.arriving_potential_money != Interval::point(0.0) {
-            return Err("flat terminal arrival carries a potential".into());
-        }
-        outcome.valued_branch(self.inventory_lots, opening_mark_domain)?.map(|mut value| {
-            value.profit = value.profit.sub(self.arriving_potential_money)?;
-            Ok(value)
-        }).transpose()
-    }
-
-    /// The disposal under the point law (#407 K6, final design §10): the
-    /// probability-weighted branch values at the point opening Mark,
-    /// computed in binary64 from the branches' point inputs (probability,
-    /// fills, closing Mark, cash, fees, Funding, remainder), less the point
-    /// arrival potential. It exists only when every positive-mass branch's
-    /// inputs are points, those probabilities sum to one, and the result is
-    /// finite. A branch value is a small difference of large terms (marked
-    /// inventory against cash), so it is never read back from the outward
-    /// rounded enclosure of `valued_branch`, whose width is that of the
-    /// terms. An exit law that only bounds how the exit splits between its
-    /// branches, or the price of a later disposal, has no point: the
-    /// disposal is then Unknown to the reference, never the center of its
-    /// enclosure.
-    fn point_disposal(&self, opening_mark: Option<f64>) -> Option<ValueVector> {
-        let mark = opening_mark.filter(|mark| mark.is_finite() && *mark > 0.0)?;
-        let potential = self.arriving_potential_point.filter(|potential| potential.is_finite())?;
-        if self.inventory_lots == 0 && potential != 0.0 {
-            return None;
-        }
-        let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
-        let exact = |value: Interval| (value.lower == value.upper && value.lower.is_finite()).then_some(value.lower);
-        let mut total = [0.0_f64; 3];
-        let mut resources = ValueVector::zero().resources.map(|_| 0.0_f64);
-        let mut mass = 0.0;
-        for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
-            // The same reduce-only and support checks as the enclosure.
-            outcome.valued_branch(self.inventory_lots, Interval::point(mark)).ok()??;
-            let probability = exact(outcome.probability)?;
-            let (low, high) = outcome.net_fill_lots;
-            if low != high {
-                return None;
-            }
-            let closing_lots = self.inventory_lots.checked_add(low)? as f64;
-            let mut profit = closing_lots * exact(outcome.closing_mark_money_per_lot)? - self.inventory_lots as f64 * mark
-                + exact(outcome.gross_trade_cash)? - exact(outcome.fees)? + exact(outcome.funding)?
-                + exact(outcome.other_trading_cash)? - exact(outcome.operating_costs)? - potential;
-            let mut maker_notional = exact(outcome.maker_notional)?;
-            let mut running_risk = exact(outcome.running_risk)?;
-            let mut used = [0.0_f64; super::reward::RESOURCE_COUNT];
-            used[REQUESTS] = exact(outcome.requests)?;
-            used[CAPITAL_SECONDS] = exact(outcome.capital_seconds)?;
-            match &outcome.remainder {
-                TerminalRemainder::SettledFlat => {}
-                TerminalRemainder::Outstanding(Some(remainder)) => {
-                    profit += exact(remainder.profit)?;
-                    maker_notional += exact(remainder.maker_notional)?;
-                    running_risk += exact(remainder.running_risk)?;
-                    for (used, &component) in used.iter_mut().zip(&remainder.resources) {
-                        *used += exact(component)?;
-                    }
-                }
-                TerminalRemainder::Outstanding(None) => return None,
-            }
-            for (sum, component) in total.iter_mut().zip([profit, maker_notional, running_risk]) {
-                *sum += probability * component;
-            }
-            for (sum, component) in resources.iter_mut().zip(used) {
-                *sum += probability * component;
-            }
-            mass += probability;
-        }
-        // The branch probabilities are binary64 points of one law: the one
-        // branch mass rule (`reward::branch_mass_tolerance`).
-        ((mass - 1.0).abs() <= super::reward::branch_mass_tolerance(outcomes.len())
-            && total.iter().chain(&resources).all(|sum| sum.is_finite()))
-            .then_some(())?;
-        let mut value = ValueVector::zero();
-        value.profit = Interval::point(total[0]);
-        value.maker_notional = Interval::point(total[1]);
-        value.running_risk = Interval::point(total[2]);
-        value.resources = resources.map(Interval::point);
-        Some(value)
-    }
-
     fn inventory_terminal(
-        &self, opening_mark_domain: Interval, opening_mark_point: Option<f64>, scratch: &mut MixtureScratch,
-        work: &mut dyn SolverWork,
+        &self, opening_mark_domain: Interval,
+        scratch: &mut MixtureScratch, work: &mut dyn SolverWork,
     ) -> Result<InventoryTerminal> {
         self.check_opening_mark(opening_mark_domain)?;
         let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
@@ -252,37 +152,13 @@ impl TerminalExitRow {
         let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
         work.charge(count.saturating_mul(16 * (levels as usize + 1)))?;
         reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
-        let settled = outcomes.iter().all(|outcome| {
-            outcome.probability.upper == 0.0 || matches!(outcome.remainder, TerminalRemainder::SettledFlat)
-        });
         let outcomes = outcomes.iter().map(|outcome| {
-            let value = self.transformed_branch(outcome, opening_mark_domain)?
+            let value = outcome.valued_branch(self.inventory_lots, opening_mark_domain)?
                 .unwrap_or_else(ValueVector::zero);
             Ok((outcome.probability, value))
         }).collect::<Result<Vec<_>>>()?;
-        let mut disposal = ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)?;
-        let wealth = if settled {
-            work.charge(count.saturating_mul(4 * (levels as usize + 1)))?;
-            let support = outcomes.iter().filter(|(p, _)| p.upper > 0.0)
-                .map(|(_, value)| value.profit).reduce(Interval::hull)
-                .ok_or("terminal wealth lacks a supported branch")?;
-            reserve_solver_items::<(Interval, Interval)>(work, count)?;
-            let squares = outcomes.iter().map(|(p, value)| Ok((*p, value.profit.square()?)))
-                .collect::<Result<Vec<_>>>()?;
-            let second = scratch.interval(squares.iter().copied())?;
-            let moments = TerminalWealthMoments::from_bounds(disposal.profit, second, support)?;
-            disposal.profit = moments.mean;
-            Some(moments)
-        } else {
-            None
-        };
-        Ok(InventoryTerminal {
-            lots: self.inventory_lots,
-            disposal,
-            arriving_potential_money: self.arriving_potential_money,
-            point: self.point_disposal(opening_mark_point),
-            wealth,
-        })
+        let disposal = ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)?;
+        Ok(InventoryTerminal { lots: self.inventory_lots, disposal })
     }
 }
 
@@ -339,7 +215,6 @@ impl TerminalExitEvidence {
         rows: &[TerminalExitRow],
         lattice: std::ops::RangeInclusive<i64>,
         opening_mark_domain: Interval,
-        opening_mark_point: Option<f64>,
         work: &mut dyn SolverWork,
     ) -> Result<(Self, Vec<InventoryTerminal>)> {
         scope.validate()?;
@@ -356,13 +231,13 @@ impl TerminalExitEvidence {
         let mut values = Vec::with_capacity(rows.len());
         let mut scratch = MixtureScratch::default();
         for row in rows {
-            values.push(row.inventory_terminal(opening_mark_domain, opening_mark_point, &mut scratch, work)?);
+            values.push(row.inventory_terminal(opening_mark_domain, &mut scratch, work)?);
         }
         // The rows are identified by `scope.conditional_exit_law_sha256`,
         // the Learner's fingerprint of every input they are built from; the
         // rows themselves are never serialized for a fingerprint.
         let evidence = Self {
-            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v3", opening_mark_domain, &values))?,
+            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v5", opening_mark_domain, &values))?,
             opening_mark_money_per_lot: opening_mark_domain,
             scope,
         };
@@ -375,7 +250,7 @@ impl TerminalExitEvidence {
         if self.scope.operating_end_ns != operating_end_ns
             || self.opening_mark_money_per_lot.lower <= 0.0
             || self.terminal_values_sha256 != fingerprint(&(
-                "terminal-exit-reduce-only-values-v3", self.opening_mark_money_per_lot, values,
+                "terminal-exit-reduce-only-values-v5", self.opening_mark_money_per_lot, values,
             ))?
         {
             return Err("Unknown: terminal exit evidence differs from the continuation terminal values or deadline".into());

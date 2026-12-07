@@ -43,16 +43,8 @@
 //!   instance; if it is per vCPU this understates what is free, which only
 //!   makes background work yield more.
 //!
-//! A unit's CPU need is the thread CPU time its last completed run took. A
-//! solve that published what its stages completed before their time or the
-//! solver's resources ended them needs what that work shows: each stage's
-//! CPU over the share it completed (`ReferenceSolveReport::cpu_need_ns`),
-//! a bound from below. A run stopped for a resource does not measure the
-//! need, it only bounds it from below, and it is not started again until
-//! the host delivers more than it did to that run. The time a solve may take is the solver's own budget
-//! (`ResourceLimitedWork::budget`), the same function its deadline is set
-//! from, and inside it each stage's share follows the CPU it needed in the
-//! last solve (`SolvePlan`).
+//! Completed runs supply measured CPU needs. Interrupted runs provide
+//! lower bounds and wait for sufficient host capacity before retrying.
 //!
 //! A decision or the event thread never waits for a core the learning
 //! thread holds: that thread runs in the kernel's idle scheduling class, so
@@ -126,10 +118,6 @@ pub(crate) enum Kind {
     PublicCatchUp,
     /// One pass of the control solver (model, continuation, reference).
     ControlSolve,
-    /// The inventory reference with policy improvement (Howard iteration).
-    FullReference,
-    /// The published reference policy evaluated under a new cut's laws.
-    ReferenceEvaluation,
     /// Encoding and writing a routine Core and learning checkpoint.
     Checkpoint,
     /// Encoding and writing `model_lifecycle.json`.
@@ -140,7 +128,7 @@ pub(crate) enum Kind {
     LearningStatus,
 }
 
-const KINDS: usize = 9;
+const KINDS: usize = 7;
 
 impl Kind {
     pub(crate) fn name(self) -> &'static str {
@@ -148,8 +136,6 @@ impl Kind {
             Self::PublicFit => "public_fit",
             Self::PublicCatchUp => "public_catch_up",
             Self::ControlSolve => "control_solve",
-            Self::FullReference => "full_reference",
-            Self::ReferenceEvaluation => "reference_evaluation",
             Self::Checkpoint => "checkpoint",
             Self::LifecycleStatus => "lifecycle_status",
             Self::StatusFile => "status_file",
@@ -535,11 +521,6 @@ pub(crate) fn note_admitted(kind: Kind) {
     EPISODE[kind as usize].store(0, SeqCst);
 }
 
-/// Units of `kind` completed so far.
-pub(crate) fn units(kind: Kind) -> u64 {
-    UNITS[kind as usize].load(SeqCst)
-}
-
 fn slot() -> Option<MutexGuard<'static, ()>> {
     match SLOT.try_lock() {
         Ok(slot) => Some(slot),
@@ -689,7 +670,7 @@ impl Unit {
     /// The solve published what its stages completed, some stage of it
     /// ended by its time or the solver's resources: the CPU the unit took
     /// is not its need. `need_ns`, what the completed work shows the whole
-    /// solve needs (`ReferenceSolveReport::cpu_need_ns`), is the kind's need
+    /// solve needs, is the kind's need
     /// when it is more.
     pub(crate) fn short_of_need(&mut self, need_ns: Option<u64>) {
         self.need_ns = need_ns;
@@ -825,8 +806,6 @@ pub struct Kinds {
     pub public_fit: KindStatus,
     pub public_catch_up: KindStatus,
     pub control_solve: KindStatus,
-    pub full_reference: KindStatus,
-    pub reference_evaluation: KindStatus,
     pub checkpoint: KindStatus,
     pub lifecycle_status: KindStatus,
     pub status_file: KindStatus,
@@ -891,9 +870,6 @@ pub struct BackgroundStatus {
     pub oldest_pending_request_age_ns: Option<u64>,
     /// Solve requests replaced by a newer cut before they started.
     pub solve_requests_merged: u64,
-    /// The CPU need and solve budget the last control solve was admitted on.
-    pub solve_need_cpu_ns: Option<u64>,
-    pub solve_budget_ns: Option<u64>,
 }
 
 fn cores(ppm: u64) -> f64 {
@@ -962,8 +938,6 @@ pub(crate) fn status() -> BackgroundStatus {
             public_fit: KindStatus::read(Kind::PublicFit),
             public_catch_up: KindStatus::read(Kind::PublicCatchUp),
             control_solve: KindStatus::read(Kind::ControlSolve),
-            full_reference: KindStatus::read(Kind::FullReference),
-            reference_evaluation: KindStatus::read(Kind::ReferenceEvaluation),
             checkpoint: KindStatus::read(Kind::Checkpoint),
             lifecycle_status: KindStatus::read(Kind::LifecycleStatus),
             status_file: KindStatus::read(Kind::StatusFile),
@@ -975,8 +949,6 @@ pub(crate) fn status() -> BackgroundStatus {
         oldest_pending_request_age_ns: JOB_WAITING_SINCE_NS.load(SeqCst).checked_sub(1)
             .map(|since| elapsed_ns().saturating_sub(since)),
         solve_requests_merged: 0,
-        solve_need_cpu_ns: None,
-        solve_budget_ns: None,
     }
 }
 

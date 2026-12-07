@@ -8,21 +8,6 @@
 //! occupies. `ValueVector` carries (Maker notional, D, R, c) of one step;
 //! `OperatingConstraints::score` is the only place they are weighted.
 //!
-//! Coordinates. Accounts, risk R and Funding are in Official Mark M. The
-//! point path values D in the prediction coordinate M̃ = M + α of K1/K4:
-//! with the potential Φ(s) = u q α(s) the step earns D′ = D + Φ(s′) − Φ(s),
-//! which is what `StepReward` accumulates when its coordinate is M̃:
-//!
-//!   hold q over a segment:   u q (M̃′ − M̃)            [= u q ΔM + q u Δα]
-//!   fill s·f at p at M̃′:     u s f (M̃′ − p) − fee     [= u s f (M′ − p) − fee + u s f α′]
-//!
-//! so Σ D′ = Σ D + Φ(s_T) − Φ(s_0) along any path (the q u Δα of the holds
-//! and the u s f α′ of the fills telescope to u q_T α_T − u q_0 α_0). Values
-//! in that coordinate are V′ = V − Φ; the terminal value subtracts Φ(s_T)
-//! (`terminal::TerminalExitRow::arriving_potential_money`), which returns
-//! the accumulated wealth to Official Mark accounting. Φ(s_0) is common to
-//! every action of a cut.
-//!
 //! Order of events. A step is accumulated in the order its events happen:
 //! each `hold` charges the risk of the position carried before the next
 //! event, each `fill` changes the position for the holds that follow. A
@@ -218,6 +203,9 @@ impl ValueVector {
             ],
         })
     }
+    pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
+        self.combine(other, |left, right| left.clamp(right.lower, right.upper))
+    }
     /// The componentwise hull of two enclosures.
     pub fn hull(&self, other: &Self) -> Result<Self> {
         self.validate()?;
@@ -276,8 +264,8 @@ pub struct MakerFee {
     units_per_money: i128,
     /// Empirical booked-fee correction relative to the frozen official fee
     /// schedule, applied per unit of notional money.
-    /// Omit the zero default so legacy decision records reserialize byte for
-    /// byte while nonzero forecasts retain the calibration they froze.
+    /// Omit zero corrections in the journal encoding. Nonzero forecasts
+    /// carry the calibration frozen at decision time.
     #[serde(default = "zero_fee_residual", skip_serializing_if = "is_zero_fee_residual")]
     fee_residual_rate: Interval,
 }
@@ -328,9 +316,7 @@ impl MakerFee {
         }
     }
 
-    /// Apply history only when it was measured against the official
-    /// schedule frozen here. Unkeyed legacy averages remain reportable but
-    /// are not transferred across fee schedules.
+    /// Apply calibration measured under the official schedule frozen here.
     pub fn with_fee_residual_law(self, law: &super::model::FeeResidualLaw) -> Result<Self> {
         law.validate()?;
         if law.observations == 0
@@ -394,64 +380,6 @@ pub(super) fn execution_cash(mark_less_execution: Interval, side: i8, fee: Inter
         return Err("invalid execution side".into());
     }
     mark_less_execution.scale(f64::from(side))?.sub(fee)
-}
-
-/// One step's point reward accumulated in the order of its events (design
-/// K4; module documentation). Prices are in ticks of the coordinate the
-/// caller values the step in, positions in signed lots.
-#[derive(Debug, Clone, Copy)]
-pub struct StepReward {
-    money_per_lot_tick: f64,
-    position_lots: f64,
-    coordinate_ticks: f64,
-    profit: f64,
-    risk: f64,
-    maker_notional: f64,
-    requests: f64,
-    capital_seconds: f64,
-}
-
-impl StepReward {
-    /// A step that starts with `origin_lots` at coordinate price
-    /// `coordinate_ticks` and sends `requests` venue requests at its cut.
-    pub fn at(origin_lots: i64, coordinate_ticks: f64, money_per_lot_tick: f64, requests: f64) -> Self {
-        Self {
-            money_per_lot_tick, position_lots: origin_lots as f64, coordinate_ticks,
-            profit: 0.0, risk: 0.0, maker_notional: 0.0, requests, capital_seconds: 0.0,
-        }
-    }
-
-    /// The position carried over one segment of the step, before its next
-    /// event: the coordinate moves by `change_ticks`, the Official Mark
-    /// accumulates `mark_variance_ticks` (ticks²: Σ (ΔM)² of the segment in
-    /// expectation) and `capital_money` of margin is held for `seconds`.
-    pub fn hold(&mut self, change_ticks: f64, mark_variance_ticks: f64, capital_money: f64, seconds: f64) {
-        let exposure = self.money_per_lot_tick * self.position_lots;
-        self.profit += exposure * change_ticks;
-        self.risk += exposure * exposure * mark_variance_ticks;
-        self.capital_seconds += capital_money * seconds;
-        self.coordinate_ticks += change_ticks;
-    }
-
-    /// An own Maker fill of `lots` on `side` (+1 bought, −1 sold) at
-    /// `price_ticks`, at the coordinate the holds before it reached, paying
-    /// the signed total fee of this execution.
-    pub fn fill(&mut self, side: i8, lots: i64, price_ticks: i64, execution_fee: f64) {
-        let signed = f64::from(side) * lots as f64;
-        let price = price_ticks as f64;
-        self.profit += self.money_per_lot_tick * signed * (self.coordinate_ticks - price) - execution_fee;
-        self.maker_notional += self.money_per_lot_tick * lots as f64 * price;
-        self.position_lots += signed;
-    }
-
-    pub fn finish(self) -> ValueVector {
-        ValueVector {
-            maker_notional: Interval::point(self.maker_notional),
-            profit: Interval::point(self.profit),
-            running_risk: Interval::point(self.risk),
-            resources: [Interval::point(self.requests), Interval::point(self.capital_seconds)],
-        }
-    }
 }
 
 #[derive(Default)]
@@ -711,9 +639,8 @@ impl RawInterval {
 }
 
 /// Risk and resource shadow prices used by the operating constraint contract.
-/// Net profit is always scored at unit weight. A venue-window opportunity
-/// continuation prices its own request scarcity, so the request weight here
-/// must represent a separately authorized rate constraint.
+/// Net profit has unit weight. The request weight prices the authorized
+/// operating constraint, while actual venue windows determine eligibility.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingConstraints {
@@ -734,66 +661,14 @@ impl OperatingConstraints {
         }
         Ok(())
     }
-    /// r = D − μR − ν·c (design K4): the only weighting of a step's
-    /// components. A resource a continuation value already charged is not
-    /// charged again by the caller.
+    /// Apply the authorized risk and resource prices once to net profit.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
-        value.validate()?;
-        self.score_components(value.profit, value.running_risk, value.resources, |total, part, weight| {
-            total.sub(part.scale(weight)?)
-        })
-    }
-
-    pub(super) fn score_components<T>(
-        &self,
-        profit: T,
-        risk: T,
-        resources: [T; RESOURCE_COUNT],
-        subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
-    ) -> Result<T> {
         self.validate()?;
-        Self::apply_weights(profit, risk, resources, self.running_risk, &self.resources, subtract_weighted)
-    }
-
-    fn apply_weights<T>(
-        profit: T,
-        risk: T,
-        resources: [T; RESOURCE_COUNT],
-        risk_weight: f64,
-        resource_weights: &[f64],
-        subtract_weighted: impl Fn(T, T, f64) -> Result<T>,
-    ) -> Result<T> {
-        let mut score = subtract_weighted(profit, risk, risk_weight)?;
-        for (component, &weight) in resources.into_iter().zip(resource_weights) {
-            score = subtract_weighted(score, component, weight)?;
+        value.validate()?;
+        let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
+        for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
+            score = score.sub(component.scale(weight)?)?;
         }
         Ok(score)
-    }
-
-    /// Reference rows whose holding payoff already includes path risk.
-    pub(super) fn score_cash_and_resources(
-        profit: f64,
-        resources: [f64; RESOURCE_COUNT],
-        weights: [f64; RESOURCE_COUNT],
-    ) -> Result<f64> {
-        if weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
-            return Err("invalid resource weights".into());
-        }
-        let score = Self::apply_weights(profit, 0.0, resources, 0.0, &weights, |total, part, weight| {
-            Ok(total - part * weight)
-        })?;
-        score.is_finite().then_some(score).ok_or("non-finite economic score".into())
-    }
-
-    pub(super) fn score_point(
-        &self,
-        profit: f64,
-        risk: f64,
-        resources: [f64; RESOURCE_COUNT],
-    ) -> Result<f64> {
-        let score = self.score_components(profit, risk, resources, |total, part, weight| {
-            Ok(total - part * weight)
-        })?;
-        score.is_finite().then_some(score).ok_or("non-finite economic score".into())
     }
 }

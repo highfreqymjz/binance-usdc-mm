@@ -988,23 +988,6 @@ impl QueueBelief {
         Self { atoms: vec![(lots.max(0), 1.0)] }
     }
 
-    pub(crate) fn from_weighted_atoms(atoms: Vec<(i64, f64)>) -> Result<Self> {
-        let total = atoms.iter().map(|atom| atom.1).sum::<f64>();
-        if atoms.is_empty()
-            || !total.is_finite()
-            || total <= 0.0
-            || atoms.iter().any(|&(lots, mass)| {
-                lots < 0 || !(mass.is_finite() && mass > 0.0)
-            })
-        {
-            return Err("invalid weighted queue belief".into());
-        }
-        let mut belief = Self { atoms };
-        belief.settle();
-        belief.validate()?;
-        Ok(belief)
-    }
-
     pub fn validate(&self) -> Result<()> {
         let mass: f64 = self.atoms.iter().map(|atom| atom.1).sum();
         if self.atoms.is_empty()
@@ -1019,11 +1002,6 @@ impl QueueBelief {
 
     pub fn atoms(&self) -> &[(i64, f64)] {
         &self.atoms
-    }
-
-    /// Bytes held by the variable-length atom buffer, excluding the struct.
-    pub fn storage_bytes(&self) -> usize {
-        self.atoms.capacity().saturating_mul(std::mem::size_of::<(i64, f64)>())
     }
 
     pub fn mean(&self) -> f64 {

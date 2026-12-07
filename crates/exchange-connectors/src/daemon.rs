@@ -1177,7 +1177,6 @@ pub(crate) fn run_stoppable(
     io: VenueIo,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
-    let _foreground = mm_core::control::performance::Foreground::enter();
     config.validate()?;
     let execution = &config.execution;
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;

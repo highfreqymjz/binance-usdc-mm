@@ -535,7 +535,6 @@ impl Wealth {
 struct Resources {
     sample: Option<ResourceSample>,
     event_thread_cpu_ns: Option<u64>,
-    solver: mm_core::control::performance::SolverCounters,
 }
 use crate::model_lifecycle::resource_pressure::thread_cpu_ns;
 impl Resources {
@@ -543,7 +542,6 @@ impl Resources {
         Self {
             sample: log.resources(),
             event_thread_cpu_ns: thread_cpu_ns(),
-            solver: mm_core::control::performance::SolverCounters::read(),
         }
     }
     /// The change since `open`. CPU steal and memory pressure are separate
@@ -552,7 +550,6 @@ impl Resources {
     /// time tasks stalled on memory. `resource_sources` says which the host
     /// offered (`ResourceSample::*` bits); a source not offered has no field.
     fn change(&self, open: &Self, out: &mut Vec<(&'static str, i128)>) {
-        self.solver.record_delta(open.solver, out);
         if let (Some(now), Some(then)) = (self.event_thread_cpu_ns, open.event_thread_cpu_ns) {
             out.push(("event_thread_cpu_ns", i128::from(now.saturating_sub(then))));
         }

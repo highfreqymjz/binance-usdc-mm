@@ -18,7 +18,8 @@ use mm_core::{
             Model, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
-        snapshot::{ControlSnapshot, SNAPSHOT_SCHEMA_VERSION},
+        snapshot::ControlSnapshot,
+        kernel,
     },
     joint::controller::fingerprint,
     risk::OperatingAuthorization,
@@ -595,11 +596,6 @@ struct QueueLabelTrack {
 #[serde(deny_unknown_fields)]
 struct PendingQueueLabel {
     ended_ns: u64,
-    // Read legacy checkpoints, whose unvalidated terminal is not evidence.
-    #[serde(default, rename = "terminal_ms", skip_serializing)]
-    _legacy_terminal_ms: Option<u64>,
-    #[serde(default, rename = "filled_terminal", skip_serializing)]
-    _legacy_filled_terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_fill_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1037,8 +1033,6 @@ impl QueueRemovalCalibration {
                         .is_some_and(|order| order.filled_lots > 0);
                     self.pending_unreached.insert(key.clone(), PendingQueueLabel {
                         ended_ns: now_ns,
-                        _legacy_terminal_ms: None,
-                        _legacy_filled_terminal: false,
                         first_fill_ms,
                         settled_positive_terminal: None,
                         reconciled_terminal_by_ms: None,
@@ -2553,17 +2547,6 @@ struct ZeroTimeObservation {
     newly_booked_fills: usize,
     maker_notional_bounds_atoms: Option<(i128, i128)>,
     attempted_order_requests: u64,
-    inventory_reference: Option<ZeroTimeInventoryReference>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct ZeroTimeInventoryReference {
-    snapshot_sha256: String,
-    /// V(after) − V(before) at the clock, as a score (`InventoryValues::same_time_difference`).
-    inventory_value_delta: Interval,
-    wealth_excluding_funding_plus_inventory_profit_delta: Option<Interval>,
-    wealth_plus_inventory_profit_delta: Option<Interval>,
 }
 
 impl ZeroTimeObservation {
@@ -2632,34 +2615,6 @@ impl ZeroTimeObservation {
         }
         let wealth = |state: &State| state.marked_trading_wealth(clock_ns).and_then(|wealth| wealth.trading_wealth_18());
         let marked_wealth = wealth(before).zip(wealth(after)).and_then(|(start, end)| end.checked_sub(start));
-        let reference = (|| {
-            let snapshot = before.control.as_ref()?;
-            if !Arc::ptr_eq(snapshot, after.control.as_ref()?) || !snapshot.covers(clock_ns) || snapshot.expires_ns != end_ns {
-                return None;
-            }
-            let lot = before.config.contract.units().lot;
-            if lot <= 0 || inventory.0 % lot != 0 || inventory.1 % lot != 0 || lot != after.config.contract.units().lot {
-                return None;
-            }
-            let horizon = (end_ns - clock_ns) as f64 / 1e9;
-            let delta = snapshot.inventory_values.same_time_difference(inventory.0 / lot, inventory.1 / lot, horizon).ok()?;
-            let profit_delta = |wealth: i128| {
-                Interval::from_integer(wealth)
-                    .div_positive(Interval::from_integer(1_000_000_000_000_000_000)).ok()?
-                    .add(delta).ok()
-            };
-            // The ledger can receive a Funding receipt after its settlement atom.
-            let profit_excluding_funding = marked_wealth.zip(booked_funding)
-                .and_then(|(wealth, funding)| wealth.checked_sub(funding))
-                .and_then(profit_delta);
-            let profit_including_funding = marked_wealth.and_then(profit_delta);
-            Some(ZeroTimeInventoryReference {
-                snapshot_sha256: snapshot.sha256().ok()?,
-                inventory_value_delta: delta,
-                wealth_excluding_funding_plus_inventory_profit_delta: profit_excluding_funding,
-                wealth_plus_inventory_profit_delta: profit_including_funding,
-            })
-        })();
         Some(Self {
             from: Watermark { sequence: previous_sequence, chain_sha256: mm_core::journal::hex(&previous_hash) },
             through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
@@ -2674,7 +2629,6 @@ impl ZeroTimeObservation {
             newly_booked_fills: fills,
             maker_notional_bounds_atoms: maker_notional,
             attempted_order_requests: attempted_requests,
-            inventory_reference: reference,
         })
     }
 }
@@ -2947,7 +2901,7 @@ fn local_mark_risk(
             }
             response.prospective = scores.clone();
             if let Some(score) = scores.iter().find(|score| score.rejects(confidence, scores.len())) {
-                return Ok((response, operator.defect, Some(format!(
+                return Ok((response, Some(format!(
                     "prospective score rejects the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds the zero forecast by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths tested at confidence {confidence}",
                     score.receipts, score.seconds, score.excess_ticks_squared, score.excess_second_moment,
                     score.effective_intervals, scores.len(),
@@ -2963,42 +2917,12 @@ fn local_mark_risk(
                     response.numerical_check(&model.market.parameters, &memory.h)
                 });
             if let Err(reason) = numerical {
-                return Ok((response, operator.defect, Some(format!("conditional price response not numerically identified: {reason}"))));
+                return Ok((response, Some(format!("conditional price response not numerically identified: {reason}"))));
             }
-            Ok((response, operator.defect, None))
+            Ok((response, None))
         });
-    {
-        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
-            LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("official mark: variance {rate:?} ticks²/s");
-            match &formed {
-                Ok((response, defect, rejected)) => {
-                    if let Some(reason) = rejected {
-                        eprintln!("conditional price response not applied: {reason}");
-                    }
-                    eprintln!("conditional price response (per law channel: weight, mean g, attributed weight, its effective trades, of it in shared millisecond nodes, mean mid jump ticks, its standard error: class law forecasts: weight, mean ln p conditional, mean ln p by frequency alone): {:?}; operator defect {defect:e} over {horizon_seconds} s",
-                        response.impacts.iter().map(|impact| (impact.weight, impact.excitation_strength, impact.jump_weight,
-                            impact.effective_jump_events, impact.shared_node_weight, impact.jump_ticks, impact.jump_standard_error(),
-                            (impact.class_forecast_weight, impact.class_log_likelihood,
-                            impact.class_frequency_log_likelihood))).collect::<Vec<_>>());
-                    eprintln!("conditional price response by ordinary quantity class (per law channel: from lots, weight, mean lots, P(touch changes), mean g, attributed weight, its effective trades, mean mid jump ticks, its standard error, forecast weight, mean forecast error ticks, mean squared forecast error ticks², tilt θ per covariate): {:?}",
-                        response.classes.iter().map(|classes| classes.iter().map(|class| (class.lower_lots, class.weight,
-                            class.mean_lots, class.touch_change(), class.excitation_strength, class.jump_weight,
-                            class.effective_jump_events, class.jump_ticks, class.jump_standard_error(),
-                            (class.forecast_weight, class.forecast_error_ticks, class.forecast_error_ticks_squared), &class.tilt))
-                            .collect::<Vec<_>>()).collect::<Vec<_>>());
-                }
-                Err(reason) => eprintln!("conditional price response unavailable: {reason}"),
-            }
-            eprintln!("conditional price response prospective scores by interval length (Official Mark receipts, weight, effective intervals, mean seconds, mean realized² ticks², mean squared error ticks², excess over zero forecast ticks², mean squared excess ticks⁴, mean M̃ increment ticks, mean squared M̃ increment ticks², slope of the M̃ increment on the starting potential): {:?}",
-                scores.iter().map(|score| (score.receipts, score.weight, score.effective_intervals, score.seconds, score.realized_ticks_squared,
-                    score.error_ticks_squared, score.excess_ticks_squared, score.excess_second_moment,
-                    score.increment_ticks, score.increment_ticks_squared, score.increment_slope)).collect::<Vec<_>>());
-        }
-    }
     let (price_response, price_response_unavailable) = match formed {
-        Ok((response, _, rejected)) => (Some(response), rejected),
+        Ok((response, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
     let receipt_pairs = official_mark.receipt_pairs_at(through.sequence, state.clock_ns)?;
@@ -3700,12 +3624,23 @@ impl LearnerState {
         let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
         let previous = self.previous;
         self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
-        let execution = &mut self.execution;
-        let cut = match event {
-            Event::Decision { record, .. } if before.sequence == record.sequence => Some(before.as_ref()),
-            Event::Decision { record, .. } => execution.revaluations.decision_cut(record.sequence),
-            _ => None,
+
+        // Compute cut first - we need to clone the State to avoid borrow conflict
+        let cut: Option<Arc<State>> = if let Event::Decision { record, .. } = event {
+            if before.sequence == record.sequence {
+                Some(Arc::clone(before))
+            } else {
+                // Get the cut as a reference, then clone to own it
+                let revaluations = &self.execution.revaluations;
+                revaluations.decision_cut(record.sequence).map(|s| Arc::new((*s).clone()))
+            }
+        } else {
+            None
         };
+
+        // Now we can mutably borrow execution
+        let execution = &mut self.execution;
+
         let (fills, repeated_history_fills) = queue_entry::booked_fills(before, event, after, |key| {
             execution.entry.needs_fill_history(key)
                 || execution.queue_removal.pending_unreached.contains_key(key)
@@ -3713,7 +3648,7 @@ impl LearnerState {
         let zero_fill_terminals = after.settled_native_terminals().iter()
             .filter(|terminal| terminal.filled == 0)
             .map(|terminal| (&terminal.order, terminal.transaction_ms)).collect();
-        execution.entry.observe(before, event, after, cut, &fills, &zero_fill_terminals);
+        execution.entry.observe(before, event, after, cut.as_deref(), &fills, &zero_fill_terminals);
         execution.entry.observe_censored_fills(after, &repeated_history_fills);
         let records = mm_core::learning::execution_increments(before, event, after)?;
         for record in &records {
@@ -3723,7 +3658,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after, cut, &execution.entry)?;
+        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry)?;
         execution.commands.observe_channel(event);
         execution.revaluations.observe(before, event, after);
         if matches!(event, Event::Restart) {
@@ -3731,7 +3666,7 @@ impl LearnerState {
         }
         if let Some(request) = self.continuation_refresh.as_mut() {
             let applies = if let Some(snapshot) = after.control.as_ref()
-                .filter(|value| value.covers_source(after.clock_ns) && !value.review_expired(after.clock_ns))
+                .filter(|value| value.covers(after.clock_ns) && !value.review_expired(after.clock_ns))
             {
                 if before.control.as_ref().is_some_and(|prior| Arc::ptr_eq(prior, snapshot))
                     || request.matches_snapshot(snapshot)?
@@ -3742,7 +3677,7 @@ impl LearnerState {
                     && prior.authorization_sha256 == snapshot.authorization_sha256
                     && prior.market_scope_sha256 == snapshot.market_scope_sha256
                     && prior.continuation.operating_end_ns == snapshot.continuation.operating_end_ns
-                    && prior.inventory_values.lots() == snapshot.inventory_values.lots()
+                    && prior.continuation.inventory_boundary.lots().eq(snapshot.continuation.inventory_boundary.lots())
                     && request.matches_snapshot(prior)?
                 {
                     // This solve started before the decision that requested a refresh.
@@ -3997,13 +3932,6 @@ struct Status<'a> {
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
-    /// How the published reference's solve ended: its stop reason, scan and
-    /// materialization coverage, conditioning, and the ordering check of an
-    /// evaluation (`ReferenceSolveReport`).
-    reference_solve: Option<&'a mm_core::control::inventory::ReferenceSolveReport>,
-    /// Reference solves with no result at all, by kind, and the last reason.
-    reference_solve_failures: &'a BTreeMap<&'static str, u64>,
-    last_reference_solve_failure: Option<&'a str>,
     /// The own-order evidence the model in force holds and the statistics do
     /// not: while set, that model keeps its execution law.
     execution_law_withheld: Option<&'a str>,
@@ -4037,7 +3965,6 @@ pub(super) enum Awaits {
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
-    reference_cache: mm_core::control::smdp::ReferenceSolveCache,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4053,36 +3980,9 @@ pub(super) struct ControlSolver {
     reconciliation_unapplied: bool,
     /// The funded domain's largest |q| the last solve needed tracked.
     exit_depth_required: Option<usize>,
-    /// The last policy improvement was stopped by its own need (`deadline`)
-    /// on these inputs (`SolveJob::inputs_epoch`) with this budget left
-    /// (ns): it is not tried again until the inputs change or more budget
-    /// is left. Cleared when an improvement completes.
-    improvement_overran: Option<(u64, u64)>,
-    /// The last evaluation of the published policy left a state whose
-    /// ordering it could not prove (`ReferenceSolveReport::improvement_wanted`).
-    ordering_unproven: bool,
-    /// Reference solves that returned no result at all, by kind
-    /// (`evaluation`, `improvement`), and the last one's reason.
-    reference_failures: BTreeMap<&'static str, u64>,
-    last_reference_failure: Option<String>,
-    /// The last solve built a reference some stage of which ended at its
-    /// time or at the solver's resources (`ReferenceSolveReport`): its CPU
-    /// bounds a complete pass's need only from below.
-    reference_stopped_by_budget: bool,
 }
 
 impl ControlSolver {
-    /// Whether the last evaluation of the published policy could not prove
-    /// its ordering: improvement has economic value (#407 K5).
-    pub(super) fn ordering_unproven(&self) -> bool {
-        self.ordering_unproven
-    }
-
-    /// Whether the last solve's reference was stopped by its budget.
-    pub(super) fn take_reference_stopped_by_budget(&mut self) -> bool {
-        std::mem::take(&mut self.reference_stopped_by_budget)
-    }
-
     /// The lots the disposal depth law must track for the funded
     /// continuation this solve built, for the host to apply to the
     /// observing statistics (`LearnerState::require_exit_depth`).
@@ -4107,12 +4007,7 @@ impl ControlSolver {
         official_mark: &super::public_learner::official_mark::Learning,
         memory_continuity_interrupted: bool,
         status_path: &Path,
-        inputs_epoch: u64,
     ) -> Result<Option<Arc<Publication>>> {
-        let mut improvement_overran = self.improvement_overran.take();
-        let mut ordering_unproven = self.ordering_unproven;
-        let mut reference_failures = std::mem::take(&mut self.reference_failures);
-        let mut last_reference_failure = self.last_reference_failure.take();
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
@@ -4415,7 +4310,7 @@ impl ControlSolver {
             // A newer model replaces it only together with its own control.
             // The pass renews the bundle in force once its renewal is due
             // (`ControlSnapshot::renewal_due`, counted from the cut its values
-            // were solved at, transported or not); before that it solves the
+            // were solved at); before that it solves the
             // newest candidate, which is released only with a snapshot. So a
             // model change never ends the control in force, and a run of
             // changes never postpones its renewal: each pass rebuilds the
@@ -4508,6 +4403,7 @@ impl ControlSolver {
                     authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
                         .map_err(|_| "control publication exceeds address space")?,
                 )?;
+                let maximum_solver_work = solver.maximum_solver_work;
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
                     // The disposal law's work, on the solve's own budget and
                     // the deadline of the publication it serves: the
@@ -4518,28 +4414,87 @@ impl ControlSolver {
                     let applicable_until = scope.operating_end_ns.min(next_settlement_ns)
                         .min(clock.valid_until_ns.unwrap_or(state.clock_ns));
                     let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
-                        solver.maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
+                        maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
                         mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, applicable_until),
                     )?;
                     exit_value::rows(
                         state, m, &through, scope, mark_variance_point,
-                        // A response the evidence declares not applicable
-                        // values nothing at the terminal cut either.
-                        official_mark.as_ref().ok()
-                            .filter(|evidence| evidence.price_response_unavailable.is_none())
-                            .and_then(|evidence| evidence.price_response.as_ref()),
                         &current.exit_depth, excluded.as_ref(), &mut work,
                     )
                 });
+                // Extract scope from terminal Result
+                let terminal_scope = terminal.as_ref().ok().and_then(|(scope, _rows)| Some(scope.clone()));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
                     funding,
                     solver,
                 };
-                state.local_continuation_from_facts(
+                let mut continuation = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
-                ).map(Arc::new)
+                )?;
+
+                // Compute reference values using Markov Reward propagation
+                if let Some(scope) = terminal_scope
+                    && let Some(constraints) = current.constraints.as_ref()
+                {
+                    // Get market state for memory_h and features
+                    let market_state = state.market.as_ref().ok_or("market state missing")?;
+                    let memory_h = market_state.memory.h.clone();
+                    let features = market_state.features.clone();
+                    let touch = state.external_touch()?;
+                    let kernel_horizon_seconds = (scope.operating_end_ns.saturating_sub(state.clock_ns)) as f64 / 1e9;
+
+                    // Get price_response from the official mark risk if available
+                    let price_response = continuation.official_mark_risk.as_ref()
+                        .and_then(|evidence| evidence.price_response.as_ref());
+
+                    // Create a new work budget for reference values computation
+                    let mut ref_work = mm_core::control::inventory::ResourceLimitedWork::new(
+                        maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
+                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, scope.operating_end_ns),
+                    )?;
+
+                    let review = mm_core::control::kernel::InventoryReview::live(
+                        &mm_core::control::kernel::KernelInput {
+                            now_ns: state.clock_ns,
+                            law: &m.market,
+                            execution: &m.execution,
+                            memory_h: &memory_h,
+                            features: &features,
+                            touch: touch.clone(),
+                            horizon_seconds: kernel_horizon_seconds,
+                            price_response,
+                        },
+                        scope.operating_end_ns,
+                        scope.operating_end_ns, // review end = operating end for reference solve
+                        &mut ref_work,
+                    )?;
+                    let kernel_input = mm_core::control::kernel::KernelInput {
+                        now_ns: state.clock_ns,
+                        law: &m.market,
+                        execution: &m.execution,
+                        memory_h: &memory_h,
+                        features: &features,
+                        touch: touch.clone(),
+                        horizon_seconds: kernel_horizon_seconds,
+                        price_response,
+                    };
+                    let control_inputs = state.control_inputs(state.clock_ns)?;
+                    let reference_values = continuation.inventory_boundary.compute_reference_values(
+                        &review,
+                        &control_inputs,
+                        &kernel_input,
+                        constraints,
+                        scope.operating_end_ns,
+                        state.clock_ns,
+                        1.0, // 1 second step size
+                        &mut ref_work,
+                    )?;
+                    continuation.set_reference_values(reference_values);
+                }
+
+                Ok(Arc::new(continuation))
             })).transpose();
             let continuation = match continuation {
                 Ok(Some(fresh)) => {
@@ -4570,31 +4525,8 @@ impl ControlSolver {
             let operating = authorization.zip(solve_cut.as_ref())
                 .zip(continuation.as_ref())
                 .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
-            if serving {
-                // `snapshot` is the reference in force, unchanged. The queue
-                // positions the live decision found missing from its queue
-                // law's held table are solved here, off the decision worker
-                // (`State::solve_requested_queue_cover`), on the law in force,
-                // as an evaluation unit when one is free: every round the
-                // reference serves, so the next decision reads them. A round
-                // that solves the reference publishes a new law that carries
-                // the positions asked of the one it replaces from the start
-                // (`State::solve_inventory_reference`, R3: background requests
-                // merged, the coverage still applicable kept), so the old law
-                // is not solved then, and the round's time is the reference's.
-                if let Some(published) = last_snapshot
-                    .filter(|reference| reference.authorization_sha256 == authorization_sha256)
-                    .map(|reference| reference.continuation.as_ref())
-                    .filter(|published| mm_core::engine::State::queue_cover_requested(published))
-                    && let Some((_, _, state)) = solve_cut.as_ref()
-                    && let Some((_slot, _unit)) = super::background::try_unit(super::background::Kind::ReferenceEvaluation, None)
-                    && let Err(reason) = super::resource_pressure::with_solver_memory(|| state.solve_requested_queue_cover(
-                        state.clock_ns, m, published, std::time::Instant::now(), super::resource_pressure::check_solver_memory,
-                    ))
-                {
-                    eprintln!("queue cover requested by the live decision not solved: {reason}");
-                }
-            } else if let Some((authorization, (seq, hash, state), continuation)) = operating
+            if !serving
+                && let Some((authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
                 let evidence_through = Watermark {
@@ -4605,19 +4537,6 @@ impl ControlSolver {
                     let evidence_until_ns = m.expires_ns
                         .min(continuation.valid_until_ns)
                         .min(continuation.operating_end_ns);
-                    let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
-                    let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
-                    {
-                        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        if now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
-                            LAST.store(now_ns, std::sync::atomic::Ordering::Relaxed);
-                            let left = |until: u64| until as i128 - now_ns as i128;
-                            eprintln!("control validity from cut: model {} continuation {} (from {}) refresh {} ms; cut age at publish {} ms",
-                                left(m.expires_ns) / 1_000_000, left(continuation.valid_until_ns) / 1_000_000,
-                                left(continuation.valid_from_ns) / 1_000_000, refresh_ns.saturating_mul(2) / 1_000_000,
-                                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |wall| wall.as_nanos() as i128 - now_ns as i128) / 1_000_000);
-                        }
-                    }
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
                         previous.active_model_sha256() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
@@ -4628,248 +4547,26 @@ impl ControlSolver {
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
-                    // Policy improvement at this cut is due when the reference
-                    // cannot be kept as it is, when a decision asked for
-                    // evidence past its own, or at its renewal. A transported
-                    // reference is not by itself a reason: it is the published
-                    // policy evaluated under the newer law, which serves the
-                    // fast path until the renewal of its source (K5).
-                    let refresh = !incumbent_usable || last_snapshot.is_some_and(|previous| {
-                        previous.renewal_due(now_ns)
-                            || current.continuation_refresh.as_ref()
-                                .is_some_and(|request| !previous.evidence_through.covers(&request.through))
-                    });
                     if !incumbent_usable {
                         snapshot = None;
                     }
-                    let transport_source = last_snapshot.filter(|previous| {
-                        (refresh || previous.active_model_sha256() != sha.as_str())
-                            && previous.authorization_sha256 == authorization_sha256
-                            && previous.constraints == constraints
-                            && previous.covers_source(now_ns)
-                            && !previous.review_expired(now_ns)
-                    });
-                    let reuse_reference = |previous: &ControlSnapshot| -> Result<Option<ControlSnapshot>> {
-                        if state.inventory_lattice(
-                            now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
-                        ).and_then(|lattice| previous.inventory_values.require_lattice_coverage(&lattice)).is_err()
-                        {
-                            return Ok(None);
-                        }
-                        let same_active_model = previous.active_model_sha256() == sha.as_str();
-                        let newer_evidence = evidence_through.sequence > previous.active_evidence_through().sequence;
-                        let reused = if same_active_model && !newer_evidence {
-                            if previous.transport.is_none() || !previous.covers(now_ns) {
-                                return Ok(None);
-                            }
-                            previous.clone()
-                        } else {
-                            let valuation_cut = state.working_transition_cut()?;
-                            // The published values keep their terminal disposal
-                            // and Funding cash: a transport exists only where
-                            // the fresh inputs have the same ones.
-                            let Ok(transported) = previous.try_transport(
-                                m, sha, &evidence_through, valuation_cut, Arc::clone(continuation),
-                            ) else {
-                                return Ok(None);
-                            };
-                            transported
-                        };
-                        if state.check_control_publication_order(&reused, now_ns).is_err()
-                            || state.check_inventory_funding(m, &reused, now_ns).is_err()
-                        {
-                            return Ok(None);
-                        }
-                        Ok(Some(reused))
-                    };
-                    // The source reference a solve at this cut starts from: the
-                    // published one under this authorization, on its own lattice
-                    // (the engine checks the lattice). Its published policy is
-                    // evaluated under this cut's laws first (K5: fixed-policy
-                    // evaluation serves the next fast-path reference), and
-                    // improvement, when it runs, starts from that policy.
-                    let source = last_snapshot.filter(|previous| {
-                        previous.authorization_sha256 == authorization_sha256
-                            && matches!(&previous.continuation.approximation,
-                                mm_core::control::snapshot::ContinuationApproximation::LocalReview { .. })
-                    }).map(|previous| previous.continuation.as_ref());
-                    // Improvement is due at the renewal, when the reference
-                    // cannot be kept, when a decision asked for evidence past
-                    // its own, or when the last evaluation could not prove the
-                    // published ordering (`ReferenceSolveReport::improvement_wanted`:
-                    // improvement has economic value there).
-                    let improvement_due = (refresh || ordering_unproven) && m.evidence_covered_by(&evidence_through);
-                    // Before that, a model, evidence or priced-domain change is
-                    // answered by evaluating the published policy at this cut.
-                    let evaluation_due = !improvement_due && source.is_some() && transport_source.is_some();
-                    // Policy improvement is worth starting only if it can
-                    // finish before the solver's own deadline: the CPU its
-                    // last completed run took, at the rate the host delivers
-                    // now, against what is left of the solver's budget (the
-                    // same `ResourceLimitedWork::budget` its deadline is set
-                    // from). When it cannot, the published policy is evaluated
-                    // at this cut instead (or, without a source to evaluate,
-                    // transported), within that reference's own validity. Only
-                    // a pass left without any reference attempts the
-                    // improvement anyway, inside its deadline, unless the last
-                    // attempt was stopped for want of CPU and the host delivers
-                    // no more now (`background::stopped_shortage`, in
-                    // `try_unit`). An improvement its own need overran
-                    // (`deadline`: the CPU it received was the whole budget) is
-                    // not tried again on the same inputs unless more budget is
-                    // left now: it would overrun again.
-                    let improvement_budget = mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns);
-                    let left_ns = u64::try_from(improvement_budget.saturating_sub(solve_started.elapsed()).as_nanos())
-                        .unwrap_or(u64::MAX);
-                    let overran_before = improvement_overran
-                        .is_some_and(|(epoch, budget_ns)| epoch == inputs_epoch && left_ns <= budget_ns);
-                    let improvement_refused = if !improvement_due {
-                        None
-                    } else if overran_before {
-                        Some(super::background::Shortage::Deadline)
-                    } else {
-                        super::background::need(super::background::Kind::FullReference, left_ns)
-                            .and_then(|need| super::background::shortage(Some(need)))
-                    };
-                    if let Some(cause) = improvement_refused {
-                        super::background::note_deferred(super::background::Kind::FullReference, cause);
-                    }
-                    // The unit this pass solves in: improvement, or the
-                    // evaluation of the published policy.
-                    let solve_slot = if improvement_due && improvement_refused.is_none() {
-                        super::background::try_unit(super::background::Kind::FullReference, None).map(|unit| (unit, true))
-                    } else if (evaluation_due || improvement_due) && source.is_some() {
-                        super::background::try_unit(super::background::Kind::ReferenceEvaluation, None).map(|unit| (unit, false))
-                    } else {
-                        None
-                    };
-                    let inventory_values = if let Some(((_slot, mut unit), improve)) = solve_slot {
-                        let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
-                            now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
-                            valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, source, improve,
-                            &mut self.reference_cache,
-                        ));
-                        let report = result.as_ref().ok()
-                            .and_then(|(certified, _)| certified.as_ref())
-                            .and_then(|certified| match &certified.approximation {
-                                mm_core::control::snapshot::ContinuationApproximation::LocalReview { solve, .. } => Some(Arc::clone(solve)),
-                                _ => None,
-                            });
-                        // A reference some stage of which its time or the
-                        // solver's resources ended is published, and is an
-                        // overrun all the same: the same inputs with no more
-                        // budget would end there again.
-                        let stopped_by_budget = report.as_ref().is_some_and(|solve| solve.stopped_by_budget());
-                        self.reference_stopped_by_budget = stopped_by_budget;
-                        // The CPU it took is not its need: the kind needs what
-                        // the work its stages completed shows (R3 §16.3).
-                        if stopped_by_budget {
-                            unit.short_of_need(report.as_ref().and_then(|solve| solve.cpu_need_ns()));
-                        }
-                        // Only an evaluation sets the unproven ordering; an
-                        // improvement that ran to its end answers it on these
-                        // inputs, whichever result was kept (the evaluated one
-                        // carries that evaluation's own check), so it is not
-                        // asked again until a later evaluation finds one.
-                        if improve {
-                            if result.is_ok() && !stopped_by_budget {
-                                ordering_unproven = false;
-                            }
-                        } else if let Some(solve) = &report {
-                            ordering_unproven = solve.improvement_wanted();
-                        }
-                        if improve {
-                            if stopped_by_budget {
-                                improvement_overran = Some((inputs_epoch, left_ns));
-                            } else if result.is_err() {
-                                // The solver's own deadline, by its own budget.
-                                if unit.overran(solve_started, improvement_budget) == Some(super::background::Shortage::Deadline) {
-                                    improvement_overran = Some((inputs_epoch, left_ns));
-                                }
-                            } else {
-                                improvement_overran = None;
-                            }
-                        } else if result.is_err() {
-                            let _ = unit.overran(solve_started, improvement_budget);
-                        }
-                        match result {
-                            Ok(solved) => Some(solved),
-                            // A whole solve without a published result (a
-                            // stage's deadline inside the SMDP, an evaluation
-                            // refused): counted apart from the stages a
-                            // published reference reports.
-                            Err(reason) => {
-                                let kind = if improve { "improvement" } else { "evaluation" };
-                                *reference_failures.entry(kind).or_default() += 1;
-                                last_reference_failure = Some(format!("{kind}: {reason}"));
-                                current.last_refusal = Some(format!("inventory continuation: {reason}"));
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let mut published_at_cut = false;
-                    if let Some((certified, inventory_values)) = inventory_values {
-                        let publishable = certified.map(Arc::new).or_else(|| {
-                            matches!(
-                                &continuation.approximation,
-                                mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat
-                            ).then(|| Arc::clone(continuation))
-                        });
-                        if let Some(publishable) = publishable {
-                            let next = ControlSnapshot {
-                                sha256_cache: Default::default(),
-                                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                                model_sha256: sha.clone(),
-                                market_scope_sha256: ControlSnapshot::market_scope(m)?,
-                                authorization_sha256: authorization_sha256.clone(),
-                                valuation_cut_sha256: state.working_transition_cut()?,
-                                published_at_ns: now_ns,
-                                valid_until_ns,
-                                expires_ns: m.expires_ns,
-                                evidence_through: evidence_through.clone(),
-                                review_seconds: authorization.review_seconds,
-                                continuation: publishable,
-                                inventory_values: inventory_values.into(),
-                                constraints: constraints.clone(),
-                                transport: None,
-                            };
-                            snapshot = Some(next);
-                            published_at_cut = true;
-                        } else {
-                            current.last_refusal = Some("Unknown: renewal continuation has no publication certificate".into());
-                        }
-                    }
-                    // Without a published solve at this cut (no source to
-                    // evaluate, no budget, or the solve refused) the published
-                    // reference is transported to this cut where it still
-                    // applies.
-                    if !published_at_cut
-                        && let Some(previous) = transport_source
-                        && let Some(reused) = reuse_reference(previous)?
-                    {
-                        snapshot = Some(reused);
-                    }
-                    if !published_at_cut && let Some(candidate) = snapshot.as_ref() {
+                    if let Some(candidate) = snapshot.as_ref() {
                         let coverage = state.inventory_lattice(
                             now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
-                        ).and_then(|lattice| candidate.inventory_values.require_lattice_coverage(&lattice));
+                        ).and_then(|lattice| candidate.continuation.inventory_boundary.require_lattice_coverage(&lattice));
                         if let Err(reason) = coverage {
                             snapshot = None;
                             current.last_refusal = Some(format!("inventory lattice: {reason}"));
                         }
                     }
-                    if published_at_cut {
-                        current.last_refusal = None;
-                    } else if !m.evidence_covered_by(&evidence_through) {
+                    if !m.evidence_covered_by(&evidence_through) {
                         current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
                     }
                 } else {
                     snapshot = None;
                     current.last_refusal = Some("Unknown: operating constraint prices have no committed evidence".into());
                 }
-            } else {
+            } else if !serving {
                 snapshot = None;
                 if authorization.is_some() {
                     let reason = if current.position.is_none() {
@@ -4976,13 +4673,6 @@ impl ControlSolver {
                     }),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
-                reference_solve_failures: &reference_failures,
-                last_reference_solve_failure: last_reference_failure.as_deref(),
-                reference_solve: last_publication.as_ref().and_then(|p| p.snapshot.as_deref())
-                    .and_then(|snapshot| match &snapshot.continuation.approximation {
-                        mm_core::control::snapshot::ContinuationApproximation::LocalReview { solve, .. } => Some(solve.as_ref()),
-                        _ => None,
-                    }),
                 execution_law_withheld: withheld.as_ref().map(|(_, missing)| missing.as_str()),
                 statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
@@ -4991,10 +4681,6 @@ impl ControlSolver {
         }
         Ok(())
         })();
-        self.improvement_overran = improvement_overran;
-        self.ordering_unproven = ordering_unproven;
-        self.reference_failures = reference_failures;
-        self.last_reference_failure = last_reference_failure;
         self.model = model;
         self.pending_memory_cut = pending_memory_cut;
         self.execution_evaluated_cut = execution_evaluated_cut;

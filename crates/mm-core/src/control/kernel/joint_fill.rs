@@ -1,6 +1,6 @@
 //! Common-time fill law on a sparse frontier. The market node names the
 //! conditional law of the next marked event, including its holding time.
-use super::{PublicSuccessorSupport, Result, RowSource, SolverWork, reserve_solver_buffers, reserve_solver_items};
+use super::{PublicSuccessorSupport, Result, RowSource, SolverWork, reserve_solver_items};
 use crate::contracts::Contract;
 use crate::control::{
     fill::FillMoments,
@@ -8,74 +8,9 @@ use crate::control::{
     reward::{CAPITAL_SECONDS, MakerFee, MixtureScratch, OperatingConstraints, REQUESTS, ValueVector, execution_cash},
 };
 use crate::facts::{MARK_EXACT_SCALE, OfficialMark, SETTLED_FUNDING_RATE_SCALE};
-use crate::control::inventory::solver_resource_exhausted;
+use crate::control::inventory::{solver_resource_exhausted, reserve_solver_buffers};
 use std::collections::BTreeMap;
-
-/// Conditional queue successors for one published trade measure. Keep the
-/// quantity class after FIFO saturates: distinct classes may have different
-/// price and memory marks. The geometric suffix is a single exact mass
-/// after saturation. A subnormal estimate does not remove support.
-pub(super) fn service_atoms(
-    law: &super::ServicePmf,
-    position: i64,
-    work: &mut dyn SolverWork,
-    mut visit: impl FnMut(i64, i64, ConditionalMass) -> Result<()>,
-) -> Result<()> {
-    if position < 0 {
-        return Err("negative FIFO service cap".into());
-    }
-    // This is a single conditional quantity measure given the public
-    // trade branch. Condition its stored weights by their one common
-    // normalizer; no mass is redistributed between public arrival cells.
-    work.charge(law.work())?;
-    let normalizer = law.positive_mass_enclosure()?.add(Interval::point(law.zero))?;
-    let point_total = law.tail(0);
-    if normalizer.lower <= 0.0 || !(point_total.is_finite() && point_total > 0.0) {
-        return Err("FIFO service measure has no positive probability normalizer".into());
-    }
-    let mut emit = |work: &mut dyn SolverWork, class, service, estimate, raw: Interval| -> Result<()> {
-        work.charge(1)?;
-        raw.validate()?;
-        if raw.upper > 0.0 {
-            let enclosure = raw.div_positive(normalizer)?.probability()?;
-            let mass = ConditionalMass::from_estimate(estimate / point_total, enclosure)?;
-            visit(class, service, mass)?;
-        }
-        Ok(())
-    };
-    emit(work, 0, 0, law.zero, Interval::point(law.zero))?;
-    for &(first, last, unit_mass) in &law.bins {
-        if unit_mass == 0.0 {
-            continue;
-        }
-        let unit = Interval::point(unit_mass);
-        for service in first..=last.min(position - 1) {
-            emit(work, first, service, unit_mass, unit)?;
-        }
-        if last >= position {
-            let count = i128::from(last) - i128::from(first.max(position)) + 1;
-            emit(work, first, position, count as f64 * unit_mass, Interval::from_integer(count).mul(unit)?)?;
-        }
-    }
-    if let Some((first, mut estimate, ratio)) = law.tail {
-        if !(0.0..1.0).contains(&ratio) {
-            return Err("invalid geometric service ratio".into());
-        }
-        let mut mass = Interval::point(estimate);
-        let ratio_bound = Interval::point(ratio);
-        for service in first..position {
-            if mass.upper == 0.0 {
-                break;
-            }
-            emit(work, first, service, estimate, mass)?;
-            estimate *= ratio;
-            mass = mass.mul(ratio_bound)?.max(Interval::point(0.0));
-        }
-        let complement = Interval::point(1.0).sub(ratio_bound)?;
-        emit(work, first, position, estimate / (1.0 - ratio), mass.div_positive(complement)?)?;
-    }
-    Ok(())
-}
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Order {
@@ -567,6 +502,9 @@ impl ConditionalMass {
 pub(crate) struct ConditionalEvent {
     pub event: Event,
     pub probability: Interval,
+    /// Consecutive refinements of the same public arrival cell share its
+    /// probability bound, even when depth or private marks are unidentified.
+    pub public_parent: Option<(usize, Interval)>,
     /// Absolute nanoseconds. Equal endpoints are a timed atom. A continuous
     /// cell is bounded by these endpoints and does not own a boundary atom.
     pub time_support_ns: [u64; 2],
@@ -575,7 +513,6 @@ pub(crate) struct ConditionalEvent {
     /// Unavailable moments are enclosed by the time support.
     pub holding_moment: Option<Interval>,
     /// The completed event would trigger an ordinary review in the Trader.
-    pub triggers_review: bool,
     /// Whether the Core cut identifies a complete economic successor for
     /// this event. Unidentified successors retain their path mass and use a
     /// bounded tail value instead of selecting a point market transition.
@@ -594,26 +531,29 @@ impl From<Event> for ConditionalEvent {
     fn from(event: Event) -> Self {
         Self {
             probability: Interval::point(event.mass),
+            public_parent: None,
             time_support_ns: [event.time; 2],
             holding_moment: None,
             event,
-            triggers_review: false,
             successor_knowledge: SuccessorKnowledge::Identified,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReviewBoundary {
-    Review { scheduled_ns: u64 },
-    WorkSettlement { cutoff_ns: u64 },
+pub(crate) struct ReviewBoundary {
+    pub scheduled_ns: u64,
+}
+
+impl ReviewBoundary {
+    pub(super) fn deadline_ns(self) -> u64 {
+        self.scheduled_ns
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StopReason {
     Review,
-    WorkSettled,
-    RunningTail,
     /// The solver stopped before reading this state. Its probability and
     /// every remaining economic contribution are bounded by
     /// `PathEconomics::unresolved_tail`.
@@ -635,10 +575,7 @@ struct Stopping {
 
 impl Stopping {
     fn horizon(self) -> u64 {
-        self.operating_end_ns.min(match self.boundary {
-            ReviewBoundary::Review { scheduled_ns } => scheduled_ns,
-            ReviewBoundary::WorkSettlement { cutoff_ns } => cutoff_ns,
-        })
+        self.operating_end_ns.min(self.boundary.deadline_ns())
     }
 
     fn unresolved(self, reason: StopReason, support_ns: [u64; 2]) -> Option<UnresolvedPath> {
@@ -658,25 +595,15 @@ impl Stopping {
         })
     }
 
-    fn at(self, state: &State, timed_atom: bool, triggers_review: bool, settled_work: bool) -> Option<StopReason> {
-        if timed_atom && state.time == self.operating_end_ns {
-            return Some(StopReason::OperatingEnd);
+    fn at(self, state: &State, timed_atom: bool) -> Option<StopReason> {
+        if !timed_atom || state.time != self.horizon() {
+            return None;
         }
-        match self.boundary {
-            ReviewBoundary::Review { scheduled_ns } if (timed_atom && state.time == scheduled_ns)
-                || triggers_review => Some(StopReason::Review),
-            ReviewBoundary::WorkSettlement { .. } if settled_work => {
-                Some(StopReason::WorkSettled)
-            }
-            // The empty reference still needs a real next review.
-            ReviewBoundary::WorkSettlement { .. } if state.settled() && triggers_review => {
-                Some(StopReason::Review)
-            }
-            ReviewBoundary::WorkSettlement { cutoff_ns } if timed_atom && state.time == cutoff_ns => {
-                Some(StopReason::RunningTail)
-            }
-            _ => None,
-        }
+        Some(if state.time == self.operating_end_ns {
+            StopReason::OperatingEnd
+        } else {
+            StopReason::Review
+        })
     }
 }
 
@@ -703,17 +630,61 @@ pub(crate) struct TerminalLaw {
     /// remains in `economic_masses` under the corresponding stop reason.
     pub unresolved_probability: Interval,
     economics: Option<ValueVector>,
-    economic_masses: BTreeMap<(State, StopReason, [u64; 2]), Interval>,
+    economic_masses: EconomicMasses,
     fill_price_residual: [f64; 2],
+}
+
+type EconomicCell = (State, StopReason, [u64; 2]);
+
+enum EconomicMasses {
+    Materialized(BTreeMap<EconomicCell, Interval>),
+    OpenPosts { partition: Arc<OpenPostPartition>, quantities: [u64; 2] },
+}
+
+struct OpenPostPartition {
+    masses: BTreeMap<EconomicCell, Interval>,
+    prices: [Option<i64>; 2],
+    fill_tail_support: [Interval; 2],
+    elapsed_seconds: Interval,
+}
+
+impl EconomicMasses {
+    fn len(&self) -> usize {
+        match self {
+            Self::Materialized(masses) => masses.len(),
+            Self::OpenPosts { partition, .. } => partition.masses.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (EconomicCell, Interval)> + '_ {
+        let (masses, quantities) = match self {
+            Self::Materialized(masses) => (masses, None),
+            Self::OpenPosts { partition, quantities } => (&partition.masses, Some(*quantities)),
+        };
+        // On a shared partition all opening states are identical. Changing
+        // their quantities together preserves the cell ordering of the merge.
+        masses.iter().map(move |(&(mut state, reason, time), &mass)| {
+            if let Some(quantities) = quantities {
+                for (command, lots) in state.pending.iter_mut().zip(quantities) {
+                    if let Some(requested) = command.as_mut().and_then(|command| command.replacement.as_mut()) {
+                        requested.lots = lots;
+                    }
+                }
+            }
+            ((state, reason, time), mass)
+        })
+    }
 }
 
 /// Conditional facts needed to price the same paths as the stopping law.
 pub(crate) struct PathEconomics<'a> {
     pub contract: &'a Contract,
     pub maker_fee: &'a MakerFee,
-    pub fill_price_residual: &'a super::model::FillPriceResidualLaw,
+    pub fill_price_residual: &'a crate::control::model::FillPriceResidualLaw,
     pub requests_at_cut: u32,
     pub official_mark: &'a dyn Fn(usize) -> Result<OfficialMark>,
+    /// The calibrated queue removal odds ω for own resting generations.
+    /// Used to adjust the Serve/ServeGeneration event rates in the joint economic kernel.
     /// Conditional interval per unit unresolved probability for path
     /// economics after the current state through the stopping boundary. It
     /// must enclose every admissible Mark, fill, Funding, fee, risk,
@@ -740,11 +711,39 @@ impl UnresolvedPath {
         self.replacement_receipt_by_ns(side).is_some()
     }
 
-    pub(crate) fn replacement_receipt_by_ns(self, side: usize) -> Option<u64> {
+    fn command_receipt(self, side: usize) -> Option<super::CommandReceipt> {
         match self.reason {
-            StopReason::UnidentifiedSupport { public, .. } => public.replacement_receipt_by_ns[side],
+            StopReason::UnidentifiedSupport { public, .. } => public.receipts[side],
             _ => None,
         }
+    }
+
+    pub(super) fn deadline_ns(self) -> u64 {
+        Stopping { operating_end_ns: self.operating_end_ns, boundary: self.boundary }.horizon()
+    }
+
+    fn receipt_by_deadline(self, side: usize) -> Option<super::CommandReceipt> {
+        self.command_receipt(side).filter(|receipt| receipt.window_ns[1] <= self.deadline_ns())
+    }
+
+    pub(crate) fn replacement_receipt_by_ns(self, side: usize) -> Option<u64> {
+        // A rejected, never-installed replacement cannot fill anywhere
+        // on this path, even if its rejection receipt is still pending.
+        self.command_receipt(side)
+            .filter(|receipt| receipt.outcome != CommandOutcome::Installed)
+            .map(|receipt| receipt.window_ns[1])
+    }
+
+    pub(crate) fn previous_generation_ends_by_ns(self, side: usize) -> Option<u64> {
+        self.receipt_by_deadline(side)
+            .filter(|receipt| receipt.outcome != CommandOutcome::Rejected)
+            .map(|receipt| receipt.window_ns[1])
+    }
+
+    pub(crate) fn has_unread_command_at_boundary(self, state: &State) -> bool {
+        (0..2).any(|side| {
+            state.pending[side].is_some() && self.receipt_by_deadline(side).is_none()
+        }) || self.retained_deferred(state).iter().any(Option::is_some)
     }
 
     pub(crate) fn remaining_fill_capacity(self, state: &State, side: usize) -> Result<u64> {
@@ -758,44 +757,31 @@ impl UnresolvedPath {
         active.checked_add(waiting).ok_or_else(|| "joint deferred fill support overflow".into())
     }
 
-    /// The branch has a proved route back to the empty reference: every
-    /// live intent is excluded from resting and all dependent intents
-    /// have been removed. The receipt clocks bound that stopping time.
-    pub(crate) fn certified_work_settlement(self, state: &State) -> Option<[u64; 2]> {
-        let ReviewBoundary::WorkSettlement { cutoff_ns } = self.boundary else {
-            return None;
-        };
-        if state.orders != [None; 2]
-            || self.retained_deferred(state) != [None; 2]
-        {
-            return None;
-        }
-        let mut last_receipt = None;
-        for side in 0..2 {
-            if state.pending[side].is_some() {
-                let receipt = self.replacement_receipt_by_ns(side)?;
-                last_receipt = Some(last_receipt.map_or(receipt, |last: u64| last.max(receipt)));
+    pub(crate) fn retained_deferred(self, state: &State) -> [Option<DeferredCommand>; 2] {
+        let mut constrained = *state;
+        for receipt in (0..2).filter_map(|side| self.command_receipt(side)) {
+            if receipt.outcome == CommandOutcome::Rejected {
+                constrained.resolve_dependencies(receipt.command, false);
             }
         }
-        let last = last_receipt?;
-        (self.incoming_ns[0] <= last && last <= cutoff_ns.min(self.operating_end_ns))
-            .then_some([self.incoming_ns[0], last])
-    }
-
-    fn continuation_remaining(self, state: &State, deadline: u64) -> [u64; 2] {
-        let boundary = self.operating_end_ns - deadline;
-        self.certified_work_settlement(state).map_or([boundary; 2], |[first, last]| {
-            [self.operating_end_ns - last, self.operating_end_ns - first]
-        })
-    }
-
-    pub(crate) fn retained_deferred(self, state: &State) -> [Option<DeferredCommand>; 2] {
-        let StopReason::UnidentifiedSupport { public, .. } = self.reason else {
-            return state.deferred;
-        };
-        let mut constrained = *state;
-        for predecessor in public.rejected_predecessors.into_iter().flatten() {
-            constrained.resolve_dependencies(predecessor, false);
+        if self.deadline_ns() == self.operating_end_ns {
+            // A Maker intent that still needs an ACK occurring at or after
+            // the exclusive send deadline cannot become a venue order.
+            // Rejecting its dependency chain here affects only the valued
+            // set of possible sends. Core retains its own command state.
+            for side in 0..constrained.deferred.len() {
+                let Some(waiting) = constrained.deferred[side] else { continue };
+                let misses_send_window = waiting.command.kind != CommandKind::Cancel
+                    && (self.incoming_ns[0] >= self.operating_end_ns
+                        || (0..2).filter_map(|side| self.command_receipt(side)).any(|receipt| {
+                            waiting.after_ack.contains(&receipt.command)
+                                && receipt.window_ns[0] >= self.operating_end_ns
+                        }));
+                if misses_send_window {
+                    constrained.deferred[side] = None;
+                    constrained.resolve_dependencies(waiting.command.id, false);
+                }
+            }
         }
         constrained.deferred
     }
@@ -1014,48 +1000,48 @@ pub(super) fn reachable_capital_atoms(
 }
 
 impl TerminalLaw {
-    /// Keep a quantity-independent opening partition for fresh Posts.
-    /// The unread suffix supports depend on receipt deadlines, while the
-    /// public arrival only bounds when the unread branch started. Widen
-    /// the public cell to the full suffix and combine its mass with other
-    /// cells that have the same retained obligations. The individual law
-    /// is still used for the first candidate and any identified successor.
-    pub(super) fn compact_open_post_cells(
+    /// Retain a shared opening partition only while every cell has the
+    /// same private opening state. The unread suffixes may differ in their
+    /// receipt windows. Their quantity bounds do not create new path mass.
+    pub(in crate::control) fn compact_open_post_cells(
         &self,
         work: &mut dyn SolverWork,
     ) -> Result<Option<Self>> {
         let Some((opening_ns, market, inventory)) = self.opening else {
             return Ok(None);
         };
-        let is_fresh = |state: &State, incoming_ns, public: &PublicSuccessorSupport| {
-            incoming_ns == [opening_ns; 2] && !public.resource_limited
-                && public.rejected_predecessors == [None; 2]
-                && state.market == market && state.inventory == inventory
-                && state.orders == [None; 2] && state.deferred == [None; 2]
-                && state.awaiting_receipt == [None; 2] && state.fills == [0; 2]
-                && state.last_funding_ns.is_none()
-                && state.pending.iter().any(Option::is_some)
-                && state.pending.iter().flatten().all(|command| {
-                    command.kind == CommandKind::Post && command.replacement.is_some()
-                })
+        let EconomicMasses::Materialized(opening_masses) = &self.economic_masses else {
+            return Ok(None);
         };
-        if self.economic_masses.is_empty() || !self.economic_masses.keys().all(|(state, reason, _)| {
-            matches!(reason, StopReason::UnidentifiedSupport { incoming_ns, public }
-                if is_fresh(state, *incoming_ns, public))
-        }) {
+        if opening_masses.is_empty() {
             return Ok(None);
         }
-        work.charge(self.economic_masses.len())?;
+        work.charge(opening_masses.len())?;
         let mut masses = BTreeMap::<_, Interval>::new();
+        let mut common_state = None;
         let time = [opening_ns, self.stopping.horizon()];
-        for (&(mut state, reason, _), &mass) in &self.economic_masses {
+        for (&(mut state, reason, _), &mass) in opening_masses {
             let StopReason::UnidentifiedSupport { incoming_ns, public } = reason else {
-                return Err("fresh Post partition lost its unread support".into());
+                return Ok(None);
             };
-            // Both the payoff and forecasts are now evaluated on this
-            // widened public support. No event-specific FIFO or Mark
-            // constraint is carried across different public cells.
+            if incoming_ns != [opening_ns; 2] || public.resource_limited
+                || state.market != market || state.inventory != inventory
+                || state.orders != [None; 2] || state.deferred != [None; 2]
+                || state.awaiting_receipt != [None; 2] || state.fills != [0; 2]
+                || state.last_funding_ns.is_some()
+                || state.pending == [None; 2]
+                || state.pending.iter().flatten().any(|command| {
+                    command.kind != CommandKind::Post || command.replacement.is_none()
+                })
+            {
+                return Ok(None);
+            }
+            // Every cell retains the full unread suffix. Only combine
+            // public cells whose receipt and other remaining support agree.
             state.time = time[1];
+            if *common_state.get_or_insert(state) != state {
+                return Ok(None);
+            }
             let reason = StopReason::UnidentifiedSupport {
                 incoming_ns,
                 public: PublicSuccessorSupport {
@@ -1063,8 +1049,7 @@ impl TerminalLaw {
                     trade: None,
                     depth_history_matches_cut: false,
                     mark_history_matches_cut: false,
-                    replacement_receipt_by_ns: public.replacement_receipt_by_ns,
-                    rejected_predecessors: [None; 2],
+                    receipts: public.receipts,
                     resource_limited: false,
                 },
             };
@@ -1072,10 +1057,40 @@ impl TerminalLaw {
             if let Some(held) = masses.get_mut(&key) {
                 *held = held.add(mass)?.probability()?;
             } else {
-                reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, 1)?;
+                reserve_solver_items::<(EconomicCell, Interval)>(work, 1)?;
                 masses.insert(key, mass);
             }
         }
+
+        let opening = common_state.ok_or("shared Post partition has no opening state")?;
+        let requested = opening.pending.map(|command| command.and_then(|command| command.replacement));
+        let prices = requested.map(|order| order.map(|order| order.price_ticks));
+        let quantities = requested.map(|order| order.map_or(0, |order| order.lots));
+        let mut eligible = [Interval::point(0.0); 2];
+        let mut excluded = eligible;
+        for (&(state, reason, time), &mass) in &masses {
+            let path = self.stopping.unresolved(reason, time)
+                .ok_or("shared Post partition lost its unread suffix")?;
+            for side in 0..2 {
+                let total = if path.remaining_fill_capacity(&state, side)? == 0 {
+                    &mut excluded[side]
+                } else {
+                    &mut eligible[side]
+                };
+                *total = total.add(mass)?;
+            }
+        }
+        let mut fill_tail_support = [Interval::point(0.0); 2];
+        for side in 0..2 {
+            let upper = eligible[side].upper.min(Interval::point(1.0).sub(excluded[side])?.upper);
+            fill_tail_support[side] = Interval::new(0.0, upper)?.probability()?;
+        }
+        reserve_solver_items::<OpenPostPartition>(work, 1)?;
+        // The reused partition starts from the same private and public
+        // clocks. Only fully rejected Posts have a certified earlier
+        // settlement here, and their receipt windows do not depend on Q.
+        let elapsed_seconds = self.economic_elapsed_seconds(work)?;
+        let partition = Arc::new(OpenPostPartition { masses, prices, fill_tail_support, elapsed_seconds });
         Ok(Some(Self {
             stopping: self.stopping,
             opening: self.opening,
@@ -1085,62 +1100,39 @@ impl TerminalLaw {
             max_legal_capital_atoms: None,
             unresolved_probability: self.unresolved_probability,
             economics: None,
-            economic_masses: masses,
+            economic_masses: EconomicMasses::OpenPosts { partition, quantities },
             fill_price_residual: self.fill_price_residual,
         }))
     }
 
-    /// The Core currently publishes quantity-independent opening cells for
-    /// fresh Posts. Reuse those cells only while no private event has
-    /// changed the opening inventory, generations, or stop. Rescore the
-    /// unread suffix with the new quantity, including its capital and
-    /// terminal responsibility.
-    pub(super) fn reprice_open_posts(
+    /// Change both requested quantities on the same joint cells. Reprice
+    /// the economic flows which depend on those quantities and keep the
+    /// common mass table in place for the signed continuation read.
+    pub(in crate::control) fn reprice_open_posts(
         &self,
         prices: [Option<i64>; 2],
         quantities: [u64; 2],
         mut tail: impl FnMut(&State, UnresolvedPath) -> Result<TailEconomics>,
         work: &mut dyn SolverWork,
     ) -> Result<Option<Self>> {
-        let Some((opening_ns, market, inventory)) = self.opening else {
+        let EconomicMasses::OpenPosts { partition, .. } = &self.economic_masses else {
             return Ok(None);
         };
-        let requests = prices.iter().flatten().count() as u32;
-        if self.economic_masses.is_empty() || requests == 0
+        if partition.prices != prices
             || (0..2).any(|side| prices[side].is_some() != (quantities[side] > 0))
-            || !self.economic_masses.keys().all(|(state, reason, _)| {
-                state.market == market && state.inventory == inventory
-                    && state.orders == [None; 2] && state.deferred == [None; 2]
-                    && state.awaiting_receipt == [None; 2] && state.fills == [0; 2]
-                    && state.last_funding_ns.is_none()
-                    && (0..2).all(|side| match (state.pending[side], prices[side]) {
-                        (None, None) => true,
-                        (Some(command), Some(price)) => command.kind == CommandKind::Post
-                            && command.replacement.is_some_and(|order| order.price_ticks == price),
-                        _ => false,
-                    })
-                    && matches!(reason, StopReason::UnidentifiedSupport { incoming_ns, public }
-                        if *incoming_ns == [opening_ns; 2] && !public.resource_limited)
-            })
         {
             return Ok(None);
         }
-        reserve_tail_mixture(self.economic_masses.len(), work)?;
-        reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(
-            work, self.economic_masses.len(),
-        )?;
+        let economic_masses = EconomicMasses::OpenPosts {
+            partition: Arc::clone(partition),
+            quantities,
+        };
+        reserve_tail_mixture(economic_masses.len(), work)?;
         let mut economics = ValueVector::zero();
-        economics.resources[REQUESTS] = Interval::point(f64::from(requests));
-        let mut masses = BTreeMap::new();
+        economics.resources[REQUESTS] = Interval::point(prices.iter().flatten().count() as f64);
         let mut maximum = None;
-        let mut tails = Vec::with_capacity(self.economic_masses.len());
-        for (&(mut state, reason, time), &mass) in &self.economic_masses {
-            for (side, command) in state.pending.iter_mut().enumerate() {
-                if let Some(command) = command {
-                    command.replacement.as_mut().ok_or("shared Post cell lost its replacement")?
-                        .lots = quantities[side];
-                }
-            }
+        let mut tails = Vec::with_capacity(economic_masses.len());
+        for ((state, reason, time), mass) in economic_masses.iter() {
             let path = self.stopping.unresolved(reason, time)
                 .ok_or("shared Post cell lost its unread suffix")?;
             let value = tail(&state, path)?;
@@ -1151,7 +1143,6 @@ impl TerminalLaw {
             maximum = Some(maximum.map_or(value.max_legal_capital_atoms, |held: i128| {
                 held.max(value.max_legal_capital_atoms)
             }));
-            masses.insert((state, reason, time), mass);
         }
         economics = economics.add(&conditional_tail_value(&tails, &mut MixtureScratch::default())?)?;
         Ok(Some(Self {
@@ -1163,7 +1154,7 @@ impl TerminalLaw {
             max_legal_capital_atoms: maximum,
             unresolved_probability: self.unresolved_probability,
             economics: Some(economics),
-            economic_masses: masses,
+            economic_masses,
             fill_price_residual: self.fill_price_residual,
         }))
     }
@@ -1180,24 +1171,17 @@ impl TerminalLaw {
     /// valuation. An unread suffix may stop anywhere between its last
     /// committed state and the propagation deadline.
     pub(crate) fn economic_elapsed_seconds(&self, work: &mut dyn SolverWork) -> Result<Interval> {
+        if let EconomicMasses::OpenPosts { partition, .. } = &self.economic_masses {
+            work.charge(1)?;
+            return Ok(partition.elapsed_seconds);
+        }
         let (opening, _, _) = self.opening.ok_or("joint law has no common opening time")?;
         let horizon = self.stopping.horizon().checked_sub(opening)
             .ok_or("joint stopping horizon precedes its opening time")?;
         let seconds = |ns| Interval::from_integer(i128::from(ns))
             .div_positive(Interval::point(1_000_000_000.0));
         work.charge(self.economic_masses.len())?;
-        let mut moment = Interval::point(0.0);
-        for ((state, reason, support), mass) in &self.economic_masses {
-            let [first, last] = self.stopping.unresolved(*reason, *support)
-                .map_or(*support, |path| path.certified_work_settlement(state)
-                    .unwrap_or([path.incoming_ns[0], self.stopping.horizon()]));
-            let holding = seconds(first.checked_sub(opening)
-                .ok_or("joint stop precedes its opening time")?)?
-                .hull(seconds(last.checked_sub(opening)
-                    .ok_or("joint stop precedes its opening time")?)?);
-            moment = moment.add(holding.mul(*mass)?)?;
-        }
-        moment.clamp(0.0, seconds(horizon)?.upper)
+        seconds(horizon)
     }
 
     /// Enclose one side's fill moments on the same stopping masses used by
@@ -1211,20 +1195,32 @@ impl TerminalLaw {
         if side >= 2 || self.economics.is_none() {
             return Err("joint economic fill moments require an economic stopping law".into());
         }
+        if let EconomicMasses::OpenPosts { partition, quantities } = &self.economic_masses {
+            work.charge(1)?;
+            // On the eligible cells any fill from 0 to Q remains possible.
+            // Every positive tail through Q has the same interval bound.
+            let probability = partition.fill_tail_support[side];
+            let quantity = Interval::from_integer(i128::from(quantities[side]));
+            return Ok(FillMoments {
+                probability,
+                lots: probability.mul(quantity)?.max(Interval::point(0.0)),
+                lots_squared: probability.mul(quantity.square()?)?.max(Interval::point(0.0)),
+            });
+        }
         work.charge(self.economic_masses.len())?;
         let mut probability = Interval::point(0.0);
         let mut lots = Interval::point(0.0);
         let mut lots_squared = Interval::point(0.0);
-        for ((state, reason, time), mass) in &self.economic_masses {
+        for ((state, reason, time), mass) in self.economic_masses.iter() {
             let observed = state.fills[side];
             let mut maximum = observed;
-            if let Some(path) = self.stopping.unresolved(*reason, *time) {
+            if let Some(path) = self.stopping.unresolved(reason, time) {
                 maximum = maximum
-                    .checked_add(path.remaining_fill_capacity(state, side)?)
+                    .checked_add(path.remaining_fill_capacity(&state, side)?)
                     .ok_or("joint fill forecast support overflow")?;
             }
             if observed > 0 {
-                probability = probability.add(*mass)?;
+                probability = probability.add(mass)?;
             } else if maximum > 0 {
                 probability = probability.add(Interval::new(0.0, mass.upper)?)?;
             }
@@ -1242,45 +1238,24 @@ impl TerminalLaw {
         })
     }
 
-    /// Score the economic step once and read continuation on the entire
-    /// remaining-time support of each stop, in nanoseconds. For `BudgetTail`
-    /// and `UnidentifiedSupport`, `PathEconomics::unresolved_tail` already
-    /// encloses path contributions through the stopping boundary.
-    /// `unresolved_continuation` receives the remaining-time support at
-    /// the tail's stop. It must enclose only continuation after that stop
-    /// over every reachable successor. The ordinary callback is used for
-    /// identified stopping states. The successor state's time is the
-    /// representative coordinate, not a point law.
-    pub(crate) fn economic_value(
-        &self,
-        constraints: &OperatingConstraints,
-        mut continuation: impl FnMut(&State, StopReason, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
-        mut unresolved_continuation: impl FnMut(&State, UnresolvedPath, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        let value = constraints.score(self.economics.as_ref()
-            .ok_or("joint stopping law has no economic accounting")?)?;
-        let count = self.economic_masses.len();
-        work.charge(count.saturating_mul(count.max(1).ilog2() as usize + 1).saturating_mul(2))?;
-        reserve_solver_buffers(work, &[
-            (count, std::mem::size_of::<(Interval, Interval)>()),
-            (count, std::mem::size_of::<(Interval, f64)>()),
-            (count, std::mem::size_of::<f64>()),
-        ])?;
-        let mut continuations = Vec::with_capacity(count);
-        for ((state, reason, [first, last]), mass) in &self.economic_masses {
-            let end = self.stopping.operating_end_ns;
-            let remaining = [end - last, end - first];
-            let next = if let Some(path) = self.stopping.unresolved(*reason, [*first, *last]) {
-                unresolved_continuation(
-                    state, path, path.continuation_remaining(state, self.stopping.horizon()), work,
-                )?
-            } else {
-                continuation(state, *reason, remaining, work)?
-            };
-            continuations.push((*mass, next));
-        }
-        value.add(MixtureScratch::default().interval(continuations.into_iter())?)
+    /// Read the risk moments accumulated along the economic paths.
+    pub(crate) fn economic_risk_moments(&self) -> super::super::reward::PathRiskMoments {
+        self.risk
+    }
+
+    /// Read the period reward accumulated along the economic paths.
+    pub(crate) fn economic_period_reward(&self) -> f64 {
+        self.period_reward
+    }
+
+    /// Read the terminal states (for diagnostics and verification).
+    pub(crate) fn economic_terminal_states(&self) -> &BTreeMap<State, f64> {
+        &self.states
+    }
+
+    /// Read the maximum legal capital atoms encountered.
+    pub(crate) fn economic_max_legal_capital_atoms(&self) -> Option<i128> {
+        self.max_legal_capital_atoms
     }
 
     /// Compare laws from the same cut and frozen model, with shared market
@@ -1290,17 +1265,14 @@ impl TerminalLaw {
     /// support at the tail's stop and must enclose value after that stop
     /// across every reachable successor. Bound the unmatched
     /// continuation against its signed mass and retain the within-cell value
-    /// spread on overlapping mass. Both state continuations are relative
-    /// to the opening inventory's reference at their own remaining time.
-    /// Restore that reference's time difference to one exact time shared
-    /// by both laws before applying the signed masses.
+    /// spread on overlapping mass. Both laws use the same reference
+    /// coordinates at the common endpoint.
     pub(crate) fn economic_difference(
         &self,
         reference: &Self,
         constraints: &OperatingConstraints,
         mut continuation: impl FnMut(&State, StopReason, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
         mut unresolved_continuation: impl FnMut(&State, UnresolvedPath, [u64; 2], &mut dyn SolverWork) -> Result<Interval>,
-        mut reference_time_difference: impl FnMut([u64; 2], u64, &mut dyn SolverWork) -> Result<Interval>,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
         if self.stopping != reference.stopping
@@ -1318,29 +1290,28 @@ impl TerminalLaw {
         let zero = Interval::point(0.0);
         let mut signed_value = zero;
         let mut within_cell_error = zero;
-        let mut time_anchor = None;
         let mut value_center = None;
         let mut support: Option<Interval> = None;
         let mut positive_mass = zero;
         let mut negative_mass = zero;
         loop {
-            let (&(state, reason, [first, last]), positive, negative) = match (candidate.peek(), baseline.peek()) {
+            let ((state, reason, [first, last]), positive, negative) = match (candidate.peek(), baseline.peek()) {
                 (Some(&a), Some(&b)) if a.0 == b.0 => {
                     candidate.next();
                     baseline.next();
-                    (a.0, *a.1, *b.1)
+                    (a.0, a.1, b.1)
                 }
                 (Some(&a), Some(&b)) if a.0 < b.0 => {
                     candidate.next();
-                    (a.0, *a.1, zero)
+                    (a.0, a.1, zero)
                 }
                 (Some(&a), None) => {
                     candidate.next();
-                    (a.0, *a.1, zero)
+                    (a.0, a.1, zero)
                 }
                 (_, Some(&b)) => {
                     baseline.next();
-                    (b.0, zero, *b.1)
+                    (b.0, zero, b.1)
                 }
                 (None, None) => break,
             };
@@ -1350,20 +1321,16 @@ impl TerminalLaw {
             if mass == zero && overlap == 0.0 {
                 continue;
             }
-            let end = self.stopping.operating_end_ns;
-            let (relative, remaining) = if let Some(path) = self.stopping.unresolved(reason, [first, last]) {
-                // Continue at the bounded stop when all receipts resolve
-                // the work. Other unread paths accrue to their boundary.
-                let remaining = path.continuation_remaining(&state, self.stopping.horizon());
-                (unresolved_continuation(&state, path, remaining, work)?, remaining)
+            let horizon = self.stopping.horizon();
+            let remaining = [self.stopping.operating_end_ns - horizon; 2];
+            let next = if let Some(path) = unresolved {
+                unresolved_continuation(&state, path, remaining, work)?
             } else {
-                let remaining = [end - last, end - first];
-                (continuation(&state, reason, remaining, work)?, remaining)
+                if [first, last] != [horizon; 2] {
+                    return Err("joint continuation was read before its common endpoint".into());
+                }
+                continuation(&state, reason, remaining, work)?
             };
-            // Use one time from the first contributing cell for both laws.
-            // Exact common stops can then cancel the reference directly.
-            let anchor = *time_anchor.get_or_insert(remaining[0]);
-            let next = relative.add(reference_time_difference(remaining, anchor, work)?)?;
             next.validate()?;
             // The two laws may place their shared mass at different times
             // within this cell. Its continuation difference is bounded by
@@ -1409,89 +1376,10 @@ impl TerminalLaw {
             .sum()
     }
 
-    /// Read selected joint-tail coordinates without constructing a dense
-    /// quantity-by-quantity table. Queries are swept against the sparse
-    /// terminal fill pairs and share one one-dimensional Fenwick index.
-    pub fn joint_tails(
-        &self,
-        requests: &[(u64, u64)],
-        work: &mut dyn SolverWork,
-    ) -> Result<Vec<f64>> {
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
-        let state_count = self.states.len();
-        reserve_solver_buffers(
-            work,
-            &[
-                (state_count, std::mem::size_of::<(u64, u64, f64)>()),
-                (state_count, std::mem::size_of::<u64>()),
-                (requests.len(), std::mem::size_of::<usize>()),
-                (state_count.saturating_add(1), std::mem::size_of::<f64>()),
-                (requests.len(), std::mem::size_of::<f64>()),
-            ],
-        )?;
-        work.charge(
-            state_count
-                .saturating_add(requests.len())
-                .saturating_mul(usize::BITS as usize),
-        )?;
-        let mut states = Vec::with_capacity(state_count);
-        let mut ask_support = Vec::with_capacity(state_count);
-        for (state, &mass) in &self.states {
-            states.push((state.fills[0], state.fills[1], mass));
-            ask_support.push(state.fills[1]);
-        }
-        states.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-        ask_support.sort_unstable();
-        ask_support.dedup();
-        let mut query_order: Vec<usize> = (0..requests.len()).collect();
-        query_order.sort_unstable_by(|&left, &right| {
-            requests[right].0.cmp(&requests[left].0)
-        });
-        let mut tree = vec![0.0; ask_support.len() + 1];
-        let mut tails = vec![0.0; requests.len()];
-        let mut state_index = 0;
-        for query in query_order {
-            let (bid, ask) = requests[query];
-            while state_index < states.len() && states[state_index].0 >= bid {
-                let (_, ask_fill, mass) = states[state_index];
-                let coordinate = ask_support
-                    .binary_search(&ask_fill)
-                    .map_err(|_| "joint tail index lost a terminal fill coordinate")?;
-                let mut index = ask_support.len() - coordinate;
-                while index < tree.len() {
-                    tree[index] += mass;
-                    index += index & index.wrapping_neg();
-                }
-                state_index += 1;
-            }
-            let first = ask_support.partition_point(|&fill| fill < ask);
-            let mut index = ask_support.len() - first;
-            let mut mass = 0.0;
-            while index > 0 {
-                mass += tree[index];
-                index &= index - 1;
-            }
-            tails[query] = mass;
-        }
-        if tails.iter().any(|mass| !mass.is_finite() || *mass < 0.0) {
-            return Err("invalid joint fill tail".into());
-        }
-        Ok(tails)
-    }
-
     pub fn fill_product(&self) -> f64 {
         self.states
             .iter()
             .map(|(s, p)| p * s.fills[0] as f64 * s.fills[1] as f64)
-            .sum()
-    }
-
-    pub(crate) fn inventory_second_moment(&self) -> f64 {
-        self.states
-            .iter()
-            .map(|(state, mass)| mass * (state.inventory as f64).powi(2))
             .sum()
     }
 
@@ -1567,19 +1455,7 @@ impl TerminalLaw {
         Ok(cross)
     }
 
-    /// The same nested-quantity cross term as `inventory_cross_at`, written
-    /// as the joint-tail sum of discrete inventory curvature. Values are
-    /// read at each terminal atom's own market and time.
-    pub fn inventory_curvature_cross_at(
-        &self,
-        q: i64,
-        value: impl FnMut(&State, i64) -> Result<f64>,
-    ) -> Result<f64> {
-        // The sum over every (i, j) fill pair telescopes to the four corner
-        // reads for each terminal atom. This preserves each atom's actual
-        // endpoint coordinates while avoiding an O(F_b F_a) inventory grid.
-        self.inventory_cross_at(q, value)
-    }
+
 }
 
 /// Events include the no-arrival atom at the requested horizon. A state
@@ -1609,7 +1485,7 @@ pub(crate) fn propagate_reward(
         [(start, 1.0, None)],
         Stopping {
             operating_end_ns: horizon,
-            boundary: ReviewBoundary::Review { scheduled_ns: horizon },
+            boundary: ReviewBoundary { scheduled_ns: horizon },
         },
         |state, _, _| Ok(events(state)?.into_iter().map(ConditionalEvent::from).collect()),
         |state, event, next, _| reward(state, event, next),
@@ -1618,28 +1494,11 @@ pub(crate) fn propagate_reward(
     )
 }
 
-/// The shared conditional law up to min(settlement, deadline). Each atom
-/// retains its stopping time, including a receipt after the last own fill.
-pub(crate) fn stopped_work(
-    start: State,
-    horizon: u64,
-    mut events: impl FnMut(&State) -> Result<Vec<Event>>,
-    mut reward: impl FnMut(&State, &Event, &State) -> Result<f64>,
-    work: &mut dyn SolverWork,
-) -> Result<TerminalLaw> {
-    stopped_work_from(
-        [(start, 1.0)],
-        horizon,
-        |state, _| events(state),
-        |state, event, next, _| reward(state, event, next),
-        work,
-    )
-}
-
-/// Resolve all reachable work from one identified initial law. Initial
+/// Propagate one identified initial law to the common horizon. Initial
 /// masses are joint atoms, including the two queue positions and commands.
 /// The reward callback omits Funding changes, which the kernel books.
-pub(crate) fn stopped_work_from(
+#[cfg(test)]
+pub(crate) fn propagate_reward_from(
     initial: impl IntoIterator<Item = (State, f64)>,
     horizon: u64,
     mut events: impl FnMut(&State, &mut dyn SolverWork) -> Result<Vec<Event>>,
@@ -1650,7 +1509,7 @@ pub(crate) fn stopped_work_from(
         initial.into_iter().map(|(state, mass)| (state, mass, None)),
         Stopping {
             operating_end_ns: horizon,
-            boundary: ReviewBoundary::WorkSettlement { cutoff_ns: horizon },
+            boundary: ReviewBoundary { scheduled_ns: horizon },
         },
         |state, _, work| Ok(events(state, work)?.into_iter().map(ConditionalEvent::from).collect()),
         reward,
@@ -1885,7 +1744,7 @@ fn propagate_until(
         }
         if enclosure.map_or(mass, |bound| bound.upper) > 0.0 {
             mixed_markets |= *common_market.get_or_insert(state.market) != state.market;
-            let reason = stopping.at(&state, true, false, false);
+            let reason = stopping.at(&state, true);
             if state.time == horizon && reason != Some(StopReason::OperatingEnd) {
                 return Err("joint review or tail cutoff must follow the opening cut".into());
             }
@@ -1899,10 +1758,11 @@ fn propagate_until(
     if economics.is_some() && !initial_mass_enclosure.contains(1.0) {
         return Err("joint economic initial masses do not enclose unit mass".into());
     }
-    let mut terminal = BTreeMap::new();
+    let mut terminal: BTreeMap<State, f64> = BTreeMap::new();
     let mut economic_masses = BTreeMap::new();
     let mut fills = Vec::new();
     let mut tail_branches = Vec::new();
+    let mut public_tail_groups = Vec::<(Interval, ValueVector)>::new();
     let mut tail_scratch = MixtureScratch::default();
     let mut period_reward = 0.0;
     let mut risk = super::super::reward::PathRiskMoments::ZERO;
@@ -1939,7 +1799,7 @@ fn propagate_until(
                 &state,
                 mark.exact_atoms()?,
             )?;
-            let reason = stopping.at(&state, true, false, false).unwrap_or(StopReason::BudgetTail);
+            let reason = stopping.at(&state, true).unwrap_or(StopReason::BudgetTail);
             if let Some(path) = stopping.unresolved(reason, [state.time; 2]) {
                 let value = economic_value.as_mut()
                     .ok_or("economic initial tail has no value accumulator")?;
@@ -1972,7 +1832,7 @@ fn propagate_until(
             max_legal_capital_atoms,
             unresolved_probability,
             economics: economic_value,
-            economic_masses,
+            economic_masses: EconomicMasses::Materialized(economic_masses),
             fill_price_residual: [0.0; 2],
         });
     }
@@ -1980,7 +1840,7 @@ fn propagate_until(
         if bound.map_or(mass, |probability| probability.upper) == 0.0 {
             continue;
         }
-        let reason = stopping.at(&state, true, false, false);
+        let reason = stopping.at(&state, true);
         let entry = frontier.entry((state.time, state.time, 0, state, reason));
         add_mass(entry.or_default(), mass, bound)?;
     }
@@ -2086,12 +1946,20 @@ fn propagate_until(
             row.successor_knowledge, SuccessorKnowledge::Unidentified(_)
         ) && row.probability.upper > 0.0);
         tail_branches.clear();
+        public_tail_groups.clear();
+        let preserve_public_mass = has_unresolved && rows.iter().all(|row| row.public_parent.is_some());
+        let group_count = if preserve_public_mass {
+            rows.chunk_by(|a, b| a.public_parent == b.public_parent).count()
+        } else {
+            0
+        };
         let changes = rows.iter().map(|row| row.event.changes.len()).sum::<usize>();
         fills.clear();
         let preflight = work.charge(rows.len().saturating_add(changes))
             .and_then(|()| {
                 if has_unresolved { reserve_tail_mixture(rows.len(), work) } else { Ok(()) }
             })
+            .and_then(|()| reserve_tail_mixture(group_count, work))
             .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, rows.len()))
             .and_then(|()| reserve_solver_items::<(State, f64)>(work, rows.len()))
             .and_then(|()| reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, rows.len()))
@@ -2124,15 +1992,35 @@ fn propagate_until(
             tail_branches.try_reserve_exact(rows.len())
                 .map_err(|_| "joint tail mixture allocation failed")?;
         }
+        if public_tail_groups.capacity() < group_count {
+            public_tail_groups.try_reserve_exact(group_count)
+                .map_err(|_| "joint public tail mixture allocation failed")?;
+        }
+        let mut current_parent = None;
+        let mut record_tail = |parent: Option<(usize, Interval)>, probability, tail: ValueVector| -> Result<()> {
+            if preserve_public_mass {
+                let (index, mass) = parent.ok_or("joint tail lost its public parent")?;
+                if current_parent == Some(index) {
+                    let (_, hull) = public_tail_groups.last_mut()
+                        .ok_or("joint tail lost its public group")?;
+                    *hull = hull.hull(&tail)?;
+                } else {
+                    public_tail_groups.push((mass, tail.clone()));
+                    current_parent = Some(index);
+                }
+            }
+            tail_branches.push((probability, tail));
+            Ok(())
+        };
         let row_count = rows.len();
         let mut total = 0.0;
         for row in rows {
             let ConditionalEvent {
                 event: row,
                 probability,
+                public_parent,
                 time_support_ns: [first, last],
                 holding_moment,
-                triggers_review,
                 successor_knowledge,
             } = row;
             let timed_atom = first == last;
@@ -2181,7 +2069,7 @@ fn propagate_until(
                 let path = stopping.unresolved(reason, [first, last])
                     .ok_or("unidentified joint path has no support")?;
                 let tail = model.tail_value(&mut max_legal_capital_atoms, &state, path)?;
-                tail_branches.push((probability, tail));
+                record_tail(public_parent, probability, tail)?;
                 unresolved_probability = unresolved_probability.add(bound)?.probability()?;
                 let entry = frontier.entry((last, first, 0, next, Some(reason)));
                 add_mass(entry.or_default(), 0.0, Some(bound))?;
@@ -2190,7 +2078,7 @@ fn propagate_until(
             if has_unresolved {
                 // This edge is accounted for below. The suffix mixture still
                 // needs its probability as the complement of unread branches.
-                tail_branches.push((probability, ValueVector::zero()));
+                record_tail(public_parent, probability, ValueVector::zero())?;
             }
             let mut funding = 0.0;
             let mut mark = exact_mark;
@@ -2320,7 +2208,7 @@ fn propagate_until(
                     return Err("invalid joint period reward".into());
                 }
             }
-            let reason = stopping.at(&next, timed_atom, triggers_review, !state.settled() && next.settled());
+            let reason = stopping.at(&next, timed_atom);
             let next_layer = if time_support == [first, last] {
                 layer.checked_add(1).ok_or("joint time-cell layer overflow")?
             } else {
@@ -2330,7 +2218,11 @@ fn propagate_until(
             add_mass(entry.or_default(), weight, weight_bound)?;
         }
         if has_unresolved {
-            let suffix = conditional_tail_value(&tail_branches, &mut tail_scratch)?;
+            let mut suffix = conditional_tail_value(&tail_branches, &mut tail_scratch)?;
+            if preserve_public_mass {
+                let by_public = conditional_tail_value(&public_tail_groups, &mut tail_scratch)?;
+                suffix = suffix.intersect(&by_public)?;
+            }
             let incoming = mass_bound.ok_or("joint economic path weight is missing")?;
             let value = economic_value.as_mut().ok_or("joint tail has no value accumulator")?;
             *value = value.add(&suffix.scale(incoming)?)?;
@@ -2358,7 +2250,7 @@ fn propagate_until(
         max_legal_capital_atoms,
         unresolved_probability,
         economics: economic_value,
-        economic_masses,
+        economic_masses: EconomicMasses::Materialized(economic_masses),
         fill_price_residual: [0.0; 2],
     })
 }
@@ -2387,12 +2279,15 @@ mod tests {
     }
 
     #[test]
-    fn cross_uses_the_time_of_each_settled_pair() {
+    fn cross_reads_both_filled_sides_at_the_common_endpoint() {
         let mut budget = usize::MAX;
-        let law = stopped_work(
+        let law = propagate_reward(
             start(),
             4,
-            |_| {
+            |state| {
+                if state.settled() {
+                    return Ok(vec![Event { time: 4, mass: 1.0, market: state.market, changes: Vec::new() }]);
+                }
                 Ok([1, 3]
                     .into_iter()
                     .map(|time| Event {
@@ -2411,11 +2306,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(law.tail(1, 1), 1.0);
-        assert!(law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).is_err());
+        assert!(law.states.keys().all(|state| state.time == 4));
+        assert_eq!(law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).unwrap(), 2.0);
         let cross = law
-            .inventory_cross_at(0, |s, q| Ok(-(s.time as f64) * q.pow(2) as f64))
+            .inventory_cross_at(0, |state, q| Ok(-(state.time as f64) * q.pow(2) as f64))
             .unwrap();
-        assert_eq!(cross, 4.0);
+        assert_eq!(cross, 8.0);
     }
 
 
@@ -2533,7 +2429,7 @@ mod tests {
         higher_bid.orders[0].as_mut().unwrap().price_ticks += 2;
         let mut expanded = 0;
         let mut budget = usize::MAX;
-        let law = stopped_work_from(
+        let law = propagate_reward_from(
             [(bid, 0.5), (higher_bid, 0.5)],
             1,
             |state, _| {
@@ -2597,7 +2493,7 @@ mod tests {
         assert_eq!(state, before);
 
         let mut budget = usize::MAX;
-        assert!(stopped_work(state, 1, |_| unreachable!(), |_, _, _| Ok(0.0), &mut budget)
+        assert!(propagate_reward(state, 1, |_| unreachable!(), |_, _, _| Ok(0.0), &mut budget)
             .is_err());
 
         state.pending[0].as_mut().unwrap().kind = CommandKind::Amend { previous_generation: 1 };
@@ -2621,7 +2517,7 @@ mod tests {
                 outcome_support_ns: [state.time; 2],
             });
             let mut budget = usize::MAX;
-            let law = stopped_work(
+            let law = propagate_reward(
                 state,
                 1,
                 |_| Ok(vec![Event {
@@ -2652,7 +2548,7 @@ mod tests {
         let fill = Change::Serve { side: 0, price_ticks: 100, lots: 1 };
         let mut budget = usize::MAX;
         let value = |changes: Vec<Change>, budget: &mut usize| {
-            stopped_work(state, 1, |_| Ok(vec![Event {
+            propagate_reward(state, 1, |_| Ok(vec![Event {
                 mass: 1.0, time: 1, market: 0, changes: changes.clone(),
             }]), |_, _, _| Ok(0.0), budget)
         };
@@ -2739,7 +2635,7 @@ mod tests {
             assert_eq!(law.fill_product(), both);
             assert!(law.inventory_cross(0, |q| Ok(-q.pow(2) as f64)).is_err());
             assert_eq!(
-                law.inventory_curvature_cross_at(0, |_, q| Ok(-q.pow(2) as f64))
+                law.inventory_cross_at(0, |_, q| Ok(-q.pow(2) as f64))
                     .unwrap(),
                 2.0 * both
             );

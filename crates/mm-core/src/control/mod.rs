@@ -6,7 +6,6 @@
 //!
 //! Model output is never send authorization: the Core revalidates hard
 //! protection, the authorization and venue legality before any send.
-pub mod calendar;
 pub mod execution;
 pub mod fill;
 pub mod interval;
@@ -14,12 +13,8 @@ pub mod inventory;
 pub mod kernel;
 pub mod mark_risk;
 pub mod market;
-pub mod performance;
 pub mod model;
-pub mod quota;
 pub mod reward;
 pub mod select;
-pub mod smdp;
 pub mod snapshot;
 pub mod terminal;
-pub mod transient;

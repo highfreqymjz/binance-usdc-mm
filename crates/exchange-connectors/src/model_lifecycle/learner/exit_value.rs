@@ -19,52 +19,12 @@ pub(super) fn rows(
     through: &Watermark,
     funding: &HorizonFundingEvidence,
     mark_variance_point: Option<f64>,
-    price_response: Option<&mm_core::joint::response::PriceResponse>,
     depth: &ExitDepthLaw,
     excluded: Option<&ExcludedSettlement>,
     work: &mut dyn mm_core::control::inventory::SolverWork,
 ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
     let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
     let opening_mark = state.official_mark_support_money_per_lot(model)?;
-    // α(s_T) per lot, money (design K4): the step rewards carry inventory in
-    // the prediction coordinate M̃ = mid + Ψ(L; h) (`kernel::PointPrice`),
-    // so the inventory that arrives at the operating end has been credited
-    // α(s_T) = mid_T − M_T + Ψ(L; h_T) above its Official Mark value. The
-    // exit below sweeps this cut's displayed book and marks at this cut's
-    // Official Mark, so the basis mid − M is this cut's too. This is the
-    // boundary of the inventory reference at its representative memory.
-    // A conditional arrival adjustment belongs to the arriving branch.
-    // Without a published response
-    // there is no prediction coordinate: no row has a point value in it
-    // (Unknown at the rows), nothing was credited and nothing is removed.
-    // The enclosure for the interval disposal, and the point in binary64
-    // from the point inputs for the point disposal (`TerminalExitRow::
-    // arriving_potential_point`): mid − M is a small difference of two
-    // prices of thousands of ticks, so its point is never read back from
-    // the enclosure.
-    let (basis_per_lot, basis_point_per_lot) = match price_response
-        .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
-    {
-        Some(response) => {
-            let contract = &state.config.contract;
-            let units = contract.units();
-            let touch = state.external_touch()?;
-            let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
-            let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?).div_positive(scale)?;
-            let doubled_mid = touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?;
-            let parameters = &model.market.parameters;
-            let market = state.market.as_ref().filter(|market| market.degraded.is_none())
-                .ok_or("Unknown: reference exit potential needs market features")?;
-            let representative = response.representative_memory(parameters, &market.features)?;
-            let memory_ticks = response.potential_ticks(parameters, &representative)?;
-            let per_tick_point = contract.notional(units.tick, units.lot)? as f64 / 10_f64.powi(i32::from(contract.money_decimals));
-            let point = mm_core::control::inventory::rounding_point(touch.mark_ticks)
-                .map(|mark| (doubled_mid as f64 * 0.5 - mark + memory_ticks) * per_tick_point);
-            (Interval::from_integer(i128::from(doubled_mid)).scale(0.5)?.sub(touch.mark_ticks)?
-                .add(Interval::point(memory_ticks))?.mul(per_tick)?, point)
-        }
-        None => (Interval::point(0.0), Some(0.0)),
-    };
     let cutoff = state
         .config
         .mandate
@@ -137,16 +97,6 @@ pub(super) fn rows(
         rows.push(TerminalExitRow {
             inventory_lots: lots,
             opening_mark_money_per_lot: opening_mark,
-            arriving_potential_money: if lots == 0 {
-                Interval::point(0.0)
-            } else {
-                basis_per_lot.mul(Interval::from_integer(i128::from(lots)))?
-            },
-            arriving_potential_point: if lots == 0 {
-                Some(0.0)
-            } else {
-                basis_point_per_lot.map(|basis| basis * lots as f64)
-            },
             valuation,
         });
     }
@@ -175,14 +125,14 @@ pub(super) fn rows(
             disposal_end_ns: disposal_end,
             // The rows are a function of these inputs: the disposal law's
             // identity (depth law state, Mark, touch, fee, variance point,
-            // horizon), the published inventories, the opening domain and
-            // the arrival basis. Hashing them, not the rows, keeps the same
+            // horizon), the published inventories and the opening domain.
+            // Hashing them, not the rows, keeps the same
             // identity at a fraction of the cost.
             conditional_exit_law_sha256: fingerprint(&(
-                "local-retained-inventory-exit-v6", disposal.identity(), &horizon, bounded,
+                "local-retained-inventory-exit-v7", disposal.identity(), &horizon, bounded,
                 through, end, cutoff, disposal_end,
                 rows.first().map(|row| row.inventory_lots), rows.last().map(|row| row.inventory_lots),
-                opening_mark, basis_per_lot,
+                opening_mark,
             ))?,
         },
         rows,
@@ -909,9 +859,12 @@ impl DisposalLaw {
         let units = contract.units();
         let scale = 10_f64.powi(i32::from(contract.money_decimals));
         let tick_money = contract.notional(units.tick, units.lot)? as f64 / scale;
-        let mark = state.official_mark.as_ref().ok_or("Unknown: exit valuation needs a current Official Mark")?;
-        let mark_money = state.official_mark_point_money_per_lot()?
-            .ok_or("Unknown: exit valuation needs a current Official Mark")?;
+        let official_mark = state.official_mark.as_ref().ok_or("Unknown: exit valuation needs a current Official Mark")?;
+        let mark_exact_atoms = official_mark.exact_atoms()?;
+        let exact_scale = i128::from(units.tick)
+            .checked_mul(10_i128.pow(u32::from(mm_core::facts::MARK_EXACT_SCALE)))
+            .ok_or("Official Mark tick scale overflow")?;
+        let mark_money = (mark_exact_atoms as f64 / exact_scale as f64) * tick_money;
         let touch = state.external_touch()?;
         let mid_ticks = (touch.bid_ticks as f64 + touch.ask_ticks as f64) / 2.0;
         let mid_money = mid_ticks * tick_money;
@@ -924,7 +877,7 @@ impl DisposalLaw {
         super::super::resource_pressure::check_solver_memory(
             (tracked + 1).saturating_mul(std::mem::size_of::<f64>()).saturating_mul(24),
         )?;
-        let margin_atoms = mark.margin_atoms()?;
+        let margin_atoms = official_mark.margin_atoms()?;
         let margin = (0..=tracked).map(|lots| -> Result<f64> {
             let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(units.lot))
                 .ok_or("exit margin quantity overflow")?;
@@ -1039,7 +992,7 @@ impl DisposalLaw {
         let computed: Vec<Option<(usize, bool)>> = sides.iter()
             .map(|side| side.as_ref().map(|side: &SideLaw| (side.valid, side.remainder.is_some()))).collect();
         let identity = fingerprint(&("exit-depth-law-v7-native-mark-economic-margin", law.digest(),
-            contract, mark.exact_atoms()?, margin_atoms, touch.bid_ticks, touch.ask_ticks,
+            contract, official_mark.exact_atoms()?, margin_atoms, touch.bid_ticks, touch.ask_ticks,
             state.book.coverage.as_ref().map(|coverage| (coverage.bid_floor, coverage.ask_ceiling)),
             state.book.invalid.is_some(), fees.taker_fee_millibp, variance, horizon, computed))?;
         Ok(Self { tick_money, mid_money, mark_money, taker_rate, sides, identity })

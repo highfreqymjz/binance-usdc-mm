@@ -1975,7 +1975,6 @@ impl DecisionWorker {
         std::thread::Builder::new()
             .name("decision".into())
             .spawn(move || {
-                let _foreground = mm_core::control::performance::Foreground::enter();
                 // Linux nice is per thread: the event thread goes first.
                 #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
