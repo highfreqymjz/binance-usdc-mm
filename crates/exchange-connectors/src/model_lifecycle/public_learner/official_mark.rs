@@ -746,17 +746,12 @@ struct ResponseLevel {
     /// Σ δ, Σ δ² of δ = (y − f)² − y².
     excess: f64,
     excess_squared: f64,
-    /// Σ m, Σ m², Σ m·a, Σ a².
-    increment: f64,
-    increment_squared: f64,
-    increment_potential: f64,
-    potential_squared: f64,
+
 }
 
 impl ResponseLevel {
     fn finite(&self) -> bool {
-        [self.weight, self.weight_squared, self.seconds, self.realized_squared, self.error_squared, self.excess, self.excess_squared,
-            self.increment, self.increment_squared, self.increment_potential, self.potential_squared]
+        [self.weight, self.weight_squared, self.seconds, self.realized_squared, self.error_squared, self.excess, self.excess_squared]
             .iter().all(|value| value.is_finite())
     }
 
@@ -776,10 +771,6 @@ impl ResponseLevel {
             error_ticks_squared: self.error_squared / n,
             excess_ticks_squared: excess,
             excess_second_moment: self.excess_squared / n,
-            increment_ticks: self.increment / n,
-            increment_ticks_squared: self.increment_squared / n,
-            increment_slope: (self.potential_squared > 0.0).then(|| self.increment_potential / self.potential_squared)
-                .filter(|slope| slope.is_finite()),
         })
     }
 }
@@ -791,13 +782,12 @@ struct OpenTrade {
     /// Class category of the ordinary quantity; None for a trade without
     /// one, which leaves its node without a mark or outcome.
     category: Option<usize>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     total_category: Option<usize>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     aligned_quantities: Option<(i64, Option<i64>, i64)>,
-    /// Weight at the current discount clock. Absent for older checkpoints.
-    #[serde(default)]
-    joint_weight: Option<f64>,
+    /// Weight at the current discount clock.
+    joint_weight: f64,
     /// Price, atoms: the node's mark goes to its trade nearest the touch.
     price: i64,
     /// Exchange transaction time of the trade, ms.
@@ -851,9 +841,7 @@ impl TradeImpacts {
         {
             let decay = (-rate * elapsed as f64 / 1e9).exp();
             for trade in &mut self.open {
-                if let Some(weight) = &mut trade.joint_weight {
-                    *weight *= decay;
-                }
+                trade.joint_weight *= decay;
             }
             for class in self.joint_sums.iter_mut().flatten() {
                 for value in &mut class.sums {
@@ -954,7 +942,7 @@ impl TradeImpacts {
             let tick = state.config.contract.units().tick;
             let aligned_quantities = (tick > 0 && trade.price % tick == 0)
                 .then(|| (trade.quantity / lot, keyed, trade.price / tick));
-            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: None, price: trade.price, ms, receive_ns: trade.receive_ns },
+            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns },
                 excess as f64, strength, categories)))
         })();
         let Ok((basis, (mut current, lots, strength, categories))) = observed else {
@@ -974,7 +962,7 @@ impl TradeImpacts {
         }
         // The service quantity law counts every trade with nq at once.
         let weight = self.weight_of(current.receive_ns);
-        current.joint_weight = Some(weight);
+        current.joint_weight = weight;
         if let Some(class) = self.joint_sum(current) {
             class.observe_quantity(trade.quantity / state.config.contract.units().lot, weight);
             let sum = &mut class.sums;
@@ -1040,8 +1028,8 @@ impl TradeImpacts {
             if same_ms_quote {
                 continue;
             }
-            if let [trade] = node.as_slice()
-                && let Some(weight) = trade.joint_weight {
+            if let [trade] = node.as_slice() {
+                let weight = trade.joint_weight;
                 let jump = Self::mid_jump(before, at);
                 if let Some(class) = self.joint_sum(*trade)
                     && class.sums[WEIGHT] > 0.0
@@ -1091,11 +1079,11 @@ impl TradeImpacts {
             for (index, trade) in node.iter().enumerate() {
                 let jump = if index == owner { jump } else { 0.0 };
                 let Some(category) = trade.category else { continue };
-                let weight = trade.joint_weight.unwrap_or_else(|| self.weight_of(trade.receive_ns));
+                let weight = trade.joint_weight;
                 let sum = self.sum(trade.side, category);
                 // Score the forecast this J had before it enters the mean.
                 let mut next = *sum;
-                if sum[JUMP_WEIGHT] >= 1.0 {
+                if sum[JUMP_WEIGHT] > 0.0 {
                     let error = jump - sum[JUMP] / sum[JUMP_WEIGHT];
                     next[SCORED] += weight;
                     next[ERROR] += weight * error;
@@ -1143,7 +1131,7 @@ impl TradeImpacts {
     fn finite(&self) -> bool {
         self.sums.iter().flatten().flatten().all(|value| value.is_finite())
             && self.open.iter().all(|trade| {
-                trade.side < 2 && trade.joint_weight.is_none_or(|weight| (0.0..=1.0).contains(&weight))
+                trade.side < 2 && (0.0..=1.0).contains(&trade.joint_weight)
             })
             && self.joint_sums.iter().all(|classes| {
                 classes.windows(2).all(|pair| {
@@ -1276,7 +1264,7 @@ impl TradeImpacts {
             });
         }
         let [class_scored, class_log, class_frequency] = self.class_scores[side];
-        (total[WEIGHT] >= 1.0 && total[JUMP_WEIGHT] >= 1.0 && total[JUMP_WEIGHT_SQUARED] > 0.0).then(|| (
+        (total[WEIGHT] > 0.0 && total[JUMP_WEIGHT] > 0.0 && total[JUMP_WEIGHT_SQUARED] > 0.0).then(|| (
             mm_core::joint::response::EventImpact {
                 weight: total[WEIGHT],
                 excitation_strength: total[STRENGTH] / total[WEIGHT],
@@ -1308,7 +1296,7 @@ impl TradeImpacts {
         let (impacts, classes) = market.parameters.channels.iter().enumerate().map(|(channel, law)| {
             let aggressor = market.aggressor_of_channel(channel)?;
             self.impact(usize::from(aggressor > 0), &law.marks, market.features.len()).ok_or_else(|| -> String {
-                format!("aggressor {aggressor} trades hold less than one unit of attributed price-change weight")
+                format!("aggressor {aggressor} trades lack positive attributed price-change evidence")
             })
         }).collect::<Result<(Vec<_>, Vec<_>)>>()?;
         let joint_classes = market.parameters.channels.iter().enumerate().map(|(channel, law)| {
@@ -1786,8 +1774,7 @@ impl Learning {
             let decay = (-rate * elapsed as f64 / 1e9).exp();
             for sums in &mut self.response_levels {
                 for value in [&mut sums.weight, &mut sums.seconds, &mut sums.realized_squared, &mut sums.error_squared,
-                    &mut sums.excess, &mut sums.excess_squared, &mut sums.increment, &mut sums.increment_squared,
-                    &mut sums.increment_potential, &mut sums.potential_squared]
+                    &mut sums.excess, &mut sums.excess_squared]
                 {
                     *value *= decay;
                 }
@@ -1846,22 +1833,15 @@ impl Learning {
             }
             let start = std::mem::replace(open, OpenInterval { start: end.clone(), receipts: 0 }).start;
             let seconds = end.receive_ns.saturating_sub(start.receive_ns) as f64 / 1e9;
-            let scored = (|| -> Result<[f64; 3]> {
-                start.operator.response_row(seconds, &mut row)?;
-                let forecast = start.operator.decayed(&row, &start.memory, &start.beta, 0.0)?;
-                // Both potentials under the response of the interval's start.
-                let potential = start.operator.decayed(start.operator.horizon_row(), &start.memory, &start.beta, 0.0)?;
-                let after = start.operator.decayed(start.operator.horizon_row(), &end.memory, &start.beta, 0.0)?;
-                Ok([forecast, potential, after])
-            })();
-            if let Ok([forecast, potential, after]) = scored {
+            let scored = start.operator.response_row(seconds, &mut row)
+                .and_then(|()| start.operator.decayed(&row, &start.memory, &start.beta, 0.0));
+            if let Ok(forecast) = scored {
                 if self.response_levels.len() <= level {
                     self.response_levels.resize_with(level + 1, Default::default);
                 }
                 let realized = (end.doubled_mid_ticks - start.doubled_mid_ticks) as f64 / 2.0;
                 let error_squared = (realized - forecast) * (realized - forecast);
                 let excess = error_squared - realized * realized;
-                let increment = realized + after - potential;
                 let sums = &self.response_levels[level];
                 let next = ResponseLevel {
                     weight: sums.weight + 1.0,
@@ -1871,10 +1851,6 @@ impl Learning {
                     error_squared: sums.error_squared + error_squared,
                     excess: sums.excess + excess,
                     excess_squared: sums.excess_squared + excess * excess,
-                    increment: sums.increment + increment,
-                    increment_squared: sums.increment_squared + increment * increment,
-                    increment_potential: sums.increment_potential + increment * potential,
-                    potential_squared: sums.potential_squared + potential * potential,
                 };
                 if next.finite() {
                     self.response_levels[level] = next;

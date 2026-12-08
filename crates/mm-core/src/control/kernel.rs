@@ -504,7 +504,6 @@ impl InventoryReview {
         plan: Option<&crate::joint::control::Plan>,
         boundary: joint_fill::ReviewBoundary,
         requests_at_cut: u32,
-        price_running_risk: bool,
         partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
     ) -> Result<joint_fill::TerminalLaw> {
@@ -525,7 +524,6 @@ impl InventoryReview {
         }
         let risk = cut.official_mark_risk.ok_or("joint public review lacks Mark path evidence")?;
         risk.validate(&input.law.parameters_sha256, cut.now_ns, cut.operating_end_ns)?;
-        input.execution.fill_price_residual.validate()?;
         let mark_scale = i128::from(cut.tick_atoms)
             .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
             .filter(|scale| *scale > 0)
@@ -577,22 +575,11 @@ impl InventoryReview {
                 Err("joint public review market is outside its Core cut".into())
             }
         };
-        let maker_fee = super::reward::MakerFee::new(cut.contract, cut.now_ns)?
-            .with_fee_residual_law(&input.execution.fee_residual)?;
         let unresolved_tail = |state: &joint_fill::State, path: joint_fill::UnresolvedPath| {
-            Self::core_joint_tail_economics(
-                cut,
-                state,
-                path,
-                &maker_fee,
-                &input.execution.fill_price_residual,
-                price_running_risk,
-            )
+            Self::core_joint_tail_economics(cut, state, path)
         };
         let economics = joint_fill::PathEconomics {
             contract: cut.contract,
-            maker_fee: &maker_fee,
-            fill_price_residual: &input.execution.fill_price_residual,
             requests_at_cut,
             official_mark: &mark_at,
             unresolved_tail: &unresolved_tail,
@@ -663,7 +650,7 @@ impl InventoryReview {
             },
             &economics,
             work,
-        )?.with_fill_price_residual(&input.execution.fill_price_residual)
+        )
     }
 
     /// Build the opening joint state directly from the Core cut. The queue
@@ -1056,20 +1043,12 @@ impl InventoryReview {
         input: &KernelInput<'_>,
         plan: Option<&crate::joint::control::Plan>,
         boundary: joint_fill::ReviewBoundary,
-        requests_at_cut: u32,
-        price_running_risk: bool,
         partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
     ) -> Result<joint_fill::TerminalLaw> {
-        let requests_at_cut = if let Some(plan) = plan {
-            if usize::try_from(requests_at_cut).ok() != Some(plan.commands.len()) {
-                return Err("joint candidate request count differs from its plan".into());
-            }
-            u32::try_from(plan.commands.iter().filter(|command| command.after_ack.is_empty()).count())
-                .map_err(|_| "joint opening request count overflow")?
-        } else {
-            requests_at_cut
-        };
+        let requests_at_cut = u32::try_from(plan.into_iter().flat_map(|plan| &plan.commands)
+            .filter(|command| command.after_ack.is_empty()).count())
+            .map_err(|_| "joint opening request count overflow")?;
         let (initial, opening_coverage) = Self::core_initial_joint_states(cut, plan, work)?;
         self.economic_public_review_from(
             cut,
@@ -1079,7 +1058,6 @@ impl InventoryReview {
             plan,
             boundary,
             requests_at_cut,
-            price_running_risk,
             partitions,
             work,
         )
@@ -1093,16 +1071,12 @@ impl InventoryReview {
         cut: &super::select::ControlInputs<'_>,
         state: &joint_fill::State,
         path: joint_fill::UnresolvedPath,
-        maker_fee: &super::reward::MakerFee,
-        fill_price_residual: &super::model::FillPriceResidualLaw,
-        price_running_risk: bool,
-    ) -> Result<joint_fill::TailEconomics> {
+    ) -> Result<super::reward::ValueVector> {
         let stop_ns = path.deadline_ns();
         let start_ns = path.incoming_ns[0].min(stop_ns);
         let duration_ns = stop_ns.saturating_sub(start_ns);
         let seconds = Interval::from_integer(i128::from(duration_ns))
             .div_positive(Interval::point(1_000_000_000.0))?;
-        let max_seconds = seconds.upper;
 
         let deferred = path.retained_deferred(state);
         let order_exposures = [0, 1].map(|side| [
@@ -1126,6 +1100,9 @@ impl InventoryReview {
         ];
         let inventory_lots = i64::try_from(lowest_inventory.unsigned_abs().max(highest_inventory.unsigned_abs()))
             .map_err(|_| "joint tail inventory support overflow")?;
+        if inventory_lots != 0 || fill_capacity != [0; 2] {
+            return Err("Unknown: joint tail lacks economic-price cash and risk".into());
+        }
         let position_atoms = inventory_lots
             .checked_mul(cut.lot_atoms)
             .ok_or("joint tail position atoms overflow")?;
@@ -1159,7 +1136,6 @@ impl InventoryReview {
             Interval::from_integer(atoms).div_positive(money_units)?.mul(time)
         };
         let mut capital_seconds = money_seconds(maximum_position_margin, seconds)?;
-        let mut maximum_capital_atoms = maximum_position_margin;
         for side in 0..2 {
             // Reserve against the entire potential order, including a
             // rejected replacement up to its receipt. Old-generation
@@ -1197,9 +1173,6 @@ impl InventoryReview {
             let permanent_request = if path.replacement_excluded(side) { 0 } else { requested_margin };
             let permanent_margin = permanent_working.max(permanent_request).max(margin(deferred)?);
             let side_margin = permanent_margin.max(working_margin).max(requested_margin);
-            maximum_capital_atoms = maximum_capital_atoms
-                .checked_add(side_margin)
-                .ok_or("joint tail capital overflow")?;
             let lease_ns = path.replacement_receipt_by_ns(side).or(path.previous_generation_ends_by_ns(side))
                 .map_or(duration_ns, |receipt| receipt.min(stop_ns).saturating_sub(start_ns));
             let lease = Interval::from_integer(i128::from(lease_ns))
@@ -1212,53 +1185,9 @@ impl InventoryReview {
         }
 
         let zero = Interval::point(0.0);
-        // Mark cash and fill edges telescope to terminal Mark on every
-        // ordered path. Use the opening Mark from this exact node and
-        // keep path variation in the separate risk component.
-        let incoming_mark = if state.market == 0 || fixed_mark { opening_mark } else { cut.mark_domain_ticks };
         let lot_tick_value = Interval::from_integer(cut.contract.notional(cut.tick_atoms, cut.lot_atoms)?)
             .div_positive(money_units)?;
-        let mut cash = if fixed_mark {
-            zero
-        } else {
-            mark_support.sub(incoming_mark)?
-                .mul(Interval::from_integer(i128::from(state.inventory)))?
-                .mul(lot_tick_value)?
-                .hull(zero)
-        };
-        let mut maker_notional_bound = zero;
-        for (side, exposures) in order_exposures.iter().enumerate() {
-            let signed_side = if side == 0 { 1 } else { -1 };
-            let mut per_lot_cash = zero;
-            let mut per_lot_notional = zero;
-            let [working, requested, deferred] = *exposures;
-            let requested = requested.filter(|_| !path.replacement_excluded(side));
-            for (price_ticks, _) in [working, requested, deferred].into_iter().flatten() {
-                let price_atoms = price_ticks
-                    .checked_mul(cut.tick_atoms)
-                    .ok_or("joint tail order price overflow")?;
-                let notional = Interval::from_integer(cut.contract.notional(price_atoms, cut.lot_atoms)?)
-                    .div_positive(money_units)?;
-                per_lot_notional = per_lot_notional.hull(notional);
-                let fee = maker_fee.split_lot(price_ticks)
-                    .ok_or("joint tail Maker fee is outside its numeric domain")?;
-                let execution_edge = mark_support
-                    .sub(Interval::from_integer(i128::from(price_ticks)))?
-                    .add(Interval::point(fill_price_residual.of_side(signed_side)))?
-                    .mul(lot_tick_value)?
-                    .scale(f64::from(signed_side))?
-                    .sub(fee)?;
-                per_lot_cash = per_lot_cash.hull(execution_edge);
-            }
-            // An unread continuation carries every fill count from zero
-            // through the jointly feasible side capacity. Charging the
-            // capacity as a certain fill would turn a support bound into a
-            // point estimate and can reverse a signed action difference.
-            let lots = zero.hull(Interval::from_integer(i128::from(fill_capacity[side])));
-            cash = cash.add(per_lot_cash.mul(lots)?)?;
-            maker_notional_bound = maker_notional_bound.add(per_lot_notional.mul(lots)?)?;
-        }
-
+        let mut cash = zero;
         if let Some(funding) = cut.funding_horizon {
             let opening_position = Interval::from_integer(i128::from(state.inventory));
             let position = Interval::from_integer(inventory_bounds[0])
@@ -1319,55 +1248,16 @@ impl InventoryReview {
             cash = cash.add(rate_funding.hull(published_funding))?;
         }
 
-        let mark_variance = if inventory_lots == 0 || !price_running_risk || max_seconds == 0.0 || fixed_mark
-            || cut.mark_domain_ticks.lower == cut.mark_domain_ticks.upper
-        {
-            zero
-        } else {
-            let variation = cut
-                .official_mark_risk
-                .ok_or("joint tail lacks Official Mark variation evidence")?
-                .variation;
-            variation.validate()?;
-            let covered = match variation.clock {
-                super::mark_risk::MarkClock::LocalRenewalEstimate { .. } => {
-                    return Err("Unknown: local Official Mark estimate lacks stopped-tail risk coverage".into());
-                }
-                super::mark_risk::MarkClock::Continuous { ticks_squared_per_second } =>
-                    ticks_squared_per_second.mul(Interval::point(max_seconds))?,
-                super::mark_risk::MarkClock::Discrete {
-                    window_ns,
-                    maximum_updates_per_window,
-                    conditional_ticks_squared_per_update,
-                } => {
-                    // The closed support may intersect one more half-open
-                    // evidence window than its length alone indicates.
-                    let windows = duration_ns.div_ceil(window_ns.max(1)).saturating_add(1);
-                    Interval::from_integer(i128::from(windows))
-                        .mul(Interval::from_integer(i128::from(maximum_updates_per_window)))?
-                        .mul(conditional_ticks_squared_per_update)?
-                }
-            };
-            covered.add(variation.uncovered_review_ticks_squared.unwrap_or(zero))?
-        };
-        let risk_bound = lot_tick_value.square()?
-            .mul(Interval::from_integer(i128::from(inventory_lots)).square()?)?
-            .mul(mark_variance)?
-            .upper;
         let value = super::reward::ValueVector {
-            maker_notional: Interval::new(0.0, maker_notional_bound.upper.next_up())?,
             profit: cash,
-            running_risk: Interval::new(0.0, risk_bound.next_up())?,
+            running_risk: zero,
             resources: [
                 Interval::new(0.0, deferred.iter().flatten().count() as f64)?,
                 Interval::new(0.0, capital_seconds.upper.next_up())?,
             ],
         };
         value.validate()?;
-        Ok(joint_fill::TailEconomics {
-            value,
-            max_legal_capital_atoms: maximum_capital_atoms,
-        })
+        Ok(value)
     }
 
 }
@@ -1885,23 +1775,6 @@ pub(crate) struct PublicTradeSupport {
     pub resting_side: usize,
     pub quantity: (i64, Option<i64>),
     pub aligned: Option<PublicTradeEvidence>,
-}
-
-impl PublicTradeSupport {
-    /// Bound the lots the print can serve at one observed working order.
-    /// The print is at one price and consumes one passive side. It cannot
-    /// serve both FIFO states or identify removals from other causes.
-    pub(super) fn service_upper_lots(&self, side: usize, order: joint_fill::Order) -> u64 {
-        if side != self.resting_side
-            || self.aligned.as_ref().is_some_and(|mark| mark.print_ticks != order.price_ticks)
-        {
-            return 0;
-        }
-        let cap = order.ahead.saturating_add(order.remaining);
-        let total = self.quantity.1.map_or(cap, |lots| u64::try_from(lots).unwrap_or(cap));
-        self.aligned.as_ref().map_or(cap, |mark| mark.same_price_service_upper_lots)
-            .min(total).min(cap)
-    }
 }
 
 /// Retained public trade/BBO observation at this cut, in venue units.

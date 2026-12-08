@@ -707,14 +707,8 @@ impl JointQuantityImpact {
 /// (1, 2, 4, …: as long as the covered runs and the response horizon L
 /// allow). Every interval is scored once, when it closes, by the response
 /// that was installed when it began; h is the Hawkes memory at its start,
-/// h′ at its end, v its length.
-///   y = realized mid change,
-///   f = cᵀΦ(v)h: the forecast of y from the memory alone (no baseline),
-///   a = Ψ(L; h), the potential the valuation adds to the mid at the start,
-///   m = y + Ψ(L; h′) − a: the realized increment of M̃ = mid + Ψ(L; h).
-/// If M̃ is the martingale the valuation takes it for, m has mean zero and
-/// is uncorrelated with a: `increment_slope` = Σ m·a / Σ a² is 0, and −1
-/// when the potential has no predictive content at this interval length.
+/// and v is its length. The forecast is f = cᵀΦ(v)h and the realized
+/// change y is measured from the BBO mid.
 /// The forecast f is rejected (`rejects`) when its squared error exceeds
 /// that of forecasting no change by more than the sampling error of that
 /// excess allows.
@@ -737,11 +731,7 @@ pub struct ResponseScore {
     /// and ticks⁴.
     pub excess_ticks_squared: f64,
     pub excess_second_moment: f64,
-    /// Mean and mean square of m, ticks and ticks².
-    pub increment_ticks: f64,
-    pub increment_ticks_squared: f64,
-    /// Σ m·a / Σ a²; None when the potential was zero throughout.
-    pub increment_slope: Option<f64>,
+
 }
 
 impl ResponseScore {
@@ -770,11 +760,10 @@ impl ResponseScore {
     fn valid(&self) -> bool {
         self.receipts >= 1 && self.weight > 0.0 && self.weight.is_finite()
             && self.effective_intervals > 0.0 && self.effective_intervals.is_finite()
-            && [self.seconds, self.realized_ticks_squared, self.error_ticks_squared, self.increment_ticks_squared]
+            && [self.seconds, self.realized_ticks_squared, self.error_ticks_squared]
                 .iter().all(|value| value.is_finite() && *value >= 0.0)
-            && self.excess_ticks_squared.is_finite() && self.increment_ticks.is_finite()
+            && self.excess_ticks_squared.is_finite()
             && self.excess_second_moment.is_finite() && self.excess_second_moment >= 0.0
-            && self.increment_slope.is_none_or(f64::is_finite)
     }
 }
 
@@ -861,17 +850,7 @@ pub struct PriceResponse {
     /// empty and cannot seed the multi-event K3 producer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joint_classes: Vec<Vec<JointQuantityImpact>>,
-    /// The response horizon L, seconds: the operating horizon remaining at
-    /// publication. Every cut under this publication reads the potential
-    /// Ψ(L; h) at this one L, at both ends of every row, so within a
-    /// publication the potential is a function of the state alone. The next
-    /// publication has a shorter L′: the potential of the same state then
-    /// differs by Ψ(L′; h) − Ψ(L; h) = −cᵀe^{DL′}Φ(L − L′)h, which no row
-    /// books. It is negligible while L′ is many memory lifetimes and is not
-    /// near the operating end, where Ψ(L′; ·) itself goes to zero: there the
-    /// terminal potential (`potential_ticks` at the terminal cut, under the
-    /// publication then in force) is what returns wealth to the Official
-    /// Mark.
+    /// Maximum duration covered by the conditional response operator, in seconds.
     pub maximum_seconds: f64,
     /// Prospective scores of the responses installed before this one for
     /// the same law, by interval length; empty before the first scored
@@ -1087,108 +1066,6 @@ impl PriceResponse {
         }
         result.unresolved = one.sub(kept.div_positive(denominator)?.probability()?)?.probability()?;
         Ok(result)
-    }
-
-    /// Ψ(L; h) = cᵀΦ(L)h in ticks: the potential the prediction price
-    /// M̃ = mid + Ψ(L; h) adds to the BBO mid at Hawkes memory `memory_h`
-    /// (h[channel][decay], the coordinates of `hawkes::Memory::h`), under
-    /// `law`. The terminal potential of design §8 is
-    /// Φ(s_T) = u·q_T·(mid_T + Ψ(L; h_T) − M_T) with this value at the
-    /// terminal cut.
-    pub fn potential_ticks(&self, law: &Parameters, memory_h: &[Vec<f64>]) -> Result<f64> {
-        let operator = self.operator(law)?;
-        let potential = operator.decayed(operator.horizon_row(), memory_h, &law.beta, 0.0)?;
-        if !potential.is_finite() {
-            return Err("conditional price response overflow".into());
-        }
-        Ok(potential)
-    }
-
-    /// Calendar-time representative of the local affine closure. The installed
-    /// law certifies sum_k A_ijk as a conditional dominator (g <= 1).
-    /// Freeze the same channel mean jumps used in the response generator.
-    pub fn representative_memory(&self, law: &Parameters, features: &[f64]) -> Result<Vec<Vec<f64>>> {
-        let n = law.channels.len();
-        if n == 0 || self.impacts.len() != n || law.excitation.len() != n {
-            return Err("conditional memory channel dimension".into());
-        }
-        let baseline = law.baseline(features)?;
-        let mut rates = baseline.clone();
-        let mut marked_branching = Vec::with_capacity(n);
-        let mut marked_dominator = Vec::with_capacity(n);
-        for row in &law.excitation {
-            if row.len() != n {
-                return Err("conditional memory excitation dimension".into());
-            }
-            let mut branching_row = Vec::with_capacity(n);
-            let mut dominator_row = Vec::with_capacity(n);
-            for (parent, coefficients) in row.iter().enumerate() {
-                let gain = self.impacts[parent].excitation_strength;
-                if coefficients.len() != law.beta.len()
-                    || !(gain.is_finite() && (0.0..1.0).contains(&gain))
-                {
-                    return Err("invalid conditional memory mark mean".into());
-                }
-                let mut coefficient_sum = 0.0;
-                let mut upper_marked_sum = 0.0;
-                for &coefficient in coefficients {
-                    if !(coefficient.is_finite() && coefficient >= 0.0) {
-                        return Err("invalid conditional memory excitation".into());
-                    }
-                    coefficient_sum += coefficient;
-                    upper_marked_sum = super::numeric::nonnegative_add_upper(
-                        upper_marked_sum,
-                        super::numeric::nonnegative_product_upper(coefficient, gain)?,
-                    )?;
-                }
-                branching_row.push(coefficient_sum * gain);
-                dominator_row.push(upper_marked_sum);
-            }
-            marked_branching.push(branching_row);
-            marked_dominator.push(dominator_row);
-        }
-        // Certify the actual independent-mark branching matrix B̄_ij =
-        // Σ_k A_ijk E[g_j]. Parameters also carry the stronger unmarked
-        // dominator because 0 ≤ g < 1, but this check binds the representative
-        // solve to the marks used by its local affine closure.
-        super::numeric::stability_certificate(&marked_dominator, 0.0, 10_000)?;
-        let mut system = marked_branching
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                row.iter()
-                    .enumerate()
-                    .map(|(j, &value)| f64::from(i == j) - value)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let original = system.clone();
-        for k in 0..n {
-            let pivot = system[k][k];
-            if !(pivot > 0.0 && pivot.is_finite()) { return Err("invalid marked branching pivot".into()) }
-            let (upper, lower) = system.split_at_mut(k + 1);
-            for (i, row) in lower.iter_mut().enumerate() {
-                let factor = row[k] / pivot;
-                for j in k + 1..n { row[j] -= factor * upper[k][j]; }
-                rates[k + 1 + i] -= factor * rates[k];
-            }
-        }
-        for k in (0..n).rev() {
-            let rest: f64 = system[k][k + 1..].iter().zip(&rates[k + 1..]).map(|(a, x)| a*x).sum();
-            rates[k] = (rates[k] - rest) / system[k][k];
-            if !(rates[k].is_finite() && rates[k] >= 0.0) { return Err("invalid representative event rate".into()) }
-        }
-        for (row, &rhs) in original.iter().zip(&baseline) {
-            let (value, scale) = row.iter().zip(&rates).fold((0.0, rhs.abs()), |(value, scale), (&a, &x)| {
-                let term = a * x;
-                (value + term, scale + term.abs())
-            });
-            if !scale.is_finite() || (value - rhs).abs() > 8.0 * n as f64 * f64::EPSILON * scale {
-                return Err("representative memory solve failed its residual check".into());
-            }
-        }
-        Ok(rates.iter().zip(&self.impacts).map(|(rate, impact)|
-            vec![rate * impact.excitation_strength; law.beta.len()]).collect())
     }
 
     /// Whether the numerical value of Ψ(L; h) at memory `memory_h` is
@@ -1457,11 +1334,6 @@ impl ResponseOperator {
 
     pub fn dimension(&self) -> usize {
         self.dimension
-    }
-
-    /// cᵀΦ(L) at the horizon L the operator was built for: its last node.
-    pub fn horizon_row(&self) -> &[f64] {
-        self.nodes.last().map_or(&[], |node| node.response.as_slice())
     }
 
     /// cᵀΦ(seconds) into `out` (ticks·s per unit of memory, by coordinate).

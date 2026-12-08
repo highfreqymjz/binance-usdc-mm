@@ -309,25 +309,24 @@ impl LocalContinuation {
         self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
     }
 
-    /// Compute and store reference values using Markov Reward propagation.
-    /// This is called by the background solver after computing the affine operator chain.
-    pub fn set_reference_values(&mut self, reference_values: ReferenceValue) {
-        self.reference_values = Some(reference_values);
-    }
-
-    /// Get reference value for a given reference state.
-    /// Returns the interval value at the matching reference state, or None if not available.
-    pub fn reference_value_at(&self, ref_state: &super::inventory::ReferenceState) -> Option<Interval> {
+    /// Look up a reference value by ReferenceState
+    pub fn reference_value_at(&self, state: &super::inventory::ReferenceState) -> Option<Interval> {
         self.reference_values.as_ref().and_then(|rv| {
-            rv.states.iter().position(|s| s == ref_state).and_then(|idx| rv.values.get(idx).cloned())
+            rv.states.iter().position(|s| s == state).and_then(|idx| rv.values.get(idx).copied())
         })
     }
 
-    /// Why the continuation carries no price response, when it has none
-    /// (for the Unknown text of a decision and the status page).
+    /// Set reference values for this continuation (used by background solver)
+    pub fn set_reference_values(&mut self, values: super::inventory::ReferenceValue) {
+        self.reference_values = Some(values);
+    }
+
+    /// Check if price response is unavailable
     pub fn price_response_unavailable(&self) -> Option<&str> {
         self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response_unavailable.as_deref())
     }
+
+
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

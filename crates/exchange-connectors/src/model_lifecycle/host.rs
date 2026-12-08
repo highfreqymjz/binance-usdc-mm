@@ -58,7 +58,7 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v7.json.gz";
+const CHECKPOINT: &str = "trader-learning-v8.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -168,7 +168,7 @@ fn identity(config: &ConfigFile) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v7",
+        "trader-learning-v8",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -741,7 +741,6 @@ struct Dependencies {
     /// The public market law (parameters and the cut it is trained through).
     incumbent: Option<(String, CoreWatermark)>,
     /// A decision asked for a reference with evidence through this cut.
-    refresh: Option<mm_core::control::model::Watermark>,
     official_mark_law: Option<String>,
     model_available: bool,
     /// The own-order statistics behind the command and queue laws.
@@ -766,7 +765,6 @@ impl Dependencies {
             incumbent: learning.public.incumbent().map(|candidate| {
                 (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
             }),
-            refresh: learning.control.continuation_refresh_through().cloned(),
             official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
             execution: learning.control.execution_inputs(state),
@@ -779,7 +777,6 @@ impl Dependencies {
     fn changed(&self, later: &Self) -> Option<&'static str> {
         [
             (self.incumbent != later.incumbent, "market_law"),
-            (self.refresh != later.refresh, "decision_refresh"),
             (self.official_mark_law != later.official_mark_law, "official_mark_law"),
             (self.model_available != later.model_available, "model_availability"),
             (self.execution != later.execution, "execution_statistics"),

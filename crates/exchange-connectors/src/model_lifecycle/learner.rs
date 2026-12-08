@@ -20,6 +20,8 @@ use mm_core::{
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
         snapshot::ControlSnapshot,
         kernel,
+        inventory::InventoryBoundary,
+        select::ControlInputs,
     },
     joint::controller::fingerprint,
     risk::OperatingAuthorization,
@@ -34,7 +36,6 @@ use std::{
 
 pub(super) const STATUS_FILE: &str = "control-learner.json";
 pub(crate) const MAX_CONTROL_BYTES: u64 = 1 << 20;
-pub(crate) const MAX_PUBLICATION_BYTES: u64 = 256 << 20;
 
 // ---------------------------------------------------------------- control files
 
@@ -1089,7 +1090,6 @@ pub(super) struct ExecutionInputs {
     /// The command law's samples (`CommandCalibration::inputs`).
     commands: [u64; 5],
     /// Matured blocks of the fill price residual, per side.
-    residual: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
     /// The official schedule currently active for a new frozen fee law.
@@ -1109,9 +1109,9 @@ struct ExecutionStatistics {
     /// Frozen decision forecasts, their immature labels and the forward
     /// comparison of matured ones.
     labels: private_calibration::DecisionLabels,
-    /// The latest frozen winner valued again under each newly installed
-    /// model (the update's effect on the same input).
-    revaluations: private_calibration::Revaluations,
+    /// Recent committed cuts needed to match decisions to their facts.
+    #[serde(skip)]
+    decision_cuts: VecDeque<Arc<State>>,
     fills: u64,
     partial_fills: u64,
     cancels: u64,
@@ -1416,7 +1416,6 @@ impl ExecutionStatistics {
                 self.queue_removal.odds_score.to_bits(), self.queue_removal.odds_information.to_bits(),
             ),
             commands: self.commands.inputs(),
-            residual: self.labels.residual_inputs(),
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
         }
@@ -1445,13 +1444,6 @@ impl ExecutionStatistics {
             ),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
-            .or_else(|| {
-                let held = self.labels.fill_residual_information_labels();
-                let installed = law.fill_price_residual.information.map(|information| information.labels);
-                (0..2).find(|&side| held[side] < installed[side]).map(|side| {
-                    format!("fewer matured fill-price residual blocks on side {side} than the law in force")
-                })
-            })
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
                 law.confirmation_latency.as_ref().is_some_and(|latency| {
                     self.commands.own_samples(*operation) < latency.basis[*operation].own_samples
@@ -1491,7 +1483,6 @@ impl ExecutionStatistics {
         }
         Ok(ExecutionLaw {
             queue_removal,
-            fill_price_residual: self.labels.fill_price_residual(),
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
             confirmation_latency: Some(self.commands.law()?),
             evidence: ExecutionEvidence {
@@ -2641,17 +2632,16 @@ struct OperatingWindows {
     start_trades: usize,
     attempted_requests: u64,
     maker_notional_atoms: i128,
-    quadratic_variation: f64,
-    last_mark: Option<i128>,
-    /// Some event of the current window saw the Official Mark older than
-    /// the price-band gate's maximum Mark age: the window's quadratic
-    /// variation may miss Mark changes and does not estimate its risk rate.
+    /// Missing or stale Official Mark evidence for margin in this window.
     mark_uncovered: bool,
     #[serde(default)]
     capital_uncovered: bool,
     capital_seconds: f64,
     last_clock_ns: Option<u64>,
-    completed: Vec<CompletedWindow>,
+    completed_count: u64,
+    latest_completed: Option<CompletedWindow>,
+    /// Last observed violation window for each authorized multiplier.
+    last_signal_ns: [Option<u64>; 3],
     /// Decayed second moment of the risk, request, and capital violations.
     signal_variance: [f64; 3],
     /// Windows in a row each constraint was violated while its multiplier
@@ -2670,7 +2660,6 @@ impl OperatingWindows {
         self.window_start_ns = None;
         self.start_wealth = None;
         self.last_clock_ns = None;
-        self.last_mark = None;
     }
 }
 
@@ -2681,7 +2670,7 @@ struct CompletedWindow {
     fills: u64,
     maker_rate: f64,
     profit_rate: f64,
-    risk_rate: f64,
+    risk_rate: Option<f64>,
     request_rate: f64,
     capital_mean: f64,
     /// The normalising signal scale √(v + ε) and the saturation of each
@@ -2725,18 +2714,7 @@ impl OperatingWindows {
                 None => self.capital_uncovered = true,
             }
         }
-        let exact_mark = mark.exact_atoms()?;
-        if let Some(last_mark) = self.last_mark
-            && exact_mark != last_mark
-        {
-            let change = exact_mark.checked_sub(last_mark).ok_or("Official Mark change overflow")?
-                as f64 / 10_f64.powi(i32::from(mm_core::facts::MARK_EXACT_SCALE));
-            let exposure = before.ledger.position as f64
-                * after.config.contract.notional_multiplier()? as f64 / money_scale;
-            self.quadratic_variation += (exposure * change).powi(2);
-        }
         self.last_clock_ns = Some(now_ns);
-        self.last_mark = Some(exact_mark);
         // The requests the constraint prices: economic commands as they are
         // sent. A protective reduction is outside the request authorization.
         if let Event::Attempt { command_id, .. } = event
@@ -2778,7 +2756,6 @@ impl OperatingWindows {
             self.start_trades = after.ledger.trade_count();
             self.attempted_requests = 0;
             self.maker_notional_atoms = 0;
-            self.quadratic_variation = 0.0;
             self.mark_uncovered = stale;
             self.capital_uncovered = false;
             self.capital_seconds = 0.0;
@@ -2792,20 +2769,15 @@ impl OperatingWindows {
         let fills = after.ledger.trade_count().saturating_sub(self.start_trades) as u64;
         let profit_rate = (wealth - self.start_wealth.unwrap_or(wealth)) as f64 / money_scale / seconds;
         let maker_rate = self.maker_notional_atoms as f64 / money_scale / seconds;
-        let risk_rate = self.quadratic_variation / seconds;
         let request_rate = self.attempted_requests as f64 / seconds;
         let capital_mean = self.capital_seconds / seconds;
-        // Each multiplier moves on every completed window that observes its
-        // own violation: the economic request count and the margin held by
-        // the position and the own orders are exact in every window; the
-        // quadratic variation estimates the risk rate when the Official
-        // Mark stayed fresh through the window.
-        let observed = [!self.mark_uncovered, true, !self.capital_uncovered && !self.mark_uncovered];
-        // Violations e (positive: the constraint is violated).
+        // The retired Official-Mark statistic does not observe X risk.
+        // Keep the authorized risk weight until X observations are available.
         let violations = [
-            risk_rate - authorization.running_risk_rate_limit,
-            request_rate - authorization.request_rate_limit,
-            capital_mean - authorization.capital_limit,
+            None,
+            Some(request_rate - authorization.request_rate_limit),
+            (!self.capital_uncovered && !self.mark_uncovered)
+                .then_some(capital_mean - authorization.capital_limit),
         ];
         let steps = [
             authorization.risk_multiplier_step,
@@ -2823,21 +2795,24 @@ impl OperatingWindows {
             constraints.resources[CAPITAL_SECONDS],
         ];
         let mut signal_scale = [0.0f64; 3];
-        for k in (0..3).filter(|&k| observed[k]) {
+        for (k, violation) in violations.into_iter().enumerate() {
+            let Some(violation) = violation else { continue };
             // The signal variance decays over the time since this
             // multiplier's previous update.
-            let previous = self.completed.iter().rfind(|window| window.signal_scale[k] > 0.0);
-            let weight = previous.map_or(1.0, |window| {
-                let elapsed_seconds = now_ns.saturating_sub(window.end_ns) as f64 / 1e9;
+            let weight = self.last_signal_ns[k].map_or(1.0, |end_ns| {
+                let elapsed_seconds = now_ns.saturating_sub(end_ns) as f64 / 1e9;
                 -(-elapsed_seconds / authorization.evidence_window_seconds).exp_m1()
             });
-            self.signal_variance[k] = (1.0 - weight) * self.signal_variance[k] + weight * violations[k].powi(2);
+            self.signal_variance[k] = (1.0 - weight) * self.signal_variance[k] + weight * violation.powi(2);
             let scale = (self.signal_variance[k] + authorization.signal_noise_floor).sqrt();
             signal_scale[k] = scale;
-            let step = (steps[k] * violations[k] / scale)
+            if scale > 0.0 {
+                self.last_signal_ns[k] = Some(now_ns);
+            }
+            let step = (steps[k] * violation / scale)
                 .clamp(-authorization.maximum_multiplier_step, authorization.maximum_multiplier_step);
             values[k] = (values[k] + step).clamp(0.0, caps[k]);
-            if values[k] >= caps[k] && violations[k] > 0.0 {
+            if values[k] >= caps[k] && violation > 0.0 {
                 self.saturated_violations[k] = self.saturated_violations[k].saturating_add(1);
             } else {
                 self.saturated_violations[k] = 0;
@@ -2847,27 +2822,24 @@ impl OperatingWindows {
         constraints.running_risk = values[0];
         constraints.resources[REQUESTS] = values[1];
         constraints.resources[CAPITAL_SECONDS] = values[2];
-        self.completed.push(CompletedWindow {
+        self.latest_completed = Some(CompletedWindow {
             start_ns: start,
             end_ns: now_ns,
             fills,
             maker_rate,
             profit_rate,
-            risk_rate,
+            risk_rate: None,
             request_rate,
             capital_mean,
             signal_scale,
             saturated,
         });
-        if self.completed.len() > 256 {
-            self.completed.remove(0);
-        }
+        self.completed_count = self.completed_count.saturating_add(1);
         self.window_start_ns = Some(now_ns);
         self.start_wealth = Some(wealth);
         self.start_trades = after.ledger.trade_count();
         self.attempted_requests = 0;
         self.maker_notional_atoms = 0;
-        self.quadratic_variation = 0.0;
         self.mark_uncovered = stale;
         self.capital_uncovered = false;
         self.capital_seconds = 0.0;
@@ -3362,30 +3334,6 @@ impl FundingForecastCalibration {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct ContinuationRefresh {
-    source_sha256: String,
-    through: Watermark,
-}
-
-impl ContinuationRefresh {
-    fn source_identity(snapshot: &ControlSnapshot) -> Result<String> {
-        fingerprint(&(
-            &snapshot.model_sha256,
-            &snapshot.authorization_sha256,
-            &snapshot.evidence_through,
-            &snapshot.valuation_cut_sha256,
-            snapshot.published_at_ns,
-            &snapshot.constraints,
-        ))
-    }
-
-    fn matches_snapshot(&self, snapshot: &ControlSnapshot) -> Result<bool> {
-        Ok(Self::source_identity(snapshot)? == self.source_sha256)
-    }
-}
-
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LearnerState {
@@ -3414,8 +3362,6 @@ pub(super) struct LearnerState {
     began_without_history: Option<String>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
-    #[serde(deserialize_with = "Option::deserialize")]
-    continuation_refresh: Option<ContinuationRefresh>,
     windows: OperatingWindows,
     inventory_exits: InventoryExitStatistics,
     funding_forecast_calibration: FundingForecastCalibration,
@@ -3434,15 +3380,6 @@ impl LearnerState {
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
-        if let Some(request) = &self.continuation_refresh {
-            request.through.validate()?;
-            if request.through.sequence > sequence
-                || (request.through.sequence == sequence && request.through.chain_sha256 != mm_core::journal::hex(&hash))
-                || !state.control.as_deref().map(|snapshot| request.matches_snapshot(snapshot)).transpose()?.unwrap_or(false)
-            {
-                return Err("continuation refresh does not bind the checkpoint WAL cut and installed snapshot".into());
-            }
-        }
         self.rebind_terminal_disposal(state);
         self.previous = Some((sequence, hash));
         Ok(())
@@ -3485,7 +3422,6 @@ impl LearnerState {
         }
         config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
         // The snapshot a pending refresh named may have been replaced unseen.
-        self.continuation_refresh = None;
         self.rebind_terminal_disposal(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
@@ -3554,11 +3490,6 @@ impl LearnerState {
         self.commands_reconciled = true;
     }
 
-    /// The cut of a continuation refresh a Decision requested, if pending.
-    pub(super) fn continuation_refresh_through(&self) -> Option<&Watermark> {
-        self.continuation_refresh.as_ref().map(|request| &request.through)
-    }
-
     /// The latest observed record.
     pub(super) fn observed(&self) -> Option<(u64, [u8; 32])> {
         self.previous
@@ -3625,20 +3556,17 @@ impl LearnerState {
         let previous = self.previous;
         self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
 
-        // Compute cut first - we need to clone the State to avoid borrow conflict
-        let cut: Option<Arc<State>> = if let Event::Decision { record, .. } = event {
+        let cut = if let Event::Decision { record, .. } = event {
             if before.sequence == record.sequence {
                 Some(Arc::clone(before))
             } else {
-                // Get the cut as a reference, then clone to own it
-                let revaluations = &self.execution.revaluations;
-                revaluations.decision_cut(record.sequence).map(|s| Arc::new((*s).clone()))
+                self.execution.decision_cuts.iter().rev()
+                    .find(|state| state.sequence == record.sequence).cloned()
             }
         } else {
             None
         };
 
-        // Now we can mutably borrow execution
         let execution = &mut self.execution;
 
         let (fills, repeated_history_fills) = queue_entry::booked_fills(before, event, after, |key| {
@@ -3660,49 +3588,20 @@ impl LearnerState {
         );
         execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry)?;
         execution.commands.observe_channel(event);
-        execution.revaluations.observe(before, event, after);
+        let recent = &mut execution.decision_cuts;
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+            recent.clear();
+        }
+        let age = after.model.as_ref().map_or(0, |model| model.support.maximum_market_age_ns);
+        if recent.back().is_none_or(|last| !Arc::ptr_eq(last, before)) {
+            recent.push_back(Arc::clone(before));
+        }
+        recent.push_back(Arc::clone(after));
+        while recent.front().is_some_and(|state| state.clock_ns.saturating_add(age) < after.clock_ns) {
+            recent.pop_front();
+        }
         if matches!(event, Event::Restart) {
             execution.interrupt(after);
-        }
-        if let Some(request) = self.continuation_refresh.as_mut() {
-            let applies = if let Some(snapshot) = after.control.as_ref()
-                .filter(|value| value.covers(after.clock_ns) && !value.review_expired(after.clock_ns))
-            {
-                if before.control.as_ref().is_some_and(|prior| Arc::ptr_eq(prior, snapshot))
-                    || request.matches_snapshot(snapshot)?
-                {
-                    true
-                } else if !snapshot.evidence_through.covers(&request.through)
-                    && let Some(prior) = before.control.as_ref()
-                    && prior.authorization_sha256 == snapshot.authorization_sha256
-                    && prior.market_scope_sha256 == snapshot.market_scope_sha256
-                    && prior.continuation.operating_end_ns == snapshot.continuation.operating_end_ns
-                    && prior.continuation.inventory_boundary.lots().eq(snapshot.continuation.inventory_boundary.lots())
-                    && request.matches_snapshot(prior)?
-                {
-                    // This solve started before the decision that requested a refresh.
-                    request.source_sha256 = ContinuationRefresh::source_identity(snapshot)?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !applies {
-                self.continuation_refresh = None;
-            }
-        }
-        if let Event::Decision { record, .. } = event
-            && record.decision.requests_learner_refresh()
-            && self.continuation_refresh.is_none()
-            && let Some(snapshot) = before.control.as_deref()
-        {
-            // Replay has already checked the economic Decision's snapshot identity.
-            self.continuation_refresh = Some(ContinuationRefresh {
-                source_sha256: ContinuationRefresh::source_identity(snapshot)?,
-                through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
-            });
         }
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
@@ -3903,7 +3802,6 @@ struct Status<'a> {
     /// and the queue removal odds.
     command_calibration: private_calibration::CommandCalibrationStatus,
     decision_labels: private_calibration::DecisionLabelStatus<'a>,
-    revaluations: &'a private_calibration::Revaluations,
     queue_removal_calibration: QueueRemovalStatus,
     queue_entry_feedback: queue_entry::EntryFeedbackStatus<'a>,
     amendments_terminated: u64,
@@ -3912,7 +3810,7 @@ struct Status<'a> {
     /// The last reconciliation of the command outcome counts with the
     /// commands the Core state retains, by this solver.
     command_reconciliation: Option<&'a CommandReconciliation>,
-    windows_completed: usize,
+    windows_completed: u64,
     latest_completed_window: Option<&'a CompletedWindow>,
     operating_profit_rate_target: Option<f64>,
     constraints: Option<&'a OperatingConstraints>,
@@ -4363,13 +4261,11 @@ impl ControlSolver {
                     reference.active_model_sha256() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
                         && current.constraints.as_ref() == Some(&reference.constraints)
-                        && current.continuation_refresh.as_ref()
-                            .is_none_or(|request| reference.evidence_through.covers(&request.through))
                         && !reference.renewal_due(now_ns)
                         && reference.covers(now_ns) && !reference.review_expired(now_ns)
                         && state.check_control_applicability(m, reference, now_ns).is_ok()
                 });
-            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 // The next settlement's point law, once for the horizon and
                 // for an exit remainder held through an unvalued settlement.
@@ -4399,10 +4295,7 @@ impl ControlSolver {
                     let point = current.funding_forecast_calibration.point(&calendar, &through, step)?;
                     FundingForecastCalibration::excluded_settlement(state, scope, &point, calendar.cadence)
                 });
-                let solver = mm_core::control::snapshot::ContinuationSolverSettings::for_review(
-                    authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
-                        .map_err(|_| "control publication exceeds address space")?,
-                )?;
+                let solver = mm_core::control::snapshot::ContinuationSolverSettings::for_review()?;
                 let maximum_solver_work = solver.maximum_solver_work;
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
                     // The disposal law's work, on the solve's own budget and
@@ -4430,69 +4323,9 @@ impl ControlSolver {
                     funding,
                     solver,
                 };
-                let mut continuation = state.local_continuation_from_facts(
+                let continuation = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                 )?;
-
-                // Compute reference values using Markov Reward propagation
-                if let Some(scope) = terminal_scope
-                    && let Some(constraints) = current.constraints.as_ref()
-                {
-                    // Get market state for memory_h and features
-                    let market_state = state.market.as_ref().ok_or("market state missing")?;
-                    let memory_h = market_state.memory.h.clone();
-                    let features = market_state.features.clone();
-                    let touch = state.external_touch()?;
-                    let kernel_horizon_seconds = (scope.operating_end_ns.saturating_sub(state.clock_ns)) as f64 / 1e9;
-
-                    // Get price_response from the official mark risk if available
-                    let price_response = continuation.official_mark_risk.as_ref()
-                        .and_then(|evidence| evidence.price_response.as_ref());
-
-                    // Create a new work budget for reference values computation
-                    let mut ref_work = mm_core::control::inventory::ResourceLimitedWork::new(
-                        maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
-                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, scope.operating_end_ns),
-                    )?;
-
-                    let review = mm_core::control::kernel::InventoryReview::live(
-                        &mm_core::control::kernel::KernelInput {
-                            now_ns: state.clock_ns,
-                            law: &m.market,
-                            execution: &m.execution,
-                            memory_h: &memory_h,
-                            features: &features,
-                            touch: touch.clone(),
-                            horizon_seconds: kernel_horizon_seconds,
-                            price_response,
-                        },
-                        scope.operating_end_ns,
-                        scope.operating_end_ns, // review end = operating end for reference solve
-                        &mut ref_work,
-                    )?;
-                    let kernel_input = mm_core::control::kernel::KernelInput {
-                        now_ns: state.clock_ns,
-                        law: &m.market,
-                        execution: &m.execution,
-                        memory_h: &memory_h,
-                        features: &features,
-                        touch: touch.clone(),
-                        horizon_seconds: kernel_horizon_seconds,
-                        price_response,
-                    };
-                    let control_inputs = state.control_inputs(state.clock_ns)?;
-                    let reference_values = continuation.inventory_boundary.compute_reference_values(
-                        &review,
-                        &control_inputs,
-                        &kernel_input,
-                        constraints,
-                        scope.operating_end_ns,
-                        state.clock_ns,
-                        1.0, // 1 second step size
-                        &mut ref_work,
-                    )?;
-                    continuation.set_reference_values(reference_values);
-                }
 
                 Ok(Arc::new(continuation))
             })).transpose();
@@ -4641,15 +4474,14 @@ impl ControlSolver {
                 }),
                 command_calibration: current.execution.commands.status(),
                 decision_labels: current.execution.labels.status(),
-                revaluations: &current.execution.revaluations,
                 queue_removal_calibration: current.execution.queue_removal.status(correction_budget_bytes),
                 queue_entry_feedback: current.execution.entry.status(correction_budget_bytes),
                 amendments_terminated: current.execution.outcomes.amend_terminations,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 interrupted_command_outcomes: current.execution.interrupted_command_outcomes,
                 command_reconciliation: command_reconciliation.as_ref(),
-                windows_completed: current.windows.completed.len(),
-                latest_completed_window: current.windows.completed.last(),
+                windows_completed: current.windows.completed_count,
+                latest_completed_window: current.windows.latest_completed.as_ref(),
                 operating_profit_rate_target: authorization.map(|scope| scope.minimum_profit_rate),
                 constraints: current.constraints.as_ref(),
                 consecutive_saturated_violations: CONSTRAINTS.into_iter()

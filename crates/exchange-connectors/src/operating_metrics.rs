@@ -166,9 +166,9 @@ const REFILL_FIELDS: [[&str; 3]; 2] = [
 ];
 /// Per side: post prices generated, valued, out of reach, without a legal
 /// quantity and left uncovered (`PostSideCoverage`).
-const POST_FIELDS: [[&str; 5]; 2] = [
-    ["ask_post_prices", "ask_post_valued", "ask_post_out_of_reach", "ask_post_no_legal_quantity", "ask_post_uncovered"],
-    ["bid_post_prices", "bid_post_valued", "bid_post_out_of_reach", "bid_post_no_legal_quantity", "bid_post_uncovered"],
+const POST_FIELDS: [[&str; 4]; 2] = [
+    ["ask_post_prices", "ask_post_valued", "ask_post_no_legal_quantity", "ask_post_uncovered"],
+    ["bid_post_prices", "bid_post_valued", "bid_post_no_legal_quantity", "bid_post_uncovered"],
 ];
 
 fn bit(gap: Gap) -> u32 {
@@ -201,7 +201,7 @@ struct SideTotals {
     /// By `Quote`: empty, placing, changing, unverified, resting.
     quote_ns: [u64; 5],
     /// By `POST_FIELDS`.
-    posts: [u64; 5],
+    posts: [u64; 4],
     primary_ns: [u64; GAP_COUNT],
     concurrent_ns: [u64; GAP_COUNT],
     refills_after_fill: u64,
@@ -255,7 +255,6 @@ struct Totals {
     decisions_blocked: u64,
     decisions_uncovered: u64,
     scan_prices_valued: u64,
-    scan_prices_bounded: u64,
     scan_prices_uncovered: u64,
     scan_quantities_valued: u64,
     omissions: u64,
@@ -434,7 +433,6 @@ impl Totals {
         put("decisions_blocked", i128::from(self.decisions_blocked));
         put("decisions_uncovered", i128::from(self.decisions_uncovered));
         put("scan_prices_valued", i128::from(self.scan_prices_valued));
-        put("scan_prices_bounded", i128::from(self.scan_prices_bounded));
         put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
         put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
         put("omissions", i128::from(self.omissions));
@@ -1380,13 +1378,12 @@ impl OperatingMetrics {
             }
             totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
             totals.scan_prices_valued += u64::from(scan.prices_valued);
-            totals.scan_prices_bounded += u64::from(scan.prices_bounded);
             totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
             totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
             totals.omissions = totals.omissions.saturating_add(omitted);
             for side in [ASK, BID] {
                 let post = &scan.posts[side];
-                let counts = [post.prices, post.valued, post.out_of_reach, post.no_legal_quantity, post.uncovered];
+                let counts = [post.prices, post.valued, post.no_legal_quantity, post.uncovered];
                 for (total, count) in totals.sides[side].posts.iter_mut().zip(counts) {
                     *total += u64::from(count);
                 }
@@ -1419,7 +1416,7 @@ impl OperatingMetrics {
                     }
                     if mask != 0 {
                         mask
-                    } else if post.valued > 0 || post.out_of_reach > 0 {
+                    } else if post.valued > 0 {
                         bit(Gap::EvaluatedNoAction)
                     } else {
                         // Omissions beyond the retained ones name no side.

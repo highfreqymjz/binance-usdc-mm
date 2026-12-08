@@ -13,9 +13,11 @@ leverage, margin, exit and operating authorization stay exactly as reviewed.
 Only the deployment identity, the operating start and the operating and
 disposal deadlines (final design §16.1, deploy/README.md "Execution 启动授权文件")
 are new; all three times are absolute nanoseconds given by the approver: this
-tool derives no time, amount or rate. The consumed loss of the closed
-instance lives in its WAL and does not carry over (docs/OPERATIONS.md). The result is the --live-policy input of mm-mkconfig.py,
-which reads the account again and refuses settings that differ.
+tool derives no time, amount or rate. The old WAL retains consumed-loss
+evidence. Before activation, reconcile used authorization and prove that the
+new configuration preserves the remaining allowance, or obtain explicitly
+approved replacement authorization (docs/OPERATIONS.md). The result is the
+--live-policy input of mm-mkconfig.py, which checks the actual account.
 
 The source config is read only. Credentials are never read: they live in
 /etc/mm/INSTANCE.env, not in the config.

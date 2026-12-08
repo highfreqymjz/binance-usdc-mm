@@ -32,80 +32,11 @@ pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
 pub type ResourceVector = [Interval; RESOURCE_COUNT];
 
-/// Shared predictable path-risk moments for a conditional fill law.
-/// The six moments are accumulated once by a joint kernel and reused for
-/// every initial inventory q0.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PathRiskMoments {
-    pub b0: f64,
-    pub b_bid: f64,
-    pub b_ask: f64,
-    pub b_bid_bid: f64,
-    pub b_ask_ask: f64,
-    pub b_bid_ask: f64,
-}
-
-impl PathRiskMoments {
-    pub const ZERO: Self = Self {
-        b0: 0.0, b_bid: 0.0, b_ask: 0.0,
-        b_bid_bid: 0.0, b_ask_ask: 0.0, b_bid_ask: 0.0,
-    };
-
-    /// Add one predictable Mark quadratic-variation increment. Fill counts
-    /// are the left limits before the Mark move.
-    pub fn add(&mut self, fills_bid: f64, fills_ask: f64, mark_variation_ticks: f64) -> Result<()> {
-        if ![fills_bid, fills_ask, mark_variation_ticks].iter().all(|x| x.is_finite())
-            || fills_bid < 0.0 || fills_ask < 0.0 || mark_variation_ticks < 0.0
-        {
-            return Err("invalid path-risk moment increment".into());
-        }
-        self.b0 += mark_variation_ticks;
-        self.b_bid += fills_bid * mark_variation_ticks;
-        self.b_ask += fills_ask * mark_variation_ticks;
-        self.b_bid_bid += fills_bid * fills_bid * mark_variation_ticks;
-        self.b_ask_ask += fills_ask * fills_ask * mark_variation_ticks;
-        self.b_bid_ask += fills_bid * fills_ask * mark_variation_ticks;
-        self.validate()
-    }
-
-    /// Expected running risk divided by u² for initial inventory q0.
-    pub fn normalized_risk(&self, q0: f64) -> Result<f64> {
-        if !q0.is_finite() {
-            return Err("invalid initial inventory for path risk".into());
-        }
-        self.validate()?;
-        let initial = q0 * q0 * self.b0;
-        let cross = 2.0 * q0 * (self.b_bid - self.b_ask);
-        let filled = self.b_bid_bid + self.b_ask_ask - 2.0 * self.b_bid_ask;
-        let value = initial + cross + filled;
-        if !value.is_finite() {
-            return Err("path-risk moments overflow".into());
-        }
-        let roundoff = (initial.abs() + cross.abs() + filled.abs())
-            * (8.0 * f64::EPSILON);
-        if value < -roundoff {
-            return Err("joint path-risk moments imply negative inventory risk".into());
-        }
-        Ok(value.max(0.0))
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if [self.b0, self.b_bid, self.b_ask, self.b_bid_bid, self.b_ask_ask, self.b_bid_ask]
-            .iter().any(|x| !x.is_finite() || *x < 0.0)
-        {
-            return Err("invalid path-risk moments".into());
-        }
-        Ok(())
-    }
-}
-
-/// A vector of enclosures: Maker notional (money), economic profit
-/// (money), running risk (money², integrated inventory-weighted Mark variance rate) and the resources
+/// Enclosures for economic profit (money), running risk (money²), and the resources
 /// of [`RESOURCE_DIMENSIONS`] in their own units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValueVector {
-    pub maker_notional: Interval,
     pub profit: Interval,
     pub running_risk: Interval,
     pub resources: ResourceVector,
@@ -145,7 +76,6 @@ impl ValueVector {
             }
         };
         Ok(Self {
-            maker_notional: mix(&|value| value.maker_notional)?,
             profit: mix(&|value| value.profit)?,
             running_risk: mix(&|value| value.running_risk)?,
             resources: [
@@ -158,14 +88,12 @@ impl ValueVector {
     pub fn zero() -> Self {
         let zero = Interval::point(0.0);
         Self {
-            maker_notional: zero,
             profit: zero,
             running_risk: zero,
             resources: [zero; RESOURCE_COUNT],
         }
     }
     pub fn validate(&self) -> Result<()> {
-        self.maker_notional.validate()?;
         self.profit.validate()?;
         self.running_risk.validate()?;
         for resource in &self.resources {
@@ -176,7 +104,6 @@ impl ValueVector {
     /// Every operand interval is validated by the interval operation itself.
     fn combine(&self, other: &Self, op: fn(Interval, Interval) -> Result<Interval>) -> Result<Self> {
         Ok(Self {
-            maker_notional: op(self.maker_notional, other.maker_notional)?,
             profit: op(self.profit, other.profit)?,
             running_risk: op(self.running_risk, other.running_risk)?,
             resources: [
@@ -194,7 +121,6 @@ impl ValueVector {
     /// `Interval::mul` validates each component and the factor.
     pub fn scale(&self, factor: Interval) -> Result<Self> {
         Ok(Self {
-            maker_notional: self.maker_notional.mul(factor)?,
             profit: self.profit.mul(factor)?,
             running_risk: self.running_risk.mul(factor)?,
             resources: [
@@ -211,7 +137,6 @@ impl ValueVector {
         self.validate()?;
         other.validate()?;
         Ok(Self {
-            maker_notional: self.maker_notional.hull(other.maker_notional),
             profit: self.profit.hull(other.profit),
             running_risk: self.running_risk.hull(other.running_risk),
             resources: [
@@ -372,14 +297,6 @@ impl MakerFee {
         self.execution(price_ticks.checked_mul(self.tick_atoms)?, 1)?
             .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
     }
-}
-
-/// Execution cash above the marked value of the new inventory.
-pub(super) fn execution_cash(mark_less_execution: Interval, side: i8, fee: Interval) -> Result<Interval> {
-    if !matches!(side, -1 | 1) {
-        return Err("invalid execution side".into());
-    }
-    mark_less_execution.scale(f64::from(side))?.sub(fee)
 }
 
 #[derive(Default)]

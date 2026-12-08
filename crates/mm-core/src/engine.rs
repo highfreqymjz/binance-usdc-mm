@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 182;
+pub const STATE_VERSION: u32 = 183;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -335,9 +335,6 @@ pub struct DecisionRecord {
     /// Fingerprint of the market and account facts relevant to quote valuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub economic_observation: Option<String>,
-    /// At the source cut the complete legal ordinary action set was {Keep}.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub only_wait_admissible: Option<bool>,
     /// Published transition cut when this record authorizes a working change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_transition_cut: Option<String>,
@@ -1230,8 +1227,6 @@ pub struct State {
     pub replacement_market: Option<ReplacementMarket>,
     /// Durable count of available -> unavailable transitions in this WAL.
     pub model_outages: u64,
-    /// The test of the Post rejection bound on every real rejection (#407 K7).
-    pub post_rejection_test: crate::control::fill::PostRejectionTest,
     /// Clock the installed model's market state was formed at.
     #[serde(deserialize_with = "required_option")]
     pub model_since_ns: Option<u64>,
@@ -1319,7 +1314,7 @@ pub struct State {
     #[serde(deserialize_with = "required_option")]
     pub carried_memory: Option<CarriedMemory>,
     /// Decayed Hawkes `memory_h` snapshot reused for repeated reads at the
-    /// same cut (for example `decide` followed by `revalue_decision`). It
+    /// same cut. It
     /// holds the memory already decayed to `now_ns`, so a later read at an
     /// unchanged cut skips both the clone and the decay pass. Cleared by any
     /// market-memory mutation (trade excitation, time advance, model
@@ -1802,29 +1797,6 @@ impl State {
     }
 
 
-    /// Test `PostRejectionBound::BookEventBeforeAnswer` on a real Post
-    /// rejection (`PostRejectionTest`): a public book event of the
-    /// instrument committed after the decision cut.
-    fn test_post_rejection(&mut self, command_id: u64, intent: &Intent, rejection_rule: Option<&str>) {
-        if rejection_rule != Some("binance:-5022") {
-            self.post_rejection_test.untested = self.post_rejection_test.untested.saturating_add(1);
-            return;
-        }
-        let test = &mut self.post_rejection_test;
-        let Some(cut_ns) = intent.decision_certificate.as_ref().map(|certificate| certificate.checked_ns) else {
-            test.untested += 1;
-            return;
-        };
-        let latest = ["public/depth", "public/aggTrade", "public/bookTicker"].into_iter()
-            .filter_map(|source| self.public_sources.get(source).map(|cursor| cursor.last_receive_ns))
-            .max().unwrap_or(0);
-        if latest > cut_ns {
-            test.consistent += 1;
-        } else if test.refuted.is_none() {
-            test.refuted = Some([command_id, cut_ns, self.clock_ns, latest]);
-        }
-    }
-
     fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
         if self.model.is_some() && self.market.is_some() && self.model_unavailable.is_none() {
             self.apply_inner(&Event::ModelUnavailable {
@@ -1873,7 +1845,6 @@ impl State {
             model_unavailable: None,
             replacement_market: None,
             model_outages: 0,
-            post_rejection_test: Default::default(),
             model_since_ns: None,
             carried_memory: None,
             hawkes_decayed_cache: Arc::new(std::sync::Mutex::new(None)),
@@ -2684,11 +2655,13 @@ impl State {
                         cash_per_long_lot.mul(Interval::from_integer(i128::from(lots)))
                             .map(|support| support.hull(Interval::point(settlement.cash.at(lots))))
                     }).collect::<Result<Vec<_>>>()?;
+                    let remaining = end.saturating_sub(settlement.latest_ns) as f64 / 1e9;
+                    let earliest_remaining = end.saturating_sub(settlement.earliest_ns) as f64 / 1e9;
                     funding.push(InventoryFunding {
                         earliest_ns: settlement.earliest_ns,
-                        earliest_remaining_seconds: (end - settlement.earliest_ns) as f64 / 1e9,
+                        earliest_remaining_seconds: earliest_remaining,
                         settlement_ns: settlement.latest_ns,
-                        remaining_seconds: (end - settlement.latest_ns) as f64 / 1e9,
+                        remaining_seconds: remaining,
                         cash_by_state,
                         cash: settlement.cash.clone(),
                     });
@@ -2701,7 +2674,7 @@ impl State {
             )?;
             let boundary = InventoryBoundary {
                 terminal, funding,
-                poisson_tail_tolerance: solver.poisson_tail_tolerance,
+                poisson_tail_tolerance: 1e-12,
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
@@ -2730,7 +2703,7 @@ impl State {
                 lots: 0,
                 disposal: ValueVector::zero(),
             }],
-            poisson_tail_tolerance: f64::EPSILON,
+            poisson_tail_tolerance: 1e-12,
             maximum_solver_work: usize::MAX,
             maximum_command_attempts: 0,
             funding: Vec::new(),
@@ -3729,7 +3702,6 @@ impl State {
                     }
                     Ok(())
                 },
-                None,
             )?;
             (decision, working_cut)
         };
@@ -3763,13 +3735,6 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
-        let only_wait_admissible = if matches!(decision.choice, Choice::Baseline) {
-            // Resting orders still need fresh market-conditioned fill forecasts.
-            (!inputs.orders.iter().any(|order| order.remaining_lots > 0)
-                && inputs.only_wait_is_admissible()?).then_some(true)
-        } else {
-            None
-        };
         Ok(DecisionRecord {
             sequence: self.sequence,
             decision,
@@ -3779,42 +3744,9 @@ impl State {
             execution_signature,
             economic_observation,
             working_transition_cut,
-            only_wait_admissible,
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
-    /// Value again, at this state's cut, the baseline (Keep or Wait) and
-    /// the one action `record` chose there, under `model` and `control`
-    /// (#409 M4, final design §12 and §17 "自身反馈"): the same live
-    /// valuation the decision ran (`select::optimize_live_quotes`) with the
-    /// model and publication replaced, at the decision's own clock and
-    /// review deadline. This state must be the one the decision was made
-    /// on. Returns the least net advantage in money. Nothing is
-    /// sent and nothing is recorded.
-    pub fn revalue_decision(
-        &self, record: &DecisionRecord, model: &Model, control: &ControlSnapshot,
-        check_solver_resources: fn(usize) -> Result<()>,
-    ) -> Result<f64> {
-        let crate::control::select::Choice::Candidate(index) = record.decision.choice else {
-            return Err("only a decision that chose an action is revalued".into());
-        };
-        let candidate = &record.decision.evaluated.get(index)
-            .ok_or("decision lacks its chosen candidate")?.candidate;
-        let now_ns = record.decision.now_ns;
-        self.check_model_contract(model)?;
-        let market = self.market.as_ref().ok_or("no market state")?;
-        let account = self.control_account_cut(now_ns)?;
-        let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
-        let decision = crate::control::select::optimize_live_quotes(
-            &inputs, model, control, record.decision.review_ns, std::time::Instant::now(), check_solver_resources,
-            |_, _| Err("a revaluation sends nothing".into()), Some(candidate),
-        )?;
-        if let crate::control::select::Choice::Unknown(reason) = &decision.choice {
-            return Err(reason.clone());
-        }
-        decision.revaluation.ok_or_else(|| "the revaluation did not reach the live valuation".into())
-    }
-
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
         control.active_valid_until_ns().min(model.expires_ns)
             .min(funding_limit_ns.saturating_sub(1))
@@ -5220,24 +5152,6 @@ impl State {
         }).clone()
     }
 
-    fn only_wait_still_admissible(&self, record: &DecisionRecord, now_ns: u64) -> Result<bool> {
-        let model = self.model.as_deref().ok_or("missing model for admissibility review")?;
-        self.check_model_available()?;
-        if record.decision.model_sha256 != model.sha256()? {
-            return Ok(false);
-        }
-        self.check_model_contract_identity(model)?;
-        let market = self.market.as_ref().ok_or("missing market for admissibility review")?;
-        let control = self.economic_control(now_ns)?;
-        let account = self.control_account_cut(now_ns)?;
-        let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
-        let boundary = &control.active_continuation().inventory_boundary;
-        Ok(now_ns < record.review_ns && record.review_ns < inputs.funding_review_limit_ns
-            && record.decision.basis_sha256 == control.sha256()?
-            && inputs.reachable_inventory_lots.iter().all(|&lots| boundary.covers_inventory(lots))
-            && inputs.only_wait_is_admissible()?)
-    }
-
     pub fn decision_review_at(&self, now_ns: u64) -> Result<u64> {
         let Some(last) = &self.last_decision else {
             return Ok(now_ns);
@@ -5249,11 +5163,6 @@ impl State {
             || last.execution_signature != self.execution_signature_like(&last.execution_signature)?
         {
             return Ok(now_ns);
-        }
-        if last.only_wait_admissible == Some(true) {
-            let holds = matches!(last.decision.choice, Choice::Baseline) && last.plan.commands.is_empty()
-                && last.certificate.is_none() && self.only_wait_still_admissible(last, now_ns).unwrap_or(false);
-            return Ok(if holds { last.review_ns } else { now_ns });
         }
         if !self.decision_basis_sha256(now_ns)
             .is_ok_and(|basis| basis == last.decision.basis_sha256)
@@ -7974,9 +7883,6 @@ impl State {
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
                 self.remove_pending_command(receipt.command_id);
-                if receipt.outcome == ReceiptOutcome::Rejected && matches!(intent.command.action, Action::Post { .. }) {
-                    self.test_post_rejection(receipt.command_id, &intent, receipt.rejection_rule.as_deref());
-                }
                 self.requests.budget.resolve(
                     &format!("core/{}", receipt.command_id),
                     intent

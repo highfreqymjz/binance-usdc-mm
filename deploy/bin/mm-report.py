@@ -157,7 +157,7 @@ def command_dispatch_summary(events):
     }
 
 
-def learning_summary(run, config):
+def learning_summary(run):
     lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
     control = read_json(os.path.join(run, "control-learner.json"))
     public = read_json(os.path.join(run, "public-learner.json"))
@@ -175,7 +175,7 @@ def learning_summary(run, config):
         return result
 
     return {
-        "control": worker(control, ("execution_fills", "pending_markouts", "unresolved_attempts",
+        "control": worker(control, ("execution_fills", "unresolved_attempts",
                                    "interrupted_command_outcomes", "published_model", "published_snapshot",
                                    "inventory_exits", "execution_law_withheld",
                                    "statistics_began_without_history", "last_refusal")),
@@ -485,7 +485,7 @@ def main(argv=None):
         "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
         "runtime": runtime_summary(run, status, last_report, runlog_events[1]),
-        "learning": learning_summary(run, config),
+        "learning": learning_summary(run),
         "last_report": last_report,
     }
     s["verdict"] = verdict(s)

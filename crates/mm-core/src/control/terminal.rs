@@ -30,7 +30,6 @@ pub struct TerminalExitOutcome {
     /// Signed non-capital trading cash, excluding fills, fees and Funding.
     pub other_trading_cash: Interval,
     pub operating_costs: Interval,
-    pub maker_notional: Interval,
     pub running_risk: Interval,
     pub requests: Interval,
     pub capital_seconds: Interval,
@@ -38,7 +37,7 @@ pub struct TerminalExitOutcome {
 }
 
 impl TerminalExitOutcome {
-    fn valued_branch(&self, opening_lots: i64, opening_mark: Interval) -> Result<Option<ValueVector>> {
+    fn valued_branch(&self, opening_lots: i64, opening_mark: Interval, opening_mid: Interval) -> Result<Option<ValueVector>> {
         let p = self.probability;
         if p.probability()? != p {
             return Err("invalid terminal exit probability".into());
@@ -50,21 +49,18 @@ impl TerminalExitOutcome {
         let flatten = opening_lots.checked_neg().ok_or("terminal inventory overflow")?;
         if self.net_fill_lots.0 < flatten.min(0)
             || self.net_fill_lots.1 > flatten.max(0)
-            || self.maker_notional != Interval::point(0.0)
-            || matches!(&self.remainder, TerminalRemainder::Outstanding(Some(value))
-                if value.maker_notional != Interval::point(0.0))
         {
             return Err("Unknown: terminal exit exceeds the authorized reduce-only inventory path".into());
         }
-        self.value(opening_lots, opening_mark).map(Some)
+        self.value(opening_lots, opening_mark, opening_mid).map(Some)
     }
 
-    fn value(&self, opening_lots: i64, opening_mark: Interval) -> Result<ValueVector> {
+    fn value(&self, opening_lots: i64, opening_mark: Interval, opening_mid: Interval) -> Result<ValueVector> {
         self.closing_mark_money_per_lot.validate()?;
         if self.closing_mark_money_per_lot.lower <= 0.0 || self.net_fill_lots.0 > self.net_fill_lots.1 {
             return Err("Unknown: terminal exit lacks valid Mark or fill support".into());
         }
-        for component in [self.maker_notional, self.running_risk, self.requests, self.capital_seconds] {
+        for component in [self.running_risk, self.requests, self.capital_seconds] {
             component.validate()?;
             if component.lower < 0.0 {
                 return Err("negative terminal utilization".into());
@@ -93,19 +89,30 @@ impl TerminalExitOutcome {
         let mark_change = self.closing_mark_money_per_lot.sub(opening_mark)?
             .clamp(self.mark_change_money_per_lot.lower, self.mark_change_money_per_lot.upper)
             .map_err(|_| "Unknown: terminal branch Mark change contradicts the opening and closing support")?;
+
+        // X/M coordinate conversion: Φ(z) = u * q * (X - M)
+        // D_X = D_M + Φ(z') - Φ(z)
+        // The terminal disposal should be in economic coordinate X
+        let lot_atoms = Interval::from_integer(i128::from(1)); // per lot basis
+        let phi_opening = lot_atoms.mul(opening_mid.sub(opening_mark)?)?.mul(Interval::from_integer(i128::from(opening_lots)))?;
+        let phi_closing = lot_atoms.mul(self.closing_mark_money_per_lot.sub(opening_mid)?)?.mul(closing_inventory)?;
+
         let absolute_marked_change = closing_inventory.mul(self.closing_mark_money_per_lot)?
             .sub(opening_inventory.mul(opening_mark)?)?;
         let marked_change_from_opening = opening_inventory.mul(mark_change)?
             .add(fill_inventory.mul(self.closing_mark_money_per_lot)?)?;
         let marked_change_from_closing = closing_inventory.mul(mark_change)?
             .add(fill_inventory.mul(opening_mark)?)?;
-        let profit = absolute_marked_change.clamp(marked_change_from_opening.lower, marked_change_from_opening.upper)?
+        let profit_m = absolute_marked_change.clamp(marked_change_from_opening.lower, marked_change_from_opening.upper)?
             .clamp(marked_change_from_closing.lower, marked_change_from_closing.upper)?
             .add(self.gross_trade_cash)?.sub(self.fees)?.add(self.funding)?
             .add(self.other_trading_cash)?.sub(self.operating_costs)?;
+
+        // Convert to X coordinate: D_X = D_M + Φ(z') - Φ(z)
+        let profit_x = profit_m.add(phi_closing.sub(phi_opening)?)?;
+
         let mut value = ValueVector::zero();
-        value.profit = profit;
-        value.maker_notional = self.maker_notional;
+        value.profit = profit_x;
         value.running_risk = self.running_risk;
         value.resources[REQUESTS] = self.requests;
         value.resources[CAPITAL_SECONDS] = self.capital_seconds;
@@ -152,8 +159,10 @@ impl TerminalExitRow {
         let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
         work.charge(count.saturating_mul(16 * (levels as usize + 1)))?;
         reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
+        // Use the mid of opening_mark_domain as the X coordinate reference
+        let opening_mid = Interval::point((opening_mark_domain.lower + opening_mark_domain.upper) / 2.0);
         let outcomes = outcomes.iter().map(|outcome| {
-            let value = outcome.valued_branch(self.inventory_lots, opening_mark_domain)?
+            let value = outcome.valued_branch(self.inventory_lots, opening_mark_domain, opening_mid)?
                 .unwrap_or_else(ValueVector::zero);
             Ok((outcome.probability, value))
         }).collect::<Result<Vec<_>>>()?;

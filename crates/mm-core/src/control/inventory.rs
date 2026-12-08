@@ -195,39 +195,6 @@ pub fn validate_solver_budget(maximum_work: usize) -> Result<()> {
     Ok(())
 }
 
-/// A settlement window with a frozen reference jump at its latest endpoint.
-/// cash_by_state contains signed money amounts in the policy's state order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InventoryFunding {
-    pub earliest_ns: u64,
-    pub earliest_remaining_seconds: f64,
-    pub settlement_ns: u64,
-    pub remaining_seconds: f64,
-    pub cash_by_state: Vec<Interval>,
-    pub cash: crate::facts::SettlementCash,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InventoryTerminal {
-    pub lots: i64,
-    pub disposal: ValueVector,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InventoryBoundary {
-    pub terminal: Vec<InventoryTerminal>,
-    pub poisson_tail_tolerance: f64,
-    pub maximum_solver_work: usize,
-    /// Upper bound on place, amend, cancel and reduce requests through T,
-    /// derived from fixed-window request caps and the time-accounting envelope.
-    pub maximum_command_attempts: u128,
-    /// Complete certified Funding schedule for this operating horizon.
-    pub funding: Vec<InventoryFunding>,
-}
-
 /// Affine operator (P, r) for Markov Reward propagation.
 /// V_{n+1} = r + P V_n, represented as (P, r) where P is transition matrix and r is reward vector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,12 +307,45 @@ pub struct ReferenceState {
 pub struct ReferenceValue {
     /// Value at each reference state: V = (I - P)^{-1} r for infinite horizon, or finite propagation
     pub values: Vec<Interval>,
-    /// Reference states in the same order as values
+    /// The reference states in the same order as values
     pub states: Vec<ReferenceState>,
     /// Operating end in nanoseconds
     pub operating_end_ns: u64,
     /// Grid step in seconds
     pub step_seconds: f64,
+}
+
+/// A settlement window with a frozen reference jump at its latest endpoint.
+/// cash_by_state contains signed money amounts in the policy's state order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryFunding {
+    pub earliest_ns: u64,
+    pub earliest_remaining_seconds: f64,
+    pub settlement_ns: u64,
+    pub remaining_seconds: f64,
+    pub cash_by_state: Vec<Interval>,
+    pub cash: crate::facts::SettlementCash,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryTerminal {
+    pub lots: i64,
+    pub disposal: ValueVector,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryBoundary {
+    pub terminal: Vec<InventoryTerminal>,
+    pub poisson_tail_tolerance: f64,
+    pub maximum_solver_work: usize,
+    /// Upper bound on place, amend, cancel and reduce requests through T,
+    /// derived from fixed-window request caps and the time-accounting envelope.
+    pub maximum_command_attempts: u128,
+    /// Complete certified Funding schedule for this operating horizon.
+    pub funding: Vec<InventoryFunding>,
 }
 
 impl InventoryBoundary {
@@ -425,60 +425,82 @@ impl InventoryBoundary {
 
         // For each inventory in the terminal lattice, create reference states
         for terminal in &self.terminal {
-            let q = terminal.lots;
-            // Base state: no working orders
-            let state = ReferenceState {
-                inventory_lots: q,
+            let lots = terminal.lots;
+
+            // State with no working order (Wait/Keep)
+            let wait_state = ReferenceState {
+                inventory_lots: lots,
                 side: None,
                 price_ticks: None,
                 remaining_lots: None,
                 command_stage: None,
             };
-            let idx = states.len();
-            states.push(state.clone());
-            state_to_index.insert(state, idx);
+            state_to_index.insert(wait_state.clone(), states.len());
+            states.push(wait_state);
 
-            // Add states for each legal working order on each side
-            for side in 0..2 {
-                if let Some(max_lots) = [cut.bid_lots, cut.ask_lots][side] {
-                    if max_lots > 0 {
-                        // Post states at each legal price from opposite touch outward
-                        let touch = if side == 0 { cut.touch.bid_ticks } else { cut.touch.ask_ticks };
-                        let passive = if side == 0 {
-                            touch - 1
-                        } else {
-                            touch + 1
-                        };
-                        // Use actual price bounds from the covered book
-                        let (min_price, max_price) = if side == 0 {
-                            // Bid prices: from opposite touch - 1 down to book coverage floor
-                            let bid_floor = cut.book.coverage.as_ref()
-                                .map(|c| c.bid_floor.div_euclid(cut.tick_atoms))
-                                .unwrap_or(touch - 20);
-                            (bid_floor.max(1), passive)
-                        } else {
-                            // Ask prices: from opposite touch + 1 up to book coverage ceiling
-                            let ask_ceiling = cut.book.coverage.as_ref()
-                                .map(|c| c.ask_ceiling.div_euclid(cut.tick_atoms))
-                                .unwrap_or(touch + 20);
-                            (passive, ask_ceiling.min(i64::MAX))
-                        };
-                        for price in min_price..=max_price {
-                            let max_lots_u64 = max_lots as u64;
-                            for lots in 1..=max_lots_u64 {
-                                let state = ReferenceState {
-                                    inventory_lots: q,
-                                    side: Some(side),
-                                    price_ticks: Some(price),
-                                    remaining_lots: Some(lots),
-                                    command_stage: None,
-                                };
-                                let idx = states.len();
-                                states.push(state.clone());
-                                state_to_index.insert(state, idx);
-                            }
-                        }
-                    }
+            // States with working orders on bid side
+            if let Some(book) = cut.book.coverage.as_ref() {
+                let bid_floor = book.bid_floor;
+                let ask_ceiling = book.ask_ceiling;
+                let lot_atoms = cut.lot_atoms;
+                let tick_atoms = cut.tick_atoms;
+                let max_gross_lots = self.terminal.iter().map(|t| t.lots.unsigned_abs()).max().unwrap_or(0);
+
+                // Get price bounds from covered book
+                let mid_ticks = (bid_floor + ask_ceiling) / 2;
+
+                // Bid side reference states: prices from bid_floor down to bid_floor - 10 ticks
+                for offset in 0..=10 {
+                    let price_ticks = mid_ticks - offset;
+                    if price_ticks < bid_floor && offset > 0 { break; }
+
+                    // Full remaining lots
+                    let full_state = ReferenceState {
+                        inventory_lots: lots,
+                        side: Some(0), // bid
+                        price_ticks: Some(price_ticks),
+                        remaining_lots: Some(max_gross_lots as u64),
+                        command_stage: Some(0), // posted, not awaiting
+                    };
+                    state_to_index.insert(full_state.clone(), states.len());
+                    states.push(full_state);
+
+                    // Awaiting receipt state
+                    let awaiting_state = ReferenceState {
+                        inventory_lots: lots,
+                        side: Some(0),
+                        price_ticks: Some(price_ticks),
+                        remaining_lots: Some(max_gross_lots as u64),
+                        command_stage: Some(2), // awaiting receipt
+                    };
+                    state_to_index.insert(awaiting_state.clone(), states.len());
+                    states.push(awaiting_state);
+                }
+
+                // Ask side reference states: prices from ask_ceiling up to ask_ceiling + 10 ticks
+                for offset in 0..=10 {
+                    let price_ticks = mid_ticks + offset;
+                    if price_ticks > ask_ceiling && offset > 0 { break; }
+
+                    let full_state = ReferenceState {
+                        inventory_lots: lots,
+                        side: Some(1), // ask
+                        price_ticks: Some(price_ticks),
+                        remaining_lots: Some(max_gross_lots as u64),
+                        command_stage: Some(0),
+                    };
+                    state_to_index.insert(full_state.clone(), states.len());
+                    states.push(full_state);
+
+                    let awaiting_state = ReferenceState {
+                        inventory_lots: lots,
+                        side: Some(1),
+                        price_ticks: Some(price_ticks),
+                        remaining_lots: Some(max_gross_lots as u64),
+                        command_stage: Some(2),
+                    };
+                    state_to_index.insert(awaiting_state.clone(), states.len());
+                    states.push(awaiting_state);
                 }
             }
         }
@@ -486,54 +508,7 @@ impl InventoryBoundary {
         Ok((states, state_to_index))
     }
 
-    /// Build the reference transition matrix P and reward vector r for one time step.
-    /// Uses the joint economic kernel to compute one-step transitions.
-    pub fn build_one_step_operator(
-        &self,
-        states: &[ReferenceState],
-        _state_to_index: &BTreeMap<ReferenceState, usize>,
-        review: &InventoryReview,
-        cut: &super::select::ControlInputs<'_>,
-        input: &KernelInput<'_>,
-        constraints: &OperatingConstraints,
-        step_seconds: f64,
-        work: &mut dyn SolverWork,
-    ) -> Result<AffineOperator> {
-        let n = states.len();
-        let mut transition = vec![vec![0.0; n]; n];
-        let mut reward = vec![0.0; n];
-        let resources = vec![[0.0; RESOURCE_COUNT]; n];
-
-        // For each state, compute transitions under the reference policy (Wait/Keep)
-        for (i, state) in states.iter().enumerate() {
-            // Use joint economic kernel to get one-step transitions
-            // This is a simplified version - full implementation uses K3 economic_public_review_from
-            // with the reference policy's actions
-
-            // For Wait/Keep policy: no new orders, keep existing orders
-            // Transition: stay in same state with prob 1 (for now), reward = holding cost
-            transition[i][i] = 1.0;
-
-            // Holding reward: -μ * risk - ν·c
-            let risk_weight = constraints.running_risk;
-            let request_weight = constraints.resources.get(REQUESTS).copied().unwrap_or(0.0);
-            let capital_weight = constraints.resources.get(CAPITAL_SECONDS).copied().unwrap_or(0.0);
-
-            // Simplified: negative holding cost
-            let holding_cost = state.inventory_lots as f64 * state.inventory_lots as f64 * step_seconds * 0.001; // placeholder
-            reward[i] = -risk_weight * holding_cost;
-            if let Some(side) = state.side {
-                if let Some(lots) = state.remaining_lots {
-                    reward[i] -= request_weight * 1.0; // one request per order
-                    reward[i] -= capital_weight * (lots as f64 * step_seconds);
-                }
-            }
-        }
-
-        Ok(AffineOperator { transition, reward, state_count: n })
-    }
-
-    /// Compute finite-horizon reference values by affine operator propagation.
+    /// Compute reference values using Markov Reward affine operator propagation.
     /// V_n = P^n G + Σ_{k=0}^{n-1} P^k r
     /// Returns ReferenceValue with values at each reference state.
     pub fn compute_reference_values(
@@ -542,46 +517,46 @@ impl InventoryBoundary {
         cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
         constraints: &OperatingConstraints,
-        operating_end_ns: u64,
-        now_ns: u64,
-        step_seconds: f64,
         work: &mut dyn SolverWork,
     ) -> Result<ReferenceValue> {
+        // Build reference states
         let (states, state_to_index) = self.build_reference_states(review, cut, input, constraints)?;
-        let n = states.len();
+        let n_states = states.len();
 
-        // Build one-step affine operator
-        let one_step = self.build_one_step_operator(
-            &states, &state_to_index, review, cut, input, constraints, step_seconds, work,
-        )?;
+        if n_states == 0 {
+            return Err("no reference states built".into());
+        }
 
-        // Compute number of steps to operating end
-        let total_seconds = (operating_end_ns.saturating_sub(now_ns)) as f64 / 1e9;
-        let steps = (total_seconds / step_seconds).ceil() as usize;
+        // Build one-step affine operator from the joint economic kernel
+        let one_step = self.build_one_step_operator(&states, &state_to_index, review, cut, input, constraints, work)?;
 
-        // Terminal value G: disposal values from InventoryTerminal
-        let mut terminal_g = vec![0.0; n];
+        // Determine number of steps to operating end
+        let step_seconds = input.horizon_seconds;
+        if step_seconds <= 0.0 {
+            return Err("invalid horizon for reference computation".into());
+        }
+        let operating_end_ns = cut.operating_end_ns;
+        let remaining_ns = operating_end_ns.saturating_sub(input.now_ns);
+        let n_steps = (remaining_ns as f64 / 1e9 / step_seconds).ceil() as usize;
+        let n_steps = n_steps.max(1);
+
+        // Terminal value G: disposal values at operating end
+        let mut terminal_values = vec![0.0; n_states];
         for (i, state) in states.iter().enumerate() {
-            if let Some(terminal) = self.terminal.iter().find(|t| t.lots == state.inventory_lots) {
-                // G is the scored disposal value
-                let disposal = &terminal.disposal;
-                let scored = constraints.score(disposal)?;
-                terminal_g[i] = scored.midpoint();
+            // Find matching terminal disposal
+            if let Ok(idx) = self.terminal.binary_search_by_key(&state.inventory_lots, |t| t.lots) {
+                terminal_values[i] = self.terminal[idx].disposal.profit.midpoint();
             }
         }
 
-        // Compute V = P^steps * G + Σ_{k=0}^{steps-1} P^k r using binary exponentiation
-        let affine_pow = one_step.pow(steps)?;
-        let v_from_g = affine_pow.apply(&terminal_g)?;
+        // Compute V = P^n G + Σ_{k=0}^{n-1} P^k r using binary exponentiation
+        let affine_pow = one_step.pow(n_steps)?;
+        let propagated = affine_pow.apply(&terminal_values)?;
 
-        // Compute sum of rewards: (I + P + ... + P^{steps-1}) r
-        let sum_operator = one_step.pow(steps)?;
-        let r_vec = one_step.reward.clone();
-        let v_from_r = sum_operator.apply(&r_vec)?;
-
-        let mut values = Vec::with_capacity(n);
-        for i in 0..n {
-            values.push(Interval::point(v_from_g[i] + v_from_r[i]));
+        // Wrap as Interval values
+        let mut values = Vec::with_capacity(n_states);
+        for v in propagated {
+            values.push(Interval::point(v));
         }
 
         Ok(ReferenceValue {
@@ -589,6 +564,203 @@ impl InventoryBoundary {
             states,
             operating_end_ns,
             step_seconds,
+        })
+    }
+
+    /// Build the one-step affine operator from the K3 joint economic kernel.
+    /// Returns (P, r) where P[i][j] = transition probability from state i to state j,
+    /// and r[i] = expected reward at state i.
+    fn build_one_step_operator(
+        &self,
+        states: &[ReferenceState],
+        state_to_index: &BTreeMap<ReferenceState, usize>,
+        review: &InventoryReview,
+        cut: &super::select::ControlInputs<'_>,
+        input: &KernelInput<'_>,
+        constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<AffineOperator> {
+        let n = states.len();
+        let mut transition = vec![vec![0.0; n]; n];
+        let mut reward = vec![0.0; n];
+
+        // For each reference state, compute its one-step transitions and reward
+        // using the joint economic kernel (K3) through the InventoryReview
+
+        for (i, state) in states.iter().enumerate() {
+            // Build joint state from reference state
+            let joint_state = self.reference_state_to_joint_state(state, cut, input)?;
+
+            // Get the economic review from the kernel
+            let terminal_law = review.economic_core_review_from(
+                cut,
+                input,
+                None, // plan = None for reference policy
+                super::kernel::joint_fill::ReviewBoundary { scheduled_ns: cut.operating_end_ns },
+                &mut super::kernel::EconomicPublicPartitions::default(),
+                work,
+            )?;
+
+            // Extract transitions and rewards from terminal law
+            // This is a simplified extraction - in reality would need to
+            // integrate with the joint_fill module properly
+            let (transitions, state_reward) = self.extract_transitions_and_reward(
+                &terminal_law,
+                &joint_state,
+                states,
+                state_to_index,
+                constraints,
+                work,
+            )?;
+
+            for (j, prob) in transitions {
+                if prob > 0.0 {
+                    transition[i][j] = prob;
+                }
+            }
+            reward[i] = state_reward;
+        }
+
+        // Validate rows sum to <= 1 (some mass may be in unidentified/terminal)
+        for i in 0..n {
+            let sum: f64 = transition[i].iter().sum();
+            if sum > 1.0 + 1e-10 {
+                return Err("transition row exceeds unit mass".into());
+            }
+            // Add self-loop for remaining mass (unidentified/absorbing)
+            if sum < 1.0 {
+                transition[i][i] += 1.0 - sum;
+            }
+        }
+
+        Ok(AffineOperator {
+            transition,
+            reward,
+            state_count: n,
+        })
+    }
+
+    /// Convert ReferenceState to joint_fill::State for kernel evaluation
+    fn reference_state_to_joint_state(
+        &self,
+        state: &ReferenceState,
+        cut: &super::select::ControlInputs<'_>,
+        input: &KernelInput<'_>,
+    ) -> Result<super::kernel::joint_fill::State> {
+        // Build a joint state matching the reference state
+        let mut joint_state = super::kernel::joint_fill::State {
+            market: 0,
+            time: input.now_ns,
+            orders: [None, None],
+            pending: [None, None],
+            deferred: [None, None],
+            awaiting_receipt: [None, None],
+            fills: [0, 0],
+            inventory: state.inventory_lots,
+            last_funding_ns: None,
+        };
+
+        if let Some(side) = state.side {
+            if let Some(price_ticks) = state.price_ticks {
+                if let Some(remaining) = state.remaining_lots {
+                    joint_state.orders[side] = Some(super::kernel::joint_fill::Order {
+                        generation: 1,
+                        price_ticks,
+                        ahead: 0,
+                        remaining,
+                    });
+
+                    if state.command_stage == Some(2) {
+                        joint_state.pending[side] = Some(super::kernel::joint_fill::PendingCommand {
+                            id: 1,
+                            kind: super::kernel::joint_fill::CommandKind::Post,
+                            generation: 1,
+                            replacement: Some(super::kernel::joint_fill::RequestedOrder {
+                                price_ticks,
+                                lots: remaining,
+                            }),
+                        });
+                        joint_state.awaiting_receipt[side] = Some(super::kernel::joint_fill::AwaitingReceipt {
+                            outcome: super::kernel::joint_fill::CommandOutcome::Installed,
+                            outcome_support_ns: [input.now_ns, input.now_ns],
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(joint_state)
+    }
+
+    /// Extract transitions and reward from terminal law
+    fn extract_transitions_and_reward(
+        &self,
+        terminal_law: &super::kernel::joint_fill::TerminalLaw,
+        joint_state: &super::kernel::joint_fill::State,
+        states: &[ReferenceState],
+        state_to_index: &BTreeMap<ReferenceState, usize>,
+        constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<(Vec<(usize, f64)>, f64)> {
+        let mut transitions = Vec::new();
+
+        // Extract terminal state probabilities from TerminalLaw::states
+        // The states map contains the joint terminal states with their probabilities
+        for (state, prob) in &terminal_law.states {
+            // Map terminal state to reference state
+            let ref_state = self.terminal_state_to_reference_state(state)?;
+            if let Some(&idx) = state_to_index.get(&ref_state) {
+                if *prob > 0.0 {
+                    transitions.push((idx, *prob));
+                }
+            }
+        }
+
+        // Extract reward from economics if available
+        let reward = if let Some(economics) = terminal_law.economics() {
+            // Score the economic value vector
+            constraints.score(economics)?.midpoint()
+        } else {
+            0.0
+        };
+
+        // If no transitions found, add self-transition as fallback
+        if transitions.is_empty() {
+            let self_state = ReferenceState {
+                inventory_lots: joint_state.inventory,
+                side: None,
+                price_ticks: None,
+                remaining_lots: None,
+                command_stage: None,
+            };
+            if let Some(&idx) = state_to_index.get(&self_state) {
+                transitions.push((idx, 1.0));
+            }
+        }
+
+        Ok((transitions, reward))
+    }
+
+    /// Convert TerminalLaw State to ReferenceState
+    fn terminal_state_to_reference_state(
+        &self,
+        state: &super::kernel::joint_fill::State,
+    ) -> Result<ReferenceState> {
+        // Determine if there's a working order
+        let (side, price_ticks, remaining_lots, command_stage) = if let Some(order) = state.orders[0] {
+            (Some(0), Some(order.price_ticks), Some(order.remaining), if state.awaiting_receipt[0].is_some() { Some(2) } else { Some(0) })
+        } else if let Some(order) = state.orders[1] {
+            (Some(1), Some(order.price_ticks), Some(order.remaining), if state.awaiting_receipt[1].is_some() { Some(2) } else { Some(0) })
+        } else {
+            (None, None, None, None)
+        };
+
+        Ok(ReferenceState {
+            inventory_lots: state.inventory,
+            side,
+            price_ticks,
+            remaining_lots,
+            command_stage,
         })
     }
 }

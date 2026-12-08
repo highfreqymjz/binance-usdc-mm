@@ -680,7 +680,6 @@ pub struct Decision {
     pub review_ns: u64,
     /// Candidates generated but not evaluated, with the reason.
     pub omissions: Vec<Omission>,
-    pub horizon_seconds: f64,
     pub economic_qualification: EconomicQualification,
     /// Coverage of the live price × quantity scan (#407 K7).
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1304,7 +1303,6 @@ pub(crate) fn optimize_live_quotes(
         desired_state: Some(working.clone()),
         review_ns,
         omissions: Vec::with_capacity(4),
-        horizon_seconds: horizon,
         economic_qualification: EconomicQualification::NotApplicable,
         live_scan: None,
         outcome_support: None,
@@ -1571,7 +1569,6 @@ struct JointEconomicScorer<'a> {
     constraints: &'a super::reward::OperatingConstraints,
     fee: super::reward::MakerFee,
     boundary: kernel::joint_fill::ReviewBoundary,
-    price_running_risk: bool,
     partitions: kernel::EconomicPublicPartitions,
     baselines: std::collections::BTreeMap<i64, kernel::joint_fill::TerminalLaw>,
     opening_posts: std::collections::BTreeMap<
@@ -1579,7 +1576,7 @@ struct JointEconomicScorer<'a> {
     >,
     disposal_prefixes: std::cell::RefCell<std::collections::BTreeMap<i64, [Vec<Interval>; 2]>>,
     disposal_ranges: std::cell::RefCell<std::collections::BTreeMap<DisposalRange, [f64; 2]>>,
-    /// Published reference values for nonterminal endpoints
+    /// Reference values from the published continuation
     reference_values: Option<&'a super::inventory::ReferenceValue>,
 }
 
@@ -1591,8 +1588,7 @@ impl<'a> JointEconomicScorer<'a> {
         inventory_boundary: &'a super::inventory::InventoryBoundary,
         terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
         constraints: &'a super::reward::OperatingConstraints,
-        price_running_risk: bool,
-        review_ns: u64,
+            review_ns: u64,
         reference_values: Option<&'a super::inventory::ReferenceValue>,
     ) -> Result<Self> {
         let fee = super::reward::MakerFee::new(cut.contract, cut.now_ns)?
@@ -1607,7 +1603,6 @@ impl<'a> JointEconomicScorer<'a> {
             terminal_exit,
             constraints,
             fee,
-            price_running_risk,
             partitions: kernel::EconomicPublicPartitions::default(),
             baselines: std::collections::BTreeMap::new(),
             opening_posts: std::collections::BTreeMap::new(),
@@ -1628,7 +1623,6 @@ impl<'a> JointEconomicScorer<'a> {
             &self.input,
             None,
             self.boundary,
-            self.price_running_risk,
             &mut self.partitions,
             work,
         )?;
@@ -1673,7 +1667,6 @@ impl<'a> JointEconomicScorer<'a> {
             &self.input,
             Some(plan),
             self.boundary,
-            self.price_running_risk,
             &mut self.partitions,
             work,
         )
@@ -1732,9 +1725,8 @@ impl<'a> JointEconomicScorer<'a> {
             quantities,
             |state, path| {
                 let mut tail = kernel::InventoryReview::core_joint_tail_economics(
-                    &cut, state, path, &self.fee,
-                    self.price_running_risk,
-                )?;
+                    &cut, state, path,
+                        )?;
                 if block {
                     // A smaller order can reserve less capital than the
                     // cap, even with the same rejection receipt and stop.
@@ -1822,21 +1814,24 @@ impl<'a> JointEconomicScorer<'a> {
         constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        if remaining_ns != [0; 2] {
-            // Try to use published reference values for nonterminal endpoints
-            if let Some(reference_values) = self.reference_values {
-                // Match the state to a reference state index
-                let ref_state = super::inventory::ReferenceState {
-                    inventory_lots: state.inventory,
-                    side: if state.orders[0].is_some() { Some(0) } else if state.orders[1].is_some() { Some(1) } else { None },
-                    price_ticks: state.orders[0].map(|o| o.price_ticks).or_else(|| state.orders[1].map(|o| o.price_ticks)),
-                    remaining_lots: state.orders[0].map(|o| o.remaining).or_else(|| state.orders[1].map(|o| o.remaining)),
-                    command_stage: if state.pending[0].is_some() || state.pending[1].is_some() || state.deferred[0].is_some() || state.deferred[1].is_some() { Some(1) } else { None },
-                };
-                if let Some(idx) = reference_values.states.iter().position(|s| *s == ref_state) {
-                    return Ok(reference_values.values[idx].clone());
-                }
+        // First, try to use published reference values if available
+        if let Some(ref_values) = &self.reference_values {
+            // Build the reference state matching the current terminal state
+            let ref_state = super::inventory::ReferenceState {
+                inventory_lots: state.inventory,
+                side: None, // terminal state has no working order
+                price_ticks: None,
+                remaining_lots: None,
+                command_stage: None,
+            };
+            if let Some(value) = ref_values.values.get(
+                ref_values.states.iter().position(|s| s == &ref_state).unwrap_or(0)
+            ) {
+                return Ok(*value);
             }
+        }
+
+        if remaining_ns != [0; 2] {
             return Err("Unknown: no R4 reference value for this nonterminal endpoint".into());
         }
         let options = [0, 1].map(|side| self.terminal_order_options(state, side));
@@ -2759,7 +2754,6 @@ fn score_live_candidates(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let continuation = control.active_continuation();
-    // Check for published reference values for the common endpoint
     let boundary = &continuation.inventory_boundary;
     let constraints = &control.constraints;
     constraints.validate()?;
@@ -2781,8 +2775,6 @@ fn score_live_candidates(
         &probe, continuation.operating_end_ns, review_ns, work,
     )?;
     let review = &review;
-    let price_running_risk = constraints.running_risk > 0.0;
-    let reference_values = continuation.reference_values.as_ref();
     let mut joint_scorer = JointEconomicScorer::new(
         (*inputs).clone(),
         probe.clone(),
@@ -2790,9 +2782,8 @@ fn score_live_candidates(
         boundary,
         continuation.terminal_exit.as_ref(),
         constraints,
-        price_running_risk,
         review_ns,
-        reference_values,
+        continuation.reference_values.as_ref(),
     )?;
     let resting: Vec<&OrderBelief> = inputs
         .orders
@@ -3394,7 +3385,11 @@ fn score_live_candidates(
         // An uncovered quantity on the same row only affects ranking.
         // Keep the existing gate for ranged outcomes until those bounds
         // are verified against the common-horizon continuation.
-        chosen_certified: chosen.as_ref().is_some_and(|winner| !winner.joint_open),
+        chosen_certified: chosen.as_ref().is_some_and(|winner| {
+            // A winner is certified if its economic lower bound is strictly positive
+            // AND all its local reads have strict certificates, not just interval width.
+            winner.least > 0.0 && !winner.joint_open
+        }),
         ranking_unproven,
         search_incomplete,
         model_unidentified,

@@ -24,7 +24,6 @@ use mm_core::{
         model::{
             CalibrationInformation, CommandLawBasis, CommandLawSource, ConfirmationLatencyLaw, ConfirmationLatencyPoint,
             ShareSource,
-            FillPriceResidualLaw,
         },
         select::Choice,
     },
@@ -2587,6 +2586,28 @@ impl DecisionLabels {
     ) -> mm_core::Result<()> {
         self.settle_fees(before, event, after)?;
         let units = *after.config.contract.units();
+        let clock_interrupted = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns < before.clock_ns;
+        let covered_interval = !clock_interrupted && covered(before) && covered(after)
+            && units.lot > 0 && units.tick > 0;
+        if covered_interval && let Event::Decision { record, .. } = event {
+            let cut = decision_cut.filter(|cut| {
+                covered(cut)
+                    && cut.last_public_trade == before.last_public_trade
+                    && cut.last_ticker.as_ref().zip(before.last_ticker.as_ref())
+                        .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
+            });
+            if cut.is_some() {
+                self.note_unavailable_forecast(record);
+            } else {
+                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            }
+        }
+        if self.labels.is_empty() {
+            self.prune_pending();
+            self.finish_blocks(decision_floor_ns(after));
+            return Ok(());
+        }
         let fill_received_ns = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.receive_ns,
             _ => after.clock_ns,
@@ -2598,11 +2619,7 @@ impl DecisionLabels {
                 }
             })?;
         }
-        let clock_interrupted = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
-            || after.clock_ns < before.clock_ns;
-        if clock_interrupted || !covered(before) || !covered(after)
-            || units.lot <= 0 || units.tick <= 0
-        {
+        if !covered_interval {
             self.interrupt(after, clock_interrupted)?;
             let mut index = 0;
             while index < self.labels.len() {
@@ -2642,19 +2659,6 @@ impl DecisionLabels {
                     }
                 }
                 _ => {}
-            }
-        }
-        if let Event::Decision { record, .. } = event {
-            let cut = decision_cut.filter(|cut| {
-                covered(cut)
-                    && cut.last_public_trade == before.last_public_trade
-                    && cut.last_ticker.as_ref().zip(before.last_ticker.as_ref())
-                        .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
-            });
-            if cut.is_some() {
-                self.note_unavailable_forecast(record);
-            } else {
-                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
         }
         let public = frame.is_some_and(|frame| !frame.source.starts_with("private/") && !frame.source.ends_with("/transport"));
@@ -2821,18 +2825,6 @@ impl DecisionLabels {
         Ok(())
     }
 
-    /// Identity of the residual law's inputs: the matured blocks per side.
-    pub(super) fn residual_inputs(&self) -> [u64; 2] {
-        [self.price[0].blocks, self.price[1].blocks]
-    }
-
-    pub(super) fn fill_price_residual(&self) -> FillPriceResidualLaw {
-        FillPriceResidualLaw {
-            ticks: [self.price[0].ticks(), self.price[1].ticks()],
-            information: [self.price[0].information.published(RESIDUAL_PRIOR), self.price[1].information.published(RESIDUAL_PRIOR)],
-        }
-    }
-
     pub(super) fn fee_residual_observations_for(
         &self,
         schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
@@ -2840,10 +2832,6 @@ impl DecisionLabels {
         schedule.and_then(|schedule| self.fees.schedule_scores.iter()
             .find(|score| score.schedule == schedule))
             .map_or(0, |score| score.observations)
-    }
-
-    pub(super) fn fill_residual_information_labels(&self) -> [u64; 2] {
-        [self.price[0].information.labels, self.price[1].information.labels]
     }
 
     pub(super) fn fee_residual_law(
@@ -3006,158 +2994,6 @@ pub(super) struct DecisionLabelStatus<'a> {
     fees_awaiting: usize,
     /// Own bids, own asks.
     price_residual: [PriceResidualStatus; 2],
-}
-
-// ---------------------------------------------------------------- revaluation
-
-/// The latest decision that chose an action, frozen with its cut, until
-/// the model in force changes (not saved: a restart takes the next one).
-#[derive(Clone)]
-struct FrozenWinner {
-    cut: Arc<State>,
-    record: Arc<mm_core::engine::DecisionRecord>,
-    model_sha256: String,
-    basis_sha256: String,
-    market_parameters_sha256: String,
-}
-
-/// One revaluation: the frozen winner and its baseline valued again on the
-/// same cut under the newly installed model and publication.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Revaluation {
-    decision_sequence: u64,
-    decided_ns: u64,
-    /// (model, publication) before and after.
-    versions: [(String, String); 2],
-    /// The advantage the decision ranked by, and the same action's
-    /// advantage under the new law: Q(action) − Q(baseline), money.
-    advantage: f64,
-    revalued_advantage: f64,
-    /// Absolute values retained when reading an older persisted observation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    revalued: Option<[f64; 2]>,
-    compute_ms: f64,
-}
-
-/// Proof that an update reaches the next valuation and what it changes
-/// there (final design §12; §17 "自身反馈", "最小私有校准", "策略与评分"):
-/// whenever the installed model changes, the latest decision that chose an
-/// action under the previous one is valued again on its own frozen cut
-/// with the new model and publication (`State::revalue_decision`, the live
-/// valuation itself): only that action and its baseline, never a history.
-/// The difference of the advantages is the update's effect on the same
-/// input, in money. A change of the market law changes the memory the cut
-/// was valued with: such a pair is not the same input and is counted apart.
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Revaluations {
-    #[serde(skip)]
-    pending: Option<FrozenWinner>,
-    /// The committed states no older than the model's market freshness: a
-    /// decision evaluated off the event thread binds the earlier cut it
-    /// was evaluated at (`State::apply_decision`), which is one of these.
-    #[serde(skip)]
-    recent: VecDeque<Arc<State>>,
-    /// Decisions whose evaluation cut was no longer held.
-    cut_not_held: u64,
-    revalued: u64,
-    /// Σ and Σ² of (revalued − frozen) advantage, money.
-    change: f64,
-    change_squared: f64,
-    /// The frozen choice was no longer positive under the new law.
-    reversed: u64,
-    market_law_changed: u64,
-    failed: u64,
-    last: Option<Revaluation>,
-    last_failure: Option<String>,
-}
-
-impl Revaluations {
-    pub(super) fn decision_cut(&self, sequence: u64) -> Option<&State> {
-        self.recent.iter().rev().find(|s| s.sequence == sequence).map(AsRef::as_ref)
-    }
-
-    /// One committed record and the states around it.
-    pub(super) fn observe(&mut self, before: &Arc<State>, event: &Event, after: &Arc<State>) {
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
-            self.recent.clear();
-            self.pending = None;
-        }
-        let age = after.model.as_ref().map_or(0, |model| model.support.maximum_market_age_ns);
-        if self.recent.back().is_none_or(|last| !Arc::ptr_eq(last, before)) {
-            self.recent.push_back(Arc::clone(before));
-        }
-        self.recent.push_back(Arc::clone(after));
-        while self.recent.front().is_some_and(|state| state.clock_ns.saturating_add(age) < after.clock_ns) {
-            self.recent.pop_front();
-        }
-        if let Event::Decision { record, .. } = event
-            && let Choice::Candidate(_) = record.decision.choice
-            && let Some(model) = before.model.as_ref()
-        {
-            let Some(cut) = self.recent.iter().rev().find(|state| state.sequence == record.sequence).cloned() else {
-                self.cut_not_held = self.cut_not_held.saturating_add(1);
-                return;
-            };
-            self.pending = Some(FrozenWinner {
-                cut,
-                record: Arc::clone(record),
-                model_sha256: record.decision.model_sha256.clone(),
-                basis_sha256: record.decision.basis_sha256.clone(),
-                market_parameters_sha256: model.market.parameters_sha256.clone(),
-            });
-            return;
-        }
-        let Some(model) = after.model.as_ref() else { return };
-        let Some(frozen) = self.pending.as_ref() else { return };
-        let Ok(sha) = model.sha256() else { return };
-        if sha == frozen.model_sha256 {
-            return;
-        }
-        let Some(frozen) = self.pending.take() else { return };
-        if model.market.parameters_sha256 != frozen.market_parameters_sha256 {
-            self.market_law_changed = self.market_law_changed.saturating_add(1);
-            return;
-        }
-        let Some(control) = after.control.as_ref() else {
-            self.failed = self.failed.saturating_add(1);
-            self.last_failure = Some("no publication installed with the new model".into());
-            return;
-        };
-        let Choice::Candidate(index) = frozen.record.decision.choice else { return };
-        let advantage = frozen.record.decision.evaluated.get(index).map(|chosen| chosen.score.lower);
-        let started = std::time::Instant::now();
-        let revalued = crate::model_lifecycle::resource_pressure::with_solver_memory(|| frozen.cut.revalue_decision(
-            &frozen.record, model, control, crate::model_lifecycle::resource_pressure::check_solver_memory,
-        ));
-        match (revalued, advantage, control.sha256()) {
-            (Ok(revalued_advantage), Some(advantage), Ok(basis)) => {
-                let change = revalued_advantage - advantage;
-                self.revalued = self.revalued.saturating_add(1);
-                self.change += change;
-                self.change_squared += change * change;
-                self.reversed = self.reversed.saturating_add(u64::from(advantage > 0.0 && revalued_advantage <= 0.0));
-                self.last = Some(Revaluation {
-                    decision_sequence: frozen.record.sequence,
-                    decided_ns: frozen.record.decision.now_ns,
-                    versions: [(frozen.model_sha256, frozen.basis_sha256), (sha, basis)],
-                    advantage,
-                    revalued_advantage,
-                    revalued: None,
-                    compute_ms: started.elapsed().as_secs_f64() * 1e3,
-                });
-            }
-            (Err(reason), _, _) | (_, _, Err(reason)) => {
-                self.failed = self.failed.saturating_add(1);
-                self.last_failure = Some(reason);
-            }
-            (Ok(_), None, Ok(_)) => {
-                self.failed = self.failed.saturating_add(1);
-                self.last_failure = Some("the frozen decision lacks its chosen candidate".into());
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -212,7 +212,7 @@ fn emit_decision_notes(
                             omission.reason().chars().take(200).collect::<String>()
                         ]))
                         .collect::<Vec<_>>(),
-                    "horizon_seconds": record.decision.horizon_seconds,
+                    "horizon_seconds": record.decision.review_ns.saturating_sub(record.decision.now_ns) as f64 / 1e9,
                     "review_ns": record.review_ns,
                     "prepared_commands": record.plan.commands.len(),
                     "prepared_command_ids": record.plan.commands.iter().map(|command| command.id).collect::<Vec<_>>(),

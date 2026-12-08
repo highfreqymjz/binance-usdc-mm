@@ -179,10 +179,8 @@ pub struct DecisionSummary {
     pub omissions: usize,
     pub prepared_commands: usize,
     pub economic_qualification: crate::control::select::EconomicQualification,
-    pub learner_refresh_requested: bool,
     /// Present when a command outcome had no point law: the supports the
-    /// decision was judged over, the source of the Post rejection bound
-    /// (a structural hypothesis) and its test so far (#407 K7).
+    /// decision was judged over.
     pub outcome_support: Option<crate::control::select::OutcomeSupport>,
     pub current: bool,
 }
@@ -215,8 +213,6 @@ pub struct Status {
     #[serde(deserialize_with = "Option::deserialize")]
     pub model_unavailable: Option<String>,
     pub model_outages: u64,
-    /// The test of the Post rejection bound on every real rejection (#407 K7).
-    pub post_rejection_test: crate::control::fill::PostRejectionTest,
     pub market_degraded: Option<String>,
     pub market_trades: Option<u64>,
     pub control_sha256: Option<String>,
@@ -296,7 +292,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 omissions: record.decision.omitted_count(),
                 prepared_commands: record.plan.commands.len(),
                 economic_qualification: record.decision.economic_qualification,
-                learner_refresh_requested: record.decision.requests_learner_refresh(),
                 outcome_support: record.decision.outcome_support,
                 current: decision_current(state, record, now_ns)?,
             })
@@ -319,7 +314,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .clone()
             .or_else(|| state.model.is_none().then(|| "model_missing".into())),
         model_outages: state.model_outages,
-        post_rejection_test: state.post_rejection_test,
         market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
         market_trades: state.market.as_ref().map(|market| market.trades),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,

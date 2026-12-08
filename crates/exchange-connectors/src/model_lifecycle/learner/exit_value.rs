@@ -82,7 +82,6 @@ pub(super) fn rows(
                     funding: zero,
                     other_trading_cash: zero,
                     operating_costs: zero,
-                    maker_notional: zero,
                     running_risk: zero,
                     requests: zero,
                     capital_seconds: zero,
@@ -1066,7 +1065,7 @@ impl DisposalLaw {
                 mark_change_money_per_lot: zero,
                 gross_trade_cash: point(cash),
                 fees: point(fees),
-                funding: zero, other_trading_cash: zero, operating_costs: zero, maker_notional: zero,
+                funding: zero, other_trading_cash: zero, operating_costs: zero,
                 running_risk: zero, requests: zero, capital_seconds: zero,
                 remainder: TerminalRemainder::SettledFlat,
             });
@@ -1094,7 +1093,7 @@ impl DisposalLaw {
                 mark_change_money_per_lot: zero,
                 gross_trade_cash: point(cash),
                 fees: point(fees),
-                funding: zero, other_trading_cash: zero, operating_costs: zero, maker_notional: zero,
+                funding: zero, other_trading_cash: zero, operating_costs: zero,
                 running_risk: zero, requests: zero, capital_seconds: zero,
                 remainder: TerminalRemainder::Outstanding(Some(remainder)),
             });
