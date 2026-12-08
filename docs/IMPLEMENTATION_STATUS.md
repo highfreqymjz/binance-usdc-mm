@@ -1,6 +1,22 @@
 # R4 当前实施交接（不是设计文档）
 
-设计批准：2026-12-06。源码审计基线 [b34f5f15](https://github.com/highfreqymjz/binance-usdc-mm/commit/b34f5f158f538f83f81fb77a9700b2366969ca9d)。唯一生产合同 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。R4 是实质数学变更，不是旧 R3 的等价优化，也不意味着已实现。维护者批准设计更新，不授权部署、发单或更改现行风险/资金授权。
+设计批准：2026-12-06。当前源码基线 `709396224986711eb3f254ace9c66f766cac04e6`，分支 `remote-main`，工作树干净。唯一生产合同 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。R4 是实质数学变更，不是旧 R3 的等价优化，也不意味着已实现。维护者批准设计更新，不授权部署、发单或更改现行风险/资金授权。
+
+## 冻结计算接口（#485/#406）
+
+以下是生产者、消费者和身份边界的冻结合同。沿用现有类型，不引入并行 DTO 或替代模型。`now_ns`、`*_ns` 是 Trader 单调接收时钟，交易所时间字段保留在各自事实中，不互相替代。模型 SHA、证据水位/切面哈希、授权边界和快照有效区间必须随输出传递。任何必需输入或适用版本缺失时输出 Unknown/NotVerified，不构造替代观测。
+
+| 计算段 | 冻结接口及单位 | 生产者 → 消费者 | 当前状态 |
+|---|---|---|---|
+| 市场状态 | `control::MarketState`：接收时钟上的 Hawkes `Memory`、按 `MarketLaw::features` 排列的协变量、覆盖/降级原因及已激励真实聚合成交计数。Hawkes 时间为秒，成交标记数量为真实聚合数量折算的 lot。真实 BBO/Touch 价格为 tick，数量沿合约原子单位保留；BBO、深度和成交流各自保留流身份、epoch、交易所时间和接收序号。 | `Engine` 的已提交市场事实 → `MarketState`、`control::ExecutionBelief` 与 `KernelInput` | 类型和更新路径存在；完整真实流现场覆盖未验收。 |
+| 执行状态 | `ExecutionBelief`/`OrderBelief`：订单代际、方向、价格 tick、剩余 lot、FIFO ahead 区间/分布、队列覆盖切面、成交和未决命令。命令时钟保留决策、发送、生效/回执支持，不把 ACK 往返时间当作单程延迟。 | 私有事实、深度和订单簿 → K2 `ExecutionBelief` → K3 联合核 | 有实现和局部测试；全命令生命周期与联合核的端到端验证未完成。 |
+| 经济核 | `KernelInput` 固定同一 cut、`MarketLaw`/`ExecutionLaw`、Hawkes 记忆与特征、Touch、共同 H（秒）及可选条件价格响应。联合结果使用 `ValueVector`：`profit` 为 USDC，`running_risk` 为 USDC²，资源向量按声明维度分别为请求数及资本秒；终点分布、经济矩/尾部与未决责任必须同一 H、同一版本。 | K1 市场/价格响应 + K2 FIFO/命令 → `InventoryReview::live`、`economic_core_review_from` → K5/K7 | 联合核代码可编译且有局部测试；全部现金/风险/责任结果的共同 H 生产闭环未验收。 |
+| 经济目标 | 固定 (r_X=D_X-\mu R_X-\nu^\top c)。`D_X` 是经济价 X 坐标的净财富增量（USDC），`R_X` 是运行风险增量（USDC²），`c` 是已声明资源使用量且各 `nu` 具相应倒量纲。Official Mark M 仅按 K4 用于权威账务、保证金与 Funding 转换，不能替代 X。 | `ValueVector` + 已批准约束价格/授权 → K3/K4 评分 | 坐标及评分 API 存在；资源价格的逐项现场来源及统一消费者仍待完整验收。 |
+| 参考价值 | `ReferenceState`/`ReferenceValue`：代表库存、工作侧、价格、剩余量、命令阶段；值必须对应共同 H、固定参考策略、K3/K4 的 (P_a,r_a,T_k,C_k,T_{ij}) 及终端 G，经过仿射传播成为相同 X 目标下的 (V_X)。状态价格 tick、数量 lot，转移概率无量纲，奖励/续值为 USDC 评分坐标。 | K3/K4 真实共同核 → K5 参考策略及 `ControlSnapshot` 发布 → K7 局部读取 | **阻塞/未实现为可用路径。** `compute_reference_values` 无生产调用者；其当前实现对所有状态复用相同 review、使用全运行终点代替一步边界，并含遗漏质量自环及空转移回退，不能作为有效 (V_X)。 |
+| 最终决策 | `Decision`：同一基准快照与模型 SHA 下的动作优势区间、合法价量扫描覆盖、赢家和 Desired 状态；Desired 经 `Plan` 差分为 `Diff`/命令，再由 Core 对最新已提交事实复验。正优势只在区间下界大于零时成立。价格 tick、数量 lot、时间 ns，优势按同一经济评分单位。 | K7 `optimize_live_quotes` → `Engine` 的 Desired/Plan/Diff 复验 → Connector durable Attempt/Send | 局部扫描和执行复验代码存在；共同参考值缺失阻塞目标决策完整闭环，生产有效性未验证。 |
+| 在线反馈 | 冻结预测必须绑定决策/参数版本、证据切面、预测时刻及目标成熟条件；只在真实成熟观测到达后按身份配对计分。成交、队列、命令、费用/Funding、价格响应各自使用真实事实和相应时间/单位，删失或尚未成熟不得记作零。 | Trader 内 learner 对已提交 Core/WAL 事实 → 成熟标签及下一模型发布 | 有学习与成熟标签代码；R4 冻结预测到 K3/K7 同核输出的配对调用链未证实。 |
+
+接口维护权：A0 是 #485/#406 唯一集成负责人及 `engine.rs`、共享 `snapshot.rs`、本状态页的唯一写者。各包按 `AGENTS.md` 所列模块所有者写入。交接接口变更须由 A0 同步协调，保持单一模型 SHA、共同 H、证据水位和授权 cut。
 
 ## #411 退役核对（NotVerified）
 
@@ -19,26 +35,17 @@
 
 | 顺序/责任 | Issue | 交付 | 状态 |
 |---|---|---|---|
-| A0 | #485/#406 | 独立 worktree、接口冻结、编译闭合、唯一集成 | NotVerified |
-| A1 | #407 A1 | 共同 H 实际条件经济核/终点状态/共享矩 | Verified |
-| A5 | #410 | 统一现金、路径风险、资本/额度、真实终端义务 | Done |
-| A6 | #409 A6 | 四项真实反馈及同核预测消费者 | Verified |
-| A2 | #407 A2 | 低维参考、固定策略 Markov Reward、仿射组合及局部读取 | Done |
-| A3 | #407 A3 | 唯一 Rollout、局部赢家、双侧价量、Diff/补单 | Verified |
-| A4 | #409 A4 | 非阻塞发布、实际共享/资源/延迟 | Verified |
+| A0 | #485/#406 | 冻结接口、修正状态、完整编译/测试 | NotVerified：编译/测试 PASS；参考值发布闭环阻塞，集成验收未完成 |
+| A1 | #407 A1 | 共同 H 实际条件经济核/终点状态/共享矩 | NotVerified：代码与局部测试存在；共同 H 生产/数值验收未记录 |
+| A5 | #410 | 统一现金、路径风险、资本/额度、真实终端义务 | NotVerified：代码与局部测试存在；完整授权/消费者验收未记录 |
+| A6 | #409 A6 | 四项真实反馈及同核预测消费者 | NotVerified：学习路径存在；同核预测到成熟标签的闭环未证实 |
+| A2 | #407 A2 | 低维参考、固定策略 Markov Reward、仿射组合及局部读取 | Blocked：无生产调用者，当前数值构造含占位简化/回退，不能发布有效参考模型 |
+| A3 | #407 A3 | 唯一 Rollout、局部赢家、双侧价量、Diff/补单 | NotVerified：局部扫描/复验代码存在；依赖 A2 有效共同参考值，完整目标路径未验证 |
+| A4 | #409 A4 | 非阻塞发布、实际共享/资源/延迟 | NotVerified：当前源码存在未调用资源预算/记账代码；实际资源与延迟验收未记录 |
 | A7及所有者 | #411 | 接管后退役、独立核验 | NotVerified |
 | A7 | #408 | 全部前置、明确批准后同版现场 | NotVerified |
 
-下一步：A0 先同步当前 main 和本地分支、停止旧日历任务，安排每个共享文件唯一写者，冻结共同 H/投影/奖励/责任/发布接口并恢复完整编译；A1/A5/A6 同期只做已冻结接口的非冲突工作。之后 A2→A3→A4 完整接管，A7 持续独立审查。A4 非冲突基础工程可并行；任何时候禁止未批准部署。
-
-## 更新记录
-
-- A5 (#410) Done: 完成了统一现金、路径风险、资本/额度、真实终端义务的实现。主要改进：
-  - 修复了 inventory.rs 中的参考状态价格边界 TODO，使用实际的书本覆盖价格范围
-  - 实现了 select.rs 中 terminal_support_value 的参考值查找逻辑
-  - 将 ReferenceValue 从 state_indices 改为存储完整的 states 向量以支持直接状态匹配
-  - 更新了 snapshot.rs 中的 reference_value_at 方法以支持按 ReferenceState 查找
-  - 所有 49 项测试通过（mm-core 23 项 + exchange-connectors 26 项）
+下一步：A2 所有者按冻结接口实现真实一步边界、状态条件转移和 (P_a,r_a,T_k,C_k,T_{ij}) 的共同核消费，并移除虚假自环/空结果兜底；A0 仅集成和复验，不改变最终数学方案或扩大删除范围。随后重新跑完整编译/测试，再由 A3/A7 验证参考值消费者与同核决策。任何时候禁止未批准部署。
 
 ## 更新规则
 

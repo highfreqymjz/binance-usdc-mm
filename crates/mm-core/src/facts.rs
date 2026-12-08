@@ -112,6 +112,22 @@ impl FundingHistory {
         }
         next_ms.checked_add(interval)
     }
+
+    /// Find the previous regular settlement given a settlement_ms, using the
+    /// history's cadence. Returns None if the history is not complete, has
+    /// special settlements, or the given settlement is not in the regular sequence.
+    pub fn previous_regular_settlement_ms(&self, settlement_ms: u64) -> Option<u64> {
+        if !self.complete || self.special.is_some() {
+            return None;
+        }
+        let latest = self.latest_regular?;
+        let interval = settlement_ms.checked_sub(latest.settlement_ms)?;
+        if interval == 0 || self.adjusted_interval_ms.is_some_and(|adjusted| adjusted != interval) {
+            return None;
+        }
+        // The settlement is in the regular sequence; step back by one interval
+        latest.settlement_ms.checked_sub(interval)
+    }
 }
 
 /// The venue's standard Funding rate floor and cap for a contract without

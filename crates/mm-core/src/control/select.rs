@@ -1824,10 +1824,10 @@ impl<'a> JointEconomicScorer<'a> {
                 remaining_lots: None,
                 command_stage: None,
             };
-            if let Some(value) = ref_values.values.get(
-                ref_values.states.iter().position(|s| s == &ref_state).unwrap_or(0)
-            ) {
-                return Ok(*value);
+            if let Some(index) = ref_values.states.iter().position(|state| state == &ref_state) {
+                if let Some(value) = ref_values.values.get(index) {
+                    return Ok(*value);
+                }
             }
         }
 

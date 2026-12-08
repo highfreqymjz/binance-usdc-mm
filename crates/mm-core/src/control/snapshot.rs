@@ -1,7 +1,7 @@
 //! Immutable operating evidence, prices of constraints and local continuation
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
-use super::inventory::{InventoryBoundary, ReferenceValue, SolverWork, reserve_solver_items};
+use super::inventory::{InventoryBoundary, ReferenceValue};
 use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
 use super::model::{Model, Watermark, is_sha256};
 use super::reward::{OperatingConstraints, ValueVector};

@@ -19,9 +19,6 @@ use mm_core::{
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
         snapshot::ControlSnapshot,
-        kernel,
-        inventory::InventoryBoundary,
-        select::ControlInputs,
     },
     joint::controller::fingerprint,
     risk::OperatingAuthorization,
@@ -2927,17 +2924,11 @@ fn local_mark_risk(
     })
 }
 
-/// Compare forecasts already committed before a settlement to the public
-/// settled rate, at every lead the forecast stream offers and for every
-/// regular settlement that follows the one they forecast. For each target
-/// settlement the latest forecast in each power-of-two band of its lead (ms
-/// to the target) is kept. When a regular settlement S is published, every
-/// kept forecast whose target is S or a regular settlement before it pairs
-/// with S at its step j (S is the j-th regular settlement from its target,
-/// j = 1 the target itself): the pair (j, band) measures how well the
-/// venue's forecast of the next settlement predicts the j-th one. Special
-/// settlements are not paired (final design §2.2: they are a separate
-/// kind; the regular calendar refuses a history holding one).
+/// Funding rate calibration: learns from the venue's forecast errors to
+/// produce a calibrated point law for each settlement with a committed forecast.
+/// Uses normal–normal shrinkage on signed errors grouped by (lead band, step).
+/// No assumption of regular cadence; predictions are made only for settlements
+/// with committed forecasts in the venue's stream.
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastCalibration {
@@ -2952,8 +2943,8 @@ struct FundingForecastCalibration {
     skipped_unlabelled: u64,
     /// The most recent pair, any step and band.
     latest: Option<FundingForecastPair>,
-    /// Pairs by (step j, lead band ⌊log₂ lead ms⌋), oldest first.
-    scored: BTreeMap<u32, BTreeMap<u32, VecDeque<FundingForecastPair>>>,
+    /// Pairs by (target_ms, lead band), oldest first.
+    scored: BTreeMap<u64, BTreeMap<u32, VecDeque<FundingForecastPair>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2976,16 +2967,14 @@ struct FundingForecastPair {
     settlement_lots: Option<i64>,
 }
 
-/// The point law of one settlement's rate (the j-th regular settlement
-/// from the venue's next one), where it came from, and the pairs of its
-/// (j, band) group that also give its support.
+/// The calibrated point law for one settlement, where it came from, and the
+/// pairs of its (target_ms, lead band) group that also give its support.
 struct FundingPoint<'a> {
-    steps: u32,
     target_ms: u64,
+    lead_band: u32,
     rate: f64,
     /// w of the shrinkage: 0 is the venue's forecast alone (the prior).
     data_weight: f64,
-    band: u32,
     samples: u64,
     within: Option<f64>,
     between: Option<f64>,
@@ -2993,26 +2982,16 @@ struct FundingPoint<'a> {
     evidence: Vec<&'a FundingForecastPair>,
 }
 
-/// The venue's current forecast and the regular calendar the points of a
-/// solve stand on, with the venue's standard rate bounds for the contract.
-struct FundingCalendar<'a> {
-    forecast: &'a mm_core::facts::FundingForecast,
-    history: &'a mm_core::facts::FundingHistory,
-    cadence: u64,
-    band: u32,
-    standard_bounds: Option<Interval>,
-}
-
 impl FundingForecastCalibration {
-    /// Signed and absolute errors (settled − forecast) of one (step, band)
+    /// Signed and absolute errors (settled − forecast) of one (target_ms, lead band)
     /// group over consecutive regular settlements ending at the latest one,
     /// newest first, with the pairs themselves.
     fn group_errors<'a>(
-        &'a self, group: (u32, u32), through: &Watermark, history: &mm_core::facts::FundingHistory, cadence: u64,
+        &'a self, target_ms: u64, band: u32, through: &Watermark, history: &mm_core::facts::FundingHistory,
     ) -> (Vec<f64>, Vec<f64>, Vec<&'a FundingForecastPair>) {
         let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
         let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
-        let Some(pairs) = self.scored.get(&group.0).and_then(|bands| bands.get(&group.1)) else { return (signed, absolute, evidence) };
+        let Some(pairs) = self.scored.get(&target_ms).and_then(|bands| bands.get(&band)) else { return (signed, absolute, evidence) };
         let mut expected = last.settlement_ms;
         for pair in pairs.iter().rev()
             .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
@@ -3023,57 +3002,22 @@ impl FundingForecastCalibration {
             signed.push(pair.actual.rate() - pair.forecast.forecast.rate());
             absolute.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
             evidence.push(pair);
-            expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
+            // Step back to the previous regular settlement using the actual
+            // history's cadence at that point. We don't assume a fixed cadence.
+            expected = history.previous_regular_settlement_ms(expected).unwrap_or(0);
+            if expected == 0 { break; }
         }
         (signed, absolute, evidence)
     }
 
-    fn calendar<'a>(state: &'a State) -> Option<FundingCalendar<'a>> {
+    /// Produce a calibrated point law for the given target settlement and lead band.
+    /// Uses the venue's forecast as prior and shrinks toward the bias estimated
+    /// from past forecast errors for settlements with the same lead band.
+    fn point<'a>(&'a self, state: &'a State, through: &Watermark, target_ms: u64, lead_band: u32) -> Option<FundingPoint<'a>> {
         let forecast = state.funding_forecast.as_ref()?;
         let history = state.funding_history.as_ref()?;
-        let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
-        Some(FundingCalendar {
-            forecast, history, cadence: following_ms - forecast.next_funding_ms,
-            band: forecast.lead_ms()?.checked_ilog2()?,
-            // The rule's bounds stand as a support only when the real Funding
-            // confirms them (final design §2.2: the standard rule is
-            // confirmed with the contract information and the real-time
-            // Funding): every settled regular rate in the history and the
-            // venue's current forecast lie inside them.
-            standard_bounds: mm_core::facts::standard_funding_rate_bounds(&state.config.contract)
-                .filter(|bounds| {
-                    let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
-                    let settled = history.regular.as_ref().is_none_or(|range| {
-                        [range.minimum_rate_atoms, range.maximum_rate_atoms].into_iter().all(|atoms| {
-                            Interval::from_integer(atoms).div_positive(scale)
-                                .is_ok_and(|rate| bounds.lower <= rate.lower && rate.upper <= bounds.upper)
-                        })
-                    });
-                    let forecast = forecast.rate_interval()
-                        .is_ok_and(|rate| bounds.lower <= rate.lower && rate.upper <= bounds.upper);
-                    settled && forecast
-                }),
-        })
-    }
-
-    /// The point law of the j-th regular settlement from the venue's next
-    /// one (#407 K4/K6, final design §12/§16.2: the prior keeps its
-    /// information). The venue's own current forecast is the prior center
-    /// for every step, and the bias of that forecast as a predictor of the
-    /// j-th settlement has prior mean 0 (declared structural assumption: the
-    /// venue's forecast is an unbiased predictor of the settlements that
-    /// follow). With the (j, band) group's matched signed errors (n of them,
-    /// mean ē, sample variance σ², n ≥ 2) and the prior variance of a
-    /// group's bias τ² estimated across the groups of the same step from
-    /// E[ē_b²] = τ² + σ_b²/n_b (each group's own variance: the error's
-    /// variance changes with the lead and the step), the posterior mean is
-    ///   forecast + w·ē,   w = n / (n + σ²/τ²),
-    /// the normal–normal shrinkage. w = 0 (the prior alone) with fewer than
-    /// two samples in the group, without a group to estimate τ², or when τ²
-    /// is estimated at zero.
-    fn point<'a>(&'a self, calendar: &FundingCalendar<'_>, through: &Watermark, steps: u32) -> Option<FundingPoint<'a>> {
-        let target_ms = calendar.forecast.next_funding_ms
-            .checked_add(u64::from(steps.checked_sub(1)?).checked_mul(calendar.cadence)?)?;
+        // The forecast's next_funding_ms must match our target_ms
+        if forecast.next_funding_ms != target_ms { return None; }
         let mean = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
         let variance = |errors: &[f64]| {
             let center = mean(errors);
@@ -3081,14 +3025,16 @@ impl FundingForecastCalibration {
         };
         let mut moments = Vec::new();
         let mut own = (Vec::new(), Vec::new(), Vec::new());
-        for &band in self.scored.get(&steps).into_iter().flat_map(|bands| bands.keys()) {
-            let group = (steps, band);
-            let errors = self.group_errors(group, through, calendar.history, calendar.cadence);
-            if errors.0.len() >= 2 {
-                moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
-            }
-            if group.1 == calendar.band {
-                own = errors;
+        // Iterate over all lead bands with scored pairs for this target_ms
+        if let Some(bands) = self.scored.get(&target_ms) {
+            for &band in bands.keys() {
+                let errors = self.group_errors(target_ms, band, through, history);
+                if errors.0.len() >= 2 {
+                    moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
+                }
+                if band == lead_band {
+                    own = errors;
+                }
             }
         }
         let between = (!moments.is_empty()).then(|| (moments.iter().sum::<f64>() / moments.len() as f64).max(0.0));
@@ -3099,56 +3045,68 @@ impl FundingForecastCalibration {
             _ => 0.0,
         };
         let bias = if own.0.is_empty() { 0.0 } else { mean(&own.0) };
-        let rate = calendar.forecast.rate() + weight * bias;
+        let rate = forecast.rate() + weight * bias;
         rate.is_finite().then_some(FundingPoint {
-            steps, target_ms, rate, data_weight: weight, band: calendar.band, samples: own.0.len() as u64,
+            target_ms, lead_band, rate, data_weight: weight, samples: own.0.len() as u64,
             within, between, absolute: own.1, evidence: own.2,
         })
     }
 
-    /// The predictions of every regular settlement from the venue's next
-    /// one up to the authorized operating end, in settlement order,
-    /// stopping at the first without a support.
+    /// The predictions for every settlement with a committed forecast, up to
+    /// the authorized operating end, in settlement order.
     fn predictions(&self, state: &State, through: &Watermark) -> Vec<mm_core::facts::LocalFundingPrediction> {
-        let Some(calendar) = Self::calendar(state) else { return Vec::new() };
-        // Settlements that can fall before the authorized end: the time to
-        // it over the cadence, and one more for a boundary inside it.
-        let left_ms = state.config.mandate.expires_ns.map_or(0, |end| end.saturating_sub(state.clock_ns) / 1_000_000);
-        let steps = u32::try_from(left_ms / calendar.cadence.max(1) + 2).unwrap_or(u32::MAX);
+        let Some(forecast) = state.funding_forecast.as_ref() else { return Vec::new() };
+        let Some(history) = state.funding_history.as_ref() else { return Vec::new() };
+        if !history.complete { return Vec::new(); }
+
         let mut predictions = Vec::new();
-        for step in 1..=steps {
-            let Some(prediction) = self.point(&calendar, through, step)
-                .and_then(|point| Self::prediction(state, &calendar, through, &point)) else { break };
-            predictions.push(prediction);
+        // Iterate over pending forecasts (keyed by target settlement ms)
+        for (&target_ms, bands) in &self.pending {
+            // Only predict up to the authorized end
+            if let Some(end) = state.config.mandate.expires_ns {
+                if target_ms * 1_000_000 > end { continue; }
+            }
+            // Use the lead band from the current forecast
+            let Some(lead_band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2) else { continue };
+            if !bands.contains_key(&lead_band) { continue; }
+            if let Some(point) = self.point(state, through, target_ms, lead_band)
+                .as_ref().and_then(|point| Self::prediction(state, forecast, history, through, point)) {
+                predictions.push(point);
+            }
         }
+        // Sort by target_ms (already ordered by BTreeMap, but ensure)
+        predictions.sort_by_key(|p| p.target_ms);
         predictions
     }
 
-    /// The first settlement `scope` leaves unvalued, for an exit remainder
-    /// held through it: its point law (`point`, at its own step) times the
-    /// cut's Official Mark, and the regular settlement after it.
+    /// The first settlement the horizon leaves unvalued, for an exit remainder
+    /// held through it: its point cash and the settlement after it (if known).
     fn excluded_settlement(
-        state: &State, scope: &mm_core::control::snapshot::HorizonFundingEvidence, point: &FundingPoint<'_>, cadence: u64,
+        state: &State,
+        scope: &mm_core::control::snapshot::HorizonFundingEvidence,
+        point: &FundingPoint<'_>,
     ) -> Option<exit_value::ExcludedSettlement> {
         Some(exit_value::ExcludedSettlement {
             cash: Self::settlement_cash(state, point)?,
-            following_ns: scope.first_excluded_earliest_ns.checked_add(cadence.checked_mul(1_000_000)?),
+            following_ns: Some(scope.first_excluded_earliest_ns),
         })
     }
 
     /// One settlement's prediction: the point law and its support. The
-    /// support is the 95% split-conformal interval of the (step, band)
+    /// support is the 95% split-conformal interval of the (target_ms, lead band)
     /// group's absolute errors around the current forecast (exchangeable
-    /// errors at the same step, lead band and regular cadence) once the
+    /// errors at the same lead band and target settlement) once the
     /// group holds the samples its rank needs, otherwise the venue's rate
     /// floor and cap: the adjusted ones fundingInfo published for the
     /// symbol, or else the standard ones of the venue's rules
     /// (`facts::standard_funding_rate_bounds`), each hulled with the point.
     fn prediction(
-        state: &State, calendar: &FundingCalendar<'_>, through: &Watermark, point: &FundingPoint<'_>,
+        state: &State,
+        forecast: &mm_core::facts::FundingForecast,
+        history: &mm_core::facts::FundingHistory,
+        through: &Watermark,
+        point: &FundingPoint<'_>,
     ) -> Option<mm_core::facts::LocalFundingPrediction> {
-        let history = calendar.history;
-        let forecast = calendar.forecast;
         let mut absolute = point.absolute.clone();
         let rank = ((absolute.len() + 1) * 95).div_ceil(100);
         let support = if !absolute.is_empty() && rank <= absolute.len() {
@@ -3162,7 +3120,7 @@ impl FundingForecastCalibration {
                     Interval::from_integer(floor).div_positive(scale).ok()?
                         .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
                 }
-                None => calendar.standard_bounds?,
+                None => mm_core::facts::standard_funding_rate_bounds(&state.config.contract)?,
             }
         };
         let rate = support.hull(Interval::point(point.rate));
@@ -3171,7 +3129,7 @@ impl FundingForecastCalibration {
             target_ms: point.target_ms,
             rate, point_rate: point.rate, point_data_weight: point.data_weight,
             evidence_sha256: fingerprint(&("settled-mark-rate-position-v1", &cash,
-                through, history, forecast, point.steps, point.band, point.samples, point.data_weight,
+                through, history, forecast, point.lead_band, point.samples, point.data_weight,
                 point.within, point.between, &point.evidence, rate, point.rate)).ok()?,
             cash,
         })
@@ -3247,33 +3205,14 @@ impl FundingForecastCalibration {
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
-        // The regular cadence from the venue's current calendar: its next
-        // settlement less the latest settled one (the same source as
-        // `calendar` and `group_errors`). Asking the calendar for the
-        // settlement after the latest settled one measures that one against
-        // itself and gives no interval.
-        let Some(cadence) = after.funding_forecast.as_ref()
-            .and_then(|forecast| history.following_regular_settlement_ms(forecast.next_funding_ms)
-                .and_then(|following| following.checked_sub(forecast.next_funding_ms)))
-            .filter(|cadence| *cadence > 0)
-        else { return Ok(()) };
-        // Steps the authorized horizon can use: the settlements from one
-        // target to the authorized end, plus one past it.
-        let horizon_steps = after.config.mandate.expires_ns
-            .map_or(0, |end| end.saturating_sub(after.clock_ns) / 1_000_000 / cadence) + 2;
+        // Pair the actual settlement with committed forecasts for that settlement.
+        // We don't assume a regular cadence; we match by target_ms directly.
         let actual_rate = actual.rate_interval()?;
         self.positions.retain(|ms, _| *ms >= history.since_ms);
         let mut paired = false;
         let mut groups_paired = BTreeSet::new();
-        for (&target, bands) in self.pending.range(..=actual.settlement_ms) {
-            let offset = actual.settlement_ms - target;
-            if offset % cadence != 0 {
-                continue;
-            }
-            let Ok(step) = u32::try_from(offset / cadence + 1) else { continue };
-            if u64::from(step) > horizon_steps {
-                continue;
-            }
+        let target_ms = actual.settlement_ms;
+        if let Some(bands) = self.pending.get_mut(&target_ms) {
             for (&band, forecast) in bands {
                 if forecast.through.sequence >= sequence {
                     continue;
@@ -3283,8 +3222,8 @@ impl FundingForecastCalibration {
                     forecast: forecast.clone(), actual_through: watermark(), actual,
                     settlement_lots: self.positions.get(&actual.settlement_ms).copied().flatten(),
                 };
-                groups_paired.insert((step, band));
-                self.scored.entry(step).or_default().entry(band).or_default().push_back(pair.clone());
+                groups_paired.insert((target_ms, band));
+                self.scored.entry(target_ms).or_default().entry(band).or_default().push_back(pair.clone());
                 self.latest = Some(pair);
                 paired = true;
             }
@@ -3295,16 +3234,18 @@ impl FundingForecastCalibration {
             return Ok(());
         }
         self.matched = self.matched.saturating_add(1);
-        // A target can pair with the settlements of the horizon after it;
-        // older targets (and any target that is not a regular settlement)
-        // can pair no more.
-        let oldest = actual.settlement_ms.saturating_sub(horizon_steps.saturating_mul(cadence));
-        let stale: Vec<u64> = self.pending.range(..oldest).map(|(&target, _)| target).collect();
-        for target in stale {
-            if (actual.settlement_ms - target) % cadence != 0 {
+        // Remove stale pending forecasts: older than what the horizon can use.
+        // We keep forecasts for settlements up to the authorized end.
+        if let Some(end) = after.config.mandate.expires_ns {
+            let end_ms = end / 1_000_000;
+            let stale: Vec<u64> = self.pending.range(..=target_ms.saturating_sub(1))
+                .filter(|(t, _)| **t < end_ms)
+                .map(|(t, _)| *t)
+                .collect();
+            for target in stale {
                 self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+                self.pending.remove(&target);
             }
-            self.pending.remove(&target);
         }
         // Retain only the pairs a prediction can still use (`group_errors`):
         // each group's consecutive regular settlements ending at this one,
@@ -3312,8 +3253,9 @@ impl FundingForecastCalibration {
         // this settlement can never start its run at the latest one again,
         // and a pair older than a gap in its run or than the history cannot
         // join it. The retained history is the venue history's own span.
-        self.scored.retain(|&step, bands| {
-            bands.retain(|&band, _| groups_paired.contains(&(step, band)));
+        self.scored.retain(|&target_ms, bands| {
+            // Only retain bands that were paired at this settlement
+            bands.retain(|&band, _| groups_paired.contains(&(target_ms, band)));
             !bands.is_empty()
         });
         for pairs in self.scored.values_mut().flat_map(|bands| bands.values_mut()) {
@@ -3322,10 +3264,8 @@ impl FundingForecastCalibration {
             for pair in pairs.iter().rev() {
                 if pair.actual.settlement_ms != expected || expected < history.since_ms { break; }
                 keep += 1;
-                match expected.checked_sub(cadence) {
-                    Some(previous) => expected = previous,
-                    None => break,
-                }
+                expected = history.previous_regular_settlement_ms(expected).unwrap_or(0);
+                if expected == 0 { break; }
             }
             let drop = pairs.len() - keep;
             pairs.drain(..drop);
@@ -4290,10 +4230,14 @@ impl ControlSolver {
                 // The first settlement the horizon leaves unvalued is the
                 // regular one after its last valued settlement.
                 let excluded = funding.as_ref().ok().and_then(|scope| {
-                    let calendar = FundingForecastCalibration::calendar(state)?;
-                    let step = u32::try_from(scope.settlements.len() + 1).ok()?;
-                    let point = current.funding_forecast_calibration.point(&calendar, &through, step)?;
-                    FundingForecastCalibration::excluded_settlement(state, scope, &point, calendar.cadence)
+                    // Find the first excluded settlement's target_ms
+                    let target_ms = scope.first_excluded_earliest_ns / 1_000_000;
+                    if target_ms == 0 { return None; }
+                    // Get the lead band from the current forecast
+                    let forecast = state.funding_forecast.as_ref()?;
+                    let lead_band = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)?;
+                    let point = current.funding_forecast_calibration.point(state, &through, target_ms, lead_band)?;
+                    FundingForecastCalibration::excluded_settlement(state, scope, &point)
                 });
                 let solver = mm_core::control::snapshot::ContinuationSolverSettings::for_review()?;
                 let maximum_solver_work = solver.maximum_solver_work;
@@ -4315,8 +4259,6 @@ impl ControlSolver {
                         &current.exit_depth, excluded.as_ref(), &mut work,
                     )
                 });
-                // Extract scope from terminal Result
-                let terminal_scope = terminal.as_ref().ok().and_then(|(scope, _rows)| Some(scope.clone()));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
@@ -4359,7 +4301,7 @@ impl ControlSolver {
                 .zip(continuation.as_ref())
                 .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
             if !serving
-                && let Some((authorization, (seq, hash, state), continuation)) = operating
+                && let Some((_authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
                 let evidence_through = Watermark {

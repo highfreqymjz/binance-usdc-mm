@@ -1063,6 +1063,45 @@ impl InventoryReview {
         )
     }
 
+    /// Evaluate one represented reference state through the same conditional
+    /// economic kernel used by the live comparison. This entry point accepts
+    /// a complete opening joint state so a reference-row producer cannot
+    /// silently substitute the current Core orders or inventory.
+    pub(super) fn economic_reference_review_from(
+        &self,
+        cut: &super::select::ControlInputs<'_>,
+        input: &KernelInput<'_>,
+        initial: joint_fill::State,
+        boundary: joint_fill::ReviewBoundary,
+        partitions: &mut EconomicPublicPartitions,
+        work: &mut dyn SolverWork,
+    ) -> Result<joint_fill::TerminalLaw> {
+        if initial.time != cut.now_ns
+            || initial.market != 0
+            || initial.fills != [0; 2]
+            || initial.pending != [None; 2]
+            || initial.deferred != [None; 2]
+            || initial.awaiting_receipt != [None; 2]
+        {
+            return Err("reference row does not match the committed cut or has unsupported command state".into());
+        }
+        let opening = joint_fill::ConditionalMass::from_estimate(
+            1.0,
+            Interval::point(1.0),
+        )?;
+        self.economic_public_review_from(
+            cut,
+            input,
+            vec![(initial, opening)],
+            OpeningQueueCoverage::Expanded,
+            None,
+            boundary,
+            0,
+            partitions,
+            work,
+        )
+    }
+
     /// Bound every economic contribution on an unresolved path using only
     /// the Core cut's reachable order, Mark, Funding and capital domains.
     /// These bounds deliberately retain unidentified event orderings instead

@@ -1,6 +1,6 @@
 use super::interval::Interval;
 use super::kernel::{InventoryReview, KernelInput};
-use super::reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_COUNT, ValueVector};
+use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -415,10 +415,10 @@ impl InventoryBoundary {
     /// Returns (states, state_to_index) for the reference projection.
     pub fn build_reference_states(
         &self,
-        review: &InventoryReview,
+        _review: &InventoryReview,
         cut: &super::select::ControlInputs<'_>,
-        input: &KernelInput<'_>,
-        constraints: &OperatingConstraints,
+        _input: &KernelInput<'_>,
+        _constraints: &OperatingConstraints,
     ) -> Result<(Vec<ReferenceState>, BTreeMap<ReferenceState, usize>)> {
         let mut states = Vec::new();
         let mut state_to_index = BTreeMap::new();
@@ -442,8 +442,8 @@ impl InventoryBoundary {
             if let Some(book) = cut.book.coverage.as_ref() {
                 let bid_floor = book.bid_floor;
                 let ask_ceiling = book.ask_ceiling;
-                let lot_atoms = cut.lot_atoms;
-                let tick_atoms = cut.tick_atoms;
+                let _lot_atoms = cut.lot_atoms;
+                let _tick_atoms = cut.tick_atoms;
                 let max_gross_lots = self.terminal.iter().map(|t| t.lots.unsigned_abs()).max().unwrap_or(0);
 
                 // Get price bounds from covered book
@@ -519,7 +519,6 @@ impl InventoryBoundary {
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<ReferenceValue> {
-        // Build reference states
         let (states, state_to_index) = self.build_reference_states(review, cut, input, constraints)?;
         let n_states = states.len();
 
@@ -532,26 +531,75 @@ impl InventoryBoundary {
 
         // Determine number of steps to operating end
         let step_seconds = input.horizon_seconds;
-        if step_seconds <= 0.0 {
+        if !step_seconds.is_finite() || step_seconds <= 0.0 {
             return Err("invalid horizon for reference computation".into());
         }
         let operating_end_ns = cut.operating_end_ns;
         let remaining_ns = operating_end_ns.saturating_sub(input.now_ns);
-        let n_steps = (remaining_ns as f64 / 1e9 / step_seconds).ceil() as usize;
-        let n_steps = n_steps.max(1);
+        if remaining_ns == 0 {
+            return Err("Unknown: reference computation starts at or after the operating end".into());
+        }
+        let step_ns_float = step_seconds * 1e9;
+        if !step_ns_float.is_finite() || step_ns_float < 1.0 || step_ns_float > u64::MAX as f64 {
+            return Err("reference grid step is outside nanosecond precision".into());
+        }
+        let step_ns = step_ns_float.round() as u64;
+        if step_ns as f64 / 1e9 != step_seconds {
+            return Err("reference grid step is not exactly representable in nanoseconds".into());
+        }
+        let n_steps = usize::try_from(remaining_ns / step_ns)
+            .map_err(|_| "reference grid step count overflow")?;
+        let remainder_ns = remaining_ns % step_ns;
+
+        // The current cut contains a time-varying Funding schedule. Reusing
+        // a single stationary row across a settlement would repeat or omit
+        // that cashflow. Until segment-specific cuts are supplied, refuse to
+        // publish a value across such a boundary.
+        if cut.funding_horizon.is_some_and(|funding| funding.settlements.iter().any(|settlement| {
+            settlement.earliest_ns < operating_end_ns && settlement.latest_ns > input.now_ns
+        })) {
+            return Err("Unknown: reference propagation requires separate operators at Funding boundaries".into());
+        }
+        if n_steps == 0 && remainder_ns == 0 {
+            return Err("reference horizon contains no positive grid step".into());
+        }
 
         // Terminal value G: disposal values at operating end
         let mut terminal_values = vec![0.0; n_states];
         for (i, state) in states.iter().enumerate() {
             // Find matching terminal disposal
-            if let Ok(idx) = self.terminal.binary_search_by_key(&state.inventory_lots, |t| t.lots) {
-                terminal_values[i] = self.terminal[idx].disposal.profit.midpoint();
+            let idx = self.terminal.binary_search_by_key(&state.inventory_lots, |t| t.lots)
+                .map_err(|_| "Unknown: terminal disposal is missing for a reference inventory")?;
+            let terminal_score = constraints.score(&self.terminal[idx].disposal)?;
+            if terminal_score.lower != terminal_score.upper {
+                return Err("Unknown: interval terminal value cannot be collapsed to a point reference value".into());
             }
+            terminal_values[i] = terminal_score.lower;
         }
 
-        // Compute V = P^n G + Σ_{k=0}^{n-1} P^k r using binary exponentiation
-        let affine_pow = one_step.pow(n_steps)?;
-        let propagated = affine_pow.apply(&terminal_values)?;
+        let affine_pow = if n_steps > 0 {
+            one_step.pow(n_steps)?
+        } else {
+            AffineOperator::identity(n_states)
+        };
+        let affine = if remainder_ns == 0 {
+            affine_pow.clone()
+        } else {
+            let remainder_seconds = remainder_ns as f64 / 1e9;
+            let mut remainder_input = input.clone();
+            remainder_input.horizon_seconds = remainder_seconds;
+            let remainder = self.build_one_step_operator(
+                &states,
+                &state_to_index,
+                review,
+                cut,
+                &remainder_input,
+                constraints,
+                work,
+            )?;
+            affine_pow.compose(&remainder)?
+        };
+        let propagated = affine.apply(&terminal_values)?;
 
         // Wrap as Interval values
         let mut values = Vec::with_capacity(n_states);
@@ -584,32 +632,32 @@ impl InventoryBoundary {
         let mut transition = vec![vec![0.0; n]; n];
         let mut reward = vec![0.0; n];
 
-        // For each reference state, compute its one-step transitions and reward
-        // using the joint economic kernel (K3) through the InventoryReview
-
         for (i, state) in states.iter().enumerate() {
-            // Build joint state from reference state
             let joint_state = self.reference_state_to_joint_state(state, cut, input)?;
-
-            // Get the economic review from the kernel
-            let terminal_law = review.economic_core_review_from(
+            let duration_ns_float = input.horizon_seconds * 1e9;
+            if !duration_ns_float.is_finite() || duration_ns_float < 1.0 || duration_ns_float > u64::MAX as f64 {
+                return Err("reference row horizon is outside nanosecond precision".into());
+            }
+            let duration_ns = duration_ns_float.round() as u64;
+            if duration_ns as f64 / 1e9 != input.horizon_seconds {
+                return Err("reference row horizon is not exactly representable in nanoseconds".into());
+            }
+            let review_end_ns = input.now_ns.checked_add(duration_ns)
+                .filter(|&end| end <= cut.operating_end_ns)
+                .ok_or("Unknown: reference row exceeds the operating end")?;
+            let terminal_law = review.economic_reference_review_from(
                 cut,
                 input,
-                None, // plan = None for reference policy
-                super::kernel::joint_fill::ReviewBoundary { scheduled_ns: cut.operating_end_ns },
+                joint_state,
+                super::kernel::joint_fill::ReviewBoundary { scheduled_ns: review_end_ns },
                 &mut super::kernel::EconomicPublicPartitions::default(),
                 work,
             )?;
-
-            // Extract transitions and rewards from terminal law
-            // This is a simplified extraction - in reality would need to
-            // integrate with the joint_fill module properly
             let (transitions, state_reward) = self.extract_transitions_and_reward(
                 &terminal_law,
-                &joint_state,
-                states,
                 state_to_index,
                 constraints,
+                review_end_ns,
                 work,
             )?;
 
@@ -621,15 +669,13 @@ impl InventoryBoundary {
             reward[i] = state_reward;
         }
 
-        // Validate rows sum to <= 1 (some mass may be in unidentified/terminal)
+        // A stochastic row must account for every successor. Do not turn
+        // unidentified or out-of-projection probability into a fabricated
+        // self-transition.
         for i in 0..n {
             let sum: f64 = transition[i].iter().sum();
-            if sum > 1.0 + 1e-10 {
-                return Err("transition row exceeds unit mass".into());
-            }
-            // Add self-loop for remaining mass (unidentified/absorbing)
-            if sum < 1.0 {
-                transition[i][i] += 1.0 - sum;
+            if sum != 1.0 {
+                return Err(format!("Unknown: reference transition row {i} has unaccounted probability mass ({sum})").into());
             }
         }
 
@@ -660,33 +706,36 @@ impl InventoryBoundary {
             last_funding_ns: None,
         };
 
-        if let Some(side) = state.side {
-            if let Some(price_ticks) = state.price_ticks {
-                if let Some(remaining) = state.remaining_lots {
-                    joint_state.orders[side] = Some(super::kernel::joint_fill::Order {
-                        generation: 1,
-                        price_ticks,
-                        ahead: 0,
-                        remaining,
-                    });
-
-                    if state.command_stage == Some(2) {
-                        joint_state.pending[side] = Some(super::kernel::joint_fill::PendingCommand {
-                            id: 1,
-                            kind: super::kernel::joint_fill::CommandKind::Post,
-                            generation: 1,
-                            replacement: Some(super::kernel::joint_fill::RequestedOrder {
-                                price_ticks,
-                                lots: remaining,
-                            }),
-                        });
-                        joint_state.awaiting_receipt[side] = Some(super::kernel::joint_fill::AwaitingReceipt {
-                            outcome: super::kernel::joint_fill::CommandOutcome::Installed,
-                            outcome_support_ns: [input.now_ns, input.now_ns],
-                        });
-                    }
+        match (state.side, state.price_ticks, state.remaining_lots, state.command_stage) {
+            (None, None, None, None) => {}
+            (Some(side), Some(price_ticks), Some(remaining), Some(0)) if side < 2 && remaining > 0 => {
+                let levels = if side == 0 { &cut.book.bids } else { &cut.book.asks };
+                let displayed_atoms = i128::from(levels.get(&price_ticks).copied().unwrap_or(0));
+                let signed_side = if side == 0 { 1 } else { -1 };
+                let own_atoms = cut.orders.iter()
+                    .filter(|order| order.resting && order.price_ticks == price_ticks && order.side == signed_side)
+                    .try_fold(0_i128, |sum, order| {
+                        let atoms = i128::from(order.remaining_lots)
+                            .checked_mul(i128::from(cut.lot_atoms))
+                            .ok_or("reference queue quantity overflow")?;
+                        sum.checked_add(atoms).ok_or("reference queue quantity overflow")
+                    })?;
+                let external_atoms = displayed_atoms.checked_sub(own_atoms)
+                    .filter(|atoms| *atoms >= 0)
+                    .ok_or("Unknown: reference queue depth is inconsistent with Core orders")?;
+                let lot_atoms = i128::from(cut.lot_atoms);
+                if lot_atoms <= 0 || external_atoms % lot_atoms != 0 {
+                    return Err("Unknown: reference queue depth is not an exact lot multiple".into());
                 }
+                joint_state.orders[side] = Some(super::kernel::joint_fill::Order {
+                    generation: 1,
+                    price_ticks,
+                    ahead: u64::try_from(external_atoms / lot_atoms)
+                        .map_err(|_| "reference queue position overflow")?,
+                    remaining,
+                });
             }
+            _ => return Err("Unknown: reference state omits queue or command support required by the kernel".into()),
         }
 
         Ok(joint_state)
@@ -696,49 +745,39 @@ impl InventoryBoundary {
     fn extract_transitions_and_reward(
         &self,
         terminal_law: &super::kernel::joint_fill::TerminalLaw,
-        joint_state: &super::kernel::joint_fill::State,
-        states: &[ReferenceState],
         state_to_index: &BTreeMap<ReferenceState, usize>,
         constraints: &OperatingConstraints,
+        review_end_ns: u64,
         work: &mut dyn SolverWork,
     ) -> Result<(Vec<(usize, f64)>, f64)> {
         let mut transitions = Vec::new();
 
-        // Extract terminal state probabilities from TerminalLaw::states
-        // The states map contains the joint terminal states with their probabilities
+        if terminal_law.unresolved_probability.upper > 0.0 {
+            return Err("Unknown: reference row has unresolved successor probability".into());
+        }
+
         for (state, prob) in &terminal_law.states {
-            // Map terminal state to reference state
+            if state.time != review_end_ns || !prob.is_finite() || *prob < 0.0 {
+                return Err("Unknown: reference kernel returned an invalid boundary successor".into());
+            }
             let ref_state = self.terminal_state_to_reference_state(state)?;
-            if let Some(&idx) = state_to_index.get(&ref_state) {
-                if *prob > 0.0 {
-                    transitions.push((idx, *prob));
-                }
+            let idx = state_to_index.get(&ref_state)
+                .copied()
+                .ok_or("Unknown: reference successor is outside the published projection")?;
+            if *prob > 0.0 {
+                transitions.push((idx, *prob));
             }
         }
 
-        // Extract reward from economics if available
-        let reward = if let Some(economics) = terminal_law.economics() {
-            // Score the economic value vector
-            constraints.score(economics)?.midpoint()
-        } else {
-            0.0
-        };
-
-        // If no transitions found, add self-transition as fallback
-        if transitions.is_empty() {
-            let self_state = ReferenceState {
-                inventory_lots: joint_state.inventory,
-                side: None,
-                price_ticks: None,
-                remaining_lots: None,
-                command_stage: None,
-            };
-            if let Some(&idx) = state_to_index.get(&self_state) {
-                transitions.push((idx, 1.0));
-            }
+        let economics = terminal_law.economics()
+            .ok_or("Unknown: reference row has no K3 economic result")?;
+        let reward = constraints.score(economics)?;
+        if reward.lower != reward.upper {
+            return Err("Unknown: interval K3 reward cannot be collapsed to a point reference reward".into());
         }
 
-        Ok((transitions, reward))
+        work.charge(transitions.len())?;
+        Ok((transitions, reward.lower))
     }
 
     /// Convert TerminalLaw State to ReferenceState
@@ -746,11 +785,17 @@ impl InventoryBoundary {
         &self,
         state: &super::kernel::joint_fill::State,
     ) -> Result<ReferenceState> {
-        // Determine if there's a working order
+        if state.orders[0].is_some() && state.orders[1].is_some()
+            || state.pending != [None; 2]
+            || state.deferred != [None; 2]
+            || state.awaiting_receipt != [None; 2]
+        {
+            return Err("Unknown: reference projection cannot represent both sides or command obligations".into());
+        }
         let (side, price_ticks, remaining_lots, command_stage) = if let Some(order) = state.orders[0] {
-            (Some(0), Some(order.price_ticks), Some(order.remaining), if state.awaiting_receipt[0].is_some() { Some(2) } else { Some(0) })
+            (Some(0), Some(order.price_ticks), Some(order.remaining), Some(0))
         } else if let Some(order) = state.orders[1] {
-            (Some(1), Some(order.price_ticks), Some(order.remaining), if state.awaiting_receipt[1].is_some() { Some(2) } else { Some(0) })
+            (Some(1), Some(order.price_ticks), Some(order.remaining), Some(0))
         } else {
             (None, None, None, None)
         };
