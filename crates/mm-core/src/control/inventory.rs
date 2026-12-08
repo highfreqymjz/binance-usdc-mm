@@ -201,87 +201,135 @@ pub fn validate_solver_budget(maximum_work: usize) -> Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct AffineOperator {
     /// Transition matrix P: P[i][j] = probability from state i to state j
-    pub transition: Vec<Vec<f64>>,
+    pub transition: Vec<Vec<Interval>>,
     /// Reward vector r: r[i] = expected reward at state i
-    pub reward: Vec<f64>,
+    pub reward: Vec<Interval>,
     /// Number of states
     pub state_count: usize,
 }
 
 impl AffineOperator {
-    /// Identity operator: (I, 0)
-    pub fn identity(n: usize) -> Self {
-        let mut transition = vec![vec![0.0; n]; n];
+    /// Identity operator: (I, 0), admitted against the caller's solve budget.
+    pub fn identity(n: usize, work: &mut dyn SolverWork) -> Result<Self> {
+        let matrix_items = n.checked_mul(n).ok_or("affine identity size overflow")?;
+        reserve_solver_buffers(work, &[
+            (matrix_items, std::mem::size_of::<Interval>()),
+            (n, std::mem::size_of::<Interval>()),
+        ])?;
+        let mut transition = vec![vec![Interval::point(0.0); n]; n];
         for i in 0..n {
-            transition[i][i] = 1.0;
+            transition[i][i] = Interval::point(1.0);
         }
-        Self {
+        Ok(Self {
             transition,
-            reward: vec![0.0; n],
+            reward: vec![Interval::point(0.0); n],
             state_count: n,
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.transition.len() != self.state_count || self.reward.len() != self.state_count
+            || self.transition.iter().any(|row| row.len() != self.state_count)
+        {
+            return Err("affine operator dimensions do not match its state count".into());
         }
+        for row in &self.transition {
+            for probability in row {
+                probability.validate()?;
+                if probability.lower < 0.0 || probability.upper > 1.0 {
+                    return Err("affine transition probability is outside [0, 1]".into());
+                }
+            }
+            if !Interval::sum(row.iter().copied())?.contains(1.0) {
+                return Err("affine transition row does not enclose unit mass".into());
+            }
+        }
+        for reward in &self.reward {
+            reward.validate()?;
+        }
+        Ok(())
     }
 
     /// Compose two affine operators: (P1, r1) ∘ (P2, r2) = (P1 P2, r1 + P1 r2)
-    pub fn compose(&self, other: &Self) -> Result<Self> {
+    pub fn compose(&self, other: &Self, work: &mut dyn SolverWork) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
         if self.state_count != other.state_count {
             return Err("affine operator state count mismatch".into());
         }
         let n = self.state_count;
-        let mut transition = vec![vec![0.0; n]; n];
+        let matrix_items = n.checked_mul(n).ok_or("affine composition size overflow")?;
+        let operation_count = matrix_items.checked_mul(n).ok_or("affine composition work overflow")?;
+        work.charge(operation_count)?;
+        reserve_solver_buffers(work, &[
+            (matrix_items, std::mem::size_of::<Interval>()),
+            (n, std::mem::size_of::<Interval>()),
+        ])?;
+        let mut transition = vec![vec![Interval::point(0.0); n]; n];
         for i in 0..n {
             for k in 0..n {
                 let aik = self.transition[i][k];
-                if aik == 0.0 { continue; }
+                if aik.upper == 0.0 { continue; }
                 for j in 0..n {
-                    transition[i][j] += aik * other.transition[k][j];
+                    transition[i][j] = transition[i][j]
+                        .add(aik.mul(other.transition[k][j])?)?;
                 }
             }
         }
-        let mut reward = vec![0.0; n];
+        let mut reward = vec![Interval::point(0.0); n];
         for i in 0..n {
             reward[i] = self.reward[i];
             for k in 0..n {
-                reward[i] += self.transition[i][k] * other.reward[k];
+                reward[i] = reward[i].add(self.transition[i][k].mul(other.reward[k])?)?;
             }
         }
-        Ok(Self { transition, reward, state_count: n })
+        let composed = Self { transition, reward, state_count: n };
+        composed.validate()?;
+        Ok(composed)
     }
 
     /// Binary doubling: (P, r) -> (P^2, r + P r)
-    pub fn square(&self) -> Result<Self> {
-        self.compose(self)
+    pub fn square(&self, work: &mut dyn SolverWork) -> Result<Self> {
+        self.compose(self, work)
     }
 
     /// Exponentiation by squaring: compute (P^n, Σ_{k=0}^{n-1} P^k r)
-    pub fn pow(&self, mut n: usize) -> Result<Self> {
+    pub fn pow(&self, mut n: usize, work: &mut dyn SolverWork) -> Result<Self> {
         if n == 0 {
-            return Ok(Self::identity(self.state_count));
+            return Self::identity(self.state_count, work);
         }
-        let mut result = Self::identity(self.state_count);
+        let mut result = Self::identity(self.state_count, work)?;
+        let matrix_items = self.state_count.checked_mul(self.state_count)
+            .ok_or("affine power size overflow")?;
+        reserve_solver_items::<Interval>(work, matrix_items)?;
         let mut base = self.clone();
         while n > 0 {
             if n & 1 == 1 {
-                result = base.compose(&result)?;
+                result = base.compose(&result, work)?;
             }
             n >>= 1;
             if n > 0 {
-                base = base.square()?;
+                base = base.square(work)?;
             }
         }
         Ok(result)
     }
 
     /// Apply operator to value vector: r + P v
-    pub fn apply(&self, v: &[f64]) -> Result<Vec<f64>> {
+    pub fn apply(&self, v: &[Interval], work: &mut dyn SolverWork) -> Result<Vec<Interval>> {
+        self.validate()?;
         if v.len() != self.state_count {
             return Err("value vector length mismatch".into());
         }
-        let mut out = vec![0.0; self.state_count];
+        let operations = self.state_count.checked_mul(self.state_count)
+            .ok_or("affine application work overflow")?;
+        work.charge(operations)?;
+        reserve_solver_items::<Interval>(work, self.state_count)?;
+        let mut out = vec![Interval::point(0.0); self.state_count];
         for i in 0..self.state_count {
             let mut sum = self.reward[i];
             for j in 0..self.state_count {
-                sum += self.transition[i][j] * v[j];
+                sum = sum.add(self.transition[i][j].mul(v[j])?)?;
             }
             out[i] = sum;
         }
@@ -296,9 +344,10 @@ impl AffineOperator {
 pub struct ReferenceState {
     pub inventory_lots: i64,
     pub side: Option<usize>,      // 0=bid, 1=ask, None=no order
-    pub price_ticks: Option<i64>, // relative to market mid
+    pub price_ticks: Option<i64>, // absolute venue price ticks
     pub remaining_lots: Option<u64>,
-    pub command_stage: Option<usize>, // 0=none, 1=sent, 2=awaiting_receipt
+    pub queue_ahead_lots: Option<u64>,
+    pub command_stage: Option<usize>, // 0=resting, 1=sent, 2=awaiting_receipt
 }
 
 /// Complete reference value computation: affine operator chain over time grid
@@ -419,6 +468,7 @@ impl InventoryBoundary {
         cut: &super::select::ControlInputs<'_>,
         _input: &KernelInput<'_>,
         _constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
     ) -> Result<(Vec<ReferenceState>, BTreeMap<ReferenceState, usize>)> {
         let mut states = Vec::new();
         let mut state_to_index = BTreeMap::new();
@@ -433,79 +483,100 @@ impl InventoryBoundary {
                 side: None,
                 price_ticks: None,
                 remaining_lots: None,
+                queue_ahead_lots: None,
                 command_stage: None,
             };
+            reserve_solver_items::<ReferenceState>(work, 1)?;
             state_to_index.insert(wait_state.clone(), states.len());
             states.push(wait_state);
 
-            // States with working orders on bid side
-            if let Some(book) = cut.book.coverage.as_ref() {
-                let bid_floor = book.bid_floor;
-                let ask_ceiling = book.ask_ceiling;
-                let _lot_atoms = cut.lot_atoms;
-                let _tick_atoms = cut.tick_atoms;
-                let max_gross_lots = self.terminal.iter().map(|t| t.lots.unsigned_abs()).max().unwrap_or(0);
-
-                // Get price bounds from covered book
-                let mid_ticks = (bid_floor + ask_ceiling) / 2;
-
-                // Bid side reference states: prices from bid_floor down to bid_floor - 10 ticks
-                for offset in 0..=10 {
-                    let price_ticks = mid_ticks - offset;
-                    if price_ticks < bid_floor && offset > 0 { break; }
-
-                    // Full remaining lots
-                    let full_state = ReferenceState {
-                        inventory_lots: lots,
-                        side: Some(0), // bid
-                        price_ticks: Some(price_ticks),
-                        remaining_lots: Some(max_gross_lots as u64),
-                        command_stage: Some(0), // posted, not awaiting
-                    };
-                    state_to_index.insert(full_state.clone(), states.len());
-                    states.push(full_state);
-
-                    // Awaiting receipt state
-                    let awaiting_state = ReferenceState {
-                        inventory_lots: lots,
-                        side: Some(0),
-                        price_ticks: Some(price_ticks),
-                        remaining_lots: Some(max_gross_lots as u64),
-                        command_stage: Some(2), // awaiting receipt
-                    };
-                    state_to_index.insert(awaiting_state.clone(), states.len());
-                    states.push(awaiting_state);
-                }
-
-                // Ask side reference states: prices from ask_ceiling up to ask_ceiling + 10 ticks
-                for offset in 0..=10 {
-                    let price_ticks = mid_ticks + offset;
-                    if price_ticks > ask_ceiling && offset > 0 { break; }
-
-                    let full_state = ReferenceState {
-                        inventory_lots: lots,
-                        side: Some(1), // ask
-                        price_ticks: Some(price_ticks),
-                        remaining_lots: Some(max_gross_lots as u64),
-                        command_stage: Some(0),
-                    };
-                    state_to_index.insert(full_state.clone(), states.len());
-                    states.push(full_state);
-
-                    let awaiting_state = ReferenceState {
-                        inventory_lots: lots,
-                        side: Some(1),
-                        price_ticks: Some(price_ticks),
-                        remaining_lots: Some(max_gross_lots as u64),
-                        command_stage: Some(2),
-                    };
-                    state_to_index.insert(awaiting_state.clone(), states.len());
-                    states.push(awaiting_state);
-                }
-            }
+            self.append_working_order_states(lots, cut, &mut states, &mut state_to_index, work)?;
         }
 
         Ok((states, state_to_index))
+    }
+
+    fn append_working_order_states(
+        &self,
+        inventory_lots: i64,
+        cut: &super::select::ControlInputs<'_>,
+        states: &mut Vec<ReferenceState>,
+        state_to_index: &mut BTreeMap<ReferenceState, usize>,
+        work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let coverage = cut.book.coverage.as_ref()
+            .ok_or("Unknown: reference projection requires covered BBO depth")?;
+        let maximum_gross = self.terminal.iter().map(|row| row.lots.unsigned_abs()).max().unwrap_or(0);
+        let inventory = i128::from(inventory_lots);
+        let maximum_gross = i128::from(maximum_gross);
+        let capacities = [maximum_gross - inventory, maximum_gross + inventory];
+        let tick_atoms = i128::from(cut.tick_atoms);
+        if tick_atoms <= 0 {
+            return Err("invalid price tick for reference projection".into());
+        }
+        let price_ranges = [
+            i64::try_from({
+                let floor = i128::from(coverage.bid_floor);
+                floor.div_euclid(tick_atoms) + i128::from(floor.rem_euclid(tick_atoms) != 0)
+            })
+                .map_err(|_| "reference bid price range overflow")?
+                ..=cut.touch.ask_ticks.saturating_sub(1),
+            cut.touch.bid_ticks.saturating_add(1)
+                ..=i64::try_from(i128::from(coverage.ask_ceiling).div_euclid(tick_atoms))
+                    .map_err(|_| "reference ask price range overflow")?,
+        ];
+
+        for side in 0..2 {
+            let capacity = u64::try_from(capacities[side].max(0))
+                .map_err(|_| "reference order capacity overflow")?;
+            if capacity == 0 {
+                continue;
+            }
+            let levels = if side == 0 { &cut.book.bids } else { &cut.book.asks };
+            let signed_side = if side == 0 { 1 } else { -1 };
+            for price_ticks in price_ranges[side].clone() {
+                let price_atoms = price_ticks.checked_mul(cut.tick_atoms)
+                    .ok_or("reference price atoms overflow")?;
+                let displayed_atoms = i128::from(levels.get(&price_atoms).copied().unwrap_or(0));
+                let own_atoms = cut.orders.iter()
+                    .filter(|order| order.resting && order.price_ticks == price_ticks && order.side == signed_side)
+                    .try_fold(0_i128, |sum, order| {
+                        let atoms = i128::from(order.remaining_lots)
+                            .checked_mul(i128::from(cut.lot_atoms))
+                            .ok_or("reference queue quantity overflow")?;
+                        sum.checked_add(atoms).ok_or("reference queue quantity overflow")
+                    })?;
+                let external_atoms = displayed_atoms.checked_sub(own_atoms)
+                    .filter(|atoms| *atoms >= 0)
+                    .ok_or("Unknown: reference queue depth is inconsistent with Core orders")?;
+                let lot_atoms = i128::from(cut.lot_atoms);
+                if lot_atoms <= 0 || external_atoms % lot_atoms != 0 {
+                    return Err("Unknown: reference queue depth is not an exact lot multiple".into());
+                }
+                let maximum_ahead = u64::try_from(external_atoms / lot_atoms)
+                    .map_err(|_| "reference queue position overflow")?;
+
+                for queue_ahead_lots in 0..=maximum_ahead {
+                    for remaining_lots in 1..=capacity {
+                        work.charge(1)?;
+                        reserve_solver_items::<ReferenceState>(work, 1)?;
+                        let state = ReferenceState {
+                            inventory_lots,
+                            side: Some(side),
+                            price_ticks: Some(price_ticks),
+                            remaining_lots: Some(remaining_lots),
+                            queue_ahead_lots: Some(queue_ahead_lots),
+                            command_stage: Some(0),
+                        };
+                        if !state_to_index.contains_key(&state) {
+                            state_to_index.insert(state.clone(), states.len());
+                            states.push(state);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Compute reference values using Markov Reward affine operator propagation.
@@ -519,7 +590,7 @@ impl InventoryBoundary {
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<ReferenceValue> {
-        let (states, state_to_index) = self.build_reference_states(review, cut, input, constraints)?;
+        let (states, state_to_index) = self.build_reference_states(review, cut, input, constraints, work)?;
         let n_states = states.len();
 
         if n_states == 0 {
@@ -565,22 +636,19 @@ impl InventoryBoundary {
         }
 
         // Terminal value G: disposal values at operating end
-        let mut terminal_values = vec![0.0; n_states];
+        let mut terminal_values = vec![Interval::point(0.0); n_states];
         for (i, state) in states.iter().enumerate() {
             // Find matching terminal disposal
             let idx = self.terminal.binary_search_by_key(&state.inventory_lots, |t| t.lots)
                 .map_err(|_| "Unknown: terminal disposal is missing for a reference inventory")?;
             let terminal_score = constraints.score(&self.terminal[idx].disposal)?;
-            if terminal_score.lower != terminal_score.upper {
-                return Err("Unknown: interval terminal value cannot be collapsed to a point reference value".into());
-            }
-            terminal_values[i] = terminal_score.lower;
+            terminal_values[i] = terminal_score;
         }
 
         let affine_pow = if n_steps > 0 {
-            one_step.pow(n_steps)?
+            one_step.pow(n_steps, work)?
         } else {
-            AffineOperator::identity(n_states)
+            AffineOperator::identity(n_states, work)?
         };
         let affine = if remainder_ns == 0 {
             affine_pow.clone()
@@ -597,18 +665,12 @@ impl InventoryBoundary {
                 constraints,
                 work,
             )?;
-            affine_pow.compose(&remainder)?
+            affine_pow.compose(&remainder, work)?
         };
-        let propagated = affine.apply(&terminal_values)?;
-
-        // Wrap as Interval values
-        let mut values = Vec::with_capacity(n_states);
-        for v in propagated {
-            values.push(Interval::point(v));
-        }
+        let propagated = affine.apply(&terminal_values, work)?;
 
         Ok(ReferenceValue {
-            values,
+            values: propagated,
             states,
             operating_end_ns,
             step_seconds,
@@ -629,8 +691,14 @@ impl InventoryBoundary {
         work: &mut dyn SolverWork,
     ) -> Result<AffineOperator> {
         let n = states.len();
-        let mut transition = vec![vec![0.0; n]; n];
-        let mut reward = vec![0.0; n];
+        let matrix_items = n.checked_mul(n).ok_or("reference transition matrix size overflow")?;
+        work.charge(matrix_items)?;
+        reserve_solver_buffers(work, &[
+            (matrix_items, std::mem::size_of::<Interval>()),
+            (n, std::mem::size_of::<Interval>()),
+        ])?;
+        let mut transition = vec![vec![Interval::point(0.0); n]; n];
+        let mut reward = vec![Interval::point(0.0); n];
 
         for (i, state) in states.iter().enumerate() {
             let joint_state = self.reference_state_to_joint_state(state, cut, input)?;
@@ -662,35 +730,27 @@ impl InventoryBoundary {
             )?;
 
             for (j, prob) in transitions {
-                if prob > 0.0 {
-                    transition[i][j] = prob;
+                if prob.upper > 0.0 {
+                    transition[i][j] = transition[i][j].add(prob)?;
                 }
             }
             reward[i] = state_reward;
         }
 
-        // A stochastic row must account for every successor. Do not turn
-        // unidentified or out-of-projection probability into a fabricated
-        // self-transition.
-        for i in 0..n {
-            let sum: f64 = transition[i].iter().sum();
-            if sum != 1.0 {
-                return Err(format!("Unknown: reference transition row {i} has unaccounted probability mass ({sum})").into());
-            }
-        }
-
-        Ok(AffineOperator {
+        let operator = AffineOperator {
             transition,
             reward,
             state_count: n,
-        })
+        };
+        operator.validate()?;
+        Ok(operator)
     }
 
     /// Convert ReferenceState to joint_fill::State for kernel evaluation
     fn reference_state_to_joint_state(
         &self,
         state: &ReferenceState,
-        cut: &super::select::ControlInputs<'_>,
+        _cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
     ) -> Result<super::kernel::joint_fill::State> {
         // Build a joint state matching the reference state
@@ -706,32 +766,13 @@ impl InventoryBoundary {
             last_funding_ns: None,
         };
 
-        match (state.side, state.price_ticks, state.remaining_lots, state.command_stage) {
-            (None, None, None, None) => {}
-            (Some(side), Some(price_ticks), Some(remaining), Some(0)) if side < 2 && remaining > 0 => {
-                let levels = if side == 0 { &cut.book.bids } else { &cut.book.asks };
-                let displayed_atoms = i128::from(levels.get(&price_ticks).copied().unwrap_or(0));
-                let signed_side = if side == 0 { 1 } else { -1 };
-                let own_atoms = cut.orders.iter()
-                    .filter(|order| order.resting && order.price_ticks == price_ticks && order.side == signed_side)
-                    .try_fold(0_i128, |sum, order| {
-                        let atoms = i128::from(order.remaining_lots)
-                            .checked_mul(i128::from(cut.lot_atoms))
-                            .ok_or("reference queue quantity overflow")?;
-                        sum.checked_add(atoms).ok_or("reference queue quantity overflow")
-                    })?;
-                let external_atoms = displayed_atoms.checked_sub(own_atoms)
-                    .filter(|atoms| *atoms >= 0)
-                    .ok_or("Unknown: reference queue depth is inconsistent with Core orders")?;
-                let lot_atoms = i128::from(cut.lot_atoms);
-                if lot_atoms <= 0 || external_atoms % lot_atoms != 0 {
-                    return Err("Unknown: reference queue depth is not an exact lot multiple".into());
-                }
+        match (state.side, state.price_ticks, state.remaining_lots, state.queue_ahead_lots, state.command_stage) {
+            (None, None, None, None, None) => {}
+            (Some(side), Some(price_ticks), Some(remaining), Some(queue_ahead), Some(0)) if side < 2 && remaining > 0 => {
                 joint_state.orders[side] = Some(super::kernel::joint_fill::Order {
                     generation: 1,
                     price_ticks,
-                    ahead: u64::try_from(external_atoms / lot_atoms)
-                        .map_err(|_| "reference queue position overflow")?,
+                    ahead: queue_ahead,
                     remaining,
                 });
             }
@@ -748,36 +789,26 @@ impl InventoryBoundary {
         state_to_index: &BTreeMap<ReferenceState, usize>,
         constraints: &OperatingConstraints,
         review_end_ns: u64,
-        work: &mut dyn SolverWork,
-    ) -> Result<(Vec<(usize, f64)>, f64)> {
+        _work: &mut dyn SolverWork,
+    ) -> Result<(Vec<(usize, Interval)>, Interval)> {
         let mut transitions = Vec::new();
-
-        if terminal_law.unresolved_probability.upper > 0.0 {
-            return Err("Unknown: reference row has unresolved successor probability".into());
-        }
-
-        for (state, prob) in &terminal_law.states {
-            if state.time != review_end_ns || !prob.is_finite() || *prob < 0.0 {
+        for (state, probability) in terminal_law.reference_successors(review_end_ns)? {
+            if state.time != review_end_ns || probability.lower < 0.0 || probability.upper > 1.0 {
                 return Err("Unknown: reference kernel returned an invalid boundary successor".into());
             }
-            let ref_state = self.terminal_state_to_reference_state(state)?;
+            let ref_state = self.terminal_state_to_reference_state(&state)?;
             let idx = state_to_index.get(&ref_state)
                 .copied()
                 .ok_or("Unknown: reference successor is outside the published projection")?;
-            if *prob > 0.0 {
-                transitions.push((idx, *prob));
+            if probability.upper > 0.0 {
+                transitions.push((idx, probability));
             }
         }
 
         let economics = terminal_law.economics()
             .ok_or("Unknown: reference row has no K3 economic result")?;
         let reward = constraints.score(economics)?;
-        if reward.lower != reward.upper {
-            return Err("Unknown: interval K3 reward cannot be collapsed to a point reference reward".into());
-        }
-
-        work.charge(transitions.len())?;
-        Ok((transitions, reward.lower))
+        Ok((transitions, reward))
     }
 
     /// Convert TerminalLaw State to ReferenceState
@@ -785,6 +816,9 @@ impl InventoryBoundary {
         &self,
         state: &super::kernel::joint_fill::State,
     ) -> Result<ReferenceState> {
+        if state.market != 0 || state.last_funding_ns.is_some() {
+            return Err("Unknown: reference projection lacks a market or Funding state coordinate".into());
+        }
         if state.orders[0].is_some() && state.orders[1].is_some()
             || state.pending != [None; 2]
             || state.deferred != [None; 2]
@@ -805,7 +839,54 @@ impl InventoryBoundary {
             side,
             price_ticks,
             remaining_lots,
+            queue_ahead_lots: state.orders.iter().flatten().next().map(|order| order.ahead),
             command_stage,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affine_power_matches_stepwise_markov_reward_propagation() {
+        // P = [[1/2, 1/2], [0, 1]], r = [1, 2], G = [0, 10].
+        // Three direct updates give [13, 16].
+        let one_step = AffineOperator {
+            transition: vec![
+                vec![Interval::point(0.5), Interval::point(0.5)],
+                vec![Interval::point(0.0), Interval::point(1.0)],
+            ],
+            reward: vec![Interval::point(1.0), Interval::point(2.0)],
+            state_count: 2,
+        };
+        let mut work = 10_000usize;
+        let terminal = vec![Interval::point(0.0), Interval::point(10.0)];
+        let mut stepwise = terminal.clone();
+        for _ in 0..3 {
+            stepwise = one_step.apply(&stepwise, &mut work).unwrap();
+        }
+
+        let powered = one_step.pow(3, &mut work).unwrap().apply(&terminal, &mut work).unwrap();
+
+        for (actual, expected) in powered.iter().zip([13.0, 16.0]) {
+            assert!(actual.contains(expected));
+        }
+        for (actual, repeated) in powered.iter().zip(stepwise) {
+            assert!(actual.lower <= repeated.lower);
+            assert!(actual.upper >= repeated.upper);
+        }
+    }
+
+    #[test]
+    fn affine_operator_rejects_unaccounted_transition_mass() {
+        let operator = AffineOperator {
+            transition: vec![vec![Interval::point(0.4), Interval::point(0.4)]],
+            reward: vec![Interval::point(0.0)],
+            state_count: 1,
+        };
+
+        assert!(operator.validate().is_err());
     }
 }

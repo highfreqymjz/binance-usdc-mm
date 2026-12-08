@@ -1822,6 +1822,7 @@ impl<'a> JointEconomicScorer<'a> {
                 side: None, // terminal state has no working order
                 price_ticks: None,
                 remaining_lots: None,
+                queue_ahead_lots: None,
                 command_stage: None,
             };
             if let Some(index) = ref_values.states.iter().position(|state| state == &ref_state) {

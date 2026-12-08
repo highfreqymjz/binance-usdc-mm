@@ -878,6 +878,39 @@ impl TerminalLaw {
         self.economics.as_ref()
     }
 
+    /// Successor law for a reference row. A row is available only when every
+    /// probability enclosure terminates at the requested shared boundary and
+    /// all mass remains inside the identified state support.
+    pub(crate) fn reference_successors(
+        &self,
+        boundary_ns: u64,
+    ) -> Result<Vec<(State, Interval)>> {
+        if self.unresolved_probability.upper > 0.0 {
+            return Err("Unknown: reference row has unresolved successor probability".into());
+        }
+        let EconomicMasses::Materialized(masses) = &self.economic_masses else {
+            return Err("Unknown: reference row uses a non-materialized economic partition".into());
+        };
+        let mut successors = BTreeMap::<State, Interval>::new();
+        for (&(state, reason, support_ns), &mass) in masses {
+            if !matches!(reason, StopReason::Review | StopReason::OperatingEnd)
+                || support_ns != [boundary_ns; 2]
+                || state.time != boundary_ns
+            {
+                return Err("Unknown: reference probability mass does not terminate at the shared boundary".into());
+            }
+            let mass = mass.probability()?;
+            if mass.upper > 0.0 {
+                let entry = successors.entry(state).or_insert(Interval::point(0.0));
+                *entry = entry.add(mass)?.probability()?;
+            }
+        }
+        if !Interval::sum(successors.values().copied())?.contains(1.0) {
+            return Err("Unknown: reference successor support does not enclose unit mass".into());
+        }
+        Ok(successors.into_iter().collect())
+    }
+
     /// Retain a shared opening partition only while every cell has the
     /// same private opening state. The unread suffixes may differ in their
     /// receipt windows. Their quantity bounds do not create new path mass.
