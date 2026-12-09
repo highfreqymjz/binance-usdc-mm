@@ -447,3 +447,82 @@ pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &[u8]) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod capital_rig_tests {
+    //! #410 capital counterexamples on a real Core through the production
+    //! session (`engine_rig`). Rig contract: tick = lot = 1, money in whole
+    //! atoms, leverage 1, no maintenance or exit reserve, so one lot at the
+    //! Mark 101 needs 101 of margin. Every amount is a test fixture, not a
+    //! production authorization.
+    use crate::engine_rig::{MARKET_MS, Rig, RigResult, mandate};
+    use mm_core::risk::{CapitalAuthorization, RiskMandate};
+
+    const RECONCILED_NS: u64 = 1_044_000_000;
+    const HEALTH_NS: u64 = 1_045_000_000;
+    const NOW_NS: u64 = 1_046_000_000;
+
+    /// A reconciled flat account with venue equity and free margin read at
+    /// the Mark 101, under `mandate`.
+    fn funded(name: &str, mandate: RiskMandate, equity: i128, free: i128) -> RigResult<Rig> {
+        let mut rig = Rig::with_mandate(name, mandate)?;
+        rig.standard_market()?;
+        let cash = rig.engine.state().ledger.cash_product_atoms;
+        let report = rig.reconcile_private(RECONCILED_NS - 500_000, RECONCILED_NS, 0, cash)?;
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        rig.account_health(HEALTH_NS, 1_000_000_000, 101, equity, free, None)?;
+        assert!(rig.engine.state().position_confirmed);
+        Ok(rig)
+    }
+
+    fn funded_lots(rig: &Rig) -> RigResult<i64> {
+        let (lattice, _) = rig.engine.state().funded_continuation_domain(NOW_NS, 100)?;
+        assert_eq!(-*lattice.start(), *lattice.end(), "both sides are authorized");
+        Ok(*lattice.end())
+    }
+
+    /// The funded domain follows the capital basis: account equity 1000
+    /// funds ⌊1000/101⌋ = 9 lots; a dedicated 505 caps it at 5 although the
+    /// account holds 1000; protected equity 101 inside that dedication
+    /// leaves 404 → 4; free margin 303 binds at 3 whatever the equity.
+    #[test]
+    fn the_capital_basis_and_protection_bound_the_funded_domain() -> RigResult {
+        assert_eq!(funded_lots(&funded("equity", mandate(), 1_000, 1_000)?)?, 9);
+        let dedicated = RiskMandate { capital_authorization: CapitalAuthorization::DedicatedAmount(505), ..mandate() };
+        assert_eq!(funded_lots(&funded("dedicated", dedicated.clone(), 1_000, 1_000)?)?, 5);
+        let protected = RiskMandate {
+            protected_product_atoms: 101, loss_reference_equity_product_atoms: 200, ..dedicated
+        };
+        assert_eq!(funded_lots(&funded("protected", protected, 1_000, 1_000)?)?, 4);
+        assert_eq!(funded_lots(&funded("free", mandate(), 1_000, 303)?)?, 3);
+        Ok(())
+    }
+
+    /// Consumed loss ratchets and is never replenished: a Funding cost of
+    /// 15 against the maximum loss 10 consumes 15 and latches the budget
+    /// halt; a deposit of 100 (capital, not trading wealth) and a later
+    /// Funding receipt of 20 leave the consumed loss at 15.
+    #[test]
+    fn a_deposit_or_later_gain_does_not_restore_consumed_loss() -> RigResult {
+        let mut rig = funded("loss", mandate(), 1_000, 1_000)?;
+        assert_eq!(rig.engine.state().safety.consumed_loss, 0);
+        let mut clock = NOW_NS;
+        let mut step = |rig: &mut Rig, reason: &str, wallet: &str, change: &str| -> RigResult {
+            clock += 10_000_000;
+            rig.cash(MARKET_MS + clock / 1_000_000, reason, wallet, change, clock)?;
+            let cash = rig.engine.state().ledger.cash_product_atoms;
+            rig.reconcile_private(clock + 1_000_000, clock + 2_000_000, 0, cash)?;
+            rig.account_health(clock + 3_000_000, 1_000_000_000, 101, 1_000, 1_000, None)?;
+            Ok(())
+        };
+        step(&mut rig, "FUNDING_FEE", "985", "-15")?;
+        assert_eq!(rig.engine.state().safety.consumed_loss, 15);
+        assert!(rig.engine.state().halted.contains("risk_budget_exceeded"));
+        step(&mut rig, "DEPOSIT", "1085", "100")?;
+        assert_eq!(rig.engine.state().safety.consumed_loss, 15);
+        step(&mut rig, "FUNDING_FEE", "1105", "20")?;
+        assert_eq!(rig.engine.state().safety.consumed_loss, 15);
+        assert!(rig.engine.state().check_risk(clock + 3_500_000).is_err());
+        Ok(())
+    }
+}
