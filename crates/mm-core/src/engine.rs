@@ -2820,7 +2820,7 @@ impl State {
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64,
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<crate::control::publication::ReleasedTable> {
-        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release, reward};
+        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release};
         let contract = &self.config.contract;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: the release lacks covered market memory")?;
@@ -2837,22 +2837,11 @@ impl State {
             sizes: &venue_sizes,
         };
         // The official Maker schedule with the private booked-fee residual
-        // measured under it (final design §12); a residual measured under
-        // another schedule is not applied (`with_fee_residual_law`).
-        let maker_fee = reward::MakerFee::new(contract, now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
-        let economics = kernel::generator::RowEconomics {
-            pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee: maker_fee.clone(), taker_fee: None,
-            },
-            constraints, tick_atoms: tick, segment_ns: now_ns,
-        };
-        let disposal_economics = kernel::generator::RowEconomics {
-            pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee,
-                taker_fee: Some(reward::MakerFee::taker(contract, now_ns)?),
-            },
-            constraints, tick_atoms: tick, segment_ns: now_ns,
-        };
+        // measured under it (final design §12), and the disposal's taker
+        // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
+        // usable-until instant bounds the release's validity (A0 wiring).
+        let (economics, _fee_schedule_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, constraints, tick, now_ns)?;
+        let (disposal_economics, _) = kernel::generator::RowEconomics::disposal(contract, model, constraints, tick, now_ns)?;
         let mut settlements: Vec<publication::FundingSettlement> = funding.settlements.iter().chain(&funding.disposal)
             .map(|settlement| publication::FundingSettlement {
                 at_ns: settlement.latest_ns,
