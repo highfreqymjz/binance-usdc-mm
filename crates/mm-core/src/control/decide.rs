@@ -11,12 +11,19 @@
 //!   B(a) = A(a) − ε(a),
 //!
 //! E_V the span error of the values read (tails, interpolation), e the
-//! staged phase posteriors' truncation mass, r the half width of the
+//! total-variation bound of the staged law's probability compression (the
+//! phase posteriors' truncation: a probability, e·span = L1·span/2 in
+//! USDC), r the half width of the
 //! immediate reward's enclosure, u the unit roundoff. Among every valued
 //! plan the one of largest positive B is chosen, ties to the first in the
 //! enumeration's stable legal order; with none, a0 (Keep/Wait). ε is
 //! numerical only: the reward enclosures of the model are not an
 //! approximation of it (`publication::ReleasedPiece::enclosure`).
+//!
+//! S_a is the weighted joint support `StageCut` builds from the cut's
+//! FIFO and command-phase beliefs, shared by every plan; the reader merges
+//! equal value leaves into one projection weight, so Q integrates the
+//! Trader's conditional belief before B is maximized over plans.
 //!
 //! `score`, `advantage` and `choose` are pure: the reference policy of the
 //! release (A2) scores its proposals with the same functions.
@@ -555,10 +562,12 @@ pub(crate) fn exposure(
 }
 
 /// The least advantage interval over the inventories of an unbooked
-/// support (§2: an unidentified state coordinate, not a parameter
-/// enclosure): its lower end is the least B, its upper end the least
-/// A + ε, returned as (A, ε) whose B never exceeds the least B. One
-/// inventory keeps its own (A, ε).
+/// support: an authoritative interval with no law in the economic model
+/// (the possible fills of independent protective reductions), not a
+/// conditional belief of the Trader, which `stage` integrates instead.
+/// Its lower end is the least B, its upper end the least A + ε, returned
+/// as (A, ε) whose B never exceeds the least B. One inventory keeps its
+/// own (A, ε).
 pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
     match bounds {
         [] => Err("no valuation of the plan".into()),
