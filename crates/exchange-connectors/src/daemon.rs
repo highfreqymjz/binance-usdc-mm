@@ -2419,9 +2419,9 @@ pub(crate) fn run_stoppable(
                 let at = quiet.unwrap_or(engine.state().clock_ns);
                 let lifecycle_started = std::time::Instant::now();
                 let notes = lifecycle.tick(&mut engine, &mut session, at)?;
-                if lifecycle_started.elapsed().as_millis() >= 500 {
-                    eprintln!("lifecycle tick took {} ms", lifecycle_started.elapsed().as_millis());
-                }
+                // Every tick's duration goes to the operating window's
+                // distribution (no stderr, no fixed reporting threshold).
+                latency.record_since(Stage::LifecycleTick, lifecycle_started);
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }

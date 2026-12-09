@@ -282,6 +282,7 @@ pub enum Reason {
     LatencyDecisionCutToSend,
     LatencyIngressToAppliedDecision,
     LatencyIngressToSend,
+    LatencyLifecycleTick,
     /// Socket handoff → the response read (a receipt, not venue effect).
     LatencySendToAck,
     /// Socket handoff of a post → its order's first fill seen, its full
@@ -556,6 +557,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::LatencyDecisionCutToSend, "latency_decision_cut_to_send"),
     (Reason::LatencyIngressToAppliedDecision, "latency_ingress_to_applied_decision"),
     (Reason::LatencyIngressToSend, "latency_ingress_to_send"),
+    (Reason::LatencyLifecycleTick, "latency_lifecycle_tick"),
     (Reason::LatencySendToAck, "latency_send_to_ack"),
     (Reason::LatencySendToFirstFill, "latency_send_to_first_fill"),
     (Reason::LatencySendToFilled, "latency_send_to_filled"),
@@ -1455,6 +1457,9 @@ pub enum Stage {
     DecisionCutToSend,
     IngressToAppliedDecision,
     IngressToSend,
+    /// One model lifecycle tick on the event thread (installation,
+    /// publication intake, status), every tick.
+    LifecycleTick,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1494,6 +1499,7 @@ impl Stage {
             Self::DecisionCutToSend => 30,
             Self::IngressToAppliedDecision => 31,
             Self::IngressToSend => 32,
+            Self::LifecycleTick => 33,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1532,7 +1538,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 33] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 34] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1566,6 +1572,7 @@ const STAGES: [(Stage, Reason, Option<Segment>); 33] = [
     (Stage::DecisionCutToSend, Reason::LatencyDecisionCutToSend, segment!("decision_cut_to_send")),
     (Stage::IngressToAppliedDecision, Reason::LatencyIngressToAppliedDecision, segment!("ingress_to_applied_decision")),
     (Stage::IngressToSend, Reason::LatencyIngressToSend, segment!("ingress_to_send")),
+    (Stage::LifecycleTick, Reason::LatencyLifecycleTick, segment!("lifecycle_tick")),
 ];
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
