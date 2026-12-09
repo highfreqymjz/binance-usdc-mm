@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 97;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 98;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -317,7 +317,6 @@ pub struct ControlSnapshot {
     pub valid_until_ns: u64,
     pub expires_ns: u64,
     pub evidence_through: Watermark,
-    pub review_seconds: f64,
     /// Shared immutable payloads keep publication and event clones bounded by
     /// metadata size. Serde writes their contents into the publication.
     pub continuation: std::sync::Arc<LocalContinuation>,
@@ -364,8 +363,6 @@ impl ControlSnapshot {
             || !is_sha256(&self.valuation_cut_sha256)
             || self.valid_until_ns <= self.published_at_ns
             || self.valid_until_ns > self.expires_ns
-            || !self.review_seconds.is_finite()
-            || self.review_seconds <= 0.0
         {
             return Err("invalid control snapshot identity or validity".into());
         }

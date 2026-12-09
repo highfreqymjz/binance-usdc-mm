@@ -3304,16 +3304,14 @@ impl State {
         if !model.evidence_covered_by(snapshot.active_evidence_through()) {
             return Err("control snapshot does not cover the model evidence cut".into());
         }
-        let operating = self.config.mandate.operating.as_ref()
+        self.config.mandate.operating.as_ref()
             .ok_or("control snapshot without operating authorization")?;
-        if snapshot.review_seconds != operating.review_seconds
-            || !continuation.applies(
-                &model.market.parameters_sha256,
-                model.expires_ns,
-                continuation.valid_from_ns,
-            )
-        {
-            return Err("control snapshot review horizon or continuation coverage does not match the operating cut".into());
+        if !continuation.applies(
+            &model.market.parameters_sha256,
+            model.expires_ns,
+            continuation.valid_from_ns,
+        ) {
+            return Err("control snapshot continuation coverage does not match the operating cut".into());
         }
         // Cache the identity on installation or recovery, before the first Live decision.
         snapshot.sha256()?;
@@ -3892,8 +3890,7 @@ impl State {
                 ))
                 .transpose()?;
             let control = self.economic_control(now_ns)?;
-            let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
-            let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
+            let review_ns = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
