@@ -271,7 +271,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         // A reached order stays at 0.
         ahead_bound: std::array::from_fn(|side| {
             let order = orders[side]?;
-            let (belief, _) = queue_orders[side]?;
+            let belief = queue_orders[side]?;
             belief.same_level_ahead_lots.map(|lots| {
                 let external = lots.saturating_sub(belief.remaining_lots.max(0)).max(0);
                 (order.key, u64::try_from(external).unwrap_or(0))
