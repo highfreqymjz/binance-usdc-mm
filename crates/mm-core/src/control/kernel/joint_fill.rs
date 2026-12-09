@@ -70,6 +70,12 @@ pub(crate) struct State {
     /// latent queue; set at the cut (`pipeline::core_cut_state`) and moved
     /// only at observed events (`generator::Observable::observe`).
     pub ahead_bound: [Option<(OrderKey, u64)>; 2],
+    /// The protective reduction in flight (final design §5.2), in its own
+    /// slot: Core sends it while a same-side Cancel is still in flight (its
+    /// cancels skip orders with a command pending, and the reduction's size
+    /// is the position less the same-side quantity that can still execute),
+    /// so it never waits for the side's command slot.
+    pub reduce: Option<InFlightReduce>,
     /// Bid and ask fills since the cut; a model state keeps only the
     /// counted fills of a counting extension's target (`ModelState::normalized`).
     pub fills: [u64; 2],
@@ -89,6 +95,17 @@ pub(crate) struct OwnLevel {
 pub(crate) struct Unreported {
     pub view: Order,
     pub lots: u64,
+}
+
+/// A protective reduction in flight: its order side (0 buys, 1 sells), the
+/// command, the phase of its answer clock (the new-order law, latent), and
+/// the lots it executed whose report has not arrived (None: unanswered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct InFlightReduce {
+    pub side: usize,
+    pub command: PendingCommand,
+    pub phase: u8,
+    pub executed: Option<u64>,
 }
 
 /// The command identity and the generation whose venue outcome is expected.
@@ -211,6 +228,8 @@ pub(crate) enum Change {
         filled_lots: u64,
         cost_ticks: f64,
     },
+    /// The in-flight reduction's answer clock ages into `phase` (latent).
+    ReducePhase { phase: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -298,6 +317,7 @@ impl State {
             && self.pending == [None; 2]
             && self.deferred == [None; 2]
             && self.awaiting_receipt == [None; 2]
+            && self.reduce.is_none()
     }
 
 
@@ -366,7 +386,76 @@ impl State {
         Ok(fill)
     }
 
+    /// The changes of the reduction slot: its send, ageing, answer, report
+    /// and rejection. None when the change is not the slot's.
+    fn apply_reduce(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<()>> {
+        let slot = self.reduce;
+        let ours = |side: usize, command: u64| slot.is_some_and(|reduce| reduce.side == side && reduce.command.id == command);
+        match change {
+            Change::Send { side, command } if command.kind == CommandKind::Reduce => {
+                if side > 1 || slot.is_some() || !command.has_valid_intent() {
+                    return Err("invalid joint reduction send".into());
+                }
+                let _ = time_support;
+                self.reduce = Some(InFlightReduce { side, command, phase: 0, executed: None });
+            }
+            Change::ReducePhase { phase } => {
+                let reduce = self.reduce.as_mut().ok_or("a reduction phase without a reduction in flight")?;
+                if reduce.executed.is_some() {
+                    return Err("an answered reduction does not age".into());
+                }
+                reduce.phase = phase;
+            }
+            Change::Reduction { side, command, filled_lots, cost_ticks } => {
+                let reduce = self.reduce.filter(|_| ours(side, command)).ok_or("joint reduction answers no in-flight reduction")?;
+                let requested = reduce.command.replacement.ok_or("joint reduction lacks its size")?.lots;
+                if reduce.executed.is_some() || filled_lots > requested || !cost_ticks.is_finite() {
+                    return Err("invalid joint reduction answer".into());
+                }
+                let filled = i128::from(filled_lots);
+                let next = i128::from(self.inventory) + if side == 0 { filled } else { -filled };
+                // Reduce-only: the position moves toward zero, never past it.
+                if next.signum() * i128::from(self.inventory).signum() < 0
+                    || next.abs() > i128::from(self.inventory).abs()
+                {
+                    return Err("joint reduction would increase or reverse the position".into());
+                }
+                self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
+                if filled_lots == 0 {
+                    // Nothing executed: the IOC answer is final and
+                    // dependants proceed after it.
+                    self.reduce = None;
+                    self.resolve_dependencies(command, true);
+                } else {
+                    // Executed: the position moved; the reduction stays in
+                    // flight, unreported, until its report (Core's
+                    // reduce_in_flight / terminal_execution_unreconciled).
+                    self.reduce = Some(InFlightReduce { executed: Some(filled_lots), ..reduce });
+                }
+            }
+            Change::Receipt { side, command } if ours(side, command) => {
+                if slot.is_some_and(|reduce| reduce.executed.is_none()) {
+                    return Err("a reduction report precedes its execution".into());
+                }
+                self.reduce = None;
+                self.resolve_dependencies(command, true);
+            }
+            Change::Resolve { side, command, effect } if ours(side, command) => {
+                if effect != Effect::Reject || slot.is_some_and(|reduce| reduce.executed.is_some()) {
+                    return Err("a reduction resolves only by its rejection".into());
+                }
+                self.reduce = None;
+                self.resolve_dependencies(command, false);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(()))
+    }
+
     fn apply_inner(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
+        if self.apply_reduce(time_support, change)?.is_some() {
+            return Ok(None);
+        }
         let side = match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. } => return Ok(None),
             Change::Report { side } => {
@@ -411,6 +500,7 @@ impl State {
             | Change::Receipt { side, .. }
             | Change::Resolve { side, .. }
             | Change::Reduction { side, .. } => side,
+            Change::ReducePhase { .. } => unreachable!("handled by the reduction slot"),
         };
         let order = self
             .orders
@@ -428,48 +518,7 @@ impl State {
             Change::EconomicBbo(_) | Change::OfficialMark { .. } | Change::LevelSet { .. } | Change::Report { .. }
             | Change::LevelAdd { .. } | Change::LevelRemove { .. } | Change::OwnLevelSet { .. }
             | Change::OwnLevelAdd { .. } | Change::OwnLevelRemove { .. } => unreachable!(),
-            Change::Reduction { command, filled_lots, cost_ticks, .. } => {
-                let pending = self.pending[side]
-                    .filter(|pending| pending.id == command && pending.kind == CommandKind::Reduce)
-                    .ok_or("joint reduction answers no in-flight reduction")?;
-                let requested = pending.replacement.ok_or("joint reduction lacks its size")?.lots;
-                if self.awaiting_receipt[side].is_some() || filled_lots > requested
-                    || !(cost_ticks.is_finite())
-                {
-                    return Err("invalid joint reduction answer".into());
-                }
-                let filled = i128::from(filled_lots);
-                let next = i128::from(self.inventory) + if side == 0 { filled } else { -filled };
-                // Reduce-only: the position moves toward zero, never past it.
-                if next.signum() * i128::from(self.inventory).signum() < 0
-                    || next.abs() > i128::from(self.inventory).abs()
-                {
-                    return Err("joint reduction would increase or reverse the position".into());
-                }
-                self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
-                if filled_lots == 0 {
-                    // Nothing executed: the IOC answer is final and
-                    // dependants proceed after it.
-                    self.pending[side] = None;
-                    self.sent_ns[side] = None;
-                    self.resolve_dependencies(command, true);
-                    return Ok(None);
-                }
-                // Executed: the position moved; the Reduce stays in flight
-                // until its report (Core's reduce_in_flight /
-                // terminal_execution_unreconciled), and the Trader sees the
-                // position before it (the execution is unreported).
-                let unreported = self.unreported[side].get_or_insert(Unreported {
-                    view: Order { key: pending.key, price_ticks: pending.replacement.map_or(0, |order| order.price_ticks), ahead: 0, remaining: 0 },
-                    lots: 0,
-                });
-                if unreported.view.key.id != pending.key.id {
-                    return Err("Unknown: a reduction executes while another order's fills are unreported".into());
-                }
-                unreported.lots = unreported.lots.checked_add(filled_lots).ok_or("unreported fill overflow")?;
-                self.awaiting_receipt[side] = Some(AwaitingReceipt { outcome: CommandOutcome::Removed, outcome_support_ns: [0; 2] });
-                return Ok(None);
-            }
+            Change::Reduction { .. } | Change::ReducePhase { .. } => unreachable!("handled by the reduction slot"),
             Change::Send { command, .. } => {
                 let deferred = self.deferred[side]
                     .filter(|deferred| deferred.command.id == command.id);
@@ -862,6 +911,7 @@ pub(crate) mod tests {
             ahead_bound: [None; 2],
             fills: [0; 2],
             inventory: 0,
+            reduce: None,
         }
     }
 
