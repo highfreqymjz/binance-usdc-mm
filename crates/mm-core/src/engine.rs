@@ -2803,15 +2803,19 @@ impl State {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
         };
+        // The official Maker schedule with the private booked-fee residual
+        // measured under it (final design §12); a residual measured under
+        // another schedule is not applied (`with_fee_residual_law`).
+        let maker_fee = reward::MakerFee::new(contract, now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
         let economics = kernel::generator::RowEconomics {
             pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee: reward::MakerFee::new(contract, now_ns)?, taker_fee: None,
+                contract, maker_fee: maker_fee.clone(), taker_fee: None,
             },
             constraints, tick_atoms: tick, segment_ns: now_ns,
         };
         let disposal_economics = kernel::generator::RowEconomics {
             pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee: reward::MakerFee::new(contract, now_ns)?,
+                contract, maker_fee,
                 taker_fee: Some(reward::MakerFee::taker(contract, now_ns)?),
             },
             constraints, tick_atoms: tick, segment_ns: now_ns,
