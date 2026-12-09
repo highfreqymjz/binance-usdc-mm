@@ -1304,6 +1304,28 @@ struct Forecast {
     lot_mark_ticks: f64,
 }
 
+impl Forecast {
+    fn frozen(moments: &mm_core::control::select::FillForecastMoments) -> Self {
+        Self {
+            probability: moments.probability, lots: moments.lots,
+            lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
+        }
+    }
+
+    /// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
+    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the solver's
+    /// span resolution (1e-9, `select::order_fill_forecasts`).
+    fn realizable(&self, lots: i64) -> bool {
+        let q = lots as f64;
+        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + 1e-9 * (1.0 + q * q);
+        (-slack..=1.0 + slack).contains(&self.probability)
+            && self.lots + slack >= self.probability
+            && self.lots <= q * self.probability + slack
+            && self.lots * self.lots <= self.lots_squared + slack
+            && self.lots_squared <= q * self.lots + slack
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LabelAction {
@@ -2558,19 +2580,119 @@ impl DecisionLabels {
         }
     }
 
-    fn note_unavailable_forecast(&mut self, record: &mm_core::engine::DecisionRecord) {
-        match &record.decision.choice {
+    /// Open a label for every order the chosen action leaves working whose
+    /// fill forecast was frozen at the decision (`Evaluated::fill_forecasts`,
+    /// the joint law with and without the private calibration). An order
+    /// whose label is still open is the same exposure, not a new label.
+    fn decision(&mut self, sequence: u64, record: &mm_core::engine::DecisionRecord, before: &State) {
+        let decision = &record.decision;
+        let chosen = match &decision.choice {
             Choice::Unknown(_) => {
                 self.counts.unknown_decisions = self.counts.unknown_decisions.saturating_add(1);
+                return;
             }
-            Choice::Candidate(_) if record.plan.commands.len() != 1 || record.certificate.is_none() => {
-                self.counts.unsent_decisions = self.counts.unsent_decisions.saturating_add(1);
+            Choice::Baseline => decision.baseline,
+            Choice::Candidate(index) => {
+                if record.certificate.is_none() {
+                    self.counts.unsent_decisions = self.counts.unsent_decisions.saturating_add(1);
+                    return;
+                }
+                *index
             }
-            Choice::Baseline if record.decision.evaluated.get(record.decision.baseline)
-                .is_none_or(|evaluated| evaluated.command_fill_forecast.is_none()) => {}
-            _ => {
+        };
+        let Some(evaluated) = decision.evaluated.get(chosen) else { return };
+        if evaluated.fill_forecasts.is_empty() {
+            if !record.plan.commands.is_empty() || before.orders.values().any(|managed| !managed.order.terminal && managed.order.total > managed.order.filled) {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
+            return;
+        }
+        // The preceding state supplies resting generations only for its own cut.
+        if record.sequence != before.sequence {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        }
+        let Ok(maker_fee) = mm_core::control::reward::MakerFee::new(&before.config.contract, decision.now_ns) else {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        };
+        let execution_through = before.model.as_ref().map_or(0, |model| model.execution.evidence.through.sequence);
+        let authorization = before.control.as_ref().map(|snapshot| snapshot.authorization_sha256.as_str());
+        for frozen in &evaluated.fill_forecasts {
+            let order_id = frozen.order_id;
+            if self.labels.iter().any(|label| label.order_id == order_id
+                || label.other.as_ref().is_some_and(|other| other.order_id == order_id))
+            {
+                self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
+                continue;
+            }
+            let (corrected, base) = (Forecast::frozen(&frozen.corrected), Forecast::frozen(&frozen.base));
+            if !(corrected.realizable(frozen.lots) && base.realizable(frozen.lots)) {
+                self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
+                continue;
+            }
+            let command = record.plan.commands.iter().find(|command| match &command.action {
+                Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id == order_id,
+                Action::Reduce { .. } => false,
+            });
+            let (action, generation, amend_generation) = match command.map(|command| &command.action) {
+                Some(Action::Post { .. }) => (LabelAction::Post, frozen.generation, None),
+                Some(Action::Cancel { key }) => (LabelAction::Cancel, key.generation, None),
+                Some(Action::Amend { key, new_generation, .. }) => (LabelAction::Amend, key.generation, Some(*new_generation)),
+                Some(Action::Reduce { .. }) => continue,
+                None => (LabelAction::Keep, frozen.generation, None),
+            };
+            self.counts.opened = self.counts.opened.saturating_add(1);
+            let version = match self.versions.iter().next_back().filter(|(_, held)| {
+                held.model_sha256 == decision.model_sha256 && held.basis_sha256 == decision.basis_sha256
+                    && held.authorization_sha256.as_deref() == authorization && held.execution_through == execution_through
+            }) {
+                Some((version, _)) => *version,
+                None => {
+                    self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
+                    self.versions.insert(sequence, LabelVersion {
+                        model_sha256: decision.model_sha256.clone(),
+                        basis_sha256: decision.basis_sha256.clone(),
+                        authorization_sha256: authorization.map(str::to_owned),
+                        execution_through,
+                    });
+                    sequence
+                }
+            };
+            let endpoint_ns = before.config.mandate.expires_ns
+                .map_or(frozen.endpoint_ns, |operating_end| frozen.endpoint_ns.min(operating_end));
+            self.labels.push(DecisionLabel {
+                decision_sequence: sequence,
+                core_cut_sequence: Some(before.sequence),
+                core_cut_clock_ns: Some(before.clock_ns),
+                decided_ns: decision.now_ns,
+                version,
+                action,
+                command_id: command.map(|command| command.id),
+                order_id,
+                generation: Some(generation),
+                amend_generation,
+                side: frozen.side,
+                price_ticks: frozen.price_ticks,
+                lots: frozen.lots,
+                endpoint_ns,
+                endpoint_reference_ticks: None,
+                endpoint_interrupted: false,
+                execution_clock: ExecutionClock::at_cut(before, decision.now_ns),
+                corrected,
+                base,
+                reference_ticks: frozen.reference_ticks,
+                maker_fee,
+                other: None,
+                front: before.execution.orders.values().any(|order| order.order_id == order_id
+                    && order.generation == generation && order.resting
+                    && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
+                prints_through: before.last_public_trade.as_ref()
+                    .and_then(|trade| trade.trade_ids.map(|(_, last)| last)),
+                filled_lots: 0,
+                fills: Vec::new(),
+                closed: None,
+            });
         }
     }
 
@@ -2597,8 +2719,8 @@ impl DecisionLabels {
                     && cut.last_ticker.as_ref().zip(before.last_ticker.as_ref())
                         .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
             });
-            if cut.is_some() {
-                self.note_unavailable_forecast(record);
+            if let Some(cut) = cut {
+                self.decision(sequence, record, cut);
             } else {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
