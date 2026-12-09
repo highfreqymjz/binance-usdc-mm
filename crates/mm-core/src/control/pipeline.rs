@@ -51,8 +51,13 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
     let mut orders = [None; 2];
     let mut queue_orders = [None; 2];
     for order in cut.orders.iter().filter(|order| order.remaining_lots > 0) {
+        // A Core reduction in flight belongs in the model's reduction slot
+        // (`joint_fill::State::reduce`) with its command, answer-clock age
+        // and executed lots; the cut (`ControlInputs`) does not carry that
+        // command yet, so such a cut is Unknown rather than misplaced in a
+        // side's command slot.
         if order.reduce_only {
-            return Err("joint economic kernel requires protective-order successor evidence".into());
+            return Err("Unknown: the cut's protective reduction in flight has no command evidence for the reduction slot".into());
         }
         let pending_post = cut.pending.iter().any(|command| {
             command.order_id == order.order_id

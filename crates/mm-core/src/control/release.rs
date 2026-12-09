@@ -84,6 +84,31 @@ pub(crate) struct DisposalPolicy<'a> {
     pub contract: &'a crate::contracts::Contract,
 }
 
+impl DisposalPolicy<'_> {
+    /// The same-side quantities that can still execute, in lots, as the
+    /// Trader knows them: (side, lots) with +1 buys, −1 sells. A shown order
+    /// (being cancelled or not) counts its remainder; a Post or Amend in
+    /// flight its requested lots. A Cancel already in flight hides the
+    /// order's remainder (`Observable::of`): its quantity is not known here,
+    /// so no reduction is sized until its receipt (None).
+    fn obligations(observed: &Observable) -> Option<Vec<(i64, i64)>> {
+        let mut obligations = Vec::new();
+        for side in 0..2 {
+            let sign = if side == 0 { 1 } else { -1 };
+            let lots = match (observed.in_flight[side], observed.orders[side]) {
+                (Some(command), _) => match command.kind {
+                    CommandKind::Cancel => return None,
+                    _ => command.replacement.map_or(0, |order| order.lots),
+                },
+                (None, Some(order)) => order.remaining,
+                (None, None) => continue,
+            };
+            obligations.push((sign, i64::try_from(lots).ok()?));
+        }
+        Some(obligations)
+    }
+}
+
 impl ReactivePolicy for DisposalPolicy<'_> {
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
@@ -106,24 +131,30 @@ impl ReactivePolicy for DisposalPolicy<'_> {
                 });
             }
         }
-        if changes.iter().all(|change| matches!(change, Change::Abandon { .. }))
-            && observed.orders == [None; 2] && observed.in_flight == [None; 2]
-        {
-            let reduce = |side: usize, price_ticks: i64, lots: u64| Change::Send {
-                side,
-                command: PendingCommand {
-                    id: DISPOSAL_REDUCE_ID,
-                    kind: CommandKind::Reduce,
-                    key: OrderKey { id: DISPOSAL_REDUCE_ID, generation: 0 },
-                    replacement: Some(RequestedOrder { price_ticks, lots }),
-                },
-            };
-            match super::terminal::disposal_action(self.contract, observed.inventory, observed.economic_bbo_atoms)? {
-                super::terminal::DisposalAction::TouchLimit { side, lots, price_ticks } => {
-                    changes.push(reduce(side, price_ticks, lots));
+        // The reduction, beside the cancels (Core's `exit_reduce` sends it
+        // while same-side cancels are in flight): one at a time, sized by
+        // Core's own rule (`engine::disposal_available`: the position less
+        // every same-side quantity that can still execute; an opposite-side
+        // obligation refuses) and priced by `terminal::disposal_action`.
+        if !observed.reducing && let Some(obligations) = Self::obligations(observed) {
+            if let Ok(available) = crate::engine::disposal_available(observed.inventory, obligations) {
+                let reduce = |side: usize, price_ticks: i64, lots: u64| Change::Send {
+                    side,
+                    command: PendingCommand {
+                        id: DISPOSAL_REDUCE_ID,
+                        kind: CommandKind::Reduce,
+                        key: OrderKey { id: DISPOSAL_REDUCE_ID, generation: 0 },
+                        replacement: Some(RequestedOrder { price_ticks, lots }),
+                    },
+                };
+                let signed = observed.inventory.signum() * available;
+                match super::terminal::disposal_action(self.contract, signed, observed.economic_bbo_atoms)? {
+                    super::terminal::DisposalAction::TouchLimit { side, lots, price_ticks } => {
+                        changes.push(reduce(side, price_ticks, lots));
+                    }
+                    super::terminal::DisposalAction::Market { side, lots } => changes.push(reduce(side, 0, lots)),
+                    super::terminal::DisposalAction::Refused(_) | super::terminal::DisposalAction::Settled => {}
                 }
-                super::terminal::DisposalAction::Market { side, lots } => changes.push(reduce(side, 0, lots)),
-                super::terminal::DisposalAction::Refused(_) | super::terminal::DisposalAction::Settled => {}
             }
         }
         Ok(changes)
@@ -587,7 +618,7 @@ mod tests {
         let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 100, ahead: 0, remaining: 1 };
         let observed = |inventory, orders| Observable {
             condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2], own_level: [None; 2], official_mark_exact_atoms: None,
-            orders, in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2],
+            orders, in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2], reducing: false,
         };
         let changes = policy.react(&observed(2, [Some(order), None])).unwrap();
         assert!(matches!(changes.as_slice(), [Change::Send { side: 0, command }]

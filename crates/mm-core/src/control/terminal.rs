@@ -330,7 +330,7 @@ mod tests {
         let observed = |inventory, orders, in_flight, waiting| Observable {
             condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2],
             own_level: [None; 2], official_mark_exact_atoms: None, orders, in_flight, waiting,
-            ahead_bound: [None; 2],
+            ahead_bound: [None; 2], reducing: false,
         };
         // Cancel in flight on the bid, a fill still possible: wait for it.
         let changes = policy.react(&observed(2, [None, None], [Some(cancel), None], [None; 2])).unwrap();

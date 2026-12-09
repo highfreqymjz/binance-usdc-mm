@@ -89,6 +89,10 @@ pub(crate) struct Observable {
     /// bound on the lots ahead of it (`joint_fill::State::ahead_bound`);
     /// None without a shown order or a bound for it.
     pub ahead_bound: [Option<u64>; 2],
+    /// A protective reduction in flight (`joint_fill::State::reduce`),
+    /// answered or not: the Trader sees its own command outstanding until
+    /// its report, never whether or how much it executed.
+    pub reducing: bool,
 }
 
 impl Observable {
@@ -118,6 +122,14 @@ impl Observable {
                 order.ahead = 0;
             }
         }
+        // An executed reduction not yet reported: the Trader still sees the
+        // position before it.
+        if let Some(reduce) = core.reduce
+            && let Some(executed) = reduce.executed
+        {
+            let lots = i64::try_from(executed).unwrap_or(i64::MAX);
+            inventory = if reduce.side == 0 { inventory.saturating_sub(lots) } else { inventory.saturating_add(lots) };
+        }
         let ahead_bound = std::array::from_fn(|side| {
             let order = orders[side]?;
             core.ahead_bound[side].filter(|(key, _)| *key == order.key).map(|(_, lots)| lots)
@@ -133,6 +145,7 @@ impl Observable {
             in_flight: core.pending,
             waiting: core.deferred,
             ahead_bound,
+            reducing: core.reduce.is_some(),
         }
     }
 
